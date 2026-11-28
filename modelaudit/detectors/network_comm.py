@@ -5583,6 +5583,19 @@ class NetworkCommDetector:
             return self._endpoint_is_active(url[1])
         if position > 0 and data[position - 1 : position] == b"/" and data[position - 2 : position] != b"//":
             return False
+        if data.endswith(b"\\", 0, position):
+            # In quoted source a directory separator can be doubled. Keep the
+            # server in a UNC path (including \\?\UNC\server), not a filename.
+            separator_start = position - (2 if data.endswith(b"\\\\", 0, position) else 1)
+            prefix = data[max(0, separator_start - len(rb"\\\\?\\UNC")) : separator_start]
+            if prefix.endswith(b":"):
+                # A drive letter, not a configuration key before a UNC host.
+                if prefix[-2:-1].isalpha() and not prefix[-3:-2].isalnum():
+                    return False
+            elif prefix and prefix[-1] not in b"/\\ \t\r\n'\"`=([{<":
+                namespace = prefix.replace(b"\\\\", b"\\").lower()
+                if not namespace.endswith((rb"\?\unc", rb"\.\unc")):
+                    return False
         return self._endpoint_is_active(position)
 
     def _should_scan_url(self, url: str, position: int) -> bool:

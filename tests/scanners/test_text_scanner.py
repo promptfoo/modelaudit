@@ -6674,17 +6674,39 @@ def test_truncated_document_keeps_sql_domain_and_coverage_warning(tmp_path: Path
     assert any("truncated at configured limit" in check.message for check in result.checks)
 
 
-@pytest.mark.parametrize("relative_path", ["example.net.csv", "data/example.net"])
-def test_documented_sql_domain_keeps_its_position_before_local_filenames(tmp_path: Path, relative_path: str) -> None:
+@pytest.mark.parametrize(
+    "path_literal",
+    [
+        "'/models/example.net.csv'",
+        "'/models/data/example.net'",
+        r"r'C:\models\data\example.net'",
+        repr(r"C:\models (local)\example.net"),
+        repr(r"C:\example.net"),
+    ],
+)
+def test_documented_sql_domain_keeps_its_position_before_local_filenames(tmp_path: Path, path_literal: str) -> None:
     path = tmp_path / "model_card.md"
     content = (
-        "~~~sql\nSELECT email LIKE '%@example.net%';\n~~~\n"
-        f"~~~python\npd.read_csv({str(tmp_path / relative_path)!r})\n~~~\n"
+        f"~~~sql\nSELECT email LIKE '%@example.net%';\n~~~\n~~~python\npd.read_csv({path_literal})\n~~~\n"
     ).encode()
     path.write_bytes(content)
     checks = _failed_network_detection_checks(TextScanner().scan(str(path)))
     assert not any(check.details.get("position") == content.index(b"example.net") for check in checks)
     assert determine_exit_code(scan_model_directory_or_file(str(path), cache_enabled=False)) == 0
+
+
+@pytest.mark.parametrize(
+    "path_literal",
+    [r"r'\\example.net\share\data.csv'", repr(r"\\example.net\share\data.csv"), repr(r"\\?\UNC\example.net\share")],
+)
+def test_windows_share_host_after_local_filename_is_still_reported(tmp_path: Path, path_literal: str) -> None:
+    path = tmp_path / "model_card.md"
+    content = f"~~~python\npd.read_csv('data\\\\example.net')\npd.read_csv({path_literal})\n~~~\n".encode()
+    path.write_bytes(content)
+    checks = _failed_network_detection_checks(TextScanner().scan(str(path)))
+    assert [
+        (check.details["position"], check.severity) for check in checks if check.details.get("domain") == "example.net"
+    ] == [(content.rindex(b"example.net"), IssueSeverity.WARNING)]
 
 
 @pytest.mark.parametrize(

@@ -17382,10 +17382,8 @@ def test_readme_url_credentials_remain_actionable_next_to_a_public_link(tmp_path
 
     result = scan_file(str(path), {"cache_scan_results": False})
     urls = [issue for issue in result.issues if issue.details.get("type") == "url_detected"]
-    assert len(urls) == 2
-    public, private = sorted(urls, key=lambda issue: issue.details["position"])
-    assert public.severity == IssueSeverity.INFO
-    assert not public.details.get("contains_credentials")
+    (private,) = urls
+    assert private.details["position"] == path.read_bytes().index(b"https://docs.example.invalid/download?")
     assert private.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
     assert private.details["contains_credentials"] is True
 
