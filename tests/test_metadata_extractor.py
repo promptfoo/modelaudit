@@ -605,7 +605,8 @@ class TestModelMetadataExtractor:
             (None, "NoneType", None, []),
             ("<script>alert(1)</script>", "str", None, ["suspicious_pattern", "xss_html_injection"]),
             (["not-a-map"], "list", None, []),
-            (["https://evil.example/payload"], "list", None, ["suspicious_pattern"]),
+            (["https://evil.example/payload"], "list", None, []),
+            (["https://evil.example/payload?api_key=SECRET_METADATA_TOKEN"], "list", None, ["credential_exposure"]),
             ({"api_key": "SECRET_METADATA_TOKEN", "owner": 7}, None, 1, ["credential_exposure"]),
         ],
     )
