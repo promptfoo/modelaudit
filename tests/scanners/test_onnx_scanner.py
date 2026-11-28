@@ -58,6 +58,12 @@ from tests.helpers.file_creators import write_binary_fixture as _write_onnx_payl
 _ONNX_SCANNER_GLOBALS = vars(onnx_scanner_module)
 
 
+@pytest.fixture(autouse=True)
+def enable_onnx_weight_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the graph and coverage corpus with the optional statistical checks enabled."""
+    monkeypatch.setattr(OnnxScanner, "default_check_weight_distribution", True)
+
+
 @contextmanager
 def _profile_calls(callback: Callable[[FrameType, str, Any], None]) -> Iterator[None]:
     previous = sys.getprofile()

@@ -2369,6 +2369,7 @@ def _build_user_scan_overrides(
         user_overrides["selective_download"] = False
         user_overrides["strict_license"] = True
         user_overrides["strict_tensor_storage"] = True
+        user_overrides["check_onnx_weights"] = True
         user_overrides["use_cache"] = False
         user_overrides["use_hf_whitelist"] = False
     if verbose:
@@ -2528,6 +2529,8 @@ def _scanner_policy_overrides(runtime: _ScanRuntimeConfig) -> dict[str, Any]:
         overrides[SCANNER_SELECTION_CONFIG_KEY] = runtime.scanner_selection
     if runtime.config.get("strict_tensor_storage"):
         overrides["strict_tensor_storage"] = True
+    if runtime.config.get("check_onnx_weights"):
+        overrides["check_onnx_weights"] = True
     return overrides
 
 
@@ -4427,7 +4430,7 @@ def delegate_info() -> None:
     is_flag=True,
     help=(
         "Imply --no-whitelist and --no-cache, scan all file types, and require conclusive "
-        "tensor storage discovery and strict license validation"
+        "tensor storage discovery, ONNX weight statistics and strict license validation"
     ),
 )
 @click.option(

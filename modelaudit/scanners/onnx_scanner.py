@@ -18318,6 +18318,7 @@ class OnnxScanner(BaseScanner):
     description = "Scans ONNX models for custom operators and integrity issues"
     supported_extensions: ClassVar[list[str]] = [".onnx"]
     default_max_file_read_size: ClassVar[int] = 0
+    default_check_weight_distribution: ClassVar[bool] = False
 
     @classmethod
     def can_handle(cls, path: str) -> bool:
@@ -18513,6 +18514,7 @@ class OnnxScanner(BaseScanner):
         model_data: bytes | None = None
         check_jit = self._get_bool_config("check_jit_script", True)
         check_net = self._get_bool_config("check_network_comm", True)
+        check_weights = self._get_bool_config("check_onnx_weights", self.default_check_weight_distribution)
         raw_detectors_enabled = check_jit or check_net
         if not check_jit or not check_net:
             disabled_checks = result.metadata.setdefault("disabled_checks", [])
@@ -18569,9 +18571,12 @@ class OnnxScanner(BaseScanner):
                 )
                 result.metadata["onnx_structure_parse"] = file_backed_parse_state.metadata()
             else:
-                model, raw_control_admission = _load_onnx_model_with_control_admission(
-                    model_data, onnx=onnx, interrupt_check=self.check_interrupted
-                )
+                if check_weights:
+                    model, raw_control_admission = _load_onnx_model_with_control_admission(
+                        model_data, onnx=onnx, interrupt_check=self.check_interrupted
+                    )
+                else:
+                    model = onnx.load_model_from_string(model_data)
                 result.metadata["onnx_structure_parse"] = {"parse_mode": "in_memory_model_proto"}
                 in_memory_unknown_field_bytes_discarded = _discard_onnx_unknown_field_bytes(model)
             # Check for interrupts after loading completes.
@@ -18953,7 +18958,12 @@ class OnnxScanner(BaseScanner):
         self._check_tensor_sizes(model, path, result)
         if _onnx_format_integrity_validated(result):
             result.metadata[VALIDATED_FORMAT_METADATA_KEY] = self.name
-        if model_data is None:
+        if not check_weights:
+            result.metadata["onnx_weight_distribution_semantics"] = {
+                "analysis_state": "skipped",
+                "analyzed_initializers": 0,
+            }
+        elif model_data is None:
             self._mark_weight_distribution_incomplete(
                 result,
                 path,

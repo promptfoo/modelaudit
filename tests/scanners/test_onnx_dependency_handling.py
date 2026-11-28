@@ -66,3 +66,23 @@ def test_tentative_protobuf_candidate_without_onnx_dependency_is_inconclusive(tm
     assert "onnx_tentative_candidate_analysis_unavailable" in result.metadata["scan_outcome_reasons"]
     assert any(issue.severity == IssueSeverity.INFO for issue in result.issues)
     assert result.metadata["tentative_protobuf_candidate_unanalyzed"] == "onnx_dependency_unavailable"
+
+
+def test_weight_statistics_are_optional_in_normal_scans(tmp_path: Path) -> None:
+    import pytest
+
+    pytest.importorskip("onnx")
+    from modelaudit.core import scan_model_directory_or_file
+    from tests.scanners.test_onnx_scanner import create_onnx_model, create_training_info_weight_model
+
+    path = str(create_training_info_weight_model(tmp_path))
+    result = scan_model_directory_or_file(path, cache_enabled=False)
+    assert result.success
+    assert result.file_metadata[path]["onnx_weight_distribution_semantics"]["analysis_state"] == "skipped"
+
+    required = scan_model_directory_or_file(path, cache_enabled=False, check_onnx_weights=True)
+    assert not required.success
+    assert "onnx_weight_distribution_analysis_incomplete" in required.file_metadata[path]["scan_outcome_reasons"]
+
+    custom = create_onnx_model(tmp_path, custom=True)
+    assert any("custom operator" in issue.message.lower() for issue in OnnxScanner().scan(str(custom)).issues)
