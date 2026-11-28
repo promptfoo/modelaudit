@@ -6698,6 +6698,9 @@ def _with_unanalyzed_call_graph_notices(
                     "import_reference": reference.import_reference,
                     "reason": reference.reason,
                     "analysis_incomplete": True,
+                    "complete_before_source_check": (
+                        report.status == ScanStatus.COMPLETE and not report.metadata.get("analysis_incomplete")
+                    ),
                 },
             )
             for reference in uncovered_references

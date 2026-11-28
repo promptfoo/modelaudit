@@ -231,16 +231,15 @@ Common scan options:
 ```
 
 A PyTorch checkpoint stores loading instructions in `data.pkl` and tensor values in separate ZIP members.
-When ModelAudit verifies that the instructions use an ambiguous member only as raw tensor values, it can
-finish the default scan without ruling out a separate pickle hidden in those bytes. Look for
-`hidden_pickle_coverage: inconclusive` and the affected members under **Hidden Pickle Coverage**.
-These results are not cached. Use `--strict` to count this gap as an incomplete scan.
+ModelAudit checks the loading instructions in both modes. For supported FP16, FP32 and legacy
+TorchScript layouts, it can verify which members the loader uses only as numbers. The
+**PyTorch Tensor Storage** check reports the count. A default scan skips the search for a
+separately readable pickle in those members. Use `--strict` to include that search.
 
-This distinction applies only to recognized protocol-2 float tensor layouts after a full member read
-(up to 16 MiB per ambiguous member and 64 MiB per archive). Unknown layouts, read failures and
-unknown payload boundaries still block completion. Loading instructions and confirmed
-threats are checked in either mode. The additional search inside raw weights can find concrete
-payloads, but cannot establish that a separately unpickled tensor is harmless. A completed scan can still report warnings and exit nonzero.
+Unverified members are probed in both modes. An unresolved probe marks coverage incomplete
+and lists the affected members under **Pickle Discovery**. A completed scan can still report
+security findings and exit nonzero. Update `modelaudit-picklescan` alongside ModelAudit to
+resolve missing-source notices against verified TorchScript declarations in the archive.
 
 Reports retain raw source identifiers and credential-bearing evidence. Consumers of `file_metadata`
 should use the emitted keys; previously masked source keys are no longer lookup aliases.

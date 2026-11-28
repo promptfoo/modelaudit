@@ -313,7 +313,7 @@ class _ValidatedPytorchStorageDataPklMembers:
     persistent_id_downgrade_keys_by_data_pkl: dict[str, set[str]]
     additional_pid_keys_by_data_pkl: dict[str, set[str]]
     storage_member_sizes_by_data_pkl: dict[str, dict[str, int]]
-    tensor_only: bool = False
+    tensor_only_members: frozenset[str] = frozenset()
 
 
 class _NumericPickleProofReader(io.BytesIO):
@@ -1700,20 +1700,30 @@ class PyTorchZipScanner(BaseScanner):
             validated_pytorch_storage_data_pkl_members.storage_probe_keys_by_data_pkl
         )
 
-        # Second pass: always sniff unselected members. A benign data.pkl must not
-        # hide an extensionless pickle payload or one placed under data/<n>.
-        # Aggregate probe failures into a single summary check so an
-        # adversarial archive with many unreadable members does not flood the
-        # checks list with one INFO finding apiece.
+        # Only an exact proof of how the loader consumes these bytes can exempt
+        # them from standalone pickle discovery. All other entries get probed.
+        tensor_members = validated_pytorch_storage_data_pkl_members.tensor_only_members
+        strict = self.config.get("strict_tensor_storage")
+        if tensor_members:
+            result.add_check(
+                name="PyTorch Tensor Storage",
+                passed=True,
+                message=f"Verified {len(tensor_members)} storage members are loaded as numeric tensors",
+                location=self.current_file_path,
+                details={
+                    "verified_members": len(tensor_members),
+                    "standalone_pickle_search": "enabled" if strict else "strict_only",
+                },
+            )
         probe_failures: list[dict[str, Any]] = []
-        storage_diagnostics: list[dict[str, Any]] = []
         storage_recovery_bytes_remaining = [_STORAGE_RECOVERY_MAX_ARCHIVE_BYTES]
         padding_probe_bytes_remaining = [_PICKLE_DISCOVERY_PADDING_PROBE_BUDGET_BYTES]
         nul_padding_verify_bytes_remaining = [_PICKLE_DISCOVERY_NUL_PADDING_VERIFY_BUDGET_BYTES]
         deferred_padding_probe_entries: list[zipfile.ZipInfo] = []
 
         def record_probe_failure(entry: zipfile.ZipInfo, exc: Exception) -> None:
-            failure = {
+            failure: dict[str, Any] = {
+                "member_bytes": entry.file_size,
                 "zip_entry": entry.filename,
                 "exception": str(exc),
                 "exception_type": "ValueError" if isinstance(exc, _StorageProbeLimit) else type(exc).__name__,
@@ -1725,17 +1735,23 @@ class PyTorchZipScanner(BaseScanner):
                 except Exception as read_exc:
                     failure.update(exception=str(read_exc), exception_type=type(read_exc).__name__)
                 else:
-                    if reason is None and not validated_pytorch_storage_data_pkl_members.tensor_only:
-                        reason = "unverified_tensor_usage"
-                    if reason is None and not self.config.get("strict_tensor_storage"):
-                        storage_diagnostics.append({**failure, "bytes_read": entry.file_size})
-                        return
-                    failure["storage_recovery"] = reason or "strict_hidden_pickle_discovery"
+                    failure["storage_recovery"] = reason or (
+                        "strict_hidden_pickle_discovery"
+                        if entry.filename in tensor_members
+                        else "unverified_tensor_usage"
+                    )
+                    if entry.filename not in tensor_members:
+                        failure["tensor_use"] = (
+                            "The storage size matches, but the archive and its loading instructions "
+                            "could not be verified to use this member only as numeric data."
+                        )
             probe_failures.append(failure)
 
         for entry in safe_entries:
             name = self._get_zip_member_name(entry)
             if id(entry) in entries_by_id or entry.is_dir():
+                continue
+            if not strict and name in tensor_members:
                 continue
             self._check_timeout()
             try:
@@ -1786,25 +1802,6 @@ class PyTorchZipScanner(BaseScanner):
             except Exception as exc:
                 logger.debug("Unable to inspect ZIP member %s as a pickle: %s", entry.filename, exc)
                 record_probe_failure(entry, exc)
-
-        if storage_diagnostics:
-            result.metadata["hidden_pickle_coverage"] = "inconclusive"
-            result.add_check(
-                name="Hidden Pickle Coverage",
-                passed=False,
-                message=(
-                    f"PyTorch uses {len(storage_diagnostics)} ambiguous members as raw tensor values. "
-                    "A separate pickle hidden in those bytes could not be ruled out. "
-                    "Use --strict to count this gap as incomplete."
-                ),
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
-                details={
-                    "entries": storage_diagnostics,
-                    "scope": "pytorch_tensor_storage",
-                    "hidden_pickle_coverage": "inconclusive",
-                },
-            )
 
         if probe_failures:
             result.metadata["hidden_pickle_coverage"] = "inconclusive"
@@ -7955,6 +7952,7 @@ class PyTorchZipScanner(BaseScanner):
                     "Deserializing the control pickle separately uses Python import resolution."
                 )
         sub_result.issues = [issue for issue in sub_result.issues if not bound(issue)]
+        self._resolve_declared_source_notices(sub_result, source_name)
         actionable = sub_result._private_metadata.get(ACTIONABLE_FAILED_CHECKS_METADATA_KEY, [])
         if (
             graph_references
@@ -7981,6 +7979,48 @@ class PyTorchZipScanner(BaseScanner):
             and sub_result.metadata.get("pickle_verdict") == "suspicious"
         ):
             sub_result.metadata["pickle_verdict"] = "clean"
+
+    @staticmethod
+    def _resolve_declared_source_notices(result: ScanResult, source_name: str) -> None:
+        """Resolve only missing source accounted for by the complete native loader proof."""
+        from ..models import _details_have_incomplete_coverage
+
+        if (
+            result.metadata.get("pickle_report_status") != "inconclusive"
+            or result.metadata.get("scan_outcome_reasons") != ["pickle_analysis_incomplete"]
+            or result.metadata.get("operational_error")
+            or result.metadata.get("scanner_reported_failure")
+            or result.has_errors
+        ):
+            return
+
+        def resolved(record: Check | Issue) -> bool:
+            details = record.details
+            return (
+                details.get("notice_code") == "call_graph_source_unavailable"
+                and details.get("reason") == "source_unavailable"
+                and details.get("complete_before_source_check") is True
+                and details.get("import_reference") in {"__torch__.Module", "torch._utils._rebuild_tensor_v2"}
+            )
+
+        notices = [check for check in result.checks if resolved(check)]
+        if not notices or any(
+            _details_have_incomplete_coverage(record.details) and not resolved(record)
+            for record in chain[Check | Issue](result.checks, result.issues)
+        ):
+            return
+        result.issues = [issue for issue in result.issues if not resolved(issue)]
+        for check in notices:
+            reference = check.details["import_reference"]
+            check.status = CheckStatus.PASSED
+            check.name = "TorchScript Source Resolution"
+            check.message = f"Native TorchScript loader resolves {reference}"
+            check.why = "Verified the generated declaration and all tensor slots in the archive."
+            check.details = {"import_reference": reference, "torchscript_declaration": source_name}
+        for key in ("analysis_incomplete", "scan_outcome", "scan_outcome_reasons"):
+            result.metadata.pop(key, None)
+        result.metadata["pickle_report_status"] = "complete"
+        result.success = True
 
     def _scan_pickle_files(
         self,
@@ -8602,6 +8642,29 @@ class PyTorchZipScanner(BaseScanner):
             for storage_key in storage_keys
         }
 
+    def _tensor_archive_records_match(self, archive: zipfile.ZipFile, entries: list[zipfile.ZipInfo]) -> bool:
+        if not entries or entries[0].header_offset != 0:
+            return False
+        for entry in entries:
+            self._check_timeout()
+            if (
+                entry.orig_filename != entry.filename
+                or not entry.filename.isascii()
+                or len(entry.filename) > 511
+                # Larger PyTorch shards store the local offset in a ZIP64 field.
+                or (entry.extra and entry.extra != struct.pack("<HHQ", 1, 8, entry.header_offset))
+                or not self._is_canonical_pytorch_zip_member_name(entry.filename)
+                or stat.S_ISLNK(entry.external_attr >> 16)
+                or not self._zip_payload_bounds_match(archive, entry)
+            ):
+                return False
+            try:
+                with archive.open(entry):
+                    pass  # Check the local filename and flags without reading the weights.
+            except (OSError, RuntimeError, ValueError, zipfile.BadZipFile):
+                return False
+        return True
+
     def _validated_pytorch_storage_data_pkl_members_from_data_pickle(
         self,
         zip_file: zipfile.ZipFile,
@@ -8629,7 +8692,7 @@ class PyTorchZipScanner(BaseScanner):
             else None
         )
         storage_member_sizes_by_data_pkl: dict[str, dict[str, int]] = {}
-        tensor_only = False
+        tensor_only_members: set[str] = set()
         storage_reference_bytes_read = 0
         storage_reference_opcodes_remaining = [_PYTORCH_STORAGE_TRUST_MAX_OPCODES]
         for data_pkl_member, data_pkl_entries in entries_by_name.items():
@@ -8786,6 +8849,8 @@ class PyTorchZipScanner(BaseScanner):
                 if (
                     exact_trusted_storage_keys == existing_storage_keys
                     and self.pickle_scanner is not None
+                    and len(pickle_data) == data_pkl_entry.file_size
+                    and binascii.crc32(pickle_data) == data_pkl_entry.CRC
                     and prefix.count("/") == 1
                     and len(entries_by_name) == len(zip_file.infolist())
                     and entries_by_name.keys() <= controls | {data_prefix + key for key in existing_storage_keys}
@@ -8793,14 +8858,35 @@ class PyTorchZipScanner(BaseScanner):
                         entry.compress_type == zipfile.ZIP_STORED and entry.compress_size == entry.file_size
                         for entry in safe_entries
                     )
-                    and self._zip_payload_bounds_match(zip_file, data_pkl_entry)
+                    and self._tensor_archive_records_match(zip_file, safe_entries)
                 ) and uses_only_raw_tensors(
                     pickle_data, storage_member_sizes_by_data_pkl[data_pkl_member], self._check_timeout
                 ):
-                    tensor_only = True
+                    tensor_only_members.update(data_prefix + key for key in exact_trusted_storage_keys)
+
+            # Legacy TorchScript has a different storage ID and an archive-local
+            # module. Its existing declaration proof validates every tensor slot.
+            prove = getattr(_picklescan_api, "_declared_torchscript_global_positions", None)
+            if (
+                self.pickle_scanner is not None
+                and prove is not None
+                and prefix.count("/") == 1
+                and prefix + "code/__torch__.py" in entries_by_name
+                and len(entries_by_name) == len(zip_file.infolist())
+                and referenced_keys == existing_storage_keys
+            ):
+                try:
+                    positions = self._legacy_torchscript_global_positions(
+                        zip_file, data_pkl_entry, prefix + "code/__torch__.py", pickle_data, prove
+                    )
+                except Exception as exc:
+                    logger.debug("Could not verify TorchScript tensor storage: %s", exc)
+                else:
+                    if positions:
+                        tensor_only_members.update(data_prefix + key for key in referenced_keys)
 
         return _ValidatedPytorchStorageDataPklMembers(
-            tensor_only=tensor_only,
+            tensor_only_members=frozenset(tensor_only_members),
             storage_keys_by_data_pkl=trusted_members,
             storage_probe_keys_by_data_pkl=storage_probe_members,
             persistent_id_downgrade_keys_by_data_pkl=persistent_id_downgrade_members,
