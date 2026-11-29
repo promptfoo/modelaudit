@@ -115,6 +115,7 @@ def test_docker_runtime_images_upgrade_vulnerable_debian_packages(dockerfile: st
         "libsmartcols1",
         "libsqlite3-0",
         "libuuid1",
+        "libzstd1",
         "login",
         "mount",
         "perl-base",
