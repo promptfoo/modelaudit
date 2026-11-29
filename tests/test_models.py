@@ -754,7 +754,7 @@ class TestModelAuditResultModel:
         ],
     )
     @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
-    def test_readme_citation_and_command_keep_both_url_occurrences(
+    def test_readme_preserves_command_url_and_only_credentialed_citations(
         self, tmp_path: Path, query1: str, query2: str, reported: IssueSeverity, sarif_level: str, newline: str
     ) -> None:
         from modelaudit.core import scan_file, scan_model_directory_or_file
@@ -769,7 +769,10 @@ class TestModelAuditResultModel:
         payload = content.replace("\n", newline).encode("utf-8")
         readme.write_bytes(payload)
         url_bytes = url.encode("ascii")
-        expected_positions = [payload.index(url_bytes), payload.rindex(url_bytes)]
+        command_position = payload.rindex(url_bytes)
+        expected_positions = [payload.index(url_bytes), command_position] if query1 else [command_position]
+        detector_severities = ["INFO", "MEDIUM"] if query1 else ["MEDIUM"]
+        count = len(expected_positions)
 
         direct = scan_file(str(readme), config={"cache_enabled": False})
         aggregate = scan_model_directory_or_file(str(readme), cache_enabled=False)
@@ -778,15 +781,15 @@ class TestModelAuditResultModel:
         for issues in (direct.issues, aggregate.issues, restored.issues):
             occurrences = [i for i in issues if i.details.get("url") == url]
             assert [i.details["position"] for i in occurrences] == expected_positions
-            assert [i.severity for i in occurrences] == [reported, reported]
-            assert [i.details["severity"] for i in occurrences] == ["INFO", "MEDIUM"]
-            assert len({i.details["evidence_fingerprint"] for i in occurrences}) == 2
+            assert [i.severity for i in occurrences] == [reported] * count
+            assert [i.details["severity"] for i in occurrences] == detector_severities
+            assert len({i.details["evidence_fingerprint"] for i in occurrences}) == count
 
         sarif = json.loads(format_sarif_output(restored, [str(readme)]))
         rows = [row for row in sarif["runs"][0]["results"] if row["properties"].get("url") == url]
         assert [row["properties"]["position"] for row in rows] == expected_positions
-        assert [row["level"] for row in rows] == [sarif_level, sarif_level]
-        assert len({row["partialFingerprints"]["primaryLocationLineHash"] for row in rows}) == 2
+        assert [row["level"] for row in rows] == [sarif_level] * count
+        assert len({row["partialFingerprints"]["primaryLocationLineHash"] for row in rows}) == count
 
     def test_readme_advisories_without_network_fingerprints_use_offsets(self) -> None:
         from modelaudit.integrations.sarif_formatter import format_sarif_output
