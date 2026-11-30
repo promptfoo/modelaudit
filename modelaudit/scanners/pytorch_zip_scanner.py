@@ -8645,6 +8645,17 @@ class PyTorchZipScanner(BaseScanner):
     def _tensor_archive_records_match(self, archive: zipfile.ZipFile, entries: list[zipfile.ZipInfo]) -> bool:
         if not entries or entries[0].header_offset != 0:
             return False
+        # Admit only known loader settings. An unfamiliar version or alignment
+        # invalidates the numeric-storage exemption, not the discovery pass.
+        prefix = entries[0].filename.split("/", 1)[0] + "/"
+        if prefix + "version" not in archive.NameToInfo:
+            return False
+        settings = {
+            "version": {b"3\n"},
+            "byteorder": {b"little", b"big"},
+            ".format_version": {b"1"},
+            ".storage_alignment": {b"64"},
+        }
         for entry in entries:
             self._check_timeout()
             if (
@@ -8659,8 +8670,12 @@ class PyTorchZipScanner(BaseScanner):
             ):
                 return False
             try:
-                with archive.open(entry):
-                    pass  # Check the local filename and flags without reading the weights.
+                with archive.open(entry) as stream:
+                    name = entry.filename.removeprefix(prefix)
+                    if name in settings and (entry.file_size > 6 or stream.read(7) not in settings[name]):
+                        return False
+                    if name == ".data/serialization_id" and (entry.file_size != 40 or not stream.read(41).isdigit()):
+                        return False
             except (OSError, RuntimeError, ValueError, zipfile.BadZipFile):
                 return False
         return True

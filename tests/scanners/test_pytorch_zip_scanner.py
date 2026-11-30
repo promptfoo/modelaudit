@@ -2308,6 +2308,21 @@ def test_verified_tensor_discovery_is_strict_only(tmp_path: Path, strict: bool, 
         assert "hidden_pickle_coverage" not in result.metadata
 
 
+@pytest.mark.parametrize("control", ["version", "byteorder", ".storage_alignment", ".format_version"])
+def test_unknown_loader_setting_keeps_storage_discovery(tmp_path: Path, control: str) -> None:
+    path = tmp_path / "unrecognized.pt"
+    storage = _malicious_proto0_system_payload()
+    storage += b" " * (-len(storage) % 4)
+    members = {"data.pkl": _tensor_checkpoint_metadata(storage), "data/0": storage, "version": b"3\n"}
+    members[control] = b"0"
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, data in members.items():
+            archive.writestr("archive/" + name, data)
+    result = PyTorchZipScanner().scan(str(path))
+    assert all(check.name != "PyTorch Tensor Storage" for check in result.checks)
+    assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+
+
 @pytest.mark.parametrize("stack_global", [False, True], ids=["global", "stack-global"])
 def test_ambiguous_storage_finds_complete_callable_beyond_prefix(tmp_path: Path, stack_global: bool) -> None:
     path = tmp_path / "late.pt"
