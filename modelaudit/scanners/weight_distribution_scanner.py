@@ -93,7 +93,6 @@ class WeightDistributionScanner(BaseScanner):
         ".keras",
         ".hdf5",
         ".pb",
-        ".onnx",
         # Note: .safetensors removed - handled exclusively by SafeTensorsScanner
     ]
 
@@ -175,11 +174,6 @@ class WeightDistributionScanner(BaseScanner):
                 get_protobuf_classes()
             except ImportError:
                 return False
-        if ext == ".onnx":
-            try:
-                import onnx  # noqa: F401
-            except ImportError:
-                return False
         return True
 
     def scan(self, path: str) -> ScanResult:
@@ -202,7 +196,6 @@ class WeightDistributionScanner(BaseScanner):
         self.extraction_incomplete_reasons = []
         self.extraction_incomplete_details = {}
         self.retained_tensor_bytes = 0
-        onnx_plan: Any | None = None
 
         try:
             # Extract weights based on file format
@@ -217,10 +210,6 @@ class WeightDistributionScanner(BaseScanner):
                     weights_info = self._extract_keras_weights(path)
                 elif ext == ".pb":
                     weights_info = self._extract_tensorflow_weights(path)
-                elif ext == ".onnx":
-                    onnx_plan = self._extract_semantic_onnx_weight_plan(path)
-                    weights_info = {spec.analysis_id: spec.weights for spec in onnx_plan.specs}
-                    result.metadata["onnx_weight_distribution_semantics"] = onnx_plan.metadata
                 elif ext == ".safetensors":
                     weights_info = self._extract_safetensors_weights(path)
                 else:
@@ -232,23 +221,6 @@ class WeightDistributionScanner(BaseScanner):
                         location=path,
                         details={"extension": ext},
                         rule_code="S801",
-                    )
-                    result.finish(success=False)
-                    return result
-
-            if onnx_plan is not None and any(spec.matrix_analysis for spec in onnx_plan.specs):
-                try:
-                    from scipy import stats as _stats  # noqa: F401
-                except Exception as exc:
-                    self._record_extraction_incomplete(
-                        "missing_weight_distribution_dependency",
-                        dependency="scipy",
-                        exception_type=type(exc).__name__,
-                    )
-                    self._mark_analysis_incomplete(
-                        result,
-                        path,
-                        message=f"Weight distribution analysis dependency unavailable: {exc!s}",
                     )
                     result.finish(success=False)
                     return result
@@ -287,18 +259,9 @@ class WeightDistributionScanner(BaseScanner):
                 return result
 
             # Analyze the weights
-            analyzed_onnx: list[tuple[dict[str, Any], Any]] | None = None
-            if onnx_plan is not None:
-                analyzed_onnx = self._analyze_onnx_weight_specs(onnx_plan.specs)
-                anomalies = [anomaly for anomaly, _spec in analyzed_onnx]
-            else:
-                anomalies = self._analyze_weight_distributions(weights_info)
-
-            # Add issues for any anomalies found
-            for anomaly_index, anomaly in enumerate(anomalies):
+            anomalies = self._analyze_weight_distributions(weights_info)
+            for anomaly in anomalies:
                 details = dict(anomaly["details"])
-                if analyzed_onnx is not None:
-                    details.update(analyzed_onnx[anomaly_index][1].context)
                 result.add_check(
                     name="Weight Distribution Anomaly Detection",
                     passed=False,
@@ -311,7 +274,7 @@ class WeightDistributionScanner(BaseScanner):
                 )
 
             # Add metadata
-            result.metadata["layers_analyzed"] = len(onnx_plan.specs) if onnx_plan is not None else len(weights_info)
+            result.metadata["layers_analyzed"] = len(weights_info)
             result.metadata["anomalies_found"] = len(anomalies)
 
             result.bytes_scanned = file_size
@@ -1471,271 +1434,6 @@ class WeightDistributionScanner(BaseScanner):
 
         return weights_info
 
-    @staticmethod
-    def _onnx_inline_storage_nbytes(onnx: Any, initializer: Any) -> int:
-        raw_data = getattr(initializer, "raw_data", b"")
-        raw_bytes = len(raw_data)
-        data_type = getattr(initializer, "data_type", None)
-        tensor_proto = getattr(onnx, "TensorProto", None)
-
-        packed_multiplier = 1
-        for dtype_name in ("FLOAT4E2M1", "INT4", "UINT4"):
-            if tensor_proto is not None and data_type == getattr(tensor_proto, dtype_name, None):
-                packed_multiplier = 2
-                break
-        for dtype_name in ("INT2", "UINT2"):
-            if tensor_proto is not None and data_type == getattr(tensor_proto, dtype_name, None):
-                packed_multiplier = 4
-                break
-
-        typed_bytes = 0
-        for field_name, itemsize in (
-            ("float_data", 4),
-            ("int32_data", 4),
-            ("int64_data", 8),
-            ("double_data", 8),
-            ("uint64_data", 8),
-        ):
-            typed_bytes += len(getattr(initializer, field_name, ())) * itemsize
-        typed_bytes += sum(len(value) for value in getattr(initializer, "string_data", ()))
-        return raw_bytes * packed_multiplier + typed_bytes
-
-    def _extract_semantic_onnx_weight_plan(self, path: str) -> Any:
-        """Build the same bounded semantic ONNX plan used by ``OnnxScanner``."""
-        try:
-            import numpy as np
-            import onnx
-
-            from modelaudit.scanners.onnx_scanner import (
-                _build_onnx_weight_analysis_plan,
-                _load_onnx_model_with_control_admission,
-                _OnnxWeightAnalysisPlan,
-            )
-        except ImportError as exc:
-            raise RuntimeError("ONNX semantic weight analysis dependencies are unavailable") from exc
-
-        max_total_bytes = self._max_total_tensor_bytes()
-        model_size = os.path.getsize(path)
-        if max_total_bytes is not None and model_size > max_total_bytes:
-            self._record_extraction_incomplete(
-                "onnx_model_size_limit",
-                failed_tensors=[path],
-                oversized_tensors=1,
-                tensor_nbytes=model_size,
-                max_total_tensor_bytes=max_total_bytes,
-            )
-            plan = _OnnxWeightAnalysisPlan()
-            plan.record_coverage_gap("onnx_model_size_limit")
-            plan.metadata = {
-                "eligible_initializer_count": 0,
-                "analyzed_layer_count": 0,
-                "eligible": [],
-                "eligible_metadata_truncated": False,
-                "exclusion_counts": {},
-                "exclusion_samples": [],
-                "exclusion_metadata_truncated": False,
-                "coverage_gaps": dict(plan.coverage_gaps),
-            }
-            return plan
-
-        try:
-            raw_control_admission = None
-            selected_format = (
-                onnx.serialization.registry.get_format_from_file_extension(os.path.splitext(path)[1]) or "protobuf"
-            )
-            # The stat-sized input passed the configured limit above. Bound
-            # this read to that admitted size, not the whole configured budget.
-            snapshot_limit = model_size
-            self.check_interrupted()
-            with open(path, "rb") as handle:
-                model_data = handle.read(snapshot_limit + 1)
-            if len(model_data) > snapshot_limit:
-                raise ValueError("ONNX source exceeds the admitted snapshot byte limit")
-            if selected_format == "protobuf":
-                # Bind preflight and loading to one immutable read, including
-                # private binary calls with .pb or unregistered extensions.
-                model, raw_control_admission = _load_onnx_model_with_control_admission(
-                    model_data, onnx=onnx, interrupt_check=self.check_interrupted
-                )
-            else:
-                # Preserve ONNX's public format selection for private nonbinary
-                # callers. Raw tensor controls and attribute-string proofs lack
-                # binary-wire admission and remain explicitly inconclusive.
-                # Potential training targets also cannot supply constant proofs.
-                model = onnx.load_model_from_string(model_data, format=selected_format)
-            del model_data
-
-            def pre_materialization_check(initializer: Any, name: str, estimated_bytes: int) -> bool:
-                inline_storage_nbytes = self._onnx_inline_storage_nbytes(onnx, initializer)
-                if not self._tensor_fits_budget(
-                    "onnx_initializer_storage_size_limit",
-                    name,
-                    tensor_nbytes=inline_storage_nbytes,
-                ):
-                    return False
-                return self._tensor_fits_budget(
-                    "onnx_initializer_size_limit",
-                    name,
-                    tensor_nbytes=estimated_bytes,
-                )
-
-            plan = _build_onnx_weight_analysis_plan(
-                model,
-                onnx=onnx,
-                np=np,
-                max_array_size=None,
-                raw_control_admission=raw_control_admission,
-                pre_materialization_check=pre_materialization_check,
-                pre_view_check=lambda name, nbytes: self._tensor_fits_budget(
-                    "onnx_initializer_size_limit", name, tensor_nbytes=nbytes
-                ),
-                retain_array_check=lambda name, nbytes: self._tensor_fits_budget(
-                    "onnx_initializer_size_limit",
-                    name,
-                    tensor_nbytes=nbytes,
-                    retain=True,
-                ),
-            )
-        except Exception as exc:
-            logger.warning("Failed to build semantic ONNX weight plan for %s (%s)", path, type(exc).__name__)
-            raise RuntimeError(f"Failed to extract ONNX weights from {path}") from exc
-
-        if plan.oversized_initializers_skipped:
-            self._record_extraction_incomplete(
-                "onnx_initializer_size_limit",
-                oversized_initializers_skipped=plan.oversized_initializers_skipped,
-            )
-        if plan.external_initializers_skipped:
-            self._record_extraction_incomplete(
-                "onnx_external_initializer_skipped",
-                external_reference_tensors=plan.external_initializers_skipped,
-            )
-        if plan.extraction_failures:
-            self._record_extraction_incomplete(
-                "onnx_initializer_read_failed",
-                tensor_read_failures=plan.extraction_failures,
-            )
-        for reason, count in plan.coverage_gaps.items():
-            self._record_extraction_incomplete(
-                f"onnx_{reason}",
-                coverage_gap_count=count,
-                unresolved_lineage_samples=plan.unresolved_lineage_samples,
-            )
-        return plan
-
-    def _extract_onnx_weights(self, path: str) -> dict[str, Any]:
-        """Extract weights from ONNX model files.
-
-        Uses load_external_data=False to avoid failures when external data files
-        are missing (common with HuggingFace downloads or standalone .onnx files).
-        External-data tensors are skipped since their data is not available inline.
-        """
-        try:
-            import onnx
-        except ImportError:
-            return {}
-
-        weights_info: dict[str, Any] = {}
-
-        try:
-            max_total_bytes = self._max_total_tensor_bytes()
-            model_size = os.path.getsize(path)
-            if max_total_bytes is not None and model_size > max_total_bytes:
-                self._record_extraction_incomplete(
-                    "onnx_model_size_limit",
-                    failed_tensors=[path],
-                    oversized_tensors=1,
-                    tensor_nbytes=model_size,
-                    max_total_tensor_bytes=max_total_bytes,
-                )
-                return {}
-
-            # Use load_external_data=False to prevent ValidationError when
-            # external data files (e.g. weights.pb) are missing. This is the
-            # common case for models downloaded from HuggingFace or distributed
-            # as standalone .onnx files without their companion data files.
-            model = onnx.load(path, load_external_data=False)  # type: ignore[possibly-unresolved-reference]
-
-            # Extract 2D+ initializers — these are weight matrices (conv kernels,
-            # linear layers, embeddings). 1D tensors (biases, batch-norm params)
-            # aren't relevant for weight distribution analysis. This approach is
-            # framework-agnostic since ONNX naming conventions vary by exporter.
-            import numpy as np
-
-            for initializer in model.graph.initializer:
-                if len(initializer.dims) < 2:
-                    continue
-
-                initializer_name = str(initializer.name)
-                external_location = getattr(getattr(onnx, "TensorProto", None), "EXTERNAL", 1)
-                if getattr(initializer, "data_location", None) == external_location or (
-                    bool(getattr(initializer, "external_data", ()))
-                    and self._onnx_inline_storage_nbytes(onnx, initializer) == 0
-                ):
-                    self._record_extraction_incomplete(
-                        "onnx_external_initializer_skipped",
-                        failed_tensors=[initializer_name],
-                        external_reference_tensors=1,
-                    )
-                    continue
-
-                # Pre-check estimated byte size before materializing the
-                # full array — avoids memory exhaustion on huge tensors.
-                tensor_dtype: Any | None = None
-                with suppress(Exception):
-                    tensor_dtype = onnx.helper.tensor_dtype_to_np_dtype(initializer.data_type)
-                if tensor_dtype is None:
-                    _onnx_mapping = getattr(onnx, "mapping", None)
-                    with suppress(Exception):
-                        if _onnx_mapping is not None and hasattr(_onnx_mapping, "TENSOR_TYPE_TO_NP_TYPE"):
-                            tensor_dtype = _onnx_mapping.TENSOR_TYPE_TO_NP_TYPE[initializer.data_type]
-                with suppress(Exception):
-                    numpy_dtype = np.dtype(tensor_dtype)
-                    if numpy_dtype.hasobject or numpy_dtype.kind in "SU" or numpy_dtype.itemsize <= 0:
-                        tensor_dtype = None
-                inline_storage_nbytes = self._onnx_inline_storage_nbytes(onnx, initializer)
-                if not self._tensor_fits_budget(
-                    "onnx_initializer_storage_size_limit",
-                    initializer_name,
-                    tensor_nbytes=inline_storage_nbytes,
-                ):
-                    continue
-                estimated_size = self._logical_tensor_nbytes(initializer.dims, tensor_dtype)
-                if not self._tensor_fits_budget(
-                    "onnx_initializer_size_limit",
-                    initializer_name,
-                    tensor_nbytes=estimated_size,
-                ):
-                    continue
-
-                try:
-                    arr = onnx.numpy_helper.to_array(initializer)  # type: ignore[possibly-unresolved-reference]
-                except Exception as exc:
-                    logger.warning(
-                        "ONNX weight initializer '%s' could not be read from %s: %s", initializer.name, path, exc
-                    )
-                    self._record_extraction_incomplete(
-                        "onnx_initializer_read_failed",
-                        failed_tensors=[initializer_name],
-                        tensor_read_failures=1,
-                        exception_type=type(exc).__name__,
-                    )
-                    continue
-                if not self._tensor_fits_budget(
-                    "onnx_initializer_size_limit",
-                    initializer_name,
-                    tensor_nbytes=int(arr.nbytes),
-                    retain=True,
-                ):
-                    continue
-                weights_info[initializer_name] = arr
-
-        except Exception as e:
-            logger.warning(f"Failed to extract ONNX weights from {path}: {e}")
-            raise RuntimeError(f"Failed to extract ONNX weights from {path}") from e
-
-        return weights_info
-
     def _extract_safetensors_weights(self, path: str) -> dict[str, Any]:
         """Extract weights from SafeTensors files"""
         try:
@@ -1788,27 +1486,6 @@ class WeightDistributionScanner(BaseScanner):
             anomalies.extend(layer_anomalies)
 
         return anomalies
-
-    def _analyze_onnx_weight_specs(self, specs: list[Any]) -> list[tuple[dict[str, Any], Any]]:
-        """Analyze collision-proof ONNX specs using their semantic output axes."""
-        matrix_weights: dict[int, Any] = {}
-        for spec in specs:
-            if spec.matrix_analysis:
-                matrix_weights.setdefault(spec.initializer_index, spec.weights)
-        architecture_analysis = self._analyze_architecture_properties(matrix_weights)
-        analyzed: list[tuple[dict[str, Any], Any]] = []
-        for spec in specs:
-            layer_name = str(spec.context["initializer"])
-            if spec.matrix_analysis:
-                anomalies = self._analyze_layer_weights(layer_name, spec.weights, architecture_analysis)
-            else:
-                anomalies = self._analyze_tensor_weight_extremes(
-                    layer_name,
-                    spec.weights,
-                    output_axes=spec.output_axes,
-                )
-            analyzed.extend((anomaly, spec) for anomaly in anomalies)
-        return analyzed
 
     def _analyze_architecture_properties(self, weights_info: dict[Any, Any]) -> dict[str, Any]:
         """

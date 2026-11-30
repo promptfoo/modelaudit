@@ -45,7 +45,6 @@ from modelaudit.scanner_results import (
     INCONCLUSIVE_SCAN_OUTCOME,
     OPERATIONAL_ERROR_METADATA_KEY,
     SCAN_OUTCOME_METADATA_KEY,
-    SCAN_OUTCOME_REASONS_METADATA_KEY,
     SUPPRESSED_FAILED_CHECKS_METADATA_KEY,
     VALIDATED_FORMAT_METADATA_KEY,
     Check,
@@ -399,9 +398,6 @@ _COMPRESSED_HEADER_FORMATS = frozenset({"compressed", "gzip", "bzip2", "xz", "lz
 _R_SERIALIZED_EXTENSIONS = frozenset({".rds", ".rda", ".rdata"})
 _XGBOOST_BINARY_EXTENSIONS = frozenset({".bst"})
 _XGBOOST_PICKLE_SPOOF_REASON = "xgboost_binary_pickle_spoof"
-_ALTERNATE_VALIDATED_FORMAT_ALLOWED_INCONCLUSIVE_REASONS = {
-    "onnx": frozenset({"onnx_weight_distribution_analysis_incomplete"}),
-}
 _RECOGNIZED_FORMAT_SCANNER_UNAVAILABLE_REASON = "recognized_format_scanner_unavailable"
 _FORMAT_DETECTION_READ_FAILED_REASON = "format_detection_read_failed"
 _DVC_SCAN_BUDGET_EXHAUSTED_REASON = "dvc_scan_budget_exhausted"
@@ -2447,14 +2443,6 @@ def _preferred_scanner_can_handle(
     return False
 
 
-def _has_only_allowed_alternate_format_inconclusive_reasons(result: ScanResult, validated_format: str) -> bool:
-    allowed_reasons = _ALTERNATE_VALIDATED_FORMAT_ALLOWED_INCONCLUSIVE_REASONS.get(validated_format, frozenset())
-    reasons = result.metadata.get(SCAN_OUTCOME_REASONS_METADATA_KEY)
-    if not isinstance(reasons, list):
-        return bool(result.success)
-    return bool(reasons) and all(isinstance(reason, str) and reason in allowed_reasons for reason in reasons)
-
-
 def _has_private_actionable_scanner_evidence(result: ScanResult) -> bool:
     for metadata_key in (ACTIONABLE_FAILED_CHECKS_METADATA_KEY, SUPPRESSED_FAILED_CHECKS_METADATA_KEY):
         private_checks = result._private_metadata.get(metadata_key)
@@ -2486,7 +2474,7 @@ def _validated_alternate_format_for_mismatch(
         return None
     if validated_format != result.scanner_name:
         return None
-    if validated_format not in _ALTERNATE_VALIDATED_FORMAT_ALLOWED_INCONCLUSIVE_REASONS:
+    if validated_format != "onnx":
         return None
     if header_format not in {validated_format, PROTOBUF_MODEL_CANDIDATE_FORMAT} and magic_format not in {
         validated_format,
@@ -2501,7 +2489,7 @@ def _validated_alternate_format_for_mismatch(
         result.success is False
         or result.metadata.get(SCAN_OUTCOME_METADATA_KEY) == INCONCLUSIVE_SCAN_OUTCOME
         or result.metadata.get("analysis_incomplete") is True
-    ) and not _has_only_allowed_alternate_format_inconclusive_reasons(result, validated_format):
+    ):
         return None
     return validated_format
 

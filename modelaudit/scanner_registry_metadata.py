@@ -155,6 +155,7 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
             "numpy_sensitive": True,
         },
         "onnx": {
+            "version": "1.1",
             "class": "OnnxScanner",
             "description": "Scans ONNX model files",
             "extensions": [".onnx"],
@@ -294,10 +295,9 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
                 ".keras",
                 ".hdf5",
                 ".pb",
-                ".onnx",
             ],
             "priority": 13,
-            "dependencies": ["torch", "h5py", "tensorflow", "onnx", "safetensors"],
+            "dependencies": ["torch", "h5py", "tensorflow", "safetensors"],
             "numpy_sensitive": True,
         },
         "safetensors": {

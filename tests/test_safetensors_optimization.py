@@ -32,4 +32,5 @@ def test_safetensors_uses_dedicated_scanner(tmp_path: Path, extension: str) -> N
 def test_weight_distribution_supported_extensions() -> None:
     extensions = set(WeightDistributionScanner.supported_extensions)
     assert ".safetensors" not in extensions
-    assert {".pt", ".pth", ".h5", ".keras", ".hdf5", ".pb", ".onnx"} <= extensions
+    assert ".onnx" not in extensions
+    assert {".pt", ".pth", ".h5", ".keras", ".hdf5", ".pb"} <= extensions
