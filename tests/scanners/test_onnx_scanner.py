@@ -9,6 +9,7 @@ import time
 import tracemalloc
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from functools import partial
 from inspect import getclosurevars
 from pathlib import Path
 from types import FrameType, SimpleNamespace
@@ -26,7 +27,8 @@ from onnx import TensorProto, helper
 from onnx.onnx_ml_pb2 import StringStringEntryProto
 
 from modelaudit.cache import get_cache_manager, reset_cache_manager
-from modelaudit.core import determine_exit_code, scan_model_directory_or_file
+from modelaudit.core import determine_exit_code
+from modelaudit.core import scan_model_directory_or_file as public_scan
 from modelaudit.detectors.jit_script import JITScriptDetector
 from modelaudit.detectors.network_comm import NetworkCommDetector
 from modelaudit.integrations.sarif_formatter import format_sarif_output
@@ -42,7 +44,6 @@ from modelaudit.scanners.onnx_scanner import (
     ONNX_SCHEMA_INCONCLUSIVE_REASON,
     ONNX_STRUCTURE_INCONCLUSIVE_REASON,
     ONNX_WEIGHT_DISTRIBUTION_INCONCLUSIVE_REASON,
-    OnnxScanner,
     _configured_onnx_weight_array_limit,
     _confirmed_onnx_operator_findings,
     _confirmed_python_operator_findings,
@@ -58,13 +59,14 @@ from tests.helpers.file_creators import write_binary_fixture as _write_onnx_payl
 _ONNX_SCANNER_GLOBALS = vars(onnx_scanner_module)
 
 
-@pytest.fixture(autouse=True)
-def enable_onnx_weight_checks() -> Iterator[None]:
-    """Run the graph and coverage corpus with the optional statistical checks enabled."""
-    # Individual tests undo their NumPy patches before exercising the scanner.
-    with pytest.MonkeyPatch.context() as policy:
-        policy.setattr(OnnxScanner, "default_check_weight_distribution", True)
-        yield
+class OnnxScanner(onnx_scanner_module.OnnxScanner):
+    """Exercise the statistical checks throughout the graph and coverage corpus."""
+
+    def __init__(self, config: dict[str, Any] | None = None) -> None:
+        super().__init__({"check_onnx_weights": True, **(config or {})})
+
+
+scan_model_directory_or_file = partial(public_scan, check_onnx_weights=True)
 
 
 @contextmanager
@@ -41167,7 +41169,7 @@ def test_public_onnx_route_preflights_the_exact_loaded_snapshot(
 
     monkeypatch.setattr(onnx_scanner_module, "_preflight_onnx_raw_controls", preflight)
     monkeypatch.setattr(onnx, "load_model_from_string", load)
-    result = onnx_scanner_module.OnnxScanner().scan(str(path))
+    result = onnx_scanner_module.OnnxScanner({"check_onnx_weights": True}).scan(str(path))
     assert result.success is True
     assert [stage for stage, _data in seen] == ["preflight", "load"]
     assert seen[0][1] is seen[1][1]
@@ -50830,3 +50832,62 @@ class TestOnnxDirectLoopBoundAxes:
         assert any(
             spec.context["initializer"] == "initial" and np.array_equal(spec.weights, slopes[0]) for spec in plan.specs
         )
+
+
+def test_weight_statistics_are_optional_in_normal_scans(tmp_path: Path) -> None:
+    path = str(create_training_info_weight_model(tmp_path))
+    result = public_scan(path, cache_enabled=False)
+    assert result.success
+    assert result.file_metadata[path]["onnx_weight_distribution_semantics"]["analysis_state"] == "skipped"
+
+    required = public_scan(path, cache_enabled=False, check_onnx_weights=True)
+    assert not required.success
+    assert "onnx_weight_distribution_analysis_incomplete" in required.file_metadata[path]["scan_outcome_reasons"]
+
+    custom = create_onnx_model(tmp_path, custom=True)
+    assert any(
+        "custom operator" in issue.message.lower()
+        for issue in onnx_scanner_module.OnnxScanner().scan(str(custom)).issues
+    )
+
+
+@pytest.mark.parametrize("location", ["initializer", "branch", "constant"])
+@pytest.mark.parametrize("raw", [False, True])
+def test_optional_statistics_still_require_exact_payload_sizes(tmp_path: Path, location: str, raw: bool) -> None:
+    from modelaudit.cache.cache_policy import should_cache_scan_result
+
+    if location == "constant":
+        path = create_constant_weight_model(tmp_path, np.ones((1, 1), dtype=np.float32))
+        model = onnx.load(str(path))
+        weight = model.graph.node[0].attribute[0].t
+    else:
+        path = create_onnx_model(tmp_path, tensor_shape=(1, 1), initializer_consumer="MatMul")
+        model = onnx.load(str(path))
+        graph = model.graph
+        if location == "branch":
+            branch = helper.make_graph(
+                [helper.make_node("MatMul", ["input", "W"], ["out"])],
+                "branch",
+                [],
+                [helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 1])],
+                initializer=list(graph.initializer),
+            )
+            graph.ClearField("initializer")
+            graph.input.append(helper.make_tensor_value_info("cond", TensorProto.BOOL, []))
+            graph.node[0].CopyFrom(helper.make_node("If", ["cond"], ["output"], then_branch=branch, else_branch=branch))
+            graph = graph.node[0].attribute[0].g
+        weight = graph.initializer[0]
+
+    for count in (1, 100):
+        weight.ClearField("float_data")
+        weight.ClearField("raw_data")
+        if raw:
+            weight.raw_data = bytes(4 * count)
+        else:
+            weight.float_data.extend([1.0] * count)
+        path.write_bytes(model.SerializeToString())
+        result = onnx_scanner_module.OnnxScanner().scan(str(path))
+        assert result.success == (count == 1)
+        if count != 1:
+            assert ONNX_STRUCTURE_INCONCLUSIVE_REASON in result.metadata["scan_outcome_reasons"]
+            assert not should_cache_scan_result(result.to_dict())

@@ -18320,7 +18320,6 @@ class OnnxScanner(BaseScanner):
     description = "Scans ONNX models for custom operators and integrity issues"
     supported_extensions: ClassVar[list[str]] = [".onnx"]
     default_max_file_read_size: ClassVar[int] = 0
-    default_check_weight_distribution: ClassVar[bool] = False
 
     @classmethod
     def can_handle(cls, path: str) -> bool:
@@ -18516,7 +18515,7 @@ class OnnxScanner(BaseScanner):
         model_data: bytes | None = None
         check_jit = self._get_bool_config("check_jit_script", True)
         check_net = self._get_bool_config("check_network_comm", True)
-        check_weights = self._get_bool_config("check_onnx_weights", self.default_check_weight_distribution)
+        check_weights = self._get_bool_config("check_onnx_weights", False)
         raw_detectors_enabled = check_jit or check_net
         if not check_jit or not check_net:
             disabled_checks = result.metadata.setdefault("disabled_checks", [])
@@ -19693,7 +19692,7 @@ class OnnxScanner(BaseScanner):
         mismatch_samples: list[dict[str, Any]] = []
         failure_count = 0
         failure_samples: list[dict[str, Any]] = []
-        for tensor in model.graph.initializer:
+        for tensor in chain.from_iterable(_iter_model_external_data_tensor_groups(model, self.check_interrupted)):
             # Check for interrupts during tensor size validation
             self.check_interrupted()
             import onnx
