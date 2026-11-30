@@ -9,6 +9,8 @@ from modelaudit.scanner_results import mark_inconclusive_scan_result
 
 from .base import IssueSeverity, ScanResult
 
+_MAX_INTERPOLATED_FIELDS = 64
+
 
 def _resolve_expression(content: Any, expression: str, check_timeout: Callable[[], bool]) -> str:
     """Expand bounded scalar references without running OmegaConf resolvers."""
@@ -22,10 +24,11 @@ def _resolve_expression(content: Any, expression: str, check_timeout: Callable[[
         pieces: list[str] = []
         length = 0
         offset = 0
-        for match in re.finditer(r"\$\{([^{}]+)\}", value):
+        # Other syntax can be literal text or a resolver in OmegaConf.
+        for match in re.finditer(r"\$\{([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)\}", value):
             reference = match[1]
-            if reference in active or ":" in reference:
-                raise ValueError("cyclic or unsupported interpolation")
+            if reference in active:
+                raise ValueError("cyclic interpolation")
             selected = content
             for part in reference.split("."):
                 check_timeout()
@@ -40,21 +43,20 @@ def _resolve_expression(content: Any, expression: str, check_timeout: Callable[[
                 raise ValueError("interpolation does not select a same-document scalar")
             replacement = expand(str(selected), (*active, reference))
             prefix = value[offset : match.start()]
-            if "${" in prefix:
-                raise ValueError("unsupported interpolation syntax")
             length += len(prefix) + len(replacement)
             if length > max_length:
                 raise ValueError("interpolation size limit exceeded")
             pieces.extend((prefix, replacement))
             offset = match.end()
         suffix = value[offset:]
-        if "${" in suffix:
-            raise ValueError("unsupported interpolation syntax")
         if length + len(suffix) > max_length:
             raise ValueError("interpolation size limit exceeded")
-        expanded = "".join((*pieces, suffix))
+        pieces.append(suffix)
+        expanded = "".join(pieces)
+        if expanded == "???":
+            raise ValueError("mandatory interpolation value is missing")
         if "${" in expanded:
-            raise ValueError("expansion produces another interpolation")
+            raise ValueError("unsupported or newly assembled interpolation")
         return expanded
 
     return expand(expression, ())
@@ -93,6 +95,7 @@ def check_fairseq_expressions(
     """Find executable expressions in fairseq's evaluated convolution config."""
     pending = [("", content)]
     visited: set[int] = set()
+    interpolated_fields = 0
     while pending:
         check_timeout()
         prefix, value = pending.pop()
@@ -107,7 +110,13 @@ def check_fairseq_expressions(
                 executable = _is_executable(item)
                 # Keep a known direct finding even if an external resolver cannot be inspected.
                 if not executable and "${" in item:
+                    # Bound repeated expansion of the same large value across the document.
+                    if interpolated_fields > _MAX_INTERPOLATED_FIELDS:
+                        continue
+                    interpolated_fields += 1
                     try:
+                        if interpolated_fields > _MAX_INTERPOLATED_FIELDS:
+                            raise ValueError("document interpolation limit exceeded")
                         expression = _resolve_expression(content, item, check_timeout)
                     except ValueError as error:
                         reason = "fairseq_config_interpolation_incomplete"

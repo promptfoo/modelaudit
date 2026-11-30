@@ -601,14 +601,36 @@ def test_scan_cli_fairseq_reference_context(
 
 @pytest.mark.parametrize("filename", ["config.json", "config.yaml", "hyperparams.yaml"])
 @pytest.mark.parametrize(
-    "case", ["missing", "cycle", "resolver", "container", "depth", "expansion", "lookups", "assembled"]
+    "case",
+    [
+        "missing",
+        "mandatory",
+        "assembled-missing",
+        "literal",
+        "cycle",
+        "resolver",
+        "container",
+        "depth",
+        "expansion",
+        "lookups",
+        "assembled",
+    ],
 )
 def test_scan_cli_fairseq_unresolved_references_fail_closed(tmp_path: Path, filename: str, case: str) -> None:
     from modelaudit.cache import get_cache_manager
 
     values: dict[str, Any] = {}
     expression = "${model.value}"
-    if case == "cycle":
+    if case == "mandatory":
+        values["value"] = "???"
+    elif case == "assembled-missing":
+        expression = "${model.value}?"
+        values["value"] = "??"
+    elif case == "literal":
+        # OmegaConf leaves the middle token literal, exposing a call between the quotes.
+        expression = "${model.quote}${model.x' + str(1) + '}${model.quote}"
+        values = {"quote": "'", "x' + str(1) + '": ""}
+    elif case == "cycle":
         values["value"] = expression
     elif case == "resolver":
         expression = "${env:UNREAD_ENVIRONMENT}"
@@ -647,6 +669,26 @@ def test_scan_cli_fairseq_unresolved_references_fail_closed(tmp_path: Path, file
     stats = get_cache_manager(str(cache_dir), enabled=True).get_stats()
     assert stats["cache_hits"] == 0
     assert stats["total_entries"] == 0
+
+
+def test_scan_cli_fairseq_document_limit_preserves_direct_findings(tmp_path: Path) -> None:
+    target = tmp_path / "config.json"
+    target.write_text(
+        json.dumps(
+            {
+                "value": "[(512, 10, 5)]",
+                "known": {"conv_feature_layers": "str(1)"},
+                "models": [{"conv_feature_layers": "${value}"} for _ in range(100)],
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = CliRunner().invoke(cli, ["scan", "--no-cache", "--format", "json", str(target)], catch_exceptions=False)
+    assert result.exit_code == 1, result.output
+    output = parse_click_json_output(result.output)
+    assert output["incomplete_coverage"] is True
+    assert sum("document interpolation limit" in issue["message"] for issue in output["issues"]) == 1
+    assert any(issue.get("rule_code") == "S104" for issue in output["issues"])
 
 
 @pytest.mark.parametrize("filename", ["config.json", "config.yaml", "hyperparams.yaml"])
