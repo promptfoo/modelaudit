@@ -1829,6 +1829,46 @@ class PyTorchZipScanner(BaseScanner):
         result.metadata["pickle_files"] = self._get_zip_member_names(pickle_files)
         return pickle_files
 
+    @staticmethod
+    def _primary_loading_call(member: ScanResult, name: str, source: str) -> dict[str, Any] | None:
+        """Only the first pickle in data.pkl controls the loader's storage use."""
+        end = member.metadata.get("first_pickle_end_pos")
+        if name.rsplit("/", 1)[-1] != "data.pkl" or type(end) is not int:
+            return None
+        for issue in member.issues:
+            details = issue.details
+            position = details.get("opcode_position")
+            if (
+                issue.severity == IssueSeverity.CRITICAL
+                and details.get("pickle_rule_code") == "DANGEROUS_CALL"
+                and details.get("pickle_source") == source
+                and "nested_source" not in details
+                and type(position) is int
+                and 0 <= position < end
+            ):
+                return {"control": name, "callable": details.get("import_reference"), "position": position}
+        return None
+
+    @staticmethod
+    def _explain_unverified_storage_calls(discoveries: list[Check | Issue], calls: dict[str, dict[str, Any]]) -> None:
+        if not calls:
+            return
+        for record in discoveries:
+            count = 0
+            for failure in record.details.get("entries", []):
+                if failure.get("storage_recovery") != "unverified_tensor_usage":
+                    continue
+                call = calls.get(failure["zip_entry"].rpartition("/")[0])
+                if call is not None:
+                    failure["dangerous_loading_call"] = call
+                    count += 1
+            if count:
+                noun = "block" if count == 1 else "blocks"
+                record.message += (
+                    f". Dangerous code found in loading instructions. "
+                    f"Could not verify numeric-only use of {count} storage {noun}."
+                )
+
     def _review_ambiguous_storage(
         self,
         zip_file: zipfile.ZipFile,
@@ -7996,6 +8036,12 @@ class PyTorchZipScanner(BaseScanner):
         """Scan all discovered pickle files for malicious content"""
         bytes_scanned = 0
         clean_pickle_entry_ids: set[int] = set()
+        loading_calls: dict[str, dict[str, Any]] = {}
+        discoveries = [
+            record
+            for record in chain[Check | Issue](result.checks, result.issues)
+            if record.location == path and record.rule_code == "S213" and record.details.get("entries")
+        ]
 
         original_file_size = int(result.metadata.get("file_size") or 0)
         if original_file_size <= 0:
@@ -8111,6 +8157,10 @@ class PyTorchZipScanner(BaseScanner):
             ):
                 clean_pickle_entry_ids.add(id(info))
 
+            if discoveries:
+                call = self._primary_loading_call(sub_result, name, pickle_source)
+                if call is not None:
+                    loading_calls[name.removesuffix(".pkl")] = call
             result.merge_member_result(sub_result, name)
             self._record_pickle_member_outcome(
                 result,
@@ -8120,6 +8170,7 @@ class PyTorchZipScanner(BaseScanner):
                 referenced_storage_bytes=info.file_size if name in trusted_storage_blob_members else None,
             )
 
+        self._explain_unverified_storage_calls(discoveries, loading_calls)
         return bytes_scanned, clean_pickle_entry_ids
 
     @staticmethod
