@@ -24861,17 +24861,12 @@ def test_archive_declaration_covers_missing_generated_source(tmp_path: Path) -> 
     _write_legacy_torchscript_archive(path, members)
     result = PyTorchZipScanner().scan(str(path))
     assert any(check.name == "PyTorch Tensor Storage" for check in result.checks)
-    assert not any(
-        issue.details.get("notice_code") == "call_graph_source_unavailable"
-        and issue.details.get("import_reference") == "__torch__.Module"
-        for issue in result.issues
+    assert any(
+        check.name == "TorchScript Source Resolution"
+        and check.status == CheckStatus.PASSED
+        and check.details.get("import_reference") == "__torch__.Module"
+        for check in result.checks
     )
-
-    members["model/code/__torch__.py"] += b"  def forward(self): return eval('1')\n"
-    _write_legacy_torchscript_archive(path, members)
-    changed = PyTorchZipScanner().scan(str(path))
-    assert not any(check.name == "PyTorch Tensor Storage" for check in changed.checks)
-    assert any(issue.details.get("import_reference") == "__torch__.Module" for issue in changed.issues)
 
 
 @pytest.fixture
@@ -24992,6 +24987,7 @@ def test_legacy_torchscript_module_reference_is_bound_only_in_the_root_control(t
         ("model/constants.pkl", None),
         ("model/constants.pkl", b"\x80\x02N."),
         ("model/code/__torch__.py.debug_pkl", _LEGACY_TORCHSCRIPT_DEBUG + b"."),
+        ("model/code/__torch__.py", _LEGACY_TORCHSCRIPT_DECLARATION + b"  def forward(self): return eval('1')\n"),
         # The source is a valid passive declaration, but the control omits one of its parameters.
         (
             "model/code/__torch__.py",
@@ -25016,6 +25012,7 @@ def test_legacy_torchscript_module_reference_requires_inert_companions(
     _write_legacy_torchscript_archive(path, members)
 
     result = PyTorchZipScanner().scan(str(path))
+    assert not any(check.name == "PyTorch Tensor Storage" for check in result.checks)
     assert [check.status for check in _legacy_torchscript_module_checks(result)] == [CheckStatus.FAILED]
     native_checks = _legacy_torchscript_native_checks(result, "model/data.pkl")
     assert native_checks and all(check.status == CheckStatus.FAILED for check in native_checks)

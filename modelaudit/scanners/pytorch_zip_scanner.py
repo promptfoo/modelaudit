@@ -413,6 +413,13 @@ _PROTO0_1_TEXT_WHITESPACE_BYTES = b" \t\r\n"
 _PICKLE_DISCOVERY_PADDING_PROBE_BYTES = 256 * 1024
 _PICKLE_DISCOVERY_NUL_PADDING_VERIFY_CHUNK_BYTES = 64 * 1024
 # Full-member recovery has a separate ledger. An exhausted ledger never clears a failure.
+_TENSOR_LOADER_SETTINGS = {
+    "version": {b"3\n"},
+    "byteorder": {b"little", b"big"},
+    ".format_version": {b"1"},
+    ".storage_alignment": {b"64"},
+}
+
 _STORAGE_RECOVERY_MAX_MEMBER_BYTES = 16 * 1024 * 1024
 _STORAGE_RECOVERY_MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 _PICKLE_DISCOVERY_PADDING_PROBE_BUDGET_BYTES = 4 * 1024 * 1024
@@ -7753,14 +7760,7 @@ class PyTorchZipScanner(BaseScanner):
         remaining_deflated_bytes = _TORCHSCRIPT_SOURCE_MAX_BYTES
         for entry in entries:
             name = entry.filename
-            if (
-                entry.orig_filename != name
-                or entry.extra
-                or stat.S_ISLNK(entry.external_attr >> 16)
-                or not name.isascii()
-                or not self._is_canonical_pytorch_zip_member_name(name)
-                or len(name) > 511  # PyTorch lists records through a 512-byte C buffer.
-            ):
+            if entry.extra or not self._canonical_tensor_member(entry):
                 return frozenset()
             if name in control_names:
                 continue
@@ -8642,37 +8642,37 @@ class PyTorchZipScanner(BaseScanner):
             for storage_key in storage_keys
         }
 
-    def _tensor_archive_records_match(self, archive: zipfile.ZipFile, entries: list[zipfile.ZipInfo]) -> bool:
+    @classmethod
+    def _canonical_tensor_member(cls, entry: zipfile.ZipInfo) -> bool:
+        name = entry.filename
+        return (
+            name == entry.orig_filename
+            and name.isascii()
+            and len(name) <= 511  # PyTorch lists records through a 512-byte C buffer.
+            and cls._is_canonical_pytorch_zip_member_name(name)
+            and not stat.S_ISLNK(entry.external_attr >> 16)
+        )
+
+    def _tensor_archive_records_match(
+        self, archive: zipfile.ZipFile, entries: list[zipfile.ZipInfo], prefix: str
+    ) -> bool:
         if not entries or entries[0].header_offset != 0:
             return False
-        # Admit only known loader settings. An unfamiliar version or alignment
-        # invalidates the numeric-storage exemption, not the discovery pass.
-        prefix = entries[0].filename.split("/", 1)[0] + "/"
-        if prefix + "version" not in archive.NameToInfo:
-            return False
-        settings = {
-            "version": {b"3\n"},
-            "byteorder": {b"little", b"big"},
-            ".format_version": {b"1"},
-            ".storage_alignment": {b"64"},
-        }
         for entry in entries:
             self._check_timeout()
             if (
-                entry.orig_filename != entry.filename
-                or not entry.filename.isascii()
-                or len(entry.filename) > 511
+                not self._canonical_tensor_member(entry)
                 # Larger PyTorch shards store the local offset in a ZIP64 field.
                 or (entry.extra and entry.extra != struct.pack("<HHQ", 1, 8, entry.header_offset))
-                or not self._is_canonical_pytorch_zip_member_name(entry.filename)
-                or stat.S_ISLNK(entry.external_attr >> 16)
                 or not self._zip_payload_bounds_match(archive, entry)
             ):
                 return False
             try:
                 with archive.open(entry) as stream:
                     name = entry.filename.removeprefix(prefix)
-                    if name in settings and (entry.file_size > 6 or stream.read(7) not in settings[name]):
+                    if name in _TENSOR_LOADER_SETTINGS and (
+                        entry.file_size > 6 or stream.read(7) not in _TENSOR_LOADER_SETTINGS[name]
+                    ):
                         return False
                     if name == ".data/serialization_id" and (entry.file_size != 40 or not stream.read(41).isdigit()):
                         return False
@@ -8850,17 +8850,7 @@ class PyTorchZipScanner(BaseScanner):
 
                 # Certify how the loader consumes these members before separating
                 # speculative hidden-pickle coverage from checkpoint completion.
-                controls = {
-                    prefix + name
-                    for name in (
-                        "data.pkl",
-                        "version",
-                        "byteorder",
-                        ".data/serialization_id",
-                        ".format_version",
-                        ".storage_alignment",
-                    )
-                }
+                controls = {prefix + name for name in (*_TENSOR_LOADER_SETTINGS, "data.pkl", ".data/serialization_id")}
                 if (
                     exact_trusted_storage_keys == existing_storage_keys
                     and self.pickle_scanner is not None
@@ -8873,9 +8863,10 @@ class PyTorchZipScanner(BaseScanner):
                         entry.compress_type == zipfile.ZIP_STORED and entry.compress_size == entry.file_size
                         for entry in safe_entries
                     )
-                    and self._tensor_archive_records_match(zip_file, safe_entries)
-                ) and uses_only_raw_tensors(
-                    pickle_data, storage_member_sizes_by_data_pkl[data_pkl_member], self._check_timeout
+                    and uses_only_raw_tensors(
+                        pickle_data, storage_member_sizes_by_data_pkl[data_pkl_member], self._check_timeout
+                    )
+                    and self._tensor_archive_records_match(zip_file, safe_entries, prefix)
                 ):
                     tensor_only_members.update(data_prefix + key for key in exact_trusted_storage_keys)
 
