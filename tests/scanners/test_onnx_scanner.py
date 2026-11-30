@@ -59,9 +59,12 @@ _ONNX_SCANNER_GLOBALS = vars(onnx_scanner_module)
 
 
 @pytest.fixture(autouse=True)
-def enable_onnx_weight_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+def enable_onnx_weight_checks() -> Iterator[None]:
     """Run the graph and coverage corpus with the optional statistical checks enabled."""
-    monkeypatch.setattr(OnnxScanner, "default_check_weight_distribution", True)
+    # Individual tests undo their NumPy patches before exercising the scanner.
+    with pytest.MonkeyPatch.context() as policy:
+        policy.setattr(OnnxScanner, "default_check_weight_distribution", True)
+        yield
 
 
 @contextmanager
