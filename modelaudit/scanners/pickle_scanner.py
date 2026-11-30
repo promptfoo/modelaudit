@@ -1165,7 +1165,9 @@ def _verified_legacy_rebuild_origin() -> bool:
                 return False
             content, _ = _picklescan_call_graph._read_bounded_regular_file(source, 1024 * 1024)
             digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).decode("ascii").rstrip("=")
-            if digest != record.hash.value:
+            if digest != record.hash.value or _picklescan_call_graph._source_has_importable_untrusted_cache(
+                source, content.decode("utf-8")
+            ):
                 return False
         return _picklescan_api._torch_and_utils_origins_without_imports() == origins
     except (AttributeError, importlib_metadata.PackageNotFoundError, OSError, RuntimeError, ValueError):
@@ -3010,7 +3012,7 @@ class PickleScanner(BaseScanner):
         ):
             reason = "Could not verify that the complete legacy checkpoint only rebuilds numeric tensors."
         elif not _verified_legacy_rebuild_origin():
-            reason = "Could not verify the PyTorch import paths and installed source hashes for tensor rebuilding."
+            reason = "Could not verify the PyTorch import paths, installed source hashes and bytecode caches."
         else:
             reason = None
         if reason:

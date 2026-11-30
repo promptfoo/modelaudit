@@ -7,8 +7,11 @@ import io
 import os
 import pickle
 import pickletools
+import py_compile
 import sys
 from dataclasses import replace
+from importlib.metadata import PathDistribution
+from importlib.util import cache_from_source
 from pathlib import Path
 from typing import Any
 
@@ -284,6 +287,36 @@ def test_legacy_tensor_rebuild_requires_complete_state_and_trusted_helper(
     else:
         assert result.checks[0].status == CheckStatus.FAILED
         assert "Could not verify" in result.issues[0].message
+
+
+@pytest.mark.parametrize("target", ["__init__.py", "_utils.py"])
+def test_legacy_rebuild_rejects_alternate_bytecode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    package = tmp_path / "torch"
+    package.mkdir()
+    info = tmp_path / "torch-1.dist-info"
+    info.mkdir()
+    content = b"value = 1\n"
+    digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).decode().rstrip("=")
+    sources = [package / "__init__.py", package / "_utils.py"]
+    for source in sources:
+        source.write_bytes(content)
+    (info / "RECORD").write_text("".join(f"torch/{source.name},sha256={digest},{len(content)}\n" for source in sources))
+    monkeypatch.setattr(picklescan_api, "_torch_utils_origin_matches_installed_distribution", lambda: True)
+    monkeypatch.setattr(picklescan_api, "_torch_and_utils_origins_without_imports", lambda: tuple(map(str, sources)))
+    monkeypatch.setattr(pickle_scanner.importlib_metadata, "files", lambda _: PathDistribution(info).files)
+    monkeypatch.setattr(sys, "pycache_prefix", str(tmp_path / "cache"))
+    assert pickle_scanner._verified_legacy_rebuild_origin()
+    alternate = tmp_path / "alternate.py"
+    alternate.write_bytes(b"value = 2\n")
+    py_compile.compile(
+        str(alternate),
+        cfile=cache_from_source(str(package / target)),
+        invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+        doraise=True,
+    )
+    assert not pickle_scanner._verified_legacy_rebuild_origin()
 
 
 def _legacy_pytorch_object_stream_from_pid(pid_tuple: bytes) -> bytes:
