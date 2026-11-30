@@ -27,6 +27,7 @@ from modelaudit.scanners.base import DEFAULT_MAX_FILE_READ_SIZE, INCONCLUSIVE_SC
 from modelaudit.scanners.gguf_scanner import (
     _GGUF_REMOTE_URL_POSITION_LIMIT,
     GGUF_DUPLICATE_METADATA_INCONCLUSIVE_REASON,
+    GGUF_INVALID_HEADER_REASON,
     GGUF_METADATA_LIMIT_INCONCLUSIVE_REASON,
     GGUF_PARSE_INCONCLUSIVE_REASON,
     GGUF_SOURCE_CHANGED_REASON,
@@ -383,12 +384,18 @@ def test_gguf_scanner_can_handle_ggml_variants(tmp_path: Path) -> None:
         assert GgufScanner.can_handle(str(path))
 
 
-def test_gguf_scanner_rejects_invalid_files(tmp_path):
-    """Test that scanner rejects invalid files."""
+def test_gguf_scanner_rejects_invalid_files(tmp_path: Path) -> None:
     path = tmp_path / "invalid.gguf"
-    with open(path, "wb") as f:
-        f.write(b"INVALID")
+    path.write_bytes(bytes(64))
     assert not GgufScanner.can_handle(str(path))
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert not result.success
+    assert determine_exit_code(result) == 1
+    assert not result.has_errors
+    assert _single_file_metadata(result)["scan_outcome_reasons"] == [GGUF_INVALID_HEADER_REASON]
+    rejection = next(check for check in result.checks if check.name == "File Format Recognition")
+    assert rejection.details["magic_bytes"] == "00000000"
+    assert rejection.rule_code == "S903"
 
 
 def test_gguf_scanner_basic_scan(tmp_path):

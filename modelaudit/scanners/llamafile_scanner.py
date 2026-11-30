@@ -4989,6 +4989,7 @@ class LlamafileScanner(BaseScanner):
 
         try:
             from modelaudit.scanners.gguf_scanner import (
+                GGUF_INVALID_HEADER_REASON,
                 GGUF_PARSE_INCONCLUSIVE_REASON,
                 GGUF_STRUCTURE_INCONCLUSIVE_REASON,
                 GgufScanner,
@@ -5011,7 +5012,11 @@ class LlamafileScanner(BaseScanner):
             embedded_result = GgufScanner(config=embedded_config).scan(str(carved_path))
             self._append_embedded_findings(result, embedded_result, gguf_offset)
             outcome_reasons = embedded_result.metadata.get("scan_outcome_reasons", [])
-            invalid_structure_reasons = {GGUF_PARSE_INCONCLUSIVE_REASON, GGUF_STRUCTURE_INCONCLUSIVE_REASON}
+            invalid_structure_reasons = {
+                GGUF_INVALID_HEADER_REASON,
+                GGUF_PARSE_INCONCLUSIVE_REASON,
+                GGUF_STRUCTURE_INCONCLUSIVE_REASON,
+            }
             recognized = isinstance(outcome_reasons, list) and not invalid_structure_reasons.intersection(
                 outcome_reasons
             )
