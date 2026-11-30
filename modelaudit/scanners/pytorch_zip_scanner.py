@@ -1850,12 +1850,10 @@ class PyTorchZipScanner(BaseScanner):
         return None
 
     @staticmethod
-    def _explain_unverified_storage_calls(result: ScanResult, path: str, calls: dict[str, dict[str, Any]]) -> None:
+    def _explain_unverified_storage_calls(discoveries: list[Check | Issue], calls: dict[str, dict[str, Any]]) -> None:
         if not calls:
             return
-        for record in chain[Check | Issue](result.checks, result.issues):
-            if record.location != path or record.rule_code != "S213":
-                continue
+        for record in discoveries:
             count = 0
             for failure in record.details.get("entries", []):
                 if failure.get("storage_recovery") != "unverified_tensor_usage":
@@ -8039,6 +8037,11 @@ class PyTorchZipScanner(BaseScanner):
         bytes_scanned = 0
         clean_pickle_entry_ids: set[int] = set()
         loading_calls: dict[str, dict[str, Any]] = {}
+        discoveries = [
+            record
+            for record in chain[Check | Issue](result.checks, result.issues)
+            if record.location == path and record.rule_code == "S213" and record.details.get("entries")
+        ]
 
         original_file_size = int(result.metadata.get("file_size") or 0)
         if original_file_size <= 0:
@@ -8154,7 +8157,7 @@ class PyTorchZipScanner(BaseScanner):
             ):
                 clean_pickle_entry_ids.add(id(info))
 
-            if result.metadata.get("hidden_pickle_coverage") == "inconclusive":
+            if discoveries:
                 call = self._primary_loading_call(sub_result, name, pickle_source)
                 if call is not None:
                     loading_calls[name.removesuffix(".pkl")] = call
@@ -8167,7 +8170,7 @@ class PyTorchZipScanner(BaseScanner):
                 referenced_storage_bytes=info.file_size if name in trusted_storage_blob_members else None,
             )
 
-        self._explain_unverified_storage_calls(result, path, loading_calls)
+        self._explain_unverified_storage_calls(discoveries, loading_calls)
         return bytes_scanned, clean_pickle_entry_ids
 
     @staticmethod
