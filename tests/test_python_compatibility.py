@@ -52,6 +52,27 @@ def test_macos_shard_pin_detects_restored_staging_path(tmp_path: Path) -> None:
     assert not staging.exists()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS verifies APFS clone identity")
+def test_macos_shard_rejects_replacement_before_watch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from modelaudit.utils.file import handlers
+
+    shard = tmp_path / "model-00001-of-00001.safetensors"
+    shard.write_bytes(b"original")
+    pin = handlers._pinned_macos_shard
+
+    def replace(source_fd: int, staging_fd: int, path: Path) -> object:
+        path.unlink()
+        path.write_bytes(b"replaced")
+        return pin(source_fd, staging_fd, path)
+
+    monkeypatch.setattr(handlers, "_pinned_macos_shard", replace)
+    with (
+        pytest.raises(handlers._ShardPinUnavailableError),
+        handlers._pinned_shard_scan_path(str(shard.resolve()), {"inode": shard.stat().st_ino}),
+    ):
+        pytest.fail("accepted a replaced clone")
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="Native macOS ACLs are required")
 def test_macos_cli_report_permissions(tmp_path: Path) -> None:
     report = tmp_path / "scanners.json"

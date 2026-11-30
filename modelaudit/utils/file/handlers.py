@@ -163,43 +163,60 @@ def _pinned_windows_shard_scan_path(
             os.close(source_fd)
 
 
+def _macos_clone_id(fd: int) -> int:
+    """Read the APFS data stream identifier shared by unmodified clones."""
+    import ctypes
+    import struct
+
+    # getattrlist(2): request ATTR_CMNEXT_CLONEID in forkattr with FSOPT_ATTR_CMN_EXTENDED.
+    attributes = struct.pack("=HH5I", 5, 0, 0, 0, 0, 0, 0x100)
+    result = ctypes.create_string_buffer(12)
+    if ctypes.CDLL(None).fgetattrlist(fd, attributes, result, ctypes.c_size_t(len(result)), 0x20) != 0:
+        raise _ShardPinUnavailableError("cannot verify shard clone")
+    length, clone_id = struct.unpack("=IQ", result.raw)
+    if length != len(result) or not clone_id:
+        raise _ShardPinUnavailableError("missing shard clone identifier")
+    return int(clone_id)
+
+
 @contextmanager
 def _pinned_macos_shard(source_fd: int, staging_fd: int, path: Path) -> Iterator[_PinnedShardScan]:
-    """Clone from the validated descriptor so each open has an independent read offset."""
-    import ctypes
+    """Bind the staged clone to the source and detect even temporary directory swaps."""
     import select
 
-    # fclonefileat creates an atomic copy-on-write snapshot on the same APFS volume.
-    clone = ctypes.CDLL(None, use_errno=True).fclonefileat
-    if clone(source_fd, staging_fd, os.fsencode(path.name), 2) != 0:  # CLONE_NOOWNERCOPY
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error))
-    try:
-        # macOS cannot traverse /dev/fd/<directory>. Watch the private directory
-        # for replacement, including renames that are undone before the scan ends.
-        events: Any = select
-        with closing(events.kqueue()) as queue:
-            watch = events.kevent(
-                staging_fd,
-                filter=events.KQ_FILTER_VNODE,
-                flags=events.KQ_EV_ADD,
-                fflags=events.KQ_NOTE_RENAME | events.KQ_NOTE_DELETE | events.KQ_NOTE_WRITE | events.KQ_NOTE_REVOKE,
-            )
-            queue.control([watch], 0, 0)
-            snapshot = os.stat(path.name, dir_fd=staging_fd, follow_symlinks=False)
-            if not stat.S_ISREG(snapshot.st_mode) or not os.path.samestat(snapshot, path.lstat()):
+    events: Any = select
+    with closing(events.kqueue()) as queue:
+        watch = events.kevent(
+            staging_fd,
+            filter=events.KQ_FILTER_VNODE,
+            flags=events.KQ_EV_ADD,
+            fflags=events.KQ_NOTE_RENAME | events.KQ_NOTE_DELETE | events.KQ_NOTE_WRITE | events.KQ_NOTE_REVOKE,
+        )
+        queue.control([watch], 0, 0)
+        # Registration follows creation. Verify the actual data stream under the watch
+        # so a replacement before registration cannot become the trusted snapshot.
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=staging_fd)
+        try:
+            snapshot = os.fstat(fd)
+            source = os.fstat(source_fd)
+            if (
+                not stat.S_ISREG(snapshot.st_mode)
+                or (source.st_dev, source.st_size) != (snapshot.st_dev, snapshot.st_size)
+                or _macos_clone_id(source_fd) != _macos_clone_id(fd)
+                or not os.path.samestat(os.fstat(staging_fd), path.parent.lstat())
+                or not os.path.samestat(snapshot, path.lstat())
+            ):
                 raise _ShardPinUnavailableError("private shard snapshot changed while pinning")
             pinned = _PinnedShardScan(str(path))
             yield pinned
             try:
-                pinned.changed_during_scan = not _file_stat_matches(snapshot, path.lstat()) or bool(
+                pinned.changed_during_scan = not _file_stat_matches(snapshot, os.fstat(fd)) or bool(
                     queue.control(None, 1, 0)
                 )
             except OSError:
                 pinned.changed_during_scan = True
-    finally:
-        with suppress(OSError):
-            os.unlink(path.name, dir_fd=staging_fd)
+        finally:
+            os.close(fd)
 
 
 @contextmanager
@@ -266,6 +283,15 @@ def _pinned_shard_scan_path(
             raise _ShardPinUnavailableError("private shard staging directory changed while opening")
 
         if sys.platform == "darwin":
+            import ctypes
+
+            # macOS cannot traverse /dev/fd/<directory>. Clone from the validated
+            # descriptor to preserve the filename and give each open its own offset.
+            clone = ctypes.CDLL(None, use_errno=True).fclonefileat
+            if clone(source_fd, staging_fd, os.fsencode(pinned_name), 2) != 0:  # CLONE_NOOWNERCOPY
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error))
+            pinned_created = True
             pinned_stat = source_stat
             with _pinned_macos_shard(source_fd, staging_fd, staging_path / pinned_name) as pinned_scan:
                 yield pinned_scan
