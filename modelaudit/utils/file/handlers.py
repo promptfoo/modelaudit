@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import stat
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
@@ -50,6 +51,9 @@ MAX_PARALLEL_WORKERS = 4
 SHARD_SCAN_TIMEOUT = 600  # 10 minutes per shard
 MAX_RECORDED_MISSING_SHARD_INDICES = 1000
 _SHARD_ALREADY_PINNED_CONFIG_KEY = "_trusted_shard_already_pinned"
+# A plain flag keeps mypy from treating the Linux pin path as unreachable on macOS.
+_USE_DARWIN_SHARD_PINNING = sys.platform == "darwin"
+_DARWIN_CLONE_NOOWNERCOPY = 0x0002  # <sys/clonefile.h>: clone owned by the caller
 
 ValidatedShardTargets = dict[str, dict[str, int | str]]
 
@@ -165,6 +169,151 @@ def _pinned_windows_shard_scan_path(
             os.close(source_fd)
 
 
+def _directory_chain_resists_replacement(directory: Path) -> bool:
+    """Return whether only root or the current user can rename entries along a resolved directory path."""
+    effective_uid = os.geteuid()
+    current = directory
+    while True:
+        try:
+            current_stat = os.lstat(current)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(current_stat.st_mode) or current_stat.st_uid not in {0, effective_uid}:
+            return False
+        if current_stat.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not current_stat.st_mode & stat.S_ISVTX:
+            return False
+        if current.parent == current:
+            return True
+        current = current.parent
+
+
+def _darwin_shard_staging_root(source_device: int) -> Path:
+    """Return a temp root that can hold a private clone of a shard on ``source_device``."""
+    temp_root = Path(os.path.realpath(tempfile.gettempdir()))
+    if os.stat(temp_root).st_dev != source_device:
+        raise _ShardPinUnavailableError(
+            "shard is on a different volume than the temporary directory; "
+            "set TMPDIR to a private directory on the shard's volume"
+        )
+    if not _directory_chain_resists_replacement(temp_root):
+        raise _ShardPinUnavailableError("temporary directory path can be replaced by other users")
+    return temp_root
+
+
+def _darwin_clone_open_file(source_fd: int, directory_fd: int, name: str) -> None:
+    """Create ``name`` in ``directory_fd`` as an APFS copy-on-write clone of an open file."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        fclonefileat = libc.fclonefileat
+    except AttributeError as error:
+        raise _ShardPinUnavailableError("macOS file cloning is unavailable") from error
+    fclonefileat.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
+    fclonefileat.restype = ctypes.c_int
+    if fclonefileat(source_fd, directory_fd, os.fsencode(name), _DARWIN_CLONE_NOOWNERCOPY) != 0:
+        error_number = ctypes.get_errno()
+        raise OSError(error_number, os.strerror(error_number), name)
+
+
+@contextmanager
+def _pinned_darwin_shard_scan_path(
+    resolved_path: str,
+    target: dict[str, int | str],
+) -> Iterator[_PinnedShardScan]:
+    """Pin a macOS shard by cloning its open descriptor into a private temp directory.
+
+    macOS ``/dev/fd`` cannot traverse directory descriptors, and reopening
+    ``/dev/fd/N`` duplicates the descriptor, so every scanner open would share
+    one file offset. A hard link would bump the shard's ctime and link count,
+    which shard-family snapshots treat as a change. An APFS clone of the
+    opened descriptor is an atomic copy-on-write snapshot under the original
+    filename, and the source descriptor still reports any change during the scan.
+    """
+    source_path = Path(resolved_path)
+    pinned_name = source_path.name
+    parent_fd: int | None = None
+    source_fd: int | None = None
+    staging_fd: int | None = None
+    staging_path: Path | None = None
+    pinned_created = False
+    pinned_scan: _PinnedShardScan | None = None
+    source_stat: os.stat_result | None = None
+    try:
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        parent_fd = os.open(source_path.parent, directory_flags)
+        source_fd = os.open(
+            pinned_name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            dir_fd=parent_fd,
+        )
+        source_stat = os.fstat(source_fd)
+        if not _validated_stat_matches_target(source_stat, target):
+            raise _ShardPinUnavailableError("validated shard target changed before pinning")
+
+        staging_root = _darwin_shard_staging_root(source_stat.st_dev)
+        staging_path = Path(tempfile.mkdtemp(prefix=".modelaudit_scan_", dir=staging_root))
+        initial_staging_stat = os.stat(staging_path, follow_symlinks=False)
+        staging_fd = os.open(staging_path, directory_flags)
+        staging_stat = os.fstat(staging_fd)
+        if (
+            not stat.S_ISDIR(staging_stat.st_mode)
+            or staging_stat.st_uid != os.geteuid()
+            or stat.S_IMODE(staging_stat.st_mode) & 0o077
+            or not os.path.samestat(staging_stat, initial_staging_stat)
+        ):
+            raise _ShardPinUnavailableError("private shard staging directory changed while opening")
+
+        _darwin_clone_open_file(source_fd, staging_fd, pinned_name)
+        pinned_created = True
+        os.chmod(pinned_name, 0o600, dir_fd=staging_fd, follow_symlinks=False)
+        clone_stat = os.stat(pinned_name, dir_fd=staging_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(clone_stat.st_mode)
+            or clone_stat.st_size != source_stat.st_size
+            or not _source_identity_unchanged(source_stat, os.fstat(source_fd))
+        ):
+            raise _ShardPinUnavailableError("validated shard target changed while pinning")
+
+        scan_path = staging_path / pinned_name
+        if not os.path.samestat(staging_stat, os.stat(staging_path, follow_symlinks=False)) or not os.path.samestat(
+            clone_stat, os.stat(scan_path, follow_symlinks=False)
+        ):
+            raise _ShardPinUnavailableError("pinned shard scan path resolved to a different file")
+        pinned_scan = _PinnedShardScan(path=str(scan_path))
+        yield pinned_scan
+    except _ShardPinUnavailableError:
+        raise
+    except OSError as error:
+        if pinned_scan is not None:
+            raise
+        raise _ShardPinUnavailableError(str(error)) from error
+    finally:
+        if pinned_scan is not None and source_stat is not None and source_fd is not None:
+            try:
+                pinned_scan.changed_during_scan = not _source_identity_unchanged(source_stat, os.fstat(source_fd))
+            except OSError:
+                pinned_scan.changed_during_scan = True
+        if pinned_created and staging_fd is not None:
+            with suppress(OSError):
+                os.unlink(pinned_name, dir_fd=staging_fd)
+        if staging_fd is not None:
+            os.close(staging_fd)
+        if staging_path is not None:
+            with suppress(OSError):
+                staging_path.rmdir()
+        if source_fd is not None:
+            os.close(source_fd)
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
+def _source_identity_unchanged(before: os.stat_result, after: os.stat_result) -> bool:
+    """Return whether an open shard kept its identity, content metadata, and change time."""
+    identity_fields = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")
+    return all(getattr(before, field) == getattr(after, field) for field in identity_fields)
+
+
 @contextmanager
 def _pinned_shard_scan_path(
     resolved_path: str,
@@ -174,6 +323,10 @@ def _pinned_shard_scan_path(
     if os.name == "nt":
         with _pinned_windows_shard_scan_path(resolved_path, target) as windows_pinned_scan:
             yield windows_pinned_scan
+        return
+    if _USE_DARWIN_SHARD_PINNING:
+        with _pinned_darwin_shard_scan_path(resolved_path, target) as darwin_pinned_scan:
+            yield darwin_pinned_scan
         return
 
     source_path = Path(resolved_path)
@@ -1486,6 +1639,7 @@ class ParallelShardHandler:
                 location=shard_path,
                 details={
                     "error": "descriptor-bound shard pinning unavailable",
+                    "pin_failure": str(error),
                     "exception_type": type(error).__name__,
                     "analysis_incomplete": True,
                     "scan_outcome": "inconclusive",

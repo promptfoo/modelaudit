@@ -7238,6 +7238,7 @@ def scan_model_streaming(
             location=str(source_path),
             details={
                 "error": "descriptor-bound shard pinning unavailable",
+                "pin_failure": str(error),
                 "exception_type": type(error).__name__,
                 "analysis_incomplete": True,
                 "scan_outcome": "inconclusive",

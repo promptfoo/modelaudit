@@ -912,6 +912,14 @@ def test_python_platform_smoke_is_required_for_python_changes() -> None:
     assert test_step["run"] == (
         "uv run --locked pytest -n 0 --tb=short tests/test_python_compatibility.py "
         "tests/scanners/test_onnx_scanner.py::test_onnx_scanner_reuses_raw_bytes_for_model_parse "
-        "tests/scanners/test_onnx_scanner.py::test_onnx_scanner_python_op"
+        "tests/scanners/test_onnx_scanner.py::test_onnx_scanner_python_op "
+        "tests/utils/file/test_advanced_file_handler.py::"
+        "test_darwin_shard_pin_preserves_filename_and_independent_reads "
+        "tests/utils/file/test_advanced_file_handler.py::test_darwin_shard_pin_ignores_shard_pathname_swap "
+        "tests/utils/file/test_advanced_file_handler.py::test_darwin_shard_pin_reports_in_place_change_during_scan "
+        "tests/utils/file/test_advanced_file_handler.py::test_darwin_shard_pin_without_clone_support_fails_closed "
+        "tests/utils/file/test_advanced_file_handler.py::test_sharded_safetensors_directory_scan_completes "
+        "tests/utils/file/test_advanced_file_handler.py::TestShardedModelDetector::"
+        "test_shard_target_aba_during_scan_cannot_hide_malicious_content"
     )
     assert not any(step.get("continue-on-error") for step in [smoke, pin, sync, probe, test_step])

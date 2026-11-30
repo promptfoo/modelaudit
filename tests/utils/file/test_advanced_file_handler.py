@@ -1,5 +1,6 @@
 """Tests for advanced file handler."""
 
+import errno
 import json
 import os
 import sys
@@ -83,6 +84,152 @@ def test_windows_shard_pinning_compares_path_snapshot(
             handlers._pinned_windows_shard_scan_path(str(shard), target),
         ):
             pytest.fail("A changed shard was pinned")
+
+
+def _shard_pin_target(shard: Path) -> dict[str, int | str]:
+    observed = shard.stat()
+    return {
+        "device": observed.st_dev,
+        "inode": observed.st_ino,
+        "size": observed.st_size,
+        "mtime_ns": observed.st_mtime_ns,
+        "ctime_ns": observed.st_ctime_ns,
+    }
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory ownership semantics")
+@pytest.mark.parametrize(
+    ("mode", "resists"),
+    [(0o700, True), (0o755, True), (0o1777, True), (0o777, False), (0o775, False)],
+)
+def test_directory_chain_resists_replacement(tmp_path: Path, mode: int, resists: bool) -> None:
+    directory = Path(os.path.realpath(tmp_path)) / "staging-root"
+    directory.mkdir()
+    directory.chmod(mode)
+    try:
+        assert handlers._directory_chain_resists_replacement(directory) is resists
+    finally:
+        directory.chmod(0o700)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory ownership semantics")
+def test_directory_chain_with_symlink_component_does_not_resist_replacement(tmp_path: Path) -> None:
+    directory = Path(os.path.realpath(tmp_path)) / "staging-root"
+    directory.mkdir()
+    alias = directory.parent / "staging-alias"
+    alias.symlink_to(directory, target_is_directory=True)
+
+    assert handlers._directory_chain_resists_replacement(alias) is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory ownership semantics")
+def test_darwin_shard_staging_root_requires_shard_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    temp_root = Path(os.path.realpath(tmp_path))
+    monkeypatch.setattr(handlers.tempfile, "gettempdir", lambda: str(temp_root))
+    temp_device = temp_root.stat().st_dev
+
+    assert handlers._darwin_shard_staging_root(temp_device) == temp_root
+    with pytest.raises(handlers._ShardPinUnavailableError, match="set TMPDIR"):
+        handlers._darwin_shard_staging_root(temp_device + 1)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS clone-based shard pinning")
+def test_darwin_shard_pin_preserves_filename_and_independent_reads(tmp_path: Path) -> None:
+    shard = tmp_path / "model-00001-of-00002.safetensors"
+    shard.write_bytes(b"0123456789")
+    before = shard.stat()
+
+    with handlers._pinned_shard_scan_path(str(shard), _shard_pin_target(shard)) as pinned:
+        scan_path = Path(pinned.path)
+        assert scan_path.name == shard.name
+        assert scan_path.parent.parent == Path(os.path.realpath(tempfile.gettempdir()))
+        # Shard discovery resolves candidates strictly, so the pinned path must resolve to itself.
+        assert scan_path.resolve(strict=True) == scan_path
+        assert scan_path.read_bytes() == b"0123456789"
+        # Reopening macOS /dev/fd/N shares one offset; pinned opens must stay independent.
+        with scan_path.open("rb") as first, scan_path.open("rb") as second:
+            assert first.read(4) == b"0123"
+            assert second.read(4) == b"0123"
+        # Shard-family snapshots compare ctime and link count, so pinning must not touch the source.
+        during = shard.stat()
+        assert (during.st_ctime_ns, during.st_nlink) == (before.st_ctime_ns, before.st_nlink)
+
+    after = shard.stat()
+    assert not pinned.changed_during_scan
+    assert (after.st_ctime_ns, after.st_nlink) == (before.st_ctime_ns, before.st_nlink)
+    assert not scan_path.parent.exists()
+    assert sorted(path.name for path in tmp_path.iterdir()) == [shard.name]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS clone-based shard pinning")
+def test_darwin_shard_pin_ignores_shard_pathname_swap(tmp_path: Path) -> None:
+    shard = tmp_path / "model-00001-of-00002.safetensors"
+    shard.write_bytes(b"malicious")
+
+    with handlers._pinned_shard_scan_path(str(shard), _shard_pin_target(shard)) as pinned:
+        shard.rename(tmp_path / "preserved.safetensors")
+        shard.write_bytes(b"benign")
+        assert Path(pinned.path).read_bytes() == b"malicious"
+
+    # Renaming the pinned inode updates its ctime, so the scan is also reported as changed.
+    assert pinned.changed_during_scan
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS clone-based shard pinning")
+def test_darwin_shard_pin_reports_in_place_change_during_scan(tmp_path: Path) -> None:
+    shard = tmp_path / "model-00001-of-00002.safetensors"
+    shard.write_bytes(b"original")
+    original_stat = shard.stat()
+
+    with handlers._pinned_shard_scan_path(str(shard), _shard_pin_target(shard)) as pinned:
+        shard.write_bytes(b"tampered")
+        os.utime(shard, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        assert Path(pinned.path).read_bytes() == b"original"
+
+    assert pinned.changed_during_scan
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS clone-based shard pinning")
+def test_darwin_shard_pin_without_clone_support_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shard = tmp_path / "model-00001-of-00002.safetensors"
+    shard.write_bytes(b"fixture")
+
+    def unsupported_clone(_source_fd: int, _directory_fd: int, name: str) -> None:
+        raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP), name)
+
+    monkeypatch.setattr(handlers, "_darwin_clone_open_file", unsupported_clone)
+    with (
+        pytest.raises(handlers._ShardPinUnavailableError, match="not supported"),
+        handlers._pinned_shard_scan_path(str(shard), _shard_pin_target(shard)),
+    ):
+        pytest.fail("A shard was scanned without a pinned path")
+
+
+def test_sharded_safetensors_directory_scan_completes(tmp_path: Path) -> None:
+    """Regression for #2098: sharded SafeTensors directories must not fail shard pinning."""
+    from modelaudit.core import scan_model_directory_or_file
+    from modelaudit.core_results import determine_exit_code
+
+    weight_map: dict[str, str] = {}
+    shards: list[Path] = []
+    for index in range(1, 5):
+        shard = tmp_path / f"model-{index:05d}-of-00004.safetensors"
+        tensor = f"layer{index}.weight"
+        header = json.dumps({tensor: {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}).encode()
+        shard.write_bytes(len(header).to_bytes(8, "little") + header + b"\x00" * 8)
+        weight_map[tensor] = shard.name
+        shards.append(shard)
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+
+    result = scan_model_directory_or_file(str(tmp_path), cache_enabled=False)
+
+    assert determine_exit_code(result) == 0
+    assert result.success is True
+    assert not any(check.details.get("scan_outcome_reason") == "shard_pin_unavailable" for check in result.checks)
+    assert all(str(shard) in result.file_metadata for shard in shards)
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(
+        [*(shard.name for shard in shards), "model.safetensors.index.json"]
+    )
 
 
 class CompletingShardScanner:
@@ -344,15 +491,10 @@ class TestShardedModelDetector:
             resolve.assert_not_called()
 
     @pytest.mark.parametrize("valid_manifest", [True, False])
-    def test_zero_based_streaming_exit_code(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid_manifest: bool
-    ) -> None:
+    def test_zero_based_streaming_exit_code(self, tmp_path: Path, valid_manifest: bool) -> None:
         from modelaudit.core import scan_model_streaming
         from modelaudit.core_results import determine_exit_code
-        from modelaudit.utils.file.handlers import _pinned_windows_shard_scan_path
 
-        if sys.platform == "darwin":
-            monkeypatch.setattr("modelaudit.core._pinned_shard_scan_path", _pinned_windows_shard_scan_path)
         shard = tmp_path / "model-00000-of-00001.safetensors"
         (tmp_path / "model.safetensors.index.json").write_text(
             json.dumps({"weight_map": {"a": shard.name if valid_manifest else "other.safetensors"}})
@@ -836,7 +978,6 @@ class TestShardedModelDetector:
             for check in result.checks
         )
 
-    @pytest.mark.skipif(sys.platform == "darwin", reason="macOS lacks traversable descriptor-bound scan paths")
     def test_shard_target_swap_during_scan_discards_clean_result(
         self,
         tmp_path: Path,
@@ -882,7 +1023,6 @@ class TestShardedModelDetector:
         assert any(check.name == "Shard Scan" and check.status == CheckStatus.FAILED for check in result.checks)
         assert not any(check.name == "Clean Replacement Accepted" for check in result.checks)
 
-    @pytest.mark.skipif(sys.platform == "darwin", reason="macOS lacks traversable descriptor-bound scan paths")
     @pytest.mark.skipif(os.name == "nt", reason="Windows open-handle pinning prevents target replacement")
     def test_shard_target_swap_during_scan_preserves_security_findings(
         self,
@@ -928,7 +1068,6 @@ class TestShardedModelDetector:
         )
         assert any(issue.message == "Malicious shard payload detected" for issue in result.issues)
 
-    @pytest.mark.skipif(sys.platform == "darwin", reason="macOS lacks traversable descriptor-bound scan paths")
     @pytest.mark.skipif(os.name == "nt", reason="Windows open-handle pinning prevents target replacement")
     def test_shard_target_aba_during_scan_cannot_hide_malicious_content(
         self,
@@ -981,7 +1120,6 @@ class TestShardedModelDetector:
         assert result.success is False
         assert any(check.name == "Malicious Shard Payload" for check in result.checks)
 
-    @pytest.mark.skipif(sys.platform == "darwin", reason="macOS lacks traversable descriptor-bound scan paths")
     def test_shard_scanner_os_error_after_pinning_is_scan_error(self, tmp_path: Path) -> None:
         """A scanner read failure after pinning is not a pin-setup failure."""
         shard_one = tmp_path / "checkpoint_1.pt"
@@ -1031,6 +1169,10 @@ class TestShardedModelDetector:
         monkeypatch.setattr(
             "modelaudit.utils.file.handlers._descriptor_path_for_open_file",
             lambda _file_fd: None,
+        )
+        monkeypatch.setattr(
+            "modelaudit.utils.file.handlers._darwin_shard_staging_root",
+            MagicMock(side_effect=handlers._ShardPinUnavailableError("no private staging volume")),
         )
 
         result = AdvancedFileHandler(str(shard_one), RecordingScanner()).scan()

@@ -42,6 +42,7 @@ from modelaudit.scanners import safetensors_scanner
 from modelaudit.scanners.base import DEFAULT_MAX_FILE_READ_SIZE, CheckStatus, Issue, IssueSeverity, ScanResult
 from modelaudit.utils.file import detection as file_detection
 from modelaudit.utils.file.detection import SAFETENSORS_ROUTING_HEADER_PARSE_BYTES
+from modelaudit.utils.file.handlers import _ShardPinUnavailableError
 from modelaudit.utils.file.hdf5 import HDF5_SIGNATURE_SCAN_MAX_BYTES, find_hdf5_signature_offset
 from modelaudit.utils.file.streaming import StreamedSourceByteAccounting
 from modelaudit.utils.helpers.file_hash import compute_sha256_hash
@@ -1227,7 +1228,13 @@ def test_streaming_shard_pin_failure_is_explicit_operational_error() -> None:
         shard = Path(shard_directory) / "model-00001-of-00002.safetensors"
         shard.write_bytes(struct.pack("<Q", len(header)) + header)
 
-        with patch("modelaudit.utils.file.handlers._descriptor_path_for_open_file", return_value=None):
+        with (
+            patch("modelaudit.utils.file.handlers._descriptor_path_for_open_file", return_value=None),
+            patch(
+                "modelaudit.utils.file.handlers._darwin_shard_staging_root",
+                side_effect=_ShardPinUnavailableError("no private staging volume"),
+            ),
+        ):
             result = scan_model_streaming(
                 file_generator=iter([(shard, True)]),
                 timeout=30,
