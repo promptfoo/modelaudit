@@ -12,6 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 from modelaudit.cli import cli
+from modelaudit.core import scan_file, scan_model_directory_or_file
 from modelaudit.models import ModelAuditResultModel, create_initial_audit_result
 from modelaudit.scanners.base import IssueSeverity
 from modelaudit.scanners.pickle_scanner import PickleScanner
@@ -21,6 +22,68 @@ from tests.helpers.file_creators import SystemCommandPayload
 
 def test_recent_python_versions_keep_the_broad_test_profile() -> None:
     assert {(3, 14), (3, 15)}.isdisjoint(root_conftest.RESTRICTED_PYTHON_VERSIONS)
+
+
+def test_safetensors_shards_are_scanned_together(tmp_path: Path) -> None:
+    shards = [tmp_path / f"model-{index:05d}-of-00002.safetensors" for index in (1, 2)]
+    for index, shard in enumerate(shards):
+        header = json.dumps({str(index): {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}}).encode()
+        shard.write_bytes(len(header).to_bytes(8, "little") + header + b"x")
+
+    directory = scan_model_directory_or_file(str(tmp_path), cache_enabled=False)
+    assert directory.success
+    assert directory.bytes_scanned == sum(shard.stat().st_size for shard in shards)
+
+    result = scan_file(str(shards[0]), config={"cache_enabled": False})
+
+    assert result.success
+    assert result.bytes_scanned == sum(shard.stat().st_size for shard in shards)
+    assert {Path(check.location or "").name for check in result.checks if check.name == "Tensor Offset Validation"} == {
+        shard.name for shard in shards
+    }
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS uses a monitored snapshot directory")
+@pytest.mark.parametrize("swap_parent", [False, True])
+def test_macos_shard_pin_detects_restored_staging_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap_parent: bool
+) -> None:
+    from modelaudit.utils.file.handlers import _pinned_shard_scan_path
+
+    shard = tmp_path / "model-00001-of-00001.safetensors"
+    shard.write_bytes(b"original")
+    root = tmp_path.resolve() / "temp"
+    root.mkdir(mode=0o700)
+    monkeypatch.setenv("TMPDIR", str(root))
+    monkeypatch.setattr("tempfile.tempdir", None)
+    with _pinned_shard_scan_path(str(shard.resolve()), {"inode": shard.stat().st_ino}) as pin:
+        staging = Path(pin.path).parent
+        assert staging.parent == root
+        moved = root if swap_parent else staging
+        moved.rename(tmp_path / "moved").rename(moved)
+    assert pin.changed_during_scan
+    assert not staging.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS verifies APFS clone identity")
+def test_macos_shard_rejects_replacement_before_watch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from modelaudit.utils.file import handlers
+
+    shard = tmp_path / "model-00001-of-00001.safetensors"
+    shard.write_bytes(b"original")
+    pin = handlers._pinned_macos_shard
+
+    def replace(source_fd: int, staging_fd: int, path: Path) -> object:
+        path.unlink()
+        path.write_bytes(b"replaced")
+        return pin(source_fd, staging_fd, path)
+
+    monkeypatch.setattr(handlers, "_pinned_macos_shard", replace)
+    with (
+        pytest.raises(handlers._ShardPinUnavailableError),
+        handlers._pinned_shard_scan_path(str(shard.resolve()), {"inode": shard.stat().st_ino}),
+    ):
+        pytest.fail("accepted a replaced clone")
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Native macOS ACLs are required")

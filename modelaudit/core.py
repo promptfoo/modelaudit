@@ -154,6 +154,7 @@ from modelaudit.utils.file.handlers import (
     ShardedModelDetector,
     ValidatedShardTargets,
     _pinned_shard_scan_path,
+    _preserve_findings_with_shard_boundary_failure,
     _ShardPinUnavailableError,
     _summarize_missing_shard_indices,
     _zero_based_singleton_manifest,
@@ -7225,6 +7226,15 @@ def scan_model_streaming(
         preserve_shard_reconciliation_errors = True
         return True
 
+    def snapshot_streamed_shard(source_path: Path, resolved_path: str) -> ValidatedShardTargets:
+        return _snapshot_validated_shard_target(
+            str(source_path),
+            resolved_path=resolved_path,
+            family_group=shard_family_group,
+            family_group_policy="stream_staging",
+            trusted_root_marker=_trusted_shard_family_root,
+        )
+
     def record_shard_pin_failure(source_path: Path, error: _ShardPinUnavailableError) -> None:
         """Record a durable operational failure when a streamed shard cannot be pinned."""
         failure = ScanResult(scanner_name="shard_pin")
@@ -7238,6 +7248,7 @@ def scan_model_streaming(
             location=str(source_path),
             details={
                 "error": "descriptor-bound shard pinning unavailable",
+                "pin_failure": str(error),
                 "exception_type": type(error).__name__,
                 "analysis_incomplete": True,
                 "scan_outcome": "inconclusive",
@@ -7771,39 +7782,34 @@ def scan_model_streaming(
                     )
                     if repository_current_file is not None:
                         scan_config[REPOSITORY_CURRENT_FILE_CONFIG_KEY] = repository_current_file
-                initial_shard_target = _snapshot_validated_shard_target(
-                    str(source_path),
-                    resolved_path=str(scan_path),
-                    family_group=shard_family_group,
-                    family_group_policy="stream_staging",
-                    trusted_root_marker=_trusted_shard_family_root,
-                )
                 selected_resolved_path = str(scan_path)
                 pre_scan_shard_target: ValidatedShardTargets = {}
-                if initial_shard_target:
-                    initial_target = next(iter(initial_shard_target.values()))
-                    resolved_target = initial_target.get("resolved_path")
-                    if isinstance(resolved_target, str):
-                        selected_resolved_path = resolved_target
-                        try:
-                            pinned_scan_context = _pinned_shard_scan_path(resolved_target, initial_target)
-                            scan_path = Path(pinned_scan_context.__enter__().path)
-                            pre_scan_shard_target = _snapshot_validated_shard_target(
-                                str(source_path),
-                                resolved_path=resolved_target,
-                                family_group=shard_family_group,
-                                family_group_policy="stream_staging",
-                                trusted_root_marker=_trusted_shard_family_root,
-                            )
-                            scan_config[_SHARD_ALREADY_PINNED_CONFIG_KEY] = True
-                        except _ShardPinUnavailableError as error:
-                            if pinned_scan_context is not None:
-                                pinned_scan_context = None
-                            record_shard_pin_failure(source_path, error)
-                            preserve_shard_reconciliation_errors = True
-                            aggregate_hash_complete = False
-                            files_processed += 1
-                            continue
+                shard_match = ShardedModelDetector.match_shard_filename(source_path.name)
+                if shard_match and isinstance(shard_match.get("expected_total_shards"), int):
+                    # Cleanup must not unlink a replacement when pinning or validation fails.
+                    preserve_source_after_scan = True
+                    try:
+                        initial_shard_target = snapshot_streamed_shard(source_path, selected_resolved_path)
+                        if not initial_shard_target:
+                            raise _ShardPinUnavailableError("selected shard target changed or is unavailable")
+                        initial_target = next(iter(initial_shard_target.values()))
+                        selected_resolved_path = str(initial_target["resolved_path"])
+                        if base_dir is not None and Path(selected_resolved_path) != resolved_path:
+                            raise _ShardPinUnavailableError("shard target changed after scan root validation")
+                        pin = _pinned_shard_scan_path(selected_resolved_path, initial_target)
+                        pinned_shard = pin.__enter__()
+                        pinned_scan_context = pin
+                        scan_path = Path(pinned_shard.path)
+                        pre_scan_shard_target = snapshot_streamed_shard(source_path, selected_resolved_path)
+                        if not pre_scan_shard_target:
+                            raise _ShardPinUnavailableError("selected shard target changed while pinning")
+                        scan_config[_SHARD_ALREADY_PINNED_CONFIG_KEY] = True
+                    except _ShardPinUnavailableError as error:
+                        record_shard_pin_failure(source_path, error)
+                        preserve_shard_reconciliation_errors = True
+                        aggregate_hash_complete = False
+                        files_processed += 1
+                        continue
 
                 defer_hash_for_pytorch_read_limit = should_defer_hash_for_pytorch_read_limit(
                     str(scan_path),
@@ -7967,52 +7973,41 @@ def scan_model_streaming(
                 if scan_result:
                     _normalize_unclassified_scan_failure(scan_result)
                     resolved_report_path = str(scan_path)
+                    stable_shard = False
+                    if pinned_scan_context is not None:
+                        post_scan_shard_target = snapshot_streamed_shard(source_path, selected_resolved_path)
+                        pinned_scan_context.__exit__(None, None, None)
+                        pinned_scan_context = None
+                        final_shard_target = snapshot_streamed_shard(source_path, selected_resolved_path)
+                        if (
+                            not pinned_shard.changed_during_scan
+                            and pre_scan_shard_target == post_scan_shard_target
+                            and final_shard_target
+                        ):
+                            final_target = next(iter(final_shard_target.values()))
+                            if os.name == "nt":
+                                # Creating and removing the Windows hard link can change ctime.
+                                final_target = {**final_target, "ctime_ns": initial_target["ctime_ns"]}
+                            stable_shard = initial_target == final_target
+                        preserve_source_after_scan = not stable_shard
+                        if not stable_shard:
+                            aggregate_hash_complete = False
+                            file_hash = None
+                            scan_result.metadata.pop("file_hashes", None)
+                            _preserve_findings_with_shard_boundary_failure(
+                                scan_result, scan_result.scanner_name, report_path, {"reason": "shard_pin_changed"}
+                            )
                     metadata_dict = dict(scan_result.metadata or {})
-                    metadata_dict.setdefault("file_size", scan_path.stat().st_size)
+                    metadata_dict.setdefault(
+                        "file_size", initial_target["size"] if pre_scan_shard_target else scan_path.stat().st_size
+                    )
                     if report_path != resolved_report_path:
                         metadata_dict.setdefault("source_path", report_path)
                         metadata_dict.setdefault("resolved_path", selected_resolved_path)
                     operational_scan_failure = _scan_result_has_operational_error(scan_result)
                     if operational_scan_failure:
                         preserve_shard_reconciliation_errors = True
-                    post_scan_shard_target = _snapshot_validated_shard_target(
-                        str(source_path),
-                        resolved_path=selected_resolved_path,
-                        family_group=shard_family_group,
-                        family_group_policy="stream_staging",
-                        trusted_root_marker=_trusted_shard_family_root,
-                    )
-                    stable_while_scanning = bool(
-                        pre_scan_shard_target and pre_scan_shard_target == post_scan_shard_target
-                    )
-                    if pinned_scan_context is not None:
-                        pinned_scan_context.__exit__(None, None, None)
-                        pinned_scan_context = None
-                    final_shard_target = _snapshot_validated_shard_target(
-                        str(source_path),
-                        resolved_path=selected_resolved_path,
-                        family_group=shard_family_group,
-                        family_group_policy="stream_staging",
-                        trusted_root_marker=_trusted_shard_family_root,
-                    )
-                    stable_after_unpinning = False
-                    if initial_shard_target and final_shard_target:
-                        initial_target = next(iter(initial_shard_target.values()))
-                        final_target = next(iter(final_shard_target.values()))
-                        stable_after_unpinning = all(
-                            initial_target.get(field) == final_target.get(field)
-                            for field in (
-                                "resolved_path",
-                                "device",
-                                "inode",
-                                "size",
-                                "mtime_ns",
-                                "nlink",
-                                "family_group",
-                                "zero_based_manifest_sha256",
-                            )
-                        )
-                    if stable_while_scanning and stable_after_unpinning:
+                    if stable_shard:
                         for path, target in final_shard_target.items():
                             if huggingface_shard_source is not None and huggingface_shard_source.endswith(
                                 "/" + source_path.name

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import platform
 from contextlib import suppress
 from pathlib import Path
 
@@ -25,6 +27,44 @@ def _file_stat_matches(left: os.stat_result, right: os.stat_result, *, cross_vie
             else left.st_ctime_ns == right.st_ctime_ns
         )
     )
+
+
+def _darwin_fd_has_extended_acl(fd: int) -> bool:
+    """Return whether a macOS descriptor has an extended ACL."""
+    if platform.system() != "Darwin":
+        return False
+
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        libc.acl_get_fd.argtypes = (ctypes.c_int,)
+        libc.acl_get_fd.restype = ctypes.c_void_p
+        libc.acl_get_entry.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+        libc.acl_valid.argtypes = (ctypes.c_void_p,)
+        libc.acl_free.argtypes = (ctypes.c_void_p,)
+    except AttributeError as exc:
+        raise OSError(errno.ENOSYS, "macOS ACL inspection is unavailable") from exc
+
+    ctypes.set_errno(0)
+    acl = libc.acl_get_fd(fd)
+    if acl is None:
+        error = ctypes.get_errno() or errno.EIO
+        if error == errno.ENOENT:  # No FILESEC_ACL on the pinned descriptor.
+            return False
+        raise OSError(error, os.strerror(error))
+    try:
+        entry = ctypes.c_void_p()
+        ctypes.set_errno(0)
+        if libc.acl_get_entry(acl, 0, ctypes.byref(entry)) == 0:  # ACL_FIRST_ENTRY
+            return True
+        error = ctypes.get_errno() or errno.EIO
+        # Darwin reports EINVAL for both an empty ACL and an invalid ACL.
+        if error == errno.EINVAL and libc.acl_valid(acl) == 0:
+            return False
+        raise OSError(error, os.strerror(error))
+    finally:
+        libc.acl_free(acl)
 
 
 def _tighten_permissions(path: Path, mode: int) -> None:
