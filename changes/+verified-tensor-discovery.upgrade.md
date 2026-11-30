@@ -1,0 +1,1 @@
+PyTorch scans, including `--strict`, stop searching verified numeric tensor storage for standalone pickles. All scans check loading instructions and probe unverified storage. Update modelaudit-picklescan alongside ModelAudit for archive-local TorchScript source resolution.

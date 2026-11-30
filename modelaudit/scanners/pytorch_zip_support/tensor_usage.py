@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator, Mapping
 _INTEGER = {"BININT", "BININT1", "BININT2"}
 _SCALAR = _INTEGER | {"BINUNICODE", "NONE", "NEWFALSE", "NEWTRUE", "BINFLOAT"}
 _REBUILD = ("GLOBAL", "torch._utils _rebuild_tensor_v2")
+_STORAGE_WIDTHS = {"torch FloatStorage": 4, "torch HalfStorage": 2}
 _Token = tuple[str, object]
 
 
@@ -61,12 +62,10 @@ def _dimensions(tokens: Iterator[_Token]) -> list[int]:
 def _tensor(tokens: Iterator[_Token], sizes: Mapping[str, int], *, legacy: bool = False) -> bool:
     # The only consumer of BINPERSID is _rebuild_tensor_v2. No custom hooks,
     # storage classes, device tags or out-of-bounds views qualify.
-    if (
-        next(tokens)[0] != "MARK"
-        or next(tokens)[0] != "MARK"
-        or next(tokens) != ("BINUNICODE", "storage")
-        or next(tokens) != ("GLOBAL", "torch FloatStorage")
-    ):
+    if next(tokens)[0] != "MARK" or next(tokens)[0] != "MARK" or next(tokens) != ("BINUNICODE", "storage"):
+        return False
+    storage_op, storage_type = next(tokens)
+    if storage_op != "GLOBAL" or not isinstance(storage_type, str) or storage_type not in _STORAGE_WIDTHS:
         return False
     key_op, key = next(tokens)
     loc_op, location = next(tokens)
@@ -74,7 +73,7 @@ def _tensor(tokens: Iterator[_Token], sizes: Mapping[str, int], *, legacy: bool 
     if (
         key_op != "BINUNICODE"
         or not isinstance(key, str)
-        or sizes.get(key) != size * 4
+        or sizes.get(key) != size * _STORAGE_WIDTHS[storage_type]
         or loc_op != "BINUNICODE"
         or not isinstance(location, str)
         or not re.fullmatch(r"cpu|cuda:[0-9]+", location)
