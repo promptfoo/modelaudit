@@ -2398,6 +2398,13 @@ def test_ambiguous_tensor_does_not_mask_malicious_checkpoint(tmp_path: Path, str
     result = PyTorchZipScanner(config={"strict_tensor_storage": strict}).scan(str(path))
     _assert_incomplete_storage_discovery(result)
     assert any(issue.severity == IssueSeverity.CRITICAL and "os.system" in issue.message for issue in result.issues)
+    discovery = next(check for check in result.checks if check.name == "Pickle Discovery")
+    block = discovery.details["entries"][0]
+    if extra_member:
+        assert "dangerous_loading_call" not in block
+    else:
+        assert block["dangerous_loading_call"]["callable"] == "os.system"
+        assert "Dangerous code found" in discovery.message
 
 
 @pytest.mark.parametrize("budget", ["_STORAGE_RECOVERY_MAX_MEMBER_BYTES", "_STORAGE_RECOVERY_MAX_ARCHIVE_BYTES"])

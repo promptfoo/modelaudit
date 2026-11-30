@@ -762,6 +762,7 @@ class PyTorchZipScanner(BaseScanner):
                         validated_storage_data_pkl_members.storage_member_sizes_by_data_pkl
                     ),
                 )
+                self._explain_unverified_storage_calls(result, path)
                 self._scan_nested_zip_members(zip_file, safe_entries, result, path)
                 self._check_timeout()  # Check timeout after pickle scanning
 
@@ -1828,6 +1829,50 @@ class PyTorchZipScanner(BaseScanner):
         pickle_files = list(entries_by_id.values())
         result.metadata["pickle_files"] = self._get_zip_member_names(pickle_files)
         return pickle_files
+
+    @staticmethod
+    def _explain_unverified_storage_calls(result: ScanResult, path: str) -> None:
+        """Link a failed tensor-only check to an actual invocation in its own control stream."""
+        if result.metadata.get("hidden_pickle_coverage") != "inconclusive":
+            return
+        calls: dict[str, dict[str, Any]] = {}
+        for issue in result.issues:
+            details = issue.details
+            control = details.get("pickle_filename")
+            if (
+                issue.severity == IssueSeverity.CRITICAL
+                and details.get("pickle_rule_code") == "DANGEROUS_CALL"
+                and isinstance(control, str)
+                and control.endswith("/data.pkl")
+                and details.get("pickle_source") == f"{path}:{control}"
+            ):
+                calls.setdefault(
+                    control.removesuffix(".pkl"),
+                    {
+                        "control": control,
+                        "callable": details.get("import_reference"),
+                        "position": details.get("opcode_position"),
+                    },
+                )
+        if not calls:
+            return
+        for record in chain[Check | Issue](result.checks, result.issues):
+            if record.location != path or record.rule_code != "S213":
+                continue
+            count = 0
+            for failure in record.details.get("entries", []):
+                if failure.get("storage_recovery") != "unverified_tensor_usage":
+                    continue
+                call = calls.get(failure["zip_entry"].rpartition("/")[0])
+                if call is not None:
+                    failure["dangerous_loading_call"] = call
+                    count += 1
+            if count:
+                noun = "block" if count == 1 else "blocks"
+                record.message += (
+                    f". Dangerous code found in loading instructions. "
+                    f"Could not verify numeric-only use of {count} storage {noun}."
+                )
 
     def _review_ambiguous_storage(
         self,

@@ -337,6 +337,18 @@ of `torch`, `transformers`, and `accelerate` used by your deployment in the scan
 A `call_graph_source_unavailable` notice identifies the unresolved reference. The scan stays inconclusive
 until ModelAudit can inspect it. ModelAudit does not load the checkpoint to resolve these calls.
 
+For pyannote checkpoints, install approved copies of `torch` and `pyannote.audio` matching
+your deployment in the same Python environment as ModelAudit. Run
+`python -m pip show torch pyannote.audio` there and check that the scanner can read
+`pyannote/audio/core/task.py` under the reported package location. Rerun with
+`python -m modelaudit scan --no-cache <checkpoint>`. If source notices persist, include the
+unresolved references and installed versions in the report.
+
+Source availability and storage coverage are separate checks. A dangerous call in
+`data.pkl` prevents certification of a tensor-only layout. If the search inside any
+storage blocks is also inconclusive, **Pickle Discovery** lists them and identifies the
+dangerous loading call. Keep the checkpoint blocked even if all checks finish.
+
 - Run `modelaudit doctor --show-failed` to list unavailable scanners and missing optional deps.
 - Run `modelaudit debug --json` to collect environment/config diagnostics for bug reports. Inspect the raw output and remove sensitive values before sharing it.
 - Use `modelaudit cache cleanup --max-age 30` to remove stale cache entries safely.
