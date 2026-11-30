@@ -182,6 +182,14 @@ def _pinned_macos_shard(source_fd: int, staging_fd: int, path: Path) -> Iterator
     """Bind the staged clone to the source and detect even temporary directory swaps."""
     import select
 
+    @contextmanager
+    def open_fd(name: str | Path, flags: int, dir_fd: int | None = None) -> Iterator[int]:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | flags, dir_fd=dir_fd)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+
     events: Any = select
     with ExitStack() as descriptors, closing(events.kqueue()) as queue:
         # Watch from the root down. A restored TMPDIR ancestor can otherwise
@@ -192,8 +200,7 @@ def _pinned_macos_shard(source_fd: int, staging_fd: int, path: Path) -> Iterator
                 directory_fd = staging_fd
                 flags |= events.KQ_NOTE_WRITE
             else:
-                directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                descriptors.callback(os.close, directory_fd)
+                directory_fd = descriptors.enter_context(open_fd(directory, os.O_DIRECTORY))
             watch = events.kevent(directory_fd, filter=events.KQ_FILTER_VNODE, flags=events.KQ_EV_ADD, fflags=flags)
             queue.control([watch], 0, 0)
             observed = os.fstat(directory_fd)
@@ -205,8 +212,7 @@ def _pinned_macos_shard(source_fd: int, staging_fd: int, path: Path) -> Iterator
                 raise _ShardPinUnavailableError("shard staging directory changed while pinning")
         # Registration follows creation. Verify the actual data stream under the watch
         # so a replacement before registration cannot become the trusted snapshot.
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=staging_fd)
-        descriptors.callback(os.close, fd)
+        fd = descriptors.enter_context(open_fd(path.name, os.O_NONBLOCK, dir_fd=staging_fd))
         snapshot = os.fstat(fd)
         source = os.fstat(source_fd)
         if (
