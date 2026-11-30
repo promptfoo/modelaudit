@@ -344,15 +344,10 @@ class TestShardedModelDetector:
             resolve.assert_not_called()
 
     @pytest.mark.parametrize("valid_manifest", [True, False])
-    def test_zero_based_streaming_exit_code(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid_manifest: bool
-    ) -> None:
+    def test_zero_based_streaming_exit_code(self, tmp_path: Path, valid_manifest: bool) -> None:
         from modelaudit.core import scan_model_streaming
         from modelaudit.core_results import determine_exit_code
-        from modelaudit.utils.file.handlers import _pinned_windows_shard_scan_path
 
-        if sys.platform == "darwin":
-            monkeypatch.setattr("modelaudit.core._pinned_shard_scan_path", _pinned_windows_shard_scan_path)
         shard = tmp_path / "model-00000-of-00001.safetensors"
         (tmp_path / "model.safetensors.index.json").write_text(
             json.dumps({"weight_map": {"a": shard.name if valid_manifest else "other.safetensors"}})
@@ -836,7 +831,6 @@ class TestShardedModelDetector:
             for check in result.checks
         )
 
-    @pytest.mark.skipif(sys.platform == "darwin", reason="macOS lacks traversable descriptor-bound scan paths")
     def test_shard_target_swap_during_scan_discards_clean_result(
         self,
         tmp_path: Path,
@@ -882,7 +876,6 @@ class TestShardedModelDetector:
         assert any(check.name == "Shard Scan" and check.status == CheckStatus.FAILED for check in result.checks)
         assert not any(check.name == "Clean Replacement Accepted" for check in result.checks)
 
-    @pytest.mark.skipif(sys.platform == "darwin", reason="macOS lacks traversable descriptor-bound scan paths")
     @pytest.mark.skipif(os.name == "nt", reason="Windows open-handle pinning prevents target replacement")
     def test_shard_target_swap_during_scan_preserves_security_findings(
         self,
@@ -928,7 +921,6 @@ class TestShardedModelDetector:
         )
         assert any(issue.message == "Malicious shard payload detected" for issue in result.issues)
 
-    @pytest.mark.skipif(sys.platform == "darwin", reason="macOS lacks traversable descriptor-bound scan paths")
     @pytest.mark.skipif(os.name == "nt", reason="Windows open-handle pinning prevents target replacement")
     def test_shard_target_aba_during_scan_cannot_hide_malicious_content(
         self,
@@ -981,7 +973,6 @@ class TestShardedModelDetector:
         assert result.success is False
         assert any(check.name == "Malicious Shard Payload" for check in result.checks)
 
-    @pytest.mark.skipif(sys.platform == "darwin", reason="macOS lacks traversable descriptor-bound scan paths")
     def test_shard_scanner_os_error_after_pinning_is_scan_error(self, tmp_path: Path) -> None:
         """A scanner read failure after pinning is not a pin-setup failure."""
         shard_one = tmp_path / "checkpoint_1.pt"
@@ -1010,13 +1001,12 @@ class TestShardedModelDetector:
             for check in result.checks
         )
 
-    @pytest.mark.skipif(os.name == "nt", reason="Windows uses open-handle hard-link pinning")
     def test_shard_pin_unavailable_fails_explicitly(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """A platform without descriptor paths must fail before scanning a mutable pathname."""
+        """An unverified descriptor must fail before the scanner reads the shard."""
         shard_one = tmp_path / "checkpoint_1.pt"
         shard_two = tmp_path / "checkpoint_2.pt"
         shard_one.write_bytes(b"first")
@@ -1028,10 +1018,7 @@ class TestShardedModelDetector:
                 scanned_paths.append(shard_path)
                 return super().scan(shard_path)
 
-        monkeypatch.setattr(
-            "modelaudit.utils.file.handlers._descriptor_path_for_open_file",
-            lambda _file_fd: None,
-        )
+        monkeypatch.setattr(handlers, "_validated_stat_matches_target", lambda *_args: False)
 
         result = AdvancedFileHandler(str(shard_one), RecordingScanner()).scan()
 

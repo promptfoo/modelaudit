@@ -90,6 +90,7 @@ from .telemetry import (
     record_scan_started,
 )
 from .utils import resolve_dvc_file_with_metadata, should_skip_file
+from .utils._path_hardening import _darwin_fd_has_extended_acl
 from .utils.file.handlers import ShardedModelDetector, ValidatedShardTargets
 from .utils.helpers.auto_defaults import (
     apply_auto_overrides,
@@ -516,44 +517,6 @@ def _is_link_like_path(path: Path) -> bool:
     reparse_tag = getattr(path_stat, "st_reparse_tag", 0)
     name_surrogate_flag = 0x20000000
     return not reparse_tag or bool(reparse_tag & name_surrogate_flag)
-
-
-def _darwin_fd_has_extended_acl(fd: int) -> bool:
-    """Return whether a macOS descriptor has an extended ACL."""
-    if platform.system() != "Darwin":
-        return False
-
-    import ctypes
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    try:
-        libc.acl_get_fd.argtypes = (ctypes.c_int,)
-        libc.acl_get_fd.restype = ctypes.c_void_p
-        libc.acl_get_entry.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
-        libc.acl_valid.argtypes = (ctypes.c_void_p,)
-        libc.acl_free.argtypes = (ctypes.c_void_p,)
-    except AttributeError as exc:
-        raise OSError(errno.ENOSYS, "macOS ACL inspection is unavailable") from exc
-
-    ctypes.set_errno(0)
-    acl = libc.acl_get_fd(fd)
-    if acl is None:
-        error = ctypes.get_errno() or errno.EIO
-        if error == errno.ENOENT:  # No FILESEC_ACL on the pinned descriptor.
-            return False
-        raise OSError(error, os.strerror(error))
-    try:
-        entry = ctypes.c_void_p()
-        ctypes.set_errno(0)
-        if libc.acl_get_entry(acl, 0, ctypes.byref(entry)) == 0:  # ACL_FIRST_ENTRY
-            return True
-        error = ctypes.get_errno() or errno.EIO
-        # Darwin reports EINVAL for both an empty ACL and an invalid ACL.
-        if error == errno.EINVAL and libc.acl_valid(acl) == 0:
-            return False
-        raise OSError(error, os.strerror(error))
-    finally:
-        libc.acl_free(acl)
 
 
 def _directory_can_replace_entries(path: Path) -> bool:

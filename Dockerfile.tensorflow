@@ -1,4 +1,4 @@
-ARG PYTHON_IMAGE=python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
+ARG PYTHON_IMAGE=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 # Keep the major/minor version in sync with packages/modelaudit-picklescan/Cargo.toml rust-version.
 ARG PICKLESCAN_RUST_TOOLCHAIN=1.85.0
 ARG RUSTUP_VERSION=1.29.0
@@ -37,7 +37,7 @@ WORKDIR /app
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends --only-upgrade \
         apt bsdutils gzip libapt-pkg7.0 libc-bin libc6 libblkid1 liblastlog2-2 libmount1 libpcre2-8-0 libsmartcols1 libsqlite3-0 libssl3t64 \
-        libuuid1 login mount perl-base util-linux zlib1g \
+        libuuid1 libzstd1 login mount perl-base util-linux zlib1g \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 

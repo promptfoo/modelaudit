@@ -10,18 +10,19 @@ import logging
 import os
 import re
 import stat
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from contextvars import copy_context
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from .._path_hardening import _cross_view_ctime_matches
+from .._path_hardening import _cross_view_ctime_matches, _darwin_fd_has_extended_acl, _file_stat_matches
 from ..helpers.cache_decorator import (
     add_optional_dependency_availability_to_version_context,
     should_bypass_cache_for_safetensors_header_limit,
@@ -148,14 +149,9 @@ def _pinned_windows_shard_scan_path(
     finally:
         if pinned_scan is not None and pinned_stat is not None and pinned_fd is not None:
             try:
-                final_stat = os.fstat(pinned_fd)
+                pinned_scan.changed_during_scan |= not _file_stat_matches(pinned_stat, os.fstat(pinned_fd))
             except OSError:
                 pinned_scan.changed_during_scan = True
-            else:
-                identity_fields = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")
-                pinned_scan.changed_during_scan = any(
-                    getattr(pinned_stat, field) != getattr(final_stat, field) for field in identity_fields
-                )
         if pinned_fd is not None:
             os.close(pinned_fd)
         if staging_directory is not None:
@@ -165,12 +161,83 @@ def _pinned_windows_shard_scan_path(
             os.close(source_fd)
 
 
+def _macos_clone_id(fd: int) -> int:
+    """Read the APFS data stream identifier shared by unmodified clones."""
+    import ctypes
+    import struct
+
+    # getattrlist(2): request ATTR_CMNEXT_CLONEID in forkattr with FSOPT_ATTR_CMN_EXTENDED.
+    attributes = struct.pack("=HH5I", 5, 0, 0, 0, 0, 0, 0x100)
+    result = ctypes.create_string_buffer(12)
+    if ctypes.CDLL(None).fgetattrlist(fd, attributes, result, ctypes.c_size_t(len(result)), 0x20) != 0:
+        raise _ShardPinUnavailableError("cannot verify shard clone")
+    length, clone_id = struct.unpack("=IQ", result.raw)
+    if length != len(result) or not clone_id:
+        raise _ShardPinUnavailableError("missing shard clone identifier")
+    return int(clone_id)
+
+
+@contextmanager
+def _pinned_macos_shard(source_fd: int, staging_fd: int, path: Path) -> Iterator[_PinnedShardScan]:
+    """Bind the staged clone to the source and detect even temporary directory swaps."""
+    import select
+
+    @contextmanager
+    def open_fd(name: str | Path, flags: int, dir_fd: int | None = None) -> Iterator[int]:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | flags, dir_fd=dir_fd)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+
+    events: Any = select
+    with ExitStack() as descriptors, closing(events.kqueue()) as queue:
+        # Watch from the root down. A restored TMPDIR ancestor can otherwise
+        # redirect reads without changing either the clone or its immediate parent.
+        for directory in reversed(path.parents):
+            flags = events.KQ_NOTE_RENAME | events.KQ_NOTE_DELETE | events.KQ_NOTE_REVOKE
+            if directory == path.parent:
+                directory_fd = staging_fd
+                flags |= events.KQ_NOTE_WRITE
+            else:
+                directory_fd = descriptors.enter_context(open_fd(directory, os.O_DIRECTORY))
+            watch = events.kevent(directory_fd, filter=events.KQ_FILTER_VNODE, flags=events.KQ_EV_ADD, fflags=flags)
+            queue.control([watch], 0, 0)
+            observed = os.fstat(directory_fd)
+            if observed.st_uid not in (0, os.geteuid()) or (
+                observed.st_mode & 0o022 and not observed.st_mode & stat.S_ISVTX
+            ):
+                raise _ShardPinUnavailableError(f"unsafe shard staging ancestor: {directory}")
+            if not os.path.samestat(observed, directory.lstat()):
+                raise _ShardPinUnavailableError("shard staging directory changed while pinning")
+        # Registration follows creation. Verify the actual data stream under the watch
+        # so a replacement before registration cannot become the trusted snapshot.
+        fd = descriptors.enter_context(open_fd(path.name, os.O_NONBLOCK, dir_fd=staging_fd))
+        snapshot = os.fstat(fd)
+        source = os.fstat(source_fd)
+        if (
+            not stat.S_ISREG(snapshot.st_mode)
+            or (source.st_dev, source.st_size) != (snapshot.st_dev, snapshot.st_size)
+            or _macos_clone_id(source_fd) != _macos_clone_id(fd)
+            or not os.path.samestat(snapshot, path.lstat())
+        ):
+            raise _ShardPinUnavailableError("private shard snapshot changed while pinning")
+        pinned = _PinnedShardScan(str(path))
+        yield pinned
+        try:
+            pinned.changed_during_scan = not _file_stat_matches(snapshot, os.fstat(fd)) or bool(
+                queue.control(None, 1, 0)
+            )
+        except OSError:
+            pinned.changed_during_scan = True
+
+
 @contextmanager
 def _pinned_shard_scan_path(
     resolved_path: str,
     target: dict[str, int | str],
 ) -> Iterator[_PinnedShardScan]:
-    """Expose a validated shard through a directory descriptor immune to pathname ABA swaps."""
+    """Bind the scan to validated shard content and detect changes during scanning."""
     if os.name == "nt":
         with _pinned_windows_shard_scan_path(resolved_path, target) as windows_pinned_scan:
             yield windows_pinned_scan
@@ -209,11 +276,9 @@ def _pinned_shard_scan_path(
         if not _validated_stat_matches_target(source_stat, target):
             raise _ShardPinUnavailableError("validated shard target changed before pinning")
 
-        source_descriptor_path = _descriptor_path_for_open_file(source_fd)
-        if source_descriptor_path is None:
-            raise _ShardPinUnavailableError("platform cannot expose the opened shard descriptor")
-
-        staging_path = Path(tempfile.mkdtemp(prefix=".modelaudit_scan_"))
+        macos = sys.platform == "darwin"
+        temp_root = os.path.realpath(tempfile.gettempdir()) if macos else None
+        staging_path = Path(tempfile.mkdtemp(prefix=".modelaudit_scan_", dir=temp_root))
         initial_staging_stat = os.stat(staging_path, follow_symlinks=False)
         staging_fd = os.open(staging_path, directory_flags)
         staging_stat = os.fstat(staging_fd)
@@ -226,6 +291,32 @@ def _pinned_shard_scan_path(
         ):
             raise _ShardPinUnavailableError("private shard staging directory changed while opening")
 
+        if macos:
+            import ctypes
+
+            if source_stat.st_dev != staging_stat.st_dev:
+                raise _ShardPinUnavailableError("set TMPDIR to a private directory on the shard's APFS volume")
+            if _darwin_fd_has_extended_acl(staging_fd):
+                raise _ShardPinUnavailableError("private shard directory inherited an extended ACL")
+            # Clones inherit file flags that can prevent cleanup.
+            locked = stat.UF_IMMUTABLE | stat.SF_IMMUTABLE | stat.UF_APPEND | stat.SF_APPEND | stat.SF_NOUNLINK
+            if getattr(source_stat, "st_flags", 0) & locked:
+                raise _ShardPinUnavailableError("file flags would prevent removing the staged shard")
+            # macOS cannot traverse /dev/fd/<directory>. Clone from the validated
+            # descriptor to preserve the filename and give each open its own offset.
+            clone = ctypes.CDLL(None, use_errno=True).fclonefileat
+            if clone(source_fd, staging_fd, os.fsencode(pinned_name), 2) != 0:  # CLONE_NOOWNERCOPY
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error))
+            pinned_created = True
+            pinned_stat = source_stat
+            with _pinned_macos_shard(source_fd, staging_fd, staging_path / pinned_name) as pinned_scan:
+                yield pinned_scan
+            return
+
+        source_descriptor_path = _descriptor_path_for_open_file(source_fd)
+        if source_descriptor_path is None:
+            raise _ShardPinUnavailableError("platform cannot expose the opened shard descriptor")
         os.symlink(source_descriptor_path, pinned_name, dir_fd=staging_fd)
         pinned_created = True
         pinned_stat = os.stat(pinned_name, dir_fd=staging_fd)
@@ -249,14 +340,9 @@ def _pinned_shard_scan_path(
     finally:
         if pinned_scan is not None and pinned_stat is not None and source_fd is not None:
             try:
-                final_stat = os.fstat(source_fd)
+                pinned_scan.changed_during_scan |= not _file_stat_matches(pinned_stat, os.fstat(source_fd))
             except OSError:
                 pinned_scan.changed_during_scan = True
-            else:
-                identity_fields = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")
-                pinned_scan.changed_during_scan = any(
-                    getattr(pinned_stat, field) != getattr(final_stat, field) for field in identity_fields
-                )
         if pinned_created and staging_fd is not None:
             with suppress(OSError):
                 os.unlink(pinned_name, dir_fd=staging_fd)
@@ -927,7 +1013,7 @@ def _shard_boundary_failure_result(scanner_name: str, file_path: str, details: d
     result.add_check(
         name="Sharded Model Boundary Check",
         passed=False,
-        message="Validated shard path changed before scanning; scan coverage is incomplete.",
+        message="Validated shard path or content changed. Scan coverage is incomplete.",
         severity=IssueSeverity.INFO,
         location=file_path,
         details={
@@ -1486,6 +1572,7 @@ class ParallelShardHandler:
                 location=shard_path,
                 details={
                     "error": "descriptor-bound shard pinning unavailable",
+                    "pin_failure": str(error),
                     "exception_type": type(error).__name__,
                     "analysis_incomplete": True,
                     "scan_outcome": "inconclusive",
@@ -1499,8 +1586,7 @@ class ParallelShardHandler:
                 if pinned_scan is not None and pinned_scan.changed_during_scan:
                     raise OSError(f"Validated shard content changed during scanning: {Path(shard_path).name}")
                 post_scan_stat = target_validator("during scanning", ignore_ctime=pinned_scan is not None)
-                identity_fields = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")
-                if any(getattr(validated_stat, field) != getattr(post_scan_stat, field) for field in identity_fields):
+                if not _file_stat_matches(validated_stat, post_scan_stat):
                     raise OSError(f"Validated shard target changed during scanning: {Path(shard_path).name}")
             except OSError as error:
                 # Keep security findings already observed, but discard passing
