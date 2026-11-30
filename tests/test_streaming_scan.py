@@ -1271,13 +1271,51 @@ def test_streaming_changed_pin_invalidates_singleton_shard(
 
         monkeypatch.setattr("modelaudit.core.scan_file", retarget)
 
-    result = scan_model_streaming(iter([(shard, True)]), delete_after_scan=False, cache_enabled=False)
+    result = scan_model_streaming(iter([(shard, True)]), cache_enabled=False)
 
+    assert shard.exists()
     assert not result.success and result.has_errors
     assert determine_exit_code(result) == 2
     assert not result.content_hash
     assert result.file_metadata[str(shard)].file_hashes is None
     assert any(check.details.get("scan_outcome_reason") == "shard_boundary_changed" for check in result.checks)
+
+
+@pytest.mark.parametrize("replace_link", [False, True])
+def test_streaming_retarget_before_first_shard_snapshot_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requires_symlinks: None, replace_link: bool
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    shard = root / "model-00001-of-00001.safetensors"
+    original = root / "original.safetensors" if replace_link else shard
+    header = b'{"__metadata__":{"format":"pt"}}'
+    original.write_bytes(struct.pack("<Q", len(header)) + header)
+    if replace_link:
+        shard.symlink_to(original)
+    outside = tmp_path / shard.name
+    outside.write_bytes(original.read_bytes())
+
+    def replace(source_path: str, **kwargs: Any) -> dict[str, dict[str, int | str]]:
+        shard.unlink()
+        if replace_link:
+            shard.write_bytes(b"unscanned replacement")
+        else:
+            shard.symlink_to(outside)
+        return _snapshot_validated_shard_target(source_path, **kwargs)
+
+    monkeypatch.setattr("modelaudit.core._snapshot_validated_shard_target", replace)
+    result = scan_model_streaming(iter([(shard, True)]), scan_root=str(root), cache_enabled=False)
+
+    if replace_link:
+        assert shard.read_bytes() == b"unscanned replacement"
+    else:
+        assert shard.is_symlink()
+    assert not result.success and result.has_errors
+    assert determine_exit_code(result) == 2
+    assert not result.content_hash
+    assert result.file_metadata[str(shard)].file_hashes is None
+    assert any(check.details.get("scan_outcome_reason") == "shard_pin_unavailable" for check in result.checks)
 
 
 def test_scan_model_streaming_does_not_reconcile_distinct_remote_model_directories() -> None:
