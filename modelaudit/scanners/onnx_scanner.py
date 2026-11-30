@@ -16589,6 +16589,7 @@ class _OnnxLiteTensor:
     data_type: int = 0
     dims: list[int] = field(default_factory=list)
     data_location: int = 0
+    has_uncounted_varints: bool = False
     external_data: list[_OnnxLiteStringEntry] = field(default_factory=list)
     raw_data: Any = b""
     float_data: Any = field(default_factory=lambda: _OnnxLengthOnlySequence(0))
@@ -17170,6 +17171,7 @@ def _parse_onnx_tensor(
                 # length is a conservative upper bound on element count and lets
                 # file-backed scans skip multi-GB payloads in constant work.
                 counts[key_name] += length
+                tensor.has_uncounted_varints |= length > 0
                 state.omitted_packed_varint_fields += 1
                 state.omitted_packed_varint_bytes += length
                 handle.seek(payload_end)
@@ -19645,11 +19647,50 @@ class OnnxScanner(BaseScanner):
                 },
             )
 
+    @staticmethod
+    def _inline_tensor_extent(tensor: Any) -> tuple[str, int, int]:
+        """Return the inline field and expected/observed lengths without materializing an array."""
+        import onnx
+
+        count = _onnx_shape_extent_product(tensor.dims)
+        if count < 0:
+            raise ValueError("Invalid or overflowing tensor shape")
+        kind = onnx.TensorProto.DataType.Name(tensor.data_type)
+        packed_bits = {
+            "UINT2": 2,
+            "INT2": 2,
+            "UINT4": 4,
+            "INT4": 4,
+            "FLOAT4E2M1": 4,
+            "FLOAT6E2M3": 6,
+            "FLOAT6E3M2": 6,
+        }.get(kind)
+        raw_size = len(tensor.raw_data)
+        typed = {
+            field: len(getattr(tensor, field))
+            for field in ("float_data", "int32_data", "string_data", "int64_data", "double_data", "uint64_data")
+        }
+        if raw_size:
+            if kind == "STRING" or any(typed.values()):
+                raise ValueError("Unexpected raw tensor storage")
+            bits = packed_bits or 8 * int(_tensor_data_type_to_np_dtype(tensor.data_type).itemsize)
+            return "raw_data", (count * bits + 7) // 8, raw_size
+        field = onnx.helper.tensor_dtype_to_field(tensor.data_type)
+        if any(length for name, length in typed.items() if name != field):
+            raise ValueError(f"Unexpected typed payload for {kind}")
+        if isinstance(tensor, _OnnxLiteTensor) and tensor.has_uncounted_varints:
+            raise ValueError("Packed integer count unavailable in file-backed scan")
+        if packed_bits in (2, 4):
+            count = (count * packed_bits + 7) // 8
+        elif kind in {"COMPLEX64", "COMPLEX128"}:
+            count *= 2
+        return field, count, typed[field]
+
     def _check_tensor_sizes(self, model: Any, path: str, result: ScanResult) -> None:
         valid_count = 0
         valid_samples: list[dict[str, Any]] = []
-        truncated_count = 0
-        truncated_samples: list[dict[str, Any]] = []
+        mismatch_count = 0
+        mismatch_samples: list[dict[str, Any]] = []
         failure_count = 0
         failure_samples: list[dict[str, Any]] = []
         for tensor in model.graph.initializer:
@@ -19659,53 +19700,50 @@ class OnnxScanner(BaseScanner):
 
             if tensor.data_location == onnx.TensorProto.EXTERNAL:
                 continue
-            if tensor.raw_data:
-                try:
-                    dtype = _tensor_data_type_to_np_dtype(tensor.data_type)
-                    num_elem = 1
-                    for d in tensor.dims:
-                        num_elem *= d
-                    expected_size = int(num_elem) * int(dtype.itemsize)
-                    actual_size = len(tensor.raw_data)
-                    if actual_size < expected_size:
-                        truncated_count += 1
-                        if len(truncated_samples) < 5:
-                            truncated_samples.append(
-                                {
-                                    "tensor": tensor.name,
-                                    "expected_size": expected_size,
-                                    "actual_size": actual_size,
-                                }
-                            )
-                    else:
-                        valid_count += 1
-                        if len(valid_samples) < 5:
-                            valid_samples.append({"tensor": tensor.name, "size": actual_size})
-                except Exception as e:
-                    _mark_inconclusive_scan_result(result, ONNX_STRUCTURE_INCONCLUSIVE_REASON)
-                    failure_count += 1
-                    if len(failure_samples) < 5:
-                        failure_samples.append(
-                            {
-                                "tensor": tensor.name,
-                                "data_type": int(tensor.data_type),
-                                "exception": str(e),
-                                "exception_type": type(e).__name__,
-                            }
-                        )
+            try:
+                field_name, expected, actual = self._inline_tensor_extent(tensor)
+            except Exception as e:
+                failure_count += 1
+                if len(failure_samples) < 5:
+                    failure_samples.append(
+                        {
+                            "tensor": tensor.name,
+                            "data_type": int(tensor.data_type),
+                            "exception": str(e),
+                            "exception_type": type(e).__name__,
+                        }
+                    )
+                continue
+            if actual != expected:
+                mismatch_count += 1
+                if len(mismatch_samples) < 5:
+                    mismatch_samples.append(
+                        {
+                            "tensor": tensor.name,
+                            "field": field_name,
+                            "expected_size": expected,
+                            "actual_size": actual,
+                        }
+                    )
+            else:
+                valid_count += 1
+                if len(valid_samples) < 5:
+                    valid_samples.append({"tensor": tensor.name, "field": field_name, "size": actual})
 
-        if truncated_count:
+        if failure_count or mismatch_count:
+            _mark_inconclusive_scan_result(result, ONNX_STRUCTURE_INCONCLUSIVE_REASON)
+        if mismatch_count:
             result.add_check(
                 name="Tensor Size Validation",
                 passed=False,
-                message=f"{truncated_count} ONNX tensor payload(s) appear truncated",
+                message=f"{mismatch_count} ONNX tensor payload(s) differ from the declared size",
                 severity=IssueSeverity.INFO,
                 location=path,
                 rule_code="S703",
                 details={
-                    "affected_tensor_count": truncated_count,
-                    "sample_tensors": truncated_samples,
-                    "samples_truncated": truncated_count > len(truncated_samples),
+                    "affected_tensor_count": mismatch_count,
+                    "sample_tensors": mismatch_samples,
+                    "samples_truncated": mismatch_count > len(mismatch_samples),
                 },
             )
         if valid_count:

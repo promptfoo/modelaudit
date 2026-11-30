@@ -86,3 +86,27 @@ def test_weight_statistics_are_optional_in_normal_scans(tmp_path: Path) -> None:
 
     custom = create_onnx_model(tmp_path, custom=True)
     assert any("custom operator" in issue.message.lower() for issue in OnnxScanner().scan(str(custom)).issues)
+
+
+def test_optional_statistics_still_require_exact_payload_sizes(tmp_path: Path) -> None:
+    import pytest
+
+    onnx = pytest.importorskip("onnx")
+    from modelaudit.cache.cache_policy import should_cache_scan_result
+    from modelaudit.scanners.onnx_scanner import ONNX_STRUCTURE_INCONCLUSIVE_REASON
+    from tests.scanners.test_onnx_scanner import create_onnx_model
+
+    path = create_onnx_model(tmp_path, tensor_shape=(1, 1), initializer_consumer="MatMul")
+    model = onnx.load(str(path))
+    weight = model.graph.initializer[0]
+    for raw in (False, True):
+        weight.ClearField("float_data")
+        if raw:
+            weight.raw_data = bytes(400)
+        else:
+            weight.float_data.extend([1.0] * 100)
+        path.write_bytes(model.SerializeToString())
+        result = OnnxScanner().scan(str(path))
+        assert not result.success
+        assert ONNX_STRUCTURE_INCONCLUSIVE_REASON in result.metadata["scan_outcome_reasons"]
+        assert not should_cache_scan_result(result.to_dict())
