@@ -762,7 +762,6 @@ class PyTorchZipScanner(BaseScanner):
                         validated_storage_data_pkl_members.storage_member_sizes_by_data_pkl
                     ),
                 )
-                self._explain_unverified_storage_calls(result, path)
                 self._scan_nested_zip_members(zip_file, safe_entries, result, path)
                 self._check_timeout()  # Check timeout after pickle scanning
 
@@ -1831,29 +1830,27 @@ class PyTorchZipScanner(BaseScanner):
         return pickle_files
 
     @staticmethod
-    def _explain_unverified_storage_calls(result: ScanResult, path: str) -> None:
-        """Link a failed tensor-only check to an actual invocation in its own control stream."""
-        if result.metadata.get("hidden_pickle_coverage") != "inconclusive":
-            return
-        calls: dict[str, dict[str, Any]] = {}
-        for issue in result.issues:
+    def _primary_loading_call(member: ScanResult, name: str, source: str) -> dict[str, Any] | None:
+        """Only the first pickle in data.pkl controls the loader's storage use."""
+        end = member.metadata.get("first_pickle_end_pos")
+        if name.rsplit("/", 1)[-1] != "data.pkl" or type(end) is not int:
+            return None
+        for issue in member.issues:
             details = issue.details
-            control = details.get("pickle_filename")
+            position = details.get("opcode_position")
             if (
                 issue.severity == IssueSeverity.CRITICAL
                 and details.get("pickle_rule_code") == "DANGEROUS_CALL"
-                and isinstance(control, str)
-                and control.endswith("/data.pkl")
-                and details.get("pickle_source") == f"{path}:{control}"
+                and details.get("pickle_source") == source
+                and "nested_source" not in details
+                and type(position) is int
+                and 0 <= position < end
             ):
-                calls.setdefault(
-                    control.removesuffix(".pkl"),
-                    {
-                        "control": control,
-                        "callable": details.get("import_reference"),
-                        "position": details.get("opcode_position"),
-                    },
-                )
+                return {"control": name, "callable": details.get("import_reference"), "position": position}
+        return None
+
+    @staticmethod
+    def _explain_unverified_storage_calls(result: ScanResult, path: str, calls: dict[str, dict[str, Any]]) -> None:
         if not calls:
             return
         for record in chain[Check | Issue](result.checks, result.issues):
@@ -8041,6 +8038,7 @@ class PyTorchZipScanner(BaseScanner):
         """Scan all discovered pickle files for malicious content"""
         bytes_scanned = 0
         clean_pickle_entry_ids: set[int] = set()
+        loading_calls: dict[str, dict[str, Any]] = {}
 
         original_file_size = int(result.metadata.get("file_size") or 0)
         if original_file_size <= 0:
@@ -8156,6 +8154,10 @@ class PyTorchZipScanner(BaseScanner):
             ):
                 clean_pickle_entry_ids.add(id(info))
 
+            if result.metadata.get("hidden_pickle_coverage") == "inconclusive":
+                call = self._primary_loading_call(sub_result, name, pickle_source)
+                if call is not None:
+                    loading_calls[name.removesuffix(".pkl")] = call
             result.merge_member_result(sub_result, name)
             self._record_pickle_member_outcome(
                 result,
@@ -8165,6 +8167,7 @@ class PyTorchZipScanner(BaseScanner):
                 referenced_storage_bytes=info.file_size if name in trusted_storage_blob_members else None,
             )
 
+        self._explain_unverified_storage_calls(result, path, loading_calls)
         return bytes_scanned, clean_pickle_entry_ids
 
     @staticmethod
