@@ -7304,11 +7304,6 @@ class TestModelDownloadStreaming:
         has_index = scenario.startswith("index")
         total = 3 if scenario == "missing-third" else 2
         local = f"model-00001-of-{total:05d}.safetensors"
-        if sys.platform == "darwin":
-            # macOS cannot expose the descriptor-relative directory used by the POSIX pin.
-            from modelaudit.utils.file.handlers import _pinned_windows_shard_scan_path
-
-            monkeypatch.setattr("modelaudit.core._pinned_shard_scan_path", _pinned_windows_shard_scan_path)
         remote = ("other/" if scenario == "other-directory" else "") + f"model-00002-of-{total:05d}.safetensors"
         filenames = [local, remote]
         frame, header_len = _make_safetensors_frame(

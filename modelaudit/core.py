@@ -154,6 +154,7 @@ from modelaudit.utils.file.handlers import (
     ShardedModelDetector,
     ValidatedShardTargets,
     _pinned_shard_scan_path,
+    _preserve_findings_with_shard_boundary_failure,
     _ShardPinUnavailableError,
     _summarize_missing_shard_indices,
     _zero_based_singleton_manifest,
@@ -7787,7 +7788,8 @@ def scan_model_streaming(
                         selected_resolved_path = resolved_target
                         try:
                             pinned_scan_context = _pinned_shard_scan_path(resolved_target, initial_target)
-                            scan_path = Path(pinned_scan_context.__enter__().path)
+                            pinned_shard = pinned_scan_context.__enter__()
+                            scan_path = Path(pinned_shard.path)
                             pre_scan_shard_target = _snapshot_validated_shard_target(
                                 str(source_path),
                                 resolved_path=resolved_target,
@@ -7967,14 +7969,6 @@ def scan_model_streaming(
                 if scan_result:
                     _normalize_unclassified_scan_failure(scan_result)
                     resolved_report_path = str(scan_path)
-                    metadata_dict = dict(scan_result.metadata or {})
-                    metadata_dict.setdefault("file_size", scan_path.stat().st_size)
-                    if report_path != resolved_report_path:
-                        metadata_dict.setdefault("source_path", report_path)
-                        metadata_dict.setdefault("resolved_path", selected_resolved_path)
-                    operational_scan_failure = _scan_result_has_operational_error(scan_result)
-                    if operational_scan_failure:
-                        preserve_shard_reconciliation_errors = True
                     post_scan_shard_target = _snapshot_validated_shard_target(
                         str(source_path),
                         resolved_path=selected_resolved_path,
@@ -7988,6 +7982,22 @@ def scan_model_streaming(
                     if pinned_scan_context is not None:
                         pinned_scan_context.__exit__(None, None, None)
                         pinned_scan_context = None
+                        if pinned_shard.changed_during_scan:
+                            stable_while_scanning = False
+                            aggregate_hash_complete = False
+                            _preserve_findings_with_shard_boundary_failure(
+                                scan_result, scan_result.scanner_name, report_path, {"reason": "shard_pin_changed"}
+                            )
+                    metadata_dict = dict(scan_result.metadata or {})
+                    metadata_dict.setdefault(
+                        "file_size", initial_target["size"] if initial_shard_target else scan_path.stat().st_size
+                    )
+                    if report_path != resolved_report_path:
+                        metadata_dict.setdefault("source_path", report_path)
+                        metadata_dict.setdefault("resolved_path", selected_resolved_path)
+                    operational_scan_failure = _scan_result_has_operational_error(scan_result)
+                    if operational_scan_failure:
+                        preserve_shard_reconciliation_errors = True
                     final_shard_target = _snapshot_validated_shard_target(
                         str(source_path),
                         resolved_path=selected_resolved_path,

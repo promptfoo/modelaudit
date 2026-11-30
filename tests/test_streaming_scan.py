@@ -1219,15 +1219,14 @@ def test_streaming_shard_scan_does_not_require_hard_link_support() -> None:
         assert not any(check.details.get("scan_outcome_reason") == "missing_model_shards" for check in result.checks)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows uses open-handle hard-link pinning")
 def test_streaming_shard_pin_failure_is_explicit_operational_error() -> None:
-    """Platforms without descriptor paths must report the pin failure explicitly."""
+    """An unverified descriptor must cause an explicit operational error."""
     header = b'{"__metadata__":{"format":"pt"}}'
     with tempfile.TemporaryDirectory(prefix="modelaudit_stream_") as shard_directory:
         shard = Path(shard_directory) / "model-00001-of-00002.safetensors"
         shard.write_bytes(struct.pack("<Q", len(header)) + header)
 
-        with patch("modelaudit.utils.file.handlers._descriptor_path_for_open_file", return_value=None):
+        with patch("modelaudit.utils.file.handlers._validated_stat_matches_target", return_value=False):
             result = scan_model_streaming(
                 file_generator=iter([(shard, True)]),
                 timeout=30,
@@ -1241,6 +1240,20 @@ def test_streaming_shard_pin_failure_is_explicit_operational_error() -> None:
         assert determine_exit_code(result) == 2
         assert any(check.details.get("scan_outcome_reason") == "shard_pin_unavailable" for check in result.checks)
         assert not any(check.details.get("scan_outcome_reason") == "missing_model_shards" for check in result.checks)
+
+
+def test_streaming_changed_pin_invalidates_singleton_shard(tmp_path: Path) -> None:
+    shard = tmp_path / "model-00001-of-00001.safetensors"
+    header = b'{"__metadata__":{"format":"pt"}}'
+    shard.write_bytes(struct.pack("<Q", len(header)) + header)
+
+    with patch("modelaudit.utils.file.handlers._file_stat_matches", return_value=False):
+        result = scan_model_streaming(iter([(shard, True)]), delete_after_scan=False, cache_enabled=False)
+
+    assert not result.success and result.has_errors
+    assert determine_exit_code(result) == 2
+    assert not result.content_hash
+    assert any(check.details.get("scan_outcome_reason") == "shard_boundary_changed" for check in result.checks)
 
 
 def test_scan_model_streaming_does_not_reconcile_distinct_remote_model_directories() -> None:
