@@ -58,7 +58,7 @@ def _dimensions(tokens: Iterator[_Token]) -> list[int]:
     return dims
 
 
-def _tensor(tokens: Iterator[_Token], sizes: Mapping[str, int]) -> bool:
+def _tensor(tokens: Iterator[_Token], sizes: Mapping[str, int], *, legacy: bool = False) -> bool:
     # The only consumer of BINPERSID is _rebuild_tensor_v2. No custom hooks,
     # storage classes, device tags or out-of-bounds views qualify.
     if (
@@ -78,6 +78,7 @@ def _tensor(tokens: Iterator[_Token], sizes: Mapping[str, int]) -> bool:
         or loc_op != "BINUNICODE"
         or not isinstance(location, str)
         or not re.fullmatch(r"cpu|cuda:[0-9]+", location)
+        or (legacy and next(tokens)[0] != "NONE")  # No legacy storage view.
         or next(tokens)[0] != "TUPLE"
         or next(tokens)[0] != "BINPERSID"
     ):
@@ -88,14 +89,64 @@ def _tensor(tokens: Iterator[_Token], sizes: Mapping[str, int]) -> bool:
         return False
     if offset + sum((d - 1) * s for d, s in zip(dims, strides, strict=True)) >= size:
         return False
+    if next(tokens)[0] not in {"NEWFALSE", "NEWTRUE"}:
+        return False
+    if legacy:
+        if next(tokens)[0] != "NONE":
+            return False
+    elif not _empty_ordered_dict(tokens):
+        return False
+    return next(tokens)[0] == "TUPLE" and next(tokens)[0] == "REDUCE"
+
+
+def _empty_ordered_dict(tokens: Iterator[_Token]) -> bool:
     return (
-        next(tokens)[0] in {"NEWFALSE", "NEWTRUE"}
-        and next(tokens) == ("GLOBAL", "collections OrderedDict")
+        next(tokens) == ("GLOBAL", "collections OrderedDict")
         and next(tokens)[0] == "EMPTY_TUPLE"
         and next(tokens)[0] == "REDUCE"
-        and next(tokens)[0] == "TUPLE"
-        and next(tokens)[0] == "REDUCE"
     )
+
+
+def is_legacy_tensor_state_dict(data: bytes, sizes: Mapping[str, int], check_timeout: Callable[[], bool]) -> bool:
+    """Recognize the entire object stream after validating legacy storage records and boundaries."""
+    tokens = _tokens(data, check_timeout)
+    try:
+        if next(tokens) != ("PROTO", 2) or not _empty_ordered_dict(tokens) or next(tokens)[0] != "MARK":
+            return False
+        key = next(tokens)
+        if key[0] != "BINUNICODE":
+            return False
+        while key[0] == "BINUNICODE":
+            if next(tokens) != _REBUILD or not _tensor(tokens, sizes, legacy=True):
+                return False
+            key = next(tokens)
+        if key[0] != "SETITEMS":
+            return False
+        state = next(tokens)
+        if state[0] == "STOP":
+            return True
+        # Only OrderedDict._metadata with literal per-module versions may use BUILD.
+        if (
+            state[0] != "EMPTY_DICT"
+            or next(tokens) != ("BINUNICODE", "_metadata")
+            or not _empty_ordered_dict(tokens)
+            or next(tokens)[0] != "MARK"
+        ):
+            return False
+        while (key := next(tokens))[0] == "BINUNICODE":
+            if next(tokens)[0] != "EMPTY_DICT" or next(tokens) != ("BINUNICODE", "version"):
+                return False
+            _integer(next(tokens))
+            if next(tokens)[0] != "SETITEM":
+                return False
+        return (
+            key[0] == "SETITEMS"
+            and next(tokens)[0] == "SETITEM"
+            and next(tokens)[0] == "BUILD"
+            and next(tokens)[0] == "STOP"
+        )
+    except (ValueError, KeyError, IndexError, StopIteration, UnicodeError, OverflowError):
+        return False
 
 
 def uses_only_raw_tensors(data: bytes, sizes: Mapping[str, int], check_timeout: Callable[[], bool]) -> bool:

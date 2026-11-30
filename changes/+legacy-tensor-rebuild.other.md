@@ -1,0 +1,1 @@
+Legacy PyTorch scans can resolve the import warning for `_rebuild_tensor_v2` in a verified tensor state dictionary. This requires the installed PyTorch package and matching wheel hashes for its initializer and helper. ModelAudit rechecks that evidence on each scan.

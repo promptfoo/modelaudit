@@ -93,6 +93,8 @@ def _metadata_disqualifies_cache(metadata: Any) -> bool:
         return False
     if (
         bool(metadata.get("operational_error"))
+        # A verified import depends on the local PyTorch wheel and must be rechecked.
+        or metadata.get("legacy_tensor_rebuild_verified") is True
         or metadata.get("hidden_pickle_coverage") == "inconclusive"
         or metadata.get("relaxed_crc") is True
         or metadata.get("scan_outcome") == INCONCLUSIVE_SCAN_OUTCOME
