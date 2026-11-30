@@ -1238,21 +1238,45 @@ def test_streaming_shard_pin_failure_is_explicit_operational_error() -> None:
         assert result.success is False
         assert result.has_errors is True
         assert determine_exit_code(result) == 2
-        assert any(check.details.get("scan_outcome_reason") == "shard_pin_unavailable" for check in result.checks)
+        assert any(
+            check.details.get("scan_outcome_reason") == "shard_pin_unavailable"
+            and check.details.get("pin_failure") == "validated shard target changed before pinning"
+            for check in result.checks
+        )
         assert not any(check.details.get("scan_outcome_reason") == "missing_model_shards" for check in result.checks)
 
 
-def test_streaming_changed_pin_invalidates_singleton_shard(tmp_path: Path) -> None:
+@pytest.mark.parametrize("change", ["pin", "symlink"])
+def test_streaming_changed_pin_invalidates_singleton_shard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, change: str
+) -> None:
     shard = tmp_path / "model-00001-of-00001.safetensors"
     header = b'{"__metadata__":{"format":"pt"}}'
     shard.write_bytes(struct.pack("<Q", len(header)) + header)
 
-    with patch("modelaudit.utils.file.handlers._file_stat_matches", return_value=False):
-        result = scan_model_streaming(iter([(shard, True)]), delete_after_scan=False, cache_enabled=False)
+    if change == "pin":
+        monkeypatch.setattr("modelaudit.utils.file.handlers._file_stat_matches", lambda *_: False)
+    else:
+        request.getfixturevalue("requires_symlinks")
+        original = shard.rename(tmp_path / "original.safetensors")
+        replacement = tmp_path / "replacement.safetensors"
+        replacement.write_bytes(original.read_bytes())
+        shard.symlink_to(original)
+
+        def retarget(path: str, config: dict[str, Any]) -> ScanResult:
+            result = scan_file(path, config=config)
+            shard.unlink()
+            shard.symlink_to(replacement)
+            return result
+
+        monkeypatch.setattr("modelaudit.core.scan_file", retarget)
+
+    result = scan_model_streaming(iter([(shard, True)]), delete_after_scan=False, cache_enabled=False)
 
     assert not result.success and result.has_errors
     assert determine_exit_code(result) == 2
     assert not result.content_hash
+    assert result.file_metadata[str(shard)].file_hashes is None
     assert any(check.details.get("scan_outcome_reason") == "shard_boundary_changed" for check in result.checks)
 
 
