@@ -1,1 +1,0 @@
-ONNX weight statistics are now optional. Use `--strict` or pass `check_onnx_weights=True` to the Python scan API to check for outliers and require complete statistical coverage. Ordinary scans still check model structure, operators, external references and tensor sizes.
