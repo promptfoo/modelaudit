@@ -39,9 +39,11 @@ from .call_graph import (
     _interpreter_reference_is_trusted,
     _is_skippable_pytorch_storage_persistent_id_reference,
     _module_spec_fields_without_hooks,
+    _read_bounded_regular_file,
     _resolve_class_target,
     _runtime_module_attribute_without_hooks,
     _source_class_context,
+    _source_has_importable_untrusted_cache,
     class_static_attribute_lookup_is_proven_source_backed,
     find_analyzed_callable_call_graph_global_positions,
     find_dangerous_call_graphs,
@@ -3404,7 +3406,21 @@ def _collections_ordered_dict_binding_is_canonical() -> bool:
     return _runtime_module_attribute_without_hooks("collections", "OrderedDict") is _CANONICAL_COLLECTIONS_ORDERED_DICT
 
 
-def _torch_utils_origin_matches_installed_distribution() -> bool:
+def _verified_legacy_rebuild_origin() -> bool:
+    return _collections_ordered_dict_binding_is_canonical() and _torch_utils_origin_matches_installed_distribution(
+        verify_source=True
+    )
+
+
+def _torch_source_matches_record(source: Path, record: importlib_metadata.PackagePath) -> bool:
+    if not record.hash or record.hash.mode != "sha256":
+        return False
+    content, _ = _read_bounded_regular_file(source, 1024 * 1024)
+    digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).decode("ascii").rstrip("=")
+    return digest == record.hash.value and not _source_has_importable_untrusted_cache(source, content.decode("utf-8"))
+
+
+def _torch_utils_origin_matches_installed_distribution(*, verify_source: bool = False) -> bool:
     if import_only_module_requires_origin_review("torch._utils", "_rebuild_tensor_v2"):
         return False
     origins = _torch_and_utils_origins_without_imports()
@@ -3415,22 +3431,26 @@ def _torch_utils_origin_matches_installed_distribution() -> bool:
         distribution_files = distribution.files
         if distribution_files is None:
             return False
-        owned_files = {str(file).replace("\\", "/") for file in distribution_files}
-        if not {"torch/__init__.py", "torch/_utils.py"} <= owned_files:
+        sources = {"torch/__init__.py": Path(origins[0]), "torch/_utils.py": Path(origins[1])}
+        records = {}
+        for record in distribution_files:
+            name = str(record).replace("\\", "/")
+            if name in sources:
+                if verify_source and name in records:
+                    return False
+                records[name] = record
+        if records.keys() != sources.keys():
             return False
-        expected_torch_origin = Path(str(distribution.locate_file("torch/__init__.py"))).resolve()
-        expected_torch_utils_origin = Path(str(distribution.locate_file("torch/_utils.py"))).resolve()
-    except (importlib_metadata.PackageNotFoundError, OSError, RuntimeError, ValueError):
+        for name, source in sources.items():
+            if source.resolve() != Path(str(distribution.locate_file(name))).resolve():
+                return False
+            if verify_source and not _torch_source_matches_record(source, records[name]):
+                return False
+    except (AttributeError, importlib_metadata.PackageNotFoundError, OSError, RuntimeError, ValueError):
         return False
     if module_is_loaded_without_import_hooks("torch") or module_is_loaded_without_import_hooks("torch._utils"):
         return False
-    current_origins = _torch_and_utils_origins_without_imports()
-    if current_origins != origins:
-        return False
-    return (
-        Path(origins[0]).resolve() == expected_torch_origin
-        and Path(origins[1]).resolve() == expected_torch_utils_origin
-    )
+    return _torch_and_utils_origins_without_imports() == origins
 
 
 def _torch_and_utils_origins_without_imports() -> tuple[str, str] | None:

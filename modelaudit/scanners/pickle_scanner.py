@@ -14,14 +14,12 @@ import tokenize
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from importlib import metadata as importlib_metadata
 from itertools import chain, islice, pairwise
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar, TextIO, cast
 
 from modelaudit_picklescan import PickleScanner as StandalonePickleScanner
 from modelaudit_picklescan import api as _picklescan_api
-from modelaudit_picklescan import call_graph as _picklescan_call_graph
 from modelaudit_picklescan.call_graph import import_only_reference_is_proven_trusted
 
 from modelaudit.detectors.network_comm import (
@@ -1138,40 +1136,6 @@ def _matches_legacy_pytorch_preamble(data: bytes) -> bool:
             return False
         offset = end
     return True
-
-
-def _verified_legacy_rebuild_origin() -> bool:
-    """Require the installed-package origin checks and matching wheel hashes for both sources."""
-    try:
-        if not (
-            _picklescan_api._collections_ordered_dict_binding_is_canonical()
-            and _picklescan_api._torch_utils_origin_matches_installed_distribution()
-        ):
-            return False
-        origins = _picklescan_api._torch_and_utils_origins_without_imports()
-        if origins is None:
-            return False
-        paths = dict(zip(("torch/__init__.py", "torch/_utils.py"), origins, strict=True))
-        records = [f for f in importlib_metadata.files("torch") or () if str(f) in paths]
-        if len(records) != len(paths) or {str(f) for f in records} != paths.keys():
-            return False
-        for record in records:
-            source = Path(paths[str(record)])
-            if (
-                source.resolve() != Path(str(record.locate())).resolve()
-                or not record.hash
-                or record.hash.mode != "sha256"
-            ):
-                return False
-            content, _ = _picklescan_call_graph._read_bounded_regular_file(source, 1024 * 1024)
-            digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).decode("ascii").rstrip("=")
-            if digest != record.hash.value or _picklescan_call_graph._source_has_importable_untrusted_cache(
-                source, content.decode("utf-8")
-            ):
-                return False
-        return _picklescan_api._torch_and_utils_origins_without_imports() == origins
-    except (AttributeError, importlib_metadata.PackageNotFoundError, OSError, RuntimeError, ValueError):
-        return False
 
 
 def _legacy_pytorch_stream_layout(data: bytes) -> _LegacyPyTorchStreamLayout | None:
@@ -3003,6 +2967,7 @@ class PickleScanner(BaseScanner):
         checks = [check for check in result.checks if check.status == CheckStatus.FAILED and candidate(check)]
         if not checks:
             return
+        verify_origin = getattr(_picklescan_api, "_verified_legacy_rebuild_origin", None)
         sizes = {r.key: r.element_count * r.element_size for r in layout.storage_records or ()}
         if (
             result.metadata.get("pickle_report_status") != "complete"
@@ -3011,7 +2976,7 @@ class PickleScanner(BaseScanner):
             or not is_legacy_tensor_state_dict(control[start:end], sizes, self._check_timeout)
         ):
             reason = "Could not verify that the complete legacy checkpoint only rebuilds numeric tensors."
-        elif not _verified_legacy_rebuild_origin():
+        elif verify_origin is None or not verify_origin():
             reason = "Could not verify the PyTorch import paths, installed source hashes and bytecode caches."
         else:
             reason = None
@@ -3020,10 +2985,11 @@ class PickleScanner(BaseScanner):
                 record.message += f". {reason}"
             return
 
+        self._remove_private_actionable_failed_check_entries(
+            result,
+            [{"name": check.name, "rule_code": "NON_ALLOWLISTED_GLOBAL", "severity": "warning"} for check in checks],
+        )
         for check in checks:
-            self._remove_private_actionable_failed_check_entries(
-                result, [{"name": check.name, "rule_code": "NON_ALLOWLISTED_GLOBAL", "severity": "warning"}]
-            )
             check.status = CheckStatus.PASSED
             check.severity = IssueSeverity.INFO
             check.message = "Verified legacy tensor reconstruction with the installed PyTorch helper"

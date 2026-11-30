@@ -239,11 +239,16 @@ def _legacy_pytorch_object_stream(
     return bytes(object_stream)
 
 
-@pytest.mark.parametrize("case", ["verified", "untrusted", "extra_call", "tail", "bad_view", "extra_state"])
+@pytest.mark.parametrize(
+    "case", ["verified", "untrusted", "older_companion", "extra_call", "tail", "bad_view", "extra_state"]
+)
 def test_legacy_tensor_rebuild_requires_complete_state_and_trusted_helper(
     monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    monkeypatch.setattr(pickle_scanner, "_verified_legacy_rebuild_origin", lambda: case != "untrusted")
+    if case == "older_companion":
+        monkeypatch.delattr(picklescan_api, "_verified_legacy_rebuild_origin")
+    else:
+        monkeypatch.setattr(picklescan_api, "_verified_legacy_rebuild_origin", lambda: case != "untrusted")
     storage = _legacy_pytorch_storage_pid_tuple("0", 1, storage_type=b"ctorch\nFloatStorage\n")
     control = (
         b"\x80\x02ccollections\nOrderedDict\n)R("
@@ -303,11 +308,12 @@ def test_legacy_rebuild_rejects_alternate_bytecode(
     for source in sources:
         source.write_bytes(content)
     (info / "RECORD").write_text("".join(f"torch/{source.name},sha256={digest},{len(content)}\n" for source in sources))
-    monkeypatch.setattr(picklescan_api, "_torch_utils_origin_matches_installed_distribution", lambda: True)
+    monkeypatch.setattr(picklescan_api, "import_only_module_requires_origin_review", lambda *_: False)
+    monkeypatch.setattr(picklescan_api, "module_is_loaded_without_import_hooks", lambda _: False)
     monkeypatch.setattr(picklescan_api, "_torch_and_utils_origins_without_imports", lambda: tuple(map(str, sources)))
-    monkeypatch.setattr(pickle_scanner.importlib_metadata, "files", lambda _: PathDistribution(info).files)
+    monkeypatch.setattr(picklescan_api.importlib_metadata, "distribution", lambda _: PathDistribution(info))
     monkeypatch.setattr(sys, "pycache_prefix", str(tmp_path / "cache"))
-    assert pickle_scanner._verified_legacy_rebuild_origin()
+    assert picklescan_api._verified_legacy_rebuild_origin()
     alternate = tmp_path / "alternate.py"
     alternate.write_bytes(b"value = 2\n")
     py_compile.compile(
@@ -316,7 +322,7 @@ def test_legacy_rebuild_rejects_alternate_bytecode(
         invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
         doraise=True,
     )
-    assert not pickle_scanner._verified_legacy_rebuild_origin()
+    assert not picklescan_api._verified_legacy_rebuild_origin()
 
 
 def _legacy_pytorch_object_stream_from_pid(pid_tuple: bytes) -> bytes:
