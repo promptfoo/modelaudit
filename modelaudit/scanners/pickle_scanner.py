@@ -14,11 +14,12 @@ import tokenize
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from itertools import islice, pairwise
+from itertools import chain, islice, pairwise
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar, TextIO, cast
 
 from modelaudit_picklescan import PickleScanner as StandalonePickleScanner
+from modelaudit_picklescan import api as _picklescan_api
 from modelaudit_picklescan.call_graph import import_only_reference_is_proven_trusted
 
 from modelaudit.detectors.network_comm import (
@@ -37,6 +38,7 @@ from ..scanner_results import (
 )
 from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, CheckStatus, IssueSeverity, ScanResult, logger
 from .picklescan_adapter import pickle_report_to_scan_result, scan_options_from_config
+from .pytorch_zip_support.tensor_usage import is_legacy_tensor_state_dict
 
 _NESTED_PICKLE_HEADER_SEARCH_LIMIT_BYTES = 64 * 1024
 _ROOT_RAW_SCAN_LIMIT_BYTES = 8 * 1024 * 1024
@@ -2906,6 +2908,7 @@ class PickleScanner(BaseScanner):
         layout: _LegacyPyTorchStreamLayout,
         source: str,
         *,
+        control: bytes,
         file_size: int | None,
         size_limit_deferred: bool,
         position_offset: int = 0,
@@ -2929,12 +2932,72 @@ class PickleScanner(BaseScanner):
             position_offset=position_offset,
         )
 
+        self._resolve_legacy_tensor_rebuild(result, layout, control, file_size, position_offset)
         self._downgrade_legacy_pytorch_storage_persistent_ids(result, layout, position_offset=position_offset)
         self._add_legacy_pytorch_bounded_analysis_check(result, source, file_size=file_size)
         if size_limit_deferred:
             self._mark_legacy_pytorch_storage_payload_incomplete(
                 result, layout, source, file_size=file_size, position_offset=position_offset
             )
+
+    def _resolve_legacy_tensor_rebuild(
+        self,
+        result: ScanResult,
+        layout: _LegacyPyTorchStreamLayout,
+        control: bytes,
+        file_size: int | None,
+        position_offset: int,
+    ) -> None:
+        """Resolve only the initialization warning for a verified protocol-2 state dictionary."""
+        start, end = layout.boundaries[3]
+
+        def candidate(record: Check | Issue) -> bool:
+            details = record.details
+            position = details.get("position")
+            return (
+                record.rule_code == "NON_ALLOWLISTED_GLOBAL"
+                and record.severity == IssueSeverity.WARNING
+                and details.get("source_backed_import_initialization_untrusted") is True
+                and details.get("import_reference") == "torch._utils._rebuild_tensor_v2"
+                and details.get("opcode") == "GLOBAL"
+                and type(position) is int
+                and start <= position - position_offset < end
+            )
+
+        checks = [check for check in result.checks if check.status == CheckStatus.FAILED and candidate(check)]
+        if not checks:
+            return
+        verify_origin = getattr(_picklescan_api, "_verified_legacy_rebuild_origin", None)
+        sizes = {r.key: r.element_count * r.element_size for r in layout.storage_records or ()}
+        if (
+            result.metadata.get("pickle_report_status") != "complete"
+            or result.metadata.get("nested_opcode_counts") != {}
+            or file_size != layout.storage_end
+            or not is_legacy_tensor_state_dict(control[start:end], sizes, self._check_timeout)
+        ):
+            reason = "Could not verify that the complete legacy checkpoint only rebuilds numeric tensors."
+        elif verify_origin is None or not verify_origin():
+            reason = "Could not verify the PyTorch import paths, installed source hashes and bytecode caches."
+        else:
+            reason = None
+        if reason:
+            for record in chain[Check | Issue](checks, filter(candidate, result.issues)):
+                record.message += f". {reason}"
+            return
+
+        self._remove_private_actionable_failed_check_entries(
+            result,
+            [{"name": check.name, "rule_code": "NON_ALLOWLISTED_GLOBAL", "severity": "warning"} for check in checks],
+        )
+        for check in checks:
+            check.status = CheckStatus.PASSED
+            check.severity = IssueSeverity.INFO
+            check.message = "Verified legacy tensor reconstruction with the installed PyTorch helper"
+            check.why = "The loading instructions only rebuild numeric tensors and literal version metadata."
+            check.details["legacy_tensor_rebuild_verified"] = True
+            check.details.pop("source_backed_import_initialization_untrusted", None)
+        result.issues = [issue for issue in result.issues if not candidate(issue)]
+        result.metadata["legacy_tensor_rebuild_verified"] = True
 
     @staticmethod
     def _is_legacy_pytorch_storage_persistent_id_record(
@@ -5061,6 +5124,7 @@ class PickleScanner(BaseScanner):
                         result,
                         legacy_layout,
                         source,
+                        control=control_probe,
                         file_size=standalone_size,
                         size_limit_deferred=deferred_size_check is not None,
                         position_offset=start_position,
@@ -5178,6 +5242,7 @@ class PickleScanner(BaseScanner):
                         result,
                         legacy_layout,
                         source,
+                        control=payload,
                         file_size=standalone_size,
                         size_limit_deferred=deferred_size_check is not None,
                     )
@@ -5378,6 +5443,7 @@ class PickleScanner(BaseScanner):
                         scan_result,
                         legacy_layout,
                         path,
+                        control=control_probe,
                         file_size=file_size,
                         size_limit_deferred=deferred_size_check is not None,
                     )

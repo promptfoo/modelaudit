@@ -7,8 +7,11 @@ import io
 import os
 import pickle
 import pickletools
+import py_compile
 import sys
 from dataclasses import replace
+from importlib.metadata import PathDistribution
+from importlib.util import cache_from_source
 from pathlib import Path
 from typing import Any
 
@@ -234,6 +237,92 @@ def _legacy_pytorch_object_stream(
         object_stream += malicious_pickle[2:-1] + b"a"
     object_stream += b"."
     return bytes(object_stream)
+
+
+@pytest.mark.parametrize(
+    "case", ["verified", "untrusted", "older_companion", "extra_call", "tail", "bad_view", "extra_state"]
+)
+def test_legacy_tensor_rebuild_requires_complete_state_and_trusted_helper(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    if case == "older_companion":
+        monkeypatch.delattr(picklescan_api, "_verified_legacy_rebuild_origin")
+    else:
+        monkeypatch.setattr(picklescan_api, "_verified_legacy_rebuild_origin", lambda: case != "untrusted")
+    storage = _legacy_pytorch_storage_pid_tuple("0", 1, storage_type=b"ctorch\nFloatStorage\n")
+    control = (
+        b"\x80\x02ccollections\nOrderedDict\n)R("
+        + _binunicode(b"weight")
+        + b"ctorch._utils\n_rebuild_tensor_v2\n("
+        + storage
+        + b"QK\x00K\x01\x85K\x01\x85\x89NtRu"
+    )
+    if case == "extra_call":
+        control += b"cbuiltins\neval\n" + _binunicode(b"1") + b"\x85R0"
+    if case == "bad_view":
+        control = control.replace(b"QK\x00", b"QK\x01")
+    control += b"}" + _binunicode(b"other" if case == "extra_state" else b"_metadata")
+    control += b"ccollections\nOrderedDict\n)R(" + _binunicode(b"") + b"}" + _binunicode(b"version") + b"K\x01susb."
+    payload, _ = _make_legacy_pytorch_container_with_object_stream(bytes(4), control, declared_storage_size=1)
+    if case == "tail":
+        payload += b"N."
+    scanner = PickleScanner()
+    layout = scanner._legacy_pytorch_layout_for_scan(payload, total_size=len(payload))
+    assert layout and layout.storage_end is not None
+    result = ScanResult(scanner_name="pickle")
+    result.metadata.update(pickle_report_status="complete", nested_opcode_counts={})
+    result.add_check(
+        name="Import",
+        passed=False,
+        severity=IssueSeverity.WARNING,
+        message="Unverified import",
+        rule_code="NON_ALLOWLISTED_GLOBAL",
+        details={
+            "source_backed_import_initialization_untrusted": True,
+            "opcode": "GLOBAL",
+            "position": payload.index(b"ctorch._utils"),
+            "import_reference": "torch._utils._rebuild_tensor_v2",
+        },
+    )
+    scanner._resolve_legacy_tensor_rebuild(result, layout, payload, len(payload), 0)
+    if case == "verified":
+        assert result.checks[0].status == CheckStatus.PASSED
+        assert not result.issues
+        assert not should_cache_scan_result(result.to_dict())
+    else:
+        assert result.checks[0].status == CheckStatus.FAILED
+        assert "Could not verify" in result.issues[0].message
+
+
+@pytest.mark.parametrize("target", ["__init__.py", "_utils.py"])
+def test_legacy_rebuild_rejects_alternate_bytecode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    package = tmp_path / "torch"
+    package.mkdir()
+    info = tmp_path / "torch-1.dist-info"
+    info.mkdir()
+    content = b"value = 1\n"
+    digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).decode().rstrip("=")
+    sources = [package / "__init__.py", package / "_utils.py"]
+    for source in sources:
+        source.write_bytes(content)
+    (info / "RECORD").write_text("".join(f"torch/{source.name},sha256={digest},{len(content)}\n" for source in sources))
+    monkeypatch.setattr(picklescan_api, "import_only_module_requires_origin_review", lambda *_: False)
+    monkeypatch.setattr(picklescan_api, "module_is_loaded_without_import_hooks", lambda _: False)
+    monkeypatch.setattr(picklescan_api, "_torch_and_utils_origins_without_imports", lambda: tuple(map(str, sources)))
+    monkeypatch.setattr(picklescan_api.importlib_metadata, "distribution", lambda _: PathDistribution(info))
+    monkeypatch.setattr(sys, "pycache_prefix", str(tmp_path / "cache"))
+    assert picklescan_api._verified_legacy_rebuild_origin()
+    alternate = tmp_path / "alternate.py"
+    alternate.write_bytes(b"value = 2\n")
+    py_compile.compile(
+        str(alternate),
+        cfile=cache_from_source(str(package / target)),
+        invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+        doraise=True,
+    )
+    assert not picklescan_api._verified_legacy_rebuild_origin()
 
 
 def _legacy_pytorch_object_stream_from_pid(pid_tuple: bytes) -> bytes:
