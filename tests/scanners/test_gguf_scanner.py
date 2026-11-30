@@ -384,12 +384,18 @@ def test_gguf_scanner_can_handle_ggml_variants(tmp_path: Path) -> None:
         assert GgufScanner.can_handle(str(path))
 
 
-def test_gguf_scanner_rejects_invalid_files(tmp_path):
-    """Test that scanner rejects invalid files."""
+def test_gguf_scanner_rejects_invalid_files(tmp_path: Path) -> None:
     path = tmp_path / "invalid.gguf"
-    with open(path, "wb") as f:
-        f.write(b"INVALID")
+    path.write_bytes(bytes(64))
     assert not GgufScanner.can_handle(str(path))
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert not result.success
+    assert determine_exit_code(result) == 1
+    assert not result.has_errors
+    assert _single_file_metadata(result)["scan_outcome_reasons"] == [GGUF_INVALID_HEADER_REASON]
+    rejection = next(check for check in result.checks if check.name == "File Format Recognition")
+    assert rejection.details["magic_bytes"] == "00000000"
+    assert rejection.rule_code == "S903"
 
 
 def test_gguf_scanner_basic_scan(tmp_path):
@@ -2657,20 +2663,6 @@ def test_gguf_tokenizer_inert_array_prefixed_metadata_is_scanned(tmp_path: Path,
     checks = _failed_metadata_value_checks(result)
     assert len(checks) == 1
     assert checks[0].details["evidence_type"] == "remote_fetch"
-
-
-def test_invalid_signature_is_distinct_from_incomplete_parsing(tmp_path: Path) -> None:
-    path = tmp_path / "invalid.gguf"
-    path.write_bytes(bytes(64))
-    result = scan_model_directory_or_file(str(path), cache_enabled=False)
-    assert not result.success
-    assert determine_exit_code(result) != 0
-    assert GGUF_INVALID_HEADER_REASON in _single_file_metadata(result)["scan_outcome_reasons"]
-    assert not result.has_errors
-    assert GGUF_PARSE_INCONCLUSIVE_REASON not in _single_file_metadata(result)["scan_outcome_reasons"]
-    rejection = next(check for check in result.checks if check.name == "File Format Recognition")
-    assert rejection.details["magic_bytes"] == "00000000"
-    assert rejection.rule_code == "S903"
 
 
 def test_gguf_malformed_utf8_metadata_fails_closed(tmp_path: Path) -> None:
