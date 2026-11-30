@@ -488,7 +488,16 @@ class TestUnlicensedDatasetDetection:
         assert collect_license_metadata(str(path))["is_dataset"] is True
         assert detect_unlicensed_datasets([str(path)]) == [str(path)]
 
-    def test_coreml_package_manifest_dataset_evidence(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("destination", "has_credentials"),
+        [
+            pytest.param("https://artifact.exfil.invalid/collect", False, id="passive-url"),
+            pytest.param("https://artifact.exfil.invalid/collect?token=sample-credential", True, id="credential-url"),
+        ],
+    )
+    def test_coreml_package_manifest_dataset_evidence(
+        self, tmp_path: Path, destination: str, has_credentials: bool
+    ) -> None:
         root_id = "00000000-0000-4000-8000-000000000001"
         weights_id = "00000000-0000-4000-8000-000000000002"
         model = {"author": "example", "description": "Model", "name": "model.mlmodel", "path": "example/model.mlmodel"}
@@ -505,12 +514,11 @@ class TestUnlicensedDatasetDetection:
         assert collect_license_metadata(str(manifest))["is_dataset"] is False
         assert detect_unlicensed_datasets(paths) == [str(training)]
 
-        destination = "https://artifact.exfil.invalid/collect"
         model["description"] = destination
         manifest.write_text(json.dumps(document))
         scan = scan_model_directory_or_file(str(tmp_path), use_cache=False)
         assert scan.file_metadata[str(manifest)].is_dataset is False
-        assert any(issue.details.get("url") == destination for issue in scan.issues)
+        assert any(issue.details.get("url") == destination for issue in scan.issues) is has_credentials
         assert any(issue.details.get("files") == [str(training)] for issue in scan.issues)
 
         standalone = tmp_path / "Manifest.json"
