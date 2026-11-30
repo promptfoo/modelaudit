@@ -83,6 +83,7 @@ GGML_VARIANT_MAGICS = {
     b"GGSA",
 }
 GGUF_PARSE_INCONCLUSIVE_REASON = "gguf_parse_incomplete"
+GGUF_INVALID_HEADER_REASON = "gguf_invalid_header"
 GGUF_STRUCTURE_INCONCLUSIVE_REASON = "gguf_structure_validation_failed"
 GGUF_DUPLICATE_METADATA_INCONCLUSIVE_REASON = "gguf_duplicate_metadata_keys"
 GGUF_METADATA_LIMIT_INCONCLUSIVE_REASON = "gguf_metadata_limit_exceeded"
@@ -454,13 +455,13 @@ class GgufScanner(BaseScanner):
                     result.add_check(
                         name="File Format Recognition",
                         passed=False,
-                        message=f"Unrecognized file format: {magic!r}",
+                        message="Invalid GGUF/GGML file header. Scan stopped before reading model metadata or tensors.",
                         severity=IssueSeverity.INFO,
                         location=path,
-                        details={"magic_bytes": magic.hex()},
+                        details={"magic_bytes": magic.hex(), "scan_outcome_reason": GGUF_INVALID_HEADER_REASON},
                         rule_code="S903",
                     )
-                    self._mark_inconclusive(result, GGUF_PARSE_INCONCLUSIVE_REASON)
+                    self._mark_inconclusive(result, GGUF_INVALID_HEADER_REASON)
                     result.finish(success=False)
                     return result
                 # Nested scanners reopen the path, so coverage requires every view to match this source.

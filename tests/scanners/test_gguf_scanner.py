@@ -27,6 +27,7 @@ from modelaudit.scanners.base import DEFAULT_MAX_FILE_READ_SIZE, INCONCLUSIVE_SC
 from modelaudit.scanners.gguf_scanner import (
     _GGUF_REMOTE_URL_POSITION_LIMIT,
     GGUF_DUPLICATE_METADATA_INCONCLUSIVE_REASON,
+    GGUF_INVALID_HEADER_REASON,
     GGUF_METADATA_LIMIT_INCONCLUSIVE_REASON,
     GGUF_PARSE_INCONCLUSIVE_REASON,
     GGUF_SOURCE_CHANGED_REASON,
@@ -2656,6 +2657,20 @@ def test_gguf_tokenizer_inert_array_prefixed_metadata_is_scanned(tmp_path: Path,
     checks = _failed_metadata_value_checks(result)
     assert len(checks) == 1
     assert checks[0].details["evidence_type"] == "remote_fetch"
+
+
+def test_invalid_signature_is_distinct_from_incomplete_parsing(tmp_path: Path) -> None:
+    path = tmp_path / "invalid.gguf"
+    path.write_bytes(bytes(64))
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert not result.success
+    assert determine_exit_code(result) != 0
+    assert GGUF_INVALID_HEADER_REASON in _single_file_metadata(result)["scan_outcome_reasons"]
+    assert not result.has_errors
+    assert GGUF_PARSE_INCONCLUSIVE_REASON not in _single_file_metadata(result)["scan_outcome_reasons"]
+    rejection = next(check for check in result.checks if check.name == "File Format Recognition")
+    assert rejection.details["magic_bytes"] == "00000000"
+    assert rejection.rule_code == "S903"
 
 
 def test_gguf_malformed_utf8_metadata_fails_closed(tmp_path: Path) -> None:

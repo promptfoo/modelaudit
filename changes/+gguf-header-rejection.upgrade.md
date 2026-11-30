@@ -1,0 +1,1 @@
+GGUF/GGML scans now return `gguf_invalid_header` when the initial signature is unrecognized. A rejected file still has incomplete coverage. Consumers of `gguf_parse_incomplete` should also handle this new reason. The File Format Recognition check records the bytes read.
