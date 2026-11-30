@@ -1710,17 +1710,13 @@ class PyTorchZipScanner(BaseScanner):
         # Only an exact proof of how the loader consumes these bytes can exempt
         # them from standalone pickle discovery. All other entries get probed.
         tensor_members = validated_pytorch_storage_data_pkl_members.tensor_only_members
-        strict = self.config.get("strict_tensor_storage")
         if tensor_members:
             result.add_check(
                 name="PyTorch Tensor Storage",
                 passed=True,
                 message=f"Verified {len(tensor_members)} storage members are loaded as numeric tensors",
                 location=self.current_file_path,
-                details={
-                    "verified_members": len(tensor_members),
-                    "standalone_pickle_search": "enabled" if strict else "strict_only",
-                },
+                details={"verified_members": len(tensor_members)},
             )
         probe_failures: list[dict[str, Any]] = []
         storage_recovery_bytes_remaining = [_STORAGE_RECOVERY_MAX_ARCHIVE_BYTES]
@@ -1742,23 +1738,18 @@ class PyTorchZipScanner(BaseScanner):
                 except Exception as read_exc:
                     failure.update(exception=str(read_exc), exception_type=type(read_exc).__name__)
                 else:
-                    failure["storage_recovery"] = reason or (
-                        "strict_hidden_pickle_discovery"
-                        if entry.filename in tensor_members
-                        else "unverified_tensor_usage"
+                    failure["storage_recovery"] = reason or "unverified_tensor_usage"
+                    failure["tensor_use"] = (
+                        "The storage size matches, but the archive and its loading instructions "
+                        "could not be verified to use this member only as numeric data."
                     )
-                    if entry.filename not in tensor_members:
-                        failure["tensor_use"] = (
-                            "The storage size matches, but the archive and its loading instructions "
-                            "could not be verified to use this member only as numeric data."
-                        )
             probe_failures.append(failure)
 
         for entry in safe_entries:
             name = self._get_zip_member_name(entry)
             if id(entry) in entries_by_id or entry.is_dir():
                 continue
-            if not strict and name in tensor_members:
+            if name in tensor_members:
                 continue
             self._check_timeout()
             try:

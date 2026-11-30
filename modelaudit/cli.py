@@ -2331,7 +2331,6 @@ def _build_user_scan_overrides(
         user_overrides["skip_non_model_files"] = False
         user_overrides["selective_download"] = False
         user_overrides["strict_license"] = True
-        user_overrides["strict_tensor_storage"] = True
         user_overrides["use_cache"] = False
         user_overrides["use_hf_whitelist"] = False
     if verbose:
@@ -2489,8 +2488,6 @@ def _scanner_policy_overrides(runtime: _ScanRuntimeConfig) -> dict[str, Any]:
     overrides: dict[str, Any] = {}
     if runtime.scanner_selection is not None:
         overrides[SCANNER_SELECTION_CONFIG_KEY] = runtime.scanner_selection
-    if runtime.config.get("strict_tensor_storage"):
-        overrides["strict_tensor_storage"] = True
     return overrides
 
 
@@ -4388,10 +4385,7 @@ def delegate_info() -> None:
 @click.option(
     "--strict",
     is_flag=True,
-    help=(
-        "Imply --no-whitelist and --no-cache, scan all file types, and require conclusive "
-        "tensor storage discovery and strict license validation"
-    ),
+    help="Imply --no-whitelist and --no-cache, scan all file types, and enforce strict license validation",
 )
 @click.option(
     "--no-whitelist",

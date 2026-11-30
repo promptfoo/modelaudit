@@ -213,7 +213,7 @@ Common scan options:
 ```text
 --format {text,json,sarif}   Output format (default: auto-detected)
 --output FILE                Write results to file
---strict                     Fail on warnings, scan all file types, enforce strict license and tensor storage checks
+--strict                     Scan every file type, bypass cache and whitelist, enforce strict license checks
 --sbom FILE                  Generate CycloneDX SBOM
 --stream                     Process files one-by-one; remote downloads are deleted after scanning
 --assume-shard-family        Treat explicitly listed cross-directory shards as one model family
@@ -233,8 +233,8 @@ Common scan options:
 A PyTorch checkpoint stores loading instructions in `data.pkl` and tensor values in separate ZIP members.
 ModelAudit checks the loading instructions in both modes. For supported FP16, FP32 and legacy
 TorchScript layouts, it can verify which members the loader uses only as numbers. The
-**PyTorch Tensor Storage** check reports the count. A default scan skips the search for a
-separately readable pickle in those members. Use `--strict` to include that search.
+**PyTorch Tensor Storage** check reports the count. Both normal and strict scans
+skip searching these verified numbers for separately readable pickles.
 
 Unverified members are probed in both modes. An unresolved probe marks coverage incomplete
 and lists the affected members under **Pickle Discovery**. A completed scan can still report

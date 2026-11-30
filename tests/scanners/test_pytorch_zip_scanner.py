@@ -2277,7 +2277,9 @@ def _tensor_checkpoint_metadata(storage: bytes, *, half: bool = False) -> bytes:
 
 @pytest.mark.parametrize("strict", [False, True])
 @pytest.mark.parametrize("half", [False, True])
-def test_verified_tensor_discovery_is_strict_only(tmp_path: Path, strict: bool, half: bool) -> None:
+def test_verified_tensor_storage_skips_discovery_even_with_legacy_strict_setting(
+    tmp_path: Path, strict: bool, half: bool
+) -> None:
     path = tmp_path / "ambiguous.pt"
     rng = random.Random(1042)
     weights = b"".join(struct.pack("<f", rng.uniform(-1.0, 1.0)) for _ in range(4096))
@@ -2292,20 +2294,16 @@ def test_verified_tensor_discovery_is_strict_only(tmp_path: Path, strict: bool, 
     result = PyTorchZipScanner(config={"strict_tensor_storage": strict}).scan(str(path))
 
     assert not any(check.name == "Embedded Pickle Payload" for check in result.checks)
-    if strict:
-        _assert_incomplete_storage_discovery(result)
-        assert not should_cache_scan_result(result.to_dict())
-    else:
-        # Missing torch source can independently make data.pkl incomplete. Raw
-        # storage ambiguity must neither introduce nor erase that failure.
-        control = tmp_path / "plain.pt"
-        _write_referenced_float_storage(control, bytes(len(storage)), metadata=metadata)
-        plain = PyTorchZipScanner().scan(str(control))
-        assert result.success == plain.success
-        assert result.metadata.get("scan_outcome_reasons") == plain.metadata.get("scan_outcome_reasons")
-        check = next(check for check in result.checks if check.name == "PyTorch Tensor Storage")
-        assert check.details == {"verified_members": 1, "standalone_pickle_search": "strict_only"}
-        assert "hidden_pickle_coverage" not in result.metadata
+    # Missing torch source can independently make data.pkl incomplete. Raw
+    # storage ambiguity must neither introduce nor erase that failure.
+    control = tmp_path / "plain.pt"
+    _write_referenced_float_storage(control, bytes(len(storage)), metadata=metadata)
+    plain = PyTorchZipScanner().scan(str(control))
+    assert result.success == plain.success
+    assert result.metadata.get("scan_outcome_reasons") == plain.metadata.get("scan_outcome_reasons")
+    check = next(check for check in result.checks if check.name == "PyTorch Tensor Storage")
+    assert check.details == {"verified_members": 1}
+    assert "hidden_pickle_coverage" not in result.metadata
 
 
 @pytest.mark.parametrize("control", ["version", "byteorder", ".storage_alignment", ".format_version"])
@@ -2330,7 +2328,13 @@ def test_ambiguous_storage_finds_complete_callable_beyond_prefix(tmp_path: Path,
     payload = b"\x8c\x02os\x94\x8c\x06system\x94\x93)R." if stack_global else b"cos\nsystem\n)R."
     storage = prefix + payload.ljust(32, b"!") + b"\x82\x01.!"
     _write_referenced_float_storage(path, storage, metadata=_tensor_checkpoint_metadata(storage))
-    result = PyTorchZipScanner(config={"strict_tensor_storage": True}).scan(str(path))
+    numeric = PyTorchZipScanner().scan(str(path))
+    assert any(check.name == "PyTorch Tensor Storage" for check in numeric.checks)
+    assert not any(check.name == "Embedded Pickle Payload" for check in numeric.checks)
+
+    # The same bytes still require inspection when the loader's use is unverified.
+    _write_referenced_float_storage(path, storage)
+    result = PyTorchZipScanner().scan(str(path))
     _assert_incomplete_storage_discovery(result)
     finding = next(c for c in result.checks if c.name == "Embedded Pickle Payload")
     assert finding.severity == IssueSeverity.CRITICAL
@@ -2338,7 +2342,6 @@ def test_ambiguous_storage_finds_complete_callable_beyond_prefix(tmp_path: Path,
     assert not should_cache_scan_result(result.to_dict())
 
 
-@pytest.mark.parametrize("strict", [False, True])
 @pytest.mark.parametrize(
     "payload",
     [
@@ -2351,17 +2354,14 @@ def test_ambiguous_storage_finds_complete_callable_beyond_prefix(tmp_path: Path,
     ],
     ids=["binpersid", "persid", "ext1", "ext2", "ext4", "memo-overwrite"],
 )
-def test_standalone_tensor_payload_search_requires_strict_mode(tmp_path: Path, strict: bool, payload: bytes) -> None:
+def test_standalone_payload_inside_verified_tensor_is_data(tmp_path: Path, payload: bytes) -> None:
     storage = _ambiguous_tensor_storage().ljust(300_000, b"!") + payload.ljust(32, b"!")
     path = tmp_path / "raw.pt"
     _write_referenced_float_storage(path, storage, metadata=_tensor_checkpoint_metadata(storage))
-    result = PyTorchZipScanner(config={"strict_tensor_storage": strict}).scan(str(path))
-    if strict:
-        _assert_incomplete_storage_discovery(result)
-        assert not should_cache_scan_result(result.to_dict())
-    else:
-        assert "hidden_pickle_coverage" not in result.metadata
-        assert any(c.name == "PyTorch Tensor Storage" for c in result.checks)
+    result = PyTorchZipScanner().scan(str(path))
+    assert "hidden_pickle_coverage" not in result.metadata
+    assert any(c.name == "PyTorch Tensor Storage" for c in result.checks)
+    assert not any(c.name == "Embedded Pickle Payload" for c in result.checks)
 
 
 @pytest.mark.parametrize(
@@ -2386,9 +2386,8 @@ def test_unverified_tensor_use_stays_incomplete(tmp_path: Path, old: bytes, new:
     _assert_incomplete_storage_discovery(PyTorchZipScanner().scan(str(path)))
 
 
-@pytest.mark.parametrize("strict", [False, True])
 @pytest.mark.parametrize("extra_member", [False, True])
-def test_ambiguous_tensor_does_not_mask_malicious_checkpoint(tmp_path: Path, strict: bool, extra_member: bool) -> None:
+def test_ambiguous_tensor_does_not_mask_malicious_checkpoint(tmp_path: Path, extra_member: bool) -> None:
     path = tmp_path / "malicious.pt"
     storage = _ambiguous_tensor_storage()
     metadata = _tensor_checkpoint_metadata(storage)
@@ -2399,7 +2398,7 @@ def test_ambiguous_tensor_does_not_mask_malicious_checkpoint(tmp_path: Path, str
     if extra_member:
         with zipfile.ZipFile(path, "a") as archive:
             archive.writestr("archive/data/1", b"\x80\x02" + payload + b".")
-    result = PyTorchZipScanner(config={"strict_tensor_storage": strict}).scan(str(path))
+    result = PyTorchZipScanner().scan(str(path))
     _assert_incomplete_storage_discovery(result)
     assert any(issue.severity == IssueSeverity.CRITICAL and "os.system" in issue.message for issue in result.issues)
 
@@ -2411,10 +2410,8 @@ def test_ambiguous_storage_requires_a_full_member_read(
     monkeypatch.setattr(pytorch_zip_scanner_module, budget, 127)
     storage = _ambiguous_tensor_storage() + b"cos\nsystem\n.".ljust(32, b"!")
     path = tmp_path / "over-limit.pt"
-    _write_referenced_float_storage(path, storage, metadata=_tensor_checkpoint_metadata(storage))
-    default = PyTorchZipScanner().scan(str(path))
-    assert "pytorch_zip_pickle_discovery_incomplete" not in default.metadata.get("scan_outcome_reasons", [])
-    result = PyTorchZipScanner(config={"strict_tensor_storage": True}).scan(str(path))
+    _write_referenced_float_storage(path, storage)
+    result = PyTorchZipScanner().scan(str(path))
     _assert_incomplete_storage_discovery(result)
     failure = next(check for check in result.checks if check.name == "Pickle Discovery")
     assert failure.details["entries"][0]["storage_recovery"] == "full_member_read_limit"
@@ -2437,7 +2434,7 @@ def test_ambiguous_storage_preserves_a_confirmed_finding_when_the_tail_exceeds_t
 def test_ambiguous_storage_read_failure_cannot_be_downgraded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short_read: bool
 ) -> None:
-    scanner = PyTorchZipScanner(config={"strict_tensor_storage": True})
+    scanner = PyTorchZipScanner()
     original_read = scanner._read_member_bytes
 
     def read_member(archive: zipfile.ZipFile, entry: str | zipfile.ZipInfo, **kwargs: Any) -> bytes:
@@ -2454,7 +2451,7 @@ def test_ambiguous_storage_read_failure_cannot_be_downgraded(
     monkeypatch.setattr(scanner, "_read_member_bytes", read_member)
     path = tmp_path / "unread.pt"
     storage = _ambiguous_tensor_storage()
-    _write_referenced_float_storage(path, storage, metadata=_tensor_checkpoint_metadata(storage))
+    _write_referenced_float_storage(path, storage)
     result = scanner.scan(str(path))
     _assert_incomplete_storage_discovery(result)
     failure = next(c for c in result.checks if c.name == "Pickle Discovery").details["entries"][0]
