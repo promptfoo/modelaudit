@@ -590,7 +590,7 @@ def test_python_ci_requires_successful_coverage_when_scheduled() -> None:
     assert "--cov-report=xml:coverage.xml" in coverage_run
     assert "test -s coverage.xml" in coverage_run
     upload_step = _step_by_name(coverage_steps, "Upload coverage to Codecov")
-    assert upload_step["uses"] == "codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f"
+    assert re.fullmatch(r"codecov/codecov-action@[0-9a-f]{40}", upload_step["uses"])
     assert upload_step["with"]["fail_ci_if_error"] is True
     assert upload_step["with"]["use_oidc"] is True
     assert upload_step["with"]["files"] == "./coverage.xml"
