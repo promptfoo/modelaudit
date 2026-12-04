@@ -282,6 +282,7 @@ def test_renovate_python_updates_follow_runtime_support() -> None:
     (pin_rule,) = [rule for rule in rules if rule.get("matchPackageNames") == ["filelock"] and "constraints" in rule]
     assert pin_rule["constraints"]["python"] == str(supported_versions[0])
     assert pin_rule["constraintsFiltering"] == "strict"
+    assert pin_rule["defaultRegistryUrls"] == ["https://pypi.org:443/simple"]
 
     python_rules = [(index, rule) for index, rule in enumerate(rules) if rule.get("matchPackageNames") == ["python"]]
     global_rules = [(index, rule) for index, rule in python_rules if "matchFileNames" not in rule]

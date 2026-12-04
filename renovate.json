@@ -10,11 +10,12 @@
       "allowedVersions": ">=4.3.3"
     },
     {
-      "description": "Check Requires-Python when updating the Python 3.10 filelock pin.",
+      "description": "Check Requires-Python for the Python 3.10 pin via PyPI's Simple API. The explicit port prevents Renovate from rewriting /simple to /pypi, whose fallback project page omits this metadata.",
       "matchFileNames": ["pyproject.toml"],
       "matchManagers": ["pep621"],
       "matchPackageNames": ["filelock"],
       "matchCurrentValue": "/^==/",
+      "defaultRegistryUrls": ["https://pypi.org:443/simple"],
       "constraints": { "python": "3.10" },
       "constraintsFiltering": "strict"
     },
