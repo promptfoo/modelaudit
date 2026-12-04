@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 Features and fixes increment the patch version. Breaking changes increment the minor version during 0.x. See the [version policy](docs/agents/release-process.md#version-scheme-0ver).
 
+## [0.2.60](https://github.com/promptfoo/modelaudit/compare/v0.2.59...v0.2.60) (2026-12-04)
+
+
+### Bug Fixes
+
+* **deps:** require filelock 4.3.3 on Python 3.11 and later ([#2109](https://github.com/promptfoo/modelaudit/issues/2109)) ([ec5c9d9](https://github.com/promptfoo/modelaudit/commit/ec5c9d9a62612436d8f679ce68369914640a6995))
+* **deps:** update dependency tensorflow to v2.22.0 ([#2104](https://github.com/promptfoo/modelaudit/issues/2104)) ([71fec2a](https://github.com/promptfoo/modelaudit/commit/71fec2a2eff6f5d6f62d9166ed6579ca4e7164c9))
+
 ## [Unreleased]
 
 [Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/v0.2.59...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit` from the repository root.
