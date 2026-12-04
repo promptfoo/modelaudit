@@ -134,8 +134,8 @@ def test_filelock_requirement_avoids_affected_releases(python_version: str) -> N
         assert Version("3.20.3") in requirement.specifier
         assert Version("3.20.4") not in requirement.specifier
     else:
-        assert Version("4.2.8") not in requirement.specifier
-        assert Version("4.2.9") in requirement.specifier
+        assert Version("4.3.2") not in requirement.specifier
+        assert Version("4.3.3") in requirement.specifier
 
 
 def test_mlflow_extras_preserve_sql_backed_model_registries() -> None:

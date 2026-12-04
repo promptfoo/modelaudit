@@ -3305,7 +3305,7 @@ requires-dist = [
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "dill", marker = "extra == 'dill'", specifier = ">=0.3.0,<1.0" },
     { name = "filelock", marker = "python_full_version == '3.10.*'", specifier = "==3.20.3" },
-    { name = "filelock", marker = "python_full_version >= '3.11'", specifier = ">=4.2.9" },
+    { name = "filelock", marker = "python_full_version >= '3.11'", specifier = ">=4.3.3" },
     { name = "fsspec", specifier = ">=2025.5.1" },
     { name = "gcsfs", specifier = ">=2025.5.1" },
     { name = "gitpython", marker = "extra == 'mlflow'", specifier = ">=3.2.0" },
