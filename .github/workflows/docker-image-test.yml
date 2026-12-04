@@ -243,6 +243,21 @@ jobs:
         run: |
           docker run --rm --entrypoint python modelaudit:tensorflow -c "import os, tensorflow; print(tensorflow.__version__); assert os.getuid() == 10001"
 
+      - name: Scan SavedModels in the TensorFlow image
+        run: |
+          check_scan() {
+            local fixture="$1" expected_status="$2" check="$3" status=0 report
+            report=$(docker run --rm -e PROMPTFOO_DISABLE_TELEMETRY=1 \
+              -v "$PWD/tests/assets/samples/tensorflow:/fixtures:ro" \
+              modelaudit:tensorflow scan "/fixtures/$fixture" --format json) || status=$?
+            jq '{success, files_scanned, issues}' <<< "$report"
+            test "$status" -eq "$expected_status"
+            jq -e "$check" <<< "$report"
+          }
+
+          check_scan safe_savedmodel 0 '.success and .files_scanned > 0 and .issues == []'
+          check_scan malicious_pyfunc 1 '.success and any(.issues[]; .severity == "critical" and .details.op_type == "PyFunc")'
+
       - *cache-trivy
       - *install-trivy
 

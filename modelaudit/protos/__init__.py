@@ -78,6 +78,10 @@ def _trusted_import_roots() -> list[Path]:
             if root not in seen:
                 roots.append(root)
                 seen.add(root)
+                # CPython loads stdlib extensions such as _multiprocessing from this directory.
+                extensions = (root / "lib-dynload").resolve()
+                if extensions.parent == root and extensions.is_dir():
+                    roots.append(extensions)
     return roots
 
 

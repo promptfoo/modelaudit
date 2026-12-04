@@ -70,7 +70,7 @@ dependencies = [
 # - Checkpoint reading from SavedModel directories (variables/*.index files)
 # - Maximum compatibility with edge cases
 tensorflow = [
-    "tensorflow>=2.22,<2.23; python_version >= '3.11' and python_version < '3.13'",
+    "tensorflow>=2.21,<2.23; python_version >= '3.11' and python_version < '3.13'",
 ]
 h5 = [
     "h5py>=3.1,<4.0; python_version < '3.14'",
