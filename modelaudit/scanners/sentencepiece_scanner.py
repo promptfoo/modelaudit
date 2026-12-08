@@ -15,6 +15,7 @@ from ..utils.file.detection import (
 )
 from .archive_dispatch import merge_executable_zip_container_findings
 from .base import BaseScanner, IssueSeverity, ScanResult
+from .tokenizer_privacy_scanner import TokenizerPrivacyAnalysis
 
 
 class SentencePieceScanner(BaseScanner):
@@ -31,6 +32,8 @@ class SentencePieceScanner(BaseScanner):
         if not result.success:
             return result
 
+        selection = policy_from_config(self.config)
+        privacy = TokenizerPrivacyAnalysis(self) if selection.allows("tokenizer_privacy") else None
         try:
             with open(path, "rb") as handle:
                 before = os.fstat(handle.fileno())
@@ -45,7 +48,11 @@ class SentencePieceScanner(BaseScanner):
                     stream = BytesIO(payload)
                 valid = (
                     _classify_sentencepiece_model_proto_stream(
-                        stream, size, max_decoded_piece_text_bytes=size, inspect_values=True
+                        stream,
+                        size,
+                        max_decoded_piece_text_bytes=size,
+                        inspect_values=True,
+                        on_piece=privacy.inspect if privacy is not None else None,
                     )
                     == "strong"
                 )
@@ -74,7 +81,8 @@ class SentencePieceScanner(BaseScanner):
         )
         if not valid:
             mark_inconclusive_scan_result(result, "sentencepiece_validation_incomplete")
-        selection = policy_from_config(self.config)
+        elif privacy is not None:
+            valid = privacy.report(result, path)
         if allows_zip_content_analysis(selection):
             merge_executable_zip_container_findings(path, result, self.config, context="SentencePiece ZIP polyglot")
         elif zipfile.is_zipfile(path):

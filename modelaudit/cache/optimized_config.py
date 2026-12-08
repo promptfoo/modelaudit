@@ -123,13 +123,20 @@ def _normalize_fingerprint_value(value: Any) -> Any:
     return repr(value)
 
 
+def scan_cache_enabled(config: dict[str, Any]) -> bool:
+    # Reference vocabularies can change independently of the target or enclosing archive.
+    if config.get("tokenizer_audit") is not None:
+        return False
+    return bool(config.get("cache_enabled", config.get("use_cache", True)))
+
+
 def _normalize_cache_settings(config: dict[str, Any] | None) -> dict[str, Any]:
     """Normalize cache-only settings used by the fast extractor and manager selection."""
     raw_config = config if isinstance(config, dict) else {}
     raw_cache_dir = raw_config.get("cache_dir")
 
     return {
-        "cache_enabled": raw_config.get("cache_enabled", raw_config.get("use_cache", True)),
+        "cache_enabled": scan_cache_enabled(raw_config),
         "cache_dir": str(Path(raw_cache_dir).expanduser()) if raw_cache_dir else None,
         "content_hash_threshold": raw_config.get("content_hash_threshold", 10 * 1024 * 1024),
         "max_cache_file_size": raw_config.get("max_cache_file_size", 100 * 1024 * 1024),

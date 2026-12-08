@@ -472,7 +472,9 @@ def scanner_ids_for_detected_format(detected_format: str) -> frozenset[str]:
     if detected_format == TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT:
         scanner_ids.update({"tf_metagraph", "tf_savedmodel"})
     if detected_format == TOKENIZER_JSON_ROUTING_INCONCLUSIVE_FORMAT:
-        scanner_ids.update({"jax_checkpoint", "jinja2_template", "mxnet", "xgboost"})
+        scanner_ids.update({"jax_checkpoint", "jinja2_template", "mxnet", "tokenizer_privacy", "xgboost"})
+    if detected_format == "sentencepiece":
+        scanner_ids.add("tokenizer_privacy")
     if detected_format == MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT:
         scanner_ids.update({"jax_checkpoint", "mxnet"})
     if detected_format == XGBOOST_UBJSON_ROUTING_INCONCLUSIVE_FORMAT:

@@ -15,6 +15,7 @@ else:
 
 from ..utils import sanitize_archive_path
 from ..utils.file.detection import _looks_like_proto0_or_1_pickle, detect_format_from_magic_bytes
+from ..utils.tokenizer_audit import tokenizer_audit_scope
 from ._archive_config import get_archive_depth
 from ._archive_locations import rewrite_extracted_member_location
 from ._archive_outcomes import mark_archive_scan_incomplete, member_scan_incomplete
@@ -411,6 +412,7 @@ class SevenZipScanner(BaseScanner):
                 return file_names, len(file_names), True
         return file_names, len(file_names), False
 
+    @tokenizer_audit_scope()
     def scan(self, path: str) -> ScanResult:
         """Scan a 7-Zip archive file"""
         self._archive_member_info_cache.clear()

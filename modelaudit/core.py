@@ -86,6 +86,7 @@ from modelaudit.scanners.archive_dispatch import (
     merge_hdf5_userblock_zip_findings,
     merge_inconclusive_flax_msgpack_outcome,
     merge_safetensors_overlap_analysis,
+    merge_tokenizer_privacy_analysis,
     prefer_selected_sentencepiece_zip,
     record_skipped_json_owner,
     resolve_json_overlap,
@@ -196,6 +197,7 @@ from modelaudit.utils.sources._huggingface_cache import (
     _trusted_hf_blobs_root,
 )
 from modelaudit.utils.sources.cloud_storage import is_stream_url
+from modelaudit.utils.tokenizer_audit import tokenizer_audit_scope
 
 logger = logging.getLogger("modelaudit.core")
 
@@ -3204,13 +3206,18 @@ def _hf_cache_snapshot_alias_has_safe_parent_components(snapshot_path: Path, hf_
     return False
 
 
-def _should_scan_hf_cache_alias_lexically_for_onnx(snapshot_path: Path, hf_cache_root: Path | None) -> bool:
-    """Return whether an HF cache alias should be scanned via its snapshot path for ONNX sidecars."""
+def _should_scan_hf_cache_alias_lexically(snapshot_path: Path, hf_cache_root: Path | None) -> bool:
+    """Retain the snapshot name for ONNX sidecars and filename-routed tokenizers."""
     suffix = snapshot_path.suffix.lower()
     if suffix == ".onnx":
         return True
     if not _hf_cache_snapshot_alias_has_safe_parent_components(snapshot_path, hf_cache_root):
         return False
+    if snapshot_path.name.lower() == "tokenizer.json" or suffix == ".vocab":
+        from .utils.tokenizer import is_tokenizer_artifact
+
+        if is_tokenizer_artifact(snapshot_path):
+            return True
     try:
         return detect_file_format_for_skip_filter(str(snapshot_path)) == "onnx"
     except (OSError, RuntimeError, ValueError):
@@ -3263,6 +3270,7 @@ def create_scan_config(**kwargs: Any) -> ScanConfigModel:
     return ScanConfigModel(**kwargs)
 
 
+@tokenizer_audit_scope()
 def scan_model_directory_or_file(
     path: FilePath,
     blacklist_patterns: list[str] | None = None,
@@ -3574,7 +3582,7 @@ def scan_model_directory_or_file(
             scanned_paths: set[str] = set()
             directory_walk_covered_directories: set[str] = set()
             hf_shard_blob_paths: set[str] = set()
-            hf_onnx_alias_hash_sources: dict[str, str] = {}
+            hf_alias_hash_sources: dict[str, str] = {}
             weight_snapshot_aliases: dict[str, Path] = {}
             reported_traversal_targets: set[str] = set()
 
@@ -3899,11 +3907,11 @@ def scan_model_directory_or_file(
                     route_hf_shard_alias = (
                         is_hf_cache_symlink and resolved_file.exists() and snapshot_shard_family_key is not None
                     )
-                    route_hf_onnx_alias = is_hf_cache_symlink and _should_scan_hf_cache_alias_lexically_for_onnx(
+                    route_hf_alias = is_hf_cache_symlink and _should_scan_hf_cache_alias_lexically(
                         snapshot_path,
                         hf_cache_root,
                     )
-                    scan_source = snapshot_path if route_hf_shard_alias or route_hf_onnx_alias else resolved_file
+                    scan_source = snapshot_path if route_hf_shard_alias or route_hf_alias else resolved_file
 
                     # Skip non-model files early if filtering is enabled
                     # Note: skip_file_types parameter already contains the correct value
@@ -3980,9 +3988,9 @@ def scan_model_directory_or_file(
                             continue
                         if is_hf_shard_alias:
                             hf_shard_blob_paths.add(str(resolved_file))
-                        is_hf_onnx_alias = route_hf_onnx_alias and target_path == scan_source
-                        if is_hf_onnx_alias:
-                            hf_onnx_alias_hash_sources[target_str] = str(resolved_file)
+                        is_hf_named_alias = route_hf_alias and target_path == scan_source
+                        if is_hf_named_alias:
+                            hf_alias_hash_sources[target_str] = str(resolved_file)
                         if (
                             is_hf_cache_symlink
                             and target_path == resolved_file
@@ -3995,7 +4003,7 @@ def scan_model_directory_or_file(
                                 is_hf_cache_symlink
                                 and target_path == scan_source
                                 and shard_family_key is None
-                                and not is_hf_onnx_alias
+                                and not is_hf_named_alias
                             )
                             else target_str
                         )
@@ -4435,7 +4443,7 @@ def scan_model_directory_or_file(
                         else {}
                     )
                     for scanned_file_path in scanned_file_paths:
-                        hash_source = hf_onnx_alias_hash_sources.get(scanned_file_path) or str(
+                        hash_source = hf_alias_hash_sources.get(scanned_file_path) or str(
                             family_targets.get(scanned_file_path, {}).get("resolved_path", scanned_file_path)
                         )
                         hash_source_by_path[scanned_file_path] = hash_source
@@ -6102,6 +6110,7 @@ def _scan_with_onnx_weight_proof(
 
 
 @cached_scan()
+@tokenizer_audit_scope()
 def scan_file(path: str, config: dict[str, Any] | None = None) -> ScanResult:
     """
     Scan a single file with the appropriate scanner.
@@ -7030,6 +7039,8 @@ def _scan_file_internal(path: str, config: dict[str, Any] | None = None) -> Scan
     if ext == ".json":
         _merge_jax_metadata_supplemental_analysis(path, result, config, scanner_selection)
 
+    merge_tokenizer_privacy_analysis(path, result, config, scanner_selection)
+
     if discrepancy_msg:
         validated_alternate_format = (
             _validated_alternate_format_for_mismatch(
@@ -7089,6 +7100,7 @@ def _scan_file_internal(path: str, config: dict[str, Any] | None = None) -> Scan
     return with_file_size(result)
 
 
+@tokenizer_audit_scope()
 def scan_model_streaming(
     file_generator: Iterator[
         tuple[Path, bool]
@@ -7648,11 +7660,11 @@ def scan_model_streaming(
                         )
                         continue
                     snapshot_path = Path(os.path.abspath(source_path))
-                    route_hf_onnx_alias = is_hf_cache_symlink and _should_scan_hf_cache_alias_lexically_for_onnx(
+                    route_hf_alias = is_hf_cache_symlink and _should_scan_hf_cache_alias_lexically(
                         snapshot_path,
                         hf_cache_root,
                     )
-                    if route_hf_onnx_alias:
+                    if route_hf_alias:
                         scan_path = snapshot_path
                     elif is_hf_cache_symlink and snapshot_path.suffix.lower() == ".onnx_data":
                         onnx_weight_alias = snapshot_path

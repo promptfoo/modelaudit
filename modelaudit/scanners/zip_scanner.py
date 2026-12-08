@@ -13,14 +13,15 @@ from typing import Any, BinaryIO, ClassVar, cast
 
 from ..core_results import mark_operational_scan_error
 from ..utils import is_absolute_archive_path, is_critical_system_path, sanitize_archive_path
-from ..utils.file.detection import is_declared_text_content_filename
 from ..utils.helpers.assets import asset_from_scan_result
+from ..utils.tokenizer_audit import tokenizer_audit_scope
 from ._archive_config import EXECUTABLE_ARCHIVE_MEMBER_PATH_CONFIG_KEY, get_archive_depth
 from ._archive_locations import rewrite_extracted_member_location
 from ._archive_outcomes import mark_archive_scan_incomplete, member_scan_incomplete
 from .archive_dispatch import (
     KNOWN_UNREADABLE_ARCHIVE_ENTRY_OFFSETS_CONFIG_KEY,
     NESTED_SCAN_CALLBACK_CONFIG_KEY,
+    needs_member_basename,
     scan_nested_file,
 )
 from .archive_member_security import is_executable_archive_member_name, scan_archive_member_for_known_risks
@@ -291,7 +292,7 @@ class ZipScanner(BaseScanner):
         ext = os.path.splitext(basename)[1]
         if ext in {".zip", ".npz", ".mar"}:
             return True
-        return basename == ".env" or is_declared_text_content_filename(basename)
+        return basename == ".env" or needs_member_basename(basename)
 
     def _is_known_unreadable_archive_entry(self, info: zipfile.ZipInfo) -> bool:
         return info.header_offset in self.known_unreadable_archive_entry_offsets
@@ -1431,6 +1432,7 @@ class ZipScanner(BaseScanner):
         except Exception:
             return False
 
+    @tokenizer_audit_scope()
     def scan(self, path: str) -> ScanResult:
         """Scan a ZIP file and its contents"""
         result = self._create_scan_result_after_preflight(path)

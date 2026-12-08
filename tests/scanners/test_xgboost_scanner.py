@@ -2706,6 +2706,7 @@ class TestXGBoostFailClosedEndToEnd:
             *,
             max_decoded_piece_text_bytes: int = file_detection._SENTENCEPIECE_MODEL_PROTO_READ_BYTES,
             inspect_values: bool = False,
+            on_piece: Callable[[str], None] | None = None,
         ) -> Any:
             nonlocal ownership_probes
             if not inspect_values:
@@ -2715,6 +2716,7 @@ class TestXGBoostFailClosedEndToEnd:
                 file_size,
                 max_decoded_piece_text_bytes=max_decoded_piece_text_bytes,
                 inspect_values=inspect_values,
+                on_piece=on_piece,
             )
 
         file_detection._classify_sentencepiece_model_proto_file_cached.cache_clear()

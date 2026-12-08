@@ -228,6 +228,8 @@ Common scan options:
 --scanners LIST              Only run selected scanners (IDs/classes; comma-separated or repeated)
 --exclude-scanner NAME       Exclude a scanner from the active set (comma-separated or repeated)
 --list-scanners              List scanner IDs, class names, extensions, and dependencies
+--tokenizer-audit REFERENCE  Compare vocabulary with a local tokenizer trained on a candidate dataset
+--tokenizer-control CONTROL  Add a matched tokenizer trained without the candidate dataset
 ```
 
 A PyTorch checkpoint stores loading instructions in `data.pkl` and tensor values in separate ZIP members.
@@ -250,7 +252,45 @@ The `redact_huggingface_url_for_display` and `redact_huggingface_urls_in_text` h
 available from `modelaudit.utils.sources.huggingface` or `huggingface_paths`. Remove these imports to
 retain raw evidence, or apply your application's own masking policy before sharing output.
 
-Targeted scanner selection:
+### Tokenizer privacy
+
+ModelAudit checks Hugging Face `tokenizer.json` files and recognized SentencePiece `.model` and `.vocab` files for
+terms that could expose private training data. Strings resembling email addresses, US Social Security numbers
+or provider credentials produce warnings. Unusually long tokens with varied characters produce informational
+findings. The JSON report includes up to five raw examples per category from the vocabulary, added tokens or
+reconstructed merges. Review the flagged strings before publishing the tokenizer or the report.
+
+Supply a local reference tokenizer to measure how much its vocabulary overlaps with the release.
+
+```bash
+modelaudit scan release/tokenizer.json --tokenizer-audit with-data/tokenizer.json
+```
+
+The score is the number of distinct shared tokens divided by the number of distinct tokens in either
+vocabulary (Jaccard similarity). This compares exact spellings, including added tokens. Common words
+contribute to the score even when the tokenizers were trained on different datasets.
+
+To assess whether a particular dataset left a signal, add a control tokenizer trained without that dataset.
+Match the remaining training data, algorithm, normalization, token representation and vocabulary size.
+
+```bash
+modelaudit scan release/tokenizer.json --tokenizer-audit with-data/tokenizer.json \
+  --tokenizer-control without-data/tokenizer.json
+```
+
+The paired comparison removes tokens common to the reference and control from all three vocabularies, then
+computes two Jaccard similarities. The score is `(1 + similarity_reference − similarity_control) / 2`.
+Above 0.5 favors the reference trained with the dataset, below 0.5 favors the control, and 0.5 indicates
+a tie. The published method combines evidence across many pairs. Estimating a membership probability
+would require independent calibration.
+[Vocabulary overlap, §4.2](https://arxiv.org/html/2510.05699v4#S4.SS2)
+
+Both comparisons run locally and bypass the scan result cache. Use `--format json` to see the method,
+score and token counts for each tokenizer scanned. SARIF includes these in `runs[].properties.tokenizerAudits`.
+Tokenizer JSON has a 128 MiB decoded-text budget. Text vocabularies and binary references have a 32 MiB
+file limit. Exceeding a budget produces an incomplete result.
+
+### Targeted scanner selection
 
 ```bash
 # Discover scanner IDs and class names

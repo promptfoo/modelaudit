@@ -53,6 +53,7 @@ from ..utils.file.detection import (
     has_inconclusive_renamed_flax_msgpack_routing,
     has_safetensors_gzip_nonmember_trailing_overlap,
     has_structural_torch7_content_route,
+    is_declared_text_content_filename,
     is_executorch_archive,
     is_keras_zip_archive,
     is_pytorch_zip_archive,
@@ -169,6 +170,12 @@ def prefer_selected_sentencepiece_zip(path: str, header_format: str, policy: Sca
         and allows_zip_content_analysis(policy)
         and zipfile.is_zipfile(path)
     )
+
+
+def needs_member_basename(filename: str) -> bool:
+    """Preserve names that identify text assets and possibly wrapped tokenizer JSON."""
+    name = filename.lower()
+    return name == "tokenizer.json" or name.startswith("tokenizer.json.") or is_declared_text_content_filename(name)
 
 
 def _select_zip_scanner_id(path: str, ext: str, config: dict[str, Any] | None) -> str:
@@ -1069,6 +1076,21 @@ def _make_incomplete_tokenizer_json_routing_result(path: str) -> ScanResult:
     )
 
 
+def merge_tokenizer_privacy_analysis(
+    path: str, result: ScanResult, config: dict[str, Any], selection: ScannerSelectionPolicy
+) -> None:
+    """Keep the existing security scanner as owner of mixed tokenizer artifacts."""
+    if os.path.basename(path).lower() != "tokenizer.json":
+        return
+    if result.scanner_name == "tokenizer_privacy" or not selection.allows("tokenizer_privacy"):
+        return
+    from .tokenizer_privacy_scanner import TokenizerPrivacyScanner
+
+    if TokenizerPrivacyScanner.can_handle(path):
+        _merge_composed_scan_result(result, TokenizerPrivacyScanner(config=config).scan(path))
+        result.metadata.setdefault("supplemental_scanners", []).append("tokenizer_privacy")
+
+
 def resolve_json_overlap(
     path: str, content_format: str, config: dict[str, Any], selection: ScannerSelectionPolicy
 ) -> tuple[str, str | None]:
@@ -1509,4 +1531,5 @@ def scan_nested_file(path: str, config: dict[str, Any] | None = None) -> ScanRes
             config,
             pytorch_binary_supplemental_scanner_id,
         )
+    merge_tokenizer_privacy_analysis(path, result, config, scanner_selection)
     return with_safetensors_overlap(result)
