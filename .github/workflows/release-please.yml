@@ -36,6 +36,7 @@ jobs:
     outputs:
       release_created: ${{ steps.manual.outputs.manual_release == 'true' && steps.manual.outputs.release_created || steps.release.outputs.release_created }}
       tag_name: ${{ steps.manual.outputs.manual_release == 'true' && steps.manual.outputs.tag_name || steps.release.outputs.tag_name }}
+      release_sha: ${{ steps.release.outputs.sha }}
       version: ${{ steps.manual.outputs.manual_release == 'true' && steps.manual.outputs.version || steps.release.outputs.version }}
       picklescan_release_created: ${{ steps.manual.outputs.manual_release == 'true' && steps.manual.outputs.picklescan_release_created || steps.release.outputs['packages/modelaudit-picklescan--release_created'] }}
       picklescan_tag_name: ${{ steps.manual.outputs.manual_release == 'true' && steps.manual.outputs.picklescan_tag_name || steps.release.outputs['packages/modelaudit-picklescan--tag_name'] }}
@@ -183,7 +184,8 @@ jobs:
             fi
             if [[ "$published" == false ]]; then
               if [[ "$package" == modelaudit-picklescan ]]; then title="$package: v$version"; fi
-              gh release create "$tag" --verify-tag --repo "$GITHUB_REPOSITORY" --title "$title" --notes-file "$notes"
+              gh release create "$tag" --verify-tag --target "$(git rev-parse "$source^{commit}")" \
+                --repo "$GITHUB_REPOSITORY" --title "$title" --notes-file "$notes"
             else
               gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
             fi
@@ -445,6 +447,18 @@ jobs:
           python3 -I scripts/release_notes.py preview --base HEAD --ref "$REVIEWED_HEAD" --max-bytes 64000 >> "$notes"
           check_head
           python3 -I scripts/release_publication.py preview-comment "$PR_NUMBER" "$notes"
+
+  # GITHUB_TOKEN-created releases don't trigger the release: published workflow.
+  publish-docker:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true' && !inputs.root_version
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker-publish.yml
+    with:
+      release_tag: ${{ needs.release-please.outputs.tag_name }}
+      release_sha: ${{ needs.release-please.outputs.release_sha }}
 
   build:
     if: needs.release-please.outputs.release_created == 'true'

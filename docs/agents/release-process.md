@@ -22,6 +22,16 @@ The [root manifest](../../pyproject.toml) requires `modelaudit-picklescan>=0.1.1
    - **For `modelaudit-picklescan`** — `build-picklescan-package` matrix builds 5 native wheels (Linux x86_64, Linux aarch64, macOS arm64, macOS x86_64, Windows x64) + sdist → `publish-picklescan-pypi` uploads → `picklescan-provenance` attests.
    - **When both release together** — the sibling package is published and verified on PyPI before the dependent root package is uploaded.
 
+## Docker images
+
+Release Please publishes root releases to `ghcr.io/promptfoo/modelaudit` for amd64 and arm64. The workflow summary includes the multi-platform digest for pinning. If anonymous verification fails after the first push, check [package visibility](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#configuring-visibility-of-packages-for-an-organization) and retry with `gh run rerun RUN_ID --failed`.
+
+Manual backfills (including after `root_version` recovery) use the `ghcr-manual-publish` environment. They publish version and short SHA tags. Add `-f restore_latest=true` to restore `latest` and `X.Y` for the highest stable root release. Its GitHub release must record the tagged commit SHA.
+
+```bash
+gh workflow run docker-publish.yml --ref main -f tag=0.2.59
+```
+
 ## Release notes
 
 Add one Towncrier fragment in `changes/` for ModelAudit or `packages/modelaudit-picklescan/changes/` for standalone PickleScan. Each file is plain Markdown and describes the effect on that package’s users. Internal-only changes can skip the fragment. When converting an open PR that already edits a shared changelog, move its new notes into a fragment and restore the shared changelog from the current base.

@@ -3,16 +3,31 @@ name: Docker Publish
 on:
   release:
     types: [published]
+  workflow_call:
+    inputs:
+      release_tag:
+        required: true
+        type: string
+      release_sha:
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       tag:
         description: "Image tag (e.g., 0.2.26)"
         required: true
         type: string
+      restore_latest:
+        description: "Restore latest and X.Y for the newest stable ModelAudit release"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  packages: write
+
+concurrency:
+  group: docker-publish
+  queue: max
 
 env:
   REGISTRY: ghcr.io
@@ -21,91 +36,113 @@ env:
 jobs:
   validate-manual-publish:
     name: Validate Manual Publish
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && !inputs.release_tag
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs: &validated-image-outputs
       image_tag: ${{ steps.validate.outputs.image_tag }}
-      source_ref: ${{ steps.validate.outputs.source_ref }}
       source_sha: ${{ steps.validate.outputs.source_sha }}
     environment:
       name: ghcr-manual-publish
-    permissions: &read-contents-permissions
-      contents: read
-    steps:
-      - &shared-checkout-repo
-        name: Checkout repo
+    steps: &validate-tag
+      - name: Checkout repo
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.event.repository.default_branch }}
 
-      - name: Validate manual image tag
+      - name: Validate image tag
         id: validate
         env:
-          IMAGE_TAG: ${{ inputs.tag }}
+          MANUAL_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
+          RELEASE_SHA: ${{ github.event_name == 'release' && github.sha || inputs.release_sha }}
         run: |
-          SOURCE_TAG="$(python scripts/validate_docker_publish_tag.py "$IMAGE_TAG")"
-          SOURCE_REF="refs/tags/v${SOURCE_TAG}"
-          git fetch --no-tags --depth=1 origin "$SOURCE_REF"
+          SOURCE_TAG="$(python scripts/validate_docker_publish_tag.py "${MANUAL_TAG:-$RELEASE_TAG}")"
+          git fetch --no-tags --depth=1 origin "refs/tags/v${SOURCE_TAG}"
           SOURCE_SHA="$(git rev-parse 'FETCH_HEAD^{commit}')"
-          echo "image_tag=$SOURCE_TAG" >> "$GITHUB_OUTPUT"
-          echo "source_ref=$SOURCE_REF" >> "$GITHUB_OUTPUT"
-          echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+          if [[ -z "$MANUAL_TAG" && ( "$RELEASE_TAG" != "v${SOURCE_TAG}" || "$SOURCE_SHA" != "$RELEASE_SHA" ) ]]; then
+            echo "::error::Expected root release tag v${SOURCE_TAG} at $RELEASE_SHA"
+            exit 1
+          fi
+          {
+            echo "image_tag=$SOURCE_TAG"
+            echo "source_sha=$SOURCE_SHA"
+          } >> "$GITHUB_OUTPUT"
 
   validate-release-publish:
     name: Validate Release Publish
-    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')
+    if: inputs.release_tag || (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs: *validated-image-outputs
-    permissions: *read-contents-permissions
-    steps:
-      - *shared-checkout-repo
-
-      - name: Validate release image tag
-        id: validate
-        env:
-          IMAGE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          SOURCE_TAG="$(python scripts/validate_docker_publish_tag.py "$IMAGE_TAG")"
-          if [[ "$IMAGE_TAG" != "v${SOURCE_TAG}" ]]; then
-            echo "Docker images are published only for root vX.Y.Z releases" >&2
-            exit 1
-          fi
-          SOURCE_REF="refs/tags/v${SOURCE_TAG}"
-          git fetch --no-tags --depth=1 origin "$SOURCE_REF"
-          SOURCE_SHA="$(git rev-parse 'FETCH_HEAD^{commit}')"
-          echo "image_tag=$SOURCE_TAG" >> "$GITHUB_OUTPUT"
-          echo "source_ref=$SOURCE_REF" >> "$GITHUB_OUTPUT"
-          echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+    steps: *validate-tag
 
   publish:
     name: Build and Push Docker Image
     needs: [validate-manual-publish, validate-release-publish]
     if: >-
-      ${{ always() && (
-        (github.event_name == 'workflow_dispatch' && needs.validate-manual-publish.result == 'success') ||
-        (github.event_name == 'release' && needs.validate-release-publish.result == 'success')
+      ${{ !cancelled() && (
+        needs.validate-manual-publish.result == 'success' ||
+        needs.validate-release-publish.result == 'success'
       ) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE_TAG: ${{ needs.validate-manual-publish.outputs.image_tag || needs.validate-release-publish.outputs.image_tag }}
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      tags: ${{ steps.meta.outputs.tags }}
     steps:
       - name: Checkout repo
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && needs.validate-manual-publish.outputs.source_ref || needs.validate-release-publish.outputs.source_ref }}
+          ref: refs/tags/v${{ env.IMAGE_TAG }}
+          persist-credentials: false
 
       - name: Resolve source commit
-        id: source
         env:
-          EXPECTED_SOURCE_SHA: ${{ github.event_name == 'workflow_dispatch' && needs.validate-manual-publish.outputs.source_sha || needs.validate-release-publish.outputs.source_sha }}
+          EXPECTED_SOURCE_SHA: ${{ needs.validate-manual-publish.outputs.source_sha || needs.validate-release-publish.outputs.source_sha }}
         run: |
-          SOURCE_SHA="$(git rev-parse HEAD)"
-          if [[ -n "$EXPECTED_SOURCE_SHA" && "$SOURCE_SHA" != "$EXPECTED_SOURCE_SHA" ]]; then
+          if [[ "$(git rev-parse HEAD)" != "$EXPECTED_SOURCE_SHA" ]]; then
             echo "Validated source commit changed before publish" >&2
             exit 1
           fi
-          echo "short_sha=${SOURCE_SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+      # The repository also publishes PickleScan. Select aliases from stable root releases
+      # so a rerun of an older release can't move latest or its minor tag backwards.
+      - name: Select release aliases
+        if: needs.validate-release-publish.result == 'success' || inputs.restore_latest
+        id: aliases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESTORE_LATEST: ${{ inputs.restore_latest }}
+        run: |
+          set -euo pipefail
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            | jq -r '.[] | select(.draft == false and .prerelease == false)
+              | select(.tag_name | test("^v(0|[1-9][0-9]*)([.](0|[1-9][0-9]*)){2}$"))
+              | [(.tag_name | ltrimstr("v")), .target_commitish] | @tsv' | sort -V)
+          newest_in_line=
+          while IFS=$'\t' read -r version target; do
+            newest=$version
+            newest_target=$target
+            if [[ "${version%.*}" == "${IMAGE_TAG%.*}" ]]; then
+              newest_in_line=$version
+            fi
+          done <<< "$releases"
+          if [[ "$RESTORE_LATEST" == true && ( "$IMAGE_TAG" != "$newest" || "$(git rev-parse HEAD)" != "$newest_target" ) ]]; then
+            echo "::error::Restoring latest requires the newest stable ModelAudit release and its recorded commit SHA."
+            exit 1
+          fi
+          if [[ "$IMAGE_TAG" == "$newest_in_line" ]]; then
+            echo "minor=${IMAGE_TAG%.*}" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "$IMAGE_TAG" == "$newest" ]]; then
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a # v4
@@ -128,13 +165,13 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           flavor: latest=false
           tags: |
-            type=semver,pattern={{version}},enable=${{ github.event_name == 'release' }}
-            type=semver,pattern={{major}}.{{minor}},enable=${{ github.event_name == 'release' }}
+            type=raw,value=${{ env.IMAGE_TAG }}
+            type=raw,value=${{ steps.aliases.outputs.minor }},enable=${{ steps.aliases.outputs.minor != '' }}
+            type=raw,value=latest,enable=${{ steps.aliases.outputs.latest == 'true' }}
             type=sha
-            type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
-            type=raw,value=${{ needs.validate-manual-publish.outputs.image_tag }},enable=${{ github.event_name == 'workflow_dispatch' }}
 
       - name: Build and push lightweight image
+        id: build
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
         with:
           context: .
@@ -146,8 +183,35 @@ jobs:
           cache-from: type=gha,scope=publish-lightweight
           cache-to: type=gha,mode=max,scope=publish-lightweight
 
+  verify:
+    name: Verify public image (linux/${{ matrix.arch }})
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    permissions: {}
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
       - name: Verify published image
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-anonymous
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          TAGS: ${{ needs.publish.outputs.tags }}
+          PLATFORM: linux/${{ matrix.arch }}
         run: |
-          # Pull and verify the image works
-          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ steps.source.outputs.short_sha }}
-          docker run --rm ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ steps.source.outputs.short_sha }} --version
+          while IFS= read -r tag; do
+            if ! actual="$(docker buildx imagetools inspect --format '{{print .Manifest.Digest}}' "$tag")"; then
+              echo "::error::Cannot resolve $tag anonymously. Check that the GHCR package visibility is public."
+              exit 1
+            fi
+            if [[ "$actual" != "$DIGEST" ]]; then
+              echo "::error::$tag resolved to $actual, expected $DIGEST"
+              exit 1
+            fi
+          done <<< "$TAGS"
+
+          image="${REGISTRY}/${IMAGE_NAME,,}@${DIGEST}"
+          docker run --rm --pull=always --platform "$PLATFORM" "$image" --version
+          echo "Verified public image \`$image\` on \`$PLATFORM\`." >> "$GITHUB_STEP_SUMMARY"

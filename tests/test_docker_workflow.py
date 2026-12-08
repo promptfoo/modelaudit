@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -124,109 +127,98 @@ def test_docker_runtime_images_upgrade_vulnerable_debian_packages(dockerfile: st
     } <= upgraded_packages
 
 
+def test_release_please_calls_docker_publisher_for_root_releases() -> None:
+    caller_path = _REPO_ROOT / ".github" / "workflows" / "release-please.yml"
+    jobs = _jobs(yaml.safe_load(caller_path.read_text(encoding="utf-8")))
+    caller = jobs["publish-docker"]
+    assert caller["uses"] == "./.github/workflows/docker-publish.yml"
+    assert caller["if"] == "needs.release-please.outputs.release_created == 'true' && !inputs.root_version"
+    assert caller["with"] == {
+        "release_tag": "${{ needs.release-please.outputs.tag_name }}",
+        "release_sha": "${{ needs.release-please.outputs.release_sha }}",
+    }
+
+
 def test_docker_publish_manual_dispatch_is_guarded_before_push() -> None:
     workflow = _load_docker_publish_workflow()
 
     dispatch_inputs = _workflow_triggers(workflow)["workflow_dispatch"]["inputs"]
-    assert dispatch_inputs["tag"] == {
-        "description": "Image tag (e.g., 0.2.26)",
-        "required": True,
-        "type": "string",
-    }
+    assert dispatch_inputs["tag"]["required"]
+    assert dispatch_inputs["restore_latest"]["default"] is False
 
     validation_job = _jobs(workflow)["validate-manual-publish"]
-    assert validation_job["if"] == "github.event_name == 'workflow_dispatch'"
-    assert validation_job["outputs"] == {
-        "image_tag": "${{ steps.validate.outputs.image_tag }}",
-        "source_ref": "${{ steps.validate.outputs.source_ref }}",
-        "source_sha": "${{ steps.validate.outputs.source_sha }}",
-    }
     assert validation_job["environment"] == {"name": "ghcr-manual-publish"}
 
     validation_steps = _job_steps(workflow, "validate-manual-publish")
     validation_checkout = _step_by_name(validation_steps, "Checkout repo")
     assert validation_checkout["with"] == {"ref": "${{ github.event.repository.default_branch }}"}
-    validation_step = _step_by_name(validation_steps, "Validate manual image tag")
-    assert validation_step["id"] == "validate"
-    assert validation_step["env"] == {"IMAGE_TAG": "${{ inputs.tag }}"}
-    validation_run = validation_step["run"]
-    assert 'SOURCE_TAG="$(python scripts/validate_docker_publish_tag.py "$IMAGE_TAG")"' in validation_run
-    assert 'SOURCE_REF="refs/tags/v${SOURCE_TAG}"' in validation_run
-    assert 'git fetch --no-tags --depth=1 origin "$SOURCE_REF"' in validation_run
-    assert "SOURCE_SHA=\"$(git rev-parse 'FETCH_HEAD^{commit}')\"" in validation_run
-    assert 'echo "image_tag=$SOURCE_TAG" >> "$GITHUB_OUTPUT"' in validation_run
-    assert 'echo "source_ref=$SOURCE_REF" >> "$GITHUB_OUTPUT"' in validation_run
-    assert 'echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"' in validation_run
+    validation_run = _step_by_name(validation_steps, "Validate image tag")["run"]
+    assert "scripts/validate_docker_publish_tag.py" in validation_run
+    assert '"$SOURCE_SHA" != "$RELEASE_SHA"' in validation_run
 
     release_validation_job = _jobs(workflow)["validate-release-publish"]
     assert release_validation_job["if"] == (
-        "github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')"
+        "inputs.release_tag || (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v'))"
     )
-    assert release_validation_job["outputs"] == validation_job["outputs"]
-    assert "environment" not in release_validation_job
-    release_validation_steps = _job_steps(workflow, "validate-release-publish")
-    release_checkout = _step_by_name(release_validation_steps, "Checkout repo")
-    assert release_checkout["with"] == {"ref": "${{ github.event.repository.default_branch }}"}
-    release_validation_step = _step_by_name(release_validation_steps, "Validate release image tag")
-    assert release_validation_step["env"] == {"IMAGE_TAG": "${{ github.event.release.tag_name }}"}
-    release_validation_run = release_validation_step["run"]
-    assert 'SOURCE_TAG="$(python scripts/validate_docker_publish_tag.py "$IMAGE_TAG")"' in release_validation_run
-    assert '[[ "$IMAGE_TAG" != "v${SOURCE_TAG}" ]]' in release_validation_run
-    assert "Docker images are published only for root vX.Y.Z releases" in release_validation_run
-    assert 'SOURCE_REF="refs/tags/v${SOURCE_TAG}"' in release_validation_run
-    assert 'echo "image_tag=$SOURCE_TAG" >> "$GITHUB_OUTPUT"' in release_validation_run
+    assert release_validation_job["steps"] == validation_steps
 
     publish_job = _jobs(workflow)["publish"]
     assert publish_job["needs"] == ["validate-manual-publish", "validate-release-publish"]
-    assert " ".join(publish_job["if"].split()) == (
-        "${{ always() && ( "
-        "(github.event_name == 'workflow_dispatch' && needs.validate-manual-publish.result == 'success') || "
-        "(github.event_name == 'release' && needs.validate-release-publish.result == 'success') "
-        ") }}"
-    )
-    publish_checkout = _step_by_name(_job_steps(workflow, "publish"), "Checkout repo")
-    assert publish_checkout["with"] == {
-        "ref": (
-            "${{ github.event_name == 'workflow_dispatch' && "
-            "needs.validate-manual-publish.outputs.source_ref || "
-            "needs.validate-release-publish.outputs.source_ref }}"
-        )
-    }
+    for job in publish_job["needs"]:
+        assert f"needs.{job}.result == 'success'" in publish_job["if"]
 
     publish_steps = _job_steps(workflow, "publish")
     source_step = _step_by_name(publish_steps, "Resolve source commit")
-    assert source_step["id"] == "source"
-    assert source_step["env"] == {
-        "EXPECTED_SOURCE_SHA": (
-            "${{ github.event_name == 'workflow_dispatch' && needs.validate-manual-publish.outputs.source_sha || "
-            "needs.validate-release-publish.outputs.source_sha }}"
-        )
-    }
-    assert 'SOURCE_SHA="$(git rev-parse HEAD)"' in source_step["run"]
-    assert '[[ -n "$EXPECTED_SOURCE_SHA" && "$SOURCE_SHA" != "$EXPECTED_SOURCE_SHA" ]]' in source_step["run"]
-    assert 'echo "Validated source commit changed before publish" >&2' in source_step["run"]
+    assert '"$(git rev-parse HEAD)" != "$EXPECTED_SOURCE_SHA"' in source_step["run"]
     assert "exit 1" in source_step["run"]
-    assert 'echo "short_sha=${SOURCE_SHA:0:7}" >> "$GITHUB_OUTPUT"' in source_step["run"]
-    assert "git rev-parse --short" not in source_step["run"]
+    aliases = _step_by_name(publish_steps, "Select release aliases")
+    assert aliases["if"] == "needs.validate-release-publish.result == 'success' || inputs.restore_latest"
 
     metadata_step = _step_by_name(publish_steps, "Extract metadata")
     assert metadata_step["with"]["context"] == "git"
     assert metadata_step["with"]["flavor"] == "latest=false"
-    metadata_tags = metadata_step["with"]["tags"]
-    assert "type=semver,pattern={{version}},enable=${{ github.event_name == 'release' }}" in metadata_tags
-    assert "type=semver,pattern={{major}}.{{minor}},enable=${{ github.event_name == 'release' }}" in metadata_tags
-    assert (
-        "type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}"
-    ) in metadata_tags
-    assert (
-        "type=raw,value=${{ needs.validate-manual-publish.outputs.image_tag }},"
-        "enable=${{ github.event_name == 'workflow_dispatch' }}"
-    ) in metadata_tags
 
-    verify_step = _step_by_name(publish_steps, "Verify published image")
-    verify_run = verify_step["run"]
-    assert "GITHUB_SHA" not in verify_run
-    assert verify_run.count("sha-${{ steps.source.outputs.short_sha }}") == 2
+    verify = _jobs(workflow)["verify"]
+    assert verify["needs"] == "publish" and verify["permissions"] == {}
+    assert set(verify["strategy"]["matrix"]["arch"]) == {"amd64", "arm64"}
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("jq") is None, reason="Docker publisher uses Bash and jq")
+def test_docker_publish_aliases_follow_newest_stable_root_versions(tmp_path: Path) -> None:
+    tags = ["v0.10.0", "v0.2.10", "v0.2.9", "modelaudit-picklescan-v1.0.0", "v0.10.1-rc.1", "v0.10.2", "v0.10.3"]
+    sha = "1" * 40
+    releases = [
+        {"tag_name": tag, "target_commitish": sha, "draft": tag == "v0.10.2", "prerelease": tag == "v0.10.3"}
+        for tag in tags
+    ]
+    steps = _job_steps(_load_docker_publish_workflow(), "publish")
+    script = 'gh() { echo "$RELEASES"; }; git() { echo "$HEAD_SHA"; }\n'
+    script += _step_by_name(steps, "Select release aliases")["run"]
+    latest = {"latest=true", "minor=0.10"}
+    output = tmp_path / "github-output"
+    env = {
+        **os.environ,
+        "GITHUB_REPOSITORY": "example/modelaudit",
+        "RELEASES": json.dumps(releases),
+        "GITHUB_OUTPUT": str(output),
+    }
+    for tag, restore, head, expected in (
+        ("0.10.0", "", sha, latest),
+        ("0.2.10", "", sha, {"minor=0.2"}),
+        ("0.2.9", "", sha, set()),
+        ("0.10.1-rc.1", "", sha, set()),
+        ("0.10.0", "true", sha, latest),
+        ("0.2.10", "true", sha, None),
+        ("0.10.0", "true", "2" * 40, None),
+    ):
+        output.write_text("", encoding="utf-8")
+        result = subprocess.run(
+            ["bash", "-e", "-c", script],
+            env=dict(env, IMAGE_TAG=tag, RESTORE_LATEST=restore, HEAD_SHA=head),
+            timeout=10,
+        )
+        assert (result.returncode == 0) == (expected is not None), (tag, restore, head)
+        assert set(output.read_text().splitlines()) == (expected or set())
 
 
 @pytest.mark.parametrize(
