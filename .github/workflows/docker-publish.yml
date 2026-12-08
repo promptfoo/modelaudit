@@ -1,4 +1,5 @@
 name: Docker Publish
+run-name: Backfill ModelAudit ${{ inputs.tag }}
 
 on:
   release:
@@ -26,12 +27,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: docker-publish
+  group: docker-backfill-${{ inputs.tag }}
   queue: max
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  RECIPE_SHA: a3fc6beaaf074bd847308c0d3bef2c409a72a809 # v0.2.59
 
 jobs:
   validate-manual-publish:
@@ -54,12 +56,25 @@ jobs:
         id: validate
         env:
           MANUAL_TAG: ${{ inputs.tag }}
+          RESTORE_LATEST: ${{ inputs.restore_latest }}
           RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
           RELEASE_SHA: ${{ github.event_name == 'release' && github.sha || inputs.release_sha }}
         run: |
           SOURCE_TAG="$(python scripts/validate_docker_publish_tag.py "${MANUAL_TAG:-$RELEASE_TAG}")"
           git fetch --no-tags --depth=1 origin "refs/tags/v${SOURCE_TAG}"
           SOURCE_SHA="$(git rev-parse 'FETCH_HEAD^{commit}')"
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$RESTORE_LATEST" != false || -n "$RELEASE_TAG" ]]; then
+            echo "::error::Historical backfills require manual dispatch without alias restoration."
+            exit 1
+          fi
+          case "$MANUAL_TAG:$SOURCE_SHA" in
+            0.2.54:429a19e6333da28d27c34039fc8456320fd02ec7 | \
+            0.2.55:e2403c9964f4736845fe0781f451875fdaf48564 | \
+            0.2.56:8a0655199e6e54160dca2091824a2ec58df81680 | \
+            0.2.57:c635a4f4daa7032cf6f3d7a80588851c58f075c4 | \
+            0.2.58:7974d7b024aad151feee608cf3c931ac331c8610) ;;
+            *) echo "::error::Unapproved backfill version or commit."; exit 1 ;;
+          esac
           if [[ -z "$MANUAL_TAG" && ( "$RELEASE_TAG" != "v${SOURCE_TAG}" || "$SOURCE_SHA" != "$RELEASE_SHA" ) ]]; then
             echo "::error::Expected root release tag v${SOURCE_TAG} at $RELEASE_SHA"
             exit 1
@@ -144,6 +159,17 @@ jobs:
             echo "latest=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Use the patched recipe with the release's Python and Rust pins
+        id: recipe
+        run: |
+          python_image=$(sed -n 's/^ARG PYTHON_IMAGE=//p' Dockerfile)
+          rust_toolchain=$(sed -n 's/^ARG PICKLESCAN_RUST_TOOLCHAIN=//p' Dockerfile)
+          echo "python_image=${python_image:?}" >> "$GITHUB_OUTPUT"
+          echo "rust_toolchain=${rust_toolchain:?}" >> "$GITHUB_OUTPUT"
+          git fetch --no-tags --depth=1 origin "$RECIPE_SHA"
+          git show "$RECIPE_SHA:Dockerfile" > Dockerfile
+          git show "$RECIPE_SHA:docker-install-rust.sh" > docker-install-rust.sh
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a # v4
 
@@ -164,10 +190,9 @@ jobs:
           context: git
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           flavor: latest=false
+          labels: io.promptfoo.modelaudit.dockerfile.revision=${{ env.RECIPE_SHA }}
           tags: |
             type=raw,value=${{ env.IMAGE_TAG }}
-            type=raw,value=${{ steps.aliases.outputs.minor }},enable=${{ steps.aliases.outputs.minor != '' }}
-            type=raw,value=latest,enable=${{ steps.aliases.outputs.latest == 'true' }}
             type=sha
 
       - name: Build and push lightweight image
@@ -180,8 +205,9 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=publish-lightweight
-          cache-to: type=gha,mode=max,scope=publish-lightweight
+          build-args: |
+            PYTHON_IMAGE=${{ steps.recipe.outputs.python_image }}
+            PICKLESCAN_RUST_TOOLCHAIN=${{ steps.recipe.outputs.rust_toolchain }}
 
   verify:
     name: Verify public image (linux/${{ matrix.arch }})
@@ -200,6 +226,7 @@ jobs:
           DIGEST: ${{ needs.publish.outputs.digest }}
           TAGS: ${{ needs.publish.outputs.tags }}
           PLATFORM: linux/${{ matrix.arch }}
+          IMAGE_TAG: ${{ inputs.tag }}
         run: |
           while IFS= read -r tag; do
             if ! actual="$(docker buildx imagetools inspect --format '{{print .Manifest.Digest}}' "$tag")"; then
@@ -213,5 +240,7 @@ jobs:
           done <<< "$TAGS"
 
           image="${REGISTRY}/${IMAGE_NAME,,}@${DIGEST}"
-          docker run --rm --pull=always --platform "$PLATFORM" "$image" --version
+          version=$(docker run --rm --pull=always --platform "$PLATFORM" "$image" --version)
+          echo "$version"
+          [[ "$version" == *"version $IMAGE_TAG" ]]
           echo "Verified public image \`$image\` on \`$PLATFORM\`." >> "$GITHUB_STEP_SUMMARY"
