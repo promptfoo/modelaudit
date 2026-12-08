@@ -22,6 +22,22 @@ The [root manifest](../../pyproject.toml) requires `modelaudit-picklescan>=0.1.1
    - **For `modelaudit-picklescan`** — `build-picklescan-package` matrix builds 5 native wheels (Linux x86_64, Linux aarch64, macOS arm64, macOS x86_64, Windows x64) + sdist → `publish-picklescan-pypi` uploads → `picklescan-provenance` attests.
    - **When both release together** — the sibling package is published and verified on PyPI before the dependent root package is uploaded.
 
+## Docker images
+
+When the release-please action creates a root GitHub release, the workflow calls `docker-publish.yml` to build `ghcr.io/promptfoo/modelaudit` from the tagged commit for `linux/amd64` and `linux/arm64`. Each image gets the full version tag and a `sha-<short-sha>` tag using the first seven characters of the commit SHA. The highest stable root version gets `latest`, and the highest stable version in each minor series gets `X.Y`.
+
+If GHCR denies anonymous access after the first push, ask a package administrator to [set the package visibility to Public](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#configuring-visibility-of-packages-for-an-organization). Run `gh run rerun RUN_ID --failed` on the original release run to retry verification of the pushed image.
+
+To backfill an image, run `gh workflow run docker-publish.yml --ref main -f tag=0.2.59` with the desired version. The manual workflow validates the Git tag in the `ghcr-manual-publish` environment and publishes only the full version and commit tags by default. If `root_version` recovery creates a missing GitHub release, run this Docker workflow separately to publish its image.
+
+To restore `latest` and the minor tag (`X.Y`) as well, set `restore_latest=true`. The version must be the newest published stable root GitHub release, and its recorded `target_commitish` must match the commit SHA resolved from the Git tag. For example, if `v0.2.59` qualifies, run the following command.
+
+```bash
+gh workflow run docker-publish.yml --ref main -f tag=0.2.59 -f restore_latest=true
+```
+
+Run `docker buildx imagetools inspect ghcr.io/promptfoo/modelaudit:X.Y.Z` with the desired version to see both platforms. To pin the multi-platform image, append the top-level `Digest` value to `ghcr.io/promptfoo/modelaudit@`.
+
 ## Release notes
 
 Add one Towncrier fragment in `changes/` for ModelAudit or `packages/modelaudit-picklescan/changes/` for standalone PickleScan. Each file is plain Markdown and describes the effect on that package’s users. Internal-only changes can skip the fragment. When converting an open PR that already edits a shared changelog, move its new notes into a fragment and restore the shared changelog from the current base.
