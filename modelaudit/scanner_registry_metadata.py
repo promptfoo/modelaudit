@@ -170,6 +170,15 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
             "content_routed_extensions": [".model", ".proto", ""],
             "priority": 6,
         },
+        "tokenizer_privacy": {
+            "class": "TokenizerPrivacyScanner",
+            "description": "Checks tokenizer vocabularies and merges for privacy indicators",
+            "extensions": [".vocab"],
+            "content_routed_filenames": ["tokenizer.json"],
+            "scanner_only_extensions": [".json"],
+            "content_routed_extensions": [".model", ".proto", ""],
+            "priority": 100,
+        },
         "protobuf_model_candidate": {
             "class": "ProtobufModelCandidateScanner",
             "description": "Tentatively analyzes bounded protobuf model candidates",

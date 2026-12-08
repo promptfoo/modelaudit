@@ -128,6 +128,7 @@ from .utils.sources.pytorch_hub import (
     is_cleartext_pytorch_hub_url,
     is_pytorch_hub_url,
 )
+from .utils.tokenizer_audit import TOKENIZER_AUDIT_CHECK
 
 logger = logging.getLogger("modelaudit")
 _JSON_VALUE_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
@@ -2488,6 +2489,8 @@ def _scanner_policy_overrides(runtime: _ScanRuntimeConfig) -> dict[str, Any]:
     overrides: dict[str, Any] = {}
     if runtime.scanner_selection is not None:
         overrides[SCANNER_SELECTION_CONFIG_KEY] = runtime.scanner_selection
+    if "tokenizer_audit" in runtime.config:
+        overrides["tokenizer_audit"] = runtime.config["tokenizer_audit"]
     return overrides
 
 
@@ -4375,7 +4378,19 @@ def delegate_info() -> None:
     is_flag=True,
     help="Skip advisory AI triage (enabled when OPENAI_API_KEY is set; sends documentation findings to OpenAI)",
 )
-# Security behavior (2 flags)
+# Security behavior
+@click.option(
+    "--tokenizer-audit",
+    type=click.Path(exists=True, dir_okay=False),
+    metavar="REFERENCE",
+    help="Compare vocabulary with a local reference tokenizer trained on a candidate dataset.",
+)
+@click.option(
+    "--tokenizer-control",
+    type=click.Path(exists=True, dir_okay=False),
+    metavar="CONTROL",
+    help="Pair --tokenizer-audit with a matched tokenizer trained without the candidate dataset.",
+)
 @click.option(
     "--blacklist",
     "-b",
@@ -4493,6 +4508,8 @@ def scan_command(
     cache_dir: str | None,
     stream: bool,
     assume_shard_family: bool,
+    tokenizer_audit: str | None = None,
+    tokenizer_control: str | None = None,
 ) -> None:
     """Scan files, directories, HuggingFace models, MLflow models, cloud storage,
     or JFrog artifacts for security issues.
@@ -4531,6 +4548,8 @@ def scan_command(
         2 - Errors occurred during scanning
     """
     scan_start_time = time.time()
+    if tokenizer_control and not tokenizer_audit:
+        raise click.UsageError("--tokenizer-control requires --tokenizer-audit.")
     if list_scanners:
         output_format = format or "text"
         _emit_scanner_catalog(output_format=output_format, output=output)
@@ -4613,6 +4632,8 @@ def scan_command(
         severity=severity,
         scan_start_time=scan_start_time,
     )
+    if tokenizer_audit:
+        runtime.config["tokenizer_audit"] = tuple(ref for ref in (tokenizer_audit, tokenizer_control) if ref)
     if dry_run and huggingface_preview_paths and runtime.output_format == "sarif":
         click.echo(
             "Error: Hugging Face dry-run previews support text or json output, not sarif",
@@ -4702,8 +4723,6 @@ def scan_command(
                 if interrupt_handler.is_interrupted():
                     logger.debug("Scan interrupted by user")
                     if not any(issue.message == "Scan interrupted by user" for issue in audit_result.issues):
-                        from .scanner_results import Issue
-
                         interruption_issue = Issue(
                             message="Scan interrupted by user",
                             severity=IssueSeverity.INFO,
@@ -4726,6 +4745,19 @@ def scan_command(
         path_state.validated_shard_targets,
         missing_shard_errors_only=not path_state.has_errors_outside_reconciled_shards,
     )
+    if (
+        tokenizer_audit
+        and not dry_run
+        and not any(check.name == TOKENIZER_AUDIT_CHECK for check in audit_result.checks)
+    ):
+        audit_result.success = False
+        audit_result.issues.append(
+            Issue(
+                message="Tokenizer audit incomplete: no supported tokenizer was compared.",
+                severity=IssueSeverity.INFO,
+                details={"analysis_incomplete": True, "scan_outcome_reason": "tokenizer_audit_missing_target"},
+            )
+        )
     audit_result.finalize_statistics()
     audit_result.deduplicate_issues()
 
@@ -4844,6 +4876,10 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
         else:
             size_str = f"{bytes_scanned} bytes"
         metrics.append(("Size", size_str, "cyan"))
+
+    for check in results.get("checks", []):
+        if check.get("name") == TOKENIZER_AUDIT_CHECK and check.get("status") == "passed":
+            metrics.append((TOKENIZER_AUDIT_CHECK, f"{check.get('location')}: {check.get('message')}", "cyan"))
 
     # Display metrics in a formatted grid
     for label, value, color in metrics:

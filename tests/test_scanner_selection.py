@@ -769,7 +769,7 @@ def test_pickle_routing_inconclusive_format_maps_to_pickle_scanner() -> None:
 
 def test_tokenizer_routing_inconclusive_format_maps_to_possible_route_owners() -> None:
     assert scanner_ids_for_detected_format(TOKENIZER_JSON_ROUTING_INCONCLUSIVE_FORMAT) == frozenset(
-        {"jax_checkpoint", "jinja2_template", "mxnet", "xgboost"}
+        {"jax_checkpoint", "jinja2_template", "mxnet", "tokenizer_privacy", "xgboost"}
     )
 
 

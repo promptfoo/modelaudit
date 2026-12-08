@@ -228,6 +228,8 @@ Common scan options:
 --scanners LIST              Only run selected scanners (IDs/classes; comma-separated or repeated)
 --exclude-scanner NAME       Exclude a scanner from the active set (comma-separated or repeated)
 --list-scanners              List scanner IDs, class names, extensions, and dependencies
+--tokenizer-audit REFERENCE  Compare vocabulary with a local tokenizer trained on a candidate dataset
+--tokenizer-control CONTROL  Add a matched tokenizer trained without the candidate dataset
 ```
 
 A PyTorch checkpoint stores loading instructions in `data.pkl` and tensor values in separate ZIP members.
@@ -250,7 +252,34 @@ The `redact_huggingface_url_for_display` and `redact_huggingface_urls_in_text` h
 available from `modelaudit.utils.sources.huggingface` or `huggingface_paths`. Remove these imports to
 retain raw evidence, or apply your application's own masking policy before sharing output.
 
-Targeted scanner selection:
+### Tokenizer privacy
+
+ModelAudit warns about possible email addresses, US Social Security numbers and provider credentials
+in Hugging Face `tokenizer.json` and SentencePiece `.model` and `.vocab` files.
+Unusually long tokens with varied characters produce informational findings.
+**Reports can expose private data.** Review the raw examples before sharing.
+
+Compare a release with a local tokenizer trained on a candidate dataset. Optionally add a control
+trained without that dataset, keeping the other data and tokenizer settings the same.
+
+```bash
+modelaudit scan release/tokenizer.json --tokenizer-audit with-data/tokenizer.json
+modelaudit scan release/tokenizer.json --tokenizer-audit with-data/tokenizer.json \
+  --tokenizer-control without-data/tokenizer.json
+```
+
+The first score is Jaccard similarity over distinct token spellings, including common words and added tokens.
+The [paired comparison](https://arxiv.org/html/2510.05699v4#S4.SS2) excludes tokens shared by both references
+and scores the release as `(1 + similarity_reference − similarity_control) / 2`.
+Paired scores above 0.5 favor the reference, below 0.5 favor the control, and 0.5 indicates a tie.
+Neither score gives the probability that the dataset was used.
+
+Comparisons bypass the scan result cache. JSON checks and SARIF `runs[].properties.tokenizerAudits`
+include scores and token counts. JSON inputs have a 128 MiB decoded text limit and a 256 MiB
+estimated memory budget. Text vocabularies and binary references have a 32 MiB size limit.
+Exceeding any limit leaves the scan incomplete.
+
+### Targeted scanner selection
 
 ```bash
 # Discover scanner IDs and class names

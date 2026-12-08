@@ -3,7 +3,7 @@
 MAX_JSON_NESTING_DEPTH = 256
 
 
-def validate_json_structural_limits(raw: bytes, max_tokens: int | None, label: str) -> None:
+def validate_json_structural_limits(raw: bytes, max_tokens: int | None, label: str, *, field_weight: int = 0) -> None:
     """Reject excessive nesting or containers before materializing the JSON graph."""
     token_count = 0
     depth = 0
@@ -25,6 +25,8 @@ def validate_json_structural_limits(raw: bytes, max_tokens: int | None, label: s
             if depth > MAX_JSON_NESTING_DEPTH:
                 raise ValueError(f"{label} exceeds JSON nesting depth limit ({MAX_JSON_NESTING_DEPTH})")
             token_count += 1
+        elif byte == ord(":"):
+            token_count += field_weight
         elif byte == ord(","):
             token_count += 1
         elif byte in {ord("}"), ord("]")}:

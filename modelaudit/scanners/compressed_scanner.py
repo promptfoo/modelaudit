@@ -21,6 +21,7 @@ from ..utils.file.detection import (
     _is_malformed_sentencepiece_model_proto_candidate_file,
     is_sentencepiece_model_proto_file,
 )
+from ..utils.tokenizer_audit import tokenizer_audit_scope
 from ._archive_config import get_archive_depth
 from ._archive_locations import rewrite_extracted_member_location
 from ._archive_outcomes import member_scan_incomplete
@@ -1003,6 +1004,22 @@ class CompressedScanner(BaseScanner):
             ):
                 return
 
+    @classmethod
+    def _scan_decompressed_file(cls, path: str, config: dict[str, Any]) -> ScanResult:
+        if config[cls._LOGICAL_WRAPPER_NAME_CONFIG].lower() != "tokenizer.json":
+            return core.scan_file(path, config)
+
+        # Give all scanners the canonical name while routing the extracted bytes.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as directory:
+            named_path = os.path.join(directory, "tokenizer.json")
+            os.replace(path, named_path)
+            try:
+                inner = core.scan_file(named_path, config)
+                cls._rewrite_inner_locations(inner, named_path, path)
+                return inner
+            finally:
+                os.replace(named_path, path)
+
     def _merge_decompressed_payload_results(
         self,
         *,
@@ -1029,7 +1046,7 @@ class CompressedScanner(BaseScanner):
             logical_wrapper_name = path
         security_name = self._derive_inner_security_name(logical_wrapper_name)
         nested_config[self._LOGICAL_WRAPPER_NAME_CONFIG] = security_name
-        inner_result = core.scan_file(temp_path, nested_config)
+        inner_result = self._scan_decompressed_file(temp_path, nested_config)
 
         inner_display = self._derive_inner_display_name(path)
         provenance = f"{path} -> {inner_display}"
@@ -1059,7 +1076,7 @@ class CompressedScanner(BaseScanner):
         result.merge_member_result(inner_result, inner_display)
         if len(member_temp_paths) > 1:
             for member_index, member_temp_path in enumerate(member_temp_paths, start=1):
-                member_result = core.scan_file(member_temp_path, nested_config)
+                member_result = self._scan_decompressed_file(member_temp_path, nested_config)
                 if self._is_transport_fragment_member(inner_result, member_result):
                     continue
                 member_provenance = f"{provenance}#member-{member_index}"
@@ -1152,6 +1169,7 @@ class CompressedScanner(BaseScanner):
             },
         )
 
+    @tokenizer_audit_scope()
     def scan(self, path: str) -> ScanResult:
         path_check_result = self._check_path(path)
         if path_check_result:

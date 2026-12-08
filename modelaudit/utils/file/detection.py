@@ -18,7 +18,7 @@ import zipfile
 import zlib
 from array import array
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -32,7 +32,7 @@ from ...scanner_registry_metadata import (
     get_registered_scanner_extensions,
 )
 from .._path_hardening import _file_stat_matches
-from ..helpers.json_limits import validate_json_structural_limits
+from ..helpers.json_limits import MAX_JSON_NESTING_DEPTH, validate_json_structural_limits
 from ..helpers.types import FileExtension, FileFormat, FilePath, MagicBytes
 from ._compression import is_zlib_header
 from .hdf5 import find_hdf5_signature_offset
@@ -317,7 +317,8 @@ _JAX_JSON_CHECKPOINT_IDENTITY_KEYS = frozenset(
 _JAX_JSON_CHECKPOINT_MARKER_KEYS = frozenset({"orbax_version", "__orbax_metadata__"})
 _JAX_JSON_CHECKPOINT_SCANNER_SUFFIXES = frozenset({".ckpt", ".checkpoint", ".orbax-checkpoint", ".pickle"})
 _JAX_JSON_CHECKPOINT_CONTENT_ROUTE_EXCLUDED_SUFFIXES = frozenset({".json", ".py", ".pyw"})
-_JAX_JSON_CHECKPOINT_DECLARED_SUFFIXES = frozenset(get_registered_scanner_extensions())
+# A .vocab suffix needs tokenizer content evidence and cannot preclude a renamed checkpoint.
+_JAX_JSON_CHECKPOINT_DECLARED_SUFFIXES = frozenset(get_registered_scanner_extensions()) - {".vocab"}
 _JAX_JSON_CHECKPOINT_IDENTITY_RE = re.compile(
     r"(?<![a-z0-9])(?:jax|flax|haiku|orbax|jaxlib|arrayimpl|device_array)(?![a-z0-9])",
     re.IGNORECASE,
@@ -340,7 +341,7 @@ _FLAX_MSGPACK_SCANNER_SUFFIXES = frozenset({".msgpack", ".flax", ".orbax", ".jax
 _FLAX_MSGPACK_OVERLAP_SUFFIXES = frozenset({".ckpt", ".checkpoint", ".orbax-checkpoint"})
 _FLAX_MSGPACK_CONTENT_ROUTE_EXCLUDED_SUFFIXES = frozenset({".py", ".pyw"})
 _FLAX_MSGPACK_CONTENT_ROUTE_ALLOWED_DECLARED_SUFFIXES = frozenset(
-    {".txt", ".md", ".markdown", ".rst", ".ini", ".cfg", ".toml"}
+    {".txt", ".md", ".markdown", ".rst", ".ini", ".cfg", ".toml", ".vocab"}
 )
 _FLAX_MSGPACK_DECLARED_SUFFIXES = frozenset(get_registered_scanner_extensions())
 _FLAX_MSGPACK_NATIVE_SUFFIXES = _FLAX_MSGPACK_SCANNER_SUFFIXES
@@ -1189,10 +1190,12 @@ def _hf_tokenizer_stream_path_skips_templates(path: tuple[str, ...]) -> bool:
 
 
 def _hf_tokenizer_stream_has_structural_route_key(
-    file_path: Path,
+    file_path: Path | BinaryIO,
     keys: frozenset[str],
     *,
     require_jax_identity_value: bool = False,
+    parent_path: tuple[str, ...] = (),
+    read_limit: int | None = None,
 ) -> bool:
     """Return whether a bounded-memory structural scan finds tokenizer route evidence."""
     indicator_bytes = tuple(indicator.encode("utf-8") for indicator in _JSON_PROBE_TEMPLATE_INDICATORS)
@@ -1353,11 +1356,12 @@ def _hf_tokenizer_stream_has_structural_route_key(
             primitive_done = False
 
     try:
-        with file_path.open("rb") as stream:
+        budget = TOKENIZER_JSON_ROUTING_STREAM_READ_BYTES if read_limit is None else read_limit
+        with file_path.open("rb") if isinstance(file_path, Path) else nullcontext(file_path) as stream:
             first_chunk = True
             bytes_read = 0
-            while bytes_read < TOKENIZER_JSON_ROUTING_STREAM_READ_BYTES:
-                remaining = TOKENIZER_JSON_ROUTING_STREAM_READ_BYTES - bytes_read
+            while bytes_read < budget:
+                remaining = budget - bytes_read
                 chunk = stream.read(min(_HF_TOKENIZER_STREAM_CHUNK_BYTES, remaining))
                 if not chunk:
                     return False
@@ -1408,7 +1412,9 @@ def _hf_tokenizer_stream_has_structural_route_key(
                             context = stack[-1] if stack else None
                             if context and context.kind == "object" and context.mode == "key":
                                 route_key_is_template = key in _HF_TOKENIZER_TEMPLATE_KEYS
-                                route_key_is_root = context.path == ()
+                                parent_matches = context.path == parent_path and (
+                                    not parent_path or len(stack) == len(parent_path) + 1
+                                )
                                 if (
                                     route_key_is_template
                                     and key in keys
@@ -1416,7 +1422,7 @@ def _hf_tokenizer_stream_has_structural_route_key(
                                     and not context.skip_templates
                                 ):
                                     return True
-                                if key in keys and route_key_is_root:
+                                if key in keys and parent_matches:
                                     if require_jax_identity_value:
                                         if key in _JAX_JSON_CHECKPOINT_MARKER_KEYS:
                                             return True
@@ -1486,6 +1492,8 @@ def _hf_tokenizer_stream_has_structural_route_key(
                         continue
 
                     handle_structural_byte(byte)
+                    if parent_path and len(stack) > MAX_JSON_NESTING_DEPTH:
+                        return True
             return not (
                 scan_template_values and (string_skip_templates or any(context.skip_templates for context in stack))
             )
@@ -3862,7 +3870,11 @@ def _classify_sentencepiece_model_proto_stream(
     *,
     max_decoded_piece_text_bytes: int = _SENTENCEPIECE_MODEL_PROTO_READ_BYTES,
     inspect_values: bool = False,
+    on_piece: Callable[[str], None] | None = None,
 ) -> _SentencePieceModelProtoRoute:
+    """Collect pieces during validation. The callback's output is tentative until the result is strong."""
+    if on_piece is not None:
+        inspect_values = True
     # Native protobuf readers allow up to five bytes for 32-bit tags and lengths.
     # Keep the ownership probe permissive so malformed headers reach validation.
     max_header_bytes = 5 if inspect_values else 10
@@ -3929,6 +3941,8 @@ def _classify_sentencepiece_model_proto_stream(
                 if name_key in names:
                     return reject_candidate()
                 names.add(name_key)
+                if on_piece is not None:
+                    on_piece(piece)
                 if piece_type == _SENTENCEPIECE_USER_DEFINED_PIECE_TYPE:
                     user_defined_bytes += len(encoded_piece)
                     if user_defined_bytes > _SENTENCEPIECE_MODEL_PROTO_READ_BYTES:

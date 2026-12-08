@@ -176,6 +176,7 @@ def pytest_runtest_setup(item):
             "test_core_asset_extraction.py",  # Check consolidation and location parsing regressions
             "test_manifest_scanner.py",  # Manifest scanner tests
             "test_text_scanner.py",  # ML-related text scanner outcome tests
+            "test_tokenizer",  # Tokenizer parsing, privacy, and routing tests
             "test_metadata_scanner.py",  # Metadata scanner tests
             "test_metadata_extractor.py",  # Metadata extractor helper routing and CLI tests
             "test_weak_hash_detection.py",  # Weak hash detection tests

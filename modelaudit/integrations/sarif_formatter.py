@@ -33,7 +33,8 @@ from modelaudit.integrations.source_serialization import (
     serialize_source_values,
 )
 from modelaudit.models import ModelAuditResultModel
-from modelaudit.scanner_results import IssueSeverity
+from modelaudit.scanner_results import CheckStatus, IssueSeverity
+from modelaudit.utils.tokenizer_audit import TOKENIZER_AUDIT_CHECK
 
 _JSON_VALUE_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
 
@@ -73,13 +74,19 @@ def _create_run(
     if not verbose:
         issues = [i for i in issues if i.severity != IssueSeverity.DEBUG]
     issues = _primary_sarif_issues(issues)
+    audits = [
+        check
+        for check in audit_result.checks
+        if check.name == TOKENIZER_AUDIT_CHECK and check.status == CheckStatus.PASSED
+    ]
     source_identifiers, serialized_properties = _serialize_sarif_sources(
         [
             *scan_paths,
             *(asset.path for asset in audit_result.assets),
             *(issue.location for issue in issues if issue.location),
+            *(check.location for check in audits if check.location),
         ],
-        issues,
+        [*issues, *audits],
     )
     safe_scan_paths = [source_identifiers[path] for path in scan_paths]
     # Create rules from unique issue types
@@ -92,7 +99,7 @@ def _create_run(
         rule_indices,
         prefiltered=True,
         source_identifiers=source_identifiers,
-        serialized_properties=serialized_properties,
+        serialized_properties=serialized_properties[: len(issues)],
     )
 
     # Create artifacts from scanned files
@@ -109,7 +116,7 @@ def _create_run(
         and (is_dry_run or audit_result.files_scanned > 0)
     )
 
-    run = {
+    run: dict[str, Any] = {
         "tool": {
             "driver": {
                 "name": "ModelAudit",
@@ -175,6 +182,11 @@ def _create_run(
         },
     }
 
+    if audits:
+        run["properties"]["tokenizerAudits"] = [
+            {**details, "location": source_identifiers.get(check.location or "")}
+            for check, details in zip(audits, serialized_properties[len(issues) :], strict=True)
+        ]
     return run
 
 

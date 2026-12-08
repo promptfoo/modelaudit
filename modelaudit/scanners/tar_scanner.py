@@ -28,13 +28,13 @@ from ..utils.file.detection import (
     _resolve_safe_tar_path_through_symlinks,
     _resolve_safe_tar_symlink_target_at_destination,
     bounded_tar_info_class,
-    is_declared_text_content_filename,
 )
 from ..utils.helpers.assets import asset_from_scan_result
+from ..utils.tokenizer_audit import tokenizer_audit_scope
 from ._archive_config import EXECUTABLE_ARCHIVE_MEMBER_PATH_CONFIG_KEY
 from ._archive_locations import rewrite_extracted_member_location
 from ._archive_outcomes import mark_archive_scan_incomplete, member_scan_incomplete
-from .archive_dispatch import NESTED_SCAN_CALLBACK_CONFIG_KEY, scan_nested_file
+from .archive_dispatch import NESTED_SCAN_CALLBACK_CONFIG_KEY, needs_member_basename, scan_nested_file
 from .archive_member_security import scan_archive_member_for_known_risks
 from .base import DEFAULT_MAX_FILE_READ_SIZE, BaseScanner, Check, CheckStatus, Issue, IssueSeverity, ScanResult
 
@@ -502,6 +502,7 @@ class TarScanner(BaseScanner):
         except (EOFError, OSError, lzma.LZMAError):
             return False
 
+    @tokenizer_audit_scope()
     def scan(self, path: str) -> ScanResult:
         path_check = self._check_path(path)
         if path_check:
@@ -2321,7 +2322,7 @@ class TarScanner(BaseScanner):
                         )
                         is_tar_extension = tar_suffix is not None
                         suffix = tar_suffix if tar_suffix is not None else f"_{safe_name}"
-                        basename = safe_name if is_declared_text_content_filename(member_basename) else None
+                        basename = safe_name if needs_member_basename(member_basename) else None
 
                         tmp_path, total_size = self._extract_member_to_tempfile(
                             tar,

@@ -6842,7 +6842,7 @@ def test_scan_file_routes_malicious_flax_checkpoint_under_skipped_suffix(tmp_pat
         (
             "tokenizer.json",
             json.dumps({"version": "1.0", "model": {"type": "BPE", "vocab": {"Ġthe": 0}}}),
-            "unknown",
+            "tokenizer_privacy",
         ),
         ("vocab.json", json.dumps({"Ġthe": 0, "áudio": 1}), "unknown"),
         ("README.md", "# Higgs áudio\n\nModel card.\n", "text"),
@@ -13375,7 +13375,7 @@ def test_scan_file_tokenizer_json_vocab_template_token_does_not_route_unrelated_
 
     assert result.success is True
     assert result.scanner_name not in {"jinja2_template", "mxnet", "xgboost", "jax_checkpoint"}
-    assert result.metadata["scanner_dependency_ids"] == ["unknown"]
+    assert result.metadata["scanner_dependency_ids"] == ["tokenizer_privacy"]
     assert not any(check.name == "Jinja2 Template Injection Detection" for check in result.checks)
     assert not any(check.name == "MXNet Symbol Routing" for check in result.checks)
     assert not any(check.name == "JSON Checkpoint Analysis Limit" for check in result.checks)
@@ -13393,7 +13393,7 @@ def test_scan_file_tokenizer_json_merges_template_tokens_do_not_route_jinja(tmp_
 
     assert result.success is True
     assert result.scanner_name not in {"jinja2_template", "mxnet", "xgboost", "jax_checkpoint"}
-    assert result.metadata["scanner_dependency_ids"] == ["unknown"]
+    assert result.metadata["scanner_dependency_ids"] == ["tokenizer_privacy"]
     assert not any(check.name == "Jinja2 Template Injection Detection" for check in result.checks)
 
 
@@ -13416,7 +13416,7 @@ def test_scan_file_tokenizer_json_added_tokens_template_token_does_not_route_jin
     assert file_detection.huggingface_tokenizer_json_has_template_route_evidence(tokenizer_path) is False
     assert result.success is True
     assert result.scanner_name not in {"jinja2_template", "mxnet", "xgboost", "jax_checkpoint"}
-    assert result.metadata["scanner_dependency_ids"] == ["unknown"]
+    assert result.metadata["scanner_dependency_ids"] == ["tokenizer_privacy"]
     assert not any(check.name == "Jinja2 Template Injection Detection" for check in result.checks)
 
 
