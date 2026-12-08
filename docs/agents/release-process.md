@@ -24,19 +24,13 @@ The [root manifest](../../pyproject.toml) requires `modelaudit-picklescan>=0.1.1
 
 ## Docker images
 
-When the release-please action creates a root GitHub release, the workflow calls `docker-publish.yml` to build `ghcr.io/promptfoo/modelaudit` from the tagged commit for `linux/amd64` and `linux/arm64`. Each image gets the full version tag and a `sha-<short-sha>` tag using the first seven characters of the commit SHA. The highest stable root version gets `latest`, and the highest stable version in each minor series gets `X.Y`.
+Release Please publishes root releases to `ghcr.io/promptfoo/modelaudit` for amd64 and arm64. The workflow summary includes the multi-platform digest for pinning. If anonymous verification fails after the first push, check [package visibility](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#configuring-visibility-of-packages-for-an-organization) and retry with `gh run rerun RUN_ID --failed`.
 
-If GHCR denies anonymous access after the first push, ask a package administrator to [set the package visibility to Public](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#configuring-visibility-of-packages-for-an-organization). Run `gh run rerun RUN_ID --failed` on the original release run to retry verification of the pushed image.
-
-To backfill an image, run `gh workflow run docker-publish.yml --ref main -f tag=0.2.59` with the desired version. The manual workflow validates the Git tag in the `ghcr-manual-publish` environment and publishes only the full version and commit tags by default. If `root_version` recovery creates a missing GitHub release, run this Docker workflow separately to publish its image.
-
-To restore `latest` and the minor tag (`X.Y`) as well, set `restore_latest=true`. The version must be the newest published stable root GitHub release, and its recorded `target_commitish` must match the commit SHA resolved from the Git tag. For example, if `v0.2.59` qualifies, run the following command.
+Manual backfills (including after `root_version` recovery) use the `ghcr-manual-publish` environment. They publish version and short SHA tags. Add `-f restore_latest=true` to restore `latest` and `X.Y` for the highest stable root release. Its GitHub release must record the tagged commit SHA.
 
 ```bash
-gh workflow run docker-publish.yml --ref main -f tag=0.2.59 -f restore_latest=true
+gh workflow run docker-publish.yml --ref main -f tag=0.2.59
 ```
-
-Run `docker buildx imagetools inspect ghcr.io/promptfoo/modelaudit:X.Y.Z` with the desired version to see both platforms. To pin the multi-platform image, append the top-level `Digest` value to `ghcr.io/promptfoo/modelaudit@`.
 
 ## Release notes
 
