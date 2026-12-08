@@ -254,41 +254,29 @@ retain raw evidence, or apply your application's own masking policy before shari
 
 ### Tokenizer privacy
 
-ModelAudit checks Hugging Face `tokenizer.json` files and recognized SentencePiece `.model` and `.vocab` files for
-terms that could expose private training data. Strings resembling email addresses, US Social Security numbers
-or provider credentials produce warnings. Unusually long tokens with varied characters produce informational
-findings. The JSON report includes up to five raw examples per category from the vocabulary, added tokens or
-reconstructed merges. Review the flagged strings before publishing the tokenizer or the report.
+ModelAudit warns about possible email addresses, US Social Security numbers and provider credentials
+in Hugging Face `tokenizer.json` and SentencePiece `.model` and `.vocab` files.
+Unusually long tokens with varied characters produce informational findings.
+**Reports can expose private data.** Review the raw examples before sharing.
 
-Supply a local reference tokenizer to measure how much its vocabulary overlaps with the release.
+Compare a release with a local tokenizer trained on a candidate dataset. Optionally add a control
+trained without that dataset, keeping the other data and tokenizer settings the same.
 
 ```bash
 modelaudit scan release/tokenizer.json --tokenizer-audit with-data/tokenizer.json
-```
-
-The score is the number of distinct shared tokens divided by the number of distinct tokens in either
-vocabulary (Jaccard similarity). This compares exact spellings, including added tokens. Common words
-contribute to the score even when the tokenizers were trained on different datasets.
-
-To assess whether a particular dataset left a signal, add a control tokenizer trained without that dataset.
-Match the remaining training data, algorithm, normalization, token representation and vocabulary size.
-
-```bash
 modelaudit scan release/tokenizer.json --tokenizer-audit with-data/tokenizer.json \
   --tokenizer-control without-data/tokenizer.json
 ```
 
-The paired comparison removes tokens common to the reference and control from all three vocabularies, then
-computes two Jaccard similarities. The score is `(1 + similarity_reference − similarity_control) / 2`.
-Above 0.5 favors the reference trained with the dataset, below 0.5 favors the control, and 0.5 indicates
-a tie. The published method combines evidence across many pairs. Estimating a membership probability
-would require independent calibration.
-[Vocabulary overlap, §4.2](https://arxiv.org/html/2510.05699v4#S4.SS2)
+The first score is Jaccard similarity over distinct token spellings, including common words and added tokens.
+The [paired comparison](https://arxiv.org/html/2510.05699v4#S4.SS2) excludes tokens shared by both references
+and scores the release as `(1 + similarity_reference − similarity_control) / 2`.
+Paired scores above 0.5 favor the reference, below 0.5 favor the control, and 0.5 indicates a tie.
+Neither score gives the probability that the dataset was used.
 
-Both comparisons run locally and bypass the scan result cache. Use `--format json` to see the method,
-score and token counts for each tokenizer scanned. SARIF includes these in `runs[].properties.tokenizerAudits`.
-Tokenizer JSON has a 128 MiB decoded-text budget. Text vocabularies and binary references have a 32 MiB
-file limit. Exceeding a budget produces an incomplete result.
+Comparisons bypass the scan result cache. JSON checks and SARIF `runs[].properties.tokenizerAudits`
+include scores and token counts. Exceeding the 128 MiB decoded JSON limit or the 32 MiB limit for
+text vocabularies and binary references leaves the scan incomplete.
 
 ### Targeted scanner selection
 

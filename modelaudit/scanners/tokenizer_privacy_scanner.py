@@ -10,7 +10,7 @@ from ..detectors.secrets import SECRET_PATTERNS
 from ..scanner_results import mark_inconclusive_scan_result
 from ..utils.file.detection import detect_file_format
 from ..utils.tokenizer import is_tokenizer_artifact, read_tokenizer
-from ..utils.tokenizer_audit import TOKENIZER_AUDIT_CHECK, membership_audit, token_key
+from ..utils.tokenizer_audit import TOKENIZER_AUDIT_CHECK, membership_audit, record_token
 from .base import BaseScanner, IssueSeverity, ScanResult
 
 _MAX_EXAMPLES = 5
@@ -20,8 +20,7 @@ _EMAIL = re.compile(
     re.ASCII | re.IGNORECASE,
 )
 _SSN = re.compile(r"(?<!\d)(?!000|666|9)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?!\d)", re.ASCII)
-# Reuse distinctive provider signatures. Secret assignment and contextual
-# patterns belong to the general secrets detector.
+# Standalone tokens lack context for secret assignment patterns.
 _PROVIDER_TYPES = {
     "AWS Access Key",
     "Google API Key",
@@ -94,8 +93,8 @@ class TokenizerPrivacyAnalysis:
         if self.entries % 4096 == 0:
             self.scanner.check_interrupted()
         self.entries += 1
-        if self.references is not None and source != "merges":
-            self.target.add(token_key(token))
+        if self.references is not None:
+            record_token(self.target, token, source)
         for indicator in _indicators(token):
             self.counts[indicator] += 1
             examples = self.examples.setdefault(indicator, [])
@@ -127,21 +126,22 @@ class TokenizerPrivacyAnalysis:
                 },
                 why="Published tokenizer entries are directly readable. Review their provenance before release.",
             )
-        if self.references is not None:
-            try:
-                message, details = membership_audit(self.target, self.references, self.scanner.max_file_read_size)
-            except (OSError, ValueError) as exc:
-                _incomplete(result, path, TOKENIZER_AUDIT_CHECK, "tokenizer_audit_incomplete", exc)
-                return False
-            result.add_check(
-                name=TOKENIZER_AUDIT_CHECK,
-                passed=True,
-                message=message,
-                severity=IssueSeverity.INFO,
-                location=path,
-                details=details,
-                why="These exploratory dataset-level scores depend on the reference vocabularies you supply.",
-            )
+        if self.references is None:
+            return True
+        try:
+            message, details = membership_audit(self.target, self.references, self.scanner.max_file_read_size)
+        except (OSError, ValueError) as exc:
+            _incomplete(result, path, TOKENIZER_AUDIT_CHECK, "tokenizer_audit_incomplete", exc)
+            return False
+        result.add_check(
+            name=TOKENIZER_AUDIT_CHECK,
+            passed=True,
+            message=message,
+            severity=IssueSeverity.INFO,
+            location=path,
+            details=details,
+            why="These exploratory dataset-level scores depend on the reference vocabularies you supply.",
+        )
         return True
 
 
@@ -155,12 +155,10 @@ class TokenizerPrivacyScanner(BaseScanner):
         if not is_tokenizer_artifact(path):
             return False
         # Extension-based callers can encounter printable checkpoints (including protocol-0 pickle).
-        if Path(path).suffix.lower() == ".vocab":
-            try:
-                return detect_file_format(path) == "unknown"
-            except OSError:
-                return False
-        return True
+        try:
+            return Path(path).suffix.lower() != ".vocab" or detect_file_format(path) == "unknown"
+        except OSError:
+            return False
 
     def scan(self, path: str) -> ScanResult:
         result = self._create_scan_result_after_preflight(path)
@@ -169,15 +167,7 @@ class TokenizerPrivacyScanner(BaseScanner):
 
         analysis = TokenizerPrivacyAnalysis(self)
         try:
-            vocabulary = read_tokenizer(path, max_file_read_size=self.max_file_read_size)
-            result.bytes_scanned = vocabulary.size
-            for token in vocabulary.tokens:
-                analysis.inspect(token)
-            for token in vocabulary.added_tokens:
-                analysis.inspect(token, "added_tokens")
-            for token in vocabulary.merges:
-                analysis.inspect(token, "merges")
-            del vocabulary
+            result.bytes_scanned = read_tokenizer(path, analysis.inspect, self.max_file_read_size)
             complete = analysis.report(result, path)
         except (OSError, ValueError) as exc:
             _incomplete(result, path, "Tokenizer Privacy", "tokenizer_privacy_incomplete", exc)

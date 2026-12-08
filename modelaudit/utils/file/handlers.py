@@ -22,7 +22,6 @@ from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from ...cache.optimized_config import scan_cache_enabled
 from .._path_hardening import _cross_view_ctime_matches, _darwin_fd_has_extended_acl, _file_stat_matches
 from ..helpers.cache_decorator import (
     add_optional_dependency_availability_to_version_context,
@@ -2028,7 +2027,7 @@ def scan_advanced_large_file(
 
     # Check if caching is enabled in scanner config
     config = getattr(scanner, "config", {})
-    cache_enabled = scan_cache_enabled(config)
+    cache_enabled = config.get("cache_enabled", True)
     cache_dir = config.get("cache_dir")
 
     boundary_error = _grouped_shard_boundary_error(file_path, allowed_shard_paths, allowed_shard_targets)

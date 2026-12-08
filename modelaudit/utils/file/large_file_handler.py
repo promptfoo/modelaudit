@@ -12,7 +12,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...cache.optimized_config import scan_cache_enabled
 from ..helpers.cache_decorator import (
     add_optional_dependency_availability_to_version_context,
     should_bypass_cache_for_file_backed_hdf5,
@@ -247,7 +246,7 @@ def scan_large_file(
     """
     # Check if caching is enabled in scanner config
     config = getattr(scanner, "config", {})
-    cache_enabled = scan_cache_enabled(config)
+    cache_enabled = config.get("cache_enabled", True)
     cache_dir = config.get("cache_dir")
 
     if should_bypass_cache_for_safetensors_header_limit(file_path, config):

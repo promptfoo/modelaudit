@@ -32,6 +32,7 @@ from modelaudit.scanner_results import (
 )
 from modelaudit.telemetry import record_issue_found
 from modelaudit.utils.helpers.assets import asset_from_scan_result
+from modelaudit.utils.tokenizer_audit import TOKENIZER_AUDIT_CHECK
 
 logger = logging.getLogger("modelaudit.core.results")
 
@@ -549,7 +550,10 @@ def _group_checks_by_asset(checks_list: list[Any]) -> dict[tuple[str, str], list
         zip_entry_id = details.get("zip_entry_id") if isinstance(details, dict) else None
         zip_entry = details.get("zip_entry") if isinstance(details, dict) else None
 
-        if isinstance(zip_entry_id, str) and zip_entry_id:
+        if check_name == TOKENIZER_AUDIT_CHECK:
+            # Consolidating passed checks discards each tokenizer's score.
+            asset_group = str(i)
+        elif isinstance(zip_entry_id, str) and zip_entry_id:
             asset_group = f"{primary_asset}:{zip_entry_id}"
         elif isinstance(zip_entry, str) and zip_entry:
             asset_group = f"{primary_asset}:{zip_entry}"

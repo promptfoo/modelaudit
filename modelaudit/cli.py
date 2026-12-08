@@ -2299,7 +2299,6 @@ def _build_user_scan_overrides(
     scanners: tuple[str, ...],
     exclude_scanners: tuple[str, ...],
     scan_start_time: float,
-    tokenizer_audit: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Normalize scan command flags into config overrides."""
     user_overrides: dict[str, Any] = {}
@@ -2339,8 +2338,6 @@ def _build_user_scan_overrides(
         user_overrides["verbose"] = True
     if quiet:
         user_overrides["verbose"] = False
-    if tokenizer_audit:
-        user_overrides["tokenizer_audit"] = tokenizer_audit
 
     if scanners or exclude_scanners:
         try:
@@ -2377,7 +2374,6 @@ def _resolve_scan_runtime_config(
     suppress: tuple[str, ...],
     severity: tuple[str, ...],
     scan_start_time: float,
-    tokenizer_audit: tuple[str, ...] = (),
 ) -> _ScanRuntimeConfig:
     """Build the effective scan runtime settings and apply rule config."""
     auto_defaults = generate_auto_defaults(expanded_paths)
@@ -2396,7 +2392,6 @@ def _resolve_scan_runtime_config(
         scanners=scanners,
         exclude_scanners=exclude_scanners,
         scan_start_time=scan_start_time,
-        tokenizer_audit=tokenizer_audit,
     )
     config_values = apply_auto_overrides(user_overrides, auto_defaults)
 
@@ -4636,8 +4631,9 @@ def scan_command(
         suppress=suppress,
         severity=severity,
         scan_start_time=scan_start_time,
-        tokenizer_audit=tuple(ref for ref in (tokenizer_audit, tokenizer_control) if ref is not None),
     )
+    if tokenizer_audit:
+        runtime.config["tokenizer_audit"] = tuple(ref for ref in (tokenizer_audit, tokenizer_control) if ref)
     if dry_run and huggingface_preview_paths and runtime.output_format == "sarif":
         click.echo(
             "Error: Hugging Face dry-run previews support text or json output, not sarif",

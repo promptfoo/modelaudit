@@ -6,9 +6,8 @@ import math
 import os
 import re
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -30,12 +29,7 @@ _PROBE_BYTES = 64 * 1024
 _MODEL_SUFFIXES = {".model", ".proto", ""}
 
 
-@dataclass
-class TokenizerVocabulary:
-    tokens: list[str]
-    merges: list[str] = field(default_factory=list)
-    added_tokens: list[str] = field(default_factory=list)
-    size: int = 0
+_Visitor = Callable[[str, str], None]
 
 
 @contextmanager
@@ -82,8 +76,7 @@ def is_tokenizer_artifact(path: str | Path) -> bool:
             return size > _PROBE_BYTES
         if b"\x00" in line:
             return False
-        decoder = codecs.getincrementaldecoder("utf-8")()
-        decoder.decode(line, final=bool(sep) or size <= _PROBE_BYTES)
+        codecs.utf_8_decode(line, "strict", bool(sep) or size <= _PROBE_BYTES)
         return True
     except (OSError, ValueError):
         return False
@@ -102,22 +95,6 @@ def _bounded_integer(text: str) -> int:
     return int(text)
 
 
-def _load_json(payload: bytes) -> dict[str, Any]:
-    # A single non-BMP code point can widen the entire JSON document or a
-    # decoded string to four bytes per character. Account for literal UTF-8
-    # and escaped surrogate pairs before allocating either representation.
-    size = len(payload)
-    if size > _MAX_JSON_BYTES // 4 and (not payload.isascii() or b"\\u" in payload):
-        width = 4 if _NON_BMP.search(payload) else 2
-        if width * size > _MAX_JSON_BYTES:
-            raise ValueError(f"Tokenizer exceeds {_MAX_JSON_BYTES}-byte decoded JSON text limit")
-    validate_json_structural_limits(payload, 2 * 1024 * 1024, "Tokenizer")
-    data = json.loads(payload.decode("utf-8-sig"), object_pairs_hook=_unique_keys, parse_int=_bounded_integer)
-    if not isinstance(data, dict):
-        raise ValueError("Expected a tokenizer JSON object")
-    return data
-
-
 def _token(text: object) -> str:
     if not isinstance(text, str):
         raise ValueError("Expected a tokenizer string")
@@ -131,68 +108,65 @@ def _check_count(count: int) -> None:
         raise ValueError(f"Tokenizer section exceeds {_MAX_SECTION_ENTRIES} entries")
 
 
-def _vocab_tokens(vocab: object) -> list[str]:
-    if not isinstance(vocab, (dict, list)):
-        raise ValueError("Expected a model.vocab mapping or Unigram list")
-    _check_count(len(vocab))
-    if isinstance(vocab, dict):
-        if any(type(value) is not int or value < 0 for value in vocab.values()):
-            raise ValueError("Expected integer identifiers in model.vocab")
-        return [_token(key) for key in vocab]
-    tokens = []
-    for entry in vocab:
-        if (
-            not isinstance(entry, list)
-            or len(entry) != 2
-            or type(entry[1]) not in (int, float)
-            or not math.isfinite(entry[1])
-        ):
-            raise ValueError("Expected [piece, score] entries in Unigram model.vocab")
-        tokens.append(_token(entry[0]))
-    return tokens
+def _unigram_piece(entry: object) -> str:
+    if isinstance(entry, list) and len(entry) == 2:
+        piece, score = entry
+        if type(score) in (int, float) and math.isfinite(score):
+            return _token(piece)
+    raise ValueError("Expected [piece, score] entries in Unigram model.vocab")
 
 
 def _merge_text(entry: object, prefix: str) -> str:
     if isinstance(entry, str):
-        left, sep, right = _token(entry).partition(" ")
-        if not sep:
-            raise ValueError("Expected space-separated merge tokens")
-    elif isinstance(entry, list) and len(entry) == 2:
-        left, right = _token(entry[0]), _token(entry[1])
-    else:
+        entry = _token(entry).split(" ", 1)
+    if not isinstance(entry, list) or len(entry) != 2:
         raise ValueError("Expected a pair of merge tokens")
+    left, right = _token(entry[0]), _token(entry[1])
     return _token(left + right.removeprefix(prefix))
 
 
-def _json_vocabulary(payload: bytes) -> TokenizerVocabulary:
-    data = _load_json(payload)
-    model = data.get("model")
-    if not isinstance(model, dict):
+def _json_vocabulary(payload: bytes, visit: _Visitor) -> None:
+    # A single non-BMP character (literal or escaped) can widen the whole decoded string.
+    size = len(payload)
+    if size > _MAX_JSON_BYTES // 4 and (not payload.isascii() or b"\\u" in payload):
+        width = 4 if _NON_BMP.search(payload) else 2
+        if width * size > _MAX_JSON_BYTES:
+            raise ValueError(f"Tokenizer exceeds {_MAX_JSON_BYTES}-byte decoded JSON text limit")
+    validate_json_structural_limits(payload, 2 * 1024 * 1024, "Tokenizer")
+    data = json.loads(payload.decode("utf-8-sig"), object_pairs_hook=_unique_keys, parse_int=_bounded_integer)
+    if not isinstance(data, dict) or not isinstance(model := data.get("model"), dict):
         raise ValueError("Missing tokenizer model object")
-    tokens = _vocab_tokens(model.get("vocab"))
+    vocab = model.get("vocab")
+    if not isinstance(vocab, (dict, list)):
+        raise ValueError("Expected a model.vocab mapping or Unigram list")
     merges = model.get("merges", [])
     added = data.get("added_tokens", [])
     if not isinstance(merges, list) or not isinstance(added, list):
         raise ValueError("Expected merges and added_tokens arrays")
-    _check_count(len(merges))
-    _check_count(len(added))
+    _check_count(max(len(vocab), len(merges), len(added)))
+    if isinstance(vocab, dict) and any(type(value) is not int or value < 0 for value in vocab.values()):
+        raise ValueError("Expected integer identifiers in model.vocab")
+    piece = _token if isinstance(vocab, dict) else _unigram_piece
     prefix = _token(model.get("continuing_subword_prefix") or "")
-    return TokenizerVocabulary(
-        tokens=tokens,
-        merges=[_merge_text(entry, prefix) for entry in merges],
-        added_tokens=[_token(entry.get("content") if isinstance(entry, dict) else entry) for entry in added],
-        size=len(payload),
-    )
+    if not (vocab or added or merges):
+        raise ValueError("Empty tokenizer vocabulary")
+    for item in vocab:
+        visit(piece(item), "vocab")
+    for entry in added:
+        visit(_token(entry.get("content") if isinstance(entry, dict) else entry), "added_tokens")
+    for entry in merges:
+        visit(_merge_text(entry, prefix), "merges")
 
 
-def _text_vocabulary(payload: bytes) -> TokenizerVocabulary:
-    tokens: list[str] = []
+def _text_vocabulary(payload: bytes, visit: _Visitor) -> None:
+    count = 0
     scored: bool | None = None
     for raw in BytesIO(payload.removeprefix(codecs.BOM_UTF8)):
         line = raw.removesuffix(b"\n").removesuffix(b"\r")
         if not line:
             continue
-        _check_count(len(tokens) + 1)
+        count += 1
+        _check_count(count)
         if len(line) > _MAX_PIECE_BYTES + 64 or b"\x00" in line:
             raise ValueError("Invalid or oversized SentencePiece vocabulary row")
         piece, sep, score = line.rpartition(b"\t")
@@ -200,12 +174,13 @@ def _text_vocabulary(payload: bytes) -> TokenizerVocabulary:
             scored = bool(sep)
         if scored != bool(sep) or (scored and (not piece or not math.isfinite(float(score)))):
             raise ValueError("Invalid SentencePiece vocabulary scores")
-        tokens.append(_token((piece if scored else line).decode("utf-8")))
-    return TokenizerVocabulary(tokens=tokens, size=len(payload))
+        visit(_token((piece if scored else line).decode("utf-8")), "vocab")
+    if not count:
+        raise ValueError("Empty tokenizer vocabulary")
 
 
-def read_tokenizer(path: str | Path, *, max_file_read_size: int = 0) -> TokenizerVocabulary:
-    """Read a local target or audit reference. Reject incomplete extraction."""
+def read_tokenizer(path: str | Path, visit: _Visitor, max_file_read_size: int = 0) -> int:
+    """Visit entries and return bytes read. Discard collected entries if validation fails."""
     file_path = Path(path)
     suffix = file_path.suffix.lower()
     limit = _MAX_JSON_BYTES if suffix == ".json" else _MAX_VOCAB_BYTES
@@ -218,18 +193,15 @@ def read_tokenizer(path: str | Path, *, max_file_read_size: int = 0) -> Tokenize
         if len(payload) != size:
             raise ValueError("Incomplete tokenizer file")
     if suffix == ".json":
-        vocab = _json_vocabulary(payload)
+        _json_vocabulary(payload, visit)
     elif suffix == ".vocab":
-        vocab = _text_vocabulary(payload)
+        _text_vocabulary(payload, visit)
     elif suffix in _MODEL_SUFFIXES:
-        vocab = TokenizerVocabulary(tokens=[], size=size)
         route = _classify_sentencepiece_model_proto_stream(
-            BytesIO(payload), size, max_decoded_piece_text_bytes=size, on_piece=vocab.tokens.append
+            BytesIO(payload), size, max_decoded_piece_text_bytes=size, on_piece=lambda piece: visit(piece, "vocab")
         )
         if route != "strong":
             raise ValueError("Invalid or unsupported SentencePiece model")
     else:
         raise ValueError("Unsupported tokenizer extension")
-    if not vocab.tokens and not vocab.added_tokens and not vocab.merges:
-        raise ValueError("Empty tokenizer vocabulary")
-    return vocab
+    return size

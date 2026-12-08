@@ -57,6 +57,8 @@ def should_cache_scan_result(scan_result: dict[str, Any]) -> bool:
     if isinstance(private_metadata, dict) and any(key in private_metadata for key in _PRIVATE_EVIDENCE_METADATA_KEYS):
         return False
 
+    from modelaudit.utils.tokenizer_audit import TOKENIZER_AUDIT_CHECK
+
     for collection_name in ("issues", "checks"):
         collection = scan_result.get(collection_name)
         if not isinstance(collection, list):
@@ -65,6 +67,10 @@ def should_cache_scan_result(scan_result: dict[str, Any]) -> bool:
         for entry in collection:
             if not isinstance(entry, dict):
                 continue
+
+            # A reference can change without changing the tokenizer or its enclosing archive.
+            if entry.get("name") == TOKENIZER_AUDIT_CHECK:
+                return False
 
             if not (
                 collection_name == "checks" and _record_is_clean_runtime_version_skip(entry)

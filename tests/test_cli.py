@@ -58,57 +58,6 @@ from tests.helpers.file_creators import (
 )
 
 
-@pytest.mark.parametrize("paired", [False, True])
-def test_tokenizer_audit_cli_reports_reference_overlap(tmp_path: Path, paired: bool) -> None:
-    target = _write_ordered_hf_tokenizer_json(tmp_path / "tokenizer.json")
-    member = _write_ordered_hf_tokenizer_json(tmp_path / "member.json")
-    nonmember = _write_ordered_hf_tokenizer_json(
-        tmp_path / "nonmember.json", model_fields='"type":"BPE","vocab":{"world":0},"merges":[]'
-    )
-    runner = CliRunner()
-    args = ["--tokenizer-audit", str(member), str(target)]
-    if paired:
-        args.extend(["--tokenizer-control", str(nonmember)])
-    result = runner.invoke(cli, ["scan", *args, "--format", "json"], catch_exceptions=False)
-    assert result.exit_code == 0, result.output
-    report = parse_click_json_output(result.output)
-    audit = next(check for check in report["checks"] if check["name"] == "Tokenizer Vocabulary Audit")
-    assert audit["details"]["score"] == 1.0
-    assert audit["details"]["method"] == ("paired_vocabulary_overlap" if paired else "vocabulary_overlap")
-
-    result = runner.invoke(cli, args, catch_exceptions=False)
-    assert result.exit_code == 0, result.output
-    assert audit["message"] in result.output
-
-    result = runner.invoke(cli, [*args, "--format", "sarif"], catch_exceptions=False)
-    assert result.exit_code == 0, result.output
-    run = parse_click_json_output(result.output)["runs"][0]
-    assert run["properties"]["tokenizerAudits"] == [{**audit["details"], "location": audit["location"]}]
-
-
-def test_tokenizer_audit_cli_requires_scanned_tokenizer(tmp_path: Path) -> None:
-    target = tmp_path / "config.json"
-    target.write_text('{"model_type":"bert"}', encoding="utf-8")
-    reference = _write_ordered_hf_tokenizer_json(tmp_path / "reference.json")
-    result = CliRunner().invoke(
-        cli,
-        ["scan", str(target), "--tokenizer-audit", str(reference), "--format", "json"],
-        catch_exceptions=False,
-    )
-    assert result.exit_code == 2
-    report = parse_click_json_output(result.output)
-    assert not report["success"]
-    assert report["incomplete_coverage"]
-    assert any("no supported tokenizer" in issue["message"] for issue in report["issues"])
-
-
-def test_tokenizer_audit_cli_rejects_control_without_reference(tmp_path: Path) -> None:
-    control = _write_ordered_hf_tokenizer_json(tmp_path / "control.json")
-    result = CliRunner().invoke(cli, ["scan", "--tokenizer-control", str(control), str(tmp_path)])
-    assert result.exit_code == 2
-    assert "--tokenizer-control requires --tokenizer-audit" in result.output
-
-
 def test_local_txt_zip_prefilter_uses_bounded_zip_probe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -782,6 +731,53 @@ def test_scan_cli_tokenizer_macro(
         if check["name"] == "Jinja2 Template Injection Detection"
         for finding in check["details"].get("findings", [check["details"]])
     } == evidence
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_tokenizer_audit_cli_reports_reference_overlap(tmp_path: Path, paired: bool) -> None:
+    target = _write_ordered_hf_tokenizer_json(
+        tmp_path / "tokenizer.json", model_fields='"type":"BPE","vocab":{"hello":0,"world":1},"merges":[]'
+    )
+    reference = _write_ordered_hf_tokenizer_json(tmp_path / "reference.json")
+    runner = CliRunner()
+    args = ["--tokenizer-audit", str(reference), str(target)]
+    if paired:
+        args.extend(["--tokenizer-control", str(target)])
+    result = runner.invoke(cli, ["scan", *args, "--format", "json"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    report = parse_click_json_output(result.output)
+    audit = next(check for check in report["checks"] if check["name"] == "Tokenizer Vocabulary Audit")
+    assert audit["details"]["score"] == (0.0 if paired else 0.5)
+    assert audit["details"]["method"] == ("paired_vocabulary_overlap" if paired else "vocabulary_overlap")
+
+    result = runner.invoke(cli, args, catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    assert audit["message"] in result.output
+
+    result = runner.invoke(cli, [*args, "--format", "sarif"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    run = parse_click_json_output(result.output)["runs"][0]
+    assert run["properties"]["tokenizerAudits"] == [{**audit["details"], "location": audit["location"]}]
+
+
+def test_tokenizer_audit_cli_requires_scanned_tokenizer(tmp_path: Path) -> None:
+    target = tmp_path / "config.json"
+    target.write_text('{"model_type":"bert"}', encoding="utf-8")
+    reference = _write_ordered_hf_tokenizer_json(tmp_path / "reference.json")
+    args = ["scan", str(target), "--tokenizer-audit", str(reference), "--format", "json"]
+    result = CliRunner().invoke(cli, args, catch_exceptions=False)
+    assert result.exit_code == 2
+    report = parse_click_json_output(result.output)
+    assert not report["success"]
+    assert report["incomplete_coverage"]
+    assert any("no supported tokenizer" in issue["message"] for issue in report["issues"])
+
+
+def test_tokenizer_audit_cli_rejects_control_without_reference(tmp_path: Path) -> None:
+    control = _write_ordered_hf_tokenizer_json(tmp_path / "control.json")
+    result = CliRunner().invoke(cli, ["scan", "--tokenizer-control", str(control), str(tmp_path)])
+    assert result.exit_code == 2
+    assert "--tokenizer-control requires --tokenizer-audit" in result.output
 
 
 def test_scan_cli_tokenizer_json_late_chat_template_after_structure_budget_reports_issue(

@@ -1,7 +1,8 @@
 import gzip
-import tarfile
+import shutil
 import zipfile
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -9,57 +10,47 @@ from modelaudit.core import scan_file, scan_model_directory_or_file, scan_model_
 from modelaudit.core_results import determine_exit_code
 from modelaudit.scanners import get_scanner_for_file
 from modelaudit.scanners.archive_dispatch import scan_nested_file
-from modelaudit.scanners.base import CheckStatus, IssueSeverity
+from modelaudit.scanners.base import CheckStatus
+from modelaudit.scanners.zip_scanner import ZipScanner
+from modelaudit.utils import tokenizer_audit
 from tests.helpers.file_creators import write_hf_tokenizer_json
 
 _EMAIL = "sample.person@example.org"
+_MODEL = {"type": "BPE", "vocab": {_EMAIL: 0}}
 
 
-@pytest.mark.parametrize("bundle", ["directory", ".zip", ".tar.gz"])
+@pytest.mark.parametrize("bundle", ["directory", "zip", "gztar"])
 def test_tokenizer_privacy_findings_follow_artifacts_through_bundle_scan(tmp_path: Path, bundle: str) -> None:
     folder = tmp_path / "release"
     folder.mkdir()
-    write_hf_tokenizer_json(folder / "tokenizer.json", {"model": {"type": "BPE", "vocab": {_EMAIL: 0}, "merges": []}})
+    write_hf_tokenizer_json(folder / "tokenizer.json", {"model": _MODEL})
     (folder / "spiece.vocab").write_text(f"<unk>\t0\n▁{_EMAIL}\t-2.5\n", encoding="utf-8")
     (folder / "benign.vocab").write_text("<unk>\t0\n▁example.org\t-1\n", encoding="utf-8")
 
-    target = tmp_path / ("release" + bundle)
-    if bundle == ".zip":
-        with zipfile.ZipFile(target, "w") as archive:
-            for path in folder.iterdir():
-                archive.write(path, path.relative_to(tmp_path))
-    elif bundle == ".tar.gz":
-        with tarfile.open(target, "w:gz") as archive_tar:
-            archive_tar.add(folder, folder.name)
-    else:
-        target = folder
-
-    result = scan_model_directory_or_file(str(target), cache_enabled=False)
+    wrapped = folder / "tokenizer.json.gz"
+    wrapped.write_bytes(gzip.compress((folder / "tokenizer.json").read_bytes()))
+    target = str(folder) if bundle == "directory" else shutil.make_archive(str(folder), bundle, tmp_path, folder.name)
+    reference = tmp_path / "ref.vocab"
+    reference.write_text(_EMAIL)
+    result = scan_model_directory_or_file(target, cache_enabled=False, tokenizer_audit=reference)
+    scores = [c.details["score"] for c in result.checks if c.name == tokenizer_audit.TOKENIZER_AUDIT_CHECK]
+    assert sorted(scores) == [0.0, 0.0, 1.0, 1.0]
     assert determine_exit_code(result) == 1
-    findings = [issue for issue in result.issues if issue.details.get("indicator") == "email"]
-    assert sorted(Path(issue.location or "").name for issue in findings) == ["spiece.vocab", "tokenizer.json"]
-    assert all(issue.severity == IssueSeverity.WARNING for issue in findings)
+    locations = [issue.location or "" for issue in result.issues if issue.details.get("indicator") == "email"]
+    assert sorted(Path(loc.split(" -> ")[0]).name for loc in locations) == [
+        "spiece.vocab",
+        "tokenizer.json",
+        "tokenizer.json.gz",
+    ]
+    assert all(loc.startswith(target) for loc in locations)
     assert not any((issue.location or "").endswith("benign.vocab") for issue in result.issues)
-
-
-def test_wrapped_tokenizer_json_keeps_its_routing_name(tmp_path: Path) -> None:
-    tokenizer = write_hf_tokenizer_json(tmp_path / "tokenizer.json", {"model": {"type": "BPE", "vocab": {_EMAIL: 0}}})
-    wrapped = tmp_path / "tokenizer.json.gz"
-    wrapped.write_bytes(gzip.compress(tokenizer.read_bytes()))
-    bundle = tmp_path / "release.zip"
-    with zipfile.ZipFile(bundle, "w") as archive:
-        archive.write(wrapped, wrapped.name)
-    for path in (wrapped, bundle):
-        result = scan_file(str(path), {"cache_enabled": False})
-        issue = next(issue for issue in result.issues if issue.details.get("indicator") == "email")
-        assert (issue.location or "").startswith(str(path))
 
 
 def test_tokenizer_privacy_preserves_template_checks_and_scanner_selection(tmp_path: Path) -> None:
     tokenizer = write_hf_tokenizer_json(
         tmp_path / "tokenizer.json",
         {
-            "model": {"type": "BPE", "vocab": {_EMAIL: 0}, "merges": []},
+            "model": _MODEL,
             "chat_template": "{{ ''.__class__.__mro__[1].__subclasses__() }}",
         },
     )
@@ -95,27 +86,29 @@ def test_vocab_suffix_preserves_renamed_model_owner(tmp_path: Path, payload: byt
         assert any(issue.details.get("associated_global") == "os.system" for issue in result.issues)
 
 
-def test_tokenizer_audit_observes_reference_changes_inside_cached_archive(tmp_path: Path) -> None:
+@pytest.mark.parametrize("direct", [False, True])
+def test_archive_shares_references_only_within_one_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direct: bool
+) -> None:
+    member, control = tmp_path / "member.vocab", tmp_path / "control.vocab"
     target = write_hf_tokenizer_json(tmp_path / "tokenizer.json", {"padding": " " * 16384})
-    member = write_hf_tokenizer_json(tmp_path / "member.json")
-    nonmember = write_hf_tokenizer_json(
-        tmp_path / "nonmember.json", {"model": {"type": "BPE", "vocab": {"world": 0}, "merges": []}}
-    )
     bundle = tmp_path / "release.zip"
     with zipfile.ZipFile(bundle, "w") as archive:
         archive.write(target, target.name)
-    config = {"tokenizer_audit": (str(member), str(nonmember)), "cache_dir": str(tmp_path / "cache")}
-
-    def score() -> float:
-        result = scan_file(str(bundle), config)
-        check = next(check for check in result.checks if check.name == "Tokenizer Vocabulary Audit")
-        assert check.location == f"{bundle}:tokenizer.json"
-        return float(check.details["score"])
-
-    assert score() == 1.0
-    member.write_bytes(nonmember.read_bytes())
-    write_hf_tokenizer_json(nonmember)
-    assert score() == 0.0
+        archive.writestr("spiece.vocab", "hello")
+    read = Mock(wraps=tokenizer_audit.read_tokenizer)
+    monkeypatch.setattr(tokenizer_audit, "read_tokenizer", read)
+    config = {"tokenizer_audit": (member, control), "cache_dir": str(tmp_path / "cache")}
+    scanner = ZipScanner(config)
+    for first, second, score in [("hello", "world", 1.0), ("world", "hello", 0.0)]:
+        member.write_text(first)
+        control.write_text(second)
+        result = scanner.scan(str(bundle)) if direct else scan_file(str(bundle), config)
+        scores = {
+            c.location: c.details["score"] for c in result.checks if c.name == tokenizer_audit.TOKENIZER_AUDIT_CHECK
+        }
+        assert scores == {f"{bundle}:tokenizer.json": score, f"{bundle}:spiece.vocab": score}
+    assert [call.args[0] for call in read.call_args_list] == [member, control] * 2
 
 
 def test_hf_snapshot_keeps_tokenizer_alias_names_for_routing(
@@ -127,7 +120,7 @@ def test_hf_snapshot_keeps_tokenizer_alias_names_for_routing(
     snapshot.mkdir(parents=True)
     blobs = repo / "blobs"
     blobs.mkdir()
-    write_hf_tokenizer_json(blobs / ("b" * 40), {"model": {"type": "BPE", "vocab": {_EMAIL: 0}}})
+    write_hf_tokenizer_json(blobs / ("b" * 40), {"model": _MODEL})
     (blobs / ("c" * 40)).write_text(f"▁{_EMAIL}\t-1\n", encoding="utf-8")
     for alias, blob in (("tokenizer.json", "b"), ("spiece.vocab", "c")):
         (snapshot / alias).symlink_to(Path("../../blobs") / (blob * 40))

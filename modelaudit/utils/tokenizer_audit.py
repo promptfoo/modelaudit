@@ -4,7 +4,7 @@ import hashlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from itertools import chain
+from functools import partial
 from pathlib import Path
 
 from .tokenizer import read_tokenizer
@@ -13,13 +13,13 @@ TOKENIZER_AUDIT_CHECK = "Tokenizer Vocabulary Audit"
 
 _References = tuple[set[bytes], set[bytes] | None, set[bytes]]
 _Snapshots = dict[tuple[tuple[Path, ...], int], _References | str]
-_snapshots: ContextVar[_Snapshots | None] = ContextVar("tokenizer_audit_snapshots", default=None)
+_snapshots: ContextVar[_Snapshots] = ContextVar("tokenizer_audit_snapshots")
 
 
 @contextmanager
 def tokenizer_audit_scope() -> Iterator[None]:
     """Share a single reference snapshot across targets in a directory or archive."""
-    if _snapshots.get() is not None:
+    if _snapshots.get(None) is not None:
         yield
         return
     token = _snapshots.set({})
@@ -29,57 +29,39 @@ def tokenizer_audit_scope() -> Iterator[None]:
         _snapshots.reset(token)
 
 
-def token_key(token: str) -> bytes:
-    # Bound memory when comparing three large vocabularies, including streamed
-    # ModelProto pieces. Keep the original spellings for finding evidence.
-    return hashlib.blake2b(token.encode("utf-8"), digest_size=16).digest()
+def record_token(keys: set[bytes], token: str, source: str) -> None:
+    # Fixed-size keys bound memory for streamed ModelProto pieces. Merges are rules, not vocabulary.
+    if source != "merges":
+        keys.add(hashlib.blake2b(token.encode("utf-8"), digest_size=16).digest())
 
 
-def _reference_keys(path: str | Path, limit: int) -> set[bytes]:
-    try:
-        vocabulary = read_tokenizer(path, max_file_read_size=limit)
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"Could not read reference tokenizer {path}: {exc}") from exc
-    if not vocabulary.tokens and not vocabulary.added_tokens:
-        raise ValueError(f"Reference tokenizer {path} has an empty vocabulary")
-    return {token_key(token) for token in chain(vocabulary.tokens, vocabulary.added_tokens)}
-
-
-def _prepare_references(paths: tuple[Path, ...], limit: int) -> _References:
-    member = _reference_keys(paths[0], limit)
-    if len(paths) == 1:
-        return member, None, set()
-    if paths[0] == paths[1]:
-        return set(), set(), member
-    nonmember = _reference_keys(paths[1], limit)
-    shared = member & nonmember
-    for vocabulary in (member, nonmember):
-        vocabulary.difference_update(shared)
-    return member, nonmember, shared
-
-
-def _references(paths: tuple[Path, ...], limit: int) -> _References:
-    snapshots = _snapshots.get()
-    if snapshots is None:
-        return _prepare_references(paths, limit)
-    key = (paths, limit)
-    if key not in snapshots:
+def _prepare_references(paths: tuple[Path, ...], limit: int) -> _References | str:
+    # Cache failure text without retaining traceback frames or input buffers.
+    vocabularies = []
+    for path in dict.fromkeys(paths):
+        keys: set[bytes] = set()
         try:
-            snapshots[key] = _prepare_references(paths, limit)
-        except ValueError as exc:
-            # Cache failure text without retaining traceback frames or input buffers.
-            snapshots[key] = str(exc)
-    snapshot = snapshots[key]
-    if isinstance(snapshot, str):
-        raise ValueError(snapshot)
-    return snapshot
+            read_tokenizer(path, partial(record_token, keys), limit)
+        except (OSError, ValueError) as exc:
+            return f"Could not read reference tokenizer {path}: {exc}"
+        if not keys:
+            return f"Reference tokenizer {path} has an empty vocabulary"
+        vocabularies.append(keys)
+    if len(paths) == 1:
+        return vocabularies[0], None, set()
+    if paths[0] == paths[1]:
+        return set(), set(), vocabularies[0]
+    member, nonmember = vocabularies
+    shared = member & nonmember
+    member -= shared
+    nonmember -= shared
+    return member, nonmember, shared
 
 
 def _jaccard(target: set[bytes], reference: set[bytes]) -> tuple[float, int]:
     overlap = len(target.intersection(reference))
     union = len(target) + len(reference) - overlap
-    score = overlap / union if union else 0.0
-    return score, overlap
+    return overlap / union if union else 0.0, overlap
 
 
 def membership_audit(target: set[bytes], references: object, limit: int) -> tuple[str, dict[str, str | float | int]]:
@@ -95,7 +77,14 @@ def membership_audit(target: set[bytes], references: object, limit: int) -> tupl
     if not target:
         raise ValueError("Target tokenizer has an empty vocabulary")
     paths = tuple(Path(reference) for reference in references)
-    member, nonmember, shared = _references(paths, limit)
+    snapshots = _snapshots.get({})
+    key = (paths, limit)
+    if key not in snapshots:
+        snapshots[key] = _prepare_references(paths, limit)
+    snapshot = snapshots[key]
+    if isinstance(snapshot, str):
+        raise ValueError(snapshot)
+    member, nonmember, shared = snapshot
     if nonmember is None:
         score, overlap = _jaccard(target, member)
         message = (
