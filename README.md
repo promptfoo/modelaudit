@@ -275,8 +275,9 @@ Paired scores above 0.5 favor the reference, below 0.5 favor the control, and 0.
 Neither score gives the probability that the dataset was used.
 
 Comparisons bypass the scan result cache. JSON checks and SARIF `runs[].properties.tokenizerAudits`
-include scores and token counts. Exceeding the 128 MiB decoded JSON limit or the 32 MiB limit for
-text vocabularies and binary references leaves the scan incomplete.
+include scores and token counts. JSON inputs have a 128 MiB decoded text limit and a 256 MiB
+estimated memory budget. Text vocabularies and binary references have a 32 MiB size limit.
+Exceeding any limit leaves the scan incomplete.
 
 ### Targeted scanner selection
 

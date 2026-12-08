@@ -1,7 +1,10 @@
+import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from modelaudit.scanners.tokenizer_privacy_scanner import TokenizerPrivacyScanner
 from modelaudit.utils import tokenizer
 from modelaudit.utils.tokenizer import is_tokenizer_artifact
 
@@ -105,3 +108,22 @@ def test_wide_json_text_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
     monkeypatch.setattr(tokenizer, "_MAX_JSON_BYTES", budget - 1)
     with pytest.raises(ValueError, match="decoded JSON text limit"):
         _read(path)
+
+
+def test_json_budget_precedes_decode_and_counts_only_structure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "tokenizer.json"
+    prefix = '{"model":{"vocab":{"word":0}},"extra":'
+    monkeypatch.setattr(tokenizer, "_MAX_JSON_WORKING_BYTES", 4096)
+    path.write_text(prefix + '"' + ":{[,}" * 50 + '"}')
+    assert _read(path) == ["word"]
+    decode = Mock(side_effect=MemoryError)
+    monkeypatch.setattr(tokenizer, "_unique_keys", decode)
+    for extra in ({str(i): 0 for i in range(12)}, [[0, 1]] * 12):
+        path.write_text(prefix + json.dumps(extra) + "}")
+        with pytest.raises(ValueError, match="JSON object/value limit"):
+            _read(path)
+    decode.assert_not_called()
+    path.write_text(prefix + "0}")
+    result = TokenizerPrivacyScanner().scan(str(path))
+    assert not result.success and result.metadata["analysis_incomplete"]
+    assert "Insufficient memory" in result.checks[-1].details["error"]

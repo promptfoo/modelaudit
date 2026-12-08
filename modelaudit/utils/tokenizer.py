@@ -21,6 +21,7 @@ from .file.detection import (
 from .helpers.json_limits import validate_json_structural_limits
 
 _MAX_JSON_BYTES = 128 * 1024 * 1024
+_MAX_JSON_WORKING_BYTES = 256 * 1024 * 1024
 _NON_BMP = re.compile(rb"[\xf0-\xf4]|\\u[dD][89aAbB]")
 _MAX_VOCAB_BYTES = 32 * 1024 * 1024
 _MAX_SECTION_ENTRIES = 512 * 1024
@@ -128,12 +129,19 @@ def _merge_text(entry: object, prefix: str) -> str:
 def _json_vocabulary(payload: bytes, visit: _Visitor) -> None:
     # A single non-BMP character (literal or escaped) can widen the whole decoded string.
     size = len(payload)
-    if size > _MAX_JSON_BYTES // 4 and (not payload.isascii() or b"\\u" in payload):
+    width = 1
+    if not payload.isascii() or b"\\u" in payload:
         width = 4 if _NON_BMP.search(payload) else 2
-        if width * size > _MAX_JSON_BYTES:
-            raise ValueError(f"Tokenizer exceeds {_MAX_JSON_BYTES}-byte decoded JSON text limit")
-    validate_json_structural_limits(payload, 2 * 1024 * 1024, "Tokenizer")
-    data = json.loads(payload.decode("utf-8-sig"), object_pairs_hook=_unique_keys, parse_int=_bounded_integer)
+    if width * size > _MAX_JSON_BYTES:
+        raise ValueError(f"Tokenizer exceeds {_MAX_JSON_BYTES}-byte decoded JSON text limit")
+    # Budget the input, decoded document and copied strings. Allow 96 bytes per
+    # structural value and another 192 per field for keys, pairs and dict slots.
+    remaining = _MAX_JSON_WORKING_BYTES - size * (1 + 2 * width)
+    validate_json_structural_limits(payload, min(2 * 1024 * 1024, remaining // 96), "Tokenizer", field_weight=2)
+    try:
+        data = json.loads(payload.decode("utf-8-sig"), object_pairs_hook=_unique_keys, parse_int=_bounded_integer)
+    except MemoryError as exc:
+        raise ValueError("Insufficient memory to decode tokenizer JSON") from exc
     if not isinstance(data, dict) or not isinstance(model := data.get("model"), dict):
         raise ValueError("Missing tokenizer model object")
     vocab = model.get("vocab")
