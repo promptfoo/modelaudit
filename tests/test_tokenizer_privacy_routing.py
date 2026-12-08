@@ -67,6 +67,41 @@ def test_tokenizer_privacy_preserves_template_checks_and_scanner_selection(tmp_p
         assert not any(issue.details.get("indicator") == "email" for issue in selected.issues)
 
 
+@pytest.mark.parametrize("bundle", ["zip", "gztar", "double-gzip"])
+@pytest.mark.parametrize("malicious", [True, False], ids=["malicious", "benign"])
+def test_compressed_tokenizer_keeps_its_name_across_archive_members(
+    tmp_path: Path, bundle: str, malicious: bool
+) -> None:
+    token = _EMAIL if malicious else "sample.person.example.org"
+    template = "{{ ''.__class__.__mro__[1].__subclasses__() }}" if malicious else "{{ messages }}"
+    tokenizer = write_hf_tokenizer_json(
+        tmp_path / "tokenizer.json",
+        {"model": {"type": "BPE", "vocab": {token: 0}}, "chat_template": template},
+    )
+    folder = tmp_path / "release"
+    folder.mkdir()
+    member = folder / "tokenizer.json.gz"
+    member.write_bytes(gzip.compress(tokenizer.read_bytes(), mtime=0))
+    archive = member if bundle == "double-gzip" else Path(shutil.make_archive(str(tmp_path / "bundle"), bundle, folder))
+    wrapped = tmp_path / f"{archive.name}.gz"
+    wrapped.write_bytes(gzip.compress(archive.read_bytes(), mtime=0))
+
+    for target in (member, wrapped):
+        result = scan_model_directory_or_file(str(target), cache_enabled=False)
+        assert result.success
+        assert determine_exit_code(result) == int(malicious)
+        privacy_checks = [check for check in result.checks if check.name.startswith("Tokenizer Privacy")]
+        assert len(privacy_checks) == 1
+        assert privacy_checks[0].status == (CheckStatus.FAILED if malicious else CheckStatus.PASSED)
+        assert sum(issue.details.get("indicator") == "email" for issue in result.issues) == int(malicious)
+        template_checks = [check for check in result.checks if check.name == "Jinja2 Template Injection Detection"]
+        assert any(check.status == CheckStatus.FAILED for check in template_checks) == malicious
+        assert all(
+            (check.location or "").startswith(str(target)) and "tokenizer.json" in (check.location or "")
+            for check in [*privacy_checks, *template_checks]
+        )
+
+
 @pytest.mark.parametrize(
     ("payload", "owner"),
     [

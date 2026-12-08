@@ -172,6 +172,7 @@ class CompressedScanner(BaseScanner):
     _PYTHON_PAYLOAD_INCONCLUSIVE_REASON: ClassVar[str] = "compressed_python_payload_analysis_incomplete"
     _EXECUTABLE_PAYLOAD_INCONCLUSIVE_REASON: ClassVar[str] = "compressed_executable_payload_analysis_incomplete"
     _LOGICAL_WRAPPER_NAME_CONFIG: ClassVar[str] = "_compressed_logical_wrapper_name"
+    _LOGICAL_WRAPPER_PATH_CONFIG: ClassVar[str] = "_compressed_logical_wrapper_path"
 
     def __init__(self, config: dict[str, Any] | None = None):
         super().__init__(config)
@@ -1006,6 +1007,8 @@ class CompressedScanner(BaseScanner):
 
     @classmethod
     def _scan_decompressed_file(cls, path: str, config: dict[str, Any]) -> ScanResult:
+        config = dict(config)
+        config[cls._LOGICAL_WRAPPER_PATH_CONFIG] = path
         if config[cls._LOGICAL_WRAPPER_NAME_CONFIG].lower() != "tokenizer.json":
             return core.scan_file(path, config)
 
@@ -1014,6 +1017,7 @@ class CompressedScanner(BaseScanner):
             named_path = os.path.join(directory, "tokenizer.json")
             os.replace(path, named_path)
             try:
+                config[cls._LOGICAL_WRAPPER_PATH_CONFIG] = named_path
                 inner = core.scan_file(named_path, config)
                 cls._rewrite_inner_locations(inner, named_path, path)
                 return inner
@@ -1041,7 +1045,10 @@ class CompressedScanner(BaseScanner):
         nested_config["_archive_depth"] = depth + 1
         # Extracted temp paths are removed after this scan and cannot yield reusable cache entries.
         nested_config["cache_enabled"] = False
-        logical_wrapper_name = self.config.get(self._LOGICAL_WRAPPER_NAME_CONFIG, path)
+        # Preserve names through compression layers without leaking them into archive members.
+        logical_wrapper_name = path
+        if self.config.get(self._LOGICAL_WRAPPER_PATH_CONFIG) == path:
+            logical_wrapper_name = self.config.get(self._LOGICAL_WRAPPER_NAME_CONFIG, path)
         if not isinstance(logical_wrapper_name, str) or not logical_wrapper_name:
             logical_wrapper_name = path
         security_name = self._derive_inner_security_name(logical_wrapper_name)
