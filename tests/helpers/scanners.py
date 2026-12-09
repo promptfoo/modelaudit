@@ -9,7 +9,9 @@ from typing import Any, Literal
 import pytest
 
 from modelaudit.analysis.unified_context import UnifiedMLContext
-from modelaudit.scanners.base import BaseScanner, CheckStatus, IssueSeverity, ScanResult
+from modelaudit.core import determine_exit_code
+from modelaudit.models import ModelAuditResultModel
+from modelaudit.scanners.base import BaseScanner, IssueSeverity, ScanResult
 from modelaudit.scanners.zip_scanner import ZipScanner
 from modelaudit.whitelists import POPULAR_MODELS
 
@@ -137,13 +139,6 @@ def install_zip_open_failure(
     monkeypatch.setattr(zipfile.ZipFile, "open", open_with_failure)
 
 
-def assert_skops_cve_clean(scanner: BaseScanner, skops_file: Path, check_name: str) -> None:
-    result = scanner.scan(str(skops_file))
-
-    cve_checks = [c for c in result.checks if check_name in c.name]
-    assert not [c for c in cve_checks if c.status == CheckStatus.FAILED]
-
-
 def track_bytesio_close(monkeypatch: pytest.MonkeyPatch) -> dict[str, bool]:
     import io
 
@@ -156,3 +151,20 @@ def track_bytesio_close(monkeypatch: pytest.MonkeyPatch) -> dict[str, bool]:
 
     monkeypatch.setattr(io, "BytesIO", TrackedBytesIO)
     return closed
+
+
+def assert_incomplete_messagepack(report: ModelAuditResultModel, path: Path, location: str) -> None:
+    assert not report.success
+    assert determine_exit_code(report) == 2
+    metadata = report.file_metadata[str(path)]
+    assert metadata["scan_outcome"] == "inconclusive"
+    assert "flax_msgpack_routing_incomplete" in metadata["scan_outcome_reasons"]
+    assert any(
+        check.name == "MessagePack Routing Analysis Incomplete"
+        and check.status.value == "failed"
+        and check.rule_code == "S902"
+        and check.details.get("scan_outcome_reason") == "flax_msgpack_routing_incomplete"
+        and check.location == location
+        for check in report.checks
+    )
+    assert any(issue.rule_code == "S902" and issue.location == location for issue in report.issues)

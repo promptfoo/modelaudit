@@ -35,8 +35,6 @@ from modelaudit.scanner_selection import (
     selected_scanner_filenames,
 )
 from modelaudit.utils.file.detection import (
-    _CONTENT_ROUTE_DECLARED_TEXT_FAST_PATH_BYTES,
-    _CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES,
     FLAX_MSGPACK_STRUCTURE_READ_BYTES,
     MEDIA_ROUTE_TAIL_READ_BYTES,
     PICKLE_ROUTING_INCONCLUSIVE_FORMAT,
@@ -448,14 +446,6 @@ class _FakeRangeResponse:
 
     def iter_content(self, chunk_size: int) -> Iterator[bytes]:
         yield self.payload[:chunk_size]
-
-
-def _large_remote_documentation_payload(label: str) -> bytes:
-    line = f"{label} line-oriented documentation with tokenizer notes and multilingual text café.\n".encode()
-    payload = f"# {label}\n".encode() + line * ((_CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES // len(line)) + 128)
-    assert len(payload) > _CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES
-    assert len(payload) < _CONTENT_ROUTE_DECLARED_TEXT_FAST_PATH_BYTES
-    return payload
 
 
 class _FakeTreeResponse:
@@ -5145,42 +5135,23 @@ class TestModelDownloadStreaming:
 
         assert detected_format is None
 
-    @pytest.mark.parametrize(
-        "filename",
-        [
-            "README.md",
-            "README.rst",
-            "README.txt",
-            "README.markdown",
-            "model_card.md",
-            "model_card.rst",
-            "modelcard.txt",
-            "modelcard.markdown",
-        ],
-    )
     @patch("requests.get")
-    def test_detect_huggingface_flax_route_rejects_large_complete_documentation_text(
-        self,
-        mock_requests_get: MagicMock,
-        filename: str,
-    ) -> None:
-        """Remote documentation names should use the declared text window, not the 2 MiB cap."""
-        documentation_payload = _large_remote_documentation_payload(filename)
-        assert len(documentation_payload) > FLAX_MSGPACK_STRUCTURE_READ_BYTES
-        mock_requests_get.side_effect = _fake_range_responder(documentation_payload)
+    def test_detect_huggingface_flax_route_reads_complete_large_model_card(self, mock_requests_get: MagicMock) -> None:
+        filename = "modelcard.markdown"
+        line = "Model training examples include multilingual text like café.\n".encode()
+        payload = line * (2 * 1024 * 1024 // len(line) + 1)
+        mock_requests_get.side_effect = _fake_range_responder(payload)
         budget = _HuggingFaceProbeBudget(remaining_bytes=64 * 1024 * 1024)
-        budget.record_file_size("test/model", filename, len(documentation_payload))
-        budget.prefixes[filename] = documentation_payload[:_HF_CONTENT_SNIFF_BYTES]
+        budget.record_file_size("test/model", filename, len(payload))
+        prefix = payload[:_HF_CONTENT_SNIFF_BYTES]
+        budget.prefixes[filename] = prefix
 
         detected_format = _detect_huggingface_flax_msgpack_route(
-            "test/model",
-            filename,
-            _HF_TEST_REVISION,
-            budget,
-            documentation_payload[:_HF_CONTENT_SNIFF_BYTES],
+            "test/model", filename, _HF_TEST_REVISION, budget, prefix
         )
 
         assert detected_format is None
+        assert budget.prefixes[filename] == payload
 
     @pytest.mark.parametrize("filename", ["README.md", "model_card.md", "modelcard.txt"])
     @patch("requests.get")
@@ -5270,31 +5241,6 @@ class TestModelDownloadStreaming:
         assert detected_format is None
         assert budget.file_sizes["vocab.txt"] == len(vocab_payload)
         assert len(budget.prefixes["vocab.txt"]) == min(len(vocab_payload), _HF_CONTENT_SNIFF_BYTES)
-
-    @patch("requests.get")
-    def test_detect_huggingface_flax_route_rejects_large_complete_merges_text(
-        self,
-        mock_requests_get: MagicMock,
-    ) -> None:
-        """Remote Flax routing should treat complete BPE merge rules as tokenizer text."""
-        merges_payload = _bpe_merges_payload()
-        assert len(merges_payload) > 2 * FLAX_MSGPACK_STRUCTURE_READ_BYTES
-        mock_requests_get.side_effect = _fake_range_responder(merges_payload)
-        budget = _HuggingFaceProbeBudget(remaining_bytes=64 * 1024 * 1024)
-        budget.record_file_size("test/model", "merges.txt", len(merges_payload))
-        budget.prefixes["merges.txt"] = merges_payload[:_HF_CONTENT_SNIFF_BYTES]
-
-        detected_format = _detect_huggingface_flax_msgpack_route(
-            "test/model",
-            "merges.txt",
-            _HF_TEST_REVISION,
-            budget,
-            merges_payload[:_HF_CONTENT_SNIFF_BYTES],
-        )
-
-        assert detected_format is None
-        assert budget.file_sizes["merges.txt"] == len(merges_payload)
-        assert len(budget.prefixes["merges.txt"]) == len(merges_payload)
 
     @patch("modelaudit.utils.sources.huggingface._get_model_extensions", return_value={".bin"})
     @patch("huggingface_hub.hf_hub_download")
@@ -10942,13 +10888,21 @@ class TestModelDownloadStreaming:
         assert [item[0].name for item in results] == expected_filenames
         assert results[-1][1] is True
 
+    @pytest.mark.parametrize("ascii_only", [True, False], ids=["large-ascii", "utf8"])
     @patch("requests.get")
-    def test_select_streamable_flax_excludes_large_text_owner_merges(
-        self,
-        mock_requests_get: MagicMock,
-    ) -> None:
-        """A complete large tokenizer text file must not be promoted to Flax."""
-        _assert_large_text_owner_excluded_from_streaming(mock_requests_get, ("e n\n"), (600_000))
+    def test_select_streamable_flax_excludes_text_merges(self, mock_requests_get: MagicMock, ascii_only: bool) -> None:
+        payload = b"#version: 0.2\n" + b"e n\n" * 600_000 if ascii_only else _bpe_merges_payload()
+        mock_requests_get.side_effect = _fake_range_responder(payload)
+
+        selected_files = _select_streamable_hf_files(
+            "test/model",
+            ["known.msgpack", "merges.txt"],
+            _HF_TEST_REVISION,
+            scannable_extensions={".msgpack", ".flax", ".orbax", ".jax"},
+            scannable_scanner_ids={"flax_msgpack"},
+        )
+
+        assert selected_files.filenames == ["known.msgpack"]
 
     @patch("requests.get")
     def test_select_streamable_text_owner_prefix_preserves_embedded_flax_route(
@@ -11065,14 +11019,6 @@ class TestModelDownloadStreaming:
         )
 
         assert selected_files.filenames == ["model.onnx"]
-
-    @patch("requests.get")
-    def test_select_streamable_flax_excludes_non_ascii_bpe_text_owner(
-        self,
-        mock_requests_get: MagicMock,
-    ) -> None:
-        """Printable non-ASCII tokenizer text must not be selected as inconclusive Flax."""
-        _assert_large_text_owner_excluded_from_streaming(mock_requests_get, ("Ġ hello\n"), (300_000))
 
     @patch("requests.get")
     def test_select_streamable_protobuf_excludes_ascii_varint_text_near_match(
@@ -12969,23 +12915,6 @@ def _assert_unsupported_hf_tree_item(
     assert revision is None
     assert error is not None
     assert case_error_message in error
-
-
-def _assert_large_text_owner_excluded_from_streaming(
-    mock_requests_get: MagicMock, case_merge_line: str, case_line_count: int
-) -> None:
-    payload = ("#version: 0.2\n" + case_merge_line * case_line_count).encode("utf-8")
-    mock_requests_get.side_effect = _fake_range_responder(payload)
-
-    selected_files = _select_streamable_hf_files(
-        "test/model",
-        ["known.msgpack", "merges.txt"],
-        _HF_TEST_REVISION,
-        scannable_extensions={".msgpack", ".flax", ".orbax", ".jax"},
-        scannable_scanner_ids={"flax_msgpack"},
-    )
-
-    assert selected_files.filenames == ["known.msgpack"]
 
 
 def _assert_streamed_pickle_control(
