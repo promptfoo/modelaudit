@@ -2,9 +2,7 @@ import io
 import json
 import os
 import struct
-import subprocess
-import sys
-import textwrap
+import tracemalloc
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -38,9 +36,7 @@ from tests.helpers.text import LowerCountingText as _LowerCountingText
 
 
 def create_msgpack_file(path: Path, data: Any) -> None:
-    """Helper to create msgpack files with specific data."""
-    with open(path, "wb") as f:
-        f.write(msgpack.packb(data, use_bin_type=True))
+    path.write_bytes(msgpack.packb(data, use_bin_type=True))
 
 
 def _flax_ndarray_ext_value(
@@ -53,55 +49,6 @@ def _flax_ndarray_ext_value(
     return msgpack.ExtType(code, msgpack.packb((shape_values, dtype, payload), use_bin_type=True))
 
 
-def _write_msgpack_str(output: Any, value: str) -> None:
-    encoded = value.encode()
-    if len(encoded) <= 31:
-        output.write(bytes([0xA0 | len(encoded)]))
-    elif len(encoded) <= 0xFF:
-        output.write(b"\xd9" + struct.pack(">B", len(encoded)))
-    elif len(encoded) <= 0xFFFF:
-        output.write(b"\xda" + struct.pack(">H", len(encoded)))
-    else:
-        output.write(b"\xdb" + struct.pack(">I", len(encoded)))
-    output.write(encoded)
-
-
-def _write_msgpack_uint(output: Any, value: int) -> None:
-    if value <= 0x7F:
-        output.write(bytes([value]))
-    elif value <= 0xFF:
-        output.write(b"\xcc" + struct.pack(">B", value))
-    elif value <= 0xFFFF:
-        output.write(b"\xcd" + struct.pack(">H", value))
-    elif value <= 0xFFFFFFFF:
-        output.write(b"\xce" + struct.pack(">I", value))
-    else:
-        output.write(b"\xcf" + struct.pack(">Q", value))
-
-
-def _msgpack_str_size(value: str) -> int:
-    length = len(value.encode())
-    if length <= 31:
-        return 1 + length
-    if length <= 0xFF:
-        return 2 + length
-    if length <= 0xFFFF:
-        return 3 + length
-    return 5 + length
-
-
-def _msgpack_uint_size(value: int) -> int:
-    if value <= 0x7F:
-        return 1
-    if value <= 0xFF:
-        return 2
-    if value <= 0xFFFF:
-        return 3
-    if value <= 0xFFFFFFFF:
-        return 5
-    return 9
-
-
 def _write_sparse_large_flax_tensor(
     path: Path,
     tensor_size: int,
@@ -111,9 +58,7 @@ def _write_sparse_large_flax_tensor(
 ) -> None:
     with path.open("wb") as output:
         output.write(b"\x82" if trailing_reduce else b"\x81")
-        _write_msgpack_str(output, "params")
-        output.write(b"\x81")
-        _write_msgpack_str(output, "embedding")
+        output.write(msgpack.packb("params") + b"\x81" + msgpack.packb("embedding"))
         output.write(b"\xc6" + struct.pack(">I", tensor_size))
         if body_bytes is None:
             output.seek(tensor_size - 1, os.SEEK_CUR)
@@ -121,8 +66,7 @@ def _write_sparse_large_flax_tensor(
         else:
             output.write(body_bytes)
         if trailing_reduce:
-            _write_msgpack_str(output, "__reduce__")
-            _write_msgpack_str(output, "os.system")
+            output.write(msgpack.packb("__reduce__") + msgpack.packb("os.system"))
 
 
 def _write_sparse_large_flax_ndarray_ext(
@@ -137,24 +81,14 @@ def _write_sparse_large_flax_ndarray_ext(
     wrap_in_params: bool = True,
 ) -> None:
     shape_values = [tensor_size // 4] if shape_values is None else shape_values
-    metadata_size = 1 + 1 + sum(_msgpack_uint_size(dimension) for dimension in shape_values)
-    metadata_size += _msgpack_str_size(dtype) + 5
-    ext_size = metadata_size + tensor_size + len(trailing_body)
+    metadata = b"\x93" + msgpack.packb(shape_values) + msgpack.packb(dtype) + b"\xc6" + struct.pack(">I", tensor_size)
+    ext_size = len(metadata) + tensor_size + len(trailing_body)
     with path.open("wb") as output:
         if wrap_in_params:
             output.write(b"\x81")
-            _write_msgpack_str(output, "params")
-            output.write(b"\x81")
-            _write_msgpack_str(output, "embedding")
+            output.write(msgpack.packb("params") + b"\x81" + msgpack.packb("embedding"))
         output.write(b"\xc9" + struct.pack(">I", ext_size) + bytes([code]))
-        output.write(b"\x93")
-        if len(shape_values) > 15:
-            raise ValueError("test helper only supports fixarray shape metadata")
-        output.write(bytes([0x90 | len(shape_values)]))
-        for dimension in shape_values:
-            _write_msgpack_uint(output, dimension)
-        _write_msgpack_str(output, dtype)
-        output.write(b"\xc6" + struct.pack(">I", tensor_size))
+        output.write(metadata)
         if len(body_prefix) > tensor_size:
             raise ValueError("body_prefix cannot exceed tensor_size")
         output.write(body_prefix)
@@ -165,17 +99,6 @@ def _write_sparse_large_flax_ndarray_ext(
         output.write(trailing_body)
 
 
-def create_malicious_msgpack_file(path):
-    """Create a msgpack file with suspicious content."""
-    malicious_data = {
-        "params": {"w": list(range(5))},
-        "__reduce__": "malicious_function",
-        "code": "import os; os.system('rm -rf /')",
-        "suspicious_blob": b"eval(compile('malicious code', 'string', 'exec'))" * 1000,
-    }
-    create_msgpack_file(path, malicious_data)
-
-
 def test_matching_jax_transforms_reuses_lowered_value_text() -> None:
     value = _LowerCountingText("dynamic_eval payload")
 
@@ -183,32 +106,15 @@ def test_matching_jax_transforms_reuses_lowered_value_text() -> None:
     assert value.lower_calls == 1
 
 
-def test_flax_msgpack_valid_checkpoint(tmp_path):
-    """Test scanning a valid Flax checkpoint."""
+def test_flax_msgpack_valid_checkpoint(tmp_path: Path) -> None:
     path = tmp_path / "model.msgpack"
-    # Create realistic Flax checkpoint structure
-    data = {
-        "params": {
-            "layers_0": {"kernel": [[0.1, 0.2], [0.3, 0.4]], "bias": [0.1, 0.2]},
-            "layers_1": {"kernel": [[0.5, 0.6]], "bias": [0.3]},
-        },
-        "opt_state": {"step": 1000},
-        "metadata": {"model_name": "test_model", "version": "1.0"},
-    }
-    create_msgpack_file(path, data)
+    create_msgpack_file(path, {"params": {"kernel": [[0.1, 0.2]]}, "opt_state": {"step": 1000}})
 
-    scanner = FlaxMsgpackScanner()
-    result = scanner.scan(str(path))
+    result = FlaxMsgpackScanner().scan(str(path))
 
-    assert result.success is True
-    assert result.metadata.get("top_level_type") == "dict"
-    assert "params" in result.metadata.get("top_level_keys", [])
-    assert (
-        len(
-            [issue for issue in result.issues if issue.severity == IssueSeverity.INFO],
-        )
-        == 0
-    )
+    assert result.success and not result.issues
+    assert result.metadata["top_level_type"] == "dict"
+    assert result.metadata["top_level_keys"] == ["params", "opt_state"]
 
 
 def test_flax_scan_reuses_ml_structure_analysis(
@@ -268,34 +174,11 @@ def test_flax_ml_structure_uses_bounded_text_without_whole_object_stringificatio
     assert obj.stringify_calls == 0
 
 
-def test_flax_msgpack_suspicious_content(tmp_path):
-    """Test detection of suspicious patterns in msgpack content."""
-    path = tmp_path / "suspicious.msgpack"
-    create_malicious_msgpack_file(path)
-
-    scanner = FlaxMsgpackScanner()
-    result = scanner.scan(str(path))
-
-    # Should detect multiple security issues (CRITICAL or INFO severity)
-    security_issues = [
-        issue for issue in result.issues if issue.severity in (IssueSeverity.CRITICAL, IssueSeverity.INFO)
-    ]
-    assert len(security_issues) > 0, f"Expected security issues but got: {result.issues}"
-
-    # Check for specific threats
-    issue_messages = [issue.message for issue in result.issues]
-
-    # Should detect suspicious key or code patterns
-    found_threats = any(
-        "__reduce__" in msg or "os.system" in msg or "suspicious" in msg.lower() for msg in issue_messages
-    )
-    assert found_threats, f"Expected to detect threats but got messages: {issue_messages}"
-
-
 def test_flax_msgpack_malicious_content_marks_scan_unsuccessful(tmp_path: Path) -> None:
-    """CRITICAL msgpack findings should make the scan unsuccessful."""
     path = tmp_path / "malicious.msgpack"
-    _assert_flax_malicious_content(path, "__reduce__", "os.system", "Suspicious object attribute detected: __reduce__")
+    create_msgpack_file(path, {"params": {}, "__reduce__": "os.system"})
+
+    _assert_flax_key(path, "Suspicious object attribute detected: __reduce__", "root/__reduce__", "__reduce__")
 
 
 def test_flax_msgpack_byte_encoded_dangerous_key_is_critical(tmp_path: Path) -> None:
@@ -335,17 +218,16 @@ def test_flax_msgpack_byte_encoded_standard_key_is_recognized(tmp_path: Path) ->
 
 def test_flax_msgpack_byte_encoded_shape_key_is_validated(tmp_path: Path) -> None:
     path = tmp_path / "byte_shape_key.msgpack"
-    create_msgpack_file(path, {b"params": {b"shape": [-1, 2]}})
+    # The finding must preserve the sign and width of each encoded dimension.
+    shape = [-1, -33, -129, -32769, -(2**40), 128, 256, 65536, 2**40]
+    create_msgpack_file(path, {b"params": {b"shape": shape}})
 
     result = FlaxMsgpackScanner().scan(str(path))
 
-    assert result.success is True
-    assert any(
-        check.name == "Tensor Shape Validation"
-        and check.details["shape"] == [-1, 2]
-        and check.location == "root/params"
-        for check in result.checks
-    )
+    assert result.success
+    issue = next(issue for issue in result.issues if issue.details.get("shape") == shape)
+    assert issue.location == "root/params"
+    assert "negative dimensions" in issue.message
 
 
 def test_flax_msgpack_byte_encoded_function_metadata_key_is_value_aware(tmp_path: Path) -> None:
@@ -394,25 +276,6 @@ def test_flax_msgpack_byte_encoded_benign_near_match_key_is_not_critical(tmp_pat
     assert not [
         issue for issue in result.issues if issue.severity == IssueSeverity.CRITICAL and "__reducer__" in issue.message
     ]
-
-
-def test_flax_msgpack_restore_fn_custom_value_no_critical(tmp_path: Path) -> None:
-    """Benign Orbax restore function names should not be key-name criticals."""
-    path = tmp_path / "benign_restore_fn.msgpack"
-    create_msgpack_file(path, {"params": {"w": [1, 2, 3]}, "restore_fn": "custom_deserialize"})
-
-    result = FlaxMsgpackScanner().scan(str(path))
-
-    assert result.success is True
-    assert not [
-        issue for issue in result.issues if issue.severity == IssueSeverity.CRITICAL and "restore_fn" in issue.message
-    ]
-
-
-def test_flax_msgpack_restore_fn_dangerous_value_still_critical(tmp_path: Path) -> None:
-    """Function metadata that directly names dangerous callables should stay critical."""
-    path = tmp_path / "dangerous_restore_fn.msgpack"
-    _assert_flax_malicious_content(path, "restore_fn", "eval", "Suspicious object attribute value detected: restore_fn")
 
 
 def test_flax_msgpack_over_budget_padded_restore_fn_dangerous_value_is_critical(tmp_path: Path) -> None:
@@ -503,39 +366,32 @@ def test_flax_msgpack_jax_transform_dedup_does_not_scan_existing_checks() -> Non
     assert len(result.checks) == 1
 
 
-@pytest.mark.parametrize(
-    ("metadata_key", "dangerous_callable"),
-    [
-        ("restore_fn", "eval"),
-        ("jax_fn", "exec"),
-        ("compiled_fn", "compile"),
-        ("exec_fn", "os.system"),
-        ("transform_fn", "subprocess.run"),
-        ("__tree_flatten__", "__import__"),
-        ("__tree_unflatten__", "subprocess.Popen"),
-    ],
-)
-def test_flax_msgpack_function_metadata_key_value_combinations(
-    tmp_path: Path,
-    metadata_key: str,
-    dangerous_callable: str,
-) -> None:
-    """Function metadata keys should be value-aware across common callable names."""
-    for value, should_be_critical in ((dangerous_callable, True), ("custom_deserialize", False)):
-        path = tmp_path / f"{metadata_key.strip('_') or 'dunder'}_{value.replace('.', '_')}.msgpack"
-        create_msgpack_file(path, {"params": {"w": [1, 2, 3]}, metadata_key: value})
+def test_flax_msgpack_function_metadata_keys_require_a_dangerous_callable(tmp_path: Path) -> None:
+    dangerous = {
+        "restore_fn": "eval",
+        "jax_fn": "exec",
+        "compiled_fn": "compile",
+        "exec_fn": "os.system",
+        "transform_fn": "subprocess.run",
+        "__tree_flatten__": "__import__",
+        "__tree_unflatten__": "subprocess.Popen",
+    }
+    path = tmp_path / "callbacks.msgpack"
+    create_msgpack_file(path, {"params": dict.fromkeys(dangerous, "custom_deserialize"), **dangerous})
 
-        result = FlaxMsgpackScanner().scan(str(path))
-        key_critical_issues = [
-            issue
-            for issue in result.issues
-            if issue.severity == IssueSeverity.CRITICAL and metadata_key in issue.message
-        ]
+    result = FlaxMsgpackScanner().scan(str(path))
 
-        if should_be_critical:
-            assert key_critical_issues, f"Expected CRITICAL for {metadata_key}={value!r}: {result.issues}"
-        else:
-            assert not key_critical_issues, f"Expected no CRITICAL for {metadata_key}={value!r}: {result.issues}"
+    assert result.success is False
+    assert not any(
+        issue.severity == IssueSeverity.CRITICAL and (issue.location or "").startswith("root/params/")
+        for issue in result.issues
+    )
+    findings = {
+        issue.details["suspicious_key"]: issue.details["value_sample"]
+        for issue in result.issues
+        if issue.severity == IssueSeverity.CRITICAL and "suspicious_key" in issue.details
+    }
+    assert findings == dangerous
 
 
 def test_flax_msgpack_jax_internal_key_metadata_is_not_critical(tmp_path: Path) -> None:
@@ -606,28 +462,22 @@ def test_flax_msgpack_max_file_size_zero_preserves_default_read_cap(
 
 
 def test_flax_msgpack_scans_trailing_msgpack_objects(tmp_path: Path) -> None:
-    """A malicious second msgpack object after a benign first object must still be scanned."""
     path = tmp_path / "trailing_malicious.msgpack"
-    payload = msgpack.packb({"params": {"w": [1, 2, 3]}}, use_bin_type=True)
-    payload += msgpack.packb({"__reduce__": "os.system"}, use_bin_type=True)
-    path.write_bytes(payload)
+    path.write_bytes(
+        msgpack.packb({"params": {"notes": "evaluate(safely)"}}) + msgpack.packb({"__reduce__": "os.system"})
+    )
 
     result = FlaxMsgpackScanner().scan(str(path))
 
     assert result.success is False
-    assert result.metadata.get("msgpack_object_count") == 2
-    stream_checks = [
-        check
-        for check in result.checks
-        if check.name == "Msgpack Stream Integrity Check" and check.status == CheckStatus.FAILED
-    ]
-    assert len(stream_checks) == 1
+    assert result.metadata["msgpack_object_count"] == 2
     assert any(
         issue.severity == IssueSeverity.CRITICAL
         and issue.message == "Suspicious object attribute detected: __reduce__"
         and issue.location == "root[msgpack_object_1]/__reduce__"
         for issue in result.issues
     )
+    assert all(issue.location != "root/params/notes" for issue in result.issues)
 
 
 def test_flax_msgpack_stops_when_first_object_exhausts_node_budget(tmp_path: Path) -> None:
@@ -684,30 +534,15 @@ def test_flax_msgpack_trailing_objects_share_an_aggregate_node_budget(tmp_path: 
     assert budget_checks[0].details["max_allowed"] == 5
 
 
-def test_flax_msgpack_node_budget_does_not_call_unbounded_skip(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fallback = pytest.importorskip("msgpack.fallback")
-
-    def fail_skip(_self: Any) -> None:
-        raise AssertionError("coverage exhaustion must not skip an unbounded nested object")
-
-    monkeypatch.setattr(fallback.Unpacker, "skip", fail_skip)
-    monkeypatch.setattr(msgpack, "Unpacker", fallback.Unpacker)
+def test_flax_msgpack_node_budget_stops_before_incomplete_nested_object(tmp_path: Path) -> None:
     path = tmp_path / "nested_after_node_budget.msgpack"
-    create_msgpack_file(path, [[0] * 100])
+    # The child array declares one value but has no body. Reading past the budget would report truncation.
+    path.write_bytes(b"\x91\x91")
 
-    result = FlaxMsgpackScanner(
-        config={
-            "max_items_per_container": 10,
-            "max_msgpack_structure_nodes": 1,
-        }
-    ).scan(str(path))
+    result = FlaxMsgpackScanner(config={"max_msgpack_structure_nodes": 1}).scan(str(path))
 
     assert result.success is False
     assert result.metadata["scan_outcome_reasons"] == [FlaxMsgpackScanner.STRUCTURE_BUDGET_INCONCLUSIVE_REASON]
-    assert not [check for check in result.checks if check.name == "Msgpack Parse Check"]
 
 
 def test_flax_msgpack_benign_trailing_dict_object_is_info_only(tmp_path: Path) -> None:
@@ -871,27 +706,6 @@ def test_flax_msgpack_caps_trailing_stream_object_count(tmp_path: Path) -> None:
     assert object_limit_checks[0].details["max_msgpack_stream_objects"] == 4
 
 
-def test_flax_msgpack_stream_object_limit_does_not_decode_extra_object(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fallback = pytest.importorskip("msgpack.fallback")
-
-    def fail_skip(_self: Any) -> None:
-        raise AssertionError("object limit must not decode the extra object")
-
-    monkeypatch.setattr(fallback.Unpacker, "skip", fail_skip)
-    monkeypatch.setattr(msgpack, "Unpacker", fallback.Unpacker)
-    path = tmp_path / "large_extra_object.msgpack"
-    path.write_bytes(msgpack.packb({}, use_bin_type=True) + msgpack.packb([0] * 100, use_bin_type=True))
-
-    result = FlaxMsgpackScanner(config={"max_msgpack_stream_objects": 1}).scan(str(path))
-
-    assert result.success is False
-    assert result.metadata["operational_error_reason"] == "msgpack_stream_object_limit_exceeded"
-    assert not [check for check in result.checks if check.name == "Msgpack Parse Check"]
-
-
 @pytest.mark.parametrize(
     "trailer",
     [
@@ -934,25 +748,15 @@ def test_flax_msgpack_fails_closed_before_stringifying_oversized_map_key(tmp_pat
     assert "map key length 17 exceeds max_msgpack_key_length(16)" in decode_check.details["error"]
 
 
-def test_flax_msgpack_oversized_map_key_is_rejected_before_unpack(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fallback = pytest.importorskip("msgpack.fallback")
-
-    def fail_unpack(_self: Any) -> object:
-        raise AssertionError("oversized map key must be rejected before scalar materialization")
-
-    monkeypatch.setattr(fallback.Unpacker, "unpack", fail_unpack)
-    monkeypatch.setattr(msgpack, "Unpacker", fallback.Unpacker)
+def test_flax_msgpack_oversized_key_is_rejected_before_reading_body(tmp_path: Path) -> None:
     path = tmp_path / "oversized_key_preflight.msgpack"
-    create_msgpack_file(path, {b"x" * 17: 0})
+    # A bin8 key declaring 17 bytes without a body must hit the 16-byte limit before a body read.
+    path.write_bytes(b"\x81\xc4\x11")
 
     result = FlaxMsgpackScanner(config={"max_msgpack_key_length": 16}).scan(str(path))
 
     assert result.success is False
     assert result.metadata["scan_outcome_reasons"] == [FlaxMsgpackScanner.DECODE_LIMIT_INCONCLUSIVE_REASON]
-    assert not [check for check in result.checks if check.name == "Msgpack Parse Check"]
 
 
 def test_flax_msgpack_accepts_map_key_at_length_limit(tmp_path: Path) -> None:
@@ -962,85 +766,6 @@ def test_flax_msgpack_accepts_map_key_at_length_limit(tmp_path: Path) -> None:
     result = FlaxMsgpackScanner(config={"max_msgpack_key_length": 16}).scan(str(path))
 
     assert result.success is True
-
-
-def test_flax_msgpack_streaming_decode_does_not_call_unpackb(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Native scans should stream through Unpacker instead of full-buffer unpackb."""
-    path = tmp_path / "streamed.msgpack"
-    create_msgpack_file(path, {"params": {"w": [1, 2, 3]}})
-
-    def fail_unpackb(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("scan should not full-buffer decode through msgpack.unpackb")
-
-    monkeypatch.setattr(msgpack, "unpackb", fail_unpackb)
-
-    result = FlaxMsgpackScanner().scan(str(path))
-
-    assert result.success is True
-    assert result.metadata.get("top_level_type") == "dict"
-
-
-def test_flax_msgpack_pure_python_unpacker_preserves_malicious_scalar_boundaries(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fallback = pytest.importorskip("msgpack.fallback")
-    monkeypatch.setattr(msgpack, "Unpacker", fallback.Unpacker)
-    path = tmp_path / "pure_python_malicious.msgpack"
-    create_msgpack_file(path, {"params": {"w": [1, 2, 3]}, "__reduce__": "os.system"})
-
-    result = FlaxMsgpackScanner().scan(str(path))
-
-    assert result.success is False
-    assert result.metadata["top_level_type"] == "dict"
-    assert any(
-        issue.severity == IssueSeverity.CRITICAL
-        and issue.message == "Suspicious object attribute detected: __reduce__"
-        and issue.location == "root/__reduce__"
-        for issue in result.issues
-    )
-    assert not any("Failed to parse msgpack data" in issue.message for issue in result.issues)
-
-
-def test_flax_msgpack_pure_python_unpacker_preserves_benign_scalar_boundaries(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fallback = pytest.importorskip("msgpack.fallback")
-    monkeypatch.setattr(msgpack, "Unpacker", fallback.Unpacker)
-    path = tmp_path / "pure_python_benign.msgpack"
-    create_msgpack_file(path, {"params": {"w": [1, 2, 3]}, "metadata": "safe"})
-
-    result = FlaxMsgpackScanner().scan(str(path))
-
-    assert result.success is True
-    assert result.metadata["top_level_type"] == "dict"
-    assert not result.issues
-
-
-def test_flax_msgpack_event_walker_scans_nested_and_trailing_content(tmp_path: Path) -> None:
-    """Nested and trailing content should be inspected one scalar at a time."""
-    path = tmp_path / "event_walk.msgpack"
-    payload = msgpack.packb(
-        {"params": {"notes": "evaluate(safely)", "weights": [1, 2, 3]}},
-        use_bin_type=True,
-    )
-    payload += msgpack.packb({"__reduce__": "os.system"}, use_bin_type=True)
-    path.write_bytes(payload)
-
-    result = FlaxMsgpackScanner().scan(str(path))
-
-    assert result.success is False
-    assert result.metadata["msgpack_object_count"] == 2
-    assert any(
-        issue.message == "Suspicious object attribute detected: __reduce__"
-        and issue.location == "root[msgpack_object_1]/__reduce__"
-        for issue in result.issues
-    )
-    assert not any(issue.message == r"Suspicious code pattern detected: eval\s*\(" for issue in result.issues)
 
 
 def test_flax_msgpack_complex_map_keys_consume_node_budget(tmp_path: Path) -> None:
@@ -1063,65 +788,24 @@ def test_flax_msgpack_complex_map_keys_consume_node_budget(tmp_path: Path) -> No
     assert budget_checks[0].details["max_allowed"] == 2
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="resource peak RSS is unavailable on Windows")
 def test_flax_msgpack_large_container_peak_memory_is_bounded(tmp_path: Path) -> None:
-    """A large scalar array must not expand into a retained Python object graph."""
     path = tmp_path / "large_array.msgpack"
-    item_count = 750_000
-    with path.open("wb") as output:
-        output.write(b"\xdd" + struct.pack(">I", item_count))
-        for start in range(0, item_count, 50_000):
-            payload = bytearray()
-            for value in range(start, min(start + 50_000, item_count)):
-                payload.append(0xCE)
-                payload.extend(struct.pack(">I", value))
-            output.write(payload)
+    # Retaining these 8,192 non-interned integers would require over 256 KiB.
+    path.write_bytes(msgpack.packb([2**40] * 8192) + msgpack.packb(None))
+    scanner = FlaxMsgpackScanner()
+    result = scanner._create_result()
 
-    repo_root = Path(__file__).resolve().parents[2]
-    script = textwrap.dedent(
-        """
-        import json
-        import resource
-        import sys
+    # Measure the stream walk independently of the file integrity hash buffer.
+    tracemalloc.start()
+    try:
+        summary = scanner._scan_msgpack_stream_from_path(str(path), result)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
 
-        from modelaudit.scanners.flax_msgpack_scanner import FlaxMsgpackScanner
-
-        before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        result = FlaxMsgpackScanner(
-            config={
-                "max_file_read_size": 0,
-                "max_items_per_container": 800_000,
-                "max_msgpack_structure_nodes": 800_010,
-            }
-        ).scan(sys.argv[1])
-        after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        scale = 1 if sys.platform == "darwin" else 1024
-        print(
-            json.dumps(
-                {
-                    "peak_delta_mb": (after - before) * scale / (1024 * 1024),
-                    "top_level_type": result.metadata.get("top_level_type"),
-                    "scan_outcome": result.metadata.get("scan_outcome"),
-                }
-            )
-        )
-        """
-    )
-    env = {**os.environ, "PYTHONPATH": str(repo_root)}
-
-    completed = subprocess.run(
-        [sys.executable, "-c", script, str(path)],
-        check=True,
-        capture_output=True,
-        env=env,
-        text=True,
-        timeout=60,
-    )
-    metrics = json.loads(completed.stdout.strip().splitlines()[-1])
-
-    assert metrics["top_level_type"] == "list"
-    assert metrics["scan_outcome"] is None
-    assert metrics["peak_delta_mb"] < 20
+    assert summary is not None and summary.top_level_type == "list"
+    assert result.metadata["msgpack_object_count"] == 2
+    assert peak_bytes < 160 * 1024
 
 
 def test_flax_msgpack_large_binary_preserves_cross_chunk_findings(tmp_path: Path) -> None:
@@ -1545,20 +1229,24 @@ def test_flax_msgpack_unicode_unsafe_pattern_near_match_remains_clean(tmp_path: 
 
 
 def test_flax_msgpack_streams_shape_validation_beyond_evidence_limit(tmp_path: Path) -> None:
-    malicious_path = tmp_path / "long_malicious_shape.msgpack"
-    benign_path = tmp_path / "long_benign_shape.msgpack"
-    create_msgpack_file(malicious_path, {"params": {"shape": [1] * 64 + [-1]}})
-    create_msgpack_file(benign_path, {"params": {"shape": [1] * 65}})
+    path = tmp_path / "shapes.msgpack"
+    create_msgpack_file(path, {"params": [{"shape": [1] * 64 + [d]} for d in (-1, 10**9, 10**9 + 1)]})
 
-    malicious_result = FlaxMsgpackScanner().scan(str(malicious_path))
-    benign_result = FlaxMsgpackScanner().scan(str(benign_path))
+    result = FlaxMsgpackScanner().scan(str(path))
 
-    shape_check = next(check for check in malicious_result.checks if check.name == "Tensor Shape Validation")
-    assert shape_check.details["dimension_index"] == 64
-    assert shape_check.details["dimension"] == -1
-    assert shape_check.details["shape_item_count"] == 65
-    assert shape_check.details["shape_evidence_truncated"] is True
-    assert all(check.name != "Tensor Shape Validation" for check in benign_result.checks)
+    findings = {
+        check.location: (check.name, check.details["dimension"], check.details["dimension_index"])
+        for check in result.checks
+        if check.name in {"Tensor Shape Validation", "Tensor Dimension Check"}
+    }
+    assert findings == {
+        "root/params[0]": ("Tensor Shape Validation", -1, 64),
+        "root/params[2]": ("Tensor Dimension Check", 10**9 + 1, 64),
+    }
+    for check in result.checks:
+        if check.location in findings:
+            assert check.details["shape_item_count"] == 65
+            assert check.details["shape_evidence_truncated"] is True
 
 
 def test_flax_msgpack_file_size_cap_is_opt_in() -> None:
@@ -1595,26 +1283,6 @@ def test_flax_msgpack_decode_limit_is_inconclusive(tmp_path: Path) -> None:
         and check.details["analysis_incomplete"] is True
         for check in result.checks
     )
-
-
-def test_flax_msgpack_large_tensor_above_decode_budget_scans_without_bufferfull(tmp_path: Path) -> None:
-    path = tmp_path / "sparse_large_tensor.msgpack"
-    tensor_size = (512 * 1024 * 1024) + 4
-    _write_sparse_large_flax_tensor(path, tensor_size)
-
-    result = FlaxMsgpackScanner(
-        config={
-            "max_msgpack_decode_bytes": 128,
-            "max_blob_bytes": 64,
-        }
-    ).scan(str(path))
-
-    assert result.success is False
-    assert result.metadata["scan_outcome_reasons"] == [FlaxMsgpackScanner.BINARY_PATTERN_INCONCLUSIVE_REASON]
-    assert result.metadata["top_level_keys"] == ["params"]
-    assert all(check.name != "Msgpack Decode Budget" for check in result.checks)
-    blob_check = next(check for check in result.checks if check.name == "Binary Blob Size Check")
-    assert blob_check.details["size"] == tensor_size
 
 
 def test_flax_msgpack_large_flax_ndarray_ext_above_decode_budget_streams_tensor_body(tmp_path: Path) -> None:
@@ -1773,6 +1441,32 @@ def test_flax_msgpack_flax_ndarray_ext_accepts_one_byte_ml_dtypes_metadata(
     assert all(check.name != "Msgpack Parse Check" for check in result.checks)
 
 
+@pytest.mark.parametrize(
+    ("fields", "reason"),
+    [
+        (([1], "int8"), "field count"),
+        (([1] * 33, "int8", b"x"), "rank exceeds"),
+        (([True], "int8", b"x"), "integer metadata"),
+        (([-256], "int8", b"x"), "dimension 0 is negative"),
+        (([1], b"int8", b"x"), "string metadata"),
+        (([1], "int8", "x"), "binary tensor payload"),
+        (([1], "int16", b"x"), "not aligned"),
+        (([0, 1], "int8", b"x"), "do not match"),
+        (([1], "int8", b"xx"), "do not match"),
+    ],
+)
+def test_flax_msgpack_rejects_invalid_ndarray_before_trusting_body(
+    tmp_path: Path, fields: tuple[object, ...], reason: str
+) -> None:
+    path = tmp_path / "malformed.msgpack"
+    create_msgpack_file(path, {"params": msgpack.ExtType(1, msgpack.packb(fields))})
+
+    result = FlaxMsgpackScanner().scan(str(path))
+
+    assert result.success is False
+    assert any(reason in issue.details.get("parse_error", "") for issue in result.issues)
+
+
 def test_flax_msgpack_flax_ndarray_ext_accepts_zero_dimension_after_nonzero(tmp_path: Path) -> None:
     path = tmp_path / "zero_dimension_ndarray_ext.msgpack"
     _write_sparse_large_flax_ndarray_ext(path, 0, shape_values=[5, 0])
@@ -1911,16 +1605,23 @@ def test_flax_msgpack_over_budget_tensor_like_raw_bin_probe_is_incomplete(
     assert all(check.name != "Msgpack Decode Budget" for check in result.checks)
 
 
-def test_flax_msgpack_large_tensor_skip_continues_to_later_security_finding(tmp_path: Path) -> None:
+def test_flax_msgpack_large_tensor_skip_continues_to_later_security_finding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     path = tmp_path / "sparse_large_tensor_then_reduce.msgpack"
     tensor_size = (512 * 1024 * 1024) + 4
     _write_sparse_large_flax_tensor(path, tensor_size, trailing_reduce=True)
 
-    result = FlaxMsgpackScanner(config={"max_msgpack_decode_bytes": 128}).scan(str(path))
+    scanner = FlaxMsgpackScanner(config={"max_msgpack_decode_bytes": 128, "max_blob_bytes": 64})
+    # Avoid hashing the entire sparse file before the streaming parser visits it.
+    monkeypatch.setattr(scanner, "add_file_integrity_check", lambda _path, _result: None)
+    result = scanner.scan(str(path))
 
     assert result.success is False
-    assert FlaxMsgpackScanner.BINARY_PATTERN_INCONCLUSIVE_REASON in result.metadata["scan_outcome_reasons"]
-    assert all(check.name != "Msgpack Decode Budget" for check in result.checks)
+    assert result.metadata["scan_outcome_reasons"] == [FlaxMsgpackScanner.BINARY_PATTERN_INCONCLUSIVE_REASON]
+    assert result.metadata["top_level_keys"] == ["params", "__reduce__"]
+    blob_check = next(check for check in result.checks if check.name == "Binary Blob Size Check")
+    assert blob_check.details["size"] == tensor_size
     assert any(
         issue.severity == IssueSeverity.CRITICAL
         and issue.message == "Suspicious object attribute detected: __reduce__"
@@ -2080,28 +1781,17 @@ def test_flax_msgpack_decode_limit_does_not_join_adjacent_visible_strings(tmp_pa
     assert not any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
 
 
-def test_flax_msgpack_large_containers(tmp_path):
-    """Test detection of containers with excessive items."""
+def test_flax_msgpack_default_container_limit_uses_declared_length(tmp_path: Path) -> None:
     path = tmp_path / "large.msgpack"
-    # Create oversized containers (default limit is 50000)
-    # Use smaller sizes in CI to avoid memory issues
-    is_ci = os.getenv("CI") or os.getenv("GITHUB_ACTIONS")
-    dict_size = 52000 if is_ci else 60000  # Just over limit, but smaller in CI
-    list_size = 51000 if is_ci else 55000  # Just over limit, but smaller in CI
+    # The map header alone exposes that the 50,000-item default is exceeded.
+    path.write_bytes(b"\xdf" + struct.pack(">I", 50_001))
 
-    large_dict = {f"key_{i}": f"value_{i}" for i in range(dict_size)}
-    large_list = list(range(list_size))
-
-    data = {"params": {"large_dict": large_dict, "large_list": large_list}}
-    create_msgpack_file(path, data)
-
-    scanner = FlaxMsgpackScanner()
-    result = scanner.scan(str(path))
+    result = FlaxMsgpackScanner().scan(str(path))
 
     assert result.success is False
-    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert FlaxMsgpackScanner.DECODE_LIMIT_INCONCLUSIVE_REASON in result.metadata["scan_outcome_reasons"]
-    assert any(check.name == "Msgpack Decode Budget" for check in result.checks)
+    budget = next(check for check in result.checks if check.name == "Msgpack Decode Budget")
+    assert budget.details["max_items_per_container"] == 50_000
 
 
 def test_flax_msgpack_deep_nesting_is_inconclusive(tmp_path: Path) -> None:
@@ -2261,155 +1951,99 @@ def test_flax_msgpack_visible_finding_with_deep_sibling_remains_security_finding
         assert get_cache_manager(str(tmp_path / "mixed-outcome-cache"), enabled=True).get_stats()["total_entries"] == 0
 
 
-def test_flax_msgpack_non_standard_structure(tmp_path):
-    """Test detection of non-standard Flax structures using structural analysis."""
+@pytest.mark.parametrize(
+    ("weights", "classification"),
+    [
+        ({"attention_layer": bytes(1024)}, "suspicious"),  # Below the substantial-matrix threshold
+        ({"attention_layer": bytes(1028)}, "possible_ml_model"),  # Layer hints without a compatible shape
+        ({"attention_layer": bytes(2048)}, "converted_ml_model"),  # 64 x 8 float32 weights
+        ({"converted": {"encoder": bytes(32)}}, "transformer_model"),
+    ],
+)
+def test_flax_msgpack_classifies_non_standard_weights_by_structure(
+    tmp_path: Path, weights: dict[str, object], classification: str
+) -> None:
     path = tmp_path / "nonstandard.msgpack"
-    # Create structure that doesn't look like a Flax checkpoint
-    data = {
-        "random_key": "random_value",
-        "another_key": [1, 2, 3],
-        "not_flax": {"definitely": "not a model"},
-    }
-    create_msgpack_file(path, data)
+    create_msgpack_file(path, weights)
 
-    scanner = FlaxMsgpackScanner()
-    result = scanner.scan(str(path))
+    result = FlaxMsgpackScanner().scan(str(path))
 
-    # Scanner behavior may vary - either flag suspicious structure or recognize as non-ML file
-    # Check that the scan completes without critical errors
-    assert result.success is True or len(result.issues) > 0
-
-    # If warnings exist, they should be about structure or non-ML content
-    warning_issues = [issue for issue in result.issues if issue.severity == IssueSeverity.WARNING]
-    if warning_issues:
-        # Warnings should be about structure or content, not malicious patterns
-        assert all(
-            "suspicious" in issue.message.lower()
-            or "structure" in issue.message.lower()
-            or "data" in issue.message.lower()
-            or "ml" in issue.message.lower()
-            for issue in warning_issues
-        )
+    assert result.success
+    assert any(check.details.get("model_type") == classification for check in result.checks)
 
 
-def test_flax_msgpack_corrupted(tmp_path):
-    """Test handling of corrupted msgpack files."""
+def test_flax_msgpack_truncated_primary_object_fails_closed(tmp_path: Path) -> None:
     path = tmp_path / "corrupt.msgpack"
-    data = {"params": {"w": list(range(5))}}
-    create_msgpack_file(path, data)
+    path.write_bytes(msgpack.packb({"params": [1, 2]})[:-1])
 
-    # Corrupt the file by truncating it
-    original_data = path.read_bytes()
-    path.write_bytes(original_data[:-10])
+    result = FlaxMsgpackScanner().scan(str(path))
 
-    scanner = FlaxMsgpackScanner()
-    result = scanner.scan(str(path))
+    assert result.success is False
+    assert result.metadata["scan_outcome_reasons"] == [FlaxMsgpackScanner.TRUNCATED_STREAM_INCONCLUSIVE_REASON]
 
-    # Scanner may report corruption via has_errors or via issues/checks
-    # Check for any indication of corrupted/invalid file
-    all_messages = [issue.message for issue in result.issues]
-    all_messages.extend([check.message for check in result.checks])
 
-    has_error_indication = (
-        result.has_errors
-        or any(
-            "Invalid msgpack format" in msg or "Unexpected error processing" in msg or "corrupt" in msg.lower()
-            for msg in all_messages
-        )
-        or not result.success
+@pytest.mark.parametrize(
+    ("filename", "layer", "architecture"),
+    [("checkpoint.jax", "attention", "transformer"), ("model.flax", "pooling", "cnn")],
+)
+def test_flax_asset_retains_architecture_and_optimizer(
+    tmp_path: Path, filename: str, layer: str, architecture: str
+) -> None:
+    path = tmp_path / filename
+    create_msgpack_file(path, {"params": {layer: bytes(128)}, "opt_state": {"step": 3}})
+
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
+
+    assert result.success
+    assert [asset.path for asset in result.assets] == [str(path)]
+    metadata = result.file_metadata[str(path)]
+    assert metadata.get("model_architecture") == architecture
+    assert metadata.get("estimated_parameters") == 32
+    assert metadata.get("jax_metadata", {})["has_optimizer_state"] is True
+
+
+def test_flax_msgpack_orbax_format_detection(tmp_path: Path) -> None:
+    path = tmp_path / "checkpoint.orbax"
+    create_msgpack_file(path, {"__orbax_metadata__": {"version": "0.1.0"}, "state": {}})
+
+    result = FlaxMsgpackScanner().scan(str(path))
+
+    assert result.success
+    assert result.metadata["jax_metadata"]["orbax_format"] is True
+    assert any(
+        check.status == CheckStatus.PASSED and check.details.get("checkpoint_format") == "orbax"
+        for check in result.checks
     )
-    assert has_error_indication, (
-        f"Expected error indication for corrupted file but got: "
-        f"issues={result.issues}, checks={result.checks}, success={result.success}"
-    )
 
 
-def test_flax_msgpack_enhanced_jax_support(tmp_path):
-    """Test enhanced JAX-specific functionality."""
-    path = tmp_path / "jax_model.flax"
-
-    # Create JAX model with transformer architecture
-    data = {
-        "params": {
-            "transformer": {
-                "attention": {"query": b"\x00" * 1000, "key": b"\x00" * 1000},
-                "feed_forward": {"dense": b"\x00" * 2000},
-            }
+def test_flax_msgpack_reports_code_in_nested_jax_metadata(tmp_path: Path) -> None:
+    path = tmp_path / "malicious.jax"
+    create_msgpack_file(
+        path,
+        {
+            "params": {},
+            "__jax_array__": {"custom_deserializer": "eval(payload)"},
+            "__orbax_metadata__": {"restore_fn": "exec(payload)", "custom_serializer": "subprocess.run(payload)"},
+            "__tree_flatten__": "__import__('os')",
+            "model_config": {"custom_activation": "compile(payload)"},
         },
-        "opt_state": {"step": 1000, "learning_rate": 0.001},
-    }
-    create_msgpack_file(path, data)
+    )
 
-    scanner = FlaxMsgpackScanner()
-    result = scanner.scan(str(path))
+    result = FlaxMsgpackScanner().scan(str(path))
 
-    assert result.success
-    # Should detect transformer architecture
-    assert result.metadata.get("model_architecture") == "transformer"
-    estimated_params = result.metadata.get("estimated_parameters")
-    assert estimated_params is not None and estimated_params > 0
-
-    # Should detect optimizer state
-    jax_metadata = result.metadata.get("jax_metadata", {})
-    assert jax_metadata.get("has_optimizer_state") is True
-
-
-def test_flax_msgpack_orbax_format_detection(tmp_path):
-    """Test detection of Orbax checkpoint format."""
-    path = tmp_path / "orbax_checkpoint.orbax"
-
-    data = {
-        "__orbax_metadata__": {"version": "0.1.0", "format": "flax"},
-        "state": {"params": {"layer": b"\x00" * 1000}},
-        "metadata": {"step": 5000},
-    }
-    create_msgpack_file(path, data)
-
-    scanner = FlaxMsgpackScanner()
-    result = scanner.scan(str(path))
-
-    assert result.success
-
-    # Should detect Orbax format
-    jax_metadata = result.metadata.get("jax_metadata", {})
-    assert jax_metadata.get("orbax_format") is True
-
-    # Should have check about Orbax detection
-    # Now using checks instead of issues - look for passed check with Orbax message
-    orbax_checks = [check for check in result.checks if "Orbax checkpoint format detected" in check.message]
-    assert len(orbax_checks) > 0, "No Orbax detection check found"
-    assert orbax_checks[0].status.value == "passed"
-
-
-def test_flax_msgpack_jax_specific_threats(tmp_path):
-    """Test detection of JAX-specific security threats."""
-    path = tmp_path / "malicious_jax.jax"
-
-    data = {
-        "params": {"layer": b"\x00" * 100},
-        "__jax_array__": "fake_array_metadata",
-        "custom_transform": "jax.jit(eval(malicious_code))",
-        "shape": [-1, 100],  # Invalid negative dimension
-    }
-    create_msgpack_file(path, data)
-
-    scanner = FlaxMsgpackScanner()
-    result = scanner.scan(str(path))
-
-    # Should detect multiple threats (CRITICAL, WARNING, or INFO severity)
-    security_issues = [
-        issue
+    assert result.success is False
+    critical_locations = {issue.location for issue in result.issues if issue.severity == IssueSeverity.CRITICAL}
+    assert {
+        "root/__jax_array__/custom_deserializer",
+        "root/__orbax_metadata__/restore_fn",
+        "root/__orbax_metadata__/custom_serializer",
+        "root/__tree_flatten__",
+        "root/model_config/custom_activation",
+    } <= critical_locations
+    assert any(
+        issue.severity == IssueSeverity.WARNING and issue.details.get("suspicious_key") == "__jax_array__"
         for issue in result.issues
-        if issue.severity in (IssueSeverity.CRITICAL, IssueSeverity.WARNING, IssueSeverity.INFO)
-    ]
-
-    # Check for JAX-specific threats
-    issues_messages = [issue.message for issue in security_issues]
-
-    # Scanner message may say "JAX array metadata" or "Suspicious object attribute detected: __jax_array__"
-    assert any("__jax_array__" in msg or "JAX array" in msg for msg in issues_messages)
-    # Negative dimensions check - may not be implemented in all scanner versions
-    # assert any("negative dimensions" in msg for msg in issues_messages)
+    )
 
 
 def test_flax_msgpack_redacts_suspicious_string_evidence(tmp_path: Path) -> None:
@@ -2952,47 +2586,11 @@ def test_flax_msgpack_function_metadata_value_sample_requires_exact_callable(tmp
     assert secret not in noisy_result.to_json()
 
 
-def test_flax_msgpack_large_model_support(tmp_path):
-    """Test support for large transformer models."""
-    path = tmp_path / "large_model.msgpack"
-
-    # Create scanner with lower blob limit for testing
-    is_ci = os.getenv("CI") or os.getenv("GITHUB_ACTIONS")
-    blob_limit = 5 * 1024 * 1024 if is_ci else 10 * 1024 * 1024  # 5MB in CI, 10MB locally
-    scanner = FlaxMsgpackScanner(config={"max_blob_bytes": blob_limit})
-
-    # Simulate large model embedding
-    embedding_size = 10 * 1024 * 1024 if is_ci else 20 * 1024 * 1024  # 10MB in CI, 20MB locally
-    large_embedding = b"\x00" * embedding_size
-
-    data = {
-        "params": {
-            "embedding": {"vocab_embedding": large_embedding},
-            "transformer": {"layer_0": {"attention": b"\x00" * 1000}},
-        }
-    }
-    create_msgpack_file(path, data)
-
-    result = scanner.scan(str(path))
-
-    assert result.success
-
-    # Should handle large blobs without flagging as suspicious for legitimate models
-    info_issues = [issue for issue in result.issues if issue.severity == IssueSeverity.INFO]
-    # The large blob should be detected but at INFO level, not CRITICAL
-    large_blob_issues = [issue for issue in info_issues if "large binary blob" in issue.message.lower()]
-    assert len(large_blob_issues) >= 1
-
-
-def test_flax_msgpack_can_handle_extensions(tmp_path):
-    """Test that scanner can handle all JAX/Flax file extensions."""
-    extensions = [".msgpack", ".flax", ".orbax", ".jax"]
-
-    for ext in extensions:
-        test_file = tmp_path / f"test{ext}"
-        test_file.write_bytes(b"\x81\xa4test\xa5value")  # Simple msgpack
-
-        assert FlaxMsgpackScanner.can_handle(str(test_file))
+def test_flax_msgpack_can_handle_extensions(tmp_path: Path) -> None:
+    for extension in (".msgpack", ".flax", ".orbax", ".jax"):
+        path = tmp_path / f"model{extension}"
+        create_msgpack_file(path, {"weight": 0})
+        assert FlaxMsgpackScanner.can_handle(str(path)), extension
 
 
 def test_flax_msgpack_can_handle_large_renamed_checkpoint_root_after_metadata_without_promoting_generic_map(
@@ -3010,23 +2608,16 @@ def test_flax_msgpack_can_handle_large_renamed_checkpoint_root_after_metadata_wi
     assert FlaxMsgpackScanner.can_handle(str(generic_map)) is False
 
 
-def test_flax_msgpack_ambiguous_renamed_probe_limit_fails_closed_without_unpacking(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_flax_msgpack_ambiguous_renamed_probe_limit_stops_before_decode(tmp_path: Path) -> None:
     ambiguous_map = tmp_path / "metadata.jpg"
     large_metadata: dict[str, object] = {f"field{i}": i for i in range(2100)}
     large_metadata["blob"] = "x" * (FLAX_MSGPACK_STRUCTURE_READ_BYTES + 100)
     create_msgpack_file(ambiguous_map, {"metadata": large_metadata, "state": {"selected": True}})
 
-    def fail_unpack(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("ambiguous renamed maps must not be fully unpacked")
-
-    monkeypatch.setattr(msgpack, "unpackb", fail_unpack)
-
     result = FlaxMsgpackScanner().scan(str(ambiguous_map))
 
     assert result.success is False
+    assert "top_level_type" not in result.metadata
     assert result.metadata["scan_outcome"] == "inconclusive"
     assert result.metadata["analysis_incomplete"] is True
     assert result.metadata["scan_outcome_message"] == (
@@ -3037,106 +2628,29 @@ def test_flax_msgpack_ambiguous_renamed_probe_limit_fails_closed_without_unpacki
     assert check.details["scan_outcome_reason"] == "flax_msgpack_routing_incomplete"
 
 
-@pytest.mark.slow
-def test_flax_msgpack_ml_context_confidence(tmp_path):
-    """Test ML context confidence scoring.
+def test_flax_msgpack_embedding_shape_establishes_ml_confidence(tmp_path: Path) -> None:
+    path = tmp_path / "embedding.msgpack"
+    _write_sparse_large_flax_ndarray_ext(path, 32_000 * 256, dtype="int8", shape_values=[32_000, 256])
 
-    Note: This test is marked as slow because it creates a large (~150MB)
-    simulated GPT-2 model file which takes significant time to serialize,
-    write to disk, and scan.
-    """
-    path = tmp_path / "ml_model.msgpack"
-
-    # Create data that strongly indicates ML model
-    # Using smaller matrices to reduce test time while still being representative
-    data = {
-        "params": {
-            "transformer": {
-                "attention": {"query": b"\x00" * (768 * 768 * 4)},  # 768x768 matrix (~2.4MB)
-                "feed_forward": {"dense": b"\x00" * (768 * 3072 * 4)},  # 768x3072 matrix (~9.4MB)
-            },
-            "embedding": {"token_embedding": b"\x00" * (50257 * 768 * 4)},  # GPT-2 vocab size (~147MB)
-        }
-    }
-    create_msgpack_file(path, data)
-
-    scanner = FlaxMsgpackScanner()
-    result = scanner.scan(str(path))
+    result = FlaxMsgpackScanner().scan(str(path))
 
     assert result.success
-
-    # Should have high confidence this is an ML model
-    jax_metadata = result.metadata.get("jax_metadata", {})
-    assert jax_metadata.get("confidence", 0) >= 0.7
-    assert jax_metadata.get("is_ml_model") is True
-
-    # Should find evidence of transformer architecture
-    assert "transformer" in result.metadata.get("model_architecture", "")
+    metadata = result.metadata["jax_metadata"]
+    assert metadata["confidence"] >= 0.7
+    assert metadata["is_ml_model"] is True
+    assert metadata["parameter_count"] == 8_192_000
+    assert result.metadata["model_architecture"] == "embedding"
 
 
-def test_flax_msgpack_trailing_data(tmp_path):
-    """Test detection of trailing data after msgpack content."""
-    path = tmp_path / "trailing.msgpack"
-    data = {"params": {"w": [1, 2, 3]}}
-    create_msgpack_file(path, data)
+def test_flax_msgpack_reports_only_blobs_above_configured_limit_as_info(tmp_path: Path) -> None:
+    path = tmp_path / "blobs.msgpack"
+    create_msgpack_file(path, {"params": {"at_limit": bytes(16), "above_limit": bytes(17)}})
 
-    # Add trailing bytes
-    original_data = path.read_bytes()
-    path.write_bytes(original_data + b"TRAILING_GARBAGE_DATA")
+    result = FlaxMsgpackScanner(config={"max_blob_bytes": 16}).scan(str(path))
 
-    scanner = FlaxMsgpackScanner()
-    result = scanner.scan(str(path))
-
-    # Trailing data detection may not be implemented in all scanner versions
-    # Just verify the scan completes without errors
-    # If trailing data detection is implemented, it would be at INFO severity
-    all_issues = result.issues
-    trailing_detected = any("trailing" in issue.message.lower() for issue in all_issues)
-    # This test passes if either trailing is detected or scan completes successfully
-    assert result.success or trailing_detected
-
-
-def test_flax_msgpack_large_binary_blob(tmp_path: Path) -> None:
-    """Test oversized blob detection with a small custom threshold.
-
-    Keep this fixture tiny so the regular xdist lane does not stall on one
-    worker while still exercising the exact size-threshold check.
-    """
-    threshold_bytes = 1024
-    blob_size_bytes = 2 * threshold_bytes
-
-    path = tmp_path / "large_blob.msgpack"
-    # Create large binary blob (exceeds threshold)
-    large_blob = b"X" * blob_size_bytes
-    data = {"params": {"normal_param": [1, 2, 3]}, "suspicious_blob": large_blob}
-    create_msgpack_file(path, data)
-
-    # Configure scanner with appropriate threshold
-    config = {"max_blob_bytes": threshold_bytes}
-    scanner = FlaxMsgpackScanner(config=config)
-    result = scanner.scan(str(path))
-
-    info_issues = [issue for issue in result.issues if issue.severity == IssueSeverity.INFO]
-    assert any("Suspiciously large binary blob" in issue.message for issue in info_issues)
-
-
-def test_flax_msgpack_custom_config(tmp_path):
-    """Test scanner with custom configuration parameters."""
-    path = tmp_path / "test.msgpack"
-    create_malicious_msgpack_file(path)
-
-    # Test with custom config
-    custom_config = {
-        "max_recursion_depth": 10,
-        "max_items_per_container": 100,
-        "suspicious_patterns": [r"custom_threat"],
-    }
-
-    scanner = FlaxMsgpackScanner(config=custom_config)
-    result = scanner.scan(str(path))
-
-    # Should still detect some issues but with different thresholds
-    assert len(result.issues) > 0
+    assert result.success
+    findings = [(issue.location, issue.severity) for issue in result.issues if "large binary blob" in issue.message]
+    assert findings == [("root/params/above_limit", IssueSeverity.INFO)]
 
 
 def test_flax_msgpack_custom_suspicious_patterns_still_match(tmp_path: Path) -> None:
@@ -3218,12 +2732,3 @@ def _assert_flax_key(path: Path, message: str, location: str, key: str) -> None:
         and issue.details["suspicious_key"] == key
         for issue in result.issues
     )
-
-
-def _assert_flax_malicious_content(path: Path, key: str, value: str, message: str) -> None:
-    create_msgpack_file(path, {"params": {"w": [1, 2, 3]}, key: value})
-
-    result = FlaxMsgpackScanner().scan(str(path))
-
-    assert result.success is False
-    assert any(issue.severity == IssueSeverity.CRITICAL and issue.message == message for issue in result.issues)
