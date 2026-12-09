@@ -93,7 +93,7 @@ def test_sigint_stops_cli_directory_scan_after_first_file(tmp_path: Path, monkey
         return result
 
     monkeypatch.setattr(core, "scan_file", interrupt_after_file)
-    result = CliRunner().invoke(cli, ["scan", "--no-cache", str(tmp_path)], catch_exceptions=False)
+    result = CliRunner().invoke(cli, ["scan", "--format", "text", "--no-cache", str(tmp_path)], catch_exceptions=False)
 
     assert result.exit_code == 2, result.output
     assert "Files: 1" in result.stdout
