@@ -1,81 +1,23 @@
 import os
 import stat
-from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from unittest.mock import Mock, patch
 
 import pytest
 import requests
 import yaml
+from click.testing import CliRunner
 
 from modelaudit.auth import client as auth_client_module
 from modelaudit.auth import config as auth_config
+from modelaudit.cli import cli
 
 
 @pytest.fixture(autouse=True)
 def clear_api_host_trust_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("MODELAUDIT_API_ALLOWED_HOSTS", "MODELAUDIT_API_HOST", "API_HOST"):
         monkeypatch.delenv(name, raising=False)
-
-
-class _FakeResponse:
-    ok = True
-    status_code = 200
-    reason = "OK"
-
-    def json(self) -> dict[str, Any]:
-        return {
-            "user": {"email": "user@example.com"},
-            "organization": {"id": "org-1"},
-            "app": {"url": "https://www.promptfoo.app"},
-        }
-
-
-class _FakeCloudConfig:
-    def __init__(self, api_host: str = "https://api.promptfoo.app", api_key: str | None = None):
-        self.api_host = api_host
-        self.api_key = api_key
-        self.app_url = ""
-
-    def get_api_host(self) -> str:
-        return self.api_host
-
-    def set_api_host(self, api_host: str) -> None:
-        self.api_host = api_host
-
-    def get_api_key(self) -> str | None:
-        return self.api_key
-
-    def set_api_key(self, api_key: str) -> None:
-        self.api_key = api_key
-
-    def set_credentials(self, api_host: str, api_key: str, app_url: str) -> None:
-        self.api_host = api_host
-        self.api_key = api_key
-        self.app_url = app_url
-
-    def set_app_url(self, app_url: str) -> None:
-        self.app_url = app_url
-
-
-@pytest.fixture(params=[False, True], ids=["allowlist", "environment"])
-def auth_host_case(
-    request: pytest.FixtureRequest,
-    monkeypatch: pytest.MonkeyPatch,
-) -> tuple[_FakeCloudConfig, str, str | None]:
-    use_environment = request.param
-    fake_config = _FakeCloudConfig(
-        api_host="https://old.promptfoo.app" if use_environment else "https://api.promptfoo.app"
-    )
-    monkeypatch.setenv(
-        "MODELAUDIT_API_HOST" if use_environment else "MODELAUDIT_API_ALLOWED_HOSTS",
-        "https://enterprise.example:8443" if use_environment else "enterprise.example",
-    )
-    monkeypatch.setattr(auth_client_module, "cloud_config", fake_config)
-    token = "enterprise-token" if use_environment else "secret-token"
-    api_host = None if use_environment else "https://ENTERPRISE.EXAMPLE:8443/"
-    return fake_config, token, api_host
 
 
 def _patch_config_paths(
@@ -228,137 +170,6 @@ def test_write_global_config_uses_private_file_permissions(
 
     if os.name != "nt":
         assert stat.S_IMODE(config_file.stat().st_mode) == 0o600
-
-
-def test_write_global_config_partial_preserves_account_siblings(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config_dir = tmp_path / "config"
-    fallback_dir = tmp_path / "home" / ".promptfoo"
-    _patch_config_paths(auth_config, monkeypatch, config_dir, fallback_dir)
-
-    auth_config.write_global_config(
-        auth_config.GlobalConfig(
-            {
-                "id": "fixed-id",
-                "account": {
-                    "email": "old@example.com",
-                    "name": "Keep Me",
-                    "organization": "promptfoo",
-                },
-                "cloud": {"apiKey": "secret"},
-            }
-        )
-    )
-
-    auth_config.write_global_config_partial({"account": {"email": "new@example.com"}})
-
-    written = yaml.safe_load((config_dir / "promptfoo.yaml").read_text())
-
-    assert written["account"] == {
-        "email": "new@example.com",
-        "name": "Keep Me",
-        "organization": "promptfoo",
-    }
-    assert written["cloud"] == {"apiKey": "secret"}
-
-
-def test_write_global_config_partial_deep_merges_cloud_section(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config_dir = tmp_path / "config"
-    fallback_dir = tmp_path / "home" / ".promptfoo"
-    _patch_config_paths(auth_config, monkeypatch, config_dir, fallback_dir)
-
-    auth_config.write_global_config(
-        auth_config.GlobalConfig(
-            {
-                "id": "fixed-id",
-                "account": {"email": "user@example.com"},
-                "cloud": {
-                    "apiHost": "https://old-api.example",
-                    "apiKey": "old-token",
-                    "featureFlags": {"beta": True, "region": "eu"},
-                    "customField": "keep-me",
-                },
-            }
-        )
-    )
-
-    auth_config.write_global_config_partial(
-        {
-            "cloud": {
-                "apiHost": "https://new-api.example",
-                "featureFlags": {"region": "us"},
-            }
-        }
-    )
-
-    written = yaml.safe_load((config_dir / "promptfoo.yaml").read_text())
-
-    assert written["cloud"] == {
-        "apiHost": "https://new-api.example",
-        "apiKey": "old-token",
-        "featureFlags": {"beta": True, "region": "us"},
-        "customField": "keep-me",
-    }
-    assert written["account"] == {"email": "user@example.com"}
-
-
-def test_write_global_config_partial_preserves_nested_none_and_siblings(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config_dir = tmp_path / "config"
-    fallback_dir = tmp_path / "home" / ".promptfoo"
-    _patch_config_paths(auth_config, monkeypatch, config_dir, fallback_dir)
-    auth_config.write_global_config(
-        auth_config.GlobalConfig(
-            {
-                "id": "fixed-id",
-                "account": {"email": "old@example.com", "name": "Keep Me", "organization": "promptfoo"},
-                "cloud": {"apiKey": "secret"},
-            }
-        )
-    )
-
-    auth_config.write_global_config_partial({"account": {"name": None}})
-
-    written = yaml.safe_load((config_dir / "promptfoo.yaml").read_text())
-    assert written["account"] == {"email": "old@example.com", "name": None, "organization": "promptfoo"}
-    assert written["cloud"] == {"apiKey": "secret"}
-
-
-def test_cloud_config_delete_clears_cloud_section_without_touching_account(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config_dir = tmp_path / "config"
-    fallback_dir = tmp_path / "home" / ".promptfoo"
-    _patch_config_paths(auth_config, monkeypatch, config_dir, fallback_dir)
-
-    auth_config.write_global_config(
-        auth_config.GlobalConfig(
-            {
-                "id": "fixed-id",
-                "account": {"email": "user@example.com", "name": "Keep Me"},
-                "cloud": {
-                    "apiHost": "https://api.promptfoo.app",
-                    "apiKey": "secret-token",
-                    "customField": "remove-me",
-                },
-            }
-        )
-    )
-
-    auth_config.CloudConfig().delete()
-
-    written = yaml.safe_load((config_dir / "promptfoo.yaml").read_text())
-
-    assert written["account"] == {"email": "user@example.com", "name": "Keep Me"}
-    assert written["cloud"] == {}
 
 
 @pytest.mark.parametrize(
@@ -566,287 +377,243 @@ def test_cloud_config_set_api_host_accepts_allowlisted_enterprise_https_hosts(
     assert cloud_config.get_api_host() == "https://enterprise.example:8443"
 
 
-@pytest.mark.parametrize("credentials", [False, True], ids=["api-host", "credentials"])
-@pytest.mark.parametrize("failure", ["raised", "silent"])
-def test_cloud_config_rolls_back_failed_update(
-    monkeypatch: pytest.MonkeyPatch,
-    credentials: bool,
-    failure: str,
-) -> None:
-    cloud_config = auth_config.CloudConfig.__new__(auth_config.CloudConfig)
-    old_config = {
-        "appUrl": "https://old-app.example",
-        "apiHost": "https://old-api.example",
-        "apiKey": "old-token",
-    }
-    cloud_config.config = dict(old_config)
-
-    def fail_save() -> None:
-        raise OSError("disk full")
-
-    def fail_write(_partial: dict[str, Any]) -> None:
-        fail_save()
-
-    def silently_restore_old_config() -> None:
-        cloud_config.config = dict(old_config)
-
-    if credentials and failure == "raised":
-        monkeypatch.setattr(auth_config, "write_global_config_partial", fail_write)
-    else:
-        monkeypatch.setattr(
-            cloud_config, "_save_config", fail_save if failure == "raised" else silently_restore_old_config
-        )
-
-    if failure == "raised":
-        expected_message = "disk full"
-    elif credentials:
-        expected_message = "Unable to persist cloud authentication credentials"
-    else:
-        expected_message = "Unable to persist cloud API host"
-
-    with pytest.raises(OSError, match=expected_message):
-        if credentials:
-            cloud_config.set_credentials("https://new-api.promptfoo.app", "new-token", "https://new-app.example")
-        else:
-            cloud_config.set_api_host("https://new-api.promptfoo.app")
-
-    assert cloud_config.config == old_config
-
-
-def test_validate_and_set_api_token_rejects_http_host_before_request(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def fail_fetch(_url: str, **_kwargs: Any) -> _FakeResponse:
-        raise AssertionError("fetch_with_proxy must not be called for untrusted API hosts")
-
-    monkeypatch.setattr(auth_client_module, "fetch_with_proxy", fail_fetch)
-
-    with pytest.raises(ValueError, match="must use HTTPS"):
-        auth_client_module.AuthClient().validate_and_set_api_token("secret-token", "http://api.promptfoo.app")
-
-
-def test_validate_and_set_api_token_rejects_attacker_https_host_before_request(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def fail_fetch(_url: str, **_kwargs: Any) -> _FakeResponse:
-        raise AssertionError("fetch_with_proxy must not be called for untrusted API hosts")
-
-    monkeypatch.setattr(auth_client_module, "fetch_with_proxy", fail_fetch)
-
-    with pytest.raises(ValueError, match="trusted Promptfoo API host"):
-        auth_client_module.AuthClient().validate_and_set_api_token("secret-token", "https://attacker.example")
-
-
-@pytest.mark.parametrize(
-    ("api_host", "expected_message"),
-    [
-        ("http://api.promptfoo.app", "API host for bearer-token authentication must use HTTPS"),
-        (
-            "https://attacker.example",
-            "API host for bearer-token authentication must be a trusted Promptfoo API host",
-        ),
-    ],
-)
-def test_auth_login_rejects_untrusted_host_before_request(
-    monkeypatch: pytest.MonkeyPatch,
-    api_host: str,
-    expected_message: str,
-) -> None:
-    from click.testing import CliRunner
-
-    from modelaudit.cli import cli
-
-    def fail_fetch(_url: str, **_kwargs: Any) -> _FakeResponse:
-        raise AssertionError("fetch_with_proxy must not be called for untrusted API hosts")
-
-    monkeypatch.setattr(auth_client_module, "fetch_with_proxy", fail_fetch)
-
-    result = CliRunner().invoke(
-        cli,
-        ["auth", "login", "--api-key", "secret-token", "--host", api_host],
-    )
-
-    assert result.exit_code == 1
-    assert f"Authentication failed: {expected_message}" in result.output
-
-
-def test_auth_login_uses_selected_enterprise_https_host(
-    monkeypatch: pytest.MonkeyPatch,
-    auth_host_case: tuple[_FakeCloudConfig, str, str | None],
-) -> None:
-    from click.testing import CliRunner
-
-    from modelaudit.cli import cli
-
-    fake_config, token, api_host = auth_host_case
-    requested_urls: list[str] = []
-    monkeypatch.setattr(auth_client_module, "fetch_with_proxy", _recording_fetch(requested_urls))
-    monkeypatch.setattr("modelaudit.cli.get_user_email", lambda: None)
-    monkeypatch.setattr("modelaudit.cli.set_user_email", lambda _email: None)
-
-    args = ["auth", "login", "--api-key", token]
-    if api_host is not None:
-        args.extend(["--host", api_host])
-    result = CliRunner().invoke(cli, args)
-
-    assert result.exit_code == 0, result.output
-    assert "Successfully logged in" in result.output
-    assert requested_urls == ["https://enterprise.example:8443/api/v1/users/me"]
-    assert fake_config.api_host == "https://enterprise.example:8443"
-
-
 def test_auth_login_help_documents_custom_host_trust_configuration() -> None:
-    from click.testing import CliRunner
-
-    from modelaudit.cli import cli
-
     result = CliRunner().invoke(cli, ["auth", "login", "--help"])
 
     assert result.exit_code == 0, result.output
     assert "MODELAUDIT_API_ALLOWED_HOSTS" in result.output
     assert "MODELAUDIT_API_HOST" in result.output
-    assert "API_HOST" in result.output
+    assert " API_HOST" in " ".join(result.stdout.split())
 
 
-def test_validate_and_set_api_token_uses_selected_host_and_stores_normalized_credentials(
-    monkeypatch: pytest.MonkeyPatch,
-    auth_host_case: tuple[_FakeCloudConfig, str, str | None],
+def _reopen_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Load the persisted credentials as a new CLI process would."""
+    for cloud in (auth_config.cloud_config, auth_config.config.cloud_config):
+        monkeypatch.setattr(cloud, "config", auth_config.CloudConfig().config)
+
+
+@pytest.fixture
+def previous_login(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    root = tmp_path.resolve()
+    primary = root / "config"
+    _patch_config_paths(auth_config, monkeypatch, primary, root / "fallback")
+    monkeypatch.setattr(Path, "home", lambda: root)
+    monkeypatch.setenv("PROMPTFOO_DISABLE_TELEMETRY", "1")
+    monkeypatch.setenv("NETRC", str(root / ".netrc"))
+    saved = {
+        "account": {"email": "old@example.org", "name": "Keep Me", "organization": "promptfoo"},
+        "cloud": {"apiKey": "old-key", "apiHost": "https://old.promptfoo.app", "appUrl": "https://old.example"},
+    }
+    auth_config.write_global_config(auth_config.GlobalConfig(saved))
+    _reopen_config(monkeypatch)
+    return primary / "promptfoo.yaml"
+
+
+@pytest.fixture
+def send(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    response = requests.Response()
+    response.status_code = 200
+    response._content = (
+        b'{"user":{"email":"new@example.org"},"organization":{"name":"Test Org"},"app":{"url":"https://app.example"}}'
+    )
+    adapter = Mock(return_value=response)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", adapter)
+    return adapter
+
+
+def test_partial_cloud_update_keeps_nested_siblings_and_account(previous_login: Path) -> None:
+    before = yaml.safe_load(previous_login.read_text())
+    auth_config.write_global_config_partial(
+        {"cloud": {"featureFlags": {"beta": True, "region": "eu"}, "customField": "keep-me"}}
+    )
+    auth_config.write_global_config_partial(
+        {"cloud": {"featureFlags": {"region": "us"}, "apiHost": "https://new.example"}}
+    )
+
+    saved = yaml.safe_load(previous_login.read_text())
+    assert saved["cloud"] == {
+        **before["cloud"],
+        "apiHost": "https://new.example",
+        "featureFlags": {"beta": True, "region": "us"},
+        "customField": "keep-me",
+    }
+    assert saved["account"] == before["account"]
+
+
+def test_nested_null_preserves_other_account_fields_and_cloud(previous_login: Path) -> None:
+    before = yaml.safe_load(previous_login.read_text())
+    auth_config.write_global_config_partial({"account": {"name": None}})
+    saved = yaml.safe_load(previous_login.read_text())
+    assert saved["account"] == {**before["account"], "name": None}
+    assert saved["cloud"] == before["cloud"]
+
+
+def test_delete_clears_entire_cloud_section_without_changing_account(previous_login: Path) -> None:
+    before = yaml.safe_load(previous_login.read_text())
+    auth_config.write_global_config_partial({"cloud": {"customField": "remove-me"}})
+    auth_config.cloud_config.delete()
+    saved = yaml.safe_load(previous_login.read_text())
+    assert saved["cloud"] == {}
+    assert saved["account"] == before["account"]
+
+
+def test_logout_clears_saved_bearer_and_email(
+    previous_login: Path, send: Mock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fake_config, token, api_host = auth_host_case
-    requested_urls: list[str] = []
-    requested_kwargs: list[dict[str, Any]] = []
-    monkeypatch.setattr(auth_client_module, "fetch_with_proxy", _recording_fetch(requested_urls, requested_kwargs))
+    runner = CliRunner()
+    logout = runner.invoke(cli, ["auth", "logout"])
+    assert logout.exit_code == 0, logout.output
+    saved = yaml.safe_load(previous_login.read_text())
+    assert saved["cloud"] == {}
+    assert saved["account"] == {"email": "", "name": "Keep Me", "organization": "promptfoo"}
 
-    if api_host is None:
-        result = auth_client_module.AuthClient().validate_and_set_api_token(token)
+    _reopen_config(monkeypatch)
+    profile = runner.invoke(cli, ["auth", "whoami"])
+    assert profile.exit_code == 0
+    assert "Not logged in" in profile.stdout
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("host", "message"),
+    [
+        ("http://api.promptfoo.app", "must use HTTPS"),
+        ("https://attacker.example", "must be a trusted Promptfoo API host"),
+    ],
+)
+def test_login_and_profile_reject_untrusted_host_before_sending(
+    host: str, message: str, previous_login: Path, send: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = previous_login.read_bytes()
+    with pytest.raises(ValueError, match=message):
+        auth_client_module.auth_client.validate_and_set_api_token("new-key", host)
+    login = CliRunner().invoke(cli, ["auth", "login", "--host", host, "--api-key", "new-key"])
+    assert login.exit_code == 1
+    assert f"Authentication failed: API host for bearer-token authentication {message}" in login.stderr
+    assert previous_login.read_bytes() == before
+
+    auth_config.write_global_config_partial({"cloud": {"apiHost": host}})
+    _reopen_config(monkeypatch)
+    with pytest.raises(ValueError, match=message):
+        auth_client_module.auth_client.get_user_info()
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("from_environment", [False, True], ids=["allowlist", "environment"])
+def test_enterprise_login_and_profile_use_selected_host_and_bearer(
+    from_environment: bool, previous_login: Path, send: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = "https://enterprise.example:8443"
+    if from_environment:
+        auth_config.set_user_email("")
+        monkeypatch.setenv("MODELAUDIT_API_HOST", host)
+        options = []
     else:
-        result = auth_client_module.AuthClient().validate_and_set_api_token(token, api_host)
+        monkeypatch.setenv("MODELAUDIT_API_ALLOWED_HOSTS", "enterprise.example")
+        options = ["--host", "https://ENTERPRISE.EXAMPLE:8443/"]
 
-    assert result["user"].email == "user@example.com"
-    assert requested_urls == ["https://enterprise.example:8443/api/v1/users/me"]
-    assert requested_kwargs[0]["allow_redirects"] is False
-    assert fake_config.api_host == "https://enterprise.example:8443"
-    assert fake_config.api_key == token
+    runner = CliRunner()
+    login = runner.invoke(cli, ["auth", "login", "--api-key", "new-key", *options])
+    assert login.exit_code == 0, login.output
+    assert "Successfully logged in" in login.stdout
+    assert ("Updating local email" in login.stdout) is not from_environment
+    saved = yaml.safe_load(previous_login.read_text())
+    assert saved["cloud"] == {"apiHost": host, "apiKey": "new-key", "appUrl": "https://app.example"}
+    assert saved["account"] == {"email": "new@example.org", "name": "Keep Me", "organization": "promptfoo"}
+
+    _reopen_config(monkeypatch)
+    profile = runner.invoke(cli, ["auth", "whoami"])
+    assert profile.exit_code == 0, profile.output
+    assert "new@example.org" in profile.stdout
+    assert "Test Org" in profile.stdout
+    assert "https://app.example" in profile.stdout
+    assert "new-key" not in login.output + profile.output
+    assert send.call_count == 2
+    for call in send.call_args_list:
+        request = call.args[0]
+        assert request.url == f"{host}/api/v1/users/me"
+        assert request.headers["Authorization"] == "Bearer new-key"
 
 
-def test_validate_and_set_api_token_does_not_change_credentials_when_atomic_persistence_fails(
-    monkeypatch: pytest.MonkeyPatch,
+def test_auth_client_prefers_environment_host_over_saved_host(
+    previous_login: Path, send: Mock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class FailingCredentialsConfig(_FakeCloudConfig):
-        def set_credentials(self, api_host: str, api_key: str, app_url: str) -> None:
-            raise OSError(f"cannot persist {api_host}, {api_key}, {app_url}")
+    host = "https://enterprise.example:8443"
+    monkeypatch.setenv("MODELAUDIT_API_HOST", host)
+    client = auth_client_module.AuthClient()
 
-    fake_config = FailingCredentialsConfig(api_host="https://old.example", api_key="old-token")
-    monkeypatch.setattr(auth_client_module, "cloud_config", fake_config)
-    monkeypatch.setattr(auth_client_module, "fetch_with_proxy", lambda _url, **_kwargs: _FakeResponse())
-
-    with pytest.raises(OSError, match="cannot persist"):
-        auth_client_module.AuthClient().validate_and_set_api_token(
-            "new-token",
-            "https://safe.promptfoo.app",
-        )
-
-    assert fake_config.api_host == "https://old.example"
-    assert fake_config.api_key == "old-token"
+    client.get_user_info()
+    result = client.validate_and_set_api_token("new-key")
+    assert result["user"].email == "new@example.org"
+    assert yaml.safe_load(previous_login.read_text())["cloud"]["apiHost"] == host
+    requests_sent = [call.args[0] for call in send.call_args_list]
+    assert [request.url for request in requests_sent] == [f"{host}/api/v1/users/me"] * 2
+    assert [request.headers["Authorization"] for request in requests_sent] == ["Bearer old-key", "Bearer new-key"]
 
 
-def test_cloud_config_set_credentials_uses_one_cloud_write(monkeypatch: pytest.MonkeyPatch) -> None:
-    cloud_config = auth_config.CloudConfig.__new__(auth_config.CloudConfig)
-    cloud_config.config = {
-        "appUrl": "https://old-app.example",
-        "apiHost": "https://old-api.example",
-        "apiKey": "old-token",
-    }
-    writes: list[dict[str, Any]] = []
-
-    monkeypatch.setattr(auth_config, "write_global_config_partial", lambda partial: writes.append(partial))
-    monkeypatch.setattr(cloud_config, "_reload", lambda: None)
-
-    cloud_config.set_credentials("https://NEW-API.PROMPTFOO.APP:443/", "new-token", "https://new-app.example")
-
-    expected_cloud_config = {
-        "appUrl": "https://new-app.example",
+def test_cloud_config_set_credentials_uses_one_cloud_write(previous_login: Path) -> None:
+    with patch.object(auth_config, "_write_yaml_atomic", wraps=auth_config._write_yaml_atomic) as write:
+        auth_config.cloud_config.set_credentials("https://NEW-API.PROMPTFOO.APP:443/", "new-key", "https://app.example")
+    write.assert_called_once()
+    saved = yaml.safe_load(previous_login.read_text())
+    assert saved["cloud"] == {
         "apiHost": "https://new-api.promptfoo.app",
-        "apiKey": "new-token",
+        "apiKey": "new-key",
+        "appUrl": "https://app.example",
     }
-    assert cloud_config.config == expected_cloud_config
-    assert writes == [{"cloud": expected_cloud_config}]
+    assert saved["account"]["email"] == "old@example.org"
 
 
-def test_validate_and_set_api_token_rejects_redirect_response_without_persisting_token(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("credentials", [False, True], ids=["api-host", "credentials"])
+@pytest.mark.parametrize("failure", ["write_global_config_partial", "os.replace"], ids=["raised", "silent"])
+def test_failed_atomic_update_preserves_live_and_persisted_credentials(
+    credentials: bool,
+    failure: str,
+    previous_login: Path,
+    send: Mock,
 ) -> None:
-    class RedirectResponse(_FakeResponse):
-        status_code = 302
-        reason = "Found"
+    before = previous_login.read_bytes()
+    change = "authentication credentials" if credentials else "API host"
+    message = "disk full" if failure == "write_global_config_partial" else f"Unable to persist cloud {change}"
+    with (
+        patch(f"modelaudit.auth.config.{failure}", side_effect=OSError("disk full")),
+        pytest.raises(OSError, match=message),
+    ):
+        if credentials:
+            auth_client_module.auth_client.validate_and_set_api_token("new-key", "https://api.promptfoo.app")
+        else:
+            auth_config.cloud_config.set_api_host("https://api.promptfoo.app")
 
-    fake_config = _FakeCloudConfig(api_host="https://old.example", api_key="old-token")
-    monkeypatch.setattr(auth_client_module, "cloud_config", fake_config)
-    monkeypatch.setattr(auth_client_module, "fetch_with_proxy", lambda _url, **_kwargs: RedirectResponse())
-
-    with pytest.raises(Exception, match="Failed to validate API token: Found"):
-        auth_client_module.AuthClient().validate_and_set_api_token(
-            "new-token",
-            "https://safe.promptfoo.app",
-        )
-
-    assert fake_config.api_host == "https://old.example"
-    assert fake_config.api_key == "old-token"
-
-
-def test_get_user_info_rejects_non_https_config_host_before_request(monkeypatch: pytest.MonkeyPatch) -> None:
-    _assert_untrusted_config_host_rejection(monkeypatch, "http://attacker.example", "must use HTTPS")
+    assert previous_login.read_bytes() == before
+    assert auth_config.cloud_config.config == yaml.safe_load(before)["cloud"]
+    assert send.call_count == int(credentials)
 
 
-def test_get_user_info_rejects_attacker_https_config_host_before_request(monkeypatch: pytest.MonkeyPatch) -> None:
-    _assert_untrusted_config_host_rejection(monkeypatch, "https://attacker.example", "trusted Promptfoo API host")
-
-
-def test_get_user_info_uses_selected_enterprise_https_host(
-    monkeypatch: pytest.MonkeyPatch,
-    auth_host_case: tuple[_FakeCloudConfig, str, str | None],
+@pytest.mark.parametrize(
+    ("command", "error"),
+    [(["login", "--api-key", "new-key"], "Failed to validate API token"), (["whoami"], "Failed to fetch user info")],
+)
+def test_redirect_refused_without_followup_or_credential_update(
+    command: list[str], error: str, previous_login: Path, send: Mock
 ) -> None:
-    fake_config, token, api_host = auth_host_case
-    fake_config.api_key = token
-    if api_host is not None:
-        fake_config.api_host = "https://enterprise.example:8443"
-        monkeypatch.setattr(auth_client_module.config, "cloud_config", fake_config)
-    requested_urls: list[str] = []
-    requested_kwargs: list[dict[str, Any]] = []
-    monkeypatch.setattr(auth_client_module, "get_user_email", lambda: "user@example.com")
-    monkeypatch.setattr(auth_client_module, "fetch_with_proxy", _recording_fetch(requested_urls, requested_kwargs))
+    before = previous_login.read_bytes()
+    redirect = requests.Response()
+    redirect.status_code = 302
+    redirect.reason = "Found"
+    redirect.headers["Location"] = "https://attacker.example"
+    redirect._content = b""
+    responses = iter([redirect, send.return_value])
 
-    auth_client_module.AuthClient().get_user_info()
+    def respond(request: requests.PreparedRequest, **_kwargs: object) -> requests.Response:
+        response: requests.Response = next(responses)
+        response.url = request.url or ""
+        response.request = request
+        return response
 
-    assert requested_urls == ["https://enterprise.example:8443/api/v1/users/me"]
-    assert requested_kwargs[0]["allow_redirects"] is False
-
-
-def _assert_untrusted_config_host_rejection(
-    monkeypatch: pytest.MonkeyPatch, case_host: str, case_error_match: str
-) -> None:
-    fake_config = _FakeCloudConfig(api_host=case_host, api_key="secret-token")
-
-    def fail_fetch(_url: str, **_kwargs: Any) -> _FakeResponse:
-        raise AssertionError("fetch_with_proxy must not be called for untrusted API hosts")
-
-    monkeypatch.setattr(auth_client_module, "cloud_config", fake_config)
-    monkeypatch.setattr(auth_client_module.config, "cloud_config", fake_config)
-    monkeypatch.setattr(auth_client_module, "get_user_email", lambda: "user@example.com")
-    monkeypatch.setattr(auth_client_module, "fetch_with_proxy", fail_fetch)
-
-    with pytest.raises(ValueError, match=case_error_match):
-        auth_client_module.AuthClient().get_user_info()
-
-
-def _recording_fetch(
-    requested_urls: list[str],
-    requested_kwargs: list[dict[str, Any]] | None = None,
-) -> Callable[..., _FakeResponse]:
-    def fake_fetch(url: str, **kwargs: Any) -> _FakeResponse:
-        requested_urls.append(url)
-        if requested_kwargs is not None:
-            requested_kwargs.append(kwargs)
-        return _FakeResponse()
-
-    return fake_fetch
+    send.side_effect = respond
+    result = CliRunner().invoke(cli, ["auth", *command])
+    send.assert_called_once()
+    assert result.exit_code == 1, result.output
+    assert f"{error}: Found" in result.stderr
+    assert previous_login.read_bytes() == before
+    assert auth_config.cloud_config.config == yaml.safe_load(before)["cloud"]

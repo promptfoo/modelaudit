@@ -3,14 +3,11 @@ import importlib
 import importlib.util
 import logging
 import os
-import pickle
 import sys
 import tempfile
-import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock, patch
 
 import pytest
 
@@ -153,6 +150,7 @@ def pytest_runtest_setup(item):
             "test_base_scanner.py",
             "test_core.py",
             "test_cli.py",
+            "test_cli_cache_dir.py",
             "test_cli_default_command.py",
             "test_interrupt_handling.py",  # CLI startup and scan interruption regressions
             "test_sarif_formatter.py",  # SARIF output and credential-redaction regressions
@@ -256,7 +254,6 @@ def pytest_runtest_setup(item):
             "test_committed_fixture_hygiene.py",  # committed fixture artifact inventory guardrails
             "test_nested_pickle_integration.py",  # nested pickle false-positive/true-positive integration tests
             "test_ml_context_false_positives.py",  # ML-context executable filtering regression tests
-            "test_cli_output.py",  # CliRunner JSON parsing helper regression tests
             "test_cache_cli.py",  # cache CLI command regression tests
             "test_cache_correctness.py",  # cache invalidation and persistence correctness tests
             "test_optimized_config.py",  # optimized cache config regression tests
@@ -347,56 +344,6 @@ def requires_symlinks():
     """Skip tests when symlink creation is not supported."""
     if not HAS_SYMLINKS:
         pytest.skip("Symlinks are not supported on this platform")
-
-
-@pytest.fixture
-def temp_model_dir(tmp_path):
-    """Create a temporary directory with various model files for testing."""
-    model_dir = tmp_path / "models"
-    model_dir.mkdir()
-
-    # Create a real pickle file
-    pickle_data = {"weights": [1, 2, 3], "bias": [0.1]}
-    with (model_dir / "model1.pkl").open("wb") as f:
-        pickle.dump(pickle_data, f)
-
-    # Create a real PyTorch ZIP file
-    zip_path = model_dir / "model2.pt"
-    with zipfile.ZipFile(zip_path, "w") as zipf:
-        zipf.writestr("version", "3")
-        # Add a real pickle inside
-        pickled_data = pickle.dumps({"model": "data"})
-        zipf.writestr("data.pkl", pickled_data)
-
-    # Create a TensorFlow SavedModel directory
-    tf_dir = model_dir / "tf_model"
-    tf_dir.mkdir()
-    (tf_dir / "saved_model.pb").write_bytes(b"tensorflow model content")
-
-    # Create a subdirectory with more models
-    sub_dir = model_dir / "subdir"
-    sub_dir.mkdir()
-    (sub_dir / "model3.h5").write_bytes(b"\x89HDF\r\n\x1a\nkeras model content")
-
-    return model_dir
-
-
-@pytest.fixture
-def mock_progress_callback() -> "ProgressCallbackRecorder":
-    """Return a mock progress callback object that records calls."""
-    return ProgressCallbackRecorder()
-
-
-class ProgressCallbackRecorder:
-    """Record progress callback calls for assertions in integration tests."""
-
-    def __init__(self) -> None:
-        self.messages: list[str] = []
-        self.percentages: list[float] = []
-
-    def __call__(self, message: str, percentage: float) -> None:
-        self.messages.append(message)
-        self.percentages.append(percentage)
 
 
 # Configure pytest to handle missing optional dependencies gracefully
@@ -537,46 +484,3 @@ def pytest_collection_modifyitems(config, items):
         destination.append(item)
     items[:] = selected
     config.hook.pytest_deselected(items=deselected)
-
-
-@pytest.fixture
-def mock_cli_scan_command():
-    """Mock the CLI scan command to avoid heavy dependency loading."""
-    # Mock the core scan function that the CLI actually uses
-    # Create complete mock data matching ModelAuditResultModel structure
-    import time
-
-    current_time = time.time()
-
-    mock_result_dict = {
-        "files_scanned": 1,
-        "bytes_scanned": 1024,
-        "duration": 0.1,
-        "issues": [],  # Use empty list to avoid Issue object complications
-        "checks": [],  # Required field
-        "assets": [],  # Required field
-        "has_errors": False,
-        "scanner_names": ["test_scanner"],  # Required field
-        "file_metadata": {},  # Required field
-        "start_time": current_time,  # Required field
-        "total_checks": 1,  # Required field
-        "passed_checks": 1,  # Required field
-        "failed_checks": 0,  # Required field
-        "success": True,
-    }
-
-    with patch("modelaudit.cli.scan_model_directory_or_file") as mock_scan:
-        # Create a mock ModelAuditResultModel that properly exposes attributes
-        mock_model = Mock()
-        mock_model.model_dump.return_value = mock_result_dict
-
-        # Ensure the mock exposes the attributes the CLI expects
-        mock_model.issues = mock_result_dict["issues"]
-        mock_model.files_scanned = mock_result_dict["files_scanned"]
-        mock_model.bytes_scanned = mock_result_dict["bytes_scanned"]
-        mock_model.has_errors = mock_result_dict["has_errors"]
-        mock_model.assets = mock_result_dict["assets"]
-        mock_model.file_metadata = mock_result_dict["file_metadata"]
-
-        mock_scan.return_value = mock_model
-        yield mock_scan
