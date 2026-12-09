@@ -1,135 +1,100 @@
 """Test interrupt handling functionality."""
 
-import builtins
-import runpy
 import signal
 import subprocess
 import sys
-import tempfile
-import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
+from click.testing import CliRunner
+
+from modelaudit.utils.helpers.interrupt_handler import (
+    check_interrupted,
+    interruptible_scan,
+    is_interrupted,
+    reset_interrupt,
+)
 
 
-def test_module_entrypoint_handles_interrupt_during_cli_import(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Startup Ctrl+C should not leak a raw import traceback."""
-    original_import = builtins.__import__
-
-    def interrupt_cli_import(
-        name: str,
-        globals: dict[str, object] | None = None,
-        locals: dict[str, object] | None = None,
-        fromlist: tuple[str, ...] = (),
-        level: int = 0,
-    ) -> object:
-        if name == "cli" and level == 1:
-            raise KeyboardInterrupt
-        return original_import(name, globals, locals, fromlist, level)
-
-    monkeypatch.setattr(builtins, "__import__", interrupt_cli_import)
-
-    with pytest.raises(SystemExit, match="2"):
-        runpy.run_module("modelaudit", run_name="__main__")
-
-    assert capsys.readouterr().err == "Scan interrupted by user\n"
+@pytest.fixture(autouse=True)
+def clear_pending_interrupt() -> Iterator[None]:
+    yield
+    reset_interrupt()
 
 
-def test_package_init_defers_scanner_result_imports() -> None:
-    """Package discovery must stay lightweight until the startup guard runs."""
+@pytest.mark.parametrize("interrupt", ["sigint", "keyboard-interrupt"])
+def test_module_entrypoint_handles_interrupt_during_startup_imports(interrupt: str) -> None:
+    script = """
+import runpy, signal, sys
+
+class InterruptOnStartupImport:
+    def find_spec(self, name, *args):
+        # An eager scanner_results import during package discovery can precede the startup guard.
+        if name in ("modelaudit.cli", "modelaudit.scanner_results"):
+            if sys.argv[1] == "keyboard-interrupt":
+                raise KeyboardInterrupt
+            signal.raise_signal(signal.SIGINT)
+
+sys.meta_path.insert(0, InterruptOnStartupImport())
+runpy.run_module("modelaudit", run_name="__main__")
+"""
     result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import modelaudit, sys; assert 'modelaudit.scanner_results' not in sys.modules",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+        [sys.executable, "-c", script, interrupt], capture_output=True, text=True, timeout=30, check=False
     )
-
-    assert result.returncode == 0, result.stderr
-
-
-def test_interrupt_handler_initialization_and_context() -> None:
-    """Test interrupt handler reset, initialization, and context behavior."""
-    from modelaudit.utils.helpers.interrupt_handler import (
-        get_interrupt_handler,
-        interruptible_scan,
-        reset_interrupt,
-    )
-
-    # Test reset
-    reset_interrupt()
-    handler = get_interrupt_handler()
-    assert not handler.is_interrupted()
-
-    # Test signal handling context
-    with interruptible_scan() as h:
-        assert h == handler
-        # Can't easily test actual signal handling in unit tests
+    assert result.returncode == 2, result.stderr
+    assert result.stderr == "Scan interrupted by user\n"
 
 
-def test_interrupt_flag_detection_and_exception_raising() -> None:
-    """Test interrupt flag detection and KeyboardInterrupt raising."""
-    from modelaudit.utils.helpers.interrupt_handler import (
-        check_interrupted,
-        get_interrupt_handler,
-        is_interrupted,
-        reset_interrupt,
-    )
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_interrupt_reaches_worker_and_next_scan_starts_clean(signum: signal.Signals) -> None:
+    original = signal.getsignal(signum)
+    with ThreadPoolExecutor(max_workers=1) as worker, interruptible_scan():
+        assert not worker.submit(is_interrupted).result()
+        assert signal.getsignal(signum) != original
+        signal.raise_signal(signum)
+        assert is_interrupted()
+        with pytest.raises(KeyboardInterrupt, match="Scan interrupted by user"):
+            worker.submit(check_interrupted).result()
 
-    reset_interrupt()
-    assert not is_interrupted()
-
-    # Manually set interrupt flag
-    handler = get_interrupt_handler()
-    handler._interrupted.set()
-
-    assert is_interrupted()
-    with pytest.raises(KeyboardInterrupt):
-        check_interrupted()
-
-    # Reset for cleanup
-    reset_interrupt()
+    assert signal.getsignal(signum) == original
+    with interruptible_scan():
+        assert not is_interrupted()
 
 
-@pytest.mark.integration
-@pytest.mark.slow
-@pytest.mark.skipif(sys.platform == "win32", reason="SIGINT handling differs on Windows")
-def test_interrupt_during_scan() -> None:
-    """Test interrupting a scan in progress."""
-    import pickle
+def test_second_sigint_forces_exit_after_nested_scan() -> None:
+    original = signal.getsignal(signal.SIGINT)
+    with patch("os._exit") as force_exit, interruptible_scan():
+        with interruptible_scan():
+            signal.raise_signal(signal.SIGINT)
+        force_exit.assert_not_called()
+        assert signal.getsignal(signal.SIGINT) != original
+        signal.raise_signal(signal.SIGINT)
+        force_exit.assert_called_once_with(130)
+    assert signal.getsignal(signal.SIGINT) == original
 
-    # Create test files
-    with tempfile.TemporaryDirectory() as temp_dir:
-        # Create several pickle files with larger data to slow down scan
-        for i in range(50):  # More files
-            file_path = Path(temp_dir) / f"model_{i}.pkl"
-            with open(file_path, "wb") as f:
-                # Larger data to make scanning take longer
-                data = {"model_id": i, "weights": [0.1, 0.2, 0.3] * 10000, "large_data": list(range(10000))}
-                pickle.dump(data, f)
 
-        # Start scan in subprocess
-        cmd = [sys.executable, "-m", "modelaudit", "scan", temp_dir]
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+def test_sigint_stops_cli_directory_scan_after_first_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from modelaudit import core
+    from modelaudit.cli import cli
+    from modelaudit.scanner_results import ScanResult
 
-        # Give it time to start scanning
-        time.sleep(1.0)  # Increased delay
+    (tmp_path / "config.json").write_text('{"model_type": "bert"}')
+    (tmp_path / "tokenizer_config.json").write_text('{"model_max_length": 512}')
+    scan_file = core.scan_file
 
-        # Send interrupt
-        process.send_signal(signal.SIGINT)
+    def interrupt_after_file(path: str, config: dict[str, Any] | None = None) -> ScanResult:
+        result = scan_file(path, config)
+        monkeypatch.setattr(core, "scan_file", scan_file)
+        signal.raise_signal(signal.SIGINT)
+        return result
 
-        # Wait for completion
-        stdout, stderr = process.communicate(timeout=10)
+    monkeypatch.setattr(core, "scan_file", interrupt_after_file)
+    result = CliRunner().invoke(cli, ["scan", "--no-cache", str(tmp_path)], catch_exceptions=False)
 
-        # Check for graceful shutdown
-        assert "Scan interrupted by user" in stdout or "Scan interrupted by user" in stderr, (
-            f"Interrupt message not found. stdout: {stdout}, stderr: {stderr}"
-        )
-
-        # Exit code should be 2 (errors) or 1 (issues found)
-        assert process.returncode in [1, 2]
+    assert result.exit_code == 2, result.output
+    assert "Files: 1" in result.stdout
+    assert "Scan interrupted by user" in result.stdout
