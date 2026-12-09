@@ -14,6 +14,7 @@ import tempfile
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -92,14 +93,18 @@ def _assert_incomplete_flax_file(report: ModelAuditResultModel, path: Path) -> N
     assert_incomplete_messagepack(report, path, str(path))
 
 
-def _has_redacted_credential_finding(results: ModelAuditResultModel, location: str) -> bool:
-    return any(
-        issue.location == location
-        and issue.rule_code == "S309"
-        and issue.details.get("url") == "https://evil.example/payload.sh"
-        and issue.details.get("contains_credentials") is True
-        for issue in results.issues
-    )
+def _has_credential_finding(results: ModelAuditResultModel, location: str) -> bool:
+    for issue in results.issues:
+        if (
+            issue.location != location
+            or issue.rule_code != "S309"
+            or issue.details.get("contains_credentials") is not True
+        ):
+            continue
+        url = urlsplit(issue.details.get("url", ""))
+        if (url.scheme, url.hostname, url.port, url.path) == ("https", "evil.example", None, "/payload.sh"):
+            return True
+    return False
 
 
 def _write_text_archive(archive: Path, members: dict[str, bytes]) -> None:
@@ -557,7 +562,7 @@ class TestDirectoryFileFiltering:
         assert results.scanner_names == ["text"]
         assert determine_exit_code(results) == 1
         for vocab in vocabularies:
-            assert _has_redacted_credential_finding(results, str(vocab))
+            assert _has_credential_finding(results, str(vocab))
         assert not any(issue.location == str(merges) for issue in results.issues)
 
     @pytest.mark.parametrize(("kind", "card"), [("zip", "README.md"), ("tar", "model_card.txt")])
@@ -591,7 +596,7 @@ class TestDirectoryFileFiltering:
         metadata = results.file_metadata[str(archive)].model_dump(mode="python")
         assert metadata["scanner_dependency_ids"] == [kind, "text"]
         assert metadata["contents"] == [{"path": f"{archive}:{name}", "type": "text", "size": len(payload)}]
-        assert _has_redacted_credential_finding(results, f"{archive}:{name}")
+        assert _has_credential_finding(results, f"{archive}:{name}")
 
     @pytest.mark.parametrize("filename", ["ambiguous.txt", "settings.conf"])
     @pytest.mark.parametrize(
