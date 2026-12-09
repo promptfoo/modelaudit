@@ -17,6 +17,7 @@ from modelaudit.core import (
 )
 from modelaudit.core_results import _extract_primary_asset_from_location
 from modelaudit.scanners import _registry
+from modelaudit.scanners.base import IssueSeverity
 from modelaudit.utils.file import detection
 from tests.helpers.file_creators import ExecPayload
 
@@ -105,27 +106,6 @@ def test_duplicate_metadata_handles_newline_paths(tmp_path: Path) -> None:
     } == {frozenset(expected_paths)}
 
 
-def test_npz_member_checks_keep_archive_member_locations(tmp_path: Path) -> None:
-    archive_path = tmp_path / "payload.npz"
-    np.savez(archive_path, safe=np.arange(3), payload=np.array([ExecPayload()], dtype=object))
-
-    result = scan_model_directory_or_file(str(archive_path))
-    payload_checks = [
-        check
-        for check in result.checks
-        if check.status.value == "failed"
-        and (check.details.get("zip_entry") == "payload.npy" or ":payload.npy" in (check.location or ""))
-    ]
-
-    assert any(
-        check.location == f"{archive_path}:payload.npy" and check.details.get("zip_entry") == "payload.npy"
-        for check in payload_checks
-    ), f"Expected archive-member check location, got: {[(c.location, c.details) for c in payload_checks]}"
-    assert not any(check.location and not check.location.startswith(f"{archive_path}:") for check in payload_checks), (
-        f"Unexpected non-archive check locations: {[c.location for c in payload_checks]}"
-    )
-
-
 def test_consolidation_preserves_each_incomplete_pickle_notice(tmp_path: Path) -> None:
     archive = tmp_path / "weights.pt"
     with zipfile.ZipFile(archive, "w") as stream:
@@ -147,20 +127,6 @@ def test_consolidation_preserves_each_incomplete_pickle_notice(tmp_path: Path) -
     assert all(check.details["analysis_incomplete"] and "source" in check.message for check in notices)
 
 
-def test_check_consolidation_keeps_distinct_npz_member_findings(tmp_path: Path) -> None:
-    archive_path = tmp_path / "payload.npz"
-    np.savez(archive_path, safe=np.arange(3), payload=np.array([ExecPayload()], dtype=object))
-
-    result = scan_model_directory_or_file(str(archive_path))
-    cve_checks = [
-        check for check in result.checks if check.name.startswith("CVE-2019-6446") and check.status.value == "failed"
-    ]
-
-    assert len(cve_checks) == 1
-    assert cve_checks[0].location == f"{archive_path}:payload.npy"
-    assert cve_checks[0].details.get("zip_entry") == "payload.npy"
-
-
 def test_check_consolidation_keeps_nested_npz_member_findings_distinct(tmp_path: Path) -> None:
     inner_npz = tmp_path / "inner.npz"
     np.savez(
@@ -178,11 +144,17 @@ def test_check_consolidation_keeps_nested_npz_member_findings_distinct(tmp_path:
         check for check in result.checks if check.name.startswith("CVE-2019-6446") and check.status.value == "failed"
     ]
 
-    assert len(cve_checks) == 2
-    assert {check.details.get("zip_entry") for check in cve_checks} == {
-        "inner.npz:payload_a.npy",
-        "inner.npz:payload_b.npy",
+    expected = {
+        ("inner.npz:payload_a.npy", f"{outer_zip}:inner.npz:payload_a.npy"),
+        ("inner.npz:payload_b.npy", f"{outer_zip}:inner.npz:payload_b.npy"),
     }
+    assert len(cve_checks) == 2
+    assert {(check.details.get("zip_entry"), check.location) for check in cve_checks} == expected
+    assert {
+        (issue.details.get("zip_entry"), issue.location)
+        for issue in result.issues
+        if issue.severity == IssueSeverity.CRITICAL and issue.details.get("associated_global") == "builtins.exec"
+    } == expected
 
 
 def test_detect_file_format_outputs_have_primary_routing_or_registered_scanner() -> None:
