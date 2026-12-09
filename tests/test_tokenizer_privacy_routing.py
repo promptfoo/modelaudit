@@ -1,11 +1,14 @@
+import bz2
 import gzip
 import shutil
 import zipfile
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
 
+import modelaudit.core as core_module
 from modelaudit.core import scan_file, scan_model_directory_or_file, scan_model_streaming
 from modelaudit.core_results import determine_exit_code
 from modelaudit.scanners import get_scanner_for_file
@@ -17,6 +20,144 @@ from tests.helpers.file_creators import write_hf_tokenizer_json
 
 _EMAIL = "sample.person@example.org"
 _MODEL = {"type": "BPE", "vocab": {_EMAIL: 0}}
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_hf_compressed_aliases_preserve_raw_evidence_with_shared_cached_blob(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requires_symlinks: None, streaming: bool
+) -> None:
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    repo = tmp_path / "hf" / "hub" / "models--test--model"
+    snapshot = repo / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents=True)
+    blobs = repo / "blobs"
+    blobs.mkdir()
+    blob = blobs / ("b" * 40)
+    token = f"{blob}/{_EMAIL}"
+    source = write_hf_tokenizer_json(tmp_path / "tokenizer.json", {"model": {"type": "BPE", "vocab": {token: 0}}})
+    blob.write_bytes(gzip.compress(source.read_bytes(), mtime=0))
+    aliases = [snapshot / name for name in ("config.json.gz", "tokenizer.json.gz")]
+    for alias in aliases:
+        alias.symlink_to(Path("../../blobs") / blob.name)
+    config: dict[str, Any] = {"cache_enabled": True, "cache_dir": str(tmp_path / "cache"), "min_cache_file_size": 1}
+    for _ in range(2):
+        if streaming:
+            result = scan_model_streaming(
+                ((alias, False) for alias in aliases), scan_root=str(snapshot), delete_after_scan=False, **config
+            )
+        else:
+            result = scan_model_directory_or_file(str(snapshot), **config)
+        assert result.success
+        assert determine_exit_code(result) == 1
+        email_checks = [check for check in result.checks if check.details.get("indicator") == "email"]
+        assert len(email_checks) == 1
+        assert email_checks[0].details["examples"] == [{"token": token, "source": "vocab"}]
+        assert (email_checks[0].location or "").startswith(str(aliases[1]))
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_hf_compressed_alias_does_not_follow_retargeted_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requires_symlinks: None, streaming: bool
+) -> None:
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    repo = tmp_path / "hf" / "hub" / "models--test--model"
+    snapshot = repo / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents=True)
+    blobs = repo / "blobs"
+    blobs.mkdir()
+    source = write_hf_tokenizer_json(tmp_path / "tokenizer.json", {"model": _MODEL})
+    blob = blobs / ("b" * 40)
+    blob.write_bytes(gzip.compress(source.read_bytes(), mtime=0))
+    outside = tmp_path / "outside.json.gz"
+    write_hf_tokenizer_json(source, {"model": {"type": "BPE", "vocab": {"outside.person@example.org": 0}}})
+    outside.write_bytes(gzip.compress(source.read_bytes(), mtime=0))
+    alias = snapshot / "tokenizer.json.gz"
+    alias.symlink_to(Path("../../blobs") / blob.name)
+    resolve = core_module._resolve_directory_scan_target
+
+    def retarget_after_validation(*args: Any, **kwargs: Any) -> tuple[Path | None, bool, bool]:
+        resolved = resolve(*args, **kwargs)
+        if args[0] == alias:
+            alias.unlink()
+            alias.symlink_to(outside)
+        return resolved
+
+    monkeypatch.setattr(core_module, "_resolve_directory_scan_target", retarget_after_validation)
+    if streaming:
+        result = scan_model_streaming(
+            iter([(alias, False)]), scan_root=str(snapshot), delete_after_scan=False, cache_enabled=False
+        )
+    else:
+        result = scan_model_directory_or_file(str(snapshot), cache_enabled=False)
+    assert result.success
+    assert determine_exit_code(result) == 1
+    email_checks = [check for check in result.checks if check.details.get("indicator") == "email"]
+    assert len(email_checks) == 1
+    assert email_checks[0].details["examples"] == [{"token": _EMAIL, "source": "vocab"}]
+    assert (email_checks[0].location or "").startswith(str(alias))
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("malicious", [False, True])
+@pytest.mark.parametrize(
+    "alias_name", ["tokenizer.json.gz", "tokenizer.json.gz.gz", "tokenizer.json.bz2", "spiece.vocab.gz"]
+)
+def test_hf_compressed_tokenizer_alias_preserves_findings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requires_symlinks: None,
+    streaming: bool,
+    malicious: bool,
+    alias_name: str,
+) -> None:
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    repo = tmp_path / "hub" / "models--test--model"
+    snapshot = repo / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents=True)
+    blobs = repo / "blobs"
+    blobs.mkdir()
+    token = _EMAIL if malicious else "example.org"
+    if alias_name.startswith("tokenizer.json"):
+        source = write_hf_tokenizer_json(
+            tmp_path / "tokenizer.json",
+            {
+                "model": {"type": "BPE", "vocab": {token: 0}},
+                "chat_template": "{{ ''.__class__.__mro__[1].__subclasses__() }}" if malicious else "{{ messages }}",
+            },
+        )
+        payload = source.read_bytes()
+    else:
+        payload = f"<unk>\t0\n▁{token}\t-1\n".encode()
+    if alias_name.endswith(".bz2"):
+        payload = bz2.compress(payload)
+    for _ in range(alias_name.count(".gz")):
+        payload = gzip.compress(payload, mtime=0)
+    (blobs / ("b" * 40)).write_bytes(payload)
+    alias = snapshot / alias_name
+    alias.symlink_to(Path("../../blobs") / ("b" * 40))
+
+    direct = scan_model_directory_or_file(str(alias), cache_enabled=False)
+    if streaming:
+        result = scan_model_streaming(
+            iter([(alias, False)]), scan_root=str(snapshot), delete_after_scan=False, cache_enabled=False
+        )
+    else:
+        result = scan_model_directory_or_file(str(snapshot), cache_enabled=False)
+    for scanned in (direct, result):
+        assert scanned.success
+        assert determine_exit_code(scanned) == int(malicious)
+        assert sum(check.name.startswith("Tokenizer Privacy") for check in scanned.checks) == 1
+        email_issues = [issue for issue in scanned.issues if issue.details.get("indicator") == "email"]
+        assert len(email_issues) == int(malicious)
+        assert all((issue.location or "").startswith(str(alias)) for issue in email_issues)
+        if alias_name.startswith("tokenizer.json"):
+            assert (
+                any(
+                    check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
+                    for check in scanned.checks
+                )
+                is malicious
+            )
 
 
 @pytest.mark.parametrize("bundle", ["directory", "zip", "gztar"])

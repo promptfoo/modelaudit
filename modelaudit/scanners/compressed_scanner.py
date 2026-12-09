@@ -172,6 +172,7 @@ class CompressedScanner(BaseScanner):
     _PYTHON_PAYLOAD_INCONCLUSIVE_REASON: ClassVar[str] = "compressed_python_payload_analysis_incomplete"
     _EXECUTABLE_PAYLOAD_INCONCLUSIVE_REASON: ClassVar[str] = "compressed_executable_payload_analysis_incomplete"
     _LOGICAL_WRAPPER_NAME_CONFIG: ClassVar[str] = "_compressed_logical_wrapper_name"
+    SOURCE_ALIAS_CONFIG_KEY: ClassVar[str] = "_compressed_source_alias"
 
     def __init__(self, config: dict[str, Any] | None = None):
         super().__init__(config)
@@ -299,6 +300,14 @@ class CompressedScanner(BaseScanner):
     def _expected_codec_for_path(cls, path: str) -> str | None:
         extension = Path(path).suffix.lower()
         return cls._EXTENSION_TO_CODEC.get(extension)
+
+    def _wrapper_name(self, path: str) -> str:
+        alias = self.config.get(self.SOURCE_ALIAS_CONFIG_KEY)
+        if isinstance(alias, dict) and alias.get("path") == path:
+            name = alias.get("name")
+            if isinstance(name, str) and name:
+                return name
+        return path
 
     @classmethod
     def _has_declared_wrapper_extension(cls, path: str) -> bool:
@@ -801,7 +810,7 @@ class CompressedScanner(BaseScanner):
     ) -> tuple[str, list[str], int, int]:
         source_size = source_size_override if source_size_override is not None else self._source_size(path)
         projected_compressed_size = self._projected_compressed_payload_size(path, source_size)
-        suffix = self._derive_inner_suffix(path)
+        suffix = self._derive_inner_suffix(self._wrapper_name(path))
         outputs = _DecompressedOutputSink(suffix, self.max_members)
         allow_zero_padding = bool(self.config.get(ALLOW_ZERO_PADDING_TRAILING_CONFIG_KEY))
         bounded_source: _BoundedCompressedSource | None = None
@@ -1032,6 +1041,7 @@ class CompressedScanner(BaseScanner):
     ) -> None:
         """Route bounded decompressed output and merge every reachable finding."""
         nested_config = dict(self.config)
+        nested_config.pop(self.SOURCE_ALIAS_CONFIG_KEY, None)
         nested_config.pop(ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY, None)
         nested_config.pop(ALLOW_ZERO_PADDING_TRAILING_CONFIG_KEY, None)
         nested_config.pop(COMPRESSED_SOURCE_SIZE_LIMIT_CONFIG_KEY, None)
@@ -1041,14 +1051,14 @@ class CompressedScanner(BaseScanner):
         nested_config["_archive_depth"] = depth + 1
         # Extracted temp paths are removed after this scan and cannot yield reusable cache entries.
         nested_config["cache_enabled"] = False
-        logical_wrapper_name = self.config.get(self._LOGICAL_WRAPPER_NAME_CONFIG, path)
+        logical_wrapper_name = self.config.get(self._LOGICAL_WRAPPER_NAME_CONFIG, self._wrapper_name(path))
         if not isinstance(logical_wrapper_name, str) or not logical_wrapper_name:
             logical_wrapper_name = path
         security_name = self._derive_inner_security_name(logical_wrapper_name)
         nested_config[self._LOGICAL_WRAPPER_NAME_CONFIG] = security_name
         inner_result = self._scan_decompressed_file(temp_path, nested_config)
 
-        inner_display = self._derive_inner_display_name(path)
+        inner_display = self._derive_inner_display_name(self._wrapper_name(path))
         provenance = f"{path} -> {inner_display}"
         self._rewrite_inner_locations(inner_result, temp_path, provenance)
         self._scan_decompressed_payload_security(
@@ -1235,7 +1245,7 @@ class CompressedScanner(BaseScanner):
             result.finish(success=False)
             return result
 
-        expected_codec = self._expected_codec_for_path(path)
+        expected_codec = self._expected_codec_for_path(self._wrapper_name(path))
         detected_codec = self._detect_codec_from_header(header)
         if expected_codec is None:
             if detected_codec is None:
@@ -1281,7 +1291,9 @@ class CompressedScanner(BaseScanner):
                 expected_codec,
                 source_size_override=scan_source_size,
             )
-            routed_temp_paths = self._route_tokenizer_extensionless_or_bin(path, [temp_path, *member_temp_paths])
+            routed_temp_paths = self._route_tokenizer_extensionless_or_bin(
+                self._wrapper_name(path), [temp_path, *member_temp_paths]
+            )
             temp_path = routed_temp_paths[0]
             member_temp_paths = routed_temp_paths[1:]
             temp_paths = [temp_path, *member_temp_paths]
@@ -1333,7 +1345,7 @@ class CompressedScanner(BaseScanner):
             return result
         except _PreservedCompressedScanLimit as exc:
             routed_temp_paths = self._route_tokenizer_extensionless_or_bin(
-                path,
+                self._wrapper_name(path),
                 [exc.aggregate_path, *exc.member_paths],
             )
             temp_path = routed_temp_paths[0]
