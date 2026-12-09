@@ -1,23 +1,12 @@
-"""Guardrails for committed test fixture artifacts.
+"""Keep the tracked scanner corpus intentional and small."""
 
-These checks keep generated or one-off scanner assets from quietly becoming
-unmaintained repository payloads. They inspect tracked files only, so local
-scratch files do not affect the test result.
-"""
-
-from __future__ import annotations
-
+import os
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-ASSETS_DIR = REPO_ROOT / "tests" / "assets"
-SAFETENSORS_DIR = ASSETS_DIR / "samples" / "safetensors"
-KERAS_DIR = ASSETS_DIR / "samples" / "keras"
-JINJA2_DIR = ASSETS_DIR / "samples" / "jinja2"
-SENTENCEPIECE_DIR = ASSETS_DIR / "samples" / "sentencepiece"
 
 EXPECTED_SAFETENSORS_FIXTURES = {
     "tests/assets/samples/safetensors/malicious_import.safetensors",
@@ -84,89 +73,40 @@ LARGE_ASSET_ALLOWLIST = {
 }
 
 
-def _tracked_asset_paths() -> tuple[Path, ...]:
+@pytest.fixture(scope="module")
+def tracked_assets() -> dict[str, int]:
     try:
-        result = subprocess.run(
-            ["git", "ls-files", "tests/assets"],
-            cwd=REPO_ROOT,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        files = subprocess.check_output(["git", "ls-files", "-z", "tests/assets"], cwd=REPO_ROOT)
     except (FileNotFoundError, subprocess.CalledProcessError) as exc:
         pytest.skip(f"git tracked-file inventory unavailable: {exc}")
-
-    return tuple(REPO_ROOT / line for line in result.stdout.splitlines() if line)
-
-
-def _tracked_under(directory: Path) -> tuple[Path, ...]:
-    return tuple(path for path in _tracked_asset_paths() if path.is_relative_to(directory))
+    return {name: (REPO_ROOT / name).stat().st_size for name in os.fsdecode(files).split("\0") if name}
 
 
-def _repo_relative(path: Path) -> str:
-    return path.relative_to(REPO_ROOT).as_posix()
+@pytest.mark.parametrize(
+    ("corpus", "extensions", "expected"),
+    [
+        ("safetensors", (".safetensors",), EXPECTED_SAFETENSORS_FIXTURES),
+        ("keras", (".h5", ".hdf5", ".keras"), EXPECTED_KERAS_BINARY_FIXTURES),
+        ("jinja2", (), EXPECTED_JINJA2_FIXTURES),
+        ("sentencepiece", (), EXPECTED_SENTENCEPIECE_FIXTURES),
+    ],
+)
+def test_committed_samples_match_inventory(
+    tracked_assets: dict[str, int], corpus: str, extensions: tuple[str, ...], expected: set[str]
+) -> None:
+    assert {
+        name
+        for name in tracked_assets
+        if name.startswith(f"tests/assets/samples/{corpus}/") and (not extensions or name.lower().endswith(extensions))
+    } == expected
 
 
-def _is_bypass_poc_generator(path: Path) -> bool:
-    relative_path = path.relative_to(REPO_ROOT)
-    parts = relative_path.parts
-    if "bypass_pocs" in parts:
-        return True
-    return path.suffix == ".py" and path.name.startswith("gen_bypass")
+def test_pickle_bypass_poc_generators_are_not_committed(tracked_assets: dict[str, int]) -> None:
+    paths = map(PurePosixPath, tracked_assets)
+    assert not {path for path in paths if "bypass_pocs" in path.parts or path.match("gen_bypass*.py")}
 
 
-def test_committed_safetensors_corpus_stays_small_and_intentional() -> None:
-    safetensors_files = {
-        _repo_relative(path) for path in _tracked_under(SAFETENSORS_DIR) if path.suffix == ".safetensors"
-    }
-
-    assert safetensors_files == EXPECTED_SAFETENSORS_FIXTURES
-    oversized = {
-        _repo_relative(path): path.stat().st_size
-        for path in _tracked_under(SAFETENSORS_DIR)
-        if path.suffix == ".safetensors"
-        if path.stat().st_size > MAX_COMMITTED_SAFETENSORS_BYTES
-    }
-    assert oversized == {}
-
-
-def test_committed_keras_binary_fixtures_match_exercised_corpus() -> None:
-    keras_files = {
-        _repo_relative(path) for path in _tracked_under(KERAS_DIR) if path.suffix.lower() in {".h5", ".hdf5", ".keras"}
-    }
-
-    assert keras_files == EXPECTED_KERAS_BINARY_FIXTURES
-
-
-def test_jinja2_corpus_matches_routed_inventory() -> None:
-    jinja2_files = {_repo_relative(path) for path in _tracked_under(JINJA2_DIR)}
-
-    assert jinja2_files == EXPECTED_JINJA2_FIXTURES
-
-
-def test_sentencepiece_corpus_matches_routed_inventory() -> None:
-    sentencepiece_files = {_repo_relative(path) for path in _tracked_under(SENTENCEPIECE_DIR)}
-
-    assert sentencepiece_files == EXPECTED_SENTENCEPIECE_FIXTURES
-
-
-def test_pickle_bypass_poc_generators_are_not_committed() -> None:
-    bypass_poc_files = sorted(_repo_relative(path) for path in _tracked_asset_paths() if _is_bypass_poc_generator(path))
-
-    assert bypass_poc_files == []
-
-
-def test_pickle_bypass_poc_guard_matches_removed_artifact_patterns() -> None:
-    assert _is_bypass_poc_generator(REPO_ROOT / "tests/assets/pickles/bypass_pocs/gen_bypass_v4.py")
-    assert _is_bypass_poc_generator(REPO_ROOT / "tests/assets/exploits/gen_bypass_v5.py")
-    assert not _is_bypass_poc_generator(REPO_ROOT / "tests/assets/generators/generate_evil_pickle.py")
-
-
-def test_large_committed_assets_are_allowlisted() -> None:
-    large_assets = {
-        _repo_relative(path): path.stat().st_size
-        for path in _tracked_asset_paths()
-        if path.stat().st_size > LARGE_ASSET_BYTES
-    }
-
-    assert large_assets.keys() == LARGE_ASSET_ALLOWLIST.keys()
+def test_large_committed_assets_are_allowlisted(tracked_assets: dict[str, int]) -> None:
+    assert {name for name, size in tracked_assets.items() if size > LARGE_ASSET_BYTES} == LARGE_ASSET_ALLOWLIST.keys()
+    for name in EXPECTED_SAFETENSORS_FIXTURES:
+        assert tracked_assets[name] <= MAX_COMMITTED_SAFETENSORS_BYTES, name

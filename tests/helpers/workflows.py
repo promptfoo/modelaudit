@@ -1,6 +1,24 @@
 """Shared accessors for parsed workflow contract tests."""
 
+from copy import deepcopy
+from functools import cache
+from pathlib import Path
 from typing import Any, cast
+
+import yaml
+
+
+@cache
+def _parsed_workflow(filename: str) -> dict[str, Any]:
+    path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / filename
+    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert isinstance(workflow, dict)
+    return workflow
+
+
+def _load_workflow(filename: str) -> dict[str, Any]:
+    """Parse each checked-in workflow once and give each caller its own job and step data."""
+    return deepcopy(_parsed_workflow(filename))
 
 
 def _workflow_triggers(workflow: dict[str, Any]) -> dict[str, Any]:
