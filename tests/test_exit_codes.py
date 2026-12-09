@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
+import pytest
+
 from modelaudit.core import determine_exit_code, scan_model_directory_or_file
 from modelaudit.core_results import add_issue_to_model, consolidate_checks, results_have_inconclusive_outcome
 
@@ -17,24 +19,15 @@ rebuild_models()
 
 
 def _create_result_model(**kwargs: Any) -> ModelAuditResultModel:
-    """Helper function to create ModelAuditResultModel with sensible defaults."""
-    from typing import Any
-
     defaults: dict[str, Any] = {
         "bytes_scanned": 100,
-        "issues": [],
-        "checks": [],
         "files_scanned": 1,
-        "assets": [],
         "has_errors": False,
-        "scanner_names": [],
-        "file_metadata": {},
         "start_time": 0.0,
         "duration": 1.0,
         "total_checks": 0,
         "passed_checks": 0,
         "failed_checks": 0,
-        "success": True,
     }
     defaults.update(kwargs)
     return ModelAuditResultModel(**defaults)
@@ -47,23 +40,17 @@ def _create_issue(message: str, severity: IssueSeverity, location: str = "test.p
     return Issue(message=message, severity=severity, location=location, **defaults)
 
 
-def test_exit_code_clean_scan():
-    """Test exit code 0 for clean scan with no issues."""
-    results = _create_result_model()
-    assert determine_exit_code(results) == 0
+def test_exit_code_clean_scan() -> None:
+    assert determine_exit_code(_create_result_model()) == 0
 
 
-def test_exit_code_clean_scan_with_debug_issues() -> None:
-    """Test exit code 0 for scan with only debug issues."""
-    results = _create_result_model(
-        issues=[
-            _create_issue(
-                message="Debug info",
-                severity=IssueSeverity.DEBUG,
-            ),
-        ]
-    )
-    assert determine_exit_code(results) == 0
+@pytest.mark.parametrize(
+    ("severity", "expected"),
+    [(IssueSeverity.DEBUG, 0), (IssueSeverity.INFO, 0), (IssueSeverity.WARNING, 1), (IssueSeverity.CRITICAL, 1)],
+)
+def test_exit_code_by_issue_severity(severity: IssueSeverity, expected: int) -> None:
+    result = _create_result_model(issues=[_create_issue("Model finding", severity)])
+    assert determine_exit_code(result) == expected
 
 
 def test_exit_code_clean_scan_with_runtime_version_skip_check() -> None:
@@ -91,121 +78,50 @@ def test_exit_code_clean_scan_with_runtime_version_skip_check() -> None:
     assert determine_exit_code(results) == 0
 
 
-def test_exit_code_security_issues() -> None:
-    """Test exit code 1 for security issues found."""
-    results = _create_result_model(
-        issues=[
-            _create_issue(
-                message="Suspicious operation",
-                severity=IssueSeverity.WARNING,
-            ),
+def test_exit_code_security_findings_after_diagnostics_and_before_operational_failure() -> None:
+    result = _create_result_model(files_scanned=5)
+    assert determine_exit_code(result) == 0
+
+    result.issues.extend(
+        [
+            _create_issue("Debug info", IssueSeverity.DEBUG),
+            _create_issue("Info message", IssueSeverity.INFO),
+            _create_issue("Suspicious code", IssueSeverity.WARNING, "second.pkl"),
         ]
     )
-    assert determine_exit_code(results) == 1
+    assert determine_exit_code(result) == 1
+
+    result.issues.append(_create_issue("Error during scan: Scanner crashed", IssueSeverity.CRITICAL))
+    assert determine_exit_code(result) == 1  # Wording alone cannot declare an operational failure.
+    result.has_errors = True
+    result.success = False
+    assert determine_exit_code(result) == 2
 
 
-def test_exit_code_security_errors() -> None:
-    """Test exit code 1 for security errors found."""
-    results = _create_result_model(
-        issues=[
-            _create_issue(
-                message="Malicious code detected",
-                severity=IssueSeverity.CRITICAL,
-            ),
-        ]
-    )
-    assert determine_exit_code(results) == 1
-
-
-def test_exit_code_operational_errors() -> None:
-    """Test exit code 2 for operational errors."""
-    results = _create_result_model(
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [("recognized_format_scanner_unavailable", 1), ("xml_model_routing_incomplete", 1), ("scan_timeout", 2)],
+)
+def test_exit_code_distinguishes_file_coverage_from_operational_failure(reason: str, expected: int) -> None:
+    result = _create_result_model(
         success=False,
-        has_errors=True,
-        issues=[
-            _create_issue(
-                message="Error during scan: File not found",
-                severity=IssueSeverity.CRITICAL,
-            ),
-        ],
+        issues=[_create_issue("Suspicious code", IssueSeverity.WARNING)],
+        file_metadata={
+            "model.xml": {
+                "operational_error": True,
+                "operational_error_reason": reason,
+                "analysis_incomplete": True,
+            },
+        },
     )
-    assert determine_exit_code(results) == 2
+    assert determine_exit_code(result) == expected
 
 
-def test_exit_code_mixed_issues() -> None:
-    """Test that operational errors take precedence over security issues."""
-    results = _create_result_model(
-        success=False,
-        has_errors=True,
-        issues=[
-            _create_issue(
-                message="Error during scan: Scanner crashed",
-                severity=IssueSeverity.CRITICAL,
-            ),
-            _create_issue(
-                message="Also found suspicious code",
-                severity=IssueSeverity.WARNING,
-                location="test2.pkl",
-            ),
-        ],
-    )
-    # Operational errors (exit code 2) should take precedence
-    # over security issues (exit code 1)
-    assert determine_exit_code(results) == 2
-
-
-def test_exit_code_mixed_severity() -> None:
-    """Test with mixed severity levels (no operational errors)."""
-    results = _create_result_model(
-        issues=[
-            _create_issue(
-                message="Debug info",
-                severity=IssueSeverity.DEBUG,
-            ),
-            _create_issue(
-                message="Info message",
-                severity=IssueSeverity.INFO,
-            ),
-            _create_issue(
-                message="Warning about something",
-                severity=IssueSeverity.WARNING,
-            ),
-        ]
-    )
-    # Should return 1 because there are non-debug issues
-    assert determine_exit_code(results) == 1
-
-
-def test_exit_code_info_level_issues() -> None:
-    """Test exit code 0 for info level issues (INFO is not a security problem)."""
-    results = _create_result_model(
-        issues=[
-            _create_issue(
-                message="Information about model",
-                severity=IssueSeverity.INFO,
-            ),
-        ]
-    )
-    assert determine_exit_code(results) == 0  # INFO level should not trigger exit code 1
-
-
-def test_add_issue_to_model_unknown_severity_defaults_to_info():
-    """Unknown aggregate issue severity should not become a warning."""
+def test_missing_and_unknown_aggregate_severities_default_to_info() -> None:
     results = _create_result_model()
-
-    add_issue_to_model(results, "unknown severity diagnostic", severity="unknown")
-
-    assert results.issues[0].severity == IssueSeverity.INFO
-    assert determine_exit_code(results) == 0
-
-
-def test_add_issue_to_model_missing_severity_defaults_to_info():
-    """Omitted aggregate issue severity should not become a warning."""
-    results = _create_result_model()
-
-    add_issue_to_model(results, "missing severity diagnostic")
-
-    assert results.issues[0].severity == IssueSeverity.INFO
+    add_issue_to_model(results, "Missing severity")
+    add_issue_to_model(results, "Unrecognized severity", severity="unknown")
+    assert [issue.severity for issue in results.issues] == [IssueSeverity.INFO, IssueSeverity.INFO]
     assert determine_exit_code(results) == 0
 
 
@@ -504,12 +420,6 @@ def test_exit_code_empty_coverage_reason_placeholder_remains_clean() -> None:
     assert determine_exit_code(results) == 0
 
 
-def test_exit_code_empty_results():
-    """Test exit code with minimal results structure."""
-    results = _create_result_model(files_scanned=0)
-    assert determine_exit_code(results) == 2  # Changed: no files scanned means exit code 2
-
-
 def test_exit_code_no_files_scanned():
     """Test exit code 2 when no files are scanned."""
     results = _create_result_model(files_scanned=0)
@@ -560,26 +470,6 @@ def test_exit_code_no_files_scanned_with_info_only_issues() -> None:
     assert determine_exit_code(results) == 2
 
 
-def test_exit_code_files_scanned_clean():
-    """Test exit code 0 when files are scanned and clean."""
-    results = _create_result_model(files_scanned=5)
-    assert determine_exit_code(results) == 0
-
-
-def test_exit_code_files_scanned_with_issues() -> None:
-    """Test exit code 1 when files are scanned with issues."""
-    results = _create_result_model(
-        files_scanned=5,
-        issues=[
-            _create_issue(
-                message="Security issue",
-                severity=IssueSeverity.WARNING,
-            ),
-        ],
-    )
-    assert determine_exit_code(results) == 1
-
-
 def test_exit_code_file_scan_failure(tmp_path: Path) -> None:
     """Return exit code 2 when an exception occurs during file scan."""
     test_file = tmp_path / "bad.pkl"
@@ -588,13 +478,12 @@ def test_exit_code_file_scan_failure(tmp_path: Path) -> None:
     with patch("modelaudit.core.scan_file", side_effect=RuntimeError("boom")):
         results = scan_model_directory_or_file(str(test_file))
 
-    # Errors during scan set has_errors=True and success=False
-    assert getattr(results, "has_errors", False) is True
+    assert results.has_errors is True
     assert results.success is False
-    # Error should be recorded in issues (severity doesn't affect exit code)
-    assert len(results.issues) > 0
-    assert any("error" in issue.message.lower() for issue in results.issues)
-    # Exit code 2 indicates operational errors
+    (failure,) = [issue for issue in results.issues if issue.details.get("exception_type") == "RuntimeError"]
+    assert "boom" in failure.message
+    assert failure.severity == IssueSeverity.INFO
+    assert [(asset.path, asset.type) for asset in results.assets] == [(str(test_file), "error")]
     assert determine_exit_code(results) == 2
 
 
