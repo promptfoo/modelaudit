@@ -3737,6 +3737,8 @@ def test_lambda_code_details_omit_sensitive_previews_in_json_and_sarif(tmp_path:
     assert all("code_preview" not in check.details for check in scanner_result.checks)
     assert any(
         check.name == "Lambda Layer Code Analysis"
+        and check.rule_code == "S507"
+        and check.severity == IssueSeverity.CRITICAL
         and check.details.get("code_analysis_omitted") == "lambda_code_analysis_may_contain_sensitive_identifiers"
         and "code_analysis" not in check.details
         and check.details.get("code_preview_omitted") == "lambda_code_may_contain_sensitive_literals"
@@ -3809,6 +3811,7 @@ def test_lambda_invalid_source_ignores_keyword_substrings_in_other_metadata(tmp_
             {
                 "name": "evaluation_layer",
                 "description": "retrieval quality",
+                "module": "keras.layers",
                 "function": "not valid python!",
             },
         ),
@@ -3816,6 +3819,10 @@ def test_lambda_invalid_source_ignores_keyword_substrings_in_other_metadata(tmp_
 
     result = KerasH5Scanner().scan(str(model_path))
 
+    (analysis,) = [check for check in result.checks if check.name == "Lambda Layer Code Analysis"]
+    assert analysis.status == CheckStatus.FAILED
+    assert analysis.severity == IssueSeverity.WARNING
+    assert analysis.details["validation_status"] == "invalid_python"
     assert not any(check.name == "Lambda Layer Suspicious Keywords Check" for check in result.checks)
     assert not any(check.name == "Suspicious Configuration String Check" for check in result.checks)
 
