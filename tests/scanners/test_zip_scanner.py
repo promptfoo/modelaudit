@@ -34,7 +34,7 @@ from modelaudit.scanners.archive_dispatch import (
     _select_nested_scanner_id,
     scan_nested_file,
 )
-from modelaudit.scanners.archive_member_security import high_risk_python_calls_in_source
+from modelaudit.scanners.archive_member_security import HighRiskPythonCall, high_risk_python_calls_in_source
 from modelaudit.scanners.base import (
     INCONCLUSIVE_SCAN_OUTCOME,
     BaseScanner,
@@ -261,62 +261,37 @@ def test_nested_dispatch_routes_compressed_header_aliases_to_compressed_scanner(
     assert _select_nested_scanner_id(str(member_path)) == "compressed"
 
 
-def test_scan_zip_flags_dangerous_python_member(tmp_path: Path) -> None:
-    _assert_zip_python_member_warning(tmp_path, ("import os\nos.system('echo hidden')\n"), ("entry"), ("handler.py"))
+def _assert_python_call(source: str, rule_code: str, name: str) -> None:
+    assert high_risk_python_calls_in_source(source.encode()) == {HighRiskPythonCall(name=name, rule_code=rule_code)}
 
 
-def test_scan_zip_flags_aliased_dangerous_python_member(tmp_path: Path) -> None:
-    _assert_zip_python_member_warning(
-        tmp_path,
-        ("import subprocess as sp\nsp.run(['echo', 'hidden'], check=False)\n"),
-        ("reason"),
-        ("high-risk calls: subprocess.run"),
-    )
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import subprocess as sp\nsp.run(['echo', 'hidden'], check=False)\n",
+        "from subprocess import run\nrun('echo hidden', shell=True)\n",
+        "from subprocess import *\nrun(['echo', 'hidden'], check=False)\n",
+        "import subprocess\nfrom asyncio import *\nsubprocess.run(['echo', 'hidden'], check=False)\n",
+    ],
+)
+def test_python_analysis_resolves_subprocess_import(source: str) -> None:
+    _assert_python_call(source, "S103", "subprocess.run")
 
 
-def test_scan_zip_flags_from_import_dangerous_python_member(tmp_path: Path) -> None:
-    _assert_zip_python_member_warning(
-        tmp_path,
-        ("from subprocess import run\nrun('echo hidden', shell=True)\n"),
-        ("reason"),
-        ("high-risk calls: subprocess.run"),
-    )
-
-
-def test_scan_zip_flags_wildcard_import_dangerous_python_member(tmp_path: Path) -> None:
-    _assert_zip_python_member_warning(
-        tmp_path,
-        ("from subprocess import *\nrun(['echo', 'hidden'], check=False)\n"),
-        ("reason"),
-        ("high-risk calls: subprocess.run"),
-    )
-
-
-def test_scan_zip_preserves_subprocess_after_asyncio_wildcard_import(tmp_path: Path) -> None:
-    _assert_zip_subprocess_warning(
-        tmp_path, ("import subprocess\nfrom asyncio import *\nsubprocess.run(['echo', 'hidden'], check=False)\n")
-    )
-
-
-def test_scan_zip_flags_builtins_getattr_call_dangerous_python_member(tmp_path: Path) -> None:
-    _assert_zip_system_call(
-        tmp_path, ("import builtins as bi\nimport os\nbi.getattr(os, 'system').__call__('echo hidden')\n")
-    )
-
-
-def test_scan_zip_flags_aliased_getattr_helper_dangerous_python_member(tmp_path: Path) -> None:
-    _assert_zip_system_call(
-        tmp_path,
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import builtins as bi\nimport os\nbi.getattr(os, 'system').__call__('echo hidden')\n",
         (
             "from builtins import getattr as resolve\n"
             "import os as operating_system\n"
             "resolve(operating_system, 'system')('echo hidden')\n"
         ),
-    )
-
-
-def test_scan_zip_flags_concatenated_getattr_name_dangerous_python_member(tmp_path: Path) -> None:
-    _assert_zip_system_call(tmp_path, ("import os\ngetattr(os, 'sys' + 'tem')('echo hidden')\n"))
+        "import os\ngetattr(os, 'sys' + 'tem')('echo hidden')\n",
+    ],
+)
+def test_python_analysis_resolves_getattr_target(source: str) -> None:
+    _assert_python_call(source, "S101", "os.system")
 
 
 @pytest.mark.parametrize(
@@ -388,32 +363,23 @@ def test_scan_zip_flags_concatenated_getattr_name_dangerous_python_member(tmp_pa
         "import os\nos.system = getattr\nos.system(os, 'popen')('echo hidden')\n",
     ],
 )
-def test_scan_zip_flags_namespace_mapping_dangerous_python_member(tmp_path: Path, source: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
-    result = _scan_python_zip_member(archive_path, source, "handler.py")
-
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
-    assert len(python_checks) == 1
-    assert python_checks[0].severity == IssueSeverity.WARNING
-    assert python_checks[0].rule_code == "S101"
-    assert python_checks[0].details["reason"] == "high-risk calls: os.system"
+def test_python_analysis_flags_namespace_mapping_call(source: str) -> None:
+    _assert_python_call(source, "S101", "os.system")
 
 
-def test_scan_zip_reports_rebound_namespace_callable_target(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_reports_rebound_namespace_callable_target() -> None:
     source = "import os\nos.__dict__['system'] = vars\nos.__dict__['system'](os)['popen']('echo hidden')\n"
-    _assert_zip_python_finding_at_path(archive_path, source, "S101", "high-risk calls: os.popen")
+    _assert_python_call(source, "S101", "os.popen")
 
 
-def test_scan_zip_flags_namespace_bound_os_process_launch(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_flags_namespace_bound_os_process_launch() -> None:
     source = (
         "import os\n"
         "namespace = os.__dict__\n"
         "namespace['launch'] = os.posix_spawn\n"
         "namespace['launch']('/bin/sh', ['sh'], {})\n"
     )
-    _assert_zip_python_finding_at_path(archive_path, source, "S101", "high-risk calls: os.posix_spawn")
+    _assert_python_call(source, "S101", "os.posix_spawn")
 
 
 @pytest.mark.parametrize(
@@ -437,9 +403,8 @@ def test_scan_zip_flags_namespace_bound_os_process_launch(tmp_path: Path) -> Non
         ),
     ],
 )
-def test_scan_zip_flags_asyncio_subprocess_python_member(tmp_path: Path, source: str, dangerous_name: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
-    _assert_zip_python_finding_at_path(archive_path, source, "S103", f"high-risk calls: {dangerous_name}")
+def test_python_analysis_flags_asyncio_subprocess(source: str, dangerous_name: str) -> None:
+    _assert_python_call(source, "S103", dangerous_name)
 
 
 @pytest.mark.parametrize(
@@ -452,9 +417,8 @@ def test_scan_zip_flags_asyncio_subprocess_python_member(tmp_path: Path, source:
         ("import runpy\ntype(runpy).__getattribute__(runpy, 'run_path')('payload.py')\n", "runpy.run_path"),
     ],
 )
-def test_scan_zip_flags_runpy_execution_python_member(tmp_path: Path, source: str, dangerous_name: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
-    _assert_zip_python_finding_at_path(archive_path, source, "S108", f"high-risk calls: {dangerous_name}")
+def test_python_analysis_flags_runpy_execution(source: str, dangerous_name: str) -> None:
+    _assert_python_call(source, "S108", dangerous_name)
 
 
 @pytest.mark.parametrize(
@@ -624,10 +588,9 @@ def test_scan_zip_flags_unbound_libraryloader_accessor_dispatch(tmp_path: Path) 
     )
 
 
-def test_scan_zip_flags_webbrowser_controller_getattribute_launch(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_flags_webbrowser_controller_getattribute_launch() -> None:
     source = "import webbrowser\nwebbrowser.get().__getattribute__('open')('https://example.invalid')\n"
-    _assert_zip_python_finding_at_path(archive_path, source, "S109", "high-risk calls: webbrowser.open")
+    _assert_python_call(source, "S109", "webbrowser.open")
 
 
 def test_scan_zip_handles_final_dynamic_accessor_edges(tmp_path: Path) -> None:
@@ -660,8 +623,7 @@ def test_scan_zip_handles_final_dynamic_accessor_edges(tmp_path: Path) -> None:
     assert "ctypes.cdll.unboundgetattr" in s110_reason
 
 
-def test_scan_zip_flags_class_rebound_inert_libraryloader(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_flags_class_rebound_inert_libraryloader() -> None:
     source = (
         "import ctypes\n"
         "loader = ctypes.LibraryLoader(len)\n"
@@ -669,29 +631,23 @@ def test_scan_zip_flags_class_rebound_inert_libraryloader(tmp_path: Path) -> Non
         "del loader._dlltype\n"
         "loader.payload\n"
     )
-    _assert_zip_python_finding_at_path(archive_path, source, "S110", "high-risk calls: ctypes.LibraryLoader.payload")
+    _assert_python_call(source, "S110", "ctypes.LibraryLoader.payload")
 
 
-def test_scan_zip_ignores_safe_class_rebound_inert_libraryloader(tmp_path: Path) -> None:
-    _assert_zip_without_rule(
-        tmp_path,
-        (
-            "import ctypes\n"
-            "loader = ctypes.LibraryLoader(len)\n"
-            "loader.__class__._dlltype = len\n"
-            "del loader._dlltype\n"
-            "loader.payload\n"
-        ),
-        ("S110"),
+def test_python_analysis_ignores_safe_class_rebound_inert_libraryloader() -> None:
+    source = (
+        "import ctypes\n"
+        "loader = ctypes.LibraryLoader(len)\n"
+        "loader.__class__._dlltype = len\n"
+        "del loader._dlltype\n"
+        "loader.payload\n"
     )
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_ignores_shadowed_type_module_class_accessor(tmp_path: Path) -> None:
-    _assert_zip_without_rule(
-        tmp_path,
-        ("import runpy\ntype = len\ntype(runpy).__getattribute__(runpy, 'run_path')('payload.py')\n"),
-        ("S108"),
-    )
+def test_python_analysis_ignores_shadowed_type_module_class_accessor() -> None:
+    source = "import runpy\ntype = len\ntype(runpy).__getattribute__(runpy, 'run_path')('payload.py')\n"
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
 def test_scan_zip_honors_safe_dynamic_member_aliases_and_method_overwrites(tmp_path: Path) -> None:
@@ -746,26 +702,23 @@ def test_scan_zip_resolves_final_ctypes_initializer_edges(tmp_path: Path) -> Non
     assert "ctypes.LibraryLoader.superskiplib" in s110_reason
 
 
-def test_scan_zip_ignores_invalid_ctypes_initializer_delegates(tmp_path: Path) -> None:
-    _assert_zip_without_rule(
-        tmp_path,
-        (
-            "import ctypes\n"
-            "class MissingNameCDLL(ctypes.CDLL):\n"
-            "    def __init__(self, name: str) -> None:\n"
-            "        super().__init__()\n"
-            "ctypes.LibraryLoader(MissingNameCDLL).payload\n"
-            "class DirectMissingNameCDLL(ctypes.CDLL):\n"
-            "    def __init__(self, name: str) -> None:\n"
-            "        ctypes.CDLL.__init__(self)\n"
-            "ctypes.LibraryLoader(DirectMissingNameCDLL).payload\n"
-            "class WrongSelfCDLL(ctypes.CDLL):\n"
-            "    def __init__(self, name: str) -> None:\n"
-            "        ctypes.CDLL.__init__(object(), name)\n"
-            "ctypes.LibraryLoader(WrongSelfCDLL).payload\n"
-        ),
-        ("S110"),
+def test_python_analysis_ignores_invalid_ctypes_initializer_delegates() -> None:
+    source = (
+        "import ctypes\n"
+        "class MissingNameCDLL(ctypes.CDLL):\n"
+        "    def __init__(self, name: str) -> None:\n"
+        "        super().__init__()\n"
+        "ctypes.LibraryLoader(MissingNameCDLL).payload\n"
+        "class DirectMissingNameCDLL(ctypes.CDLL):\n"
+        "    def __init__(self, name: str) -> None:\n"
+        "        ctypes.CDLL.__init__(self)\n"
+        "ctypes.LibraryLoader(DirectMissingNameCDLL).payload\n"
+        "class WrongSelfCDLL(ctypes.CDLL):\n"
+        "    def __init__(self, name: str) -> None:\n"
+        "        ctypes.CDLL.__init__(object(), name)\n"
+        "ctypes.LibraryLoader(WrongSelfCDLL).payload\n"
     )
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
 def test_scan_zip_restores_dynamic_member_defaults_after_namespace_rebinds(tmp_path: Path) -> None:
@@ -787,8 +740,7 @@ def test_scan_zip_restores_dynamic_member_defaults_after_namespace_rebinds(tmp_p
     assert "ctypes.LibraryLoader.payload" in checks_by_rule["S110"].details["reason"]
 
 
-def test_scan_zip_keeps_dynamic_member_deletes_child_scope_local(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_keeps_dynamic_member_deletes_child_scope_local() -> None:
     source = (
         "import ctypes\n"
         "import webbrowser\n"
@@ -801,7 +753,7 @@ def test_scan_zip_keeps_dynamic_member_deletes_child_scope_local(tmp_path: Path)
         "ctypes.windll.payload\n"
         "browser.open([])\n"
     )
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
 def test_scan_zip_flags_empty_kwargs_loader_constructor_and_current_super(tmp_path: Path) -> None:
@@ -1038,16 +990,14 @@ def test_scan_zip_ignores_extensionless_runpy_near_match(tmp_path: Path) -> None
     assert not _has_failed_check(result, "Python Archive Member Security")
 
 
-def test_scan_zip_preserves_possible_runpy_execution_after_conditional_overwrite(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_possible_runpy_execution_after_conditional_overwrite() -> None:
     source = "import runpy\nif replace:\n    runpy.run_path = len\nrunpy.run_path('payload.py')\n"
-    _assert_zip_python_finding_at_path(archive_path, source, "S108", "high-risk calls: runpy.run_path")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
-def test_scan_zip_preserves_possible_runpy_execution_after_forwarded_conditional_overwrite(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_possible_runpy_execution_after_forwarded_conditional_overwrite() -> None:
     source = "import runpy as rp\nmod = rp\nif replace:\n    mod.run_path = len\nrp.run_path('payload.py')\n"
-    _assert_zip_python_finding_at_path(archive_path, source, "S108", "high-risk calls: runpy.run_path")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
 @pytest.mark.parametrize(
@@ -1062,19 +1012,9 @@ def test_scan_zip_preserves_possible_runpy_execution_after_forwarded_conditional
         "getattr(object=rp, name='run_path')('safe')\n",
     ],
 )
-def test_scan_zip_ignores_proven_safe_runpy_late_state(tmp_path: Path, safe_state: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr("handler.py", "import runpy as rp\n" + safe_state)
-
-    result = ZipScanner().scan(str(archive_path))
-
-    assert not any(
-        check.name == "Python Archive Member Security"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == "S108"
-        for check in result.checks
-    )
+def test_python_analysis_ignores_proven_safe_runpy_late_state(safe_state: str) -> None:
+    source = "import runpy as rp\n" + safe_state
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
 @pytest.mark.parametrize(
@@ -1127,10 +1067,8 @@ def test_scan_zip_ignores_proven_safe_runpy_late_state(tmp_path: Path, safe_stat
         ),
     ],
 )
-def test_scan_zip_preserves_boolean_fallback_risk_after_builtin_mutation(
-    tmp_path: Path, source: str, rule_code: str
-) -> None:
-    _assert_zip_python_rule(tmp_path, source, rule_code)
+def test_python_analysis_preserves_boolean_fallback_risk_after_builtin_mutation(source: str, rule_code: str) -> None:
+    assert any(call.rule_code == rule_code for call in high_risk_python_calls_in_source(source.encode()))
 
 
 @pytest.mark.parametrize(
@@ -1146,8 +1084,8 @@ def test_scan_zip_preserves_boolean_fallback_risk_after_builtin_mutation(
         ),
     ],
 )
-def test_scan_zip_preserves_runpy_risk_after_non_executed_shadow(tmp_path: Path, source: str) -> None:
-    _assert_zip_python_rule(tmp_path, source, "S108")
+def test_python_analysis_preserves_runpy_risk_after_non_executed_shadow(source: str) -> None:
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
 def test_scan_zip_preserves_dynamic_member_risk_after_conditional_overwrite(tmp_path: Path) -> None:
@@ -1214,10 +1152,9 @@ def test_scan_zip_preserves_dynamic_member_risk_after_conditional_overwrite(tmp_
         ),
     ],
 )
-def test_scan_zip_preserves_ctypes_risk_after_qualified_control_target(tmp_path: Path, mutation: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_ctypes_risk_after_qualified_control_target(mutation: str) -> None:
     source = "import ctypes as c\n" + mutation + "loader = c.CDLL\nloader('libpayload.so')\n"
-    _assert_zip_python_rule_at_path(archive_path, source, "S110")
+    assert any(call.rule_code == "S110" for call in high_risk_python_calls_in_source(source.encode()))
 
 
 @pytest.mark.parametrize(
@@ -1235,17 +1172,9 @@ def test_scan_zip_preserves_ctypes_risk_after_qualified_control_target(tmp_path:
         ),
     ],
 )
-def test_scan_zip_preserves_safe_final_qualified_control_target(tmp_path: Path, mutation: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_safe_final_qualified_control_target(mutation: str) -> None:
     source = "import ctypes as c\n" + mutation + "loader = c.CDLL\nloader('safe')\n"
-    result = _scan_python_zip_member(archive_path, source, "handler.py")
-
-    assert not any(
-        check.name == "Python Archive Member Security"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == "S110"
-        for check in result.checks
-    )
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
 def test_scan_zip_flags_ctypes_getattr_dynamic_library_name(tmp_path: Path) -> None:
@@ -1295,8 +1224,7 @@ def test_scan_zip_flags_unpacked_getattr_and_unbound_loader_getattr(tmp_path: Pa
     assert "ctypes.windll.kernel32" in python_checks[0].details["reason"]
 
 
-def test_scan_zip_preserves_library_loader_member_risk_after_other_instance_overwrite(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_library_loader_member_risk_after_other_instance_overwrite() -> None:
     source = (
         "import ctypes\n"
         "safe_loader = ctypes.LibraryLoader(ctypes.CDLL)\n"
@@ -1304,13 +1232,10 @@ def test_scan_zip_preserves_library_loader_member_risk_after_other_instance_over
         "live_loader = ctypes.LibraryLoader(ctypes.CDLL)\n"
         "live_loader.payload\n"
     )
-    _assert_zip_python_finding_at_path(archive_path, source, "S110", "high-risk calls: ctypes.LibraryLoader.payload")
+    _assert_python_call(source, "S110", "ctypes.LibraryLoader.payload")
 
 
-def test_scan_zip_preserves_webbrowser_controller_member_risk_after_other_instance_overwrite(
-    tmp_path: Path,
-) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_webbrowser_controller_member_risk_after_other_instance_overwrite() -> None:
     source = (
         "import webbrowser\n"
         "safe = webbrowser.get('safe')\n"
@@ -1318,18 +1243,17 @@ def test_scan_zip_preserves_webbrowser_controller_member_risk_after_other_instan
         "other = webbrowser.get('other')\n"
         "other.open('https://example.invalid')\n"
     )
-    _assert_zip_python_finding_at_path(archive_path, source, "S109", "high-risk calls: webbrowser.open")
+    _assert_python_call(source, "S109", "webbrowser.open")
 
 
-def test_scan_zip_preserves_webbrowser_member_risk_after_other_controller_overwrite(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_webbrowser_member_risk_after_other_controller_overwrite() -> None:
     source = (
         "import webbrowser\n"
         "safe_browser = webbrowser.get('safe')\n"
         "safe_browser.open = len\n"
         "webbrowser.get('other').open('https://example.invalid')\n"
     )
-    _assert_zip_python_finding_at_path(archive_path, source, "S109", "high-risk calls: webbrowser.open")
+    _assert_python_call(source, "S109", "webbrowser.open")
 
 
 def test_scan_zip_preserves_dynamic_member_risk_after_same_name_reassignment(tmp_path: Path) -> None:
@@ -1420,8 +1344,7 @@ def test_scan_zip_restores_loader_method_risk_after_delete(tmp_path: Path) -> No
     assert "ctypes.LibraryLoader.getattrpayload" in python_checks[0].details["reason"]
 
 
-def test_scan_zip_preserves_ctypes_subclass_with_class_local_init_alias(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_ctypes_subclass_with_class_local_init_alias() -> None:
     source = (
         "import ctypes\n"
         "class MyCDLL(ctypes.CDLL):\n"
@@ -1431,9 +1354,10 @@ def test_scan_zip_preserves_ctypes_subclass_with_class_local_init_alias(tmp_path
         "MyCDLL('/tmp/payload.so')\n"
         "ctypes.LibraryLoader(MyCDLL).payload\n"
     )
-    _assert_zip_python_finding_at_path(
-        archive_path, source, "S110", "high-risk calls: ctypes.CDLL, ctypes.LibraryLoader.payload"
-    )
+    assert high_risk_python_calls_in_source(source.encode()) == {
+        HighRiskPythonCall(name="ctypes.CDLL", rule_code="S110"),
+        HighRiskPythonCall(name="ctypes.LibraryLoader.payload", rule_code="S110"),
+    }
 
 
 def test_scan_zip_preserves_ctypes_subclass_class_body_and_qualified_init_aliases(tmp_path: Path) -> None:
@@ -1515,8 +1439,7 @@ def test_scan_zip_preserves_ctypes_subclass_class_body_and_qualified_init_aliase
     assert "ctypes.LibraryLoader.reachable" in python_checks[0].details["reason"]
 
 
-def test_scan_zip_ignores_unreachable_ctypes_cdll_subclass_initializer(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_ignores_unreachable_ctypes_cdll_subclass_initializer() -> None:
     source = (
         "import ctypes\n"
         "class SafeCDLL(ctypes.CDLL):\n"
@@ -1525,11 +1448,10 @@ def test_scan_zip_ignores_unreachable_ctypes_cdll_subclass_initializer(tmp_path:
         "            super().__init__(name)\n"
         "ctypes.LibraryLoader(SafeCDLL).payload\n"
     )
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_preserves_restored_runpy_execution_after_static_overwrite(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_restored_runpy_execution_after_static_overwrite() -> None:
     source = (
         "import runpy\n"
         "original = runpy.run_path\n"
@@ -1537,7 +1459,7 @@ def test_scan_zip_preserves_restored_runpy_execution_after_static_overwrite(tmp_
         "runpy.run_path = original\n"
         "runpy.run_path('payload.py')\n"
     )
-    _assert_zip_python_finding_at_path(archive_path, source, "S108", "high-risk calls: runpy.run_path")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
 @pytest.mark.parametrize(
@@ -1565,15 +1487,14 @@ def test_scan_zip_preserves_restored_runpy_execution_after_static_overwrite(tmp_
         ),
     ],
 )
-def test_scan_zip_preserves_restored_runpy_execution_after_namespace_overwrite(tmp_path: Path, restore: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_restored_runpy_execution_after_namespace_overwrite(restore: str) -> None:
     source = (
         "import runpy\n"
         "import runpy as rp\n"
         "original = runpy.run_path\n"
         "rp.run_path = len\n" + restore + "rp.run_path('payload.py')\n"
     )
-    _assert_zip_python_finding_at_path(archive_path, source, "S108", "high-risk calls: runpy.run_path")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
 @pytest.mark.parametrize(
@@ -1598,10 +1519,9 @@ def test_scan_zip_preserves_restored_runpy_execution_after_namespace_overwrite(t
         ),
     ],
 )
-def test_scan_zip_preserves_safe_runpy_namespace_overwrite(tmp_path: Path, overwrite: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_safe_runpy_namespace_overwrite(overwrite: str) -> None:
     source = "import runpy\n" + overwrite + "runpy.run_path('safe')\n"
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
 @pytest.mark.parametrize(
@@ -1630,33 +1550,30 @@ def test_scan_zip_preserves_safe_runpy_namespace_overwrite(tmp_path: Path, overw
         ),
     ],
 )
-def test_scan_zip_preserves_risk_in_namespace_update_values(tmp_path: Path, source: str, rule_code: str) -> None:
-    _assert_zip_python_rule(tmp_path, source, rule_code)
+def test_python_analysis_preserves_risk_in_namespace_update_values(source: str, rule_code: str) -> None:
+    assert any(call.rule_code == rule_code for call in high_risk_python_calls_in_source(source.encode()))
 
 
-def test_scan_zip_remains_conservative_after_unresolved_namespace_update(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_remains_conservative_after_unresolved_namespace_update() -> None:
     source = (
         "import runpy\nimport ctypes\n"
         "runpy.__dict__.update({**{'run_path': False}})\n"
         "loader = print if runpy.run_path else ctypes.CDLL\n"
         "loader('payload.so')\n"
     )
-    _assert_zip_python_rule_at_path(archive_path, source, "S110")
+    assert any(call.rule_code == "S110" for call in high_risk_python_calls_in_source(source.encode()))
 
 
-def test_scan_zip_remains_conservative_after_helper_builtin_mutation(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_remains_conservative_after_helper_builtin_mutation() -> None:
     source = (
         "import builtins\nimport runpy as rp\n"
         "def disable():\n    builtins.print = False\n"
         "disable()\nrunner = print or rp.run_path\nrunner('payload.py')\n"
     )
-    _assert_zip_python_rule_at_path(archive_path, source, "S108")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
-def test_scan_zip_does_not_treat_shadowed_dict_update_as_builtin_descriptor(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_does_not_treat_shadowed_dict_update_as_builtin_descriptor() -> None:
     source = (
         "import runpy\n"
         "class Safe:\n"
@@ -1668,7 +1585,7 @@ def test_scan_zip_does_not_treat_shadowed_dict_update_as_builtin_descriptor(tmp_
         "dict.update(runpy.__dict__, run_path=runpy.run_path)\n"
         "runpy.run_path('safe')\n"
     )
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
 @pytest.mark.parametrize(
@@ -1678,8 +1595,7 @@ def test_scan_zip_does_not_treat_shadowed_dict_update_as_builtin_descriptor(tmp_
         "import builtins as bi\nbi.dict = Safe\nbi.dict.update",
     ],
 )
-def test_scan_zip_does_not_treat_shadowed_builtins_dict_update_as_descriptor(tmp_path: Path, prefix: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_does_not_treat_shadowed_builtins_dict_update_as_descriptor(prefix: str) -> None:
     source = (
         "import runpy\n"
         "class Safe:\n"
@@ -1690,11 +1606,10 @@ def test_scan_zip_does_not_treat_shadowed_builtins_dict_update_as_descriptor(tmp
         f"{prefix}(runpy.__dict__, run_path=runpy.run_path)\n"
         "runpy.run_path('safe')\n"
     )
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_remains_conservative_after_shadowed_mutating_dict_update(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_remains_conservative_after_shadowed_mutating_dict_update() -> None:
     source = (
         "import builtins\n"
         "import runpy as rp\n"
@@ -1707,7 +1622,7 @@ def test_scan_zip_remains_conservative_after_shadowed_mutating_dict_update(tmp_p
         "runner = print or rp.run_path\n"
         "runner('payload.py')\n"
     )
-    _assert_zip_python_rule_at_path(archive_path, source, "S108")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
 @pytest.mark.parametrize(
@@ -1877,12 +1792,11 @@ def test_scan_zip_remains_conservative_after_shadowed_mutating_dict_update(tmp_p
         ),
     ],
 )
-def test_scan_zip_does_not_exempt_noncanonical_inert_method_dispatch(tmp_path: Path, source: str) -> None:
-    _assert_zip_python_rule(tmp_path, source, "S108")
+def test_python_analysis_does_not_exempt_noncanonical_inert_method_dispatch(source: str) -> None:
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
-def test_scan_zip_detects_restore_after_inert_shadowed_method_is_rebound(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_detects_restore_after_inert_shadowed_method_is_rebound() -> None:
     source = (
         "import runpy as rp\n"
         "original = rp.run_path\n"
@@ -1895,11 +1809,10 @@ def test_scan_zip_detects_restore_after_inert_shadowed_method_is_rebound(tmp_pat
         "Safe.update(rp.__dict__, run_path=original)\n"
         "rp.run_path('payload.py')\n"
     )
-    _assert_zip_python_rule_at_path(archive_path, source, "S108")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
-def test_scan_zip_preserves_inert_method_across_dormant_unknown_call(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_inert_method_across_dormant_unknown_call() -> None:
     source = (
         "import runpy as rp\nrp.run_path = print\n"
         "class Safe:\n"
@@ -1910,11 +1823,10 @@ def test_scan_zip_preserves_inert_method_across_dormant_unknown_call(tmp_path: P
         "    callback()\n"
         "Safe.update()\nrp.run_path('safe')\n"
     )
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_preserves_inert_method_with_literal_class_metadata(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_inert_method_with_literal_class_metadata() -> None:
     source = (
         "import runpy as rp\nrp.run_path = print\n"
         "class Safe:\n"
@@ -1926,42 +1838,37 @@ def test_scan_zip_preserves_inert_method_with_literal_class_metadata(tmp_path: P
         "        pass\n"
         "Safe.update()\nrp.run_path('safe')\n"
     )
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_tracks_module_member_write_through_sys_modules(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_tracks_module_member_write_through_sys_modules() -> None:
     source = (
         "import runpy\nimport sys\n"
         "original = runpy.run_path\nrunpy.run_path = print\n"
         "sys.modules['runpy'].run_path = original\n"
         "runpy.run_path('payload.py')\n"
     )
-    _assert_zip_python_rule_at_path(archive_path, source, "S108")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
-def test_scan_zip_tracks_module_namespace_write_through_sys_modules(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_tracks_module_namespace_write_through_sys_modules() -> None:
     source = (
         "import runpy\nimport sys\n"
         "original = runpy.run_path\nrunpy.run_path = print\n"
         "sys.modules['runpy'].__dict__['run_path'] = original\n"
         "runpy.run_path('payload.py')\n"
     )
-    _assert_zip_python_rule_at_path(archive_path, source, "S108")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
-def test_scan_zip_tracks_module_replacement_through_sys_modules_import(tmp_path: Path) -> None:
-    _assert_ctypes_module_replacement(
-        tmp_path, ("import ctypes\nimport sys\nsys.modules['runpy'] = ctypes\nimport runpy\nrunpy.CDLL('payload')\n")
-    )
+def test_python_analysis_tracks_module_replacement_through_sys_modules_import() -> None:
+    source = "import ctypes\nimport sys\nsys.modules['runpy'] = ctypes\nimport runpy\nrunpy.CDLL('payload')\n"
+    _assert_python_call(source, "S110", "ctypes.CDLL")
 
 
-def test_scan_zip_tracks_module_replacement_through_sys_modules_from_import(tmp_path: Path) -> None:
-    _assert_ctypes_module_replacement(
-        tmp_path,
-        ("import ctypes\nimport sys\nsys.modules['runpy'] = ctypes\nfrom runpy import CDLL\nCDLL('payload')\n"),
-    )
+def test_python_analysis_tracks_module_replacement_through_sys_modules_from_import() -> None:
+    source = "import ctypes\nimport sys\nsys.modules['runpy'] = ctypes\nfrom runpy import CDLL\nCDLL('payload')\n"
+    _assert_python_call(source, "S110", "ctypes.CDLL")
 
 
 @pytest.mark.parametrize(
@@ -1977,12 +1884,11 @@ def test_scan_zip_tracks_module_replacement_through_sys_modules_from_import(tmp_
         "dict.setdefault(sys.modules, 'runpy', ctypes)",
     ],
 )
-def test_scan_zip_tracks_module_replacement_through_sys_modules_method_from_import(
-    tmp_path: Path, replacement_source: str
+def test_python_analysis_tracks_module_replacement_through_sys_modules_method_from_import(
+    replacement_source: str,
 ) -> None:
-    _assert_ctypes_module_replacement(
-        tmp_path, f"import ctypes\nimport sys\n{replacement_source}\nfrom runpy import CDLL\nCDLL('payload')\n"
-    )
+    source = f"import ctypes\nimport sys\n{replacement_source}\nfrom runpy import CDLL\nCDLL('payload')\n"
+    _assert_python_call(source, "S110", "ctypes.CDLL")
 
 
 @pytest.mark.parametrize(
@@ -1992,22 +1898,17 @@ def test_scan_zip_tracks_module_replacement_through_sys_modules_method_from_impo
         "sys.modules.__setitem__('runpy', ctypes)",
     ],
 )
-def test_scan_zip_tracks_module_replacement_through_sys_modules_wildcard_import(
-    tmp_path: Path, replacement_source: str
-) -> None:
-    _assert_ctypes_module_replacement(
-        tmp_path, f"import ctypes\nimport sys\n{replacement_source}\nfrom runpy import *\nCDLL('payload')\n"
-    )
+def test_python_analysis_tracks_module_replacement_through_sys_modules_wildcard_import(replacement_source: str) -> None:
+    source = f"import ctypes\nimport sys\n{replacement_source}\nfrom runpy import *\nCDLL('payload')\n"
+    _assert_python_call(source, "S110", "ctypes.CDLL")
 
 
-def test_scan_zip_ignores_missing_member_after_sys_modules_import_replacement(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_ignores_missing_member_after_sys_modules_import_replacement() -> None:
     source = "import ctypes\nimport sys\nsys.modules['runpy'] = ctypes\nimport runpy\nrunpy.run_path('payload.py')\n"
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_reimports_tracked_module_after_sys_modules_deletion(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_reimports_tracked_module_after_sys_modules_deletion() -> None:
     source = (
         "import runpy\nimport sys\n"
         "runpy.run_path = print\n"
@@ -2015,7 +1916,7 @@ def test_scan_zip_reimports_tracked_module_after_sys_modules_deletion(tmp_path: 
         "import runpy as rp\n"
         "rp.run_path('payload.py')\n"
     )
-    _assert_zip_python_rule_at_path(archive_path, source, "S108")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
 @pytest.mark.parametrize(
@@ -2088,39 +1989,6 @@ def test_scan_zip_reimports_tracked_module_after_sys_modules_deletion(tmp_path: 
             "import runpy as rp\nimport types\n"
             "original = rp.run_path\nrp.run_path = print\n"
             "class Meta(types.ModuleType):\n"
-            "    def __getattribute__(self, name):\n"
-            "        if name == 'run_path':\n"
-            "            return original\n"
-            "        return super().__getattribute__(name)\n"
-            "rp.__class__ = Meta\n"
-            "rp.run_path('payload.py')\n"
-        ),
-        (
-            "import runpy as rp\nimport types\n"
-            "original = rp.run_path\nrp.run_path = print\n"
-            "class Meta(types.ModuleType):\n"
-            "    def __getattribute__(self, name):\n"
-            "        if name == 'run_path':\n"
-            "            return original\n"
-            "        return super().__getattribute__(name)\n"
-            "rp.__class__ = Meta\n"
-            "getattr(rp, 'run_path')('payload.py')\n"
-        ),
-        (
-            "import runpy as rp\nimport types\n"
-            "original = rp.run_path\nrp.run_path = print\n"
-            "class Meta(types.ModuleType):\n"
-            "    def __getattribute__(self, name):\n"
-            "        if name == 'run_path':\n"
-            "            return original\n"
-            "        return super().__getattribute__(name)\n"
-            "rp.__class__ = Meta\n"
-            "rp.__getattribute__('run_path')('payload.py')\n"
-        ),
-        (
-            "import runpy as rp\nimport types\n"
-            "original = rp.run_path\nrp.run_path = print\n"
-            "class Meta(types.ModuleType):\n"
             "    def __setattr__(self, name, value):\n"
             "        if name == 'trigger':\n"
             "            object.__setattr__(self, 'run_path', original)\n"
@@ -2140,74 +2008,6 @@ def test_scan_zip_reimports_tracked_module_after_sys_modules_deletion(tmp_path: 
             "rp.__class__ = Meta\n"
             "vars(rp).update(marker=1)\n"
             "rp.run_path('payload.py')\n"
-        ),
-        (
-            "import runpy as rp\nimport types\n"
-            "original = rp.run_path\nrp.run_path = print\n"
-            "class Meta(types.ModuleType):\n"
-            "    def __getattribute__(self, name):\n"
-            "        if name == '__dict__':\n"
-            "            return {'run_path': original}\n"
-            "        return super().__getattribute__(name)\n"
-            "rp.__class__ = Meta\n"
-            "rp.__dict__['run_path']('payload.py')\n"
-        ),
-        (
-            "import runpy as rp\nimport types\n"
-            "original = rp.run_path\nrp.run_path = print\n"
-            "class Meta(types.ModuleType):\n"
-            "    def __getattribute__(self, name):\n"
-            "        if name == '__dict__':\n"
-            "            return {'run_path': original}\n"
-            "        return super().__getattribute__(name)\n"
-            "rp.__class__ = Meta\n"
-            "getattr(rp, '__dict__')['run_path']('payload.py')\n"
-        ),
-        (
-            "import runpy as rp\nimport types\n"
-            "original = rp.run_path\nrp.run_path = print\n"
-            "class Meta(types.ModuleType):\n"
-            "    def __getattribute__(self, name):\n"
-            "        if name == '__dict__':\n"
-            "            return {'run_path': original}\n"
-            "        return super().__getattribute__(name)\n"
-            "rp.__class__ = Meta\n"
-            "dict.__getitem__(rp.__dict__, 'run_path')('payload.py')\n"
-        ),
-        (
-            "import runpy as rp\nimport types\n"
-            "original = rp.run_path\nrp.run_path = print\n"
-            "class Meta(types.ModuleType):\n"
-            "    def __getattribute__(self, name):\n"
-            "        if name == '__dict__':\n"
-            "            return {'run_path': original}\n"
-            "        return super().__getattribute__(name)\n"
-            "rp.__class__ = Meta\n"
-            "namespace = rp.__dict__\n"
-            "namespace['run_path']('payload.py')\n"
-        ),
-        (
-            "import runpy as rp\nimport types\n"
-            "original = rp.run_path\nrp.run_path = print\n"
-            "class Meta(types.ModuleType):\n"
-            "    def __getattribute__(self, name):\n"
-            "        if name == '__dict__':\n"
-            "            return {'run_path': original}\n"
-            "        return super().__getattribute__(name)\n"
-            "rp.__class__ = Meta\n"
-            "rp.__getattribute__('__dict__')['run_path']('payload.py')\n"
-        ),
-        (
-            "import runpy as rp\nimport types\n"
-            "original = rp.run_path\nrp.run_path = print\n"
-            "class Meta(types.ModuleType):\n"
-            "    def __getattribute__(self, name):\n"
-            "        if name == '__dict__':\n"
-            "            return {'run_path': original}\n"
-            "        return super().__getattribute__(name)\n"
-            "rp.__class__ = Meta\n"
-            "namespace = rp.__getattribute__('__dict__')\n"
-            "namespace['run_path']('payload.py')\n"
         ),
         (
             "import builtins\nimport runpy as rp\nimport sys\n"
@@ -2327,12 +2127,45 @@ def test_scan_zip_reimports_tracked_module_after_sys_modules_deletion(tmp_path: 
         ),
     ],
 )
-def test_scan_zip_invalidates_state_after_user_protocol_dispatch(tmp_path: Path, source: str) -> None:
-    _assert_zip_python_rule(tmp_path, source, "S108")
+def test_python_analysis_invalidates_state_after_user_protocol_dispatch(source: str) -> None:
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
-def test_scan_zip_invalidates_state_after_implicit_builtin_object_dunder_dispatch(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+@pytest.mark.parametrize(
+    ("member", "value", "access"),
+    [
+        ("run_path", "original", "rp.run_path('payload.py')\n"),
+        ("run_path", "original", "getattr(rp, 'run_path')('payload.py')\n"),
+        ("run_path", "original", "rp.__getattribute__('run_path')('payload.py')\n"),
+        ("__dict__", "{'run_path': original}", "rp.__dict__['run_path']('payload.py')\n"),
+        ("__dict__", "{'run_path': original}", "getattr(rp, '__dict__')['run_path']('payload.py')\n"),
+        ("__dict__", "{'run_path': original}", "dict.__getitem__(rp.__dict__, 'run_path')('payload.py')\n"),
+        ("__dict__", "{'run_path': original}", "namespace = rp.__dict__\nnamespace['run_path']('payload.py')\n"),
+        ("__dict__", "{'run_path': original}", "rp.__getattribute__('__dict__')['run_path']('payload.py')\n"),
+        (
+            "__dict__",
+            "{'run_path': original}",
+            "namespace = rp.__getattribute__('__dict__')\nnamespace['run_path']('payload.py')\n",
+        ),
+    ],
+)
+def test_python_analysis_detects_module_override_restoring_callable(member: str, value: str, access: str) -> None:
+    source = (
+        "import runpy as rp\n"
+        "import types\n"
+        "original = rp.run_path\n"
+        "rp.run_path = print\n"
+        "class Meta(types.ModuleType):\n"
+        "    def __getattribute__(self, name):\n"
+        f"        if name == '{member}':\n"
+        f"            return {value}\n"
+        "        return super().__getattribute__(name)\n"
+        "rp.__class__ = Meta\n" + access
+    )
+    _assert_python_call(source, "S108", "runpy.run_path")
+
+
+def test_python_analysis_invalidates_state_after_implicit_builtin_object_dunder_dispatch() -> None:
     source = (
         "import runpy\n"
         "original = runpy.run_path\n"
@@ -2342,7 +2175,7 @@ def test_scan_zip_invalidates_state_after_implicit_builtin_object_dunder_dispatc
         "object.__getattribute__(mutate, '__call__')()\n"
         "runpy.run_path('payload.py')\n"
     )
-    _assert_zip_python_rule_at_path(archive_path, source, "S108")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
 @pytest.mark.parametrize(
@@ -2358,8 +2191,7 @@ def test_scan_zip_invalidates_state_after_implicit_builtin_object_dunder_dispatc
         "match 1:\n    case _ if b:\n        pass\n",
     ],
 )
-def test_scan_zip_invalidates_state_after_noncanonical_module_truth_test(tmp_path: Path, truth_test: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_invalidates_state_after_noncanonical_module_truth_test(truth_test: str) -> None:
     source = (
         "import builtins as b\nimport runpy as rp\nimport types\n"
         "class Meta(types.ModuleType):\n"
@@ -2369,7 +2201,7 @@ def test_scan_zip_invalidates_state_after_noncanonical_module_truth_test(tmp_pat
         "b.__class__ = Meta\n" + truth_test + "runner = print or rp.run_path\n"
         "runner('payload.py')\n"
     )
-    _assert_zip_python_rule_at_path(archive_path, source, "S108")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
 @pytest.mark.parametrize(
@@ -2405,8 +2237,7 @@ def test_scan_zip_invalidates_state_after_noncanonical_module_truth_test(tmp_pat
         "unused = (item for item in b)\n",
     ],
 )
-def test_scan_zip_invalidates_state_after_noncanonical_module_protocol_use(tmp_path: Path, protocol_use: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_invalidates_state_after_noncanonical_module_protocol_use(protocol_use: str) -> None:
     source = (
         "import builtins as b\nimport runpy as rp\nimport types\n"
         "class Meta(types.ModuleType):\n"
@@ -2456,11 +2287,10 @@ def test_scan_zip_invalidates_state_after_noncanonical_module_protocol_use(tmp_p
         "b.__class__ = Meta\n" + protocol_use + "runner = print or rp.run_path\n"
         "runner('payload.py')\n"
     )
-    _assert_zip_python_rule_at_path(archive_path, source, "S108")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
-def test_scan_zip_does_not_execute_deferred_noncanonical_module_protocol(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_does_not_execute_deferred_noncanonical_module_protocol() -> None:
     source = (
         "import builtins as b\nimport runpy as rp\nimport types\n"
         "rp.run_path = print\n"
@@ -2472,11 +2302,10 @@ def test_scan_zip_does_not_execute_deferred_noncanonical_module_protocol(tmp_pat
         "unused = (item for item in [1] if b)\n"
         "rp.run_path('safe')\n"
     )
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_does_not_invalidate_state_after_module_identity_comparison(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_does_not_invalidate_state_after_module_identity_comparison() -> None:
     source = (
         "import builtins as b\nimport runpy as rp\nimport types\n"
         "rp.run_path = print\n"
@@ -2493,11 +2322,10 @@ def test_scan_zip_does_not_invalidate_state_after_module_identity_comparison(tmp
         "        pass\n"
         "rp.run_path('safe')\n"
     )
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_does_not_evaluate_postponed_protocol_annotations(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_does_not_evaluate_postponed_protocol_annotations() -> None:
     source = (
         "from __future__ import annotations\n"
         "import builtins as b\nimport runpy as rp\nimport types\n"
@@ -2512,11 +2340,10 @@ def test_scan_zip_does_not_evaluate_postponed_protocol_annotations(tmp_path: Pat
         "    pass\n"
         "rp.run_path('safe')\n"
     )
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_does_not_evaluate_empty_comprehension_filters(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_does_not_evaluate_empty_comprehension_filters() -> None:
     source = (
         "import builtins as b\nimport runpy as rp\nimport types\n"
         "rp.run_path = print\n"
@@ -2528,22 +2355,20 @@ def test_scan_zip_does_not_evaluate_empty_comprehension_filters(tmp_path: Path) 
         "unused = [item for item in [] if b]\n"
         "rp.run_path('safe')\n"
     )
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_does_not_evaluate_lambda_body_in_comprehension(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_does_not_evaluate_lambda_body_in_comprehension() -> None:
     source = (
         "import runpy as rp\n"
         "rp.run_path = print\n"
         "unused = [(lambda: callback()) for item in [1]]\n"
         "rp.run_path('safe')\n"
     )
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_tracks_restored_builtins_dict_descriptor(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_tracks_restored_builtins_dict_descriptor() -> None:
     source = (
         "import builtins\n"
         "import runpy\n"
@@ -2559,7 +2384,7 @@ def test_scan_zip_tracks_restored_builtins_dict_descriptor(tmp_path: Path) -> No
         "builtins.dict.update(runpy.__dict__, run_path=original)\n"
         "runpy.run_path('payload.py')\n"
     )
-    _assert_zip_python_finding_at_path(archive_path, source, "S108", "high-risk calls: runpy.run_path")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
 @pytest.mark.parametrize(
@@ -2569,10 +2394,9 @@ def test_scan_zip_tracks_restored_builtins_dict_descriptor(tmp_path: Path) -> No
         ("import builtins\n    builtins.dict = Safe\n", "builtins.dict.update"),
     ],
 )
-def test_scan_zip_preserves_canonical_dict_descriptor_after_conditional_shadow(
-    tmp_path: Path, shadow: str, restore: str
+def test_python_analysis_preserves_canonical_dict_descriptor_after_conditional_shadow(
+    shadow: str, restore: str
 ) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
     source = (
         "import runpy\n"
         "original = runpy.run_path\n"
@@ -2586,43 +2410,37 @@ def test_scan_zip_preserves_canonical_dict_descriptor_after_conditional_shadow(
         f"{restore}(runpy.__dict__, run_path=original)\n"
         "runpy.run_path('payload.py')\n"
     )
-    _assert_zip_python_finding_at_path(archive_path, source, "S108", "high-risk calls: runpy.run_path")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
-def test_scan_zip_preserves_runpy_execution_after_import_rebinds_module(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_runpy_execution_after_import_rebinds_module() -> None:
     source = (
         "class Dummy:\n    pass\nrunpy = Dummy()\nrunpy.run_path = len\nimport runpy\nrunpy.run_path('payload.py')\n"
     )
-    _assert_zip_python_finding_at_path(archive_path, source, "S108", "high-risk calls: runpy.run_path")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
-def test_scan_zip_clears_imported_static_members_after_alias_rebind(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_clears_imported_static_members_after_alias_rebind() -> None:
     source = "class Safe:\n    run_path = len\nimport runpy as rp\nrp = Safe()\nrp.run_path([])\n"
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_preserves_safe_module_member_overwrite_after_reimport(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_safe_module_member_overwrite_after_reimport() -> None:
     source = "import runpy as rp\nrp.run_path = len\nimport runpy as rp\nrp.run_path([])\n"
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_preserves_safe_module_member_overwrite_after_alias_reimport(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_safe_module_member_overwrite_after_alias_reimport() -> None:
     source = "import runpy as rp\nrp.run_path = print\nrp = object()\nimport runpy as rp\nrp.run_path('safe')\n"
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_preserves_safe_module_member_overwrite_after_same_name_reimport(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_safe_module_member_overwrite_after_same_name_reimport() -> None:
     source = "import runpy\nrunpy.run_path = print\nrunpy = object()\nimport runpy\nrunpy.run_path('safe')\n"
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_does_not_apply_unexecuted_member_write_to_reimport(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_does_not_apply_unexecuted_member_write_to_reimport() -> None:
     source = (
         "import runpy as rp\n"
         "def never_called():\n"
@@ -2630,28 +2448,23 @@ def test_scan_zip_does_not_apply_unexecuted_member_write_to_reimport(tmp_path: P
         "import runpy as mod\n"
         "mod.run_path('payload.py')\n"
     )
-    _assert_zip_python_rule_at_path(archive_path, source, "S108")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
-def test_scan_zip_preserves_runpy_member_after_harmless_reimport(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_runpy_member_after_harmless_reimport() -> None:
     source = "import runpy as rp\nimport runpy as rp\nrp.run_path('payload.py')\n"
-    _assert_zip_python_finding_at_path(archive_path, source, "S108", "high-risk calls: runpy.run_path")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
 @pytest.mark.parametrize("rebinding", ["rp = rp", "rp = runpy"])
-def test_scan_zip_preserves_runpy_member_after_module_preserving_alias_assignment(
-    tmp_path: Path, rebinding: str
-) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_runpy_member_after_module_preserving_alias_assignment(rebinding: str) -> None:
     source = f"import runpy\nimport runpy as rp\n{rebinding}\nrp.run_path('payload.py')\n"
-    _assert_zip_python_finding_at_path(archive_path, source, "S108", "high-risk calls: runpy.run_path")
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
-def test_scan_zip_preserves_safe_runpy_overwrite_before_conditional(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_preserves_safe_runpy_overwrite_before_conditional() -> None:
     source = "import runpy\nrunpy.run_path = len\nif replace:\n    runpy.run_path = str\nrunpy.run_path([])\n"
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
 @pytest.mark.parametrize(
@@ -2663,8 +2476,8 @@ def test_scan_zip_preserves_safe_runpy_overwrite_before_conditional(tmp_path: Pa
         "import webbrowser\nwebbrowser.open = len\nwebbrowser.open([])\n",
     ],
 )
-def test_scan_zip_allows_shadowed_direct_python_member_primitives(tmp_path: Path, source: str) -> None:
-    _assert_shadowed_member_primitive(tmp_path, source, ("model_bundle.zip"))
+def test_python_analysis_allows_shadowed_direct_primitives(source: str) -> None:
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
 @pytest.mark.parametrize(
@@ -2962,16 +2775,15 @@ def test_scan_zip_allows_shadowed_direct_python_member_primitives(tmp_path: Path
         ),
     ],
 )
-def test_scan_zip_ignores_benign_namespace_mapping_call(tmp_path: Path, source: str) -> None:
-    _assert_zip_python_member_safe(tmp_path, source)
+def test_python_analysis_ignores_benign_namespace_mapping_call(source: str) -> None:
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_flags_inert_libraryloader_dlltype_mapping_rebound(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_flags_inert_libraryloader_dlltype_mapping_rebound() -> None:
     source = (
         "import ctypes\nloader = ctypes.LibraryLoader(len)\nloader.__dict__['_dlltype'] = ctypes.CDLL\nloader.payload\n"
     )
-    _assert_zip_python_rule_at_path(archive_path, source, "S110")
+    assert any(call.rule_code == "S110" for call in high_risk_python_calls_in_source(source.encode()))
 
 
 @pytest.mark.parametrize(
@@ -3216,14 +3028,13 @@ def test_scan_zip_flags_inert_libraryloader_dlltype_mapping_rebound(tmp_path: Pa
         ),
     ],
 )
-def test_scan_zip_flags_rebound_safe_proof_execution(tmp_path: Path, source: str, rule_code: str) -> None:
-    _assert_zip_python_rule(tmp_path, source, rule_code)
+def test_python_analysis_flags_rebound_safe_proof_execution(source: str, rule_code: str) -> None:
+    assert any(call.rule_code == rule_code for call in high_risk_python_calls_in_source(source.encode()))
 
 
-def test_scan_zip_ignores_shadowed_namespace_mapping_helper(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_ignores_shadowed_namespace_mapping_helper() -> None:
     source = "import os\nvars = lambda _: {'system': print}\nvars(os)['system']('safe')\n"
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
 @pytest.mark.parametrize(
@@ -3240,14 +3051,13 @@ def test_scan_zip_ignores_shadowed_namespace_mapping_helper(tmp_path: Path) -> N
         "flag = False\nif flag:\n    __builtins__ = {'eval': print}\n__builtins__['ev' + 'al']('1 + 1')\n",
     ],
 )
-def test_scan_zip_flags_implicit_builtins_mapping_dangerous_python_member(tmp_path: Path, source: str) -> None:
-    _assert_zip_builtin_eval_rule(tmp_path, source)
+def test_python_analysis_flags_implicit_builtins_mapping_call(source: str) -> None:
+    _assert_python_call(source, "S104", "builtins.eval")
 
 
-def test_scan_zip_ignores_shadowed_implicit_builtins_mapping(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_ignores_shadowed_implicit_builtins_mapping() -> None:
     source = "__builtins__ = {'eval': print}\n__builtins__['eval']('safe')\n"
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
 @pytest.mark.parametrize(
@@ -3297,8 +3107,8 @@ def test_scan_zip_ignores_shadowed_implicit_builtins_mapping(tmp_path: Path) -> 
         "def run():\n    __builtins__ = {'eval': print}\n    globals()['__builtins__']['eval']('1 + 1')\nrun()\n",
     ],
 )
-def test_scan_zip_flags_globals_builtins_mapping_dangerous_python_member(tmp_path: Path, source: str) -> None:
-    _assert_zip_builtin_eval_rule(tmp_path, source)
+def test_python_analysis_flags_globals_builtins_mapping_call(source: str) -> None:
+    _assert_python_call(source, "S104", "builtins.eval")
 
 
 @pytest.mark.parametrize(
@@ -3326,8 +3136,8 @@ def test_scan_zip_flags_globals_builtins_mapping_dangerous_python_member(tmp_pat
         "import os\ndict.get(globals(), '__builtins__', os.__dict__)['system']('safe')\n",
     ],
 )
-def test_scan_zip_ignores_shadowed_globals_builtins_mapping(tmp_path: Path, source: str) -> None:
-    _assert_zip_python_member_safe(tmp_path, source)
+def test_python_analysis_ignores_shadowed_globals_builtins_mapping(source: str) -> None:
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
 @pytest.mark.parametrize(
@@ -3362,20 +3172,18 @@ def test_scan_zip_ignores_shadowed_globals_builtins_mapping(tmp_path: Path, sour
         "(locals()['__builtins__']['eval']('safe') for _ in (1,))\n",
     ],
 )
-def test_scan_zip_ignores_non_module_local_mappings(tmp_path: Path, source: str) -> None:
-    _assert_zip_python_member_safe(tmp_path, source)
+def test_python_analysis_ignores_non_module_local_mappings(source: str) -> None:
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_ignores_conditionally_bound_local_namespace_without_global_fallback(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_ignores_conditionally_bound_local_namespace_without_global_fallback() -> None:
     source = "def run(flag, safe):\n    if flag:\n        os = safe\n    os.system('safe')\n"
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_scan_zip_ignores_conditionally_bound_local_builtins_without_global_fallback(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_ignores_conditionally_bound_local_builtins_without_global_fallback() -> None:
     source = "def run(flag):\n    if flag:\n        __builtins__ = {'eval': print}\n    __builtins__['eval']('safe')\n"
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
 @pytest.mark.parametrize(
@@ -3410,23 +3218,14 @@ def test_scan_zip_ignores_conditionally_bound_local_builtins_without_global_fall
         "import os\nfor _ in (1,):\n    continue\n    os.__dict__['system'] = print\nos.system('echo hidden')\n",
     ],
 )
-def test_scan_zip_flags_namespace_member_rebound_to_dangerous_callable(tmp_path: Path, source: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
-    result = _scan_python_zip_member(archive_path, source, "handler.py")
-
-    assert any(
-        check.name == "Python Archive Member Security"
-        and check.status == CheckStatus.FAILED
-        and check.details["reason"] == "high-risk calls: os.system"
-        for check in result.checks
-    )
+def test_python_analysis_flags_namespace_member_rebound_to_dangerous_callable(source: str) -> None:
+    _assert_python_call(source, "S101", "os.system")
 
 
-def test_scan_zip_bounds_large_concatenated_getattr_names(tmp_path: Path) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
+def test_python_analysis_bounds_large_concatenated_getattr_names() -> None:
     padding = " + ".join(["''"] * 300)
     source = f"import os\ngetattr(os, 'sys' + {padding} + 'tem')('echo hidden')\n"
-    _assert_zip_python_member_safe_at_path(archive_path, source)
+    assert not high_risk_python_calls_in_source(source.encode())
 
 
 def test_scan_zip_flags_padded_split_literal_getattr_name(tmp_path: Path) -> None:
@@ -3443,54 +3242,44 @@ def test_scan_zip_flags_padded_split_literal_getattr_name(tmp_path: Path) -> Non
     )
 
 
-def test_scan_zip_flags_rebound_dangerous_python_member(tmp_path: Path) -> None:
-    _assert_zip_subprocess_warning(
-        tmp_path, ("import subprocess\nrunner = subprocess.run\nrunner(['echo', 'hidden'], check=False)\n")
+def test_python_analysis_flags_rebound_call() -> None:
+    source = "import subprocess\nrunner = subprocess.run\nrunner(['echo', 'hidden'], check=False)\n"
+    _assert_python_call(source, "S103", "subprocess.run")
+
+
+def test_python_analysis_flags_default_rebound_call() -> None:
+    source = (
+        "import subprocess\ndef handler(runner=subprocess.run) -> None:\n    runner(['echo', 'hidden'], check=False)\n"
     )
+    _assert_python_call(source, "S103", "subprocess.run")
 
 
-def test_scan_zip_flags_default_rebound_dangerous_python_member(tmp_path: Path) -> None:
-    _assert_zip_subprocess_warning(
-        tmp_path,
-        (
-            "import subprocess\ndef handler(runner=subprocess.run) -> None:\n"
-            "    runner(['echo', 'hidden'], check=False)\n"
-        ),
+def test_python_analysis_scopes_shadowed_import_to_function() -> None:
+    source = (
+        "import subprocess\n"
+        "def helper() -> str:\n"
+        "    import os as subprocess\n"
+        "    return subprocess.getcwd()\n"
+        "def handler() -> None:\n"
+        "    subprocess.run(['echo', 'hidden'], check=False)\n"
     )
+    _assert_python_call(source, "S103", "subprocess.run")
 
 
-def test_scan_zip_import_aliases_are_scoped_per_python_member(tmp_path: Path) -> None:
-    _assert_zip_member_subprocess_call(
-        tmp_path,
-        (
-            "import subprocess\n"
-            "def helper() -> str:\n"
-            "    import os as subprocess\n"
-            "    return subprocess.getcwd()\n"
-            "def handler() -> None:\n"
-            "    subprocess.run(['echo', 'hidden'], check=False)\n"
-        ),
+def test_python_analysis_method_does_not_capture_class_attribute_alias() -> None:
+    source = (
+        "import subprocess\n"
+        "class Handler:\n"
+        "    subprocess = None\n"
+        "    def run(self) -> None:\n"
+        "        subprocess.run(['echo', 'hidden'], check=False)\n"
     )
+    _assert_python_call(source, "S103", "subprocess.run")
 
 
-def test_scan_zip_method_does_not_capture_class_attribute_alias(tmp_path: Path) -> None:
-    _assert_zip_member_subprocess_call(
-        tmp_path,
-        (
-            "import subprocess\n"
-            "class Handler:\n"
-            "    subprocess = None\n"
-            "    def run(self) -> None:\n"
-            "        subprocess.run(['echo', 'hidden'], check=False)\n"
-        ),
-    )
-
-
-def test_scan_zip_empty_loop_target_does_not_hide_later_dangerous_call(tmp_path: Path) -> None:
-    _assert_zip_member_subprocess_call(
-        tmp_path,
-        ("import subprocess\nfor subprocess in ():\n    pass\nsubprocess.run(['echo', 'hidden'], check=False)\n"),
-    )
+def test_python_analysis_empty_loop_target_does_not_hide_later_dangerous_call() -> None:
+    source = "import subprocess\nfor subprocess in ():\n    pass\nsubprocess.run(['echo', 'hidden'], check=False)\n"
+    _assert_python_call(source, "S103", "subprocess.run")
 
 
 def test_eager_generator_consumer_applies_safe_module_member_overwrite() -> None:
@@ -3532,30 +3321,25 @@ def test_scan_zip_nonempty_loop_target_shadows_dangerous_import(tmp_path: Path) 
     )
 
 
-def test_scan_zip_conditional_target_does_not_hide_later_dangerous_call(tmp_path: Path) -> None:
-    _assert_zip_member_subprocess_call(
-        tmp_path,
-        ("import subprocess\nif False:\n    subprocess = None\nsubprocess.run(['echo', 'hidden'], check=False)\n"),
+def test_python_analysis_conditional_target_does_not_hide_later_dangerous_call() -> None:
+    source = "import subprocess\nif False:\n    subprocess = None\nsubprocess.run(['echo', 'hidden'], check=False)\n"
+    _assert_python_call(source, "S103", "subprocess.run")
+
+
+def test_python_analysis_conditional_aliases_preserve_dangerous_branch() -> None:
+    source = (
+        "if __name__:\n"
+        "    import subprocess as sp\n"
+        "else:\n"
+        "    import os as sp\n"
+        "sp.run(['echo', 'hidden'], check=False)\n"
     )
+    _assert_python_call(source, "S103", "subprocess.run")
 
 
-def test_scan_zip_conditional_aliases_preserve_dangerous_branch(tmp_path: Path) -> None:
-    _assert_zip_member_subprocess_call(
-        tmp_path,
-        (
-            "if __name__:\n"
-            "    import subprocess as sp\n"
-            "else:\n"
-            "    import os as sp\n"
-            "sp.run(['echo', 'hidden'], check=False)\n"
-        ),
-    )
-
-
-def test_scan_zip_loop_body_alias_survives_to_later_dangerous_call(tmp_path: Path) -> None:
-    _assert_zip_member_subprocess_call(
-        tmp_path, ("for _ in (1,):\n    import subprocess as sp\nsp.run(['echo', 'hidden'], check=False)\n")
-    )
+def test_python_analysis_loop_body_alias_survives_to_later_dangerous_call() -> None:
+    source = "for _ in (1,):\n    import subprocess as sp\nsp.run(['echo', 'hidden'], check=False)\n"
+    _assert_python_call(source, "S103", "subprocess.run")
 
 
 def test_scan_zip_ignores_shadowed_dangerous_import_name(tmp_path: Path) -> None:
@@ -3667,7 +3451,15 @@ def test_scan_npz_flags_extensionless_pe_member_with_late_header(tmp_path: Path)
     assert executable_checks[0].details["entry"] == "bin/runme"
 
 
-def test_scan_npz_marks_unconfirmed_pe_pointer_inconclusive(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("member", "python_limit"),
+    [
+        ("bin/runme", 64),
+        pytest.param("handler.py", 64, id="pe-disguised-as-python"),
+        pytest.param("handler.py", 63, id="pe-beyond-python-limit"),
+    ],
+)
+def test_scan_npz_marks_unconfirmed_pe_pointer_inconclusive(tmp_path: Path, member: str, python_limit: int) -> None:
     """A bounded PE probe cannot report an executable without confirmation bytes."""
     archive_path = tmp_path / "model_bundle.npz"
     payload = bytearray(64)
@@ -3675,17 +3467,18 @@ def test_scan_npz_marks_unconfirmed_pe_pointer_inconclusive(tmp_path: Path) -> N
     payload[0x3C:0x40] = ((1024 * 1024) + 1).to_bytes(4, "little")
     with zipfile.ZipFile(archive_path, "w") as archive:
         archive.writestr("arrays.npy", _npy_payload())
-        archive.writestr("bin/runme", payload)
+        archive.writestr(member, payload)
 
-    result = ZipScanner().scan(str(archive_path))
+    result = ZipScanner(config={"max_mar_python_analysis_bytes": python_limit}).scan(str(archive_path))
 
     assert result.success is False
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "zip_executable_member_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert not any(
-        check.name == "Executable Archive Member Detection" and check.severity == IssueSeverity.WARNING
-        for check in result.checks
-    )
+    checks = _failed_checks_named(result, "Executable Archive Member Detection")
+    assert len(checks) == 1
+    assert checks[0].severity == IssueSeverity.INFO
+    assert checks[0].details["analysis_incomplete"] is True
+    assert checks[0].location == f"{archive_path}:{member}"
 
 
 @pytest.mark.parametrize(
@@ -4050,6 +3843,24 @@ def test_scan_zip_python_member_emits_accurate_rule_code(
         ),
         (b"import operator, os\noperator.attrgetter('system', **{})(os)('id')\n", "S101", "os.system"),
         (b"import operator, os\noperator.itemgetter('system')(os.__dict__, **{})('id')\n", "S101", "os.system"),
+        (
+            b"from operator import attrgetter\nimport subprocess\n"
+            b"runner = attrgetter('run')(subprocess)\nrunner(['id'], check=False)\n",
+            "S103",
+            "subprocess.run",
+        ),
+        (b"import operator\nimport os\noperator.methodcaller('system', 'id')(os)\n", "S101", "os.system"),
+        (
+            b"from operator import methodcaller\nimport subprocess\n"
+            b"methodcaller('run', ['id'], check=False)(subprocess)\n",
+            "S103",
+            "subprocess.run",
+        ),
+        (
+            b"from operator import methodcaller\nimport os\nmethodcaller('__getattribute__', 'system')(os)('id')\n",
+            "S101",
+            "os.system",
+        ),
     ],
 )
 def test_high_risk_python_calls_resolves_operator_accessor_execution(
@@ -4177,6 +3988,8 @@ def test_high_risk_python_calls_resolves_operator_accessor_execution(
             b"writer = operator.methodcaller('update', {**{'run': os.system}, 'run': print})\n"
             b"writer(payload)\noperator.itemgetter('run')(payload)('safe')\n"
         ),
+        b"from operator import attrgetter\nclass Safe:\n    system = 'label'\nvalue = attrgetter('system')(Safe())\n",
+        b"from operator import methodcaller\nimport os\nmethodcaller('getcwd')(os)\n",
     ],
 )
 def test_high_risk_python_calls_ignores_benign_operator_accessor_names(source: bytes) -> None:
@@ -4185,133 +3998,29 @@ def test_high_risk_python_calls_ignores_benign_operator_accessor_names(source: b
     assert not calls
 
 
-@pytest.mark.parametrize(
-    ("source", "expected_rule_code", "expected_call"),
-    [
-        (
-            "import operator\nimport os\noperator.attrgetter('system')(os)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            "import operator\nimport os\noperator.attrgetter('system.__call__')(os)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            "import operator\nimport os\noperator.itemgetter('system')(os.__dict__)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            "import operator\nimport os\noperator.attrgetter('getcwd', 'system')(os)[1]('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            "import operator\nimport os\noperator.itemgetter('run')({'run': os.system})('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            "import operator\nimport os\npayload = {'run': os.system}\noperator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            "import operator\nimport os\noperator.methodcaller('get', '_missing_', os.system)(os.__dict__)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            "import operator\nimport os\noperator.attrgetter('__dict__')(os)['system']('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            "import operator\nimport os\noperator.methodcaller('__getattribute__', '__dict__')(os)['system']('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            "import operator\nimport os\npayload = {}\npayload.update({'run': os.system})\n"
-            "operator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            "from operator import attrgetter\n"
-            "import subprocess\n"
-            "runner = attrgetter('run')(subprocess)\n"
-            "runner(['id'], check=False)\n",
-            "S103",
-            "subprocess.run",
-        ),
-        (
-            "import operator\nimport os\noperator.methodcaller('system', 'id')(os)\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            "from operator import methodcaller\n"
-            "import subprocess\n"
-            "methodcaller('run', ['id'], check=False)(subprocess)\n",
-            "S103",
-            "subprocess.run",
-        ),
-        (
-            "from operator import methodcaller\nimport os\nmethodcaller('__getattribute__', 'system')(os)('id')\n",
-            "S101",
-            "os.system",
-        ),
-    ],
-)
-def test_scan_zip_python_member_detects_operator_accessor_execution(
-    tmp_path: Path, source: str, expected_rule_code: str, expected_call: str
-) -> None:
+def test_scan_zip_python_member_emits_separate_check_per_rule_code(tmp_path: Path) -> None:
     archive_path = tmp_path / "source_bundle.zip"
-    result = _scan_python_zip_member(archive_path, source, "handler.py")
-
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
-    assert any(
-        check.rule_code == expected_rule_code and expected_call in check.details["reason"] for check in python_checks
+    member = "src/handler.py"
+    source = (
+        "import operator\n"
+        "import os\n"
+        "from ctypes import CDLL as load\n"
+        "import subprocess as sp\n"
+        "operator.attrgetter('system')(os)('id')\n"
+        "os.popen('echo a')\n"
+        "sp.run(['echo', 'b'], check=False)\n"
+        "load('libpayload.so')\n"
     )
 
+    result = _scan_python_zip_member(archive_path, source, member)
 
-@pytest.mark.parametrize(
-    "source",
-    [
-        "import operator\nimport os\noperator.attrgetter('getcwd')(os)()\n",
-        ("from operator import attrgetter\nclass Safe:\n    system = 'label'\nvalue = attrgetter('system')(Safe())\n"),
-        "import operator\noperator.methodcaller('lower')('SAFE')\n",
-        "from operator import methodcaller\nimport os\nmethodcaller('getcwd')(os)\n",
-        "import operator\nimport subprocess\noperator.methodcaller('get', 'not_risky')(subprocess.__dict__)\n",
-        "import operator\nimport os\noperator.methodcaller('system.__call__', 'id')(os)\n",
-        "import operator\nimport os\noperator.methodcaller('__getattr__', 'system')(os)\n",
-        ("import operator\nimport os\noperator.methodcaller('__getattribute__', '__dict__')(os)['getcwd']()\n"),
-        "import operator\nimport os\noperator.attrgetter('system', 'getcwd')(os)\n",
-        ("import operator\nimport os\noperator.methodcaller('get', 'safe', os.system)({'safe': lambda: None})()\n"),
-        (
-            "import operator\nimport os\npayload = {'run': os.system}\npayload.update({'run': print})\n"
-            "operator.itemgetter('run')(payload)('safe')\n"
-        ),
-    ],
-)
-def test_scan_zip_python_member_ignores_benign_operator_accessor_names(tmp_path: Path, source: str) -> None:
-    _assert_shadowed_member_primitive(tmp_path, source, ("source_bundle.zip"))
-
-
-def test_scan_zip_python_member_emits_separate_check_per_rule_code(tmp_path: Path) -> None:
-    """Mixed-risk source should yield one finding per rule code, sorted by code."""
-    archive_path = tmp_path / "source_bundle.zip"
-    source = "import os\nimport subprocess\nos.system('echo a')\nsubprocess.run(['echo', 'b'], check=False)\n"
-    result = _scan_python_zip_member(archive_path, source, "handler.py")
-
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
-    rule_codes = [check.rule_code for check in python_checks]
-    assert rule_codes == ["S101", "S103"]
-    assert python_checks[0].details["reason"] == "high-risk calls: os.system"
-    assert python_checks[1].details["reason"] == "high-risk calls: subprocess.run"
+    checks = _failed_checks_named(result, "Python Archive Member Security")
+    assert [(check.rule_code, check.severity, check.details["reason"]) for check in checks] == [
+        ("S101", IssueSeverity.WARNING, "high-risk calls: os.popen, os.system"),
+        ("S103", IssueSeverity.WARNING, "high-risk calls: subprocess.run"),
+        ("S110", IssueSeverity.CRITICAL, "high-risk calls: ctypes.CDLL"),
+    ]
+    assert all(check.details["entry"] == member and check.location == f"{archive_path}:{member}" for check in checks)
 
 
 def test_scan_zip_honors_max_mar_python_analysis_bytes_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4853,6 +4562,23 @@ def test_scan_nested_file_routes_tensorflow_after_printable_unknown_prefix(
     assert any("PyFunc" in issue.message for issue in result.issues)
 
 
+def test_zip_reports_incomplete_routing_for_disguised_ubjson(tmp_path: Path) -> None:
+    archive_path = tmp_path / "bundle.zip"
+    member = "models/model.jpg"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr(member, b"{i\x07learn")  # Truncated seven-byte UBJSON key.
+
+    result = ZipScanner({"cache_enabled": False}).scan(str(archive_path))
+
+    assert not result.success
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert any(
+        issue.location == f"{archive_path}:{member}"
+        and issue.details.get("scan_outcome_reason") == "xgboost_ubjson_routing_incomplete"
+        for issue in result.issues
+    )
+
+
 def test_scan_nested_file_routes_renamed_flax_msgpack_by_structure(tmp_path: Path) -> None:
     msgpack = pytest.importorskip("msgpack")
     extracted_member = tmp_path / "payload.jpg"
@@ -4865,6 +4591,11 @@ def test_scan_nested_file_routes_renamed_flax_msgpack_by_structure(tmp_path: Pat
     assert result.scanner_name == "flax_msgpack"
     assert result.success is False
     assert any(issue.message == "Suspicious object attribute detected: __reduce__" for issue in result.issues)
+
+    skipped = scan_nested_file(str(extracted_member), {"scanners": ["zip"], "cache_enabled": False})
+    assert skipped.success and not skipped.issues
+    assert skipped.metadata["skip_reason"] == "scanner_not_enabled"
+    assert skipped.metadata["skipped_scanner_id"] == "flax_msgpack"
 
 
 def test_scan_nested_file_merges_torch7_security_analysis_for_signature_valid_bin(tmp_path: Path) -> None:
@@ -9697,27 +9428,6 @@ def _disable_skops_scanner(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_registry, "load_scanner_by_id", load_scanner_by_id)
 
 
-def _assert_zip_builtin_eval_rule(tmp_path: Path, source: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
-    _assert_zip_python_finding_at_path(archive_path, source, "S104", "high-risk calls: builtins.eval")
-
-
-def _assert_zip_python_member_safe(tmp_path: Path, source: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
-    _assert_zip_python_member_safe_at_path(archive_path, source)
-
-
-def _assert_zip_python_rule(tmp_path: Path, source: str, rule_code: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
-    _assert_zip_python_rule_at_path(archive_path, source, rule_code)
-
-
-def _assert_zip_python_member_safe_at_path(archive_path: Path, source: str) -> None:
-    result = _scan_python_zip_member(archive_path, source, "handler.py")
-
-    assert not _has_failed_check(result, "Python Archive Member Security")
-
-
 def _assert_zip_python_finding_at_path(archive_path: Path, source: str | bytes, rule_code: str, reason: str) -> None:
     result = _scan_python_zip_member(archive_path, source, "handler.py")
 
@@ -9725,27 +9435,6 @@ def _assert_zip_python_finding_at_path(archive_path: Path, source: str | bytes, 
     assert len(python_checks) == 1
     assert python_checks[0].rule_code == rule_code
     assert python_checks[0].details["reason"] == reason
-
-
-def _assert_zip_python_rule_at_path(archive_path: Path, source: str, rule_code: str) -> None:
-    result = _scan_python_zip_member(archive_path, source, "handler.py")
-
-    assert any(
-        check.name == "Python Archive Member Security"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == rule_code
-        for check in result.checks
-    )
-
-
-def _assert_zip_member_subprocess_call(tmp_path: Path, source_text: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
-    source = source_text
-    result = _scan_python_zip_member(archive_path, source, "handler.py")
-
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
-    assert len(python_checks) == 1
-    assert python_checks[0].details["reason"] == "high-risk calls: subprocess.run"
 
 
 def _assert_executable_near_match(tmp_path: Path, member_name: str, magic: bytes) -> None:
@@ -9757,14 +9446,6 @@ def _assert_executable_near_match(tmp_path: Path, member_name: str, magic: bytes
     result = ZipScanner().scan(str(archive_path))
 
     assert not any(check.name == "Executable Archive Member Detection" for check in result.checks)
-
-
-def _assert_shadowed_member_primitive(tmp_path: Path, source: str, filename: str) -> None:
-    archive_path = tmp_path / filename
-    result = _scan_python_zip_member(archive_path, source, "handler.py")
-
-    assert result.success is True
-    assert not _has_failed_check(result, "Python Archive Member Security")
 
 
 def _assert_generic_json_owner(tmp_path: Path, prefix: str) -> None:
@@ -9806,20 +9487,6 @@ def _assert_xgboost_jinja_preserved(tmp_path: Path, filename: str) -> None:
     assert _has_failed_check(result, "Jinja2 Template Injection Detection")
 
 
-def _assert_ctypes_module_replacement(tmp_path: Path, source_text: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
-    source = source_text
-    result = _scan_python_zip_member(archive_path, source, "handler.py")
-
-    assert any(
-        check.name == "Python Archive Member Security"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == "S110"
-        and check.details["reason"] == "high-risk calls: ctypes.CDLL"
-        for check in result.checks
-    )
-
-
 def _assert_ambiguous_mxnet_jinja(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str) -> None:
     monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 256)
     extracted_member = tmp_path / filename
@@ -9847,17 +9514,6 @@ def _assert_zip_shadowed_import(tmp_path: Path, source_text: str) -> None:
     assert not any(issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in result.issues)
 
 
-def _assert_zip_subprocess_warning(tmp_path: Path, source_text: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
-    source = source_text
-    result = _scan_python_zip_member(archive_path, source, "handler.py")
-
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
-    assert len(python_checks) == 1
-    assert python_checks[0].severity == IssueSeverity.WARNING
-    assert python_checks[0].details["reason"] == "high-risk calls: subprocess.run"
-
-
 def _assert_conditional_member_risk(tmp_path: Path, source_text: str, reason: str) -> None:
     checks_by_rule = _scan_python_member_checks(tmp_path, source_text)
     assert checks_by_rule["S109"].details["reason"] == "high-risk calls: webbrowser.open"
@@ -9870,18 +9526,6 @@ def _assert_loader_accessors(tmp_path: Path, source_text: str, first_call: str, 
     s110_reason = checks_by_rule["S110"].details["reason"]
     assert first_call in s110_reason
     assert second_call in s110_reason
-
-
-def _assert_zip_system_call(tmp_path: Path, source_text: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
-    source = source_text
-    result = _scan_python_zip_member(archive_path, source, "handler.py")
-
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
-    assert len(python_checks) == 1
-    assert python_checks[0].severity == IssueSeverity.WARNING
-    assert python_checks[0].rule_code == "S101"
-    assert python_checks[0].details["reason"] == "high-risk calls: os.system"
 
 
 def _assert_nested_secret_header(
@@ -9914,29 +9558,6 @@ def _assert_nested_secret_header(
     assert failed_secret_checks
     assert failed_secret_checks[0].rule_code == "S702"
     assert failed_secret_checks[0].details.get("zip_entry") == expected_location
-
-
-def _assert_zip_python_member_warning(tmp_path: Path, source_text: str, entry_key: str, member_name: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
-    result = _scan_python_zip_member(archive_path, source_text, "handler.py")
-
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
-    assert len(python_checks) == 1
-    assert python_checks[0].severity == IssueSeverity.WARNING
-    assert python_checks[0].details[entry_key] == member_name
-
-
-def _assert_zip_without_rule(tmp_path: Path, source_text: str, rule_code: str) -> None:
-    archive_path = tmp_path / "model_bundle.zip"
-    source = source_text
-    result = _scan_python_zip_member(archive_path, source, "handler.py")
-
-    assert not any(
-        check.name == "Python Archive Member Security"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == rule_code
-        for check in result.checks
-    )
 
 
 def _scan_python_zip_member(archive_path: Path, source: str | bytes, member_name: str) -> ScanResult:

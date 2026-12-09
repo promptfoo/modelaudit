@@ -16,7 +16,7 @@ import struct
 import tarfile
 import tempfile
 import zipfile
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -36,7 +36,7 @@ from modelaudit.scanners.sevenzip_scanner import (
 from modelaudit.scanners.xgboost_scanner import XGBoostScanner
 from modelaudit.utils.file.detection import PICKLE_ROUTING_INCONCLUSIVE_FORMAT
 from tests.helpers.cache import assert_inconclusive_not_cached as _assert_inconclusive_aggregate_not_cached
-from tests.helpers.file_creators import EvalPayload, SystemCommandPayload
+from tests.helpers.file_creators import SystemCommandPayload
 from tests.helpers.file_creators import (
     ubjson_key as _ubjson_key,
 )
@@ -57,9 +57,6 @@ from tests.helpers.file_creators import (
 )
 from tests.helpers.scanners import scan_nested_critical_finding as nested_scan
 
-# Skip all tests if py7zr is not available for asset generation
-pytest_plugins: list[str] = []
-
 
 @pytest.fixture
 def temp_7z_file(tmp_path: Path) -> str:
@@ -69,13 +66,24 @@ def temp_7z_file(tmp_path: Path) -> str:
     return str(temp_path)
 
 
-def _nested_payload_extractor(payload: bytes) -> Callable[..., None]:
-    def fake_extract(*_args: Any, **kwargs: Any) -> None:
-        factory = kwargs.get("factory")
-        if factory is not None:
-            factory.create("nested_payload").write(payload)
+def _sevenzip_bytes(members: dict[str, bytes]) -> bytes:
+    import py7zr  # type: ignore[import-untyped]
 
-    return fake_extract
+    data = io.BytesIO()
+    with py7zr.SevenZipFile(data, "w") as archive:
+        for name, payload in members.items():
+            archive.writestr(payload, name)
+    return data.getvalue()
+
+
+def _assert_system_finding(result: ScanResult, member: str) -> None:
+    assert result.success is False
+    assert any(
+        issue.severity == IssueSeverity.CRITICAL
+        and member in (issue.location or "")
+        and any(symbol in issue.message.lower() for symbol in ("os.system", f"{os.system.__module__}.system"))
+        for issue in result.issues
+    )
 
 
 def _mock_scan_result(
@@ -139,45 +147,21 @@ class TestSevenZipScanner:
         """Create a SevenZipScanner instance for testing"""
         return SevenZipScanner()
 
-    def test_scanner_metadata(self, scanner):
-        """Test basic scanner metadata and properties"""
-        assert scanner.name == "sevenzip"
-        assert scanner.description == "Scans 7-Zip archives for malicious model files"
-        assert scanner.supported_extensions == [".7z"]
-
-    def test_can_handle_without_py7zr(self, temp_7z_file):
-        """Test that can_handle returns False when py7zr is not available"""
-        if HAS_PY7ZR:
-            pytest.skip("py7zr is available, skipping unavailable test")
-
-        assert not SevenZipScanner.can_handle(temp_7z_file)
+    @patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", True)
+    def test_can_handle_uses_magic(self, tmp_path: Path) -> None:
+        named = tmp_path / "invalid.7z"
+        assert not SevenZipScanner.can_handle(str(named))
+        named.write_bytes(b"not7z")
+        assert not SevenZipScanner.can_handle(str(named))
+        disguised = tmp_path / "weights.bin"
+        disguised.write_bytes(b"7z\xbc\xaf\x27\x1c")
+        assert SevenZipScanner.can_handle(str(disguised))
+        with patch("builtins.open", side_effect=PermissionError):
+            assert not SevenZipScanner.can_handle(str(disguised))
 
     @patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", False)
-    def test_can_handle_mocked_unavailable(self, temp_7z_file):
-        """Test can_handle behavior when py7zr is mocked as unavailable"""
-        assert not SevenZipScanner.can_handle(temp_7z_file)
-
-    def test_can_handle_non_existent_file(self):
-        """Test can_handle with non-existent file"""
-        assert not SevenZipScanner.can_handle("/non/existent/file.7z")
-
-    def test_can_handle_wrong_extension(self, temp_7z_file):
-        """Test can_handle with wrong file extension"""
-        # Rename to different extension
-        wrong_ext = temp_7z_file.replace(".7z", ".zip")
-        os.rename(temp_7z_file, wrong_ext)
-
-        try:
-            assert not SevenZipScanner.can_handle(wrong_ext)
-        finally:
-            if os.path.exists(wrong_ext):
-                os.unlink(wrong_ext)
-
-    def test_scan_without_py7zr(self, scanner, temp_7z_file):
-        """Test scan behavior when py7zr is not available"""
-        if HAS_PY7ZR:
-            pytest.skip("py7zr is available, skipping unavailable test")
-
+    def test_scan_mocked_unavailable(self, scanner: SevenZipScanner, temp_7z_file: str, tmp_path: Path) -> None:
+        """Test scan behavior when py7zr is mocked as unavailable"""
         result = scanner.scan(temp_7z_file)
 
         assert not result.success
@@ -195,50 +179,13 @@ class TestSevenZipScanner:
         assert result.metadata["analysis_incomplete"] is True
         assert "sevenzip_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
 
-    @patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", False)
-    def test_scan_mocked_unavailable(self, scanner: SevenZipScanner, temp_7z_file: str, tmp_path: Path) -> None:
-        """Test scan behavior when py7zr is mocked as unavailable"""
-        result = scanner.scan(temp_7z_file)
-
-        assert not result.success
-        assert len(result.issues) == 1
-
-        issue = result.issues[0]
-        assert issue.severity == IssueSeverity.INFO
-        assert "py7zr library not installed" in issue.message
-        assert issue.details["analysis_incomplete"] is True
-        assert issue.details["scan_outcome_reason"] == "sevenzip_analysis_incomplete"
-        assert result.has_warnings is False
-        assert result.has_errors is False
-        assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-        assert result.metadata["analysis_incomplete"] is True
-        assert "sevenzip_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
-
         Path(temp_7z_file).write_bytes(SevenZipScanner._SEVENZIP_MAGIC + b"\0" * 26)
+        assert not SevenZipScanner.can_handle(temp_7z_file)
         _assert_inconclusive_aggregate_not_cached(
             Path(temp_7z_file),
             "sevenzip_analysis_incomplete",
             tmp_path / "missing-dependency-cache",
         )
-
-    @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
-    def test_can_handle_valid_7z_magic_bytes(self, temp_7z_file):
-        """Test can_handle with valid 7z magic bytes"""
-        # Write 7z magic bytes to file
-        with open(temp_7z_file, "wb") as f:
-            f.write(b"7z\xbc\xaf\x27\x1c")
-
-        # Mock py7zr to avoid needing valid 7z structure
-        with patch("py7zr.SevenZipFile"):
-            assert SevenZipScanner.can_handle(temp_7z_file)
-
-    def test_can_handle_invalid_magic_bytes(self, temp_7z_file):
-        """Test can_handle with invalid magic bytes"""
-        # Write invalid magic bytes
-        with open(temp_7z_file, "wb") as f:
-            f.write(b"not7z")
-
-        assert not SevenZipScanner.can_handle(temp_7z_file)
 
     @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
     def test_scan_empty_archive(self, scanner, temp_7z_file):
@@ -260,307 +207,46 @@ class TestSevenZipScanner:
         assert len(content_checks) > 0
 
     @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
-    def test_scan_safe_archive(self, scanner, temp_7z_file):
-        """Test scanning a 7z archive with safe content"""
-        import py7zr  # type: ignore[import-untyped]
-
-        # Create safe pickle content
-        safe_data = {"safe": True, "data": [1, 2, 3]}
-
-        with tempfile.NamedTemporaryFile(suffix=".pkl", delete=False) as temp_pickle:
-            pickle.dump(safe_data, temp_pickle)
-            temp_pickle_path = temp_pickle.name
-
-        try:
-            # Create 7z archive with safe content
-            with py7zr.SevenZipFile(temp_7z_file, "w") as archive:
-                archive.write(temp_pickle_path, "safe_model.pkl")
-
-            with patch("modelaudit.core.scan_file", return_value=_mock_scan_result()) as mock_scan_file:
-                result = scanner.scan(temp_7z_file)
-
-                assert result.success
-                assert result.metadata["total_files"] == 1
-                assert result.metadata["scannable_files"] == 1
-                mock_scan_file.assert_called_once()
-
-        finally:
-            if os.path.exists(temp_pickle_path):
-                os.unlink(temp_pickle_path)
-
-    @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
-    def test_scan_malicious_archive(self, scanner: SevenZipScanner, temp_7z_file: str) -> None:
-        """Test scanning a 7z archive with malicious content"""
-        import py7zr  # type: ignore[import-untyped]
-
-        # Create malicious pickle that would execute code if unpickled
-        with tempfile.NamedTemporaryFile(suffix=".pkl", delete=False) as temp_pickle:
-            pickle.dump(EvalPayload(("print('malicious code executed')",)), temp_pickle)
-            temp_pickle_path = temp_pickle.name
-
-        try:
-            # Create 7z archive with malicious content
-            with py7zr.SevenZipFile(temp_7z_file, "w") as archive:
-                archive.write(temp_pickle_path, "malicious_model.pkl")
-
-            with patch(
-                "modelaudit.core.scan_file",
-                return_value=_mock_scan_result(message="Malicious eval detected"),
-            ) as mock_scan_file:
-                result = scanner.scan(temp_7z_file)
-
-                assert result.success is False
-                assert len(result.issues) > 0  # But issues are found
-                assert any("eval" in getattr(issue, "message", "").lower() for issue in result.issues)
-                mock_scan_file.assert_called_once()
-
-                # Check that location was adjusted for archive context
-                for issue in result.issues:
-                    assert issue.location is not None
-                    assert temp_7z_file in issue.location or "malicious_model.pkl" in issue.location
-
-        finally:
-            if os.path.exists(temp_pickle_path):
-                os.unlink(temp_pickle_path)
-
-    @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
-    def test_scan_nested_7z_archive(self, scanner: SevenZipScanner, temp_7z_file: str) -> None:
-        """Nested 7z archives should be scanned recursively."""
-        import py7zr  # type: ignore[import-untyped]
-
-        inner_7z_path = Path(temp_7z_file).with_name("nested_inner.7z")
-        with tempfile.NamedTemporaryFile(suffix=".pkl", delete=False) as temp_pickle:
-            pickle.dump({"safe": True}, temp_pickle)
-            temp_pickle_path = temp_pickle.name
-
-        try:
-            with py7zr.SevenZipFile(inner_7z_path, "w") as archive:
-                archive.write(temp_pickle_path, "nested_model.pkl")
-
-            with py7zr.SevenZipFile(temp_7z_file, "w") as archive:
-                archive.write(str(inner_7z_path), "nested.7z")
-
-            with patch(
-                "modelaudit.core.scan_file",
-                return_value=_mock_scan_result(message="Nested pickle scanned", location="pickle_scan"),
-            ) as mock_scan_file:
-                result = scanner.scan(temp_7z_file)
-
-            assert result.success is False
-            mock_scan_file.assert_called_once()
-            nested_issues = [issue for issue in result.issues if issue.message == "Nested pickle scanned"]
-            assert len(nested_issues) == 1
-            nested_location = nested_issues[0].location
-            assert nested_location is not None
-            assert f"{temp_7z_file}:nested.7z:nested_model.pkl" in nested_location
-
-        finally:
-            if os.path.exists(temp_pickle_path):
-                os.unlink(temp_pickle_path)
-            if inner_7z_path.exists():
-                inner_7z_path.unlink()
-
-    @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
-    def test_scan_extensionless_nested_7z_archive(
-        self,
-        scanner: SevenZipScanner,
-        temp_7z_file: str,
+    @pytest.mark.parametrize("member", ["nested.7z", "nested_archive", "nested.txt"])
+    def test_nested_7z_preserves_critical_member_location(
+        self, scanner: SevenZipScanner, tmp_path: Path, member: str
     ) -> None:
-        """Extensionless nested 7z archives should recurse based on file content."""
-        import py7zr  # type: ignore[import-untyped]
+        path = tmp_path / "outer.7z"
+        nested = _sevenzip_bytes({"payload.pkl": pickle.dumps(SystemCommandPayload("echo nested"))})
+        path.write_bytes(_sevenzip_bytes({member: nested}))
 
-        inner_7z_path = Path(temp_7z_file).with_name("extensionless_inner.7z")
-        with tempfile.NamedTemporaryFile(suffix=".pkl", delete=False) as temp_pickle:
-            pickle.dump(SystemCommandPayload("echo extensionless_7z_nested"), temp_pickle)
-            temp_pickle_path = temp_pickle.name
-
-        try:
-            with py7zr.SevenZipFile(inner_7z_path, "w") as archive:
-                archive.write(temp_pickle_path, "payload.pkl")
-
-            with py7zr.SevenZipFile(temp_7z_file, "w") as archive:
-                archive.write(str(inner_7z_path), "nested_archive")
-
-            result = scanner.scan(temp_7z_file)
-
-            system_symbols = {
-                "os.system",
-                f"{os.system.__module__}.system",
-            }
-            assert result.success is False
-            nested_issues = [
-                issue
-                for issue in result.issues
-                if issue.location
-                and f"{temp_7z_file}:nested_archive:payload.pkl" in issue.location
-                and any(symbol in issue.message.lower() for symbol in system_symbols)
-            ]
-            assert len(nested_issues) > 0
-            assert any(issue.severity == IssueSeverity.CRITICAL for issue in nested_issues)
-
-        finally:
-            if os.path.exists(temp_pickle_path):
-                os.unlink(temp_pickle_path)
-            if inner_7z_path.exists():
-                inner_7z_path.unlink()
+        _assert_system_finding(scanner.scan(str(path)), f"{path}:{member}:payload.pkl")
 
     @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
-    def test_scan_misnamed_nested_7z_archive(
-        self,
-        scanner: SevenZipScanner,
-        temp_7z_file: str,
-        tmp_path: Path,
-    ) -> None:
-        """Nested 7z archives should recurse even when the member has a misleading extension."""
-        _assert_misnamed_nested_archive(
-            scanner,
-            tmp_path,
-            temp_7z_file,
-            "misnamed_inner.7z",
-            "payload.pkl",
-            "echo disguised_7z_nested",
-            "nested.jpg",
-        )
+    @pytest.mark.parametrize("malicious", [False, True], ids=["benign", "system-call"])
+    def test_probe_limit_prioritizes_disguised_archive(self, tmp_path: Path, malicious: bool) -> None:
+        path = tmp_path / "outer.7z"
+        payload = SystemCommandPayload("echo nested") if malicious else {"safe": True}
+        nested = _sevenzip_bytes({"payload.pkl": pickle.dumps(payload)})
+        path.write_bytes(_sevenzip_bytes({"docs/notes.txt.bak": b"filler", "nested.jpg": nested}))
+
+        result = SevenZipScanner(config={"max_7z_extensionless_probes": 1}).scan(str(path))
+
+        assert result.success is False
+        assert result.metadata["scannable_files"] == 1
+        (limit,) = [check for check in result.checks if check.name == "Nested Member Probe Limit"]
+        assert limit.details["limit"] == 1
+        if malicious:
+            _assert_system_finding(result, f"{path}:nested.jpg:payload.pkl")
+        else:
+            assert not result.has_errors
 
     @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
-    def test_scan_misnamed_nested_7z_archive_prioritizes_disguised_member_over_fillers(
-        self,
-        temp_7z_file: str,
-        tmp_path: Path,
-    ) -> None:
-        """High-priority disguised members should still be probed ahead of low-value fillers."""
-        import py7zr  # type: ignore[import-untyped]
+    def test_max_depth_limit(self, tmp_path: Path) -> None:
+        path = tmp_path / "outer.7z"
+        inner = _sevenzip_bytes({"payload.txt": b"payload"})
+        path.write_bytes(_sevenzip_bytes({"middle.7z": _sevenzip_bytes({"inner.7z": inner})}))
 
-        scanner = SevenZipScanner(config={"max_7z_extensionless_probes": 1})
-        inner_7z_path = tmp_path / "misnamed_inner.7z"
-        temp_pickle_path = tmp_path / "payload.pkl"
-        with temp_pickle_path.open("wb") as temp_pickle:
-            pickle.dump(SystemCommandPayload("echo disguised_7z_nested"), temp_pickle)
-
-        try:
-            with py7zr.SevenZipFile(inner_7z_path, "w") as archive:
-                archive.write(str(temp_pickle_path), "payload.pkl")
-
-            with py7zr.SevenZipFile(temp_7z_file, "w") as archive:
-                for index in range(10):
-                    archive.writestr(b"filler", f"docs/{index}.txt.bak")
-                archive.write(str(inner_7z_path), "nested.jpg")
-
-            result = scanner.scan(temp_7z_file)
-
-            system_symbols = {
-                "os.system",
-                f"{os.system.__module__}.system",
-            }
-            nested_issues = [
-                issue
-                for issue in result.issues
-                if issue.location
-                and f"{temp_7z_file}:nested.jpg:payload.pkl" in issue.location
-                and any(symbol in issue.message.lower() for symbol in system_symbols)
-            ]
-            assert result.success is False
-            assert len(nested_issues) > 0
-            probe_limit_checks = [check for check in result.checks if check.name == "Nested Member Probe Limit"]
-            assert len(probe_limit_checks) == 1
-            assert probe_limit_checks[0].details["limit"] == 1
-
-        finally:
-            if temp_pickle_path.exists():
-                temp_pickle_path.unlink()
-            if inner_7z_path.exists():
-                inner_7z_path.unlink()
-
-    @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
-    def test_scan_misnamed_nested_7z_archive_low_value_suffix_still_probed(
-        self,
-        scanner: SevenZipScanner,
-        temp_7z_file: str,
-        tmp_path: Path,
-    ) -> None:
-        """Low-value suffixes like .txt should still be eligible for header probing."""
-        _assert_misnamed_nested_archive(
-            scanner,
-            tmp_path,
-            temp_7z_file,
-            "misnamed_inner_low_value.7z",
-            "payload_low_value.pkl",
-            "echo disguised_7z_low_value",
-            "nested.txt",
-        )
-
-    @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
-    def test_scan_safe_misnamed_nested_7z_archive_has_no_critical_findings(
-        self,
-        temp_7z_file: str,
-        tmp_path: Path,
-    ) -> None:
-        """Benign nested archives should recurse without introducing critical findings."""
-        import py7zr  # type: ignore[import-untyped]
-
-        scanner = SevenZipScanner(config={"max_7z_extensionless_probes": 1})
-        inner_7z_path = tmp_path / "safe_inner.7z"
-        safe_payload_path = tmp_path / "payload.txt"
-        safe_payload_path.write_text("safe nested content", encoding="utf-8")
-
-        try:
-            with py7zr.SevenZipFile(inner_7z_path, "w") as archive:
-                archive.write(str(safe_payload_path), "payload.txt")
-
-            with py7zr.SevenZipFile(temp_7z_file, "w") as archive:
-                for index in range(10):
-                    archive.writestr(b"filler", f"docs/{index}.txt.bak")
-                archive.write(str(inner_7z_path), "nested.jpg")
-
-            result = scanner.scan(temp_7z_file)
-
-            assert result.success is False
-            assert result.metadata["scannable_files"] == 1
-            assert not any(
-                issue.location
-                and f"{temp_7z_file}:nested.jpg" in issue.location
-                and issue.severity == IssueSeverity.CRITICAL
-                for issue in result.issues
-            )
-            probe_limit_checks = [check for check in result.checks if check.name == "Nested Member Probe Limit"]
-            assert len(probe_limit_checks) == 1
-            assert probe_limit_checks[0].details["limit"] == 1
-        finally:
-            if safe_payload_path.exists():
-                safe_payload_path.unlink()
-            if inner_7z_path.exists():
-                inner_7z_path.unlink()
-
-    @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
-    def test_max_depth_limit(self, temp_7z_file: str) -> None:
-        """Nested 7z archives should enforce the configured maximum depth."""
-        import py7zr  # type: ignore[import-untyped]
-
-        archive_paths: list[Path] = []
-        try:
-            deepest_path = Path(temp_7z_file).with_name("depth_0.7z")
-            with py7zr.SevenZipFile(deepest_path, "w") as archive:
-                archive.writestr(b"payload", "payload.txt")
-            archive_paths.append(deepest_path)
-
-            for depth in range(1, 4):
-                next_path = Path(temp_7z_file).with_name(f"depth_{depth}.7z")
-                with py7zr.SevenZipFile(next_path, "w") as archive:
-                    archive.write(str(archive_paths[-1]), f"nested_{depth}.7z")
-                archive_paths.append(next_path)
-
-            scanner = SevenZipScanner(config={"max_7z_depth": 2})
-            result = scanner.scan(str(archive_paths[-1]))
-
-            assert result.success is False
-            depth_issues = [issue for issue in result.issues if "maximum 7z nesting depth" in issue.message.lower()]
-            assert len(depth_issues) == 1
-            assert depth_issues[0].severity == IssueSeverity.WARNING
-
-        finally:
-            for archive_path in archive_paths:
-                if archive_path.exists():
-                    archive_path.unlink()
+        result = SevenZipScanner(config={"max_7z_depth": 2}).scan(str(path))
+        (issue,) = [issue for issue in result.issues if "maximum 7z nesting depth" in issue.message.lower()]
+        assert result.success is False
+        assert issue.severity == IssueSeverity.WARNING
+        assert f"{path}:middle.7z:inner.7z" in (issue.location or "")
 
     def test_scan_honors_incoming_shared_archive_depth(self, temp_7z_file: str) -> None:
         """Nested 7z scans must respect the shared archive depth passed by parent scanners."""
@@ -575,166 +261,80 @@ class TestSevenZipScanner:
         assert depth_checks[0].status == CheckStatus.FAILED
         assert "maximum 7z nesting depth (1) exceeded" in depth_checks[0].message.lower()
 
-    @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
-    def test_extensionless_non_7z_member_is_not_reported_as_unsupported(
-        self,
-        scanner: SevenZipScanner,
-        temp_7z_file: str,
-    ) -> None:
-        """Extensionless non-7z members should not emit noisy unsupported-file checks."""
-        import py7zr  # type: ignore[import-untyped]
-
-        with tempfile.NamedTemporaryFile(delete=False) as temp_file:
-            temp_file.write(b"plain text")
-            temp_file_path = temp_file.name
-
-        try:
-            with py7zr.SevenZipFile(temp_7z_file, "w") as archive:
-                archive.write(temp_file_path, "README")
-
-            result = scanner.scan(temp_7z_file)
-
-            assert result.success
-            unsupported_checks = [check for check in result.checks if check.name == "File Type Support: README"]
-            assert len(unsupported_checks) == 0
-
-        finally:
-            if os.path.exists(temp_file_path):
-                os.unlink(temp_file_path)
-
-    def test_identify_scannable_files(self, scanner):
-        """Test identification of scannable files"""
-        test_files = [
-            "nested.7z",  # Scannable
-            "nested_archive",  # Extensionless members are probed separately
-            "model.pkl",  # Scannable
-            "model.joblib",  # Scannable
-            "weights.pt",  # Scannable
-            "checkpoint.ckpt",  # Scannable
-            "model.bin",  # Scannable
-            "arrays.npz",  # Scannable
-            "serve.mar",  # Scannable
-            "bundle.tar.gz",  # Scannable
-            "config.json",  # Scannable
-            "readme.txt",  # Not scannable
-            "image.png",  # Not scannable
-            "data.csv",  # Not scannable
+    def test_identify_scannable_files(self, scanner: SevenZipScanner) -> None:
+        models = [
+            "nested.7z",
+            "model.pkl",
+            "model.joblib",
+            "model.pt",
+            "checkpoint.ckpt",
+            "model.bin",
+            "arrays.npz",
+            "serve.mar",
+            "bundle.tar.gz",
+            "config.json",
         ]
-
-        scannable = scanner._identify_scannable_files(test_files)
-        supported = scanner._supported_nested_core_extensions()
-        expected_scannable = {
-            name
-            for name in test_files
-            if any(extension in supported for extension in scanner._candidate_archive_extensions(name))
-        }
-        assert set(scannable) == expected_scannable
-        assert "model.joblib" in scannable
-        assert "readme.txt" not in scannable
-        assert "image.png" not in scannable
+        files = [*models, "nested_archive", "readme.txt", "image.png", "data.csv"]
+        assert set(scanner._identify_scannable_files(files)) == set(models)
 
     @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
-    def test_nested_supported_formats_route_through_core(self, temp_7z_file: str, tmp_path: Path) -> None:
-        """Supported nested members should be extracted and routed through core scanning."""
-        import py7zr  # type: ignore[import-untyped]
-
-        scanner = SevenZipScanner(config={"max_file_size": 1024})
+    def test_nested_supported_formats_route_through_core(self, tmp_path: Path) -> None:
+        path = tmp_path / "mixed.7z"
         sources = {
             "model.joblib": b"joblib payload",
             "checkpoint.ckpt": b"checkpoint payload",
             "arrays.npz": b"npz payload",
             "serve.mar": b"mar payload",
+            "a" * 200 + ".pkl": pickle.dumps({"safe": True}),
+            "config.json": b'{"safe": true}',
         }
+        members = {**sources, "notes": b"ordinary notes", "readme.txt": b"just text"}
+        path.write_bytes(_sevenzip_bytes(members))
+        config = {"max_7z_extract_size": 2048, "max_file_size": 1024}
+        received = {}
 
-        for archive_name, payload in sources.items():
-            (tmp_path / archive_name).write_bytes(payload)
+        def inspect_member(member: str, nested_config: dict[str, Any]) -> ScanResult:
+            received[Path(member).name] = (Path(member).read_bytes(), nested_config)
+            return _mock_scan_result()
 
-        with py7zr.SevenZipFile(temp_7z_file, "w") as archive:
-            for archive_name in sources:
-                archive.write(str(tmp_path / archive_name), archive_name)
-
-        with patch("modelaudit.core.scan_file", return_value=_mock_scan_result()) as mock_scan_file:
-            result = scanner.scan(temp_7z_file)
+        with patch("modelaudit.core.scan_file", side_effect=inspect_member):
+            result = SevenZipScanner(config=config).scan(str(path))
 
         assert result.success
+        assert result.metadata["total_files"] == len(members)
         assert result.metadata["scannable_files"] == len(sources)
-        assert {Path(call.args[0]).name for call in mock_scan_file.call_args_list} == set(sources)
-        for call in mock_scan_file.call_args_list:
-            nested_config = call.args[1]
-            assert nested_config["max_file_size"] == 1024
-            assert nested_config["_archive_depth"] == 1
+        assert set(received) == set(sources)
+        for name, (data, forwarded) in received.items():
+            assert data == sources[name]
+            assert config.items() <= forwarded.items()
+            assert forwarded["_archive_depth"] == 1
+            assert forwarded["cache_enabled"] is False
+        assert not any("unsupported" in check.name.lower() for check in result.checks)
 
     @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
-    def test_scan_malicious_joblib_in_7z_end_to_end(self, scanner: SevenZipScanner, temp_7z_file: str) -> None:
-        """A malicious .joblib nested in .7z must produce the same critical findings as a top-level scan."""
-        import py7zr  # type: ignore[import-untyped]
-
-        joblib_path = Path(temp_7z_file).with_name("payload.joblib")
-        with joblib_path.open("wb") as handle:
-            pickle.dump(SystemCommandPayload("echo nested_joblib_payload"), handle)
-
-        try:
-            with py7zr.SevenZipFile(temp_7z_file, "w") as archive:
-                archive.write(str(joblib_path), "payload.joblib")
-
-            result = scanner.scan(temp_7z_file)
-
-            system_symbols = {
-                "os.system",
-                f"{os.system.__module__}.system",
-            }
-            critical_issues = [
-                issue
-                for issue in result.issues
-                if issue.severity == IssueSeverity.CRITICAL
-                and issue.location
-                and f"{temp_7z_file}:payload.joblib" in issue.location
-            ]
-
-            assert result.success is False
-            assert result.metadata["scannable_files"] == 1
-            assert critical_issues, (
-                f"Expected critical findings for payload.joblib, got: {[i.message for i in result.issues]}"
-            )
-            assert any(
-                any(symbol in issue.message.lower() for symbol in system_symbols) for issue in critical_issues
-            ), f"Expected os/posix.system finding, got: {[issue.message for issue in critical_issues]}"
-        finally:
-            if joblib_path.exists():
-                joblib_path.unlink()
+    def test_scan_malicious_joblib_in_7z_end_to_end(self, scanner: SevenZipScanner, tmp_path: Path) -> None:
+        path = tmp_path / "joblib.7z"
+        path.write_bytes(_sevenzip_bytes({"payload.joblib": pickle.dumps(SystemCommandPayload("echo nested"))}))
+        _assert_system_finding(scanner.scan(str(path)), f"{path}:payload.joblib")
 
     @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
-    def test_path_traversal_detection(self, scanner: SevenZipScanner, temp_7z_file: str) -> None:
-        """Test detection of path traversal attempts in archive"""
+    def test_path_traversal_detection(self, scanner: SevenZipScanner, tmp_path: Path) -> None:
         import py7zr  # type: ignore[import-untyped]
 
-        # Create safe content but with dangerous path
-        safe_data = {"safe": True}
+        path = tmp_path / "traversal.7z"
+        model = tmp_path / "safe.pkl"
+        model.write_bytes(pickle.dumps({"safe": True}))
+        with py7zr.SevenZipFile(path, "w") as archive:
+            archive.write(model, "../../../dangerous.pkl")
 
-        with tempfile.NamedTemporaryFile(suffix=".pkl", delete=False) as temp_pickle:
-            pickle.dump(safe_data, temp_pickle)
-            temp_pickle_path = temp_pickle.name
-
-        try:
-            # Create 7z archive with path traversal attempt
-            with py7zr.SevenZipFile(temp_7z_file, "w") as archive:
-                archive.write(temp_pickle_path, "../../../dangerous.pkl")
-
-            result = scanner.scan(temp_7z_file)
-
-            # Should detect path traversal
-            assert result.success is False
-            traversal_issues = [i for i in result.issues if "path traversal" in i.message.lower()]
-            assert len(traversal_issues) > 0
-
-            issue = traversal_issues[0]
-            assert issue.severity == IssueSeverity.CRITICAL
-            assert issue.location is not None
-            assert "dangerous.pkl" in issue.location
-
-        finally:
-            if os.path.exists(temp_pickle_path):
-                os.unlink(temp_pickle_path)
+        result = scanner.scan(str(path))
+        assert result.success is False
+        assert any(
+            issue.severity == IssueSeverity.CRITICAL
+            and "path traversal" in issue.message.lower()
+            and "dangerous.pkl" in (issue.location or "")
+            for issue in result.issues
+        )
 
     def test_unsafe_entries_are_excluded_from_extraction_targets(
         self,
@@ -1033,48 +633,6 @@ class TestSevenZipScanner:
         assert limit_check.details["file_count"] == 3
         assert result.metadata["total_files"] == 3
 
-    @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
-    def test_scan_with_mixed_content(self, scanner, temp_7z_file):
-        """Test scanning archive with mixed scannable and non-scannable content"""
-        import py7zr  # type: ignore[import-untyped]
-
-        # Create multiple temporary files
-        temp_files = []
-
-        try:
-            # Safe pickle file
-            with tempfile.NamedTemporaryFile(suffix=".pkl", delete=False) as f:
-                pickle.dump({"safe": True}, f)
-                temp_files.append((f.name, "model.pkl"))
-
-            # Text file (not scannable)
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
-                f.write("Just text")
-                temp_files.append((f.name, "readme.txt"))
-
-            # JSON config (scannable)
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-                f.write('{"config": true}')
-                temp_files.append((f.name, "config.json"))
-
-            # Create 7z archive
-            with py7zr.SevenZipFile(temp_7z_file, "w") as archive:
-                for temp_path, archive_name in temp_files:
-                    archive.write(temp_path, archive_name)
-
-            with patch("modelaudit.core.scan_file", return_value=_mock_scan_result()) as mock_scan_file:
-                result = scanner.scan(temp_7z_file)
-
-                assert result.success
-                assert result.metadata["total_files"] == 3
-                assert result.metadata["scannable_files"] == 2  # .pkl and .json files
-                assert mock_scan_file.call_count == 2
-
-        finally:
-            for temp_path, _ in temp_files:
-                if os.path.exists(temp_path):
-                    os.unlink(temp_path)
-
     def test_scan_invalid_7z_file(self, scanner, temp_7z_file):
         """Test scanning an invalid/corrupted 7z file"""
         # Write invalid content to 7z file
@@ -1130,78 +688,6 @@ class TestSevenZipScanner:
             assert check.status == CheckStatus.FAILED
             assert "Failed during archive extraction" in check.message
 
-    def test_very_long_filename_in_archive_mocked_scannable_entry(self, scanner, temp_7z_file):
-        """Mocked long-filename entries should remain scannable without raising."""
-        long_name = "a" * 200 + ".pkl"  # 204-character entry name
-
-        with (
-            patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", True),
-            patch("modelaudit.scanners.sevenzip_scanner.py7zr") as mock_py7zr,
-            patch.object(scanner, "_scan_extracted_file"),
-            patch("os.path.isfile", return_value=True),
-            patch("os.path.getsize", return_value=32),
-        ):
-            mock_archive = MagicMock()
-            mock_archive.getnames.return_value = [long_name]
-            mock_py7zr.SevenZipFile.return_value.__enter__.return_value = mock_archive
-
-            result = scanner.scan(temp_7z_file)
-
-            # Scan must complete without raising; the long-named file is scannable
-            assert result.metadata["total_files"] == 1
-            assert result.metadata["scannable_files"] == 1
-
-    @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
-    def test_very_long_filename_in_archive_real_extraction(self, scanner, temp_7z_file):
-        """Real 7z extraction should handle long entry names end to end."""
-        import py7zr  # type: ignore[import-untyped]
-
-        long_name = "a" * 200 + ".pkl"
-        with tempfile.NamedTemporaryFile(suffix=".pkl", delete=False) as temp_pickle:
-            pickle.dump({"safe": True}, temp_pickle)
-            temp_pickle_path = temp_pickle.name
-
-        try:
-            with py7zr.SevenZipFile(temp_7z_file, "w") as archive:
-                archive.write(temp_pickle_path, long_name)
-
-            with patch("modelaudit.core.scan_file", return_value=_mock_scan_result()) as mock_scan_file:
-                result = scanner.scan(temp_7z_file)
-
-            assert result.success
-            assert result.metadata["total_files"] == 1
-            assert result.metadata["scannable_files"] == 1
-            mock_scan_file.assert_called_once()
-            extracted_path = mock_scan_file.call_args.args[0]
-            assert os.path.basename(extracted_path) == long_name
-        finally:
-            if os.path.exists(temp_pickle_path):
-                os.unlink(temp_pickle_path)
-
-    def test_truncated_archive_handled_gracefully_mocked_bad7zfile(self, scanner, temp_7z_file):
-        """A mocked Bad7zFile should be reported as a clear format failure."""
-        with open(temp_7z_file, "wb") as f:
-            # Write valid magic bytes but then truncated/garbage body
-            f.write(b"7z\xbc\xaf\x27\x1c" + b"\x00" * 10)
-
-        with (
-            patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", True),
-            patch("modelaudit.scanners.sevenzip_scanner.py7zr") as mock_py7zr,
-        ):
-
-            class MockBad7zFile(Exception):
-                pass
-
-            mock_py7zr.Bad7zFile = MockBad7zFile
-            mock_py7zr.SevenZipFile.side_effect = MockBad7zFile("Truncated archive")
-
-            result = scanner.scan(temp_7z_file)
-
-            assert not result.success
-            format_checks = [c for c in result.checks if "Format Validation" in c.name]
-            assert len(format_checks) > 0
-            assert format_checks[0].status == CheckStatus.FAILED
-
     @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
     def test_truncated_archive_handled_gracefully_real_archive(self, scanner, temp_7z_file):
         """A genuinely truncated 7z archive should fail format validation without crashing."""
@@ -1224,61 +710,9 @@ class TestSevenZipScanner:
         assert format_checks[0].status == CheckStatus.FAILED
         assert "invalid 7z file format" in format_checks[0].message.lower()
 
-    def test_multiple_model_formats_identified(self, scanner):
-        """Archives containing diverse model-format files scan all scannable entries."""
-        entries = [
-            "nested.7z",
-            "model.pkl",
-            "weights.pt",
-            "model.onnx",
-            "config.json",
-            "tokenizer.bin",
-            "readme.txt",  # not scannable
-            "image.png",  # not scannable
-        ]
-
-        scannable = scanner._identify_scannable_files(entries)
-
-        supported = scanner._supported_nested_core_extensions()
-        expected = {
-            name
-            for name in entries
-            if any(extension in supported for extension in scanner._candidate_archive_extensions(name))
-        }
-        assert set(scannable) == expected
-        # Non-model files must be excluded
-        assert "readme.txt" not in scannable
-        assert "image.png" not in scannable
-
 
 class TestSevenZipScannerConfiguration:
     """Test configuration options for SevenZipScanner"""
-
-    @pytest.fixture
-    def scanner(self):
-        """Create a SevenZipScanner instance for testing"""
-        return SevenZipScanner()
-
-    def test_default_configuration(self):
-        """Test default scanner configuration"""
-        scanner = SevenZipScanner()
-
-        assert scanner.max_depth == 5
-        assert scanner.max_entries == 10000
-        assert scanner.max_extract_size == 1024 * 1024 * 1024  # 1GB
-
-    def test_custom_configuration(self):
-        """Test custom scanner configuration"""
-        config = {
-            "max_7z_depth": 3,
-            "max_7z_entries": 5000,
-            "max_7z_extract_size": 512 * 1024 * 1024,  # 512MB
-        }
-        scanner = SevenZipScanner(config)
-
-        assert scanner.max_depth == 3
-        assert scanner.max_entries == 5000
-        assert scanner.max_extract_size == 512 * 1024 * 1024
 
     def test_invalid_configuration_values_fall_back_to_defaults(self) -> None:
         """Malformed 7z limit configs should not raise or disable safety limits."""
@@ -1300,67 +734,31 @@ class TestSevenZipScannerConfiguration:
         assert scanner.max_total_extract_size == 5 * 1024 * 1024 * 1024
         assert scanner.max_cumulative_entries == 50000
 
-    def test_nested_scans_receive_scanner_config(self, temp_7z_file: str) -> None:
-        """Nested file scans should preserve the parent scanner config."""
-        config = {
-            "max_7z_depth": 4,
-            "max_7z_entries": 5000,
-            "max_7z_extract_size": 2048,
-            "max_file_size": 1024,
-        }
-        scanner = SevenZipScanner(config)
+    def test_underreported_member_size_blocks_nested_scan(self, tmp_path: Path) -> None:
+        path = tmp_path / "underreported.7z"
+        path.write_bytes(SevenZipScanner._SEVENZIP_MAGIC)
+        nested = MagicMock()
+        scanner = SevenZipScanner(config={"max_7z_extract_size": 8, NESTED_SCAN_CALLBACK_CONFIG_KEY: nested})
+
+        def extract(*, path: str, targets: list[str]) -> None:
+            for name in targets:
+                (Path(path) / name).write_bytes(bytes(9))
 
         with (
             patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", True),
-            patch("modelaudit.scanners.sevenzip_scanner.py7zr") as mock_py7zr,
-            patch("modelaudit.core.scan_file", return_value=_mock_scan_result()) as mock_scan_file,
-            patch("os.path.isfile", return_value=True),
-            patch("os.path.getsize", return_value=32),
+            patch("modelaudit.scanners.sevenzip_scanner.py7zr") as py7zr,
         ):
-            mock_archive = MagicMock()
-            mock_archive.getnames.return_value = ["safe.pkl"]
-            mock_archive.getinfo.return_value = MagicMock(uncompressed=16, is_symlink=False)
-            mock_py7zr.SevenZipFile.return_value.__enter__.return_value = mock_archive
+            archive = py7zr.SevenZipFile.return_value.__enter__.return_value
+            archive.getnames.return_value = ["model.pkl"]
+            archive.getinfo.return_value = MagicMock(uncompressed=8, is_directory=False, is_symlink=False)
+            archive.extract.side_effect = extract
+            result = scanner.scan(str(path))
 
-            result = scanner.scan(temp_7z_file)
-
-            assert result.success
-            mock_scan_file.assert_called_once()
-            assert mock_scan_file.call_args.args[1] == {
-                **scanner.config,
-                "_archive_depth": 1,
-                "cache_enabled": False,
-            }
-
-    def test_large_extracted_file_handling(self, scanner: SevenZipScanner, temp_7z_file: str) -> None:
-        """Test handling of files that are too large after extraction"""
-        scanner.max_extract_size = 100  # Very small limit for testing
-
-        with (
-            patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", True),
-            patch("modelaudit.scanners.sevenzip_scanner.py7zr") as mock_py7zr,
-        ):
-            mock_archive = MagicMock()
-            mock_archive.getnames.return_value = ["large_file.pkl"]
-            mock_archive.getinfo.return_value = MagicMock(
-                is_directory=False,
-                is_symlink=False,
-                uncompressed=1000,
-            )
-            mock_archive.extract = MagicMock()
-            mock_py7zr.SevenZipFile.return_value.__enter__.return_value = mock_archive
-
-            # Mock os.path.isfile and os.path.getsize
-            with (
-                patch("os.path.isfile", return_value=True),
-                patch("os.path.getsize", return_value=1000),  # Larger than limit
-            ):
-                result = scanner.scan(temp_7z_file)
-
-                # Should warn about large file
-                assert result.success is False
-                large_file_issues = [i for i in result.issues if "too large" in i.message]
-                assert len(large_file_issues) > 0
+        nested.assert_not_called()
+        assert result.success is False
+        (size,) = [check for check in result.checks if check.name == "Extracted File Size"]
+        assert size.location == f"{path}:model.pkl"
+        assert size.details == {"extracted_size": 9, "size_limit": 8}
 
 
 class TestSevenZipScannerHardening:
@@ -1902,38 +1300,6 @@ class TestSevenZipScannerHardening:
                 "sevenzip_analysis_incomplete",
                 tmp_path / "probe-read-failure-cache",
             )
-
-    def test_disguised_nested_zip_member_is_routed_for_scan(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """Disguised nested archives should become scannable via bounded header probes."""
-        scanner = SevenZipScanner()
-        archive_path = tmp_path / "mock.7z"
-        archive_path.write_bytes(scanner._SEVENZIP_MAGIC + b"\0" * 26)
-
-        with (
-            patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", True),
-            patch("modelaudit.scanners.sevenzip_scanner.py7zr") as mock_py7zr,
-            patch.object(
-                scanner,
-                "_probe_extensionless_members",
-                return_value={"payload.jpg": _NestedMemberProbeResult("zip")},
-            ) as mock_probe,
-            patch.object(scanner, "_extract_and_scan_files", return_value=True) as mock_extract,
-            patch("os.path.getsize", return_value=32),
-        ):
-            mock_archive = MagicMock()
-            mock_archive.getnames.return_value = ["payload.jpg"]
-            mock_archive.getinfo.return_value = MagicMock(is_directory=False, is_symlink=False, uncompressed=16)
-            mock_py7zr.SevenZipFile.return_value.__enter__.return_value = mock_archive
-
-            result = scanner.scan(str(archive_path))
-
-            assert result.success
-            assert mock_probe.call_args.args[1] == ["payload.jpg"]
-            assert mock_extract.call_args.args[1] == ["payload.jpg"]
-            assert result.metadata["scannable_files"] == 1
 
     def test_probe_confirmed_disguised_xgboost_member_is_retargeted_without_suffix(self, tmp_path: Path) -> None:
         extracted_path = tmp_path / "model.jpg"
@@ -2657,211 +2023,47 @@ class TestSevenZipScannerHardening:
 
         assert scanner._probe_detected_format(probe) is None
 
-    def test_extensionless_probe_without_header_is_not_scanned(
-        self,
-        scanner: SevenZipScanner,
-        tmp_path: Path,
-    ) -> None:
-        """Extensionless members without captured archive headers should be ignored."""
-        archive_path = tmp_path / "empty_probe.7z"
-        archive_path.write_bytes(scanner._SEVENZIP_MAGIC + b"\0" * 26)
+    def test_extensionless_probe_delivers_complete_matching_members(self, tmp_path: Path) -> None:
+        path = tmp_path / "probes.7z"
+        path.write_bytes(SevenZipScanner._SEVENZIP_MAGIC)
+        after_header = SevenZipScanner._NESTED_MEMBER_PROBE_BYTES + 32
+        expected = {
+            "tar": bytes(257) + b"ustar" + bytes(250),
+            "proto0": b"cposix\nsystem\n(S'echo hidden'\ntR.",
+            "ubjson": _xgboost_ubjson_probe(),
+            "learner": _xgboost_ubjson_probe(learner_padding=after_header),
+            "root": _xgboost_ubjson_probe(root_padding=after_header),
+        }
+        members = {**expected, "empty": b""}
+        received = []
 
+        def inspect_member(member: str, config: dict[str, Any]) -> ScanResult:
+            received.append(Path(member).read_bytes())
+            return _mock_scan_result()
+
+        def extract(*, targets: list[str], path: str | None = None, factory: Any = None) -> None:
+            for name in targets:
+                if path is None:
+                    factory.create(name).write(members[name])
+                else:
+                    (Path(path) / name).write_bytes(members[name])
+
+        scanner = SevenZipScanner(config={NESTED_SCAN_CALLBACK_CONFIG_KEY: inspect_member})
         with (
             patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", True),
-            patch("modelaudit.scanners.sevenzip_scanner.py7zr") as mock_py7zr,
-            patch.object(scanner, "_scan_extracted_file") as mock_scan_extracted_file,
-            patch("os.path.isfile", return_value=True),
-            patch("os.path.getsize", return_value=32),
+            patch("modelaudit.scanners.sevenzip_scanner.py7zr") as py7zr,
         ):
-
-            def fake_extract(*_args: Any, **kwargs: Any) -> None:
-                factory = kwargs.get("factory")
-                if factory is not None:
-                    factory.create("nested_payload").write(b"")
-
-            mock_archive = MagicMock()
-            mock_archive.getnames.return_value = ["nested_payload"]
-            mock_archive.getinfo.return_value = MagicMock(uncompressed=16, is_directory=False, is_symlink=False)
-            mock_archive.extract.side_effect = fake_extract
-            mock_py7zr.SevenZipFile.return_value.__enter__.return_value = mock_archive
-
-            result = scanner.scan(str(archive_path))
-
-            assert result.success
-            assert result.metadata["scannable_files"] == 0
-            assert mock_scan_extracted_file.call_count == 0
-
-    def test_extensionless_tar_header_reaches_full_extraction(self, tmp_path: Path) -> None:
-        """Header probes should route extensionless TAR members through scanner extraction."""
-        scanner = SevenZipScanner()
-        archive_path = tmp_path / "tar_probe.7z"
-        archive_path.write_bytes(scanner._SEVENZIP_MAGIC + b"\0" * 26)
-
-        tar_header = bytearray(scanner._NESTED_MEMBER_PROBE_BYTES)
-        tar_header[257:262] = b"ustar"
-
-        with (
-            patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", True),
-            patch("modelaudit.scanners.sevenzip_scanner.py7zr") as mock_py7zr,
-            patch.object(scanner, "_has_7z_magic", return_value=True),
-            patch.object(scanner, "_scan_extracted_file", return_value=_mock_scan_result()) as mock_scan_extracted_file,
-            patch("os.path.isfile", return_value=True),
-            patch("os.path.islink", return_value=False),
-            patch("os.path.getsize", return_value=32),
-        ):
-
-            def fake_extract(*_args: Any, **kwargs: Any) -> None:
-                factory = kwargs.get("factory")
-                if factory is not None:
-                    factory.create("nested_payload").write(bytes(tar_header))
-
-            mock_archive = MagicMock()
-            mock_archive.getnames.return_value = ["nested_payload"]
-            mock_archive.getinfo.return_value = MagicMock(uncompressed=16, is_directory=False, is_symlink=False)
-            mock_archive.extract.side_effect = fake_extract
-            mock_py7zr.SevenZipFile.return_value.__enter__.return_value = mock_archive
-
-            result = scanner.scan(str(archive_path))
-
-            assert result.success
-            assert result.metadata["scannable_files"] == 1
-            mock_scan_extracted_file.assert_called_once()
-
-    def test_extensionless_proto0_pickle_probe_reaches_full_extraction(self, tmp_path: Path) -> None:
-        """Header probes should route extensionless protocol-0 pickle members through scanner extraction."""
-        scanner = SevenZipScanner()
-        archive_path = tmp_path / "proto0_probe.7z"
-        archive_path.write_bytes(scanner._SEVENZIP_MAGIC + b"\0" * 26)
-        payload = b"cposix\nsystem\n(S'echo hidden'\ntR."
-
-        with (
-            patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", True),
-            patch("modelaudit.scanners.sevenzip_scanner.py7zr") as mock_py7zr,
-            patch.object(scanner, "_has_7z_magic", return_value=True),
-            patch.object(scanner, "_scan_extracted_file", return_value=_mock_scan_result()) as mock_scan_extracted_file,
-            patch("os.path.isfile", return_value=True),
-            patch("os.path.islink", return_value=False),
-            patch("os.path.getsize", return_value=32),
-        ):
-            fake_extract = _nested_payload_extractor(payload)
-
-            mock_archive = MagicMock()
-            mock_archive.getnames.return_value = ["nested_payload"]
-            mock_archive.getinfo.return_value = MagicMock(
-                uncompressed=len(payload),
-                is_directory=False,
-                is_symlink=False,
+            archive = py7zr.SevenZipFile.return_value.__enter__.return_value
+            archive.getnames.return_value = list(members)
+            archive.getinfo.side_effect = lambda name: MagicMock(
+                uncompressed=len(members[name]), is_directory=False, is_symlink=False
             )
-            mock_archive.extract.side_effect = fake_extract
-            mock_py7zr.SevenZipFile.return_value.__enter__.return_value = mock_archive
-
-            result = scanner.scan(str(archive_path))
-
-            assert result.success
-            assert result.metadata["scannable_files"] == 1
-            mock_scan_extracted_file.assert_called_once()
-
-    def test_extensionless_xgboost_probe_reaches_full_extraction(self, tmp_path: Path) -> None:
-        """Header probes should route extensionless XGBoost UBJSON members through extraction."""
-        scanner = SevenZipScanner()
-        archive_path = tmp_path / "xgboost_probe.7z"
-        archive_path.write_bytes(scanner._SEVENZIP_MAGIC + b"\0" * 26)
-        payload = _xgboost_ubjson_probe()
-
-        with (
-            patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", True),
-            patch("modelaudit.scanners.sevenzip_scanner.py7zr") as mock_py7zr,
-            patch.object(scanner, "_has_7z_magic", return_value=True),
-            patch.object(scanner, "_scan_extracted_file", return_value=_mock_scan_result()) as mock_scan_extracted_file,
-            patch("os.path.isfile", return_value=True),
-            patch("os.path.islink", return_value=False),
-            patch("os.path.getsize", return_value=32),
-        ):
-            fake_extract = _nested_payload_extractor(payload)
-
-            mock_archive = MagicMock()
-            mock_archive.getnames.return_value = ["nested_payload"]
-            mock_archive.getinfo.return_value = MagicMock(
-                uncompressed=len(payload),
-                is_directory=False,
-                is_symlink=False,
-            )
-            mock_archive.extract.side_effect = fake_extract
-            mock_py7zr.SevenZipFile.return_value.__enter__.return_value = mock_archive
-
-            result = scanner.scan(str(archive_path))
-
-            assert result.success
-            assert result.metadata["scannable_files"] == 1
-            mock_scan_extracted_file.assert_called_once()
-
-    def test_extensionless_xgboost_incomplete_learner_probe_reaches_full_extraction(self, tmp_path: Path) -> None:
-        """7z should preserve an incomplete bounded learner candidate for scanning."""
-        scanner = SevenZipScanner()
-        archive_path = tmp_path / "late_xgboost_probe.7z"
-        archive_path.write_bytes(scanner._SEVENZIP_MAGIC + b"\0" * 26)
-        payload = _xgboost_ubjson_probe(learner_padding=scanner._NESTED_MEMBER_PROBE_BYTES + 32)
-
-        with (
-            patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", True),
-            patch("modelaudit.scanners.sevenzip_scanner.py7zr") as mock_py7zr,
-            patch.object(scanner, "_has_7z_magic", return_value=True),
-            patch.object(scanner, "_scan_extracted_file", return_value=_mock_scan_result()) as mock_scan_extracted_file,
-            patch("os.path.isfile", return_value=True),
-            patch("os.path.islink", return_value=False),
-            patch("os.path.getsize", return_value=32),
-        ):
-            fake_extract = _nested_payload_extractor(payload)
-
-            mock_archive = MagicMock()
-            mock_archive.getnames.return_value = ["nested_payload"]
-            mock_archive.getinfo.return_value = MagicMock(
-                uncompressed=len(payload),
-                is_directory=False,
-                is_symlink=False,
-            )
-            mock_archive.extract.side_effect = fake_extract
-            mock_py7zr.SevenZipFile.return_value.__enter__.return_value = mock_archive
-
-            result = scanner.scan(str(archive_path))
+            archive.extract.side_effect = extract
+            result = scanner.scan(str(path))
 
         assert result.success
-        assert result.metadata["scannable_files"] == 1
-        mock_scan_extracted_file.assert_called_once()
-
-    def test_extensionless_xgboost_incomplete_root_probe_reaches_full_extraction(self, tmp_path: Path) -> None:
-        """7z should expand UBJSON roots whose learner begins after the header probe."""
-        scanner = SevenZipScanner()
-        archive_path = tmp_path / "reordered_xgboost_probe.7z"
-        archive_path.write_bytes(scanner._SEVENZIP_MAGIC + b"\0" * 26)
-        payload = _xgboost_ubjson_probe(root_padding=scanner._NESTED_MEMBER_PROBE_BYTES + 32)
-
-        with (
-            patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", True),
-            patch("modelaudit.scanners.sevenzip_scanner.py7zr") as mock_py7zr,
-            patch.object(scanner, "_has_7z_magic", return_value=True),
-            patch.object(scanner, "_scan_extracted_file", return_value=_mock_scan_result()) as mock_scan_extracted_file,
-            patch("os.path.isfile", return_value=True),
-            patch("os.path.islink", return_value=False),
-            patch("os.path.getsize", return_value=32),
-        ):
-            fake_extract = _nested_payload_extractor(payload)
-
-            mock_archive = MagicMock()
-            mock_archive.getnames.return_value = ["nested_payload"]
-            mock_archive.getinfo.return_value = MagicMock(
-                uncompressed=len(payload),
-                is_directory=False,
-                is_symlink=False,
-            )
-            mock_archive.extract.side_effect = fake_extract
-            mock_py7zr.SevenZipFile.return_value.__enter__.return_value = mock_archive
-
-            result = scanner.scan(str(archive_path))
-
-        assert result.success
-        assert result.metadata["scannable_files"] == 1
-        mock_scan_extracted_file.assert_called_once()
+        assert result.metadata["scannable_files"] == len(expected)
+        assert sorted(received) == sorted(expected.values())
 
     @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
     def test_extensionless_xgboost_late_model_key_in_7z_fails_closed_in_routing(self, tmp_path: Path) -> None:
@@ -3033,25 +2235,6 @@ class TestSevenZipScannerHardening:
 
     # -- default config includes new limits -----------------------------------
 
-    def test_default_configuration_includes_new_limits(self) -> None:
-        """New hardening config options must have sensible defaults."""
-        scanner = SevenZipScanner()
-        assert scanner.max_extensionless_probes == 100
-        assert scanner.max_total_extract_size == 5 * 1024 * 1024 * 1024
-        assert scanner.max_cumulative_entries == 50000
-
-    def test_custom_configuration_new_limits(self) -> None:
-        """New hardening config options must be configurable."""
-        config = {
-            "max_7z_extensionless_probes": 50,
-            "max_7z_total_extract_size": 1024,
-            "max_7z_cumulative_entries": 200,
-        }
-        scanner = SevenZipScanner(config)
-        assert scanner.max_extensionless_probes == 50
-        assert scanner.max_total_extract_size == 1024
-        assert scanner.max_cumulative_entries == 200
-
     @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
     def test_duplicate_archive_entries_fail_closed(
         self,
@@ -3071,32 +2254,6 @@ class TestSevenZipScannerHardening:
         _assert_duplicate_entries(
             scanner, self, tmp_path, "duplicate_alias.7z", "echo duplicate_alias_7z_shadow", "subdir/../dup.pkl"
         )
-
-
-# Integration test that requires actual test assets
-class TestSevenZipScannerIntegration:
-    """Integration tests using actual test assets (when available)"""
-
-    @pytest.fixture
-    def assets_dir(self):
-        """Get the test assets directory"""
-        return Path(__file__).parent.parent / "assets" / "samples" / "archives"
-
-    @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available for integration tests")
-    def test_scan_sample_archives_if_available(self, assets_dir):
-        """Test scanning sample archives if they exist"""
-        scanner = SevenZipScanner()
-
-        # Test assets that might be available
-        test_archives = ["safe.7z", "malicious.7z", "mixed_content.7z", "empty.7z"]
-
-        for archive_name in test_archives:
-            archive_path = assets_dir / archive_name
-            if archive_path.exists():
-                result = scanner.scan(str(archive_path))
-                # Basic assertion - scan should complete
-                assert result is not None
-                assert hasattr(result, "success")
 
 
 def _assert_7z_late_xgboost_key_inconclusive(tmp_path: Path, filename: str, member_name: str) -> None:
@@ -3148,53 +2305,6 @@ def _assert_duplicate_entries(
     assert duplicate_checks[0].severity == IssueSeverity.WARNING
     assert duplicate_checks[0].details["first_entry"] == "dup.pkl"
     assert duplicate_checks[0].details["entry"] == duplicate_name
-
-
-def _assert_misnamed_nested_archive(
-    scanner: SevenZipScanner,
-    tmp_path: Path,
-    temp_7z_file: str,
-    inner_name: str,
-    pickle_name: str,
-    command: str,
-    member_name: str,
-) -> None:
-    import py7zr  # type: ignore[import-untyped]
-
-    inner_7z_path = tmp_path / inner_name
-    temp_pickle_path = tmp_path / pickle_name
-    with temp_pickle_path.open("wb") as temp_pickle:
-        pickle.dump(SystemCommandPayload(command), temp_pickle)
-
-    try:
-        with py7zr.SevenZipFile(inner_7z_path, "w") as archive:
-            archive.write(str(temp_pickle_path), "payload.pkl")
-
-        with py7zr.SevenZipFile(temp_7z_file, "w") as archive:
-            archive.write(str(inner_7z_path), member_name)
-
-        result = scanner.scan(temp_7z_file)
-
-        system_symbols = {
-            "os.system",
-            f"{os.system.__module__}.system",
-        }
-        nested_issues = [
-            issue
-            for issue in result.issues
-            if issue.location
-            and f"{temp_7z_file}:{member_name}:payload.pkl" in issue.location
-            and any(symbol in issue.message.lower() for symbol in system_symbols)
-        ]
-        assert result.success is False
-        assert len(nested_issues) > 0
-        assert any(issue.severity == IssueSeverity.CRITICAL for issue in nested_issues)
-
-    finally:
-        if temp_pickle_path.exists():
-            temp_pickle_path.unlink()
-        if inner_7z_path.exists():
-            inner_7z_path.unlink()
 
 
 def _assert_xgboost_archive_suffix(tmp_path: Path, archive_name: str, member_name: str) -> None:

@@ -291,232 +291,45 @@ class TestTarScanner:
         finally:
             os.unlink(tmp_path)
 
-    def test_scan_tar_flags_dangerous_python_member(self, tmp_path: Path) -> None:
-        """Generic TAR files should scan Python source members for active payloads."""
+    def test_scan_tar_attributes_python_findings_to_members(self, tmp_path: Path) -> None:
         archive_path = tmp_path / "model_bundle.tar"
-        payload = b"import os\nos.system('echo hidden')\n"
+        with tarfile.open(archive_path, "w") as archive:
+            _add_tar_bytes(
+                archive, "src/launch.py", b"from os import system as run_command\nrun_command('echo hidden')\n"
+            )
+            _add_tar_bytes(
+                archive,
+                "src/handler.py",
+                b"import subprocess as sp\nvars(sp)['r' + 'un'](['echo', 'hidden'], check=False)\n",
+            )
+            _add_tar_bytes(
+                archive, "preprocess.py", b"def preprocess(value: str) -> str:\n    return value.strip().lower()\n"
+            )
 
-        result = self._scan_python_tar_member(archive_path, payload, "handler.py")
+        result = self.scanner.scan(str(archive_path))
 
-        python_checks = [check for check in result.checks if check.name == "Python Archive Member Security"]
-        assert len(python_checks) == 1
-        assert python_checks[0].status == CheckStatus.FAILED
-        assert python_checks[0].severity == IssueSeverity.WARNING
-        assert python_checks[0].details["entry"] == "handler.py"
+        checks = [check for check in result.checks if check.name == "Python Archive Member Security"]
         assert result.success is True
-
-    def _assert_tar_aliased_call(self, tmp_path: Path, source_bytes: bytes, reason: str) -> None:
-        archive_path = tmp_path / "model_bundle.tar"
-        payload = source_bytes
-
-        result = self._scan_python_tar_member(archive_path, payload, "handler.py")
-
-        python_checks = [check for check in result.checks if check.name == "Python Archive Member Security"]
-        assert len(python_checks) == 1
-        assert python_checks[0].status == CheckStatus.FAILED
-        assert python_checks[0].severity == IssueSeverity.WARNING
-        assert python_checks[0].details["reason"] == reason
-
-    def test_scan_tar_flags_aliased_dangerous_python_member(self, tmp_path: Path) -> None:
-        """Aliased high-risk calls should not bypass generic TAR Python member scanning."""
-        self._assert_tar_aliased_call(
-            tmp_path,
-            (b"from os import system as run_command\nrun_command('echo hidden')\n"),
-            ("high-risk calls: os.system"),
-        )
-
-    def test_scan_tar_flags_wildcard_import_dangerous_python_member(self, tmp_path: Path) -> None:
-        """Wildcard imports should resolve known high-risk call names."""
-        self._assert_tar_aliased_call(
-            tmp_path,
-            (b"from subprocess import *\nrun(['echo', 'hidden'], check=False)\n"),
-            ("high-risk calls: subprocess.run"),
-        )
-
-    def _assert_tar_member_rule(self, tmp_path: Path, source_bytes: bytes, rule_code: str, reason: str) -> None:
-        archive_path = tmp_path / "model_bundle.tar"
-        payload = source_bytes
-
-        result = self._scan_python_tar_member(archive_path, payload, "handler.py")
-
-        python_checks = [check for check in result.checks if check.name == "Python Archive Member Security"]
-        assert len(python_checks) == 1
-        assert python_checks[0].status == CheckStatus.FAILED
-        assert python_checks[0].severity == IssueSeverity.WARNING
-        assert python_checks[0].rule_code == rule_code
-        assert python_checks[0].details["reason"] == reason
-
-    def test_scan_tar_flags_builtins_getattr_call_dangerous_python_member(self, tmp_path: Path) -> None:
-        """getattr indirection should still resolve to the risky call name."""
-        self._assert_tar_member_rule(
-            tmp_path,
-            (b"import builtins as bi\nimport os\nbi.getattr(os, 'system').__call__('echo hidden')\n"),
-            ("S101"),
-            ("high-risk calls: os.system"),
-        )
-
-    def test_scan_tar_flags_aliased_getattr_helper_dangerous_python_member(self, tmp_path: Path) -> None:
-        """Aliased getattr helpers and module aliases should still resolve risky calls."""
-        self._assert_tar_member_rule(
-            tmp_path,
-            (
-                b"from builtins import getattr as resolve\n"
-                b"import os as operating_system\n"
-                b"resolve(operating_system, 'system')('echo hidden')\n"
-            ),
-            ("S101"),
-            ("high-risk calls: os.system"),
-        )
-
-    def test_scan_tar_flags_concatenated_getattr_name_dangerous_python_member(self, tmp_path: Path) -> None:
-        """Static string concatenation should not hide risky getattr targets."""
-        self._assert_tar_member_rule(
-            tmp_path,
-            (b"import os\ngetattr(os, 'sys' + 'tem')('echo hidden')\n"),
-            ("S101"),
-            ("high-risk calls: os.system"),
-        )
-
-    def test_scan_tar_flags_namespace_mapping_dangerous_python_member(self, tmp_path: Path) -> None:
-        """Module namespace dictionary lookup must not hide a risky call."""
-        self._assert_tar_member_rule(
-            tmp_path,
-            (b"import subprocess as sp\nvars(sp)['r' + 'un'](['echo', 'hidden'], check=False)\n"),
-            ("S103"),
-            ("high-risk calls: subprocess.run"),
-        )
-
-    @pytest.mark.parametrize(
-        "payload",
-        [
-            b"import os\nglobals()['os'].system('echo hidden')\n",
-            b"import os\ngetattr(object, '__getattribute__')(os, 'sys' + 'tem')('echo hidden')\n",
-            (
-                b"import os\nnamespace = os.__dict__\nnamespace['runner'] = os.system\n"
-                b"namespace['runner']('echo hidden')\n"
-            ),
-            (
-                b"import os\nnamespace = globals()\nnamespace['runner'] = os.system\n"
-                b"namespace['runner']('echo hidden')\n"
-            ),
-            b"import os\nglobals().setdefault('runner', os.system)\nrunner('echo hidden')\n",
-            b"import os\nglobals().__setitem__('runner', os.system)\nrunner('echo hidden')\n",
-            b"import os\nglobals()['runner'] = os.system\npopped = globals().pop('runner')\npopped('echo hidden')\n",
-            b"import os\nos.__dict__['runner'] = os.system\nos.runner('echo hidden')\n",
-            (
-                b"import os\nos.__dict__['runner'] = os.system\n"
-                b"popped = os.__dict__.pop('runner')\npopped('echo hidden')\n"
-            ),
-            b"import os\n[runner := os.system for _ in (1,)]\nrunner('echo hidden')\n",
-            b"import os\nclass Install:\n    globals()['runner'] = os.system\nrunner('echo hidden')\n",
-            b"import os\ndef run():\n    globals()['runner'] = os.system\n    runner('echo hidden')\nrun()\n",
-            (
-                b"import os\nrunner = os.system\nif bool():\n    globals()['runner'] = print\n"
-                b"globals()['runner']('echo hidden')\n"
-            ),
-        ],
-    )
-    def test_scan_tar_flags_static_namespace_indirection_dangerous_python_member(
-        self, tmp_path: Path, payload: bytes
-    ) -> None:
-        """Static namespace indirection should retain high-risk callable identity."""
-        archive_path = tmp_path / "model_bundle.tar"
-
-        result = self._scan_python_tar_member(archive_path, payload, "handler.py")
-
-        python_checks = [check for check in result.checks if check.name == "Python Archive Member Security"]
-        assert len(python_checks) == 1
-        assert python_checks[0].status == CheckStatus.FAILED
-        assert python_checks[0].rule_code == "S101"
-        assert python_checks[0].details["reason"] == "high-risk calls: os.system"
-
-    def _assert_tar_namespaced_call(
-        self, tmp_path: Path, source_bytes: bytes, member_name: str, rule_code: str, reason: str
-    ) -> None:
-        archive_path = tmp_path / "model_bundle.tar"
-        payload = source_bytes
-
-        result = self._scan_python_tar_member(archive_path, payload, member_name)
-
-        python_checks = [check for check in result.checks if check.name == "Python Archive Member Security"]
-        assert len(python_checks) == 1
-        assert python_checks[0].status == CheckStatus.FAILED
-        assert python_checks[0].rule_code == rule_code
-        assert python_checks[0].details["reason"] == reason
-
-    def test_scan_tar_flags_namespace_bound_os_process_launch(self, tmp_path: Path) -> None:
-        """Namespace-write tracking must also preserve newly modeled OS launch APIs."""
-        self._assert_tar_namespaced_call(
-            tmp_path,
-            (
-                b"import os\n"
-                b"namespace = os.__dict__\n"
-                b"namespace['launch'] = os.posix_spawn\n"
-                b"namespace['launch']('/bin/sh', ['sh'], {})\n"
-            ),
-            ("handler.py"),
-            ("S101"),
-            ("high-risk calls: os.posix_spawn"),
-        )
-
-    def _assert_tar_python_primitive(self, tmp_path: Path, payload: bytes, dangerous_name: str, rule_code: str) -> None:
-        archive_path = tmp_path / "model_bundle.tar"
-
-        result = self._scan_python_tar_member(archive_path, payload, "handler.py")
-
-        python_checks = [check for check in result.checks if check.name == "Python Archive Member Security"]
-        assert len(python_checks) == 1
-        assert python_checks[0].status == CheckStatus.FAILED
-        assert python_checks[0].rule_code == rule_code
-        assert python_checks[0].details["reason"] == f"high-risk calls: {dangerous_name}"
-
-    @pytest.mark.parametrize(
-        ("payload", "dangerous_name"),
-        [
-            (
-                b"import asyncio\nasyncio.create_subprocess_exec('/bin/sh', '-c', 'id')\n",
-                "asyncio.create_subprocess_exec",
-            ),
-            (
-                b"from asyncio import create_subprocess_shell as run\nrun('id')\n",
-                "asyncio.create_subprocess_shell",
-            ),
-            (
-                b"import asyncio.subprocess\nasyncio.subprocess.create_subprocess_shell('id')\n",
-                "asyncio.subprocess.create_subprocess_shell",
-            ),
-            (
-                b"import asyncio\nasyncio.create_subprocess_shell = len\nasyncio.create_subprocess_shell([])\n",
-                "asyncio.create_subprocess_shell",
-            ),
-        ],
-    )
-    def test_scan_tar_flags_asyncio_subprocess_python_member(
-        self, tmp_path: Path, payload: bytes, dangerous_name: str
-    ) -> None:
-        self._assert_tar_python_primitive(tmp_path, payload, dangerous_name, ("S103"))
-
-    @pytest.mark.parametrize(
-        ("payload", "dangerous_name"),
-        [
-            (b"import runpy\nrunpy._run_module_as_main('payload')\n", "runpy._run_module_as_main"),
-            (b"import runpy\nrunpy.run_module('payload')\n", "runpy.run_module"),
-            (b"from runpy import run_path as run\nrun('payload.py')\n", "runpy.run_path"),
-        ],
-    )
-    def test_scan_tar_flags_runpy_execution_python_member(
-        self, tmp_path: Path, payload: bytes, dangerous_name: str
-    ) -> None:
-        self._assert_tar_python_primitive(tmp_path, payload, dangerous_name, ("S108"))
+        assert len(checks) == 2
+        assert {(check.details["entry"], check.rule_code, check.details["reason"]) for check in checks} == {
+            ("src/launch.py", "S101", "high-risk calls: os.system"),
+            ("src/handler.py", "S103", "high-risk calls: subprocess.run"),
+        }
+        for check in checks:
+            assert check.status == CheckStatus.FAILED
+            assert check.severity == IssueSeverity.WARNING
+            assert check.location == f"{archive_path}:{check.details['entry']}"
 
     def test_scan_tar_flags_extensionless_runpy_python_member(self, tmp_path: Path) -> None:
-        self._assert_tar_namespaced_call(
-            tmp_path,
-            (b"import runpy\nrunpy.run_module('payload')\n"),
-            ("handler"),
-            ("S108"),
-            ("high-risk calls: runpy.run_module"),
-        )
+        payload = b"import runpy\nrunpy.run_module('payload')\n"
+
+        result = self._scan_python_tar_member(tmp_path / "model_bundle.tar", payload, "handler")
+
+        checks = [check for check in result.checks if check.name == "Python Archive Member Security"]
+        assert len(checks) == 1
+        assert checks[0].status == CheckStatus.FAILED
+        assert checks[0].rule_code == "S108"
+        assert checks[0].details["reason"] == "high-risk calls: runpy.run_module"
 
     def test_scan_tar_ignores_extensionless_runpy_near_match(self, tmp_path: Path) -> None:
         archive_path = tmp_path / "model_bundle.tar"
@@ -526,190 +339,6 @@ class TestTarScanner:
 
         assert result.success is True
         assert not any(check.name == "Python Archive Member Security" for check in result.checks)
-
-    def _assert_tar_python_without_finding(self, tmp_path: Path, source_bytes: bytes) -> None:
-        archive_path = tmp_path / "model_bundle.tar"
-        payload = source_bytes
-
-        result = self._scan_python_tar_member(archive_path, payload, "handler.py")
-
-        assert not any(check.name == "Python Archive Member Security" for check in result.checks)
-
-    def test_scan_tar_allows_replaced_runpy_execution(self, tmp_path: Path) -> None:
-        self._assert_tar_python_without_finding(tmp_path, (b"import runpy\nrunpy.run_path = len\nrunpy.run_path([])\n"))
-
-    def test_scan_tar_ignores_runpy_member_after_module_alias_rebind(self, tmp_path: Path) -> None:
-        self._assert_tar_python_without_finding(
-            tmp_path, (b"class Safe:\n    run_path = len\nimport runpy as rp\nrp = Safe()\nrp.run_path([])\n")
-        )
-
-    def test_scan_tar_ignores_safe_namespace_slot_rebinding(self, tmp_path: Path) -> None:
-        """A safe final callable bound through a module dictionary should remain clean."""
-        self._assert_tar_python_without_finding(
-            tmp_path,
-            (
-                b"import os\nnamespace = os.__dict__\nnamespace['runner'] = os.system\n"
-                b"namespace['runner'] = print\nnamespace['runner']('safe')\n"
-            ),
-        )
-
-    def test_scan_tar_ignores_overwritten_module_namespace_import(self, tmp_path: Path) -> None:
-        """A known module mapping overwrite should not retain a stale dangerous import."""
-        self._assert_tar_python_without_finding(
-            tmp_path,
-            (
-                b"import os\nclass Safe:\n    system = print\nnamespace = globals()\n"
-                b"namespace['os'] = Safe\nnamespace['os'].system('safe')\n"
-            ),
-        )
-
-    def test_scan_tar_ignores_class_body_module_namespace_overwrite(self, tmp_path: Path) -> None:
-        """A class-body globals write is an executed module namespace overwrite."""
-        self._assert_tar_python_without_finding(
-            tmp_path,
-            (
-                b"import os\nclass Safe:\n    system = print\nclass Replace:\n"
-                b"    globals()['os'] = Safe\nos.system('safe')\n"
-            ),
-        )
-
-    def test_scan_tar_ignores_definite_safe_module_namespace_overwrite(self, tmp_path: Path) -> None:
-        """A definitely executed safe mapping overwrite should suppress a stale alias."""
-        self._assert_tar_python_without_finding(
-            tmp_path,
-            (
-                b"import os\nrunner = os.system\nif True:\n    globals()['runner'] = print\n"
-                b"globals()['runner']('safe')\n"
-            ),
-        )
-
-    @pytest.mark.parametrize(
-        "payload",
-        [
-            b"import os\nos.__dict__['_safe'] = print\nos.__dict__.get('_safe', os.system)('safe')\n",
-            b"import os\nos.__dict__['_safe'] = print\nos.__dict__.pop('_safe', os.system)('safe')\n",
-            b"import os\nos.__dict__['_safe'] = print\nos.__dict__.setdefault('_safe', os.system)('safe')\n",
-            b"import os\nrunner = print\nglobals().setdefault('runner', os.system)\nrunner('safe')\n",
-            b"import os\nglobals()['runner'] = os.system\nglobals().pop('runner')\nrunner('safe')\n",
-            b"import os\nos.__dict__['runner'] = os.system\nos.__dict__.pop('runner')\nos.runner('safe')\n",
-            b"[locals()['__builtins__']['eval']('safe') for _ in (1,)]\n",
-        ],
-    )
-    def test_scan_tar_ignores_benign_namespace_defaults_and_comprehension_locals(
-        self, tmp_path: Path, payload: bytes
-    ) -> None:
-        """Definite safe namespace values and nested comprehension locals should stay clean."""
-        archive_path = tmp_path / "model_bundle.tar"
-
-        result = self._scan_python_tar_member(archive_path, payload, "handler.py")
-
-        assert not any(check.name == "Python Archive Member Security" for check in result.checks)
-
-    def test_scan_tar_flags_implicit_builtins_mapping_dangerous_python_member(self, tmp_path: Path) -> None:
-        """Implicit builtins mapping lookup must not hide a risky call."""
-        self._assert_tar_namespaced_call(
-            tmp_path,
-            (b"__builtins__['ev' + 'al']('1 + 1')\n"),
-            ("handler.py"),
-            ("S104"),
-            ("high-risk calls: builtins.eval"),
-        )
-
-    def test_scan_tar_flags_rebound_dangerous_python_member(self, tmp_path: Path) -> None:
-        """Callable rebindings should not bypass generic TAR Python member scanning."""
-        self._assert_tar_aliased_call(
-            tmp_path,
-            (b"import subprocess\nrunner = subprocess.run\nrunner(['echo', 'hidden'], check=False)\n"),
-            ("high-risk calls: subprocess.run"),
-        )
-
-    def _assert_tar_member_subprocess_call(self, tmp_path: Path, source_bytes: bytes) -> None:
-        archive_path = tmp_path / "model_bundle.tar"
-        payload = source_bytes
-
-        result = self._scan_python_tar_member(archive_path, payload, "handler.py")
-
-        python_checks = [check for check in result.checks if check.name == "Python Archive Member Security"]
-        assert len(python_checks) == 1
-        assert python_checks[0].status == CheckStatus.FAILED
-        assert python_checks[0].details["reason"] == "high-risk calls: subprocess.run"
-
-    def test_scan_tar_import_aliases_are_scoped_per_python_member(self, tmp_path: Path) -> None:
-        """Local imports in one scope should not hide dangerous calls in another scope."""
-        # type: ignore[attr-defined]
-        self._assert_tar_member_subprocess_call(
-            tmp_path,
-            (
-                b"import subprocess\n"
-                b"def helper() -> str:\n"
-                b"    import os as subprocess\n"
-                b"    return subprocess.getcwd()\n"
-                b"def handler() -> None:\n"
-                b"    subprocess.run(['echo', 'hidden'], check=False)\n"
-            ),
-        )
-
-    def test_scan_tar_method_does_not_capture_class_attribute_alias(self, tmp_path: Path) -> None:
-        """Class attributes are not lexical aliases inside method bodies."""
-        # type: ignore[attr-defined]
-        self._assert_tar_member_subprocess_call(
-            tmp_path,
-            (
-                b"import subprocess\n"
-                b"class Handler:\n"
-                b"    subprocess = None\n"
-                b"    def run(self) -> None:\n"
-                b"        subprocess.run(['echo', 'hidden'], check=False)\n"
-            ),
-        )
-
-    def test_scan_tar_empty_loop_target_does_not_hide_later_dangerous_call(self, tmp_path: Path) -> None:
-        """Loop targets should not unconditionally shadow imports after a maybe-empty loop."""
-        # type: ignore[attr-defined]
-        self._assert_tar_member_subprocess_call(
-            tmp_path,
-            (b"import subprocess\nfor subprocess in ():\n    pass\nsubprocess.run(['echo', 'hidden'], check=False)\n"),
-        )
-
-    def test_scan_tar_nonempty_loop_target_shadows_dangerous_import(self, tmp_path: Path) -> None:
-        """Definitely assigned loop targets should shadow imports after the loop."""
-        archive_path = tmp_path / "source_bundle.tar"
-        payload = b"import subprocess\nfor subprocess in (object(),):\n    pass\nsubprocess.run()\n"
-
-        result = self._scan_python_tar_member(archive_path, payload, "preprocess.py")
-
-        assert result.success is True
-        assert not any(check.name == "Python Archive Member Security" for check in result.checks)
-        assert not any(issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in result.issues)
-
-    def test_scan_tar_conditional_target_does_not_hide_later_dangerous_call(self, tmp_path: Path) -> None:
-        """Conditional assignments should not unconditionally shadow later imports."""
-        # type: ignore[attr-defined]
-        self._assert_tar_member_subprocess_call(
-            tmp_path,
-            (b"import subprocess\nif False:\n    subprocess = None\nsubprocess.run(['echo', 'hidden'], check=False)\n"),
-        )
-
-    def test_scan_tar_conditional_aliases_preserve_dangerous_branch(self, tmp_path: Path) -> None:
-        """Ambiguous conditional aliases should preserve any high-risk branch."""
-        # type: ignore[attr-defined]
-        self._assert_tar_member_subprocess_call(
-            tmp_path,
-            (
-                b"if __name__:\n"
-                b"    import subprocess as sp\n"
-                b"else:\n"
-                b"    import os as sp\n"
-                b"sp.run(['echo', 'hidden'], check=False)\n"
-            ),
-        )
-
-    def test_scan_tar_loop_body_alias_survives_to_later_dangerous_call(self, tmp_path: Path) -> None:
-        """Aliases imported in possible loop bodies should remain visible afterward."""
-        # type: ignore[attr-defined]
-        self._assert_tar_member_subprocess_call(
-            tmp_path, (b"for _ in (1,):\n    import subprocess as sp\nsp.run(['echo', 'hidden'], check=False)\n")
-        )
 
     def test_scan_tar_marks_malformed_python_member_incomplete(self, tmp_path: Path) -> None:
         """Malformed Python source should fail closed instead of passing as benign."""
@@ -727,33 +356,19 @@ class TestTarScanner:
         assert python_checks[0].details["entry"] == "handler.py"
         assert python_checks[0].details["analysis_incomplete"] is True
 
-    def _assert_benign_tar_python(self, tmp_path: Path, source_bytes: bytes) -> None:
-        archive_path = tmp_path / "model_bundle.tar"
-        source = source_bytes
+    def test_scan_tar_ignores_benign_python_file_operations(self, tmp_path: Path) -> None:
+        source = (
+            b"def load_config() -> tuple[str, str]:\n"
+            b"    left = open('config-a.json', encoding='utf-8').read()\n"
+            b"    right = open('config-b.json', encoding='utf-8').read()\n"
+            b"    return left, right\n"
+        )
 
-        result = self._scan_python_tar_member(archive_path, source, "preprocess.py")
+        result = self._scan_python_tar_member(tmp_path / "model_bundle.tar", source, "preprocess.py")
 
         assert result.success is True
         assert not any(check.name == "Python Archive Member Security" for check in result.checks)
         assert not any(issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in result.issues)
-
-    def test_scan_tar_ignores_benign_python_member(self, tmp_path: Path) -> None:
-        """Benign Python source in generic TAR archives should not produce security findings."""
-        self._assert_benign_tar_python(
-            tmp_path, (b"def preprocess(value: str) -> str:\n    return value.strip().lower()\n")
-        )
-
-    def test_scan_tar_ignores_benign_python_file_operations(self, tmp_path: Path) -> None:
-        """Ordinary source file I/O should not be reported as active payload code."""
-        self._assert_benign_tar_python(
-            tmp_path,
-            (
-                b"def load_config() -> tuple[str, str]:\n"
-                b"    left = open('config-a.json', encoding='utf-8').read()\n"
-                b"    right = open('config-b.json', encoding='utf-8').read()\n"
-                b"    return left, right\n"
-            ),
-        )
 
     def test_scan_tar_flags_executable_member(self, tmp_path: Path) -> None:
         """TAR archives must surface executable-suffix members for parity with ZIP."""
@@ -804,57 +419,17 @@ class TestTarScanner:
             for check in result.checks
         )
 
-    @pytest.mark.parametrize(
-        ("source", "expected_rule_code", "expected_call"),
-        [
-            (b"import os\nos.system('echo hidden')\n", "S101", "os.system"),
-            (b"import subprocess\nsubprocess.run(['echo'], check=False)\n", "S103", "subprocess.run"),
-            (b"import importlib\nimportlib.import_module('os')\n", "S107", "importlib.import_module"),
-            (b"import runpy\nrunpy.run_path('payload.py')\n", "S108", "runpy.run_path"),
-            (b"import ctypes\nctypes.CDLL(LIBRARY_PATH)\n", "S110", "ctypes.CDLL"),
-            (b"from ctypes import CDLL as load\nload(LIBRARY_PATH)\n", "S110", "ctypes.CDLL"),
-            (b"import webbrowser\nwebbrowser.open('https://example.invalid')\n", "S109", "webbrowser.open"),
-            (
-                b"from webbrowser import open_new_tab as launch\nlaunch('https://example.invalid')\n",
-                "S109",
-                "webbrowser.open_new_tab",
-            ),
-            (b"eval('1 + 1')\n", "S104", "eval"),
-            (b"import pickle\npickle.loads(b'\\x80\\x04N.')\n", "S213", "pickle.loads"),
-        ],
-    )
-    def test_scan_tar_python_member_emits_accurate_rule_code(
-        self, tmp_path: Path, source: bytes, expected_rule_code: str, expected_call: str
-    ) -> None:
-        """Each risk category must surface its own rule code (os.system as S101, etc.)."""
-        archive_path = tmp_path / "model_bundle.tar"
-        source = source.replace(b"LIBRARY_PATH", repr(str(tmp_path / "libpayload.so")).encode())
+    def test_scan_tar_reports_aliased_native_load_as_critical(self, tmp_path: Path) -> None:
+        source = b"from ctypes import CDLL as load\nload('/tmp/libpayload.so')\n"
 
-        result = self._scan_python_tar_member(archive_path, source, "handler.py")
+        result = self._scan_python_tar_member(tmp_path / "model_bundle.tar", source, "handler.py")
 
-        python_checks = [check for check in result.checks if check.name == "Python Archive Member Security"]
-        assert len(python_checks) == 1
-        assert python_checks[0].status == CheckStatus.FAILED
-        assert python_checks[0].rule_code == expected_rule_code
-        assert expected_call in python_checks[0].details["reason"]
-
-    @pytest.mark.parametrize(
-        "source",
-        [
-            b"from ctypes import CDLL as load\nload = len\nload([])\n",
-            b"import ctypes\nctypes.CDLL = len\nctypes.CDLL([])\n",
-            b"from webbrowser import open as launch\nlaunch = len\nlaunch([])\n",
-            b"import webbrowser\nwebbrowser.open = len\nwebbrowser.open([])\n",
-        ],
-    )
-    def test_scan_tar_allows_shadowed_direct_python_member_primitives(self, tmp_path: Path, source: bytes) -> None:
-        """Safe final bindings should not become ctypes or browser findings."""
-        archive_path = tmp_path / "model_bundle.tar"
-
-        result = self._scan_python_tar_member(archive_path, source, "handler.py")
-
-        assert result.success is True
-        assert not any(check.name == "Python Archive Member Security" for check in result.checks)
+        checks = [check for check in result.checks if check.name == "Python Archive Member Security"]
+        assert len(checks) == 1
+        assert checks[0].status == CheckStatus.FAILED
+        assert checks[0].rule_code == "S110"
+        assert checks[0].severity == IssueSeverity.CRITICAL
+        assert checks[0].details["reason"] == "high-risk calls: ctypes.CDLL"
 
     def test_path_traversal_detection(self):
         """Test detection of path traversal attempts"""
