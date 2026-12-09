@@ -684,60 +684,6 @@ def _log_record_payload(message: str, args: bytes = b")") -> list[bytes]:
     ]
 
 
-def _logging_file_handler_payload(
-    marker: Path,
-    *,
-    handler_module: str,
-    handler_name: str,
-    handler_args: list[bytes],
-    driver_module: str,
-    driver_name: str,
-    message: str,
-    include_emit: bool,
-) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [
-        _short_binunicode(handler_module.encode()),
-        _short_binunicode(handler_name.encode()),
-        b"\x93",
-    ]
-    parts += [_tuple_payload_operands([_text_operand(str(marker)), *handler_args]), b"R\x94"]
-    if not include_emit:
-        parts += [b"h\x00", b"."]
-        return b"".join(parts)
-
-    parts += _log_record_payload(message)
-    parts += [
-        _short_binunicode(driver_module.encode()),
-        _short_binunicode(driver_name.encode()),
-        b"\x93",
-    ]
-    parts += [b"h\x00h\x01\x86R0"]
-    parts += [_short_binunicode(b"logging"), _short_binunicode(b"Handler.close"), b"\x93"]
-    parts += [b"h\x00\x85R."]
-    return b"".join(parts)
-
-
-def _logging_file_handler_pth_payload(pth_path: Path, marker: Path) -> bytes:
-    pth_args = _tuple_payload_operands(
-        [
-            _text_operand("im"),
-            _text_operand("port pathlib;pathlib.Path("),
-            _text_operand(repr(str(marker))),
-            _text_operand(").write_text('owned-by-logging-pth')"),
-        ]
-    )
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"logging"), _short_binunicode(b"FileHandler"), b"\x93"]
-    parts += [_tuple_payload_operands([_text_operand(str(pth_path)), _text_operand("w")]), b"R\x94"]
-    parts += _log_record_payload("%s%s%s%s", pth_args)
-    parts += [_short_binunicode(b"logging"), _short_binunicode(b"Handler.handle"), b"\x93"]
-    parts += [b"h\x00h\x01\x86R0"]
-    parts += [_short_binunicode(b"logging"), _short_binunicode(b"Handler.close"), b"\x93"]
-    parts += [b"h\x00\x85R."]
-    return b"".join(parts)
-
-
 def _logging_stream_handler_pth_payload(
     pth_path: Path,
     marker: Path,
@@ -785,92 +731,6 @@ def _restore_root_logger(root_logger: logging.Logger, handlers: list[logging.Han
             handler.close()
     root_logger.handlers[:] = handlers
     root_logger.setLevel(level)
-
-
-def _numpy_savetxt_pth_payload(pth_path: Path, marker: Path, *, writer_module: str, include_write: bool) -> bytes:
-    fragments = [
-        "im",
-        "port pathlib;pathlib.Path(",
-        repr(str(marker)),
-        ").write_text('owned-by-numpy-savetxt')",
-    ]
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"str.join"), b"\x93"]
-    parts += [_text_operand(""), _tuple_payload_operands([_text_operand(fragment) for fragment in fragments])]
-    parts += [b"\x86R\x94"]
-    if include_write:
-        parts += [_short_binunicode(writer_module.encode()), _short_binunicode(b"savetxt"), b"\x93"]
-        parts += [_text_operand(str(pth_path)), b"]h\x00a", _text_operand("%s"), b"\x87R"]
-    else:
-        parts += [b"h\x00"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
-def _dotenv_set_key_pth_payload(pth_path: Path, marker: Path, *, writer_module: str, include_write: bool) -> bytes:
-    fragments = [
-        "im",
-        "port pathlib;pathlib.Path(",
-        repr(str(marker)),
-        ").write_text('owned-by-dotenv')#",
-    ]
-    parts = [b"\x80\x04"]
-    parts += [_global_operand("builtins", "str.join")]
-    parts += [_text_operand(""), _tuple_payload_operands([_text_operand(fragment) for fragment in fragments])]
-    parts += [b"\x86R\x94"]
-    if include_write:
-        parts += [_global_operand(writer_module, "set_key")]
-        parts += [_tuple_payload_operands([_text_operand(str(pth_path)), b"h\x00", _text_operand("x")]), b"R"]
-    else:
-        parts += [b"h\x00"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
-def _click_open_file_echo_pth_payload(pth_path: Path, marker: Path, *, click_module: str, include_write: bool) -> bytes:
-    fragments = [
-        "im",
-        "port pathlib;pathlib.Path(",
-        repr(str(marker)),
-        ").write_text('owned-by-click')",
-    ]
-    parts = [b"\x80\x04"]
-    if include_write:
-        parts += [_global_operand(click_module, "open_file")]
-        parts += [_tuple_payload_operands([_text_operand(str(pth_path)), _text_operand("w")]), b"R\x94"]
-    parts += [_global_operand("builtins", "str.join")]
-    parts += [_text_operand(""), _tuple_payload_operands([_text_operand(fragment) for fragment in fragments])]
-    parts += [b"\x86R\x94"]
-    if include_write:
-        parts += [_global_operand(click_module, "echo")]
-        parts += [b"h\x01h\x00\x86R"]
-    else:
-        parts += [b"h\x00"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
-def _click_lazy_file_echo_pth_payload(pth_path: Path, marker: Path, *, include_write: bool) -> bytes:
-    fragments = [
-        "im",
-        "port pathlib;pathlib.Path(",
-        repr(str(marker)),
-        ").write_text('owned-by-click-lazyfile')",
-    ]
-    parts = [b"\x80\x04"]
-    if include_write:
-        parts += [_global_operand("click.utils", "LazyFile")]
-        parts += [_tuple_payload_operands([_text_operand(str(pth_path)), _text_operand("w")]), b"R\x94"]
-    parts += [_global_operand("builtins", "str.join")]
-    parts += [_text_operand(""), _tuple_payload_operands([_text_operand(fragment) for fragment in fragments])]
-    parts += [b"\x86R\x94"]
-    if include_write:
-        parts += [_global_operand("click", "echo")]
-        parts += [b"h\x01h\x00\x86R"]
-    else:
-        parts += [b"h\x00"]
-    parts += [b"."]
-    return b"".join(parts)
 
 
 def _io_fileio_pth_payload(pth_path: Path, _marker: Path, *, include_write: bool) -> tuple[bytes, bytes]:
@@ -1953,139 +1813,6 @@ def _builtins_type_setattr_dynamic_del_finalizer_payload(marker: Path, *, drop_i
     return b"".join(parts)
 
 
-def _builtins_type_eq_comparison_payload(marker: Path, *, include_call: bool) -> bytes:
-    return _type_comparison_payload(marker, include_call=include_call, method_name="__eq__", operator_name=b"eq")
-
-
-def _builtins_type_ordering_comparison_payload(
-    marker: Path,
-    *,
-    method_name: str,
-    operator_name: str,
-    include_call: bool,
-) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"type"), b"\x93"]
-    parts += [b"(", _text_operand("DerivedPath")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(type(marker).__name__.encode()), b"\x93"]
-    parts += [b"\x85", b"}", _text_operand(method_name)]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(b"Path.touch"), b"\x93"]
-    parts += [b"s", b"tR\x940"]
-    parts += [b"h\x00", _text_operand(str(marker)), b"\x85R\x940"]
-    if include_call:
-        parts += [_short_binunicode(b"operator"), _short_binunicode(operator_name.encode()), b"\x93"]
-        parts += [b"h\x01", b"M" + (0o666).to_bytes(2, "little"), b"\x86R"]
-    else:
-        parts += [b"h\x01"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
-_builtins_type_item_protocol_payload = _builtins_type_ordering_comparison_payload
-
-
-def _builtins_type_binary_operator_payload(
-    marker: Path,
-    *,
-    method_name: str,
-    operator_name: str,
-    include_call: bool,
-    reverse_operands: bool = False,
-) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"type"), b"\x93"]
-    parts += [b"(", _text_operand("DerivedPath")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(type(marker).__name__.encode()), b"\x93"]
-    parts += [b"\x85", b"}", _text_operand(method_name)]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(b"Path.touch"), b"\x93"]
-    parts += [b"s", b"tR\x940"]
-    parts += [b"h\x00", _text_operand(str(marker)), b"\x85R\x940"]
-    if include_call:
-        parts += [_short_binunicode(b"operator"), _short_binunicode(operator_name.encode()), b"\x93"]
-        mode_arg = b"M" + (0o666).to_bytes(2, "little")
-        if reverse_operands:
-            parts += [mode_arg, b"h\x01", b"\x86R"]
-        else:
-            parts += [b"h\x01", mode_arg, b"\x86R"]
-    else:
-        parts += [b"h\x01"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
-def _builtins_type_unary_operator_payload(
-    marker: Path,
-    *,
-    method_name: str,
-    operator_name: str,
-    include_call: bool,
-) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"type"), b"\x93"]
-    parts += [b"(", _text_operand("DerivedPath")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(type(marker).__name__.encode()), b"\x93"]
-    parts += [b"\x85", b"}", _text_operand(method_name)]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(b"Path.touch"), b"\x93"]
-    parts += [b"s", b"tR\x940"]
-    parts += [b"h\x00", _text_operand(str(marker)), b"\x85R\x940"]
-    if include_call:
-        parts += [_short_binunicode(b"operator"), _short_binunicode(operator_name.encode()), b"\x93"]
-        parts += [b"h\x01", b"\x85R"]
-    else:
-        parts += [b"h\x01"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
-def _builtins_type_iteration_protocol_payload(
-    marker: Path,
-    *,
-    method_name: str,
-    builtin_name: str,
-    include_call: bool,
-) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"type"), b"\x93"]
-    parts += [b"(", _text_operand("DerivedPath")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(type(marker).__name__.encode()), b"\x93"]
-    parts += [b"\x85", b"}", _text_operand(method_name)]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(b"Path.touch"), b"\x93"]
-    parts += [b"s", b"tR\x940"]
-    parts += [b"h\x00", _text_operand(str(marker)), b"\x85R\x940"]
-    if include_call:
-        parts += [_short_binunicode(b"builtins"), _short_binunicode(builtin_name.encode()), b"\x93"]
-        parts += [b"h\x01", b"\x85R"]
-    else:
-        parts += [b"h\x01"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
-def _builtins_type_rounding_protocol_payload(
-    marker: Path,
-    *,
-    method_name: str,
-    module_name: str,
-    helper_name: str,
-    include_call: bool,
-) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"type"), b"\x93"]
-    parts += [b"(", _text_operand("DerivedPath")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(type(marker).__name__.encode()), b"\x93"]
-    parts += [b"\x85", b"}", _text_operand(method_name)]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(b"Path.touch"), b"\x93"]
-    parts += [b"s", b"tR\x940"]
-    parts += [b"h\x00", _text_operand(str(marker)), b"\x85R\x940"]
-    if include_call:
-        parts += [_short_binunicode(module_name.encode()), _short_binunicode(helper_name.encode()), b"\x93"]
-        parts += [b"h\x01", b"\x85R"]
-    else:
-        parts += [b"h\x01"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
 def _builtins_type_presentation_protocol_payload(
     marker: Path,
     *,
@@ -2229,12 +1956,6 @@ def _builtins_type_descriptor_set_name_payload(marker: Path, *, include_owner_cl
         parts += [b"h\x01"]
     parts += [b"."]
     return b"".join(parts)
-
-
-def _builtins_type_contains_membership_payload(marker: Path, *, include_call: bool) -> bytes:
-    return _type_comparison_payload(
-        marker, include_call=include_call, method_name="__contains__", operator_name=b"contains"
-    )
 
 
 def _builtins_type_setitem_assignment_payload(marker: Path, *, include_call: bool) -> bytes:
@@ -2899,153 +2620,114 @@ def test_scan_bytes_blocks_logging_filterer_filter_callback_rce(tmp_path: Path) 
     assert marker.exists()
 
 
+def _pth_fragments(marker: Path, suffix: str = "") -> list[bytes]:
+    return [
+        _text_operand("im"),
+        _text_operand("port pathlib;pathlib.Path("),
+        _text_operand(repr(str(marker))),
+        _text_operand(").write_text('executed')" + suffix),
+    ]
+
+
+def _joined_pth_record(marker: Path, suffix: str = "") -> bytes:
+    return (
+        _global_operand("builtins", "str.join")
+        + _text_operand("")
+        + _tuple_payload_operands(_pth_fragments(marker, suffix))
+        + b"\x86R\x94"
+    )
+
+
+def _assert_deferred_pth_execution(path: Path, marker: Path, payload: bytes) -> None:
+    assert not path.exists()
+    assert not marker.exists()
+    with _PreservedSysPath():
+        pickle.loads(payload)
+        assert path.is_file()
+        assert not marker.exists()
+        site.addsitedir(str(path.parent))
+        assert marker.read_text() == "executed"
+
+
+@pytest.mark.parametrize("suffix", ["", "#"])
+def test_scan_bytes_allows_fragmented_pth_text_without_a_writer(tmp_path: Path, suffix: str) -> None:
+    marker = tmp_path / "marker"
+    payload = b"\x80\x04" + _joined_pth_record(marker, suffix) + b"h\x00."
+    assert scan_bytes(payload).is_clean
+    assert pickle.loads(payload) == f"import pathlib;pathlib.Path({str(marker)!r}).write_text('executed'){suffix}"
+    assert not marker.exists()
+
+
+def _logging_handler(path: Path, module: str, name: str) -> bytes:
+    arguments = [_text_operand(str(path))]
+    if name != "TimedRotatingFileHandler":
+        arguments.append(_text_operand("w"))
+    return b"\x80\x04" + _global_operand(module, name) + _tuple_payload_operands(arguments) + b"R\x94"
+
+
+def _emit_log_record(driver: str, message: str, arguments: bytes = b")") -> bytes:
+    return (
+        b"".join(_log_record_payload(message, arguments))
+        + _global_operand("logging", driver)
+        + b"h\x00h\x01\x86R0"
+        + _global_operand("logging", "Handler.close")
+        + b"h\x00\x85R."
+    )
+
+
 @pytest.mark.parametrize(
-    (
-        "sink_name",
-        "handler_module",
-        "handler_name",
-        "handler_args",
-        "driver_module",
-        "driver_name",
-        "expected_globals",
-    ),
+    ("module", "handler"),
     [
-        (
-            "filehandler_file_emit",
-            "logging",
-            "FileHandler",
-            [_text_operand("w")],
-            "logging",
-            "FileHandler.emit",
-            [("logging", "FileHandler"), ("logging", "FileHandler.emit")],
-        ),
-        (
-            "filehandler_stream_emit",
-            "logging",
-            "FileHandler",
-            [_text_operand("w")],
-            "logging",
-            "StreamHandler.emit",
-            [("logging", "FileHandler"), ("logging", "StreamHandler.emit")],
-        ),
-        (
-            "filehandler_handler_handle",
-            "logging",
-            "FileHandler",
-            [_text_operand("w")],
-            "logging",
-            "Handler.handle",
-            [("logging", "FileHandler"), ("logging", "Handler.handle")],
-        ),
-        (
-            "watched_stream_emit",
-            "logging.handlers",
-            "WatchedFileHandler",
-            [_text_operand("w")],
-            "logging",
-            "StreamHandler.emit",
-            [("logging.handlers", "WatchedFileHandler"), ("logging", "StreamHandler.emit")],
-        ),
-        (
-            "rotating_stream_emit",
-            "logging.handlers",
-            "RotatingFileHandler",
-            [_text_operand("w")],
-            "logging",
-            "StreamHandler.emit",
-            [("logging.handlers", "RotatingFileHandler"), ("logging", "StreamHandler.emit")],
-        ),
-        (
-            "timed_stream_emit",
-            "logging.handlers",
-            "TimedRotatingFileHandler",
-            [],
-            "logging",
-            "StreamHandler.emit",
-            [("logging.handlers", "TimedRotatingFileHandler"), ("logging", "StreamHandler.emit")],
-        ),
+        ("logging", "FileHandler"),
+        ("logging.handlers", "WatchedFileHandler"),
+        ("logging.handlers", "RotatingFileHandler"),
+        ("logging.handlers", "TimedRotatingFileHandler"),
     ],
 )
-def test_scan_bytes_blocks_logging_file_handler_writes(
-    tmp_path: Path,
-    sink_name: str,
-    handler_module: str,
-    handler_name: str,
-    handler_args: list[bytes],
-    driver_module: str,
-    driver_name: str,
-    expected_globals: list[tuple[str, str]],
-) -> None:
-    marker = tmp_path / f"logging_{sink_name}_rce_marker"
-    message = f"owned-by-{sink_name}"
-    control_payload = _logging_file_handler_payload(
-        marker,
-        handler_module=handler_module,
-        handler_name=handler_name,
-        handler_args=handler_args,
-        driver_module=driver_module,
-        driver_name=driver_name,
-        message=message,
-        include_emit=False,
-    )
-    payload = _logging_file_handler_payload(
-        marker,
-        handler_module=handler_module,
-        handler_name=handler_name,
-        handler_args=handler_args,
-        driver_module=driver_module,
-        driver_name=driver_name,
-        message=message,
-        include_emit=True,
-    )
-
-    control_report = scan_bytes(control_payload, source=f"logging-file-handler-{sink_name}-control.pkl")
-    assert control_report.verdict == SafetyVerdict.MALICIOUS
-    assert _has_critical_global_finding(control_report, handler_module, handler_name)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    try:
-        assert type(control_result).__name__ == handler_name
-        assert marker.read_text() == ""
-    finally:
-        control_result.close()
-    marker.unlink()
-
-    report = scan_bytes(payload, source=f"logging-file-handler-{sink_name}-rce.pkl")
-
+def test_scan_bytes_flags_logging_constructors_before_any_emit(tmp_path: Path, module: str, handler: str) -> None:
+    path = tmp_path / "log"
+    payload = _logging_handler(path, module, handler) + b"h\x00."
+    report = scan_bytes(payload, enrich_call_graph=False)
     assert report.verdict == SafetyVerdict.MALICIOUS
-    for module, name in expected_globals:
-        assert _has_critical_global_finding(report, module, name)
+    assert _has_critical_global_finding(report, module, handler)
+    assert not path.exists()
+    pickle.loads(payload).close()
+    assert path.read_bytes() == b""
 
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.read_text() == f"{message}\n"
+
+@pytest.mark.parametrize(
+    ("module", "handler", "driver"),
+    [
+        ("logging", "FileHandler", "FileHandler.emit"),
+        ("logging", "FileHandler", "StreamHandler.emit"),
+        ("logging", "FileHandler", "Handler.handle"),
+        ("logging.handlers", "WatchedFileHandler", "StreamHandler.emit"),
+        ("logging.handlers", "RotatingFileHandler", "StreamHandler.emit"),
+        ("logging.handlers", "TimedRotatingFileHandler", "StreamHandler.emit"),
+    ],
+)
+def test_scan_bytes_blocks_logging_file_handler_writes(tmp_path: Path, module: str, handler: str, driver: str) -> None:
+    path = tmp_path / "log"
+    payload = _logging_handler(path, module, handler) + _emit_log_record(driver, "written")
+    report = scan_bytes(payload)
+    assert report.verdict == SafetyVerdict.MALICIOUS
+    assert _has_critical_global_finding(report, module, handler)
+    assert _has_critical_global_finding(report, "logging", driver)
+    assert not path.exists()
+    pickle.loads(payload)
+    assert path.read_text() == "written\n"
 
 
 def test_scan_bytes_blocks_logging_file_handler_fragmented_pth_rce(tmp_path: Path) -> None:
-    pth_path = tmp_path / "logging_filehandler_exec.pth"
-    marker = tmp_path / "logging_filehandler_pth_rce_marker"
-    payload = _logging_file_handler_pth_payload(pth_path, marker)
-    with _PreservedSysPath():
-        report = scan_bytes(payload, source="logging-file-handler-pth-rce.pkl")
-
-        assert report.verdict == SafetyVerdict.MALICIOUS
-        assert _has_critical_global_finding(report, "logging", "FileHandler")
-        assert _has_critical_global_finding(report, "logging", "Handler.handle")
-
-        assert not pth_path.exists()
-        assert not marker.exists()
-        result = pickle.loads(payload)
-        assert result is None
-        assert pth_path.read_text() == (
-            f"import pathlib;pathlib.Path({str(marker)!r}).write_text('owned-by-logging-pth')\n"
-        )
-        assert not marker.exists()
-
-        site.addsitedir(str(tmp_path))
-        assert marker.read_text() == "owned-by-logging-pth"
+    path = tmp_path / "handler.pth"
+    marker = tmp_path / "marker"
+    args = _tuple_payload_operands(_pth_fragments(marker))
+    payload = _logging_handler(path, "logging", "FileHandler") + _emit_log_record("Handler.handle", "%s%s%s%s", args)
+    report = scan_bytes(payload)
+    assert report.verdict == SafetyVerdict.MALICIOUS
+    assert _has_critical_global_finding(report, "logging", "FileHandler")
+    assert _has_critical_global_finding(report, "logging", "Handler.handle")
+    _assert_deferred_pth_execution(path, marker, payload)
 
 
 @pytest.mark.parametrize(
@@ -3139,52 +2821,13 @@ def test_scan_bytes_blocks_logging_stream_handler_fragmented_pth_rce(
     ],
 )
 def test_scan_bytes_blocks_numpy_savetxt_fragmented_pth_rce(tmp_path: Path, writer_module: str) -> None:
-    case_name = writer_module.replace(".", "_")
-    pth_path = tmp_path / f"{case_name}_savetxt_exec.pth"
-    marker = tmp_path / f"{case_name}_savetxt_marker"
-    control_payload = _numpy_savetxt_pth_payload(
-        pth_path,
-        marker,
-        writer_module=writer_module,
-        include_write=False,
-    )
-    payload = _numpy_savetxt_pth_payload(
-        pth_path,
-        marker,
-        writer_module=writer_module,
-        include_write=True,
-    )
-    with _PreservedSysPath() as original_sys_path:
-        control_report = scan_bytes(control_payload, source=f"numpy-savetxt-{case_name}-control.pkl")
-        assert control_report.verdict == SafetyVerdict.CLEAN
-
-        assert not pth_path.exists()
-        assert not marker.exists()
-        control_result = pickle.loads(control_payload)
-        assert control_result == f"import pathlib;pathlib.Path({str(marker)!r}).write_text('owned-by-numpy-savetxt')"
-        assert not pth_path.exists()
-        assert not marker.exists()
-
-        site.addsitedir(str(tmp_path))
-        assert not marker.exists()
-        sys.path[:] = original_sys_path
-
-        report = scan_bytes(payload, source=f"numpy-savetxt-{case_name}-pth-rce.pkl")
-
-        assert report.verdict == SafetyVerdict.MALICIOUS
-        assert _has_critical_global_finding(report, writer_module, "savetxt")
-
-        assert not pth_path.exists()
-        assert not marker.exists()
-        result = pickle.loads(payload)
-        assert result is None
-        assert pth_path.read_text() == (
-            f"import pathlib;pathlib.Path({str(marker)!r}).write_text('owned-by-numpy-savetxt')\n"
-        )
-        assert not marker.exists()
-
-        site.addsitedir(str(tmp_path))
-        assert marker.read_text() == "owned-by-numpy-savetxt"
+    path = tmp_path / "writer.pth"
+    marker = tmp_path / "marker"
+    payload = b"\x80\x04" + _joined_pth_record(marker)
+    payload += _global_operand(writer_module, "savetxt")
+    payload += _tuple_payload_operands([_text_operand(str(path)), b"]h\x00a", _text_operand("%s")]) + b"R."
+    _scan_for_critical_global(payload, "savetxt.pkl", writer_module, "savetxt")
+    _assert_deferred_pth_execution(path, marker, payload)
 
 
 @pytest.mark.skipif(not _module_available("dotenv"), reason="python-dotenv is unavailable")
@@ -3200,172 +2843,38 @@ def test_scan_bytes_blocks_numpy_savetxt_fragmented_pth_rce(tmp_path: Path, writ
     ],
 )
 def test_scan_bytes_blocks_dotenv_set_key_fragmented_pth_rce(tmp_path: Path, writer_module: str) -> None:
-    case_name = writer_module.replace(".", "_")
-    pth_path = tmp_path / f"{case_name}_set_key_exec.pth"
-    marker = tmp_path / f"{case_name}_set_key_marker"
-    control_payload = _dotenv_set_key_pth_payload(
-        pth_path,
-        marker,
-        writer_module=writer_module,
-        include_write=False,
-    )
-    payload = _dotenv_set_key_pth_payload(
-        pth_path,
-        marker,
-        writer_module=writer_module,
-        include_write=True,
-    )
-    original_sys_path = list(sys.path)
-    expected_line = f"import pathlib;pathlib.Path({str(marker)!r}).write_text('owned-by-dotenv')#"
-
-    try:
-        control_report = scan_bytes(control_payload, source=f"dotenv-set-key-{case_name}-control.pkl")
-        assert control_report.verdict == SafetyVerdict.CLEAN
-
-        assert not pth_path.exists()
-        assert not marker.exists()
-        control_result = pickle.loads(control_payload)
-        assert control_result == expected_line
-        assert not pth_path.exists()
-        assert not marker.exists()
-
-        site.addsitedir(str(tmp_path))
-        assert not marker.exists()
-        sys.path[:] = original_sys_path
-
-        report = scan_bytes(payload, source=f"dotenv-set-key-{case_name}-pth-rce.pkl")
-
-        assert report.verdict == SafetyVerdict.MALICIOUS
-        assert _has_critical_global_finding(report, writer_module, "set_key")
-
-        assert not pth_path.exists()
-        assert not marker.exists()
-        result = pickle.loads(payload)
-        assert result == (True, expected_line, "x")
-        assert pth_path.read_text() == f"{expected_line}='x'\n"
-        assert not marker.exists()
-
-        site.addsitedir(str(tmp_path))
-        assert marker.read_text() == "owned-by-dotenv"
-    finally:
-        sys.path[:] = original_sys_path
+    path = tmp_path / "writer.pth"
+    marker = tmp_path / "marker"
+    # The comment makes the appended key assignment part of a valid startup line.
+    payload = b"\x80\x04" + _joined_pth_record(marker, "#")
+    payload += _global_operand(writer_module, "set_key")
+    payload += _tuple_payload_operands([_text_operand(str(path)), b"h\x00", _text_operand("x")]) + b"R."
+    _scan_for_critical_global(payload, "set-key.pkl", writer_module, "set_key")
+    _assert_deferred_pth_execution(path, marker, payload)
 
 
 @pytest.mark.skipif(not _module_available("click"), reason="Click is unavailable")
 @pytest.mark.parametrize(
-    "click_module",
+    ("module", "opener", "writer_module"),
     [
-        "click",
-        pytest.param(
-            "click.utils",
-            marks=pytest.mark.skipif(not _module_available("click.utils"), reason="click.utils is unavailable"),
-        ),
+        ("click", "open_file", "click"),
+        ("click.utils", "open_file", "click.utils"),
+        ("click.utils", "LazyFile", "click"),
     ],
 )
-def test_scan_bytes_blocks_click_open_file_echo_fragmented_pth_rce(tmp_path: Path, click_module: str) -> None:
-    case_name = click_module.replace(".", "_")
-    pth_path = tmp_path / f"{case_name}_echo_exec.pth"
-    marker = tmp_path / f"{case_name}_echo_marker"
-    control_payload = _click_open_file_echo_pth_payload(
-        pth_path,
-        marker,
-        click_module=click_module,
-        include_write=False,
-    )
-    payload = _click_open_file_echo_pth_payload(
-        pth_path,
-        marker,
-        click_module=click_module,
-        include_write=True,
-    )
-    original_sys_path = list(sys.path)
-    expected_line = f"import pathlib;pathlib.Path({str(marker)!r}).write_text('owned-by-click')"
-
-    try:
-        control_report = scan_bytes(control_payload, source=f"click-echo-{case_name}-control.pkl")
-        assert control_report.verdict == SafetyVerdict.CLEAN
-
-        assert not pth_path.exists()
-        assert not marker.exists()
-        control_result = pickle.loads(control_payload)
-        assert control_result == expected_line
-        assert not pth_path.exists()
-        assert not marker.exists()
-
-        site.addsitedir(str(tmp_path))
-        assert not marker.exists()
-        sys.path[:] = original_sys_path
-
-        report = scan_bytes(payload, source=f"click-echo-{case_name}-pth-rce.pkl")
-
-        assert report.verdict == SafetyVerdict.MALICIOUS
-        assert _has_critical_call_graph_file_write_finding(
-            report,
-            click_module,
-            "open_file",
-            click_module,
-            "echo",
-        )
-
-        assert not pth_path.exists()
-        assert not marker.exists()
-        result = pickle.loads(payload)
-        assert result is None
-        assert pth_path.read_text() == f"{expected_line}\n"
-        assert not marker.exists()
-
-        site.addsitedir(str(tmp_path))
-        assert marker.read_text() == "owned-by-click"
-    finally:
-        sys.path[:] = original_sys_path
-
-
-@pytest.mark.skipif(not _module_available("click.utils"), reason="click.utils is unavailable")
-def test_scan_bytes_blocks_click_lazy_file_echo_fragmented_pth_rce(tmp_path: Path) -> None:
-    pth_path = tmp_path / "click_lazy_file_echo_exec.pth"
-    marker = tmp_path / "click_lazy_file_echo_marker"
-    control_payload = _click_lazy_file_echo_pth_payload(pth_path, marker, include_write=False)
-    payload = _click_lazy_file_echo_pth_payload(pth_path, marker, include_write=True)
-    original_sys_path = list(sys.path)
-    expected_line = f"import pathlib;pathlib.Path({str(marker)!r}).write_text('owned-by-click-lazyfile')"
-
-    try:
-        control_report = scan_bytes(control_payload, source="click-lazy-file-echo-control.pkl")
-        assert control_report.verdict == SafetyVerdict.CLEAN
-
-        assert not pth_path.exists()
-        assert not marker.exists()
-        control_result = pickle.loads(control_payload)
-        assert control_result == expected_line
-        assert not pth_path.exists()
-        assert not marker.exists()
-
-        site.addsitedir(str(tmp_path))
-        assert not marker.exists()
-        sys.path[:] = original_sys_path
-
-        report = scan_bytes(payload, source="click-lazy-file-echo-pth-rce.pkl")
-
-        assert report.verdict == SafetyVerdict.MALICIOUS
-        assert _has_critical_call_graph_file_write_finding(
-            report,
-            "click.utils",
-            "LazyFile",
-            "click",
-            "echo",
-        )
-
-        assert not pth_path.exists()
-        assert not marker.exists()
-        result = pickle.loads(payload)
-        assert result is None
-        assert pth_path.read_text() == f"{expected_line}\n"
-        assert not marker.exists()
-
-        site.addsitedir(str(tmp_path))
-        assert marker.read_text() == "owned-by-click-lazyfile"
-    finally:
-        sys.path[:] = original_sys_path
+def test_scan_bytes_blocks_click_echo_fragmented_pth_rce(
+    tmp_path: Path, module: str, opener: str, writer_module: str
+) -> None:
+    path = tmp_path / "writer.pth"
+    marker = tmp_path / "marker"
+    payload = b"\x80\x04" + _global_operand(module, opener)
+    payload += _tuple_payload_operands([_text_operand(str(path)), _text_operand("w")]) + b"R\x94"
+    payload += _joined_pth_record(marker)
+    payload += _global_operand(writer_module, "echo") + b"h\x01h\x00\x86R."
+    report = scan_bytes(payload)
+    assert report.verdict == SafetyVerdict.MALICIOUS
+    assert _has_critical_call_graph_file_write_finding(report, module, opener, writer_module, "echo")
+    _assert_deferred_pth_execution(path, marker, payload)
 
 
 def test_scan_bytes_blocks_io_fileio_fragmented_pth_rce(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5309,173 +4818,107 @@ def test_scan_bytes_blocks_type_constructor_type_class_alias_rce(
     assert marker.exists()
 
 
-def test_scan_bytes_blocks_builtins_type_eq_comparison_rce(tmp_path: Path) -> None:
-    marker = tmp_path / "builtins_type_eq_comparison_rce_marker"
-    control_payload = _builtins_type_eq_comparison_payload(marker, include_call=False)
-    payload = _builtins_type_eq_comparison_payload(marker, include_call=True)
+def _derived_path_instance(marker: Path, method: str) -> bytes:
+    # Memo 0 holds type("DerivedPath", (PosixPath/WindowsPath,), {method: Path.touch}).
+    # Construct its instance in memo 1 without invoking the overridden method yet.
+    return b"".join(
+        [
+            b"\x80\x04",
+            _global_operand("builtins", "type"),
+            b"(" + _text_operand("DerivedPath"),
+            _global_operand("pathlib", type(marker).__name__) + b"\x85}",
+            _dict_setitem(method, _global_operand("pathlib", "Path.touch")),
+            b"tR\x940",
+            b"h\x00" + _text_operand(str(marker)) + b"\x85R\x940",
+        ]
+    )
 
-    control_report = scan_bytes(control_payload, source="builtins-type-eq-comparison-control.pkl")
-    _assert_suspicious_magic_method(control_report)
 
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-
-    report = scan_bytes(payload, source="builtins-type-eq-comparison-rce.pkl")
-
+def _assert_touch_binding(report: PickleReport, method: str) -> None:
     _assert_suspicious_magic_method(report)
+    assert any(
+        f.severity == Severity.WARNING
+        and f.rule_code == "DYNAMIC_TYPE_CALLABLE_ATTRIBUTE"
+        and f.details.get("attribute_name") == method
+        and f.details.get("callable_import_reference") == "pathlib.Path.touch"
+        for f in report.findings
+    )
 
+
+def test_scan_bytes_warns_about_operator_binding_before_invocation(tmp_path: Path) -> None:
+    marker = tmp_path / "marker"
+    payload = _derived_path_instance(marker, "__add__") + b"h\x01."
+    _assert_touch_binding(scan_bytes(payload), "__add__")
+    instance = pickle.loads(payload)
+    assert type(instance).__add__ is Path.touch
     assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
+
+
+@pytest.mark.parametrize("prefix", ["", "r", "i"], ids=["direct", "reflected", "inplace"])
+@pytest.mark.parametrize(
+    "operation", ["add", "sub", "mul", "matmul", "truediv", "mod", "pow", "lshift", "rshift", "and_", "xor", "or_"]
+)
+def test_scan_bytes_identifies_binary_operator_binding(tmp_path: Path, operation: str, prefix: str) -> None:
+    marker = tmp_path / "marker"
+    stem = operation.removesuffix("_")
+    method = f"__{prefix}{stem}__"
+    operator = f"i{stem}" if prefix == "i" else operation
+    mode = b"M" + (0o666).to_bytes(2, "little")
+    operands = [mode, b"h\x01"] if prefix == "r" else [b"h\x01", mode]
+    payload = _derived_path_instance(marker, method) + _global_operand("operator", operator)
+    payload += _tuple_payload_operands(operands) + b"R."
+
+    # Exercise enrichment for all three dispatch shapes. Each method name is
+    # independently recognized by the native dynamic-type policy.
+    report = scan_bytes(payload, enrich_call_graph=operation == "add")
+    _assert_touch_binding(report, method)
+    assert not marker.exists()
+    pickle.loads(payload)
+    assert marker.exists()
+
+
+@pytest.mark.parametrize("name", ["eq", "lt", "le", "gt", "ge", "ne", "getitem", "delitem", "contains"])
+def test_scan_bytes_identifies_comparison_and_item_bindings(tmp_path: Path, name: str) -> None:
+    marker = tmp_path / "marker"
+    method = f"__{name}__"
+    payload = _derived_path_instance(marker, method) + _global_operand("operator", name)
+    payload += b"h\x01M" + (0o666).to_bytes(2, "little") + b"\x86R."
+    _assert_touch_binding(scan_bytes(payload), method)
+    assert not marker.exists()
+    pickle.loads(payload)
     assert marker.exists()
 
 
 @pytest.mark.parametrize(
-    ("method_name", "operator_name"),
+    ("module", "name"),
     [
-        ("__neg__", "neg"),
-        ("__pos__", "pos"),
-        ("__abs__", "abs"),
-        ("__invert__", "invert"),
+        ("operator", "neg"),
+        ("operator", "pos"),
+        ("operator", "abs"),
+        ("operator", "invert"),
+        ("builtins", "next"),
+        ("builtins", "reversed"),
+        ("builtins", "anext"),
+        ("builtins", "iter"),
+        ("builtins", "aiter"),
+        ("builtins", "round"),
+        ("math", "floor"),
+        ("math", "ceil"),
+        ("math", "trunc"),
     ],
 )
-def test_scan_bytes_blocks_builtins_type_unary_operator_rce(
-    tmp_path: Path,
-    method_name: str,
-    operator_name: str,
-) -> None:
-    marker = tmp_path / f"builtins_type_{operator_name}_unary_operator_rce_marker"
-    control_payload = _builtins_type_unary_operator_payload(
-        marker,
-        method_name=method_name,
-        operator_name=operator_name,
-        include_call=False,
-    )
-    payload = _builtins_type_unary_operator_payload(
-        marker,
-        method_name=method_name,
-        operator_name=operator_name,
-        include_call=True,
-    )
-
-    control_report = scan_bytes(control_payload, source=f"builtins-type-{operator_name}-unary-control.pkl")
-    _assert_suspicious_magic_method(control_report)
-
+def test_scan_bytes_identifies_unary_protocol_bindings(tmp_path: Path, module: str, name: str) -> None:
+    marker = tmp_path / "marker"
+    method = f"__{name}__"
+    payload = _derived_path_instance(marker, method) + _global_operand(module, name) + b"h\x01\x85R."
+    _assert_touch_binding(scan_bytes(payload), method)
     assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-
-    report = scan_bytes(payload, source=f"builtins-type-{operator_name}-unary-rce.pkl")
-
-    _assert_suspicious_magic_method(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
-
-
-@pytest.mark.parametrize(
-    ("method_name", "builtin_name", "raises_type_error"),
-    [
-        ("__next__", "next", False),
-        ("__reversed__", "reversed", False),
-        ("__anext__", "anext", False),
-        ("__iter__", "iter", True),
-        ("__aiter__", "aiter", True),
-    ],
-)
-def test_scan_bytes_blocks_builtins_type_iteration_protocol_rce(
-    tmp_path: Path,
-    method_name: str,
-    builtin_name: str,
-    raises_type_error: bool,
-) -> None:
-    marker = tmp_path / f"builtins_type_{builtin_name}_iteration_protocol_rce_marker"
-    control_payload = _builtins_type_iteration_protocol_payload(
-        marker,
-        method_name=method_name,
-        builtin_name=builtin_name,
-        include_call=False,
-    )
-    payload = _builtins_type_iteration_protocol_payload(
-        marker,
-        method_name=method_name,
-        builtin_name=builtin_name,
-        include_call=True,
-    )
-
-    control_report = scan_bytes(control_payload, source=f"builtins-type-{builtin_name}-iteration-control.pkl")
-    _assert_suspicious_magic_method(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-
-    report = scan_bytes(payload, source=f"builtins-type-{builtin_name}-iteration-rce.pkl")
-
-    _assert_suspicious_magic_method(report)
-
-    assert not marker.exists()
-    if raises_type_error:
+    if name in {"iter", "aiter"}:
+        # Path.touch writes before Python rejects the non-iterator return value.
         with pytest.raises(TypeError):
             pickle.loads(payload)
     else:
-        result = pickle.loads(payload)
-        assert result is None
-    assert marker.exists()
-
-
-@pytest.mark.parametrize(
-    ("method_name", "module_name", "helper_name"),
-    [
-        ("__round__", "builtins", "round"),
-        ("__floor__", "math", "floor"),
-        ("__ceil__", "math", "ceil"),
-        ("__trunc__", "math", "trunc"),
-    ],
-)
-def test_scan_bytes_blocks_builtins_type_rounding_protocol_rce(
-    tmp_path: Path,
-    method_name: str,
-    module_name: str,
-    helper_name: str,
-) -> None:
-    marker = tmp_path / f"builtins_type_{helper_name}_rounding_protocol_rce_marker"
-    control_payload = _builtins_type_rounding_protocol_payload(
-        marker,
-        method_name=method_name,
-        module_name=module_name,
-        helper_name=helper_name,
-        include_call=False,
-    )
-    payload = _builtins_type_rounding_protocol_payload(
-        marker,
-        method_name=method_name,
-        module_name=module_name,
-        helper_name=helper_name,
-        include_call=True,
-    )
-
-    control_report = scan_bytes(control_payload, source=f"builtins-type-{helper_name}-rounding-control.pkl")
-    _assert_suspicious_magic_method(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-
-    report = scan_bytes(payload, source=f"builtins-type-{helper_name}-rounding-rce.pkl")
-
-    _assert_suspicious_magic_method(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
+        pickle.loads(payload)
     assert marker.exists()
 
 
@@ -5704,226 +5147,6 @@ def test_scan_bytes_blocks_builtins_type_descriptor_set_name_rce(tmp_path: Path)
     result = pickle.loads(payload)
     assert type(result).__name__ == "Meta"
     assert result.__name__ == "Owner"
-    assert marker.exists()
-
-
-@pytest.mark.parametrize(
-    ("method_name", "operator_name"),
-    [
-        ("__add__", "add"),
-        ("__sub__", "sub"),
-        ("__mul__", "mul"),
-        ("__matmul__", "matmul"),
-        ("__truediv__", "truediv"),
-        ("__mod__", "mod"),
-        ("__pow__", "pow"),
-        ("__lshift__", "lshift"),
-        ("__rshift__", "rshift"),
-        ("__and__", "and_"),
-        ("__xor__", "xor"),
-        ("__or__", "or_"),
-    ],
-)
-def test_scan_bytes_blocks_builtins_type_binary_operator_rce(
-    tmp_path: Path,
-    method_name: str,
-    operator_name: str,
-) -> None:
-    _assert_binary_operator_rce(tmp_path, method_name, operator_name, "binary")
-
-
-@pytest.mark.parametrize(
-    ("method_name", "operator_name"),
-    [
-        ("__radd__", "add"),
-        ("__rsub__", "sub"),
-        ("__rmul__", "mul"),
-        ("__rmatmul__", "matmul"),
-        ("__rtruediv__", "truediv"),
-        ("__rmod__", "mod"),
-        ("__rpow__", "pow"),
-        ("__rlshift__", "lshift"),
-        ("__rrshift__", "rshift"),
-        ("__rand__", "and_"),
-        ("__rxor__", "xor"),
-        ("__ror__", "or_"),
-    ],
-)
-def test_scan_bytes_blocks_builtins_type_reflected_binary_operator_rce(
-    tmp_path: Path,
-    method_name: str,
-    operator_name: str,
-) -> None:
-    marker = tmp_path / f"builtins_type_{operator_name}_reflected_operator_rce_marker"
-    control_payload = _builtins_type_binary_operator_payload(
-        marker,
-        method_name=method_name,
-        operator_name=operator_name,
-        include_call=False,
-        reverse_operands=True,
-    )
-    payload = _builtins_type_binary_operator_payload(
-        marker,
-        method_name=method_name,
-        operator_name=operator_name,
-        include_call=True,
-        reverse_operands=True,
-    )
-
-    control_report = scan_bytes(control_payload, source=f"builtins-type-{operator_name}-reflected-control.pkl")
-    _assert_suspicious_magic_method(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-
-    report = scan_bytes(payload, source=f"builtins-type-{operator_name}-reflected-rce.pkl")
-
-    _assert_suspicious_magic_method(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
-
-
-@pytest.mark.parametrize(
-    ("method_name", "operator_name"),
-    [
-        ("__iadd__", "iadd"),
-        ("__isub__", "isub"),
-        ("__imul__", "imul"),
-        ("__imatmul__", "imatmul"),
-        ("__itruediv__", "itruediv"),
-        ("__imod__", "imod"),
-        ("__ipow__", "ipow"),
-        ("__ilshift__", "ilshift"),
-        ("__irshift__", "irshift"),
-        ("__iand__", "iand"),
-        ("__ixor__", "ixor"),
-        ("__ior__", "ior"),
-    ],
-)
-def test_scan_bytes_blocks_builtins_type_inplace_binary_operator_rce(
-    tmp_path: Path,
-    method_name: str,
-    operator_name: str,
-) -> None:
-    _assert_binary_operator_rce(tmp_path, method_name, operator_name, "inplace")
-
-
-@pytest.mark.parametrize(
-    ("method_name", "operator_name"),
-    [
-        ("__lt__", "lt"),
-        ("__le__", "le"),
-        ("__gt__", "gt"),
-        ("__ge__", "ge"),
-        ("__ne__", "ne"),
-    ],
-)
-def test_scan_bytes_blocks_builtins_type_ordering_comparison_rce(
-    tmp_path: Path,
-    method_name: str,
-    operator_name: str,
-) -> None:
-    marker = tmp_path / f"builtins_type_{operator_name}_ordering_comparison_rce_marker"
-    control_payload = _builtins_type_ordering_comparison_payload(
-        marker,
-        method_name=method_name,
-        operator_name=operator_name,
-        include_call=False,
-    )
-    payload = _builtins_type_ordering_comparison_payload(
-        marker,
-        method_name=method_name,
-        operator_name=operator_name,
-        include_call=True,
-    )
-
-    control_report = scan_bytes(control_payload, source=f"builtins-type-{operator_name}-comparison-control.pkl")
-    _assert_suspicious_magic_method(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-
-    report = scan_bytes(payload, source=f"builtins-type-{operator_name}-comparison-rce.pkl")
-
-    _assert_suspicious_magic_method(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
-
-
-@pytest.mark.parametrize(
-    ("method_name", "operator_name"),
-    [
-        ("__getitem__", "getitem"),
-        ("__delitem__", "delitem"),
-    ],
-)
-def test_scan_bytes_blocks_builtins_type_item_protocol_rce(
-    tmp_path: Path,
-    method_name: str,
-    operator_name: str,
-) -> None:
-    marker = tmp_path / f"builtins_type_{operator_name}_item_protocol_rce_marker"
-    control_payload = _builtins_type_item_protocol_payload(
-        marker,
-        method_name=method_name,
-        operator_name=operator_name,
-        include_call=False,
-    )
-    payload = _builtins_type_item_protocol_payload(
-        marker,
-        method_name=method_name,
-        operator_name=operator_name,
-        include_call=True,
-    )
-
-    control_report = scan_bytes(control_payload, source=f"builtins-type-{operator_name}-item-control.pkl")
-    _assert_suspicious_magic_method(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-
-    report = scan_bytes(payload, source=f"builtins-type-{operator_name}-item-rce.pkl")
-
-    _assert_suspicious_magic_method(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
-
-
-def test_scan_bytes_blocks_builtins_type_contains_membership_rce(tmp_path: Path) -> None:
-    marker = tmp_path / "builtins_type_contains_membership_rce_marker"
-    control_payload = _builtins_type_contains_membership_payload(marker, include_call=False)
-    payload = _builtins_type_contains_membership_payload(marker, include_call=True)
-
-    control_report = scan_bytes(control_payload, source="builtins-type-contains-membership-control.pkl")
-    _assert_suspicious_magic_method(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-
-    report = scan_bytes(payload, source="builtins-type-contains-membership-rce.pkl")
-
-    _assert_suspicious_magic_method(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is False
     assert marker.exists()
 
 
@@ -6698,24 +5921,6 @@ def _touch_callback_payload(marker: Path, *, module_name: bytes, callback_name: 
     return b"".join(parts)
 
 
-def _type_comparison_payload(marker: Path, *, include_call: bool, method_name: str, operator_name: bytes) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"type"), b"\x93"]
-    parts += [b"(", _text_operand("DerivedPath")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(type(marker).__name__.encode()), b"\x93"]
-    parts += [b"\x85", b"}", _text_operand(method_name)]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(b"Path.touch"), b"\x93"]
-    parts += [b"s", b"tR\x940"]
-    parts += [b"h\x00", _text_operand(str(marker)), b"\x85R\x940"]
-    if include_call:
-        parts += [_short_binunicode(b"operator"), _short_binunicode(operator_name), b"\x93"]
-        parts += [b"h\x01", b"M" + (0o666).to_bytes(2, "little"), b"\x86R"]
-    else:
-        parts += [b"h\x01"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
 def _type_constructor_finalizer_payload(
     marker: Path, *, drop_instance: bool, type_value_name: bytes = b"type", constructor_name: bytes
 ) -> bytes:
@@ -6748,36 +5953,3 @@ def _type_finalizer_payload(marker: Path, *, drop_instance: bool, constructor_na
         parts += [b"0N"]
     parts += [b"."]
     return b"".join(parts)
-
-
-def _assert_binary_operator_rce(tmp_path: Path, method_name: str, operator_name: str, operator_kind: str) -> None:
-    marker = tmp_path / f"builtins_type_{operator_name}_{operator_kind}_operator_rce_marker"
-    control_payload = _builtins_type_binary_operator_payload(
-        marker,
-        method_name=method_name,
-        operator_name=operator_name,
-        include_call=False,
-    )
-    payload = _builtins_type_binary_operator_payload(
-        marker,
-        method_name=method_name,
-        operator_name=operator_name,
-        include_call=True,
-    )
-
-    control_report = scan_bytes(control_payload, source=f"builtins-type-{operator_name}-{operator_kind}-control.pkl")
-    _assert_suspicious_magic_method(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-
-    report = scan_bytes(payload, source=f"builtins-type-{operator_name}-{operator_kind}-rce.pkl")
-
-    _assert_suspicious_magic_method(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
