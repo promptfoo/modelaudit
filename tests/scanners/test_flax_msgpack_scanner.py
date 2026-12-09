@@ -6,8 +6,10 @@ import subprocess
 import sys
 import tracemalloc
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 
@@ -791,20 +793,23 @@ def test_flax_msgpack_complex_map_keys_consume_node_budget(tmp_path: Path) -> No
 
 
 def _check_flax_peak(path: Path) -> None:
-    # Warm the same array16 and uint64 paths before measuring, including coverage bookkeeping.
-    path.write_bytes(msgpack.packb([2**40] * 16) + msgpack.packb(None))
+    # Warm the same wire formats before measuring, including coverage bookkeeping.
+    trailer = b"\xdd\x00\x00\x00\x01\xc0"  # array32 containing nil
+    path.write_bytes(msgpack.packb([2**40] * 16) + trailer)
     scanner = FlaxMsgpackScanner()
     scanner._scan_msgpack_stream_from_path(str(path), scanner._create_result())
 
     # Retaining these 8,192 non-interned integers would require over 256 KiB.
-    path.write_bytes(msgpack.packb([2**40] * 8192) + msgpack.packb(None))
+    path.write_bytes(msgpack.packb([2**40] * 8192) + trailer)
     result = scanner._create_result()
-    tracemalloc.start()
-    try:
-        summary = scanner._scan_msgpack_stream_from_path(str(path), result)
-        _, peak_bytes = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
+    # Keep filesystem-specific read buffers out of the parser's allocation budget.
+    with patch("modelaudit.scanners.flax_msgpack_scanner.open", partial(open, buffering=4096), create=True):
+        tracemalloc.start()
+        try:
+            summary = scanner._scan_msgpack_stream_from_path(str(path), result)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
 
     assert summary is not None and summary.top_level_type == "list"
     assert result.metadata["msgpack_object_count"] == 2
@@ -815,15 +820,13 @@ def test_flax_msgpack_large_container_peak_memory_is_bounded(tmp_path: Path) -> 
     path = tmp_path / "large_array.msgpack"
     if tracemalloc.is_tracing():
         # A fresh process keeps the caller's allocation trace and peak intact.
+        script = (
+            "import sys; from pathlib import Path; "
+            "from tests.scanners.test_flax_msgpack_scanner import _check_flax_peak; "
+            "_check_flax_peak(Path(sys.argv[1]))"
+        )
         subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import sys; from pathlib import Path; "
-                "from tests.scanners.test_flax_msgpack_scanner import _check_flax_peak; "
-                "_check_flax_peak(Path(sys.argv[1]))",
-                str(path),
-            ],
+            [sys.executable, "-c", script, str(path)],
             cwd=Path(__file__).resolve().parents[2],
             env={**os.environ, "PYTHONTRACEMALLOC": "0", "PYTHONOPTIMIZE": "0"},
             timeout=60,
