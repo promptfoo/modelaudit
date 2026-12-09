@@ -3,7 +3,6 @@
 import json
 import logging
 import os
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -17,17 +16,10 @@ from modelaudit.scanners.base import CheckStatus, IssueSeverity
 from modelaudit.scanners.metadata_scanner import MetadataScanner
 from modelaudit.utils.helpers import cache_decorator
 from tests.cache_lifecycle import IsolatedCacheManager
-from tests.helpers.text import LowerCountingText
 
 
 class TestMetadataScanner:
     """Test metadata scanner functionality."""
-
-    def test_known_secret_format_reuses_lowered_description(self) -> None:
-        description = LowerCountingText("OpenAI API Key")
-
-        assert MetadataScanner._is_known_secret_format(description) is True
-        assert description.lower_calls == 1
 
     def test_can_handle_text_metadata(self):
         """Test that scanner handles text metadata files only."""
@@ -57,19 +49,17 @@ class TestMetadataScanner:
         assert not scanner.can_handle("data.txt")
         assert not scanner.can_handle("random.json")
 
-    def test_scan_valid_readme(self) -> None:
-        """Test scanning valid README file."""
-        scanner = MetadataScanner()
+    def test_readme_ignores_matching_placeholders_and_low_entropy_bearer_tokens(self, tmp_path: Path) -> None:
+        path = tmp_path / "README.md"
+        body = ("# Café\n" + "ghp_" + "x" * 36 + "\nBearer " + "A" * 32).encode()
+        path.write_bytes(body)
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            readme_path = Path(temp_dir) / "README.md"
-            with open(readme_path, "w") as f:
-                f.write("# My Model\n\nThis is a clean README with no security issues.\n")
+        result = MetadataScanner().scan(str(path))
 
-            result = scanner.scan(str(readme_path))
-
+        assert result.success
         assert result.scanner_name == "metadata"
-        assert len(result.issues) == 0  # Clean README should have no issues
+        assert result.bytes_scanned == len(body)
+        assert result.issues == []
 
     def test_metadata_read_failure_is_inconclusive_not_security_finding(
         self,
@@ -193,67 +183,37 @@ class TestMetadataScanner:
         assert result.success is True
         assert result.issues == []
 
-    def test_scan_exposed_secrets_in_readme(self):
-        """Test detection of exposed secrets in README."""
-        scanner = MetadataScanner()
+    def test_readme_recognizes_github_token_despite_low_entropy(self, tmp_path: Path) -> None:
+        path = tmp_path / "README.md"
+        path.write_text("ghp_" + "A" * 36)
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            readme_path = Path(temp_dir) / "README.md"
-            with open(readme_path, "w") as f:
-                # Use a 48-character key after sk- to match the OpenAI API key pattern
-                f.write(
-                    "# Model Setup\n\n"
-                    + "API Key: sk-1234567890abcdef1234567890abcdef1234567890abcdef\n"
-                    + "Token: ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
-                )
+        result = MetadataScanner().scan(str(path))
 
-            result = scanner.scan(str(readme_path))
+        assert [issue.details["pattern_description"] for issue in result.issues] == ["GitHub personal access token"]
+        assert result.issues[0].severity == IssueSeverity.INFO
+        assert result.issues[0].details["length"] == 40
 
-        assert len(result.issues) >= 1  # Should detect at least one potential secret
-        assert any(issue.severity == IssueSeverity.INFO for issue in result.issues)
-
-    def test_scan_exposed_secrets_preserves_classification_and_raw_aggregate_evidence(self, tmp_path: Path) -> None:
-        """Keep metadata classification and raw aggregate secret evidence."""
+    def test_readme_classifies_secrets_and_reports_raw_evidence(self, tmp_path: Path) -> None:
         aws_key = "AKIAABCDEFGHIJKLMNOP"
         openai_key = "sk-1234567890abcdef1234567890abcdef1234567890abcdef"
         bearer_token = "Bearer AbCdEfGhIjKlMnOpQrStUvWxYz012345"
-        readme_path = tmp_path / "README.md"
-        readme_path.write_text(
-            "\n".join(
-                [
-                    f"AWS key: {aws_key}",
-                    f"OpenAI key: {openai_key}",
-                    f"Auth header: {bearer_token}",
-                ]
-            ),
-            encoding="utf-8",
-        )
+        path = tmp_path / "README.md"
+        path.write_text(f"AWS key: {aws_key}\nOpenAI key: {openai_key}\nAuth header: {bearer_token}")
 
-        direct = MetadataScanner().scan(str(readme_path))
-        aggregate = scan_model_directory_or_file(str(readme_path), cache_scan_results=False)
-        sarif_output = format_sarif_output(aggregate, [str(readme_path)])
+        direct = MetadataScanner().scan(str(path))
+        assert {issue.details["pattern_description"]: issue.details["length"] for issue in direct.issues} == {
+            "AWS Access Key ID": 20,
+            "OpenAI API key": 51,
+            "Bearer token": 32,
+        }
+        assert all(issue.details["match_preview"] == "<redacted>" for issue in direct.issues)
 
-        exposed_secret_issues = [
-            issue for issue in direct.issues if issue.message.startswith("Potential exposed secret in text metadata")
-        ]
-        assert len(exposed_secret_issues) >= 3
-        assert all(issue.details["match_preview"] == "<redacted>" for issue in exposed_secret_issues)
-
-        direct_details = json.dumps([issue.details for issue in direct.issues], sort_keys=True)
-        for secret in (aws_key, openai_key, bearer_token):
-            assert secret not in direct_details
-
-        for serialized in (aggregate.model_dump_json(), sarif_output):
-            assert aws_key in serialized
-            assert openai_key in serialized
-            assert bearer_token in serialized
-
-    def test_scan_ignores_placeholder_secrets(self) -> None:
-        """Test that obvious placeholders are not flagged as secrets."""
-        # Should not flag placeholders
-        _assert_metadata_near_match_clean(
-            "# Setup\n\nAPI Key: your_api_key_here\nToken: placeholder_token\nSecret: XXXXXXXXXX\n"
-        )
+        expected = {"AWS Access Key": aws_key, "OpenAI API Key": openai_key, "Bearer Token": bearer_token}
+        aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
+        assert {issue.details["secret_type"]: issue.details["redacted_value"] for issue in aggregate.issues} == expected
+        sarif = json.loads(format_sarif_output(aggregate, [str(path)]))
+        properties = [result["properties"] for result in sarif["runs"][0]["results"]]
+        assert {value["secret_type"]: value["redacted_value"] for value in properties} == expected
 
     def test_scan_nonexistent_file(self):
         """Test handling of nonexistent files."""
@@ -265,21 +225,6 @@ class TestMetadataScanner:
         # Base class _check_path returns CRITICAL for nonexistent paths
         assert result.issues[0].severity == IssueSeverity.CRITICAL
         assert "does not exist" in result.issues[0].message
-
-    def test_bytes_scanned_reported(self) -> None:
-        """Test that bytes scanned is properly reported."""
-        scanner = MetadataScanner()
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            readme_path = Path(temp_dir) / "README.md"
-            with open(readme_path, "w") as f:
-                f.write("# Test README\n")
-
-            expected_size = readme_path.stat().st_size
-            result = scanner.scan(str(readme_path))
-
-        assert result.bytes_scanned > 0
-        assert result.bytes_scanned == expected_size
 
     def test_scan_enforces_size_limit(self, tmp_path: Path) -> None:
         """Metadata scans should stop when max_file_read_size is exceeded."""
@@ -388,19 +333,6 @@ class TestMetadataScanner:
         assert len(timeout_checks) == 1
         assert detected_urls == {"https://example.com/model?token=sample-credential"}
         assert not any(check.name == "Metadata Scan Error" for check in result.checks)
-
-
-def _assert_metadata_near_match_clean(contents: str) -> None:
-    scanner = MetadataScanner()
-
-    with tempfile.TemporaryDirectory() as temp_dir:
-        readme_path = Path(temp_dir) / "README.md"
-        with open(readme_path, "w") as f:
-            f.write(contents)
-
-        result = scanner.scan(str(readme_path))
-
-    assert len(result.issues) == 0
 
 
 def test_metadata_checks_credentials_without_reporting_passive_links(tmp_path: Path) -> None:

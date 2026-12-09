@@ -1,14 +1,15 @@
 """Comprehensive tests for the GGUF scanner."""
 
+import hashlib
 import io
 import json
-import math
 import os
 import re
 import struct
 import sys
 import time
 import zipfile
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, BinaryIO
@@ -20,6 +21,7 @@ from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.cli import cli
 from modelaudit.config import ModelAuditConfig, reset_config, set_config
 from modelaudit.core import determine_exit_code, scan_model_directory_or_file
+from modelaudit.integrations.sbom_generator import generate_sbom_pydantic
 from modelaudit.rules import Severity
 from modelaudit.scanners import gguf_scanner as gguf_scanner_module
 from modelaudit.scanners import zip_scanner as zip_scanner_module
@@ -41,8 +43,6 @@ from tests.cache_lifecycle import IsolatedCacheManager
 from tests.cli_output import parse_click_json_output
 from tests.helpers import create_malicious_pickle, create_mock_gguf
 from tests.helpers.cache import single_file_metadata as _single_file_metadata
-
-_RANK_262_TOKENIZER_ITEM_COUNT = 262_144
 
 
 def _write_gguf_v3_header(stream: BinaryIO, *, tensor_count: int, metadata_count: int) -> None:
@@ -80,27 +80,19 @@ def _write_minimal_gguf(path, n_kv=1, n_tensors=0, kv_key=b"test", kv_value=b"va
 
 
 def _write_aligned_gguf(path: Path, alignment: int) -> None:
-    """Create a single-tensor GGUF with an explicit supported alignment."""
-    with path.open("wb") as handle:
-        # Header
-        _write_gguf_v3_header(handle, tensor_count=1, metadata_count=1)
-
-        # Metadata
-        key = b"general.alignment"
-        handle.write(struct.pack("<Q", len(key)))
-        handle.write(key)
-        handle.write(struct.pack("<I", 4))  # UINT32
-        handle.write(struct.pack("<I", alignment))  # alignment value
-        # Align to the requested boundary
-        handle.write(b"\0" * ((alignment - (handle.tell() % alignment)) % alignment))
-
-        # Tensor info
-        tensor_name = b"weight"
-        _write_tensor_descriptor(handle, tensor_name, (8,), tensor_type=0, offset=0)
-        # Align tensor data section to the requested boundary
-        handle.write(b"\0" * ((alignment - (handle.tell() % alignment)) % alignment))
-        # Tensor data (8 * 4 bytes for f32)
-        handle.write(b"\0" * 32)
+    with path.open("wb") as stream:
+        _write_gguf_v3_header(stream, tensor_count=1, metadata_count=2)
+        stream.write(_encode_gguf_string("general.alignment"))
+        stream.write(struct.pack("<II", 4, alignment))
+        # GGUF descriptors immediately follow metadata. ModelAudit currently expects
+        # the metadata section itself to end on the declared alignment.
+        stream.write(_encode_gguf_string("general.name"))
+        stream.write(struct.pack("<I", 8))
+        name_size = -(stream.tell() + 8) % alignment
+        stream.write(_encode_gguf_string("model".ljust(name_size)))
+        _write_tensor_descriptor(stream, b"weight", (8,), tensor_type=0, offset=0)
+        stream.write(bytes(-stream.tell() % alignment))
+        stream.write(bytes(32))
 
 
 def _append_gguf_zip(
@@ -134,14 +126,7 @@ def _write_tensor_covered_gguf_zip(
     dimensions = declared_dimensions or (tensor_elements,)
 
     with path.open("wb") as handle:
-        _write_gguf_v3_header(handle, tensor_count=1, metadata_count=1)
-
-        key = b"general.alignment"
-        handle.write(struct.pack("<Q", len(key)))
-        handle.write(key)
-        handle.write(struct.pack("<I", 4))
-        handle.write(struct.pack("<I", 32))
-        handle.write(b"\0" * ((32 - (handle.tell() % 32)) % 32))
+        _write_gguf_v3_header(handle, tensor_count=1, metadata_count=0)
 
         tensor_name = b"weight"
         _write_tensor_descriptor(handle, tensor_name, dimensions, tensor_type=0, offset=0)
@@ -165,30 +150,22 @@ def _write_gguf_with_tensor_type(
     dims: tuple[int, ...] = (8,),
     tensor_data_size: int = 32,
 ) -> None:
-    _write_gguf_with_tensor_records(path, [(tensor_name, tensor_type, dims, tensor_data_size)])
+    _write_gguf_with_tensor_records(path, [(tensor_name, tensor_type, dims, 0)], data_size=tensor_data_size)
 
 
 def _write_gguf_with_tensor_records(
     path: Path,
-    records: list[tuple[bytes, int, tuple[int, ...], int]],
+    records: Sequence[tuple[bytes, int, tuple[int, ...], int]],
+    *,
+    data_size: int,
 ) -> None:
-    with path.open("wb") as f:
-        f.write(b"GGUF")
-        f.write(struct.pack("<I", 3))
-        f.write(struct.pack("<Q", len(records)))
-        f.write(struct.pack("<Q", 0))
-
-        offset = 0
-        for tensor_name, tensor_type, dims, tensor_data_size in records:
-            _write_tensor_descriptor(f, tensor_name, dims, tensor_type=tensor_type, offset=offset)
-            offset += tensor_data_size
-
-        pad_to_tensor_data = (32 - (f.tell() % 32)) % 32
-        if pad_to_tensor_data:
-            f.write(b"\0" * pad_to_tensor_data)
-
-        for _tensor_name, _tensor_type, _dims, tensor_data_size in records:
-            f.write(b"\0" * tensor_data_size)
+    """Write (name, type, dimensions, relative offset) descriptors and a zero-filled payload."""
+    with path.open("wb") as stream:
+        _write_gguf_v3_header(stream, tensor_count=len(records), metadata_count=0)
+        for name, tensor_type, dims, offset in records:
+            _write_tensor_descriptor(stream, name, dims, tensor_type=tensor_type, offset=offset)
+        stream.write(bytes(-stream.tell() % 32))
+        stream.write(bytes(data_size))
 
 
 def _write_gguf_string_metadata_entries(
@@ -240,54 +217,6 @@ def _encode_gguf_array(subtype: int, values: bytes, count: int) -> bytes:
     return struct.pack("<IQ", subtype, count) + values
 
 
-def _encode_gguf_string_array(prefix: str, count: int) -> bytes:
-    return b"".join(_encode_gguf_string(f"{prefix}-{index}") for index in range(count))
-
-
-def _encode_gguf_float32_array(count: int) -> bytes:
-    return b"".join(struct.pack("<f", float(index % 997)) for index in range(count))
-
-
-def _write_rank_262_shaped_tokenizer_gguf(path: Path) -> None:
-    _write_gguf_raw_metadata_entries(
-        path,
-        [
-            (
-                "tokenizer.ggml.tokens",
-                9,
-                _encode_gguf_array(
-                    8,
-                    _encode_gguf_string_array("token", _RANK_262_TOKENIZER_ITEM_COUNT),
-                    _RANK_262_TOKENIZER_ITEM_COUNT,
-                ),
-            ),
-            (
-                "tokenizer.ggml.merges",
-                9,
-                _encode_gguf_array(
-                    8,
-                    _encode_gguf_string_array("merge", _RANK_262_TOKENIZER_ITEM_COUNT),
-                    _RANK_262_TOKENIZER_ITEM_COUNT,
-                ),
-            ),
-            (
-                "tokenizer.ggml.scores",
-                9,
-                _encode_gguf_array(
-                    6,
-                    _encode_gguf_float32_array(_RANK_262_TOKENIZER_ITEM_COUNT),
-                    _RANK_262_TOKENIZER_ITEM_COUNT,
-                ),
-            ),
-            (
-                "tokenizer.chat_template",
-                8,
-                _encode_gguf_string("{% for message in messages %}{{ message['content'] }}{% endfor %}"),
-            ),
-        ],
-    )
-
-
 def _assert_inconclusive_exit2(aggregate: Any, reason: str) -> None:
     metadata = _single_file_metadata(aggregate)
     assert aggregate.success is False
@@ -336,20 +265,6 @@ def _assert_uncached_rerun_preserves_inconclusive_exit2(
         assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
 
 
-def test_gguf_scanner_can_handle_gguf(tmp_path):
-    """Test that scanner can handle GGUF files."""
-    path = tmp_path / "model.gguf"
-    _write_minimal_gguf(path)
-    assert GgufScanner.can_handle(str(path))
-
-
-def test_gguf_scanner_can_handle_ggml(tmp_path):
-    """Test that scanner can handle GGML files."""
-    path = tmp_path / "model.ggml"
-    _write_ggml_file(path)
-    assert GgufScanner.can_handle(str(path))
-
-
 def test_large_gguf_scans_metadata_without_default_full_file_cap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -376,12 +291,10 @@ def test_large_gguf_scans_metadata_without_default_full_file_cap(
     assert result.metadata["file_size"] > DEFAULT_MAX_FILE_READ_SIZE
 
 
-def test_gguf_scanner_can_handle_ggml_variants(tmp_path: Path) -> None:
-    """Scanner handles GGML variant magic codes."""
-    for magic in [b"GGMF", b"GGJT"]:
-        path = tmp_path / f"model_{magic.decode().lower()}.ggml"
-        _write_ggml_file(path, magic)
-        assert GgufScanner.can_handle(str(path))
+def test_gguf_scanner_rejects_unrelated_extension_even_with_valid_magic(tmp_path: Path) -> None:
+    path = tmp_path / "model.txt"
+    _write_minimal_gguf(path)
+    assert not GgufScanner.can_handle(str(path))
 
 
 def test_gguf_scanner_rejects_invalid_files(tmp_path: Path) -> None:
@@ -398,15 +311,35 @@ def test_gguf_scanner_rejects_invalid_files(tmp_path: Path) -> None:
     assert rejection.rule_code == "S903"
 
 
-def test_gguf_scanner_basic_scan(tmp_path):
-    """Test basic GGUF scanning functionality."""
-    path = tmp_path / "model.gguf"
-    _write_minimal_gguf(path)
+def test_gguf_decodes_scalar_metadata(tmp_path: Path) -> None:
+    path = tmp_path / "types.gguf"
+    fields = [
+        ("uint8", 0, b"\xff", 255),
+        ("int8", 1, b"\xff", -1),
+        ("uint16", 2, b"\x00\x80", 32768),
+        ("int16", 3, b"\x00\x80", -32768),
+        ("uint32", 4, b"\0\0\0\x80", 2**31),
+        ("int32", 5, b"\0\0\0\x80", -(2**31)),
+        ("float32", 6, struct.pack("<f", 1.25), 1.25),
+        ("enabled", 7, b"\x01", True),
+        ("disabled", 7, b"\0", False),
+        ("string", 8, _encode_gguf_string("café"), "café"),
+        ("uint64", 10, struct.pack("<Q", 2**63), 2**63),
+        ("int64", 11, struct.pack("<q", -(2**63)), -(2**63)),
+        ("float64", 12, struct.pack("<d", -0.125), -0.125),
+    ]
+    _write_gguf_raw_metadata_entries(path, [(key, type_id, data) for key, type_id, data, _ in fields])
+
+    assert GgufScanner.can_handle(str(path))
     result = GgufScanner().scan(str(path))
+
     assert result.success
     assert result.metadata["format"] == "gguf"
-    assert result.metadata["n_kv"] == 1
+    assert result.metadata["n_kv"] == len(fields)
     assert result.metadata["n_tensors"] == 0
+    assert result.metadata["metadata"] == {key: expected for key, _, _, expected in fields}
+    assert result.metadata["metadata"]["enabled"] is True
+    assert result.metadata["metadata"]["disabled"] is False
 
 
 @pytest.mark.parametrize(
@@ -442,7 +375,9 @@ def test_gguf_control_vector_overflow_cli(
 
 def test_gguf_non_control_tensor_prevents_control_vector_attribution(tmp_path: Path) -> None:
     path = tmp_path / "weights.gguf"
-    _write_gguf_with_tensor_records(path, [(b"weight", 0, (8,), 32), (b"direction.536870912", 0, (8,), 32)])
+    _write_gguf_with_tensor_records(
+        path, [(b"weight", 0, (8,), 0), (b"direction.536870912", 0, (8,), 32)], data_size=64
+    )
     result = GgufScanner().scan(str(path))
     assert not any(check.details.get("cve_id") == "CVE-2026-126974" for check in result.checks)
 
@@ -628,7 +563,7 @@ def test_gguf_scanner_allows_bounded_zero_padding(tmp_path: Path, has_tensor: bo
     if has_tensor:
         _write_aligned_gguf(path, 32)
     else:
-        _write_minimal_gguf(path, n_kv=0, n_tensors=0)
+        _write_gguf_raw_metadata_entries(path, [("general.alignment", 4, struct.pack("<I", 32))])
     with path.open("ab") as handle:
         handle.write(b"\0" * 16)
 
@@ -1052,6 +987,7 @@ def test_gguf_extract_metadata_reports_bounded_partial_results(tmp_path: Path) -
         path,
         [
             ("general.architecture", 8, _encode_gguf_string("llama")),
+            ("tokenizer.chat_template", 8, _encode_gguf_string("{{ messages }}")),
             ("test.array", 9, _encode_gguf_array(0, b"\x01\x02", 2)),
         ],
     )
@@ -1059,7 +995,8 @@ def test_gguf_extract_metadata_reports_bounded_partial_results(tmp_path: Path) -
     metadata = GgufScanner(config={"gguf_max_metadata_array_items": 1}).extract_metadata(str(path))
 
     assert metadata["architecture"] == "llama"
-    assert metadata["metadata_count"] == 2
+    assert metadata["model_info"]["tokenizer_chat_template"] == "{{ messages }}"
+    assert metadata["metadata_count"] == 3
     assert "exceeds per-array limit 1" in metadata["error_reading_metadata"]
 
 
@@ -1168,54 +1105,38 @@ def test_gguf_tensor_information_byte_limit_is_inconclusive(tmp_path: Path) -> N
     _assert_inconclusive_exit2(aggregate, GGUF_TENSOR_LIMIT_INCONCLUSIVE_REASON)
 
 
-def test_gguf_default_tensor_count_limit_blocks_compact_resource_exhaustion(tmp_path: Path) -> None:
-    path = tmp_path / "too-many-compact-tensors.gguf"
-    with path.open("wb") as f:
-        f.write(b"GGUF")
-        f.write(struct.pack("<I", 3))
-        f.write(struct.pack("<Q", GgufScanner.DEFAULT_MAX_TENSORS + 1))
-        f.write(struct.pack("<Q", 0))
+@pytest.mark.parametrize("declared", [50_001, 2**31])
+def test_gguf_rejects_excessive_tensor_count_before_parsing(tmp_path: Path, declared: int) -> None:
+    path = tmp_path / "too-many-tensors.gguf"
+    with path.open("wb") as stream:
+        _write_gguf_v3_header(stream, tensor_count=declared, metadata_count=0)
 
-    direct = GgufScanner().scan(str(path))
-    aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
 
-    assert direct.success is False
-    assert "tensors" not in direct.metadata
-    assert any(
-        check.name == "GGUF Tensor Resource Limits"
-        and check.details["declared_tensors"] == GgufScanner.DEFAULT_MAX_TENSORS + 1
-        for check in direct.checks
-    )
-    _assert_inconclusive_exit2(aggregate, GGUF_TENSOR_LIMIT_INCONCLUSIVE_REASON)
+    _assert_inconclusive_exit2(result, GGUF_TENSOR_LIMIT_INCONCLUSIVE_REASON)
+    assert "tensors" not in _single_file_metadata(result)
+    (limit,) = [check for check in result.checks if check.name == "GGUF Tensor Resource Limits"]
+    assert limit.details["declared_tensors"] == declared
+    assert limit.details["max_tensors"] == 50_000
 
 
-def test_gguf_tensor_metadata_summary_is_capped_without_skipping_validation(tmp_path: Path) -> None:
-    path = tmp_path / "capped-tensor-summary.gguf"
-    with path.open("wb") as f:
-        _write_gguf_v3_header(f, tensor_count=3, metadata_count=0)
-
-        for index in range(3):
-            name = f"tensor{index}".encode()
-            f.write(struct.pack("<Q", len(name)))
-            f.write(name)
-            f.write(struct.pack("<I", 1))
-            f.write(struct.pack("<Q", 8))
-            f.write(struct.pack("<I", 0))
-            f.write(struct.pack("<Q", index * 32))
-
-        pad_to_tensor_data = (32 - (f.tell() % 32)) % 32
-        if pad_to_tensor_data:
-            f.write(b"\0" * pad_to_tensor_data)
-        f.write(b"\0" * 96)
+def test_gguf_validates_tensors_omitted_from_report(tmp_path: Path) -> None:
+    path = tmp_path / "capped.gguf"
+    records = [(b"first", 0, (8,), 0), (b"second", 0, (8,), 32), (b"truncated", 0, (8,), 64)]
+    _write_gguf_with_tensor_records(path, records, data_size=95)
 
     result = GgufScanner(config={"gguf_max_reported_tensors": 1}).scan(str(path))
 
     assert result.success
-    assert result.metadata["tensors"] == [{"name": "tensor0", "type": 0, "dims": [8]}]
+    assert result.metadata["n_tensors"] == 3
+    assert result.metadata["tensors"] == [{"name": "first", "type": 0, "dims": [8]}]
     assert result.metadata["tensor_count_reported"] == 1
     assert result.metadata["tensor_metadata_truncated"] is True
     assert result.metadata["max_reported_tensors"] == 1
-    assert not any("size mismatch" in issue.message.lower() for issue in result.issues)
+    bounds = [check for check in result.checks if check.name == "Tensor Data Bounds Check"]
+    assert [(check.details["tensor_name"], check.severity) for check in bounds] == [
+        ("truncated", IssueSeverity.WARNING)
+    ]
 
 
 def test_gguf_streaming_tensor_parse_preserves_excessive_dimension_finding(tmp_path: Path) -> None:
@@ -1439,44 +1360,14 @@ def test_gguf_oversized_chat_template_uncached_rerun_preserves_exit2(tmp_path: P
     )
 
 
-def test_gguf_scanner_comprehensive_scan(tmp_path: Path) -> None:
-    """Test comprehensive GGUF scanning with tensors."""
-    path = tmp_path / "model.gguf"
-    _write_aligned_gguf(path, 32)
-    scanner = GgufScanner()
-    result = scanner.scan(str(path))
-    assert result.success
-    assert result.metadata["n_tensors"] == 1
-    assert len(result.metadata["tensors"]) == 1
-    assert result.metadata["tensors"][0]["name"] == "weight"
-
-
-def test_gguf_scanner_invalid_alignment_falls_back_to_default(tmp_path: Path) -> None:
-    """Invalid alignment metadata should warn but still use the GGUF default."""
-    path = tmp_path / "invalid_alignment.gguf"
-    with path.open("wb") as f:
-        _write_gguf_v3_header(f, tensor_count=1, metadata_count=1)
-
-        key = b"general.alignment"
-        f.write(struct.pack("<Q", len(key)))
-        f.write(key)
-        f.write(struct.pack("<I", 4))  # UINT32
-        f.write(struct.pack("<I", 48))  # invalid: not a power of two
-
-        name = b"weights8"
-        _write_tensor_descriptor(f, name, (8,), tensor_type=0, offset=0)
-
-        pad_to_tensor_data = (32 - (f.tell() % 32)) % 32
-        if pad_to_tensor_data:
-            f.write(b"\0" * pad_to_tensor_data)
-        f.write(b"\0" * 32)
-
+def test_gguf_tensor_data_respects_declared_alignment(tmp_path: Path) -> None:
+    path = tmp_path / "aligned.gguf"
+    _write_aligned_gguf(path, 128)
     result = GgufScanner().scan(str(path))
-
     assert result.success
-    assert len(result.metadata["tensors"]) == 1
-    assert any(check.name == "GGUF Alignment Validation" and check.status.value == "failed" for check in result.checks)
-    assert not any("size mismatch" in issue.message.lower() for issue in result.issues)
+    assert not result.issues
+    assert result.metadata["n_tensors"] == 1
+    assert result.metadata["tensors"] == [{"name": "weight", "type": 0, "dims": [8]}]
 
 
 def test_gguf_scanner_large_kv_count(tmp_path: Path) -> None:
@@ -1493,60 +1384,16 @@ def test_gguf_scanner_large_kv_count(tmp_path: Path) -> None:
     )
 
 
-def test_gguf_scanner_large_tensor_count(tmp_path: Path) -> None:
-    """Test detection of suspiciously large tensor counts."""
-    path = tmp_path / "bad.gguf"
-    with open(path, "wb") as f:
-        _write_gguf_v3_header(f, tensor_count=2**31, metadata_count=0)  # Huge tensor count
-
-    result = GgufScanner().scan(str(path))
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert GGUF_TENSOR_LIMIT_INCONCLUSIVE_REASON in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "GGUF Tensor Resource Limits" and check.details["declared_tensors"] == 2**31
-        for check in result.checks
-    )
-
-
-def test_gguf_scanner_truncated_file(tmp_path: Path) -> None:
-    """Test handling of truncated GGUF files."""
-    path = tmp_path / "trunc.gguf"
-    with open(path, "wb") as f:
-        _write_gguf_v3_header(f, tensor_count=0, metadata_count=5)  # Claims 5 KV pairs but file ends
-
-    result = GgufScanner().scan(str(path))
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert any(i.severity == IssueSeverity.INFO for i in result.issues)
-
-
 def test_gguf_truncated_metadata_returns_exit2(tmp_path: Path) -> None:
     path = tmp_path / "truncated_metadata.gguf"
     with path.open("wb") as f:
         _write_gguf_v3_header(f, tensor_count=0, metadata_count=5)
 
     direct = GgufScanner().scan(str(path))
-    aggregate = scan_model_directory_or_file(str(path))
-    metadata = next(iter(aggregate.file_metadata.values()))
-
     assert direct.success is False
     assert direct.has_errors is False
-    assert direct.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert any(issue.severity == IssueSeverity.INFO for issue in direct.issues)
     assert GGUF_PARSE_INCONCLUSIVE_REASON in direct.metadata["scan_outcome_reasons"]
-    assert aggregate.success is False
-    assert metadata.get("scan_outcome") == INCONCLUSIVE_SCAN_OUTCOME
-    assert determine_exit_code(aggregate) == 2
-    assert not any(issue.severity == IssueSeverity.CRITICAL for issue in aggregate.issues)
-
-
-def test_gguf_truncated_metadata_uncached_rerun_preserves_exit2(
-    tmp_path: Path,
-) -> None:
-    path = tmp_path / "truncated_metadata.gguf"
-    with path.open("wb") as f:
-        _write_gguf_v3_header(f, tensor_count=0, metadata_count=5)
-
     _assert_uncached_rerun_preserves_inconclusive_exit2(
         path,
         tmp_path / "cache",
@@ -1554,451 +1401,170 @@ def test_gguf_truncated_metadata_uncached_rerun_preserves_exit2(
     )
 
 
-def test_gguf_unknown_tensor_type_is_inconclusive(tmp_path: Path) -> None:
-    path = tmp_path / "unknown_tensor_type.gguf"
-    _write_gguf_with_tensor_type(path, tensor_type=999)
-
-    direct = GgufScanner().scan(str(path))
-    aggregate = scan_model_directory_or_file(str(path))
-
-    assert direct.success is False
-    assert direct.has_errors is False
-    assert direct.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert GGUF_STRUCTURE_INCONCLUSIVE_REASON in direct.metadata["scan_outcome_reasons"]
-    type_checks = [check for check in direct.checks if check.name == "Tensor Type Validation"]
-    assert len(type_checks) == 1
-    assert type_checks[0].status == CheckStatus.FAILED
-    assert type_checks[0].details["tensor_type"] == 999
-    assert type_checks[0].details["tensor_name"] == "unknown"
-    assert any("unknown ggml type" in issue.message.lower() for issue in direct.issues)
-    _assert_no_warning_or_critical_issues(direct)
-    assert determine_exit_code(aggregate) == 2
+# Mixed IQ3_S, IQ4_XS and BF16 descriptors from the rank-250 regression, with 32-byte aligned offsets.
+_RANK_250_TENSORS = [
+    (b"blk.0.attn_q.weight.iq3_s", 21, (256,), 0),
+    (b"blk.0.attn_k.weight.iq4_xs", 23, (256,), 128),
+    (b"blk.0.ffn_norm.weight.bf16", 30, (8,), 288),
+]
 
 
-def test_gguf_bf16_tensor_type_30_is_supported(tmp_path: Path) -> None:
-    path = tmp_path / "bf16_tensor_type30.gguf"
-    _write_gguf_with_tensor_type(
-        path,
-        tensor_type=30,
-        tensor_name=b"bf16_weight",
-        tensor_data_size=16,
-    )
+@pytest.mark.parametrize(("data_size", "exit_code", "risk"), [(304, 0, "0"), (303, 1, "2")])
+def test_gguf_mixed_tensors_reach_asset_and_sbom(tmp_path: Path, data_size: int, exit_code: int, risk: str) -> None:
+    path = tmp_path / "weights.gguf"
+    _write_gguf_with_tensor_records(path, _RANK_250_TENSORS, data_size=data_size)
 
-    result = GgufScanner().scan(str(path))
     aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
 
-    assert result.success is True
-    assert result.metadata["tensors"] == [{"name": "bf16_weight", "type": 30, "dims": [8]}]
-    assert not any(check.name == "Tensor Type Validation" for check in result.checks)
-    assert not any("unknown ggml type" in issue.message.lower() for issue in result.issues)
-    assert not any(check.name == "Tensor Data Bounds Check" for check in result.checks)
-    _assert_no_warning_or_critical_issues(result)
-    assert determine_exit_code(aggregate) == 0
-
-
-@pytest.mark.parametrize(
-    ("tensor_type", "tensor_name", "tensor_data_size"),
-    [
-        (21, b"blk.0.ffn_down.weight.iq3_s", 110),
-        (23, b"blk.0.ffn_up.weight.iq4_xs", 136),
-    ],
-)
-def test_gguf_rank250_iq_tensor_types_are_supported(
-    tmp_path: Path,
-    tensor_type: int,
-    tensor_name: bytes,
-    tensor_data_size: int,
-) -> None:
-    path = tmp_path / f"rank250_type{tensor_type}.gguf"
-    _write_gguf_with_tensor_type(
-        path,
-        tensor_type=tensor_type,
-        tensor_name=tensor_name,
-        dims=(256,),
-        tensor_data_size=tensor_data_size,
-    )
-
-    direct = GgufScanner().scan(str(path))
-    aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
-
-    assert direct.success is True
-    assert direct.metadata["tensors"] == [{"name": tensor_name.decode(), "type": tensor_type, "dims": [256]}]
-    assert not any(check.name == "Tensor Type Validation" for check in direct.checks)
-    assert not any("unknown ggml type" in issue.message.lower() for issue in direct.issues)
-    assert not any(check.name == "Tensor Data Bounds Check" for check in direct.checks)
-    _assert_no_warning_or_critical_issues(direct)
-    assert determine_exit_code(aggregate) == 0
-
-
-@pytest.mark.parametrize(
-    ("tensor_type", "tensor_name", "expected_size"),
-    [
-        (21, b"iq3_s_truncated", 110),
-        (23, b"iq4_xs_truncated", 136),
-    ],
-)
-def test_gguf_rank250_iq_tensor_types_reach_bounds_validation(
-    tmp_path: Path,
-    tensor_type: int,
-    tensor_name: bytes,
-    expected_size: int,
-) -> None:
-    path = tmp_path / f"rank250_type{tensor_type}_truncated.gguf"
-    _write_gguf_with_tensor_type(
-        path,
-        tensor_type=tensor_type,
-        tensor_name=tensor_name,
-        dims=(256,),
-        tensor_data_size=expected_size - 1,
-    )
-
-    direct = GgufScanner().scan(str(path))
-    aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
-
-    assert not any(check.name == "Tensor Type Validation" for check in direct.checks)
-    bounds_checks = [check for check in direct.checks if check.name == "Tensor Data Bounds Check"]
-    assert len(bounds_checks) == 1
-    assert bounds_checks[0].status == CheckStatus.FAILED
-    assert bounds_checks[0].details["tensor_name"] == tensor_name.decode()
-    assert bounds_checks[0].details["expected"] == expected_size
-    assert determine_exit_code(aggregate) == 1
-
-
-def test_gguf_rank250_mixed_current_tensor_types_are_supported(tmp_path: Path) -> None:
-    path = tmp_path / "rank250_current_types.gguf"
-    _write_gguf_with_tensor_records(
-        path,
-        [
-            (b"blk.0.attn_q.weight.iq3_s", 21, (256,), 110),
-            (b"blk.0.attn_k.weight.iq4_xs", 23, (256,), 136),
-            (b"blk.0.ffn_norm.weight.bf16", 30, (8,), 16),
-        ],
-    )
-
-    direct = GgufScanner().scan(str(path))
-    aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
-
-    assert direct.success is True
-    assert direct.metadata["tensors"] == [
+    assert aggregate.success
+    assert determine_exit_code(aggregate) == exit_code
+    (asset,) = aggregate.assets
+    assert asset.type == "gguf"
+    assert asset.tensors == ["blk.0.attn_q.weight.iq3_s", "blk.0.attn_k.weight.iq4_xs", "blk.0.ffn_norm.weight.bf16"]
+    assert _single_file_metadata(aggregate)["tensors"] == [
         {"name": "blk.0.attn_q.weight.iq3_s", "type": 21, "dims": [256]},
         {"name": "blk.0.attn_k.weight.iq4_xs", "type": 23, "dims": [256]},
         {"name": "blk.0.ffn_norm.weight.bf16", "type": 30, "dims": [8]},
     ]
-    assert not any(check.name == "Tensor Type Validation" for check in direct.checks)
-    assert not any("unknown ggml type" in issue.message.lower() for issue in direct.issues)
-    _assert_no_warning_or_critical_issues(direct)
-    assert determine_exit_code(aggregate) == 0
+    sbom = json.loads(generate_sbom_pydantic([str(path)], aggregate))
+    (component,) = sbom["components"]
+    assert component["name"] == path.name
+    assert component["type"] == "machine-learning-model"
+    assert component["hashes"] == [{"alg": "SHA-256", "content": hashlib.sha256(path.read_bytes()).hexdigest()}]
+    properties = {prop["name"]: prop["value"] for prop in component["properties"]}
+    assert properties["size"] == str(path.stat().st_size)
+    assert properties["security:scanned"] == "true"
+    assert properties["security:scanner"] == "ModelAudit"
+    assert properties["risk_score"] == risk
 
 
 def test_gguf_rank250_current_types_do_not_mask_unknown_future_type(tmp_path: Path) -> None:
-    path = tmp_path / "rank250_current_plus_unknown.gguf"
-    _write_gguf_with_tensor_records(
-        path,
-        [
-            (b"blk.0.attn_q.weight.iq3_s", 21, (256,), 110),
-            (b"blk.0.attn_k.weight.iq4_xs", 23, (256,), 136),
-            (b"blk.0.ffn_norm.weight.bf16", 30, (8,), 16),
-            (b"blk.0.future.weight", 999, (8,), 32),
-        ],
-    )
+    path = tmp_path / "future.gguf"
+    tensors = [*_RANK_250_TENSORS, (b"blk.0.future.weight", 999, (8,), 320)]
+    _write_gguf_with_tensor_records(path, tensors, data_size=352)
 
-    direct = GgufScanner().scan(str(path))
-    aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
 
-    assert direct.success is False
-    assert direct.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert GGUF_STRUCTURE_INCONCLUSIVE_REASON in direct.metadata["scan_outcome_reasons"]
-    type_checks = [check for check in direct.checks if check.name == "Tensor Type Validation"]
-    assert len(type_checks) == 1
-    assert type_checks[0].details["tensor_type"] == 999
-    assert type_checks[0].details["tensor_name"] == "blk.0.future.weight"
-    assert any("unknown ggml type 999" in issue.message.lower() for issue in direct.issues)
-    _assert_no_warning_or_critical_issues(direct)
-    assert determine_exit_code(aggregate) == 2
-
-
-# One block of every other tensor type in ggml's `enum ggml_type`: (type, name, block size, type size)
-_GGML_SINGLE_BLOCK_TENSOR_TYPES = [
-    (16, "iq2_xxs", 256, 66),
-    (17, "iq2_xs", 256, 74),
-    (18, "iq3_xxs", 256, 98),
-    (19, "iq1_s", 256, 50),
-    (20, "iq4_nl", 32, 18),
-    (22, "iq2_s", 256, 82),
-    (24, "i8", 1, 1),
-    (25, "i16", 1, 2),
-    (26, "i32", 1, 4),
-    (27, "i64", 1, 8),
-    (28, "f64", 1, 8),
-    (29, "iq1_m", 256, 56),
-    (34, "tq1_0", 256, 54),
-    (35, "tq2_0", 256, 66),
-    (39, "mxfp4", 32, 17),
-    (40, "nvfp4", 64, 36),
-    (41, "q1_0", 128, 18),
-    (42, "q2_0", 64, 18),
-    (43, "f8_e4m3", 1, 1),
-]
-_GGML_SINGLE_BLOCK_TENSOR_TYPE_IDS = [name for _type, name, _block, _size in _GGML_SINGLE_BLOCK_TENSOR_TYPES]
+    _assert_inconclusive_exit2(result, GGUF_STRUCTURE_INCONCLUSIVE_REASON)
+    assert not result.has_errors
+    (check,) = [check for check in result.checks if check.name == "Tensor Type Validation"]
+    assert check.status == CheckStatus.FAILED
+    assert check.details["tensor_type"] == 999
+    assert check.details["tensor_name"] == "blk.0.future.weight"
+    assert any("unknown ggml type 999" in issue.message.lower() for issue in result.issues)
+    _assert_no_warning_or_critical_issues(result)
 
 
 @pytest.mark.parametrize(
-    ("tensor_type", "type_name", "block_size", "type_size"),
-    _GGML_SINGLE_BLOCK_TENSOR_TYPES,
-    ids=_GGML_SINGLE_BLOCK_TENSOR_TYPE_IDS,
-)
-def test_gguf_remaining_ggml_tensor_types_are_supported(
-    tmp_path: Path,
-    tensor_type: int,
-    type_name: str,
-    block_size: int,
-    type_size: int,
-) -> None:
-    tensor_name = f"blk.0.attn_q.weight.{type_name}"
-    path = tmp_path / f"type{tensor_type}.gguf"
-    _write_gguf_with_tensor_type(
-        path,
-        tensor_type=tensor_type,
-        tensor_name=tensor_name.encode(),
-        dims=(block_size,),
-        tensor_data_size=type_size,
-    )
-
-    direct = GgufScanner().scan(str(path))
-    aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
-
-    assert direct.success is True
-    assert direct.metadata["tensors"] == [{"name": tensor_name, "type": tensor_type, "dims": [block_size]}]
-    assert not any(check.name == "Tensor Type Validation" for check in direct.checks)
-    assert not any(check.name == "Tensor Block Alignment Check" for check in direct.checks)
-    assert not any(check.name == "Tensor Data Bounds Check" for check in direct.checks)
-    _assert_no_warning_or_critical_issues(direct)
-    assert determine_exit_code(aggregate) == 0
-
-
-@pytest.mark.parametrize(
-    ("tensor_type", "type_name", "block_size", "type_size"),
-    _GGML_SINGLE_BLOCK_TENSOR_TYPES,
-    ids=_GGML_SINGLE_BLOCK_TENSOR_TYPE_IDS,
-)
-def test_gguf_remaining_ggml_tensor_types_reach_bounds_validation(
-    tmp_path: Path,
-    tensor_type: int,
-    type_name: str,
-    block_size: int,
-    type_size: int,
-) -> None:
-    tensor_name = f"{type_name}_truncated"
-    path = tmp_path / f"type{tensor_type}_truncated.gguf"
-    _write_gguf_with_tensor_type(
-        path,
-        tensor_type=tensor_type,
-        tensor_name=tensor_name.encode(),
-        dims=(block_size,),
-        tensor_data_size=type_size - 1,
-    )
-
-    direct = GgufScanner().scan(str(path))
-    aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
-
-    assert not any(check.name == "Tensor Type Validation" for check in direct.checks)
-    bounds_checks = [check for check in direct.checks if check.name == "Tensor Data Bounds Check"]
-    assert len(bounds_checks) == 1
-    assert bounds_checks[0].status == CheckStatus.FAILED
-    assert bounds_checks[0].details["tensor_name"] == tensor_name
-    assert bounds_checks[0].details["expected"] == type_size
-    assert determine_exit_code(aggregate) == 1
-
-
-@pytest.mark.parametrize(
-    ("tensor_type", "type_name", "block_size", "type_size"),
+    ("tensor_type", "name", "dims", "data_size"),
     [
-        (12, "q4_k", 256, 144),
-        (16, "iq2_xxs", 256, 66),
-        (20, "iq4_nl", 32, 18),
+        (12, "q4_k", (256, 2), 288),
+        (16, "iq2_xxs", (256, 2), 132),
+        (17, "iq2_xs", (256,), 74),
+        (18, "iq3_xxs", (256,), 98),
+        (19, "iq1_s", (256,), 50),
+        (20, "iq4_nl", (32, 2), 36),
+        (21, "iq3_s", (256,), 110),
+        (22, "iq2_s", (256,), 82),
+        (23, "iq4_xs", (256,), 136),
+        (24, "i8", (1,), 1),
+        (25, "i16", (1,), 2),
+        (26, "i32", (1,), 4),
+        (27, "i64", (1,), 8),
+        (28, "f64", (1,), 8),
+        (29, "iq1_m", (256,), 56),
+        (30, "bf16", (1,), 2),
+        (31, "q4_0_4_4", (32, 4), 72),
+        (32, "q4_0_4_8", (32, 4, 2), 144),
+        (33, "q4_0_8_8", (32, 8, 2, 2), 576),
+        (34, "tq1_0", (256,), 54),
+        (35, "tq2_0", (256,), 66),
+        (39, "mxfp4", (32,), 17),
+        (40, "nvfp4", (64,), 36),
+        (41, "q1_0", (128,), 18),
+        (42, "q2_0", (64,), 18),
+        (43, "f8_e4m3", (1,), 1),
     ],
+)
+def test_gguf_tensor_requires_exact_payload(
+    tmp_path: Path, tensor_type: int, name: str, dims: tuple[int, ...], data_size: int
+) -> None:
+    path = tmp_path / "weight.gguf"
+    _write_gguf_with_tensor_type(path, tensor_type, tensor_name=name.encode(), dims=dims, tensor_data_size=data_size)
+    complete = GgufScanner().scan(str(path))
+
+    assert complete.success
+    assert complete.metadata["tensors"] == [{"name": name, "type": tensor_type, "dims": list(dims)}]
+    assert not complete.issues
+
+    path.write_bytes(path.read_bytes()[:-1])
+    short = GgufScanner().scan(str(path))
+
+    (bounds,) = [check for check in short.checks if check.name == "Tensor Data Bounds Check"]
+    assert bounds.status == CheckStatus.FAILED
+    assert bounds.severity == IssueSeverity.WARNING
+    assert bounds.details["tensor_name"] == name
+    assert bounds.details["expected"] == data_size
+
+
+@pytest.mark.parametrize(
+    ("tensor_type", "block_width", "data_size"),
+    [(12, 256, 144), (16, 256, 66), (20, 32, 18)],
     ids=["q4_k", "iq2_xxs", "iq4_nl"],
 )
-def test_gguf_block_tensor_rows_must_hold_whole_blocks(
-    tmp_path: Path,
-    tensor_type: int,
-    type_name: str,
-    block_size: int,
-    type_size: int,
-) -> None:
-    # ggml rejects a row that is not a multiple of the block size, even when the tensor's total is.
-    split_rows = tmp_path / f"{type_name}_split_rows.gguf"
-    _write_gguf_with_tensor_type(
-        split_rows,
-        tensor_type=tensor_type,
-        tensor_name=f"{type_name}_split_rows".encode(),
-        dims=(1, block_size),
-        tensor_data_size=type_size,
-    )
-    whole_rows = tmp_path / f"{type_name}_whole_rows.gguf"
-    _write_gguf_with_tensor_type(
-        whole_rows,
-        tensor_type=tensor_type,
-        tensor_name=f"{type_name}_whole_rows".encode(),
-        dims=(block_size, 2),
-        tensor_data_size=2 * type_size,
-    )
+def test_gguf_block_cannot_span_rows(tmp_path: Path, tensor_type: int, block_width: int, data_size: int) -> None:
+    path = tmp_path / "split-rows.gguf"
+    _write_gguf_with_tensor_type(path, tensor_type, dims=(1, block_width), tensor_data_size=data_size)
 
-    rejected = GgufScanner().scan(str(split_rows))
-    accepted = GgufScanner().scan(str(whole_rows))
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
 
-    alignment_checks = [check for check in rejected.checks if check.name == "Tensor Block Alignment Check"]
-    assert len(alignment_checks) == 1
-    assert alignment_checks[0].status == CheckStatus.FAILED
-    assert alignment_checks[0].details["row_width"] == 1
-    assert alignment_checks[0].details["block_size"] == block_size
-    assert determine_exit_code(scan_model_directory_or_file(str(split_rows), cache_enabled=False)) == 1
-    assert accepted.success is True
-    assert not any(check.name == "Tensor Block Alignment Check" for check in accepted.checks)
-    assert not any(check.name == "Tensor Data Bounds Check" for check in accepted.checks)
-    _assert_no_warning_or_critical_issues(accepted)
-    assert determine_exit_code(scan_model_directory_or_file(str(whole_rows), cache_enabled=False)) == 0
+    assert determine_exit_code(result) == 1
+    (alignment,) = [check for check in result.checks if check.name == "Tensor Block Alignment Check"]
+    assert alignment.status == CheckStatus.FAILED
+    assert alignment.details["row_width"] == 1
+    assert alignment.details["block_size"] == block_width
 
 
 @pytest.mark.parametrize(
-    ("tensor_type", "type_name", "row_group"),
+    ("tensor_type", "row_group", "dims", "data_size"),
     [
-        (31, "q4_0_4_4", 4),
-        (32, "q4_0_4_8", 4),
-        (33, "q4_0_8_8", 8),
+        (31, 4, (32,), 18),
+        (32, 4, (32, 3), 54),
+        (33, 8, (32, 7), 126),
+        (31, 4, (32, 2, 2), 72),
+        (33, 8, (32, 4, 2, 2), 288),
     ],
-    ids=["q4_0_4_4", "q4_0_4_8", "q4_0_8_8"],
 )
-def test_gguf_retired_interleaved_q4_0_layouts_hold_whole_row_groups(
-    tmp_path: Path,
-    tensor_type: int,
-    type_name: str,
-    row_group: int,
+def test_gguf_retired_interleaved_layout_requires_whole_groups_in_each_matrix(
+    tmp_path: Path, tensor_type: int, row_group: int, dims: tuple[int, ...], data_size: int
 ) -> None:
-    # ggml retired these layouts, but published files still use them. Each on-disk block
-    # carries the Q4_0 blocks of `row_group` rows, 18 bytes per row.
-    group_size = row_group * 18
+    # Types 31-33 pack 4 or 8 rows together. Complete groups across matrices still leave partial groups within each.
+    path = tmp_path / "partial.gguf"
+    _write_gguf_with_tensor_type(path, tensor_type, dims=dims, tensor_data_size=data_size)
 
-    def scan_tensor(label: str, dims: tuple[int, ...], tensor_data_size: int) -> tuple[Any, int]:
-        path = tmp_path / f"{type_name}_{label}.gguf"
-        _write_gguf_with_tensor_type(
-            path,
-            tensor_type=tensor_type,
-            tensor_name=f"{type_name}_{label}".encode(),
-            dims=dims,
-            tensor_data_size=tensor_data_size,
-        )
-        direct = GgufScanner().scan(str(path))
-        return direct, determine_exit_code(scan_model_directory_or_file(str(path), cache_enabled=False))
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
 
-    whole, whole_exit_code = scan_tensor("whole_group", (32, row_group), group_size)
-    assert whole.success is True
-    assert not any(check.name == "Tensor Type Validation" for check in whole.checks)
-    assert not any(check.name == "Tensor Block Alignment Check" for check in whole.checks)
-    assert not any(check.name == "Tensor Data Bounds Check" for check in whole.checks)
-    _assert_no_warning_or_critical_issues(whole)
-    assert whole_exit_code == 0
-
-    truncated, truncated_exit_code = scan_tensor("truncated", (32, row_group), group_size - 1)
-    bounds_checks = [check for check in truncated.checks if check.name == "Tensor Data Bounds Check"]
-    assert len(bounds_checks) == 1
-    assert bounds_checks[0].status == CheckStatus.FAILED
-    assert bounds_checks[0].details["expected"] == group_size
-    assert truncated_exit_code == 1
-
-    for label, dims in (("partial_group", (32, row_group - 1)), ("single_row", (32,))):
-        rows = dims[1] if len(dims) > 1 else 1
-        partial, partial_exit_code = scan_tensor(label, dims, rows * 18)
-        alignment_checks = [check for check in partial.checks if check.name == "Tensor Block Alignment Check"]
-        assert len(alignment_checks) == 1
-        assert alignment_checks[0].status == CheckStatus.FAILED
-        assert alignment_checks[0].details["rows"] == rows
-        assert alignment_checks[0].details["row_group"] == row_group
-        assert partial_exit_code == 1
-
-
-@pytest.mark.parametrize(
-    ("tensor_type", "row_group"),
-    [(31, 4), (32, 4), (33, 8)],
-    ids=["q4_0_4_4", "q4_0_4_8", "q4_0_8_8"],
-)
-@pytest.mark.parametrize("matrix_dims", [(2,), (2, 2)], ids=["3d", "4d"])
-@pytest.mark.parametrize("aligned", [False, True], ids=["partial_matrix", "whole_matrix"])
-def test_gguf_retired_interleaved_row_groups_cannot_span_matrices(
-    tmp_path: Path,
-    tensor_type: int,
-    row_group: int,
-    matrix_dims: tuple[int, ...],
-    aligned: bool,
-) -> None:
-    rows = row_group if aligned else row_group // 2
-    dims = (32, rows, *matrix_dims)
-    path = tmp_path / "matrices.gguf"
-    _write_gguf_with_tensor_type(
-        path,
-        tensor_type=tensor_type,
-        dims=dims,
-        tensor_data_size=18 * math.prod(dims[1:]),
-    )
-
-    direct = GgufScanner().scan(str(path))
-    aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
-
-    for result in (direct, aggregate):
-        alignment_checks = [check for check in result.checks if check.name == "Tensor Block Alignment Check"]
-        assert not any(check.name == "Tensor Data Bounds Check" for check in result.checks)
-        if aligned:
-            assert not alignment_checks
-            _assert_no_warning_or_critical_issues(result)
-        else:
-            assert len(alignment_checks) == 1
-            assert alignment_checks[0].status == CheckStatus.FAILED
-            assert alignment_checks[0].details["rows"] == rows
-            assert alignment_checks[0].details["row_group"] == row_group
-            assert f"not aligned to its {row_group}-row block groups" in alignment_checks[0].message
-    assert direct.success is True
-    assert aggregate.success is True
-    assert determine_exit_code(aggregate) == (0 if aligned else 1)
+    assert result.success
+    assert determine_exit_code(result) == 1
+    assert not any(check.name == "Tensor Data Bounds Check" for check in result.checks)
+    (alignment,) = [check for check in result.checks if check.name == "Tensor Block Alignment Check"]
+    assert alignment.status == CheckStatus.FAILED
+    assert alignment.details["rows"] == (dims[1] if len(dims) > 1 else 1)
+    assert alignment.details["row_group"] == row_group
 
 
 @pytest.mark.parametrize("tensor_type", [4, 5, 36, 37, 38, 44, 142])
 def test_gguf_retired_and_foreign_tensor_types_stay_inconclusive(tmp_path: Path, tensor_type: int) -> None:
-    path = tmp_path / f"type{tensor_type}.gguf"
+    path = tmp_path / "foreign.gguf"
     _write_gguf_with_tensor_type(path, tensor_type=tensor_type)
 
-    direct = GgufScanner().scan(str(path))
-    aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
 
-    assert direct.success is False
-    assert direct.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert GGUF_STRUCTURE_INCONCLUSIVE_REASON in direct.metadata["scan_outcome_reasons"]
-    type_checks = [check for check in direct.checks if check.name == "Tensor Type Validation"]
-    assert len(type_checks) == 1
-    assert type_checks[0].status == CheckStatus.FAILED
-    assert type_checks[0].details["tensor_type"] == tensor_type
-    _assert_no_warning_or_critical_issues(direct)
-    assert determine_exit_code(aggregate) == 2
-
-
-def test_gguf_bf16_truncated_tensor_data_reports_bounds_check(tmp_path: Path) -> None:
-    path = tmp_path / "bf16_truncated_tensor_data.gguf"
-    _write_gguf_with_tensor_type(
-        path,
-        tensor_type=30,
-        tensor_name=b"bf16_truncated",
-        tensor_data_size=8,
-    )
-
-    direct = GgufScanner().scan(str(path))
-    aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
-
-    assert not any(check.name == "Tensor Type Validation" for check in direct.checks)
-    bounds_checks = [check for check in direct.checks if check.name == "Tensor Data Bounds Check"]
-    assert len(bounds_checks) == 1
-    assert bounds_checks[0].status == CheckStatus.FAILED
-    assert bounds_checks[0].details["tensor_name"] == "bf16_truncated"
-    assert bounds_checks[0].details["expected"] == 16
-    assert determine_exit_code(aggregate) == 1
+    _assert_inconclusive_exit2(result, GGUF_STRUCTURE_INCONCLUSIVE_REASON)
+    (check,) = [check for check in result.checks if check.name == "Tensor Type Validation"]
+    assert check.status == CheckStatus.FAILED
+    assert check.details["tensor_type"] == tensor_type
+    _assert_no_warning_or_critical_issues(result)
 
 
 def test_gguf_truncated_tensor_dimensions_are_parse_inconclusive(tmp_path: Path) -> None:
@@ -2500,66 +2066,71 @@ def test_gguf_metadata_curl_short_options_detected_from_archive_cli(tmp_path: Pa
     )
 
 
-def test_gguf_rank_262_shaped_tokenizer_metadata_arrays_are_report_truncated(tmp_path: Path) -> None:
-    path = tmp_path / "rank-262-shaped.gguf"
-    _write_rank_262_shaped_tokenizer_gguf(path)
+def test_gguf_rank_262_tokenizer_fits_scan_budget_and_has_bounded_report(tmp_path: Path) -> None:
+    path = tmp_path / "rank-262.gguf"
+    count = 262_144
+    entries = []
+    for key in ("tokens", "merges"):
+        values = _encode_gguf_string(key) * 1024 + _encode_gguf_string(f"omitted-{key}") * (count - 1024)
+        entries.append((f"tokenizer.ggml.{key}", 9, _encode_gguf_array(8, values, count)))
+    scores = struct.pack("<f", 1.25) * count
+    entries.append(("tokenizer.ggml.scores", 9, _encode_gguf_array(6, scores, count)))
+    entries.append(("general.name", 8, _encode_gguf_string("rank-262")))
+    _write_gguf_raw_metadata_entries(path, entries)
 
     result = GgufScanner().scan(str(path))
-    extracted = GgufScanner().extract_metadata(str(path))
+
+    assert result.success, result.metadata.get("scan_outcome_reasons")
+    metadata = result.metadata
+    assert metadata["metadata_arrays_truncated"] is True
+    for key, value in [("tokens", "tokens"), ("merges", "merges"), ("scores", 1.25)]:
+        field = f"tokenizer.ggml.{key}"
+        assert metadata["metadata"][field] == [value] * 1024
+        truncation = metadata["metadata_array_truncation"][field]
+        assert truncation["original_count"] == count
+        assert truncation["reported_count"] == 1024
+        assert truncation["truncated_count"] == 261_120
+    assert metadata["metadata"]["general.name"] == "rank-262"
     serialized = result.to_json()
-
-    assert result.success
-    assert result.metadata["metadata_arrays_truncated"] is True
-    truncation = result.metadata["metadata_array_truncation"]
-    for key in ("tokenizer.ggml.tokens", "tokenizer.ggml.merges", "tokenizer.ggml.scores"):
-        assert truncation[key]["original_count"] == _RANK_262_TOKENIZER_ITEM_COUNT
-        assert truncation[key]["reported_count"] == GgufScanner.DEFAULT_MAX_REPORTED_TOKENIZER_METADATA_ARRAY_ITEMS
-        assert truncation[key]["truncated_count"] == (
-            _RANK_262_TOKENIZER_ITEM_COUNT - GgufScanner.DEFAULT_MAX_REPORTED_TOKENIZER_METADATA_ARRAY_ITEMS
-        )
-        assert len(result.metadata["metadata"][key]) == GgufScanner.DEFAULT_MAX_REPORTED_TOKENIZER_METADATA_ARRAY_ITEMS
-    assert "token-262143" not in serialized
-    assert "merge-262143" not in serialized
+    assert "omitted-" not in serialized
     assert len(serialized) < 1_000_000
+
+
+def test_gguf_configured_tokenizer_prefix_survives_extraction_and_cache(tmp_path: Path) -> None:
+    path = tmp_path / "cached.gguf"
+    tokens = b"".join(_encode_gguf_string(token) for token in ("first", "second", "omitted-token"))
+    _write_gguf_raw_metadata_entries(
+        path,
+        [
+            ("tokenizer.ggml.tokens", 9, _encode_gguf_array(8, tokens, 3)),
+            ("tokenizer.ggml.token_type", 9, _encode_gguf_array(5, struct.pack("<iii", 1, 2, 3), 3)),
+            ("tokenizer.ggml.scores", 9, _encode_gguf_array(6, struct.pack("<ff", 1.5, 0.5), 2)),
+        ],
+    )
+    config: dict[str, Any] = {"gguf_max_reported_tokenizer_metadata_array_items": 2}
+    counts = {"original_count": 3, "reported_count": 2, "truncated_count": 1, "max_reported_items": 2}
+    expected = {"tokenizer.ggml.tokens": counts, "tokenizer.ggml.token_type": counts}
+    extracted = GgufScanner(config).extract_metadata(str(path))
+    assert extracted["model_info"]["tokenizer_ggml_tokens"] == ["first", "second"]
     assert extracted["metadata_arrays_truncated"] is True
-    assert extracted["metadata_array_truncation"]["tokenizer.ggml.tokens"]["original_count"] == (
-        _RANK_262_TOKENIZER_ITEM_COUNT
-    )
-    assert len(extracted["model_info"]["tokenizer_ggml_tokens"]) == (
-        GgufScanner.DEFAULT_MAX_REPORTED_TOKENIZER_METADATA_ARRAY_ITEMS
-    )
+    assert extracted["metadata_array_truncation"] == expected
 
-
-def test_gguf_rank_262_shaped_tokenizer_truncation_survives_cached_aggregate_json(tmp_path: Path) -> None:
-    path = tmp_path / "cached-rank-262-shaped.gguf"
-    cache_dir = tmp_path / "cache"
-    _write_rank_262_shaped_tokenizer_gguf(path)
-    reset_cache_manager()
-
-    first = scan_model_directory_or_file(
-        str(path),
-        cache_enabled=True,
-        cache_dir=str(cache_dir),
-        min_cache_file_size=0,
-    )
-    second = scan_model_directory_or_file(
-        str(path),
-        cache_enabled=True,
-        cache_dir=str(cache_dir),
-        min_cache_file_size=0,
-    )
-    first_metadata = _single_file_metadata(first)
-    second_metadata = _single_file_metadata(second)
-    serialized = json.dumps(second.model_dump(mode="json"), sort_keys=True)
-
-    assert first_metadata["metadata_arrays_truncated"] is True
-    assert second_metadata["metadata_arrays_truncated"] is True
-    assert second_metadata["metadata_array_truncation"] == first_metadata["metadata_array_truncation"]
-    assert len(second_metadata["metadata"]["tokenizer.ggml.tokens"]) == (
-        GgufScanner.DEFAULT_MAX_REPORTED_TOKENIZER_METADATA_ARRAY_ITEMS
-    )
-    assert "token-262143" not in serialized
-    assert len(serialized) < 1_000_000
+    cache_dir = str(tmp_path / "cache")
+    with IsolatedCacheManager(reset_cache_manager):
+        for _ in range(2):
+            result = scan_model_directory_or_file(
+                str(path), cache_enabled=True, cache_dir=cache_dir, min_cache_file_size=0, **config
+            )
+            metadata = _single_file_metadata(result)
+            assert metadata["metadata_arrays_truncated"] is True
+            assert metadata["metadata_array_truncation"] == expected
+            assert metadata["metadata"] == {
+                "tokenizer.ggml.tokens": ["first", "second"],
+                "tokenizer.ggml.token_type": [1, 2],
+                "tokenizer.ggml.scores": [1.5, 0.5],
+            }
+            assert "omitted-token" not in result.model_dump_json()
+        assert get_cache_manager(cache_dir, enabled=True).get_stats()["cache_hits"] == 1
 
 
 def test_gguf_metadata_value_check_details_are_bounded_for_giant_values(tmp_path: Path) -> None:
@@ -2736,25 +2307,18 @@ def test_gguf_scanner_string_length_security(tmp_path: Path) -> None:
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
 
 
-def test_ggml_scanner_basic(tmp_path):
-    """Test basic GGML file scanning."""
+@pytest.mark.parametrize("magic", ["GGML", "GGMF", "GGJT", "GGLA", "GGSA"])
+def test_ggml_variant_recognized_under_generic_extension(tmp_path: Path, magic: str) -> None:
     path = tmp_path / "model.ggml"
-    _write_ggml_file(path)
+    _write_ggml_file(path, magic.encode())
 
+    assert GgufScanner.can_handle(str(path))
     result = GgufScanner().scan(str(path))
+
     assert result.success
     assert result.metadata["format"] == "ggml"
     assert result.metadata["version"] == 1
-
-
-def test_ggml_variant_scanner_basic(tmp_path: Path) -> None:
-    """Ensure GGML variants are scanned correctly."""
-    path = tmp_path / "model.ggmf"
-    _write_ggml_file(path, b"GGMF")
-    result = GgufScanner().scan(str(path))
-    assert result.success
-    assert result.metadata["format"] == "ggml"
-    assert result.metadata.get("magic") == "GGMF"
+    assert result.metadata["magic"] == magic
 
 
 @pytest.mark.parametrize(
@@ -3390,61 +2954,6 @@ def test_ggml_scanner_truncated(tmp_path: Path) -> None:
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
 
 
-def test_gguf_scanner_file_extensions(tmp_path):
-    """Test that scanner handles different file extensions correctly."""
-    # Test .gguf extension
-    gguf_path = tmp_path / "model.gguf"
-    _write_minimal_gguf(gguf_path)
-    assert GgufScanner.can_handle(str(gguf_path))
-
-    # Test .ggml extension
-    ggml_path = tmp_path / "model.ggml"
-    _write_ggml_file(ggml_path)
-    assert GgufScanner.can_handle(str(ggml_path))
-
-    # Test unsupported extension
-    txt_path = tmp_path / "model.txt"
-    with open(txt_path, "w") as f:
-        f.write("not a model")
-    assert not GgufScanner.can_handle(str(txt_path))
-
-
-def test_gguf_scanner_metadata_types(tmp_path):
-    """Test handling of different metadata value types."""
-    path = tmp_path / "types.gguf"
-    with open(path, "wb") as f:
-        _write_gguf_v3_header(f, tensor_count=0, metadata_count=3)
-
-        # String value
-        key1 = b"string_key"
-        f.write(struct.pack("<Q", len(key1)))
-        f.write(key1)
-        f.write(struct.pack("<I", 8))  # STRING
-        val1 = b"string_value"
-        f.write(struct.pack("<Q", len(val1)))
-        f.write(val1)
-
-        # Int32 value
-        key2 = b"int_key"
-        f.write(struct.pack("<Q", len(key2)))
-        f.write(key2)
-        f.write(struct.pack("<I", 5))  # INT32
-        f.write(struct.pack("<i", 42))
-
-        # Float32 value
-        key3 = b"float_key"
-        f.write(struct.pack("<Q", len(key3)))
-        f.write(key3)
-        f.write(struct.pack("<I", 6))  # FLOAT32
-        f.write(struct.pack("<f", 3.14))
-
-    result = GgufScanner().scan(str(path))
-    assert result.success
-    assert "string_key" in result.metadata["metadata"]
-    assert "int_key" in result.metadata["metadata"]
-    assert "float_key" in result.metadata["metadata"]
-
-
 def test_gguf_scanner_error_handling(tmp_path):
     """Test various error conditions."""
     scanner = GgufScanner()
@@ -3460,252 +2969,85 @@ def test_gguf_scanner_error_handling(tmp_path):
     assert not result.success
 
 
-def test_gguf_scanner_invalid_tensor_dimensions(tmp_path: Path) -> None:
-    """Test handling of tensors with invalid dimensions (regression test for dimension bug)."""
+def test_gguf_reports_invalid_inner_dimensions_for_each_tensor(tmp_path: Path) -> None:
     path = tmp_path / "invalid_dims.gguf"
-    with open(path, "wb") as f:
-        # Header
-        _write_gguf_v3_header(f, tensor_count=2, metadata_count=1)  # Two tensors to test both invalid dimensions
-
-        # Minimal metadata
-        key = b"general.alignment"
-        f.write(struct.pack("<Q", len(key)))
-        f.write(key)
-        f.write(struct.pack("<I", 4))  # UINT32
-        f.write(struct.pack("<I", 32))  # alignment value
-
-        # Align to 32 bytes
-        pad = (32 - (f.tell() % 32)) % 32
-        f.write(b"\0" * pad)
-
-        # First tensor with invalid dimensions: [10, 0, 5] - has zero dimension
-        name1 = b"tensor_with_zero"
-        f.write(struct.pack("<Q", len(name1)))
-        f.write(name1)
-        f.write(struct.pack("<I", 3))  # 3 dimensions
-        f.write(struct.pack("<Q", 10))  # first dimension
-        f.write(struct.pack("<Q", 0))  # zero dimension (invalid!)
-        f.write(struct.pack("<Q", 5))  # third dimension
-        f.write(struct.pack("<I", 0))  # f32 tensor type
-        offset1 = 100  # dummy offset
-        f.write(struct.pack("<Q", offset1))
-
-        # Second tensor with invalid dimensions: [10, -1, 5] - has negative dimension
-        name2 = b"tensor_with_negative"
-        f.write(struct.pack("<Q", len(name2)))
-        f.write(name2)
-        f.write(struct.pack("<I", 3))  # 3 dimensions
-        f.write(struct.pack("<Q", 10))  # first dimension
-        f.write(struct.pack("<q", -1))  # negative dimension (invalid!)
-        f.write(struct.pack("<Q", 5))  # third dimension
-        f.write(struct.pack("<I", 0))  # f32 tensor type
-        offset2 = 200  # dummy offset
-        f.write(struct.pack("<Q", offset2))
-
-        # Align to 32 bytes for tensor data section
-        pad2 = (32 - (f.tell() % 32)) % 32
-        f.write(b"\0" * pad2)
-
-        # Write dummy tensor data to reach the required file size
-        # Need to write at least enough to cover offset2 + some data
-        tensor_data_size = 300  # offset2 (200) + some extra
-        f.write(b"\0" * tensor_data_size)
-
+    _write_gguf_with_tensor_records(
+        path,
+        [(b"zero", 0, (10, 0, 5), 0), (b"negative", 0, (10, 2**64 - 1, 5), 32)],
+        data_size=64,
+    )
     result = GgufScanner().scan(str(path))
-
-    assert result.success is False
+    assert not result.success
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-
-    # Should have warnings about both invalid dimensions
-    warning_messages = [issue.message for issue in result.issues]
-
-    # Check for zero dimension warning
-    assert any("tensor_with_zero" in msg and "invalid dimension: 0" in msg for msg in warning_messages)
-
-    # Check for negative dimension warning (the exact value depends on how it's interpreted)
-    assert any("tensor_with_negative" in msg and "invalid dimension" in msg for msg in warning_messages)
-
-    # Should have exactly 2 warnings (one for each invalid dimension)
-    dimension_warnings = [msg for msg in warning_messages if "invalid dimension" in msg]
-    assert len(dimension_warnings) == 2
-
-    # Verify that tensors metadata is still populated (shows parsing continued)
-    assert "tensors" in result.metadata
-    assert len(result.metadata["tensors"]) == 2
+    invalid = [check for check in result.checks if check.name == "Tensor Dimension Value Validation"]
+    assert [(check.details["tensor_name"], check.details["invalid_dimension"]) for check in invalid] == [
+        ("zero", 0),
+        ("negative", 2**64 - 1),
+    ]
+    assert [tensor["name"] for tensor in result.metadata["tensors"]] == ["zero", "negative"]
 
 
-def test_gguf_scanner_without_alignment_metadata(tmp_path):
-    """Test GGUF files without general.alignment metadata (real-world case)."""
-    path = tmp_path / "no_alignment.gguf"
-    with open(path, "wb") as f:
-        # Header
-        _write_gguf_v3_header(f, tensor_count=1, metadata_count=1)
-
-        # Metadata WITHOUT general.alignment (like real llama.cpp files)
-        key = b"test.key"
-        f.write(struct.pack("<Q", len(key)))
-        f.write(key)
-        f.write(struct.pack("<I", 5))  # INT32
-        f.write(struct.pack("<i", 42))
-
-        # No padding - tensor info starts immediately
-        # Tensor info
-        name = b"weight"
-        f.write(struct.pack("<Q", len(name)))
-        f.write(name)
-        f.write(struct.pack("<I", 1))  # dimensions
-        f.write(struct.pack("<Q", 8))  # dimension size
-        f.write(struct.pack("<I", 0))  # f32 tensor type
-
-        # Calculate tensor data offset (relative to tensor data section)
-        # Tensor data section starts after this tensor info with default 32-byte alignment
-        tensor_info_end = f.tell() + 8  # +8 for offset field we're about to write
-        pad_to_tensor_data = (32 - (tensor_info_end % 32)) % 32
-        offset = 0  # First tensor starts at offset 0 in tensor data section
-        f.write(struct.pack("<Q", offset))
-
-        # Add padding to align tensor data section
-        if pad_to_tensor_data:
-            f.write(b"\x00" * pad_to_tensor_data)
-
-        # Tensor data (8 * 4 bytes for f32)
-        f.write(b"\x00" * 32)
+@pytest.mark.parametrize(
+    ("entry", "warn"),
+    [(("test.key", 5, struct.pack("<i", 42)), False), (("general.alignment", 4, struct.pack("<I", 48)), True)],
+    ids=["absent", "invalid"],
+)
+def test_gguf_defaults_to_unpadded_descriptors_and_aligned_payload(
+    tmp_path: Path, entry: tuple[str, int, bytes], warn: bool
+) -> None:
+    path = tmp_path / "alignment.gguf"
+    _write_gguf_raw_metadata_entries(path, [entry], n_tensors=1)
+    with path.open("ab") as stream:
+        _write_tensor_descriptor(stream, b"weight", (8,), tensor_type=0, offset=0)
+        stream.write(bytes(-stream.tell() % 32))
+        stream.write(bytes(32))
 
     result = GgufScanner().scan(str(path))
+
     assert result.success
-    assert len(result.metadata["tensors"]) == 1
-    assert not any(i.severity == IssueSeverity.INFO for i in result.issues)
+    assert result.metadata["tensors"] == [{"name": "weight", "type": 0, "dims": [8]}]
+    assert [check.name for check in result.checks if check.status == CheckStatus.FAILED] == (
+        ["GGUF Alignment Validation"] if warn else []
+    )
 
 
-def test_gguf_scanner_tensor_size_validation(tmp_path):
-    """Test that tensor size consistency checking works correctly."""
-    path = tmp_path / "tensor_sizes.gguf"
-    with open(path, "wb") as f:
-        # Header
-        _write_gguf_v3_header(f, tensor_count=2, metadata_count=1)
-
-        # Metadata with alignment
-        key = b"general.alignment"
-        f.write(struct.pack("<Q", len(key)))
-        f.write(key)
-        f.write(struct.pack("<I", 4))  # UINT32
-        f.write(struct.pack("<I", 32))  # alignment value
-
-        # Align to 32 bytes
-        pad = (32 - (f.tell() % 32)) % 32
-        f.write(b"\x00" * pad)
-
-        # Tensor 1: f32 tensor with 8 elements = 32 bytes
-        name1 = b"tensor1"
-        _write_tensor_descriptor(f, name1, (8,), tensor_type=0, offset=0)
-
-        # Tensor 2: f32 tensor with 16 elements = 64 bytes
-        name2 = b"tensor2"
-        # The first tensor ends on a 32-byte boundary, so the second needs no padding.
-        _write_tensor_descriptor(f, name2, (16,), tensor_type=0, offset=32)
-
-        # Align tensor data section to 32 bytes
-        tensor_info_end = f.tell()
-        pad_to_tensor_data = (32 - (tensor_info_end % 32)) % 32
-        if pad_to_tensor_data:
-            f.write(b"\x00" * pad_to_tensor_data)
-
-        # Tensor 1 data (32 bytes)
-        f.write(b"\x00" * 32)
-
-        # Tensor 2 data (64 bytes)
-        f.write(b"\x00" * 64)
-
+def test_gguf_reports_non_monotonic_offsets_and_excess_gap(tmp_path: Path) -> None:
+    path = tmp_path / "offsets.gguf"
+    _write_gguf_with_tensor_records(
+        path,
+        [(b"reversed", 0, (8,), 96), (b"gap", 0, (8,), 0), (b"last", 0, (8,), 128)],
+        data_size=160,
+    )
     result = GgufScanner().scan(str(path))
-    assert result.success
-    assert len(result.metadata["tensors"]) == 2
-    # Should not have size mismatch warnings (within alignment tolerance)
-    size_warnings = [i for i in result.issues if "size mismatch" in i.message.lower()]
-    assert len(size_warnings) == 0
+    reversed_offset = next(check for check in result.checks if check.name == "Tensor Offset Order Validation")
+    assert reversed_offset.severity == IssueSeverity.WARNING
+    assert reversed_offset.details["current_offset"] == 96
+    assert reversed_offset.details["next_offset"] == 0
+    (gap,) = [check for check in result.checks if check.name == "Tensor Size Consistency Check"]
+    assert gap.severity == IssueSeverity.WARNING
+    assert gap.details["tensor_name"] == "gap"
+    assert gap.details["expected"] == 32
+    assert gap.details["actual"] == 128
+
+
+def test_gguf_tensor_limit_uses_decoded_size(tmp_path: Path) -> None:
+    path = tmp_path / "size.gguf"
+    _write_gguf_with_tensor_records(path, [(b"at_limit", 0, (8,), 0), (b"over_limit", 0, (9,), 32)], data_size=68)
+    result = GgufScanner({"max_uncompressed": 32}).scan(str(path))
+    (check,) = [check for check in result.checks if check.name == "Tensor Size Limit Check"]
+    assert check.severity == IssueSeverity.CRITICAL
+    assert check.details["tensor_name"] == "over_limit"
+    assert check.details["estimated_size"] == 36
 
 
 def test_gguf_scanner_tensor_bounds_detects_uint64_wrap(tmp_path: Path) -> None:
-    """Tensor offsets must not wrap or point outside the file."""
-    path = tmp_path / "tensor_bounds_wrap.gguf"
-    with open(path, "wb") as f:
-        _write_gguf_v3_header(f, tensor_count=1, metadata_count=0)
-
-        name = b"wrap_tensor"
-        _write_tensor_descriptor(f, name, (8,), tensor_type=0, offset=2**64 - 16)
-
-        pad_to_tensor_data = (32 - (f.tell() % 32)) % 32
-        if pad_to_tensor_data:
-            f.write(b"\x00" * pad_to_tensor_data)
-        f.write(b"\x00" * 32)
-
+    path = tmp_path / "wrap.gguf"
+    _write_gguf_with_tensor_records(path, [(b"weight", 0, (8,), 2**64 - 16)], data_size=32)
     result = GgufScanner().scan(str(path))
-
-    bounds_checks = [check for check in result.checks if check.name == "Tensor Data Bounds Check"]
-    assert len(bounds_checks) == 1
-    assert bounds_checks[0].status.value == "failed"
-    assert bounds_checks[0].details["offset_overflows_uint64"] is True
-    assert any(issue.severity == IssueSeverity.WARNING for issue in result.issues)
-
-
-def test_gguf_scanner_tensor_bounds_allows_exact_file_end(tmp_path: Path) -> None:
-    """A tensor may end exactly at EOF when its offset and expected size fit."""
-    path = tmp_path / "tensor_bounds_exact_end.gguf"
-    with open(path, "wb") as f:
-        _write_gguf_v3_header(f, tensor_count=1, metadata_count=0)
-
-        name = b"offset_tensor"
-        _write_tensor_descriptor(f, name, (8,), tensor_type=0, offset=32)
-
-        pad_to_tensor_data = (32 - (f.tell() % 32)) % 32
-        if pad_to_tensor_data:
-            f.write(b"\x00" * pad_to_tensor_data)
-        f.write(b"\x00" * 32)
-        f.write(b"\x00" * 32)
-
-    result = GgufScanner().scan(str(path))
-
-    assert result.success
-    assert not any(check.name == "Tensor Data Bounds Check" for check in result.checks)
-    assert not any("size mismatch" in issue.message.lower() for issue in result.issues)
-
-
-def test_gguf_scanner_last_tensor_size(tmp_path):
-    """Test that the last tensor's size is calculated correctly using file size."""
-    path = tmp_path / "last_tensor.gguf"
-    with open(path, "wb") as f:
-        # Header
-        _write_gguf_v3_header(f, tensor_count=1, metadata_count=1)
-
-        # Metadata with alignment
-        key = b"general.alignment"
-        f.write(struct.pack("<Q", len(key)))
-        f.write(key)
-        f.write(struct.pack("<I", 4))  # UINT32
-        f.write(struct.pack("<I", 32))  # alignment value
-
-        # Align to 32 bytes
-        pad = (32 - (f.tell() % 32)) % 32
-        f.write(b"\x00" * pad)
-
-        # Tensor: f32 tensor with 128 elements = 512 bytes
-        name = b"last_tensor"
-        _write_tensor_descriptor(f, name, (128,), tensor_type=0, offset=0)
-
-        # Align tensor data section to 32 bytes
-        tensor_info_end = f.tell()
-        pad_to_tensor_data = (32 - (tensor_info_end % 32)) % 32
-        if pad_to_tensor_data:
-            f.write(b"\x00" * pad_to_tensor_data)
-
-        # Tensor data (512 bytes) - this is the last tensor, size should be calculated from file size
-        f.write(b"\x00" * 512)
-
-    result = GgufScanner().scan(str(path))
-    assert result.success
-    assert len(result.metadata["tensors"]) == 1
-    # Should not have size mismatch warnings
-    size_warnings = [i for i in result.issues if "size mismatch" in i.message.lower()]
-    assert len(size_warnings) == 0
+    (check,) = [check for check in result.checks if check.name == "Tensor Data Bounds Check"]
+    assert check.status == CheckStatus.FAILED
+    assert check.details["offset_overflows_uint64"] is True
+    assert check.severity == IssueSeverity.WARNING
 
 
 @pytest.mark.parametrize("magic", [b"GGUF", b"GGML", b"GGMF", b"GGJT", b"GGLA", b"GGSA"])
