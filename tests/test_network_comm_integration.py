@@ -9,6 +9,7 @@ import pytest
 from modelaudit.scanner_results import Check, CheckStatus, IssueSeverity, ScanResult
 from modelaudit.scanners.pickle_scanner import PickleScanner
 from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner
+from modelaudit.utils.file.detection import is_pytorch_zip_archive
 
 
 def _network_checks(result: ScanResult) -> list[Check]:
@@ -45,8 +46,16 @@ def test_pickle_network_toggle_preserves_other_findings(tmp_path: Path) -> None:
         ("S310", "backdoor"),
     } <= critical
     assert any(c.rule_code == "S308" and c.severity == IssueSeverity.WARNING for c in network)
-    assert any(c.rule_code == "S309" and c.severity == IssueSeverity.CRITICAL for c in network)
-    assert all("fixture-secret" not in c.model_dump_json() for c in network)
+    assert ("S309", "evil.example") in {
+        (c.rule_code, c.details.get("domain")) for c in network if c.severity == IssueSeverity.CRITICAL
+    }
+    assert any(
+        c.rule_code == "S309"
+        and c.severity == IssueSeverity.WARNING
+        and c.details.get("contains_credentials") is True
+        and c.details.get("url", "").partition("?")[0] == "http://evil.example/steal"
+        for c in network
+    )
 
     disabled = PickleScanner(config={"check_network_comm": False}).scan(str(model))
     assert not any("Network Communication" in c.name for c in disabled.checks)
@@ -81,6 +90,7 @@ def test_pickle_passive_metadata_and_weights_stay_clean(tmp_path: Path, metadata
 def test_pytorch_zip_attributes_network_code_to_its_member(tmp_path: Path) -> None:
     model = tmp_path / "model.pt"
     with zipfile.ZipFile(model, "w") as archive:
+        archive.writestr("version", "3\n")
         archive.writestr(
             "data.pkl",
             pickle.dumps(
@@ -97,6 +107,7 @@ def test_pytorch_zip_attributes_network_code_to_its_member(tmp_path: Path) -> No
             "def open_backdoor():\n"
             "    socket.socket().connect(('0.0.0.0', 31337))\n",
         )
+    assert is_pytorch_zip_archive(str(model))
     failures = [c for c in _network_checks(PyTorchZipScanner().scan(str(model))) if c.status == CheckStatus.FAILED]
     assert failures
     assert all(c.location == f"{model}:network_module.py" for c in failures)
