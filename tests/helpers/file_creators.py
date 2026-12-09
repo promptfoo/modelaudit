@@ -554,6 +554,24 @@ def joblib_numpy_wrapper_control(
     )
 
 
+def trust_joblib_array_references(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prove only the three control globals used by the synthetic array payload."""
+    allowed = {("joblib.numpy_pickle", "NumpyArrayWrapper"), ("numpy", "ndarray"), ("numpy", "dtype")}
+
+    def trusted(module: str, name: str, *args: object, **kwargs: object) -> bool:
+        return (module, name) in allowed
+
+    def requires_review(module: str, name: str) -> bool:
+        return not trusted(module, name)
+
+    for scanner in ("modelaudit.scanners.pickle_scanner", "modelaudit.scanners.joblib_scanner"):
+        monkeypatch.setattr(f"{scanner}.import_only_reference_is_proven_trusted", trusted)
+    for module in ("modelaudit_picklescan.api", "modelaudit_picklescan.call_graph"):
+        monkeypatch.setattr(f"{module}.import_only_reference_is_proven_trusted", trusted)
+        monkeypatch.setattr(f"{module}.import_only_reference_is_proven_trusted_for_pickle_invocation", trusted)
+        monkeypatch.setattr(f"{module}.import_only_module_requires_origin_review", requires_review)
+
+
 def joblib_numpy_array_payload() -> bytes:
     prefix = b"\x80\x02](" + joblib_numpy_wrapper_control()
     return prefix + joblib_numpy_raw_segment(len(prefix), b"\x00" * 32) + b"e."

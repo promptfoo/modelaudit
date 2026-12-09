@@ -1,73 +1,28 @@
-"""Rust-backed dill/joblib pickle scanner regressions."""
+"""Dill/joblib suffixes do not grant trust to a reducer or an unproven raw tail."""
 
-from __future__ import annotations
-
-import os
 import pickle
 from pathlib import Path
 
 import pytest
 
-from modelaudit.scanner_results import INCONCLUSIVE_SCAN_OUTCOME
-from modelaudit.scanners import pickle_scanner as pickle_scanner_module
 from modelaudit.scanners.base import IssueSeverity
 from modelaudit.scanners.pickle_scanner import ML_SAFE_GLOBALS, PickleScanner, _is_legitimate_serialization_file
-from tests.helpers.file_creators import SystemCommandPayload, joblib_numpy_array_payload
+from tests.helpers.file_creators import SystemCommandPayload, joblib_numpy_array_payload, trust_joblib_array_references
 
 
-def requires_origin_review(module: str, name: str) -> bool:
-    return not trusted_joblib_reference(module, name)
-
-
-def trusted_joblib_invocation(module: str, name: str, reference: dict[str, object]) -> bool:
-    del reference
-    return trusted_joblib_reference(module, name)
-
-
-def trusted_joblib_reference(
-    module: str,
-    name: str,
-    *,
-    pickle_entrypoint_methods: tuple[str, ...] | None = None,
-    pickle_invokes_metaclass_call: bool | None = None,
-) -> bool:
-    del pickle_entrypoint_methods, pickle_invokes_metaclass_call
-    return (module, name) in {
-        ("joblib.numpy_pickle", "NumpyArrayWrapper"),
-        ("numpy", "ndarray"),
-        ("numpy", "dtype"),
-    }
-
-
-def _write_joblib_like_pickle(path: Path, *, padding: int = 0) -> None:
-    path.write_bytes(
-        b"\x80\x04cjoblib.numpy_pickle\nNumpyArrayWrapper\nq\x00not-joblib-raw-tail" + (b"\x00" * padding),
+@pytest.mark.parametrize("suffix", ["joblib", "dill"])
+def test_serialization_suffix_cannot_bypass_system_call_detection(tmp_path: Path, suffix: str) -> None:
+    path = tmp_path / f"evil.{suffix}"
+    path.write_bytes(pickle.dumps(SystemCommandPayload("id"), protocol=4))
+    result = PickleScanner().scan(str(path))
+    assert result.success
+    assert any(
+        issue.severity == IssueSeverity.CRITICAL
+        and issue.details.get("pickle_rule_code") == "DANGEROUS_CALL"
+        and issue.details.get("name") == "system"
+        for issue in result.issues
     )
-
-
-def _write_joblib_numpy_array_pickle(path: Path) -> None:
-    path.write_bytes(joblib_numpy_array_payload())
-
-
-def test_malicious_joblib_extension_cannot_bypass_rust_scan(tmp_path: Path) -> None:
-    malicious_file = tmp_path / "evil.joblib"
-    malicious_file.write_bytes(pickle.dumps(SystemCommandPayload("id", lambda: os.system), protocol=4))
-
-    result = PickleScanner().scan(str(malicious_file))
-
-    assert result.success is True
-    assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
-    assert _is_legitimate_serialization_file(str(malicious_file)) is False
-
-
-def test_malicious_dill_extension_cannot_bypass_rust_scan(tmp_path: Path) -> None:
-    malicious_file = tmp_path / "evil.dill"
-    malicious_file.write_bytes(pickle.dumps(SystemCommandPayload("id", lambda: os.system), protocol=4))
-
-    result = PickleScanner().scan(str(malicious_file))
-
-    assert result.success is True
-    assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    assert not _is_legitimate_serialization_file(str(path))
 
 
 def test_joblib_policy_export_remains_narrow() -> None:
@@ -75,161 +30,61 @@ def test_joblib_policy_export_remains_narrow() -> None:
     assert "dill" not in ML_SAFE_GLOBALS
 
 
-def test_valid_joblib_like_pickle_has_serialization_span_proof(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    joblib_file = tmp_path / "numpy_arrays.joblib"
-    _write_joblib_numpy_array_pickle(joblib_file)
-
-    monkeypatch.setattr(
-        "modelaudit.scanners.pickle_scanner.import_only_reference_is_proven_trusted",
-        trusted_joblib_reference,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.api.import_only_reference_is_proven_trusted",
-        trusted_joblib_reference,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.api.import_only_reference_is_proven_trusted_for_pickle_invocation",
-        trusted_joblib_invocation,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.call_graph.import_only_reference_is_proven_trusted",
-        trusted_joblib_reference,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.call_graph.import_only_reference_is_proven_trusted_for_pickle_invocation",
-        trusted_joblib_invocation,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.api.import_only_module_requires_origin_review",
-        requires_origin_review,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.call_graph.import_only_module_requires_origin_review",
-        requires_origin_review,
-    )
-
-    assert _is_legitimate_serialization_file(str(joblib_file)) is True
-
-
-def test_bare_joblib_like_pickle_requires_span_proof(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    joblib_file = tmp_path / "bare_numpy_arrays.joblib"
-    _write_joblib_like_pickle(joblib_file, padding=16)
-
-    def trusted_joblib_reference(module: str, name: str) -> bool:
-        return (module, name) in {
-            ("joblib.numpy_pickle", "NumpyArrayWrapper"),
-            ("numpy", "ndarray"),
-            ("numpy", "dtype"),
-        }
-
-    monkeypatch.setattr(
-        "modelaudit.scanners.pickle_scanner.import_only_reference_is_proven_trusted",
-        trusted_joblib_reference,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.api.import_only_reference_is_proven_trusted",
-        trusted_joblib_reference,
-    )
-
-    result = PickleScanner().scan(str(joblib_file))
-
-    assert _is_legitimate_serialization_file(str(joblib_file)) is False
-    assert "trusted_incomplete_tail" not in result.metadata
-    assert result.success is False
-    assert result.has_warnings or result.metadata.get("scan_outcome") == "inconclusive"
-
-
-def test_valid_joblib_raw_array_tail_is_trusted(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    joblib_file = tmp_path / "numpy_arrays.joblib"
-    _write_joblib_numpy_array_pickle(joblib_file)
-
-    monkeypatch.setattr(
-        "modelaudit.scanners.pickle_scanner.import_only_reference_is_proven_trusted",
-        trusted_joblib_reference,
-    )
-    monkeypatch.setattr(
-        "modelaudit.scanners.joblib_scanner.import_only_reference_is_proven_trusted",
-        trusted_joblib_reference,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.api.import_only_reference_is_proven_trusted",
-        trusted_joblib_reference,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.api.import_only_reference_is_proven_trusted_for_pickle_invocation",
-        trusted_joblib_invocation,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.call_graph.import_only_reference_is_proven_trusted",
-        trusted_joblib_reference,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.call_graph.import_only_reference_is_proven_trusted_for_pickle_invocation",
-        trusted_joblib_invocation,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.api.import_only_module_requires_origin_review",
-        requires_origin_review,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.call_graph.import_only_module_requires_origin_review",
-        requires_origin_review,
-    )
-
-    result = PickleScanner().scan(str(joblib_file))
-
-    assert result.success is True
+def test_valid_joblib_raw_array_tail_is_trusted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "arrays.joblib"
+    path.write_bytes(joblib_numpy_array_payload())
+    trust_joblib_array_references(monkeypatch)
+    assert _is_legitimate_serialization_file(str(path))
+    result = PickleScanner().scan(str(path))
+    assert result.success
     assert result.metadata["trusted_incomplete_tail"] is True
     assert result.metadata["trusted_incomplete_tail_reason"] == "joblib_pickle_tail"
     assert "scan_outcome" not in result.metadata
-    assert not [issue for issue in result.issues if issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}]
+    assert not any(issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in result.issues)
 
 
-def test_joblib_like_pickle_keeps_wrapper_warning_when_origin_is_untrusted(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    joblib_file = tmp_path / "numpy_arrays.joblib"
-    _write_joblib_numpy_array_pickle(joblib_file)
-
-    monkeypatch.setattr(pickle_scanner_module, "_joblib_numpy_array_wrapper_origin_is_trusted", lambda: False)
-
-    scanner = PickleScanner()
-    result = scanner._create_result()
-    result.metadata["scan_outcome"] = INCONCLUSIVE_SCAN_OUTCOME
-    result.metadata["scan_outcome_reasons"] = ["pickle_analysis_incomplete"]
-    result.add_check(
-        name="Pickle Global Import",
-        passed=False,
-        message="Global import joblib.numpy_pickle.NumpyArrayWrapper is not allowlisted",
-        severity=IssueSeverity.WARNING,
-        location=str(joblib_file),
-        details={"import_reference": "joblib.numpy_pickle.NumpyArrayWrapper"},
-        rule_code="NON_ALLOWLISTED_GLOBAL",
-    )
-
-    scanner._apply_legitimate_joblib_like_pickle_cleanup(result, str(joblib_file))
-
-    assert result.success is False
-    assert result.has_warnings or result.metadata.get("scan_outcome") == "inconclusive"
+def test_bare_joblib_like_pickle_requires_span_proof(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "bare.joblib"
+    path.write_bytes(b"\x80\x04cjoblib.numpy_pickle\nNumpyArrayWrapper\nq\x00not-joblib-raw-tail" + bytes(16))
+    trust_joblib_array_references(monkeypatch)
+    assert not _is_legitimate_serialization_file(str(path))
+    result = PickleScanner().scan(str(path))
+    assert not result.success
+    assert result.metadata["scan_outcome"] == "inconclusive"
     assert "trusted_incomplete_tail" not in result.metadata
 
 
-def test_legitimate_serialization_file_rejects_empty_text_and_missing_paths(tmp_path: Path) -> None:
-    empty_file = tmp_path / "empty.joblib"
-    empty_file.write_bytes(b"")
-    text_file = tmp_path / "text.joblib"
-    text_file.write_text("not a pickle", encoding="utf-8")
+def test_joblib_array_warnings_survive_when_origin_is_untrusted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "arrays.joblib"
+    path.write_bytes(joblib_numpy_array_payload())
+    trust_joblib_array_references(monkeypatch)
+    monkeypatch.setattr(
+        "modelaudit.scanners.pickle_scanner._joblib_numpy_array_wrapper_origin_is_trusted", lambda: False
+    )
+    result = PickleScanner().scan(str(path))
+    assert not result.success
+    assert "trusted_incomplete_tail" not in result.metadata
+    assert any(
+        issue.severity == IssueSeverity.WARNING
+        and issue.details.get("import_reference")
+        in {"joblib.numpy_pickle.NumpyArrayWrapper", "numpy.ndarray", "numpy.dtype"}
+        for issue in result.issues
+    )
 
-    assert _is_legitimate_serialization_file(str(empty_file)) is False
-    assert _is_legitimate_serialization_file(str(text_file)) is False
-    assert _is_legitimate_serialization_file(str(tmp_path / "missing.joblib")) is False
+
+def test_legitimate_serialization_file_rejects_empty_text_and_missing_paths(tmp_path: Path) -> None:
+    path = tmp_path / "invalid.joblib"
+    assert not _is_legitimate_serialization_file(str(path))
+    path.touch()
+    assert not _is_legitimate_serialization_file(str(path))
+    path.write_text("not a pickle")
+    assert not _is_legitimate_serialization_file(str(path))
+
+
+def test_padded_wrapper_global_is_not_a_serialized_array(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "padded.joblib"
+    path.write_bytes(b"\x80\x04cjoblib.numpy_pickle\nNumpyArrayWrapper\nq\x00." + bytes(4096))
+    trust_joblib_array_references(monkeypatch)
+    assert not _is_legitimate_serialization_file(str(path))
