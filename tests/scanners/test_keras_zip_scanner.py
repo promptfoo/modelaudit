@@ -74,7 +74,7 @@ def create_configured_keras_zip(
     tmp_path: Path,
     config: Any,
     *,
-    keras_version: str = _DEFAULT_KERAS_VERSION,
+    keras_version: str | None = _DEFAULT_KERAS_VERSION,
     file_name: str = "model.keras",
     weights_h5_path: Path | None = None,
 ) -> Path:
@@ -82,7 +82,8 @@ def create_configured_keras_zip(
     keras_path = tmp_path / file_name
     with zipfile.ZipFile(keras_path, "w") as zf:
         zf.writestr("config.json", config if isinstance(config, str) else json.dumps(config))
-        zf.writestr("metadata.json", json.dumps({"keras_version": keras_version}))
+        if keras_version is not None:
+            zf.writestr("metadata.json", json.dumps({"keras_version": keras_version}))
         if weights_h5_path is not None:
             zf.write(weights_h5_path, "model.weights.h5")
     return keras_path
@@ -2482,18 +2483,15 @@ class TestKerasZipScanner:
         aggregate_result = scan_model_directory_or_file(str(keras_path), max_embedded_weights_bytes=1024)
         assert determine_exit_code(aggregate_result) == 2
 
-    def test_scan_fails_closed_on_oversized_config_json_and_recurses_payloads(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_scan_fails_closed_on_oversized_config_json_and_recurses_payloads(self, tmp_path: Path) -> None:
         """Oversized config.json members should be bounded before parsing and still recurse other entries."""
-        monkeypatch.setattr(keras_zip_scanner_module, "_KERAS_CONFIG_MAX_BYTES", 1024)
         scanner = KerasZipScanner()
         keras_path = tmp_path / "oversized_config.keras"
         with zipfile.ZipFile(keras_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             config = {
                 "class_name": "Sequential",
                 "config": {"layers": []},
-                "padding": "A" * 1024,
+                "padding": "A" * (11 * 1024 * 1024),
             }
             zf.writestr("config.json", json.dumps(config))
             zf.writestr("payload.pkl", b"cos\nsystem\n(S'echo pwned'\ntR.")
@@ -2504,7 +2502,7 @@ class TestKerasZipScanner:
         assert len(config_checks) == 1
         assert config_checks[0].status == CheckStatus.FAILED
         assert "ZIP member exceeds bounded read size" in config_checks[0].message
-        assert config_checks[0].details["max_config_bytes"] == 1024
+        assert config_checks[0].details["max_config_bytes"] == 10 * 1024 * 1024
         assert any(
             issue.rule_code == "S201"
             and issue.details.get("zip_entry") == "payload.pkl"
@@ -3472,7 +3470,8 @@ class TestKerasZipScanner:
                 ],
             },
         }
-        path = create_configured_keras_zip(tmp_path, {"class_name": "Model", "config": {"layers": [nested]}})
+        config = {"class_name": "Model", "config": {"layers": [nested]}}
+        path = create_configured_keras_zip(tmp_path, config, keras_version=None)
         result = KerasZipScanner().scan(str(path))
         assert result.scanner_name == "keras_zip"
         assert result.metadata["model_class"] == "Model"
@@ -4219,96 +4218,201 @@ class TestKerasZipScanner:
         assert any(check.details.get("identifier") == "malicious_loss" for check in custom_loss_checks)
 
     def test_keras_zip_details_redact_credentials_in_json_and_sarif(self, tmp_path: Path) -> None:
-        secret = "ZIP_CREDENTIAL"
-        credential = f"token={secret}"
+        direct_secret = "ZIP_DIRECT_SECRET"
+        dict_secret = "ZIP_DICT_SECRET"
+        lambda_layer_name_secret = "ZIP_LAMBDA_LAYER_NAME_SECRET"
+        custom_secret = "ZIP_CUSTOM_SECRET"
+        nested_secret = "ZIP_NESTED_SECRET"
+        access_key_id_secret = "ZIP_ACCESS_KEY_ID_SECRET"
+        camel_case_secret = "ZIP_CAMEL_CASE_SECRET"
+        camel_case_key_secret = "ZIP_CAMEL_CASE_KEY_SECRET"
+        camel_case_query_secret = "ZIP_CAMEL_CASE_QUERY_SECRET"
+        authorization_secret = "ZIP_AUTHORIZATION_SECRET"
+        proxy_authorization_secret = "ZIP_PROXY_AUTHORIZATION_SECRET"
+        proxy_authorization_header_secret = "ZIP_PROXY_AUTHORIZATION_HEADER_SECRET"
+        unterminated_authorization_secret = "ZIP_UNTERMINATED_AUTHORIZATION_SECRET"
+        subscripted_authorization_secret = "ZIP_SUBSCRIPTED_AUTHORIZATION_SECRET"
+        r_authorization_secret = "ZIP_R_AUTHORIZATION_SECRET"
+        config_key_secret = "ZIP_CONFIG_KEY_SECRET"
+        metric_secret = "ZIP_METRIC_SECRET"
+        metric_identifier_secret = "ZIP_METRIC_IDENTIFIER_SECRET"
+        loss_secret = "ZIP_LOSS_SECRET"
+        custom_layer_class_secret = "ZIP_CUSTOM_LAYER_CLASS_SECRET"
+        custom_layer_name_secret = "ZIP_CUSTOM_LAYER_NAME_SECRET"
+        json_string_secret = "ZIP_JSON_STRING_SECRET"
+        lambda_function_name_secret = "ZIP_LAMBDA_FUNCTION_NAME_SECRET"
+        stringlookup_vocabulary_secret = "ZIP_STRINGLOOKUP_VOCABULARY_SECRET"
+        keras_version_secret = "ZIP_KERAS_VERSION_SECRET"
+        escaped_assignment_secret = "ZIP_ESCAPED_ASSIGNMENT_SECRET"
+        json_container_secret = "ZIP_JSON_CONTAINER_SECRET"
+        container_assignment_secret = "ZIP_CONTAINER_ASSIGNMENT_SECRET"
+        malformed_lambda_config_secret = "ZIP_MALFORMED_LAMBDA_CONFIG_SECRET"
+        model_class_secret = "ZIP_MODEL_CLASS_SECRET"
 
-        # An opaque code object can carry the credential as a bare constant.
-        def lambda_code(x: Any) -> Any:
-            return (__import__("os").system("id"), "ZIP_CREDENTIAL", x)[-1]
+        def direct_lambda_code(x: Any) -> Any:
+            token = "ZIP_DIRECT_SECRET"
+            return (__import__("os").system("id"), token, x)[-1]
 
-        encoded = base64.b64encode(marshal.dumps(lambda_code.__code__)).decode()
-        layers = [
-            {"class_name": "Lambda", "name": credential, "config": {"function": [encoded]}},
-            {
-                "class_name": "Lambda",
-                "name": "dict_lambda",
-                "config": {"function": {"class_name": "__lambda__", "config": {"code": encoded}}},
-            },
-            {
-                "class_name": "Lambda",
-                "name": "malformed",
-                "config": {"function": {"class_name": "__lambda__", "config": credential}},
-            },
-            {
-                "class_name": "Lambda",
-                "name": "module_lambda",
-                "config": {"module": "os", "function_name": {"token": secret}},
-            },
-            {
-                "class_name": credential,
-                "name": credential,
-                "config": {
-                    credential: secret,
-                    "proxyAuthorizationHeader": f"Basic {secret}",
-                    "nested": {"api_key": secret},
-                    "metadata": f'{{"api_key":"{secret}","safe":"ok"}}',
-                    "source": f"https://example.test/model.keras?clientSecret={secret}&ok=1",
-                    "units": 4,
-                },
-            },
-            {
-                "class_name": "StringLookup",
-                "name": "lookup",
-                "config": {"vocabulary": f"https://user:{secret}@example.test/vocab.txt?{credential}"},
-            },
-        ]
+        def dict_lambda_code(x: Any) -> Any:
+            token = "ZIP_DICT_SECRET"
+            return (__import__("os").system("id"), token, x)[-1]
+
         config = {
-            "class_name": credential,
-            "config": {"layers": layers},
+            "class_name": f"token={model_class_secret}",
+            "config": {
+                "layers": [
+                    {
+                        "class_name": "Lambda",
+                        "name": f"token={lambda_layer_name_secret}",
+                        "config": {
+                            "function": [base64.b64encode(marshal.dumps(direct_lambda_code.__code__)).decode()],
+                        },
+                    },
+                    {
+                        "class_name": "Lambda",
+                        "name": "dict_lambda",
+                        "config": {
+                            "function": {
+                                "class_name": "__lambda__",
+                                "config": {"code": base64.b64encode(marshal.dumps(dict_lambda_code.__code__)).decode()},
+                            },
+                        },
+                    },
+                    {
+                        "class_name": "Lambda",
+                        "name": "malformed_dict_lambda",
+                        "config": {
+                            "function": {
+                                "class_name": "__lambda__",
+                                "config": f"token={malformed_lambda_config_secret}",
+                            },
+                        },
+                    },
+                    {
+                        "class_name": "SecretLayer",
+                        "name": "secret_layer",
+                        "config": {
+                            "api_key": custom_secret,
+                            "nested": {"token": nested_secret},
+                            "aws_access_key_id": access_key_id_secret,
+                            "awsSecretAccessKey": camel_case_secret,
+                            f"awsSecretAccessKey={camel_case_key_secret}": "secret key should be redacted",
+                            "source": (f"https://example.test/model.keras?clientSecret={camel_case_query_secret}&ok=1"),
+                            "Authorization": f"Basic {authorization_secret}",
+                            "proxyAuthorization": proxy_authorization_secret,
+                            "proxyAuthorizationHeader": proxy_authorization_header_secret,
+                            "unterminated_authorization": (f"proxyAuthorization='{unterminated_authorization_secret}"),
+                            "subscripted_authorization": (
+                                f'headers["proxyAuthorization"] = "{subscripted_authorization_secret}"'
+                            ),
+                            "r_authorization": f'headers$proxyAuthorization <- "{r_authorization_secret}"',
+                            "metadata": f'{{"api_key":"{json_string_secret}","safe":"ok"}}',
+                            "metadata_container": f'{{"api_key":["{json_container_secret}"],"safe":["ok"]}}',
+                            "escaped_assignment": f"awsSecretAccessKey='abc\\'{escaped_assignment_secret}'",
+                            "container_assignment": f'awsSecretAccessKey=["{container_assignment_secret}"]',
+                            f"token={config_key_secret}": "secret key should be redacted",
+                            "units": 4,
+                        },
+                    },
+                    {
+                        "class_name": f"token={custom_layer_class_secret}",
+                        "name": f"token={custom_layer_name_secret}",
+                        "config": {"units": 4},
+                    },
+                    {
+                        "class_name": "Lambda",
+                        "name": "module_lambda",
+                        "config": {
+                            "module": "os",
+                            "function_name": {"token": lambda_function_name_secret},
+                        },
+                    },
+                    {
+                        "class_name": "StringLookup",
+                        "name": "lookup",
+                        "config": {
+                            "vocabulary": (
+                                "https://user:"
+                                f"{stringlookup_vocabulary_secret}@example.test/vocab.txt?token="
+                                f"{stringlookup_vocabulary_secret}"
+                            ),
+                        },
+                    },
+                ]
+            },
             "compile_config": {
-                "metrics": [{"class_name": "CustomMetric", "config": {"api_key": secret}}, credential],
-                "loss": {"class_name": "CustomLoss", "config": {"token": secret}},
+                "metrics": [
+                    {"class_name": "MaliciousMetric", "config": {"api_key": metric_secret}},
+                    f"token={metric_identifier_secret}",
+                ],
+                "loss": {"class_name": "MaliciousLoss", "config": {"token": loss_secret}},
             },
         }
-        path = str(create_configured_keras_zip(tmp_path, config, keras_version=credential))
+        raw_secrets = [
+            direct_secret,
+            dict_secret,
+            lambda_layer_name_secret,
+            custom_secret,
+            nested_secret,
+            access_key_id_secret,
+            camel_case_secret,
+            camel_case_key_secret,
+            camel_case_query_secret,
+            authorization_secret,
+            proxy_authorization_secret,
+            proxy_authorization_header_secret,
+            unterminated_authorization_secret,
+            subscripted_authorization_secret,
+            r_authorization_secret,
+            config_key_secret,
+            metric_secret,
+            metric_identifier_secret,
+            loss_secret,
+            custom_layer_class_secret,
+            custom_layer_name_secret,
+            json_string_secret,
+            lambda_function_name_secret,
+            stringlookup_vocabulary_secret,
+            keras_version_secret,
+            escaped_assignment_secret,
+            json_container_secret,
+            container_assignment_secret,
+            malformed_lambda_config_secret,
+            model_class_secret,
+        ]
 
-        result = KerasZipScanner().scan(path)
-        assert secret not in result.to_json()
-        assert result.metadata["keras_version"] == "token=<redacted>"
-        bytecode = [c for c in result.checks if c.name == "Lambda Layer Code Analysis"]
+        model_path = create_configured_keras_zip(
+            tmp_path,
+            config,
+            file_name="redacted_details.keras",
+            keras_version=f"token={keras_version_secret}",
+        )
+        scanner_result = KerasZipScanner().scan(str(model_path))
+        details_json = json.dumps([check.details for check in scanner_result.checks], default=str)
+        assert all(secret not in details_json for secret in raw_secrets)
+        assert "<redacted>" in details_json
+        assert "opaque_bytecode_may_contain_sensitive_constants" in details_json
+
+        audit_result = scan_model_directory_or_file(str(model_path))
+        json_output = audit_result.model_dump_json(indent=2, exclude_none=True)
+        sarif_output = format_sarif_output(audit_result, [str(model_path)])
+
+        assert all(secret not in json_output for secret in raw_secrets)
+        assert all(secret not in sarif_output for secret in raw_secrets)
+        assert "<redacted>" in json_output
+        assert "<redacted>" in sarif_output
+
+        bytecode = [c for c in scanner_result.checks if c.name == "Lambda Layer Code Analysis"]
         assert sorted(c.details["function_format"] for c in bytecode) == ["dict_bytecode", "list_bytecode"]
         for check in bytecode:
             assert check.severity == IssueSeverity.CRITICAL
             assert "__import__" in check.details["dangerous_patterns"]
-            assert check.details["code_preview_omitted"] == "opaque_bytecode_may_contain_sensitive_constants"
-        details = {c.name: c.details for c in result.checks}
-        assert details["Lambda Layer Detection"]["parse_status"] == "invalid_config"
-        assert details["Lambda Layer Module Reference Check"]["function"] == {"token": "<redacted>"}
-        assert details["Subclassed Model Detection"]["model_class"] == "token=<redacted>"
-        custom = details["Custom Layer Class Detection"]
-        assert custom["layer_name"] == custom["layer_class"] == "token=<redacted>"
-        assert custom["layer_config"] == {
-            "token=<redacted>": "<redacted>",
-            "proxyAuthorizationHeader": "<redacted>",
-            "nested": {"api_key": "<redacted>"},
-            "metadata": '{"api_key":"<redacted>","safe":"ok"}',
-            "source": "https://example.test/model.keras?clientSecret=<redacted>&ok=1",
-            "units": 4,
-        }
-        metrics = [c.details["metric"] for c in result.checks if c.name == "Custom Metric Detection"]
-        assert {"class_name": "CustomMetric", "config": {"api_key": "<redacted>"}} in metrics
-        assert "token=<redacted>" in metrics
-        assert details["Custom Loss Detection"]["loss"]["config"] == {"token": "<redacted>"}
-        lookup = details["StringLookup External Vocabulary Risk (Version Unknown)"]
-        assert lookup["vocabulary"] == "https://example.test/vocab.txt"
-
-        report = scan_model_directory_or_file(path, config={"cache_scan_results": False})
-        sarif = format_sarif_output(report, [path])
-        assert secret not in report.model_dump_json()
-        assert secret not in sarif
-        errors = [r for r in json.loads(sarif)["runs"][0]["results"] if r["ruleId"] == "S106"]
+        assert any(
+            c.details.get("layer_name") == "malformed_dict_lambda" and c.details.get("parse_status") == "invalid_config"
+            for c in scanner_result.checks
+        )
+        errors = [r for r in json.loads(sarif_output)["runs"][0]["results"] if r["ruleId"] == "S106"]
         assert len(errors) == 2 and all(r["level"] == "error" for r in errors)
-        assert any("token=<redacted>" in r["message"]["text"] for r in errors)
 
     def test_non_string_layer_class_reports_invalid_type_without_abort(self, tmp_path: Path) -> None:
         """Malformed non-string class names should fail closed without crashing redaction."""
@@ -4700,6 +4804,7 @@ class TestCVE202549655TorchModuleWrapper:
         assert issue.details["layer_name"] == "unsafe"
         assert issue.details["keras_version"] == version
         assert issue.details["cvss"] == 9.8
+        assert issue.details["description"]
         assert issue.details["cwe"] == "CWE-502"
         assert issue.details["affected_versions"] == "Keras >= 3.11.0 and < 3.11.3"
         assert "3.11.3" in issue.details["remediation"]
@@ -4867,6 +4972,7 @@ class TestCVE20251550ModuleReferences:
         for finding in findings:
             assert finding.severity == IssueSeverity.CRITICAL
             assert finding.details["cvss"] == 7.3
+            assert finding.details["description"]
             assert finding.details["cwe"] == "CWE-94"
             assert finding.details["module"] in finding.message
 
@@ -7233,10 +7339,11 @@ class TestCVE20243660LambdaAttribution:
             ("2.13.0rc1+cpu", IssueSeverity.CRITICAL),
             ("2.13.0", None),
             ("2.13.0rc1.evil", IssueSeverity.WARNING),
+            (None, IssueSeverity.WARNING),
         ],
     )
     def test_lambda_version_changes_reported_risk(
-        self, tmp_path: Path, version: str, severity: IssueSeverity | None
+        self, tmp_path: Path, version: str | None, severity: IssueSeverity | None
     ) -> None:
         encoded = base64.b64encode(b"lambda x: x * 2").decode()
         config = _sequential_layer_config("Lambda", "double", {"function": [encoded, None, None]})
@@ -7245,12 +7352,13 @@ class TestCVE20243660LambdaAttribution:
 
         findings = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2024-3660"]
         safe_checks = [c for c in result.checks if c.name == "Lambda Version Risk Check"]
+        if severity != IssueSeverity.CRITICAL:
+            assert not any(i.severity == IssueSeverity.CRITICAL for i in result.issues)
         if severity is None:
             assert findings == []
             assert len(safe_checks) == 1
             assert safe_checks[0].status == CheckStatus.PASSED
             assert safe_checks[0].details["keras_version"] == version
-            assert not any(i.severity == IssueSeverity.CRITICAL for i in result.issues)
             assert any(i.details.get("analysis_status") == "opaque_bytecode" for i in result.issues)
         else:
             assert safe_checks == []

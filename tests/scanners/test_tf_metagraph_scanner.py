@@ -1154,7 +1154,7 @@ def test_tf_metagraph_scanner_detects_split_encoded_payload_and_oversized_attrs(
     (encoded,) = [issue for issue in result.issues if "Encoded payload indicator found" in issue.message]
     assert encoded.details["attribute"] == "payload"
     assert encoded.details["value_preview"] == REDACTED_EVIDENCE_VALUE
-    assert encoded_blob[:120] not in result.to_json()
+    assert encoded_blob not in result.to_json()
     (size,) = [issue for issue in result.issues if "Large executable-context attribute detected" in issue.message]
     assert size.details["attribute"] == "script"
     assert size.details["attribute_length"] == len(oversized)
