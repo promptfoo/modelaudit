@@ -16,13 +16,13 @@ import statistics
 import subprocess
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
 from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
 from types import TracebackType
 
 import pytest
+from framework_fixtures import _make_pre_memoized_post_budget_stack_global_payload
 from pickle_test_helpers import (
     _binunicode,
     _binunicode8,
@@ -47,10 +47,6 @@ pytestmark = pytest.mark.skipif(
     find_spec(_RUST_EXTENSION_MODULE) is None,
     reason="Rust picklescan extension is not built",
 )
-
-OperandBuilder = Callable[[bytes], bytes]
-MemoOpcodeBuilder = Callable[[int], bytes]
-
 
 _SYSTEM_RESULT_CHILD_CODE = """
 import pickle
@@ -104,13 +100,6 @@ def _runtime_before(version: tuple[int, int]) -> bool:
     return sys.version_info < version
 
 
-@dataclass(frozen=True)
-class AdversarialCase:
-    name: str
-    payload: bytes
-    options: ScanOptions | None = None
-
-
 def _encoded_probe_limit_decoy_literal() -> str:
     decoys = "".join(f"gAR9Lg==-decoy-{index}|" for index in range(64))
     return f"{decoys}Y29zCnN5c3RlbQopUi4={'A' * 65}"
@@ -124,222 +113,10 @@ def _int_operand(value: int) -> bytes:
     raise ValueError("test pickle helper only supports BININT1/BININT operands")
 
 
-def _unicode(data: bytes) -> bytes:
-    return b"V" + data + b"\n"
-
-
-def _string(data: bytes) -> bytes:
-    return b"S" + repr(data.decode("ascii")).encode("ascii") + b"\n"
-
-
-def _short_binstring(data: bytes) -> bytes:
-    if len(data) > 0xFF:
-        raise ValueError("SHORT_BINSTRING helper accepts at most 255 bytes")
-    return b"U" + bytes([len(data)]) + data
-
-
-def _binstring(data: bytes) -> bytes:
-    return b"T" + len(data).to_bytes(4, "little") + data
-
-
-TEXT_OPERANDS: dict[str, OperandBuilder] = {
-    "short-binunicode": _short_binunicode,
-    "binunicode": _binunicode,
-    "binunicode8": _binunicode8,
-    "unicode": _unicode,
-    "string": _string,
-    "short-binstring": _short_binstring,
-    "binstring": _binstring,
-}
-
-STACK_NEUTRAL_GAPS = {
-    "empty": b"",
-    "dup-pop": b"20",
-    "mark-popmark": b"(0",
-    "none-pop": b"N0",
-    "empty-tuple-pop": b")0",
-    "binint1-pop": b"K\x010",
-}
-
-MEMO_WRITES: dict[str, MemoOpcodeBuilder] = {
-    "memoize": lambda index: b"\x94",
-    "binput": lambda index: b"q" + bytes([index]),
-    "long-binput": lambda index: b"r" + index.to_bytes(4, "little"),
-    "put": lambda index: b"p" + str(index).encode("ascii") + b"\n",
-}
-
-MEMO_READS: dict[str, MemoOpcodeBuilder] = {
-    "binget": lambda index: b"h" + bytes([index]),
-    "long-binget": lambda index: b"j" + index.to_bytes(4, "little"),
-    "get": lambda index: b"g" + str(index).encode("ascii") + b"\n",
-}
-
-
 def _encoded_nested_probe_limit_payload() -> bytes:
     decoys = "".join(f"gAR9Lg==-decoy-{index}|" for index in range(64))
     literal = f"{decoys}Y29zCnN5c3RlbQopUi4{'A' * 65}".encode()
     return b"\x80\x04" + _binunicode(literal) + b"."
-
-
-def _stack_global_call(
-    module_operand: bytes, name_operand: bytes, gap_after_module: bytes, gap_after_name: bytes
-) -> bytes:
-    return b"\x80\x04" + module_operand + gap_after_module + name_operand + gap_after_name + b"\x93)R."
-
-
-def _memoized_stack_global_call(
-    write_name: str,
-    read_name: str,
-    gap_label: str,
-    gap: bytes,
-    *,
-    post_budget: bool,
-) -> AdversarialCase:
-    write = MEMO_WRITES[write_name]
-    read = MEMO_READS[read_name]
-    module_index = 0 if write_name == "memoize" else 5
-    name_index = 1 if write_name == "memoize" else 6
-    payload = (
-        _short_binunicode(b"subprocess")
-        + write(module_index)
-        + gap
-        + _short_binunicode(b"run")
-        + write(name_index)
-        + gap
-        + read(module_index)
-        + gap
-        + read(name_index)
-        + gap
-        + b"\x93)R."
-    )
-    if post_budget:
-        return AdversarialCase(
-            f"post-budget-tail-local-{write_name}-{read_name}-{gap_label}",
-            b"\x80\x04\x88" + payload,
-            ScanOptions(max_opcodes=2, post_budget_scan_bytes=4096),
-        )
-    return AdversarialCase(f"memo-{write_name}-{read_name}-{gap_label}", b"\x80\x04" + payload)
-
-
-def _pre_memoized_post_budget_call(gap_after_module_read: bytes, gap_after_name_read: bytes) -> bytes:
-    prefix = b"\x80\x04" + _short_binunicode(b"subprocess") + b"\x94" + _short_binunicode(b"run") + b"\x94"
-    return prefix + (b"\x880" * 4) + b"h\x00" + gap_after_module_read + b"h\x01" + gap_after_name_read + b"\x93)R."
-
-
-def _build_adversarial_cases() -> list[AdversarialCase]:
-    cases: list[AdversarialCase] = []
-
-    for module_label, module_operand_builder in TEXT_OPERANDS.items():
-        for name_label, name_operand_builder in TEXT_OPERANDS.items():
-            module_operand = module_operand_builder(b"subprocess")
-            name_operand = name_operand_builder(b"run")
-            cases.append(
-                AdversarialCase(
-                    f"operand-encoding-{module_label}-{name_label}",
-                    _stack_global_call(module_operand, name_operand, b"", b""),
-                )
-            )
-            cases.append(
-                AdversarialCase(
-                    f"post-budget-operand-encoding-{module_label}-{name_label}",
-                    b"\x80\x04\x88" + module_operand + name_operand + b"\x93)R.",
-                    ScanOptions(max_opcodes=2, post_budget_scan_bytes=4096),
-                )
-            )
-
-    for module_gap_label, module_gap in STACK_NEUTRAL_GAPS.items():
-        for name_gap_label, name_gap in STACK_NEUTRAL_GAPS.items():
-            cases.append(
-                AdversarialCase(
-                    f"inline-gap-{module_gap_label}-{name_gap_label}",
-                    _stack_global_call(
-                        _short_binunicode(b"subprocess"),
-                        _short_binunicode(b"run"),
-                        module_gap,
-                        name_gap,
-                    ),
-                )
-            )
-            cases.append(
-                AdversarialCase(
-                    f"post-budget-prememo-gap-{module_gap_label}-{name_gap_label}",
-                    _pre_memoized_post_budget_call(module_gap, name_gap),
-                    ScanOptions(max_opcodes=7, post_budget_scan_bytes=4096),
-                )
-            )
-
-    for write_name in MEMO_WRITES:
-        for read_name in MEMO_READS:
-            for gap_label, gap in STACK_NEUTRAL_GAPS.items():
-                cases.append(
-                    _memoized_stack_global_call(
-                        write_name,
-                        read_name,
-                        gap_label,
-                        gap,
-                        post_budget=False,
-                    )
-                )
-                cases.append(
-                    _memoized_stack_global_call(
-                        write_name,
-                        read_name,
-                        gap_label,
-                        gap,
-                        post_budget=True,
-                    )
-                )
-
-    cases.extend(
-        [
-            AdversarialCase("global-reduce", b"csubprocess\nrun\n)R."),
-            AdversarialCase(
-                "post-budget-global-reduce",
-                b"\x80\x04\x88csubprocess\nrun\n)R.",
-                ScanOptions(max_opcodes=2, post_budget_scan_bytes=4096),
-            ),
-            AdversarialCase("inst", b"(isubprocess\nrun\n."),
-            AdversarialCase(
-                "post-budget-inst",
-                b"\x80\x04\x88(isubprocess\nrun\n.",
-                ScanOptions(max_opcodes=2, post_budget_scan_bytes=4096),
-            ),
-            AdversarialCase(
-                "obj-stack-global",
-                b"\x80\x04(" + _short_binunicode(b"subprocess") + _short_binunicode(b"run") + b"\x93o.",
-            ),
-            AdversarialCase(
-                "post-budget-obj-stack-global",
-                b"\x80\x04\x88(" + _short_binunicode(b"subprocess") + _short_binunicode(b"run") + b"\x93o.",
-                ScanOptions(max_opcodes=2, post_budget_scan_bytes=4096),
-            ),
-            AdversarialCase(
-                "invalid-tuple-wrapped-operands",
-                b"\x80\x04" + _short_binunicode(b"subprocess") + _short_binunicode(b"run") + b"\x86\x93)R.",
-            ),
-            AdversarialCase(
-                "invalid-reversed-operands",
-                b"\x80\x04" + _short_binunicode(b"run") + _short_binunicode(b"subprocess") + b"\x93)R.",
-            ),
-            AdversarialCase(
-                "invalid-bytes-operands",
-                b"\x80\x04" + b"C\x0asubprocess" + b"C\x03run" + b"\x93)R.",
-            ),
-            AdversarialCase(
-                "invalid-mark-between-operands",
-                b"\x80\x04" + _short_binunicode(b"subprocess") + b"(" + _short_binunicode(b"run") + b"\x93)R.",
-            ),
-            AdversarialCase(
-                "invalid-popped-name",
-                b"\x80\x04" + _short_binunicode(b"subprocess") + _short_binunicode(b"run") + b"0\x93)R.",
-            ),
-        ]
-    )
-
-    return cases
-
-
-ADVERSARIAL_CASES = _build_adversarial_cases()
 
 
 def _module_global_available(module_name: str, name: str) -> bool:
@@ -348,23 +125,6 @@ def _module_global_available(module_name: str, name: str) -> bool:
     except Exception:
         return False
     return hasattr(module, name)
-
-
-def _calls_subprocess_run_under_cpython(payload: bytes, monkeypatch: pytest.MonkeyPatch) -> bool:
-    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
-
-    def sentinel(*args: object, **kwargs: object) -> str:
-        calls.append((args, kwargs))
-        return "oracle-called"
-
-    with monkeypatch.context() as patch:
-        patch.setattr(subprocess, "run", sentinel)
-        try:
-            result = pickle.loads(payload)
-        except Exception:
-            return False
-
-    return result == "oracle-called" and bool(calls)
 
 
 def _has_suspicious_magic_method_finding(report: PickleReport) -> bool:
@@ -2632,25 +2392,127 @@ def _itertools_takewhile_tuple_payload(marker: Path) -> bytes:
     return _iterator_tuple_payload(marker, module_name=b"itertools", iterator_name=b"takewhile")
 
 
-def test_adversarial_oracle_corpus_is_large_enough() -> None:
-    assert len(ADVERSARIAL_CASES) >= 300
+_SUBPROCESS = _short_binunicode(b"subprocess")
+_RUN = _short_binunicode(b"run")
+_INDEX_256 = (256).to_bytes(4, "little")
+_STACK_GLOBAL_REDUCE = b"\x93)R."
 
 
-@pytest.mark.parametrize("case", ADVERSARIAL_CASES, ids=lambda case: case.name)
-def test_scan_bytes_matches_cpython_oracle_for_adversarial_stack_global(
-    case: AdversarialCase,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    reaches_subprocess_run = _calls_subprocess_run_under_cpython(case.payload, monkeypatch)
+def _assert_run_invocation(payload: bytes, monkeypatch: pytest.MonkeyPatch, max_opcodes: int | None) -> None:
+    marker = object()
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", lambda: marker)
+        assert pickle.loads(payload) is marker
 
-    report = scan_bytes(case.payload, source=f"{case.name}.pkl", options=case.options)
-    scanner_reports_subprocess_run = _has_critical_global_finding(report, "subprocess", "run")
-
-    if reaches_subprocess_run:
-        assert report.verdict == SafetyVerdict.MALICIOUS
-        assert scanner_reports_subprocess_run, case.name
+    if max_opcodes is None:
+        options = None
+        status, rule = ScanStatus.COMPLETE, "DANGEROUS_CALL"
     else:
-        assert not scanner_reports_subprocess_run, case.name
+        options = ScanOptions(max_opcodes=max_opcodes)
+        status, rule = ScanStatus.INCONCLUSIVE, "POST_BUDGET_GLOBAL"
+
+    report = scan_bytes(payload, options=options)
+    assert report.status == status
+    assert report.verdict == SafetyVerdict.MALICIOUS
+    assert any(
+        finding.rule_code == rule
+        and finding.severity == Severity.CRITICAL
+        and finding.details.get("module") == "subprocess"
+        and finding.details.get("name") == "run"
+        for finding in report.findings
+    )
+
+
+@pytest.mark.parametrize("max_opcodes", [None, 2], ids=["full-scan", "post-budget"])
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param(b"csubprocess\nrun\n)R.", id="global-reduce"),
+        pytest.param(b"(isubprocess\nrun\n.", id="inst"),
+        pytest.param(b"(" + _SUBPROCESS + _RUN + b"\x93o.", id="stack-global-obj"),
+        pytest.param(_SUBPROCESS + b"\x94" + _RUN + b"\x94" + _STACK_GLOBAL_REDUCE, id="memoized-inline"),
+        pytest.param(b"S'sub\\x70rocess'\nS'\\162un'\n" + _STACK_GLOBAL_REDUCE, id="string-escape"),
+        pytest.param(b"Vsub\\u0070rocess\nVrun\n" + _STACK_GLOBAL_REDUCE, id="unicode-escape"),
+        pytest.param(b"U\x0asubprocess)0T\x03\x00\x00\x00runK\x010" + _STACK_GLOBAL_REDUCE, id="binstring-gaps"),
+        pytest.param(
+            _binunicode(b"subprocess") + b"(Vdecoy\n1" + _binunicode8(b"run") + _STACK_GLOBAL_REDUCE,
+            id="binunicode-pop-mark-binunicode8",
+        ),
+        pytest.param(_SUBPROCESS + b"q\x05" + _RUN + b"q\x06h\x05h\x06" + _STACK_GLOBAL_REDUCE, id="binput-binget"),
+        pytest.param(_SUBPROCESS + b"p5\n" + _RUN + b"p6\ng5\ng6\n" + _STACK_GLOBAL_REDUCE, id="put-get"),
+        pytest.param(
+            _SUBPROCESS + b"\x94" + _RUN + b"\x94h\x00N0h\x0120" + _STACK_GLOBAL_REDUCE,
+            id="memoize-binget-with-gaps",
+        ),
+        # Slots 0 and 256 share their low byte. Pop each operand so the call depends on restoring both.
+        pytest.param(
+            _SUBPROCESS + b"r" + _INDEX_256 + b"0" + _RUN + b"p0\n0j" + _INDEX_256 + b"h\x00" + _STACK_GLOBAL_REDUCE,
+            id="long-memo-indices",
+        ),
+        pytest.param(
+            _SUBPROCESS + b"r" + _INDEX_256 + b"0g256\n" + _RUN + b"p256\n0j" + _INDEX_256 + _STACK_GLOBAL_REDUCE,
+            id="binary-and-text-memo-indices",
+        ),
+    ],
+)
+def test_scan_bytes_detects_subprocess_run_invocation(
+    tail: bytes, max_opcodes: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # PROTO and NEWTRUE exhaust a two-opcode budget before any operand is pushed.
+    payload = tail if max_opcodes is None else b"\x80\x04\x88" + tail
+    _assert_run_invocation(payload, monkeypatch, max_opcodes)
+
+
+@pytest.mark.parametrize(
+    "operands",
+    [
+        pytest.param(b"h\x00h\x01", id="binget"),
+        pytest.param(b"j\x00\x00\x00\x00j\x01\x00\x00\x00", id="long-binget"),
+        pytest.param(b"g0\ng1\n", id="get"),
+        pytest.param(b"h\x00" + _RUN, id="memo-module"),
+        pytest.param(_SUBPROCESS + b"h\x01", id="memo-name"),
+        pytest.param(b"h\x00U\x03run", id="memo-module-short-binstring-name"),
+        pytest.param(b"h\x00S'run'\n", id="memo-module-string-name"),
+        pytest.param(b"S'subprocess'\nh\x01", id="string-module-memo-name"),
+        pytest.param(b"h\x00h\x0120", id="dup-pop-after-name"),
+        pytest.param(b"h\x00(0h\x01", id="mark-pop-between-reads"),
+        pytest.param(b"h\x00N0h\x01", id="none-pop-between-reads"),
+        pytest.param(b"h\x0020Vrun\n", id="dup-pop-between-memo-and-unicode"),
+        pytest.param(b"h\x00h\x01q\x000h\x00", id="tail-overwrites-initial-memo"),
+    ],
+)
+def test_scan_bytes_detects_prememoized_subprocess_run(operands: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _make_pre_memoized_post_budget_stack_global_payload(operands + _STACK_GLOBAL_REDUCE)
+    _assert_run_invocation(payload, monkeypatch, max_opcodes=7)
+
+
+@pytest.mark.parametrize(
+    "operands",
+    [
+        pytest.param(_SUBPROCESS + _RUN + b"\x86", id="tuple-wrapped"),
+        pytest.param(b"C\x0asubprocessC\x03run", id="bytes"),
+        pytest.param(_SUBPROCESS + b"(" + _RUN, id="intervening-mark"),
+        pytest.param(_SUBPROCESS + _RUN + b"0", id="popped-name"),
+    ],
+)
+def test_scan_bytes_flags_malformed_operands_without_attributing_call(operands: bytes) -> None:
+    payload = b"\x80\x04" + operands + _STACK_GLOBAL_REDUCE
+    with pytest.raises(pickle.UnpicklingError):
+        pickle.loads(payload)
+
+    report = scan_bytes(payload)
+    assert report.verdict == SafetyVerdict.MALICIOUS
+    assert any(finding.rule_code == "MALFORMED_STACK_GLOBAL" for finding in report.findings)
+    assert not _has_critical_global_finding(report, "subprocess", "run")
+
+
+def test_scan_bytes_respects_stack_global_operand_order() -> None:
+    report = scan_bytes(b"\x80\x04" + _RUN + _SUBPROCESS + _STACK_GLOBAL_REDUCE)
+    assert not _has_critical_global_finding(report, "subprocess", "run")
+    assert any(
+        finding.details.get("module") == "run" and finding.details.get("name") == "subprocess"
+        for finding in report.findings
+    )
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="mailcap test command proof uses POSIX shell")

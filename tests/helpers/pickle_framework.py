@@ -11,7 +11,6 @@ __all__ = [
     "SystemCommandPayload",
     "_assert_shadow_framework_unpickle_executes",
     "_binary_magic_tensor_storage_bytes",
-    "_clear_ultralytics_modules",
     "_float_storage_element_count_for_bytes",
     "_force_framework_metadata_unresolved",
     "_frame_first_large_malicious_eval_pickle_payload",
@@ -31,7 +30,6 @@ __all__ = [
     "_shadow_framework_divergence_cases",
     "_shadow_newobj_build_payload",
     "_shadow_slot_state_build_payload",
-    "_static_getattr_protocol0_unicode_payload",
     "_write_cross_module_rebind_target_package",
     "_write_enum_trusted_transformers_package",
     "_write_import_side_effect_transformers_package",
@@ -41,6 +39,7 @@ __all__ = [
     "_write_rebindable_trusted_transformers_package",
     "_write_runtime_mutable_trusted_transformers_package",
     "_write_sitecustomize_trusting_site_packages",
+    "_write_ultralytics_head_source",
     "_yolov5n6_tensor_storage_prefix_bytes",
     "pickle_short_binunicode",
 ]
@@ -112,7 +111,6 @@ class _ShadowBuildPayload(Protocol):
 
 
 _binary_magic_tensor_storage_bytes = cast(Callable[[], bytes], _fixtures._binary_magic_tensor_storage_bytes)
-_clear_ultralytics_modules = cast(Callable[[], None], _fixtures._clear_ultralytics_modules)
 _float_storage_element_count_for_bytes = cast(Callable[[bytes], int], _fixtures._float_storage_element_count_for_bytes)
 _force_framework_metadata_unresolved = cast(
     Callable[[pytest.MonkeyPatch], None], _fixtures._force_framework_metadata_unresolved
@@ -143,8 +141,8 @@ _shadow_framework_divergence_cases = cast(
 _shadow_newobj_build_payload = cast(_ShadowBuildPayload, _fixtures._shadow_newobj_build_payload)
 _shadow_slot_state_build_payload = cast(Callable[[], bytes], _fixtures._shadow_slot_state_build_payload)
 pickle_short_binunicode = cast(Callable[[bytes], bytes], _fixtures._short_binunicode)
-_static_getattr_protocol0_unicode_payload = cast(
-    Callable[[], bytes], _fixtures._static_getattr_protocol0_unicode_payload
+_write_ultralytics_head_source = cast(
+    Callable[[Path, pytest.MonkeyPatch, str], Path], _fixtures._write_ultralytics_head_source
 )
 _yolov5n6_tensor_storage_prefix_bytes = cast(Callable[[], bytes], _fixtures._yolov5n6_tensor_storage_prefix_bytes)
 _replace_source_on_read = cast(
