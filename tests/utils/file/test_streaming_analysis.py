@@ -396,24 +396,6 @@ def test_stream_analyze_file_treats_empty_remote_as_known_and_complete(
     assert result.metadata["bytes_complete"] is True
 
 
-def test_stream_analyze_file_uses_scanner_read_cap_when_file_size_is_unlimited(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    read_sizes = _mock_s3_reads(monkeypatch, size=100, payload=b"abcdef")
-
-    result, analysis_complete = streaming.stream_analyze_file(
-        "s3://bucket/large.joblib",
-        HeaderOnlyScanner(config={"max_file_size": 0, "max_file_read_size": 4}),
-    )
-
-    assert read_sizes == [4]
-    assert analysis_complete is False
-    assert result is not None
-    assert result.bytes_scanned == 4
-    assert result.metadata["max_bytes"] == 4
-    assert result.metadata["bytes_analyzed"] == 4
-
-
 def test_stream_analyze_file_does_not_expand_default_cap_to_large_file_size_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -431,111 +413,38 @@ def test_stream_analyze_file_does_not_expand_default_cap_to_large_file_size_limi
     assert result.metadata["bytes_complete"] is False
 
 
-def test_stream_analyze_file_uses_scanner_config_cap_for_large_remote(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("config", "max_bytes", "limit"),
+    [
+        ({"max_file_size": 0, "max_file_read_size": 4}, None, 4),
+        ({"max_file_size": 4}, None, 4),
+        ({"max_file_size": 8, "streaming_max_bytes": 3}, None, 3),
+        ({"max_file_read_size": 4, "streaming_max_bytes": 8}, None, 4),
+        ({"max_file_read_size": 4, "streaming_max_bytes": 1}, 8, 4),
+        ({"max_file_size": 4, "streaming_max_bytes": "3"}, None, 4),
+        ({"max_file_size": 4, "streaming_max_bytes": True}, None, 4),
+        ({"max_file_size": 4, "streaming_max_bytes": -1}, None, 4),
+        ({"max_file_size": 4, "streaming_max_bytes": 3}, 0, 3),
+        ({"max_file_size": 4, "streaming_max_bytes": 3}, True, 3),
+    ],
+)
+def test_streaming_budget_controls_reads_and_incomplete_coverage(
+    monkeypatch: pytest.MonkeyPatch, config: dict[str, object], max_bytes: int | None, limit: int
 ) -> None:
     read_sizes = _mock_s3_reads(monkeypatch, size=100, payload=b"abcdef")
 
-    result, analysis_complete = streaming.stream_analyze_file(
-        "s3://bucket/large.joblib",
-        HeaderOnlyScanner(config={"max_file_size": 4}),
+    result, complete = streaming.stream_analyze_file(
+        "s3://bucket/large.joblib", HeaderOnlyScanner(config=config), max_bytes=max_bytes
     )
 
-    assert read_sizes == [4]
-    assert analysis_complete is False
+    assert read_sizes == [limit]
+    assert not complete
     assert result is not None
-    assert result.bytes_scanned == 4
-    assert result.metadata["max_bytes"] == 4
-    assert result.metadata["bytes_analyzed"] == 4
+    assert result.bytes_scanned == limit
+    assert result.metadata["max_bytes"] == limit
+    assert result.metadata["bytes_analyzed"] == limit
     assert result.metadata["bytes_complete"] is False
     assert result.metadata["scan_outcome"] == "inconclusive"
-
-
-def test_stream_analyze_file_prefers_streaming_specific_config_cap(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    read_sizes = _mock_s3_reads(monkeypatch, size=100, payload=b"abcdef")
-
-    result, analysis_complete = streaming.stream_analyze_file(
-        "s3://bucket/large.joblib",
-        HeaderOnlyScanner(config={"max_file_size": 8, "streaming_max_bytes": 3}),
-    )
-
-    assert read_sizes == [3]
-    assert analysis_complete is False
-    assert result is not None
-    assert result.bytes_scanned == 3
-    assert result.metadata["max_bytes"] == 3
-
-
-def test_stream_analyze_file_tightens_streaming_specific_cap_with_scanner_limit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    read_sizes = _mock_s3_reads(monkeypatch, size=100, payload=b"abcdef")
-
-    result, analysis_complete = streaming.stream_analyze_file(
-        "s3://bucket/large.joblib",
-        HeaderOnlyScanner(config={"max_file_read_size": 4, "streaming_max_bytes": 8}),
-    )
-
-    assert read_sizes == [4]
-    assert analysis_complete is False
-    assert result is not None
-    assert result.metadata["max_bytes"] == 4
-
-
-def test_stream_analyze_file_tightens_explicit_cap_with_scanner_limit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    read_sizes = _mock_s3_reads(monkeypatch, size=100, payload=b"abcdef")
-
-    result, analysis_complete = streaming.stream_analyze_file(
-        "s3://bucket/large.joblib",
-        HeaderOnlyScanner(config={"max_file_read_size": 4}),
-        max_bytes=8,
-    )
-
-    assert read_sizes == [4]
-    assert analysis_complete is False
-    assert result is not None
-    assert result.metadata["max_bytes"] == 4
-
-
-@pytest.mark.parametrize("invalid_streaming_max", [0, -1, True, "3"])
-def test_stream_analyze_file_ignores_invalid_streaming_specific_cap(
-    monkeypatch: pytest.MonkeyPatch,
-    invalid_streaming_max: object,
-) -> None:
-    read_sizes = _mock_s3_reads(monkeypatch, size=100, payload=b"abcdef")
-
-    result, analysis_complete = streaming.stream_analyze_file(
-        "s3://bucket/large.joblib",
-        HeaderOnlyScanner(config={"max_file_read_size": 4, "streaming_max_bytes": invalid_streaming_max}),
-    )
-
-    assert read_sizes == [4]
-    assert analysis_complete is False
-    assert result is not None
-    assert result.metadata["max_bytes"] == 4
-
-
-@pytest.mark.parametrize("invalid_max_bytes", [0, -1, True])
-def test_stream_analyze_file_ignores_invalid_explicit_cap(
-    monkeypatch: pytest.MonkeyPatch,
-    invalid_max_bytes: int,
-) -> None:
-    read_sizes = _mock_s3_reads(monkeypatch, size=100, payload=b"abcdef")
-
-    result, analysis_complete = streaming.stream_analyze_file(
-        "s3://bucket/large.joblib",
-        HeaderOnlyScanner(config={"max_file_read_size": 4}),
-        max_bytes=invalid_max_bytes,
-    )
-
-    assert read_sizes == [4]
-    assert analysis_complete is False
-    assert result is not None
-    assert result.metadata["max_bytes"] == 4
 
 
 def test_stream_analyze_file_uses_scanner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

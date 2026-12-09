@@ -2837,19 +2837,31 @@ def test_cloud_url_local_basename_logs_parse_fallback_without_url(
 @patch("modelaudit.utils.sources.cloud_storage.analyze_cloud_target", new_callable=AsyncMock)
 @patch("modelaudit.utils.sources.cloud_storage.check_disk_space")
 @patch("fsspec.filesystem")
+@pytest.mark.parametrize("show_progress", [False, True])
 def test_download_from_cloud_retains_source_url_in_disk_space_errors(
-    mock_fs: MagicMock, mock_disk_space: MagicMock, mock_analyze: AsyncMock, tmp_path: Path
+    mock_fs: MagicMock,
+    mock_disk_space: MagicMock,
+    mock_analyze: AsyncMock,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    show_progress: bool,
 ) -> None:
     fs = make_fs_mock(mock_fs)
-    fs.info.return_value = {"type": "file", "size": 1024}
-    mock_analyze.return_value = _file_metadata("model.bin", 1024, "1.0 KB", estimated_time="1 second")
+    fs.info.return_value = {"type": "file", "size": 100_000_001}
+    mock_analyze.return_value = _file_metadata("model.bin", 100_000_001, "95.4 MB", estimated_time="10 seconds")
     mock_disk_space.return_value = (False, "not enough space")
 
     url = "s3://bucket/model.bin?X-Amz-Signature=secret"
 
     with pytest.raises(Exception) as excinfo:
-        download_from_cloud(url, cache_dir=tmp_path, use_cache=False, show_progress=False)
+        download_from_cloud(url, cache_dir=tmp_path, use_cache=False, show_progress=show_progress)
 
+    output = capsys.readouterr().out
+    if show_progress:
+        assert "95.4 MB" in output and "10 seconds" in output
+        assert "secret" not in output
+    else:
+        assert output == ""
     assert url in str(excinfo.value)
     assert "not enough space" in str(excinfo.value)
     fs.get.assert_not_called()
@@ -3078,14 +3090,6 @@ def test_download_from_cloud_analysis_failure(mock_analyze, mock_fs):
 
 class TestCloudObjectSize:
     """Test cloud object size retrieval."""
-
-    def test_get_cloud_object_size_single_file(self) -> None:
-        """Test getting size of a single file."""
-        fs = MagicMock()
-        fs.info.return_value = {"size": 1024 * 1024}  # 1 MB
-
-        size = get_cloud_object_size(fs, "s3://bucket/file.bin")
-        assert size == 1024 * 1024
 
     def test_get_cloud_object_size_joins_real_fsspec_walk_basenames(self) -> None:
         fs = MemoryFileSystem()
@@ -3387,88 +3391,30 @@ class TestCloudObjectSize:
             get_cloud_object_size(fs, "s3://bucket/file.bin", strict=True)
 
 
-class TestDiskSpaceCheckingForCloud:
-    """Test disk space checking for cloud downloads."""
+@_cloud_download_patches()
+def test_cloud_disk_preflight_uses_current_object_size_and_cleans_up_on_failure(
+    filesystem: MagicMock, analyze: AsyncMock, tmp_path: Path
+) -> None:
+    url = "s3://bucket/model.bin"
+    analyze.return_value = _file_metadata("model.bin", 3, "3 B")
+    fs = make_fs_mock(filesystem)
+    # The object grew after listing. Some providers return only its size.
+    fs.info.return_value = {"size": 10}
+    fs.get.side_effect = lambda _source, destination: Path(destination).write_bytes(b"model-data")
 
-    @patch("modelaudit.utils.sources.cloud_storage.get_cloud_object_size")
-    @patch("modelaudit.utils.sources.cloud_storage.check_disk_space")
-    @_cloud_download_patches()
-    def test_download_insufficient_disk_space(
-        self,
-        mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
-        mock_check_disk_space: MagicMock,
-        mock_get_size: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """Test download fails when disk space is insufficient."""
-        fs = make_fs_mock(mock_fs_class)
+    with patch("modelaudit.utils.helpers.disk_space.get_free_space_bytes", return_value=11) as free_space:
+        with pytest.raises(Exception, match="Insufficient disk space"):
+            download_from_cloud(url, use_cache=False)
 
-        # Mock analyze_cloud_target to return file metadata
-        mock_analyze.return_value = _file_metadata(
-            "large-model.bin", 10 * 1024 * 1024 * 1024, "10.0 GB", estimated_time="5 minutes"
-        )
-
-        # Mock object size
-        mock_get_size.return_value = 10 * 1024 * 1024 * 1024  # 10 GB
-
-        # Mock disk space check to fail
-        mock_check_disk_space.return_value = (False, "Insufficient disk space. Required: 12.0 GB, Available: 5.0 GB")
-
-        # Test download failure
-        temp_download_dir = tmp_path / "modelaudit_test_cloud_disk_space"
-        with (
-            patch("modelaudit.utils.sources.cloud_storage.tempfile.mkdtemp", return_value=str(temp_download_dir)),
-            pytest.raises(Exception, match=r"Cannot download from.*Insufficient disk space"),
-        ):
-            download_from_cloud("s3://bucket/large-model.bin", use_cache=False)
-
-        # Verify download was not attempted
         fs.get.assert_not_called()
-        assert not temp_download_dir.exists()
+        assert not free_space.call_args.args[0].exists()
 
-        # Verify the disk space check was actually called
-        mock_check_disk_space.assert_called_once()
-
-        # Verify object size check was called
-        mock_get_size.assert_called_once()
-
-    @patch("modelaudit.utils.sources.cloud_storage.get_cloud_object_size")
-    @patch("modelaudit.utils.sources.cloud_storage.check_disk_space")
-    @patch("modelaudit.utils.sources.cloud_storage.analyze_cloud_target", new_callable=AsyncMock)
-    @patch("fsspec.filesystem")
-    def test_download_with_disk_space_check(
-        self, mock_fs_class, mock_analyze, mock_check_disk_space, mock_get_size, tmp_path
-    ):
-        """Test successful download with disk space check."""
-        fs_meta = make_fs_mock()
-        fs_meta.info.return_value = {"type": "file", "size": 1024 * 1024 * 1024}
-
-        fs = make_fs_mock()
-        fs.info.return_value = {"type": "file", "size": 1024 * 1024 * 1024}
-
-        mock_fs_class.side_effect = [fs_meta, fs]
-
-        # Mock analyze_cloud_target to return file metadata
-        mock_analyze.return_value = _file_metadata("model.bin", 1024 * 1024 * 1024, "1.0 GB", estimated_time="1 minute")
-
-        # Mock object size
-        mock_get_size.return_value = 1024 * 1024 * 1024  # 1 GB
-
-        # Mock disk space check to pass
-        mock_check_disk_space.return_value = (True, "Sufficient disk space available (10.0 GB)")
-
-        # Test download
-        result = download_from_cloud("s3://bucket/model.bin", cache_dir=tmp_path)
-
-        # Verify disk space was checked
-        mock_check_disk_space.assert_called_once()
-
-        # Verify download proceeded - with context managers, fs.get is called but then fs is closed
-        # Just verify the result is correct since the mock behavior changes with context managers
-        assert isinstance(result, Path)
-        assert result.name == "model.bin"
-        assert str(tmp_path) in str(result)  # Should be within the cache dir
+        free_space.return_value = 12
+        acquired = Path(download_from_cloud(url, cache_dir=tmp_path))
+        assert acquired.is_relative_to(tmp_path)
+        assert free_space.call_args.args == (acquired.parent,)
+        assert acquired.name == "model.bin"
+        assert acquired.read_bytes() == b"model-data"
 
 
 class TestCloudPathSecurity:
