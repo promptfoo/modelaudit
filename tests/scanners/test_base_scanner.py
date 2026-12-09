@@ -1,16 +1,18 @@
-import hashlib
 import logging
 import os
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import ClassVar
+from unittest.mock import patch
 
 import pytest
 
 from modelaudit.analysis.unified_context import UnifiedMLContext
+from modelaudit.detectors.network_comm import NetworkCommDetector
 from modelaudit.scanner_results import mark_inconclusive_scan_result
 from modelaudit.scanners.base import (
-    DEFAULT_READ_CHUNK_SIZE,
+    FORMAT_VALIDATION_CONFIG_KEY,
     INCONCLUSIVE_SCAN_OUTCOME,
     BaseScanner,
     CheckStatus,
@@ -20,55 +22,13 @@ from modelaudit.scanners.base import (
     make_trusted_source_provenance,
 )
 
-if TYPE_CHECKING:
-    from modelaudit.detectors.network_comm import NetworkCommDetector
 
-
-def raise_controlled_failure(
-    self: "NetworkCommDetector",
-    data: bytes,
-    context: str = "",
-    *,
-    onnx_metadata_context: bool = False,
-) -> list[dict[str, Any]]:
-    raise RuntimeError("controlled network detector failure")
-
-
-class MockScanner(BaseScanner):
-    """Mock scanner implementation for testing the BaseScanner class."""
-
+class PreflightScanner(BaseScanner):
     name = "test_scanner"
-    description = "Test scanner for unit tests"
     supported_extensions: ClassVar[list[str]] = [".test", ".tst"]
 
     def scan(self, path: str) -> ScanResult:
-        result = self._create_result()
-
-        # Check if path is valid
-        path_check = self._check_path(path)
-        if path_check:
-            return path_check
-
-        # Add a test issue
-        result._add_issue(
-            "Test issue",
-            severity=IssueSeverity.INFO,
-            location=path,
-            details={"test": True},
-        )
-
-        # Set bytes scanned
-        result.bytes_scanned = self.get_file_size(path)
-
-        # Finish the scan
-        result.finish(success=True)
-        return result
-
-
-class TinyReadLimitScanner(MockScanner):
-    """Mock scanner with a tiny default read cap for size-limit regression tests."""
-
-    default_max_file_read_size: ClassVar[int] = 8
+        return self._create_scan_result_after_preflight(path)
 
 
 def _create_hf_cache_model_path(tmp_path: Path, model_id: str, *, cache_root: Path | None = None) -> Path:
@@ -81,10 +41,10 @@ def _create_hf_cache_model_path(tmp_path: Path, model_id: str, *, cache_root: Pa
     return model_path
 
 
-def _make_whitelisted_scanner(file_path: Path) -> MockScanner:
+def _make_whitelisted_scanner(file_path: Path) -> PreflightScanner:
     from modelaudit.whitelists import POPULAR_MODELS
 
-    scanner = MockScanner()
+    scanner = PreflightScanner()
     scanner.context = UnifiedMLContext(
         file_path=file_path,
         file_size=100,
@@ -95,7 +55,7 @@ def _make_whitelisted_scanner(file_path: Path) -> MockScanner:
     return scanner
 
 
-def _assert_warning_not_downgraded(scanner: MockScanner) -> None:
+def _assert_warning_not_downgraded(scanner: PreflightScanner) -> None:
     result = scanner._create_result()
     result._add_issue("Test warning", severity=IssueSeverity.WARNING)
 
@@ -104,53 +64,18 @@ def _assert_warning_not_downgraded(scanner: MockScanner) -> None:
     assert result.issues[0].details.get("whitelist_downgrade") is None
 
 
-def test_base_scanner_can_handle():
-    """Test the can_handle method of BaseScanner."""
-    scanner = MockScanner()
-
-    assert scanner.can_handle("file.test") is True
-    assert scanner.can_handle("file.tst") is True
-    assert scanner.can_handle("file.txt") is False
-    assert scanner.can_handle("file") is False
+def test_default_routing_uses_the_final_extension_case_insensitively() -> None:
+    assert PreflightScanner.can_handle("model.TEST")
+    assert PreflightScanner.can_handle("model.tst")
+    assert not PreflightScanner.can_handle("model.test.txt")
+    assert not PreflightScanner.can_handle("model")
 
 
-def test_base_scanner_init():
-    """Test BaseScanner initialization."""
-    # Test with default config
-    scanner = MockScanner()
-    assert scanner.config == {}
-
-    # Test with custom config
-    custom_config = {"option1": "value1", "option2": 123}
-    scanner = MockScanner(config=custom_config)
-    assert scanner.config == custom_config
-
-
-def test_base_scanner_create_result():
-    """Test the _create_result method."""
-    scanner = MockScanner()
+def test_collect_network_communication_findings_preserves_positional_result() -> None:
+    scanner = PreflightScanner()
     result = scanner._create_result()
-
-    assert isinstance(result, ScanResult)
-    assert result.scanner_name == "test_scanner"
-    assert result.issues == []
-    assert result.bytes_scanned == 0
-    assert result.success is True
-
-
-def test_collect_network_communication_findings_preserves_positional_result(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The public positional result argument must not be rebound to newer options."""
-    from modelaudit.detectors.network_comm import NetworkCommDetector
-
-    monkeypatch.setattr(NetworkCommDetector, "scan", raise_controlled_failure)
-    scanner = MockScanner()
-    result = scanner._create_result()
-
-    findings = scanner.collect_network_communication_findings(b"payload", "model.test", True, False, result)
-
-    assert findings == []
+    with patch.object(NetworkCommDetector, "scan", side_effect=RuntimeError("detector failure")):
+        assert scanner.collect_network_communication_findings(b"payload", "model", True, False, result) == []
     assert result.metadata["analysis_incomplete"] is True
     assert any(
         check.details.get("detector") == "network_communication"
@@ -159,522 +84,200 @@ def test_collect_network_communication_findings_preserves_positional_result(
     )
 
 
-def test_collect_network_communication_findings_preserves_positional_max_findings(
-    monkeypatch: pytest.MonkeyPatch,
+def test_positional_network_cap_overrides_configuration_without_losing_the_signal() -> None:
+    scanner = PreflightScanner({"network_comm_config": {"max_findings": 3}})
+    data = b"https://docs.example.com/reference\n" * 3 + b"callback_url=https://evil.example/exfil\n"
+    findings = scanner.collect_network_communication_findings(data, "model", True, False, 1)
+    assert [f["type"] for f in findings] == ["cc_pattern", "detector_finding_limit"]
+    assert findings[-1]["max_findings"] == 1 and findings[-1]["analysis_incomplete"] is True
+
+
+def test_network_failure_with_a_positional_cap_marks_the_keyword_result() -> None:
+    scanner = PreflightScanner()
+    result = scanner._create_result()
+    with patch.object(NetworkCommDetector, "scan", side_effect=RuntimeError("detector failure")):
+        assert scanner.collect_network_communication_findings(b"payload", "model", True, False, 3, result=result) == []
+    assert result.metadata["analysis_incomplete"] is True
+    assert any(c.details.get("coverage_gap") == "analysis_failed" for c in result.checks)
+
+
+@pytest.mark.parametrize("exists", [False, True], ids=["missing", "unreadable"])
+def test_preflight_stops_at_the_first_path_failure(tmp_path: Path, exists: bool) -> None:
+    path = tmp_path / "model.test"
+    if exists:
+        path.touch()
+    with patch.object(os, "access", return_value=False):
+        result = PreflightScanner().scan(str(path))
+    assert not result.success
+    (failure,) = result.issues
+    assert failure.severity == IssueSeverity.CRITICAL and failure.location == str(path)
+    expected = (
+        [("Path Exists", CheckStatus.PASSED), ("Path Readable", CheckStatus.FAILED)]
+        if exists
+        else [("Path Exists", CheckStatus.FAILED)]
+    )
+    assert [(c.name, c.status) for c in result.checks] == expected
+
+
+def test_preflight_accepts_directories_without_file_type_validation(tmp_path: Path) -> None:
+    result = PreflightScanner().scan(str(tmp_path))
+    assert result.success and not result.issues
+    assert not any(c.name == "File Type Validation" for c in result.checks)
+
+
+def test_preflight_does_not_reuse_another_files_validated_format(tmp_path: Path) -> None:
+    archive = tmp_path / "model.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("payload", "data")
+    disguised = tmp_path / "model.h5"
+    disguised.write_bytes(b"\x80\x02N.")
+    scanner = PreflightScanner({FORMAT_VALIDATION_CONFIG_KEY: {"path": str(archive), "file_type_valid": True}})
+
+    mismatch = scanner.scan(str(disguised))
+    assert mismatch.success
+    assert [(i.rule_code, i.severity) for i in mismatch.issues] == [("S901", IssueSeverity.INFO)]
+    issue = mismatch.issues[0]
+    assert (issue.details["extension_format"], issue.details["header_format"]) == ("hdf5", "pickle")
+
+    result = scanner.scan(str(archive))
+    assert scanner.current_file_path == str(archive)
+    assert result.scanner_name == "test_scanner" and result.success and not result.issues
+    assert result.metadata["file_size"] == archive.stat().st_size
+    assert {c.name for c in result.checks if c.status == CheckStatus.PASSED} >= {
+        "Path Exists",
+        "Path Readable",
+        "File Type Validation",
+        "File Size Limit",
+    }
+
+
+def test_tiny_header_does_not_prevent_preflight(tmp_path: Path) -> None:
+    path = tmp_path / "tiny.h5"
+    path.write_bytes(b"hi")
+    result = PreflightScanner().scan(str(path))
+    assert result.success and not result.issues
+
+
+def test_scanner_hashes_include_the_final_partial_chunk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("modelaudit.scanners.base.DEFAULT_READ_CHUNK_SIZE", 4)
+    path = tmp_path / "model.test"
+    path.write_bytes(b"hello")
+    assert PreflightScanner().calculate_file_hashes(str(path)) == {
+        "md5": "5d41402abc4b2a76b9719d911017c592",
+        "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        "sha512": (
+            "9b71d224bd62f3785d96d46ad3ea3d73319bfbc2890caadae2dff72519673ca72"
+            "323c3d99ba5c11d7c7acc6e14b8c5da0c4663475c2e5c3adef46f73bcdec043"
+        ),
+    }
+
+
+def test_issue_serialization_preserves_location_and_structured_details() -> None:
+    issue = Issue(message="Review", location="model.pkl", details={"offset": 4})
+    output = issue.to_dict()
+    assert output["severity"] == "warning"
+    assert output["location"] == "model.pkl" and output["details"] == {"offset": 4}
+    assert output["message"] == "Review" and output["timestamp"] > 0
+    assert str(issue) == "[WARNING] (model.pkl): Review"
+
+
+@pytest.mark.parametrize(
+    ("config", "limit"),
+    [
+        ({}, 8),
+        ({"max_file_size": 0}, 8),
+        ({"max_file_size": 4}, 8),
+        ({"max_file_size": 0, "max_file_read_size": 4}, 4),
+        ({"max_file_read_size": False}, 8),
+        ({"max_file_read_size": -1}, 8),
+        ({"max_file_read_size": "0"}, 8),
+    ],
+)
+def test_preflight_and_reads_share_the_inclusive_scanner_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: dict[str, object], limit: int
 ) -> None:
-    """The public positional max_findings argument must not be rebound to result."""
-    from modelaudit.detectors.network_comm import NetworkCommDetector
-
-    captured_config: dict[str, Any] = {}
-
-    def capture_init(self: NetworkCommDetector, config: dict[str, Any] | None = None) -> None:
-        captured_config.update(config or {})
-
-    monkeypatch.setattr(NetworkCommDetector, "__init__", capture_init)
-    monkeypatch.setattr(NetworkCommDetector, "scan", raise_controlled_failure)
-    scanner = MockScanner()
-    result = scanner._create_result()
-
-    findings = scanner.collect_network_communication_findings(
-        b"payload",
-        "model.test",
-        True,
-        False,
-        3,
-        result=result,
-    )
-
-    assert findings == []
-    assert captured_config["max_findings"] == 3
-    assert result.metadata["analysis_incomplete"] is True
-    assert any(
-        check.details.get("detector") == "network_communication"
-        and check.details.get("coverage_gap") == "analysis_failed"
-        for check in result.checks
-    )
-
-
-def test_base_scanner_check_path_nonexistent():
-    """Test _check_path with nonexistent file."""
-    scanner = MockScanner()
-    result = scanner._check_path("nonexistent_file.test")
-
-    assert isinstance(result, ScanResult)
-    assert result.success is False
-    assert len(result.issues) == 1
-    assert result.issues[0].severity == IssueSeverity.CRITICAL
-    assert "not exist" in result.issues[0].message.lower()
-
-    check_names = {check.name: check for check in result.checks}
-    assert "Path Exists" in check_names
-    assert check_names["Path Exists"].status == CheckStatus.FAILED
-
-
-def test_base_scanner_check_path_unreadable(tmp_path, monkeypatch):
-    """Test _check_path with unreadable file."""
-
-    # Create a test file
-    test_file = tmp_path / "test.test"
-    test_file.write_bytes(b"test content")
-
-    # Mock os.access to simulate unreadable file
-    def mock_access(path, mode):
-        return mode != os.R_OK
-
-    monkeypatch.setattr(os, "access", mock_access)
-
-    scanner = MockScanner()
-    result = scanner._check_path(str(test_file))
-
-    assert isinstance(result, ScanResult)
-    assert result.success is False
-    assert len(result.issues) == 1
-    assert result.issues[0].severity == IssueSeverity.CRITICAL
-    assert "not readable" in result.issues[0].message.lower()
-
-    check_map = {check.name: check for check in result.checks}
-    assert check_map["Path Exists"].status == CheckStatus.PASSED
-    assert check_map["Path Readable"].status == CheckStatus.FAILED
-
-
-def test_base_scanner_check_path_directory(tmp_path):
-    """Test _check_path with a directory."""
-    # Create a test directory
-    test_dir = tmp_path / "test_dir"
-    test_dir.mkdir()
-
-    # The BaseScanner implementation might handle directories differently
-    # Some implementations might return a ScanResult with an error
-    # Others might return None and handle directories in the scan method
-
-    scanner = MockScanner()
-    result = scanner._check_path(str(test_dir))
-
-    # If result is not None, it should be a ScanResult with an error about directories
-    if result is not None:
-        assert isinstance(result, ScanResult)
-        assert result.success is False
-        assert len(result.issues) == 1
-        assert result.issues[0].severity == IssueSeverity.CRITICAL
-        assert "directory" in result.issues[0].message.lower()
-
-
-def test_base_scanner_check_path_valid(tmp_path):
-    """Test _check_path with a valid file."""
-    # Create a test file
-    test_file = tmp_path / "test.test"
-    test_file.write_bytes(b"test content")
-
-    scanner = MockScanner()
-    result = scanner._check_path(str(test_file))
-
-    # Should return None for valid files
-    assert result is None
-
-    merged = scanner._create_result()
-    check_names = {check.name for check in merged.checks}
-    assert {"Path Exists", "Path Readable", "File Type Validation"}.issubset(check_names)
-
-
-def test_base_scanner_get_file_size(tmp_path):
-    """Test the get_file_size method."""
-    # Create a test file with known size
-    test_file = tmp_path / "test.test"
-    content = b"test content"
-    test_file.write_bytes(content)
-
-    scanner = MockScanner()
-    size = scanner.get_file_size(str(test_file))
-
-    assert size == len(content)
-
-
-def test_base_scanner_calculate_file_hashes_spans_chunks(tmp_path):
-    """Hashing must be output-identical across the chunked read boundary."""
-    content = (b"modelaudit-hash-payload" * 4096) + bytes(DEFAULT_READ_CHUNK_SIZE + 7)
-    assert len(content) > DEFAULT_READ_CHUNK_SIZE
-
-    test_file = tmp_path / "model.test"
-    test_file.write_bytes(content)
-
-    hashes = MockScanner().calculate_file_hashes(str(test_file))
-
-    assert hashes["md5"] == hashlib.md5(content).hexdigest()
-    assert hashes["sha256"] == hashlib.sha256(content).hexdigest()
-    assert hashes["sha512"] == hashlib.sha512(content).hexdigest()
-
-
-def test_base_scanner_get_file_size_oserror(tmp_path, monkeypatch):
-    """get_file_size should handle OS errors gracefully."""
-
-    test_file = tmp_path / "test.test"
-    test_file.write_bytes(b"data")
-
-    def mock_getsize(_path):  # pragma: no cover - error simulation
-        raise OSError("bad file")
-
-    monkeypatch.setattr(os.path, "getsize", mock_getsize)
-
-    scanner = MockScanner()
-    size = scanner.get_file_size(str(test_file))
-
-    assert size == 0
-
-
-def test_scanner_implementation(tmp_path):
-    """Test a complete scan with the test scanner implementation."""
-    # Create a test file
-    test_file = tmp_path / "test.test"
-    test_file.write_bytes(b"test content")
-
-    scanner = MockScanner()
-    result = scanner.scan(str(test_file))
-
-    assert isinstance(result, ScanResult)
-    assert result.scanner_name == "test_scanner"
-    assert result.success is True
-    # INFO severity creates passed checks, not issues
-    assert len(result.issues) == 0
-    assert len(result.checks) == 1
-    assert result.checks[0].message == "Test issue"
-    assert result.checks[0].severity == IssueSeverity.INFO
-    assert result.checks[0].status == CheckStatus.PASSED
-    assert result.bytes_scanned == len(b"test content")
-
-
-def test_issue_class():
-    """Test the Issue class."""
-    # Create an issue
-    issue = Issue(
-        message="Test issue",
-        severity=IssueSeverity.WARNING,
-        location="test.pkl",
-        details={"key": "value"},
-        why=None,
-        type=None,
-    )
-
-    # Test properties
-    assert issue.message == "Test issue"
-    assert issue.severity == IssueSeverity.WARNING
-    assert issue.location == "test.pkl"
-    assert issue.details == {"key": "value"}
-
-    # Test to_dict method
-    issue_dict = issue.to_dict()
-    assert issue_dict["message"] == "Test issue"
-    assert issue_dict["severity"] == "warning"
-    assert issue_dict["location"] == "test.pkl"
-    assert issue_dict["details"] == {"key": "value"}
-    assert "timestamp" in issue_dict
-
-    # Test string representation
-    issue_str = str(issue)
-    assert "[WARNING]" in issue_str
-    assert "test.pkl" in issue_str
-    assert "Test issue" in issue_str
-
-
-def test_base_scanner_file_type_validation(tmp_path):
-    """Test that BaseScanner performs file type validation in _check_path."""
-    scanner = MockScanner()
-
-    # Create a file with mismatched extension and magic bytes
-    invalid_h5 = tmp_path / "fake.h5"
-    invalid_h5.write_bytes(b"not real hdf5 data")
-
-    result = scanner._check_path(str(invalid_h5))
-
-    # Should return None (warnings don't stop the scan)
-    assert result is None
-
-    # But scan should include the validation warnings
-    scan_result = scanner.scan(str(invalid_h5))
-    assert scan_result is not None
-
-    # Check that we have a file type validation warning in the scan result
-    validation_issues = [
-        issue for issue in scan_result.issues if "file type validation failed" in issue.message.lower()
-    ]
-    assert len(validation_issues) > 0
-
-    # Should be INFO level (informational - format mismatch not necessarily a security issue)
-    assert validation_issues[0].severity == IssueSeverity.INFO
-
-    # Should contain details about the mismatch
-    assert "header_format" in validation_issues[0].details
-    assert "extension_format" in validation_issues[0].details
-
-
-def test_base_scanner_valid_file_type(tmp_path):
-    """Test that BaseScanner doesn't warn for valid file types."""
-    import zipfile
-
-    scanner = MockScanner()
-
-    # Create a valid ZIP file with .zip extension
-    zip_file = tmp_path / "archive.zip"
-    with zipfile.ZipFile(zip_file, "w") as zipf:
-        zipf.writestr("test.txt", "data")
-
-    result = scanner._check_path(str(zip_file))
-
-    # Should return None (path is valid) without validation warnings
-    assert result is None
-
-    # Scan should work without file type validation issues
-    scan_result = scanner.scan(str(zip_file))
-    assert scan_result is not None
-
-
-def test_base_scanner_small_file_handling(tmp_path):
-    """Test that BaseScanner handles small files properly in validation."""
-    scanner = MockScanner()
-
-    # Create a very small file (< 4 bytes)
-    small_file = tmp_path / "tiny.h5"
-    small_file.write_bytes(b"hi")
-
-    result = scanner._check_path(str(small_file))
-
-    # Should return None (path is valid) - small files can't be validated
-    assert result is None
-
-
-def test_base_scanner_read_file_safely(tmp_path):
-    """_read_file_safely should return bytes with chunking."""
-    scanner = MockScanner(config={"chunk_size": 4})
-
-    file_path = tmp_path / "data.test"
-    content = b"0123456789"
-    file_path.write_bytes(content)
-
-    data = scanner._read_file_safely(str(file_path))
-
-    assert isinstance(data, bytes)
-    assert data == content
-
-
-def test_base_scanner_size_limit_pass(tmp_path):
-    """_check_size_limit should record a passing check when within limits."""
-    scanner = MockScanner(config={"max_file_read_size": 100})
-    file_path = tmp_path / "small.test"
-    content = b"small"
-    file_path.write_bytes(content)
-
-    result = scanner._check_size_limit(str(file_path))
-
-    assert result is None
-    merged = scanner._create_result()
-    checks = {check.name: check for check in merged.checks}
-    assert checks["File Size Limit"].status == CheckStatus.PASSED
-
-
-def test_base_scanner_size_limit_fail(tmp_path: Path) -> None:
-    """_check_size_limit should return a result when file is too large."""
-    scanner = MockScanner(config={"max_file_read_size": 5})
-    file_path = tmp_path / "large.test"
-    file_path.write_bytes(b"this is too long")
-
-    result = scanner._check_size_limit(str(file_path))
-
-    assert isinstance(result, ScanResult)
-    checks = {check.name: check for check in result.checks}
-    assert checks["File Size Limit"].status == CheckStatus.FAILED
-    assert "File too large" in checks["File Size Limit"].message
-    assert str(scanner.max_file_read_size) in checks["File Size Limit"].message
-    assert result.success is False
+    monkeypatch.setattr(PreflightScanner, "default_max_file_read_size", 8)
+    scanner = PreflightScanner({"chunk_size": 3, **config})
+    path = tmp_path / "model.test"
+    data = b"abcdefgh"[:limit]
+    path.write_bytes(data)
+    assert scanner.scan(str(path)).success
+    assert scanner._read_file_safely(str(path)) == data
+
+    path.write_bytes(data + b"!")
+    result = scanner.scan(str(path))
+    assert not result.success and result.bytes_scanned == 0
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert result.metadata["analysis_incomplete"] is True
-    assert "max_file_read_size_exceeded" in result.metadata["scan_outcome_reasons"]
+    assert result.metadata["scan_outcome_reasons"] == ["max_file_read_size_exceeded"]
+    (check,) = [c for c in result.checks if c.name == "File Size Limit"]
+    assert check.status == CheckStatus.FAILED and check.details["max_file_read_size"] == limit
+    with pytest.raises(ValueError, match="File too large"):
+        scanner._read_file_safely(str(path))
 
 
-def test_base_scanner_uses_bounded_default_read_limit() -> None:
-    """Scanners should default to a bounded full-file read cap."""
-    scanner = MockScanner()
-
-    assert scanner.max_file_read_size == MockScanner.default_max_file_read_size
-
-
-def test_base_scanner_default_read_limit_fails_closed(tmp_path: Path) -> None:
-    """Default read caps should stop oversized files with an inconclusive result."""
-    scanner = TinyReadLimitScanner()
-    file_path = tmp_path / "large.test"
-    file_path.write_bytes(b"this is too long")
-
-    result = scanner._check_size_limit(str(file_path))
-
-    assert isinstance(result, ScanResult)
-    checks = {check.name: check for check in result.checks}
-    assert checks["File Size Limit"].status == CheckStatus.FAILED
-    assert "File too large" in checks["File Size Limit"].message
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert result.metadata["analysis_incomplete"] is True
+def test_zero_scanner_limit_allows_reading_past_the_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(PreflightScanner, "default_max_file_read_size", 8)
+    scanner = PreflightScanner({"max_file_read_size": 0})
+    path = tmp_path / "model.test"
+    path.write_bytes(b"123456789")
+    assert scanner.scan(str(path)).success
+    assert scanner._read_file_safely(str(path)) == b"123456789"
 
 
-def test_base_scanner_explicit_zero_read_limit_keeps_opt_out(tmp_path: Path) -> None:
-    """Direct scanner config can still opt out of the read cap explicitly."""
-    scanner = TinyReadLimitScanner(config={"max_file_read_size": 0})
-    file_path = tmp_path / "large.test"
-    file_path.write_bytes(b"this is too long")
-
-    result = scanner._check_size_limit(str(file_path))
-
-    assert result is None
-
-
-def test_base_scanner_core_max_file_size_unlimited_keeps_default_read_cap() -> None:
-    """Core-level unlimited max_file_size should not disable scanner read caps."""
-    scanner = TinyReadLimitScanner(config={"max_file_size": 0})
-
-    assert scanner.max_file_read_size == TinyReadLimitScanner.default_max_file_read_size
+def test_skipping_preflight_size_check_does_not_unlimit_file_reads(tmp_path: Path) -> None:
+    scanner = PreflightScanner({"max_file_read_size": 1})
+    path = tmp_path / "model.test"
+    path.write_bytes(b"12")
+    result = scanner._create_scan_result_after_preflight(str(path), check_size_limit=False)
+    names = {c.name for c in result.checks}
+    assert result.success and {"Path Exists", "Path Readable"} <= names
+    assert "File Size Limit" not in names
+    with pytest.raises(ValueError, match="File too large"):
+        scanner._read_file_safely(str(path))
 
 
-def test_base_scanner_core_max_file_size_unlimited_still_fails_closed(tmp_path: Path) -> None:
-    """Default read caps should still apply when the core file-size limit is unlimited."""
-    scanner = TinyReadLimitScanner(config={"max_file_size": 0})
-    file_path = tmp_path / "large.test"
-    file_path.write_bytes(b"this is too long")
-
-    result = scanner._check_size_limit(str(file_path))
-
-    assert isinstance(result, ScanResult)
-    checks = {check.name: check for check in result.checks}
-    assert checks["File Size Limit"].status == CheckStatus.FAILED
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert "max_file_read_size_exceeded" in result.metadata["scan_outcome_reasons"]
+def test_read_limit_still_applies_when_file_size_is_unavailable(tmp_path: Path) -> None:
+    scanner = PreflightScanner({"max_file_read_size": 8, "chunk_size": 3})
+    path = tmp_path / "model.test"
+    path.write_bytes(b"123456789")
+    with patch.object(os.path, "getsize", side_effect=OSError("stat unavailable")):
+        assert scanner.get_file_size(str(path)) == 0
+        with pytest.raises(ValueError, match="File read exceeds limit"):
+            scanner._read_file_safely(str(path))
 
 
-def test_base_scanner_explicit_read_limit_overrides_core_file_size() -> None:
-    """max_file_read_size remains the scanner-specific override when both caps are set."""
-    scanner = TinyReadLimitScanner(config={"max_file_size": 0, "max_file_read_size": 4})
-
-    assert scanner.max_file_read_size == 4
-
-
-def test_base_scanner_positive_core_max_file_size_does_not_replace_read_cap() -> None:
-    """Positive max_file_size remains the top-level scan cap, not a full-read cap alias."""
-    scanner = TinyReadLimitScanner(config={"max_file_size": 4})
-
-    assert scanner.max_file_read_size == TinyReadLimitScanner.default_max_file_read_size
-
-
-def test_base_scanner_create_scan_result_after_preflight_merges_checks(tmp_path: Path) -> None:
-    """The preflight template should merge deferred path/size checks into the scanner result."""
-    scanner = MockScanner(config={"max_file_read_size": 100})
-    file_path = tmp_path / "model.test"
-    file_path.write_bytes(b"content")
-
-    result = scanner._create_scan_result_after_preflight(str(file_path))
-
-    assert result.success is True
-    assert scanner.current_file_path == str(file_path)
-    check_names = {check.name for check in result.checks}
-    assert {"Path Exists", "Path Readable", "File Type Validation", "File Size Limit"}.issubset(check_names)
-    assert result.metadata["file_size"] == len(b"content")
-
-
-def test_base_scanner_create_scan_result_after_preflight_can_skip_size_gate(tmp_path: Path) -> None:
-    """Scanners with custom size policies should be able to skip the shared size-limit gate."""
-    scanner = MockScanner(config={"max_file_read_size": 1})
-    file_path = tmp_path / "model.test"
-    file_path.write_bytes(b"content")
-
-    result = scanner._create_scan_result_after_preflight(str(file_path), check_size_limit=False)
-
-    assert result.success is True
-    check_names = {check.name for check in result.checks}
-    assert "Path Exists" in check_names
-    assert "Path Readable" in check_names
-    assert "File Size Limit" not in check_names
-
-
-def test_whitelist_downgrade_warning_to_info(tmp_path: Path) -> None:
-    """Test that whitelisted models have warnings downgraded to INFO."""
-    # Get a model from the whitelist
-    # Create a context with a whitelisted model
-    scanner = _make_whitelisted_scanner(tmp_path / "test.pkl")
-
-    # Create a result and add a warning issue
-    result = scanner._create_result()
-    result._add_issue("Test warning", severity=IssueSeverity.WARNING)
-
-    # Should be downgraded to INFO
-    assert len(result.issues) == 1
-    assert result.issues[0].severity == IssueSeverity.INFO
-    assert result.issues[0].details.get("whitelist_downgrade") is True
-    assert result.issues[0].details.get("original_severity") == "WARNING"
-
-
-def test_whitelist_downgrade_critical_to_info(tmp_path: Path) -> None:
-    """Policy-grade critical findings remain eligible for trusted HF downgrades."""
-    # Get a model from the whitelist
-    # Create a context with a whitelisted model
-    scanner = _make_whitelisted_scanner(tmp_path / "test.pkl")
-
-    # Create a result and add a critical issue
-    result = scanner._create_result()
-    result._add_issue("Test critical", severity=IssueSeverity.CRITICAL)
-
-    assert len(result.issues) == 1
-    assert result.issues[0].severity == IssueSeverity.INFO
-    assert result.issues[0].details.get("whitelist_downgrade") is True
-    assert result.issues[0].details.get("original_severity") == "CRITICAL"
+def test_interrupt_between_chunks_blocks_partial_reads(tmp_path: Path) -> None:
+    path = tmp_path / "model.test"
+    path.write_bytes(b"123456789")
+    scanner = PreflightScanner({"chunk_size": 3})
+    with (
+        patch("modelaudit.scanners.base.check_interrupted", side_effect=[None, KeyboardInterrupt]),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        scanner._read_file_safely(str(path))
 
 
 @pytest.mark.parametrize(
-    "check_name",
-    [
-        "Command/Network Correlation Check",
-        "RKNN Command and Network Indicator Correlation",
-    ],
+    "name", ["Command/Network Correlation Check", "RKNN Command and Network Indicator Correlation"]
 )
-def test_whitelist_does_not_downgrade_critical_command_network_correlation(check_name: str, tmp_path: Path) -> None:
-    """Neutral command/network criticals must still fail whitelisted HF scans."""
-    scanner = _make_whitelisted_scanner(tmp_path / "test.pkl")
-
-    result = scanner._create_result()
-    result.add_check(
-        name=check_name,
-        passed=False,
-        message="Correlated command and process/network indicators detected",
-        severity=IssueSeverity.CRITICAL,
-        details={"same_fragment_correlation": True},
-    )
-
-    assert len(result.issues) == 1
-    assert result.issues[0].severity == IssueSeverity.CRITICAL
-    assert result.issues[0].details.get("whitelist_downgrade") is None
-    assert len(result.checks) == 1
-    assert result.checks[0].severity == IssueSeverity.CRITICAL
-    assert result.checks[0].details.get("whitelist_downgrade") is None
-
-
-@pytest.mark.parametrize(
-    "check_name",
-    [
-        "Command/Network Correlation Check",
-        "RKNN Command and Network Indicator Correlation",
-    ],
-)
-def test_whitelist_downgrades_unconfirmed_command_network_correlation(check_name: str, tmp_path: Path) -> None:
-    """Display names alone must not turn unrelated model text into an active finding."""
-    scanner = _make_whitelisted_scanner(tmp_path / "test.pkl")
-
-    result = scanner._create_result()
-    result.add_check(
-        name=check_name,
-        passed=False,
-        message="Command and network indicators occur in unrelated model text",
-        severity=IssueSeverity.CRITICAL,
-        details={"same_fragment_correlation": False},
-    )
-
-    assert result.issues[0].severity == IssueSeverity.INFO
-    assert result.issues[0].details.get("whitelist_downgrade") is True
-    assert result.checks[0].severity == IssueSeverity.INFO
+def test_whitelist_requires_confirmation_to_exempt_command_network_correlation(name: str, tmp_path: Path) -> None:
+    result = _make_whitelisted_scanner(tmp_path / "test.pkl")._create_result()
+    for confirmed in (False, True):
+        result.add_check(
+            name=name,
+            passed=False,
+            message="Correlated command and process/network indicators detected",
+            severity=IssueSeverity.CRITICAL,
+            details={"same_fragment_correlation": confirmed},
+        )
+    for findings in (result.checks, result.issues):
+        unconfirmed, active = findings
+        assert unconfirmed.severity == IssueSeverity.INFO
+        assert unconfirmed.details["whitelist_downgrade"] is True
+        assert active.severity == IssueSeverity.CRITICAL
+        assert active.details["same_fragment_correlation"] is True
+        assert "whitelist_downgrade" not in active.details
 
 
 @pytest.mark.parametrize(
@@ -843,25 +446,6 @@ def test_relayed_whitelist_downgrade_can_be_restored_by_parent_metadata(tmp_path
     assert parent.issues[0].details.get("whitelist_downgrade_restored") is True
 
 
-def test_whitelist_no_downgrade_info(tmp_path: Path) -> None:
-    """Test that INFO severity is not affected by whitelist."""
-    # Get a model from the whitelist
-    # Create a context with a whitelisted model
-    scanner = _make_whitelisted_scanner(tmp_path / "test.pkl")
-
-    # Create a result and add an info issue
-    result = scanner._create_result()
-    result._add_issue("Test info", severity=IssueSeverity.INFO)
-
-    # INFO severity creates passed checks, not issues
-    assert len(result.issues) == 0
-    assert len(result.checks) == 1
-    assert result.checks[0].severity == IssueSeverity.INFO
-    assert result.checks[0].status == CheckStatus.PASSED
-    # INFO doesn't get downgraded (already informational)
-    assert result.checks[0].details.get("whitelist_downgrade") is None
-
-
 def test_whitelist_disabled() -> None:
     """Test that whitelist can be disabled via config."""
     from modelaudit.whitelists import POPULAR_MODELS
@@ -869,7 +453,7 @@ def test_whitelist_disabled() -> None:
     # Get a model from the whitelist
     whitelisted_model = next(iter(POPULAR_MODELS))
 
-    scanner = MockScanner(config={"use_hf_whitelist": False})
+    scanner = PreflightScanner(config={"use_hf_whitelist": False})
     # Create a context with a whitelisted model
     scanner.context = UnifiedMLContext(
         file_path=Path("/tmp/test.pkl"),
@@ -882,152 +466,44 @@ def test_whitelist_disabled() -> None:
     _assert_warning_not_downgraded(scanner)
 
 
-def test_whitelist_staleness_recent_no_warning(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+def test_whitelist_staleness_warns_once_only_when_used_after_day_90(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Recent whitelist snapshots should not emit a staleness warning."""
-    from modelaudit.scanners.base import _warn_if_whitelist_is_stale
-    from modelaudit.whitelists import POPULAR_MODELS
-
-    _warn_if_whitelist_is_stale.cache_clear()
-    monkeypatch.setattr(
-        "modelaudit.whitelists.WHITELIST_GENERATED_AT",
-        datetime.now(timezone.utc).date().isoformat(),
-    )
-
-    scanner = MockScanner()
-    scanner.context = UnifiedMLContext(
-        file_path=Path("/tmp/test.pkl"),
-        file_size=100,
-        file_type=".pkl",
-        model_id=next(iter(POPULAR_MODELS)),
-        model_source="huggingface",
-    )
-
-    with caplog.at_level(logging.WARNING, logger="modelaudit.scanners"):
-        result = scanner._create_result()
-        result._add_issue("Test warning", severity=IssueSeverity.WARNING)
-
-    assert not any("HuggingFace whitelist is" in rec.message for rec in caplog.records)
-
-
-def test_whitelist_staleness_warning_logged_for_stale_snapshot(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Stale whitelist snapshots should emit a warning when used."""
-    from modelaudit.whitelists import POPULAR_MODELS
-
-    stale_date = (datetime.now(timezone.utc).date() - timedelta(days=180)).isoformat()
     from modelaudit.scanners.base import _warn_if_whitelist_is_stale
 
     _warn_if_whitelist_is_stale.cache_clear()
-    monkeypatch.setattr("modelaudit.whitelists.WHITELIST_GENERATED_AT", stale_date)
+    today = datetime(2025, 6, 30, tzinfo=timezone.utc)
+    caplog.set_level(logging.WARNING, logger="modelaudit.scanners")
+    with patch("modelaudit.scanners.base.datetime", wraps=datetime) as clock:
+        clock.now.return_value = today
+        generated = "modelaudit.whitelists.WHITELIST_GENERATED_AT"
+        monkeypatch.setattr(generated, (today.date() - timedelta(days=90)).isoformat())
+        _make_whitelisted_scanner(tmp_path / "recent.pkl")._create_result().add_issue("Anomaly")
 
-    scanner = MockScanner()
-    scanner.context = UnifiedMLContext(
-        file_path=Path("/tmp/test.pkl"),
-        file_size=100,
-        file_type=".pkl",
-        model_id=next(iter(POPULAR_MODELS)),
-        model_source="huggingface",
-    )
+        monkeypatch.setattr(generated, (today.date() - timedelta(days=91)).isoformat())
+        unknown = _make_whitelisted_scanner(tmp_path / "unknown.pkl")
+        assert unknown.context is not None
+        unknown.context.model_id = "unknown-author/unknown-model-12345"
+        _assert_warning_not_downgraded(unknown)
+        assert "HuggingFace whitelist is" not in caplog.text
 
-    with caplog.at_level(logging.WARNING, logger="modelaudit.scanners"):
-        result = scanner._create_result()
-        result._add_issue("Test warning", severity=IssueSeverity.WARNING)
-
-    assert any("HuggingFace whitelist is 180 days old" in rec.message for rec in caplog.records)
-
-
-def test_whitelist_staleness_warning_only_logs_once(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Stale whitelist warning should only be logged once per scan session."""
-    from modelaudit.whitelists import POPULAR_MODELS
-
-    stale_date = (datetime.now(timezone.utc).date() - timedelta(days=180)).isoformat()
-    from modelaudit.scanners.base import _warn_if_whitelist_is_stale
-
-    _warn_if_whitelist_is_stale.cache_clear()
-    monkeypatch.setattr("modelaudit.whitelists.WHITELIST_GENERATED_AT", stale_date)
-
-    scanner_one = MockScanner()
-    scanner_one.context = UnifiedMLContext(
-        file_path=Path("/tmp/test-one.pkl"),
-        file_size=100,
-        file_type=".pkl",
-        model_id=next(iter(POPULAR_MODELS)),
-        model_source="huggingface",
-    )
-
-    scanner_two = MockScanner()
-    scanner_two.context = UnifiedMLContext(
-        file_path=Path("/tmp/test-two.pkl"),
-        file_size=100,
-        file_type=".pkl",
-        model_id=next(iter(POPULAR_MODELS)),
-        model_source="huggingface",
-    )
-
-    with caplog.at_level(logging.WARNING, logger="modelaudit.scanners"):
-        result_one = scanner_one._create_result()
-        result_one._add_issue("Test warning", severity=IssueSeverity.WARNING)
-
-        result_two = scanner_two._create_result()
-        result_two._add_issue("Another warning", severity=IssueSeverity.WARNING)
-
-    warning_messages = [rec.message for rec in caplog.records if "HuggingFace whitelist is" in rec.message]
-    assert len(warning_messages) == 1
+        for path in ("first.pkl", "second.pkl"):
+            result = _make_whitelisted_scanner(tmp_path / path)._create_result()
+            result.add_issue("Anomaly")
+            assert result.issues[0].severity == IssueSeverity.INFO
+    assert caplog.text.count("HuggingFace whitelist is 91 days old") == 1
 
 
-def test_whitelist_staleness_unknown_model_no_warning(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Unknown models should not emit a stale whitelist warning."""
-    stale_date = (datetime.now(timezone.utc).date() - timedelta(days=180)).isoformat()
-    from modelaudit.scanners.base import _warn_if_whitelist_is_stale
-
-    _warn_if_whitelist_is_stale.cache_clear()
-    monkeypatch.setattr("modelaudit.whitelists.WHITELIST_GENERATED_AT", stale_date)
-
-    scanner = MockScanner()
-    scanner.context = UnifiedMLContext(
-        file_path=Path("/tmp/test.pkl"),
-        file_size=100,
-        file_type=".pkl",
-        model_id="unknown-author/unknown-model-12345",
-        model_source="huggingface",
-    )
-
-    with caplog.at_level(logging.WARNING, logger="modelaudit.scanners"):
-        result = scanner._create_result()
-        result._add_issue("Test warning", severity=IssueSeverity.WARNING)
-
-    assert not any("HuggingFace whitelist is" in rec.message for rec in caplog.records)
-
-
-def test_whitelist_unknown_model() -> None:
-    """Test that unknown models are not whitelisted."""
-    scanner = MockScanner()
-    # Create a context with an unknown model
-    scanner.context = UnifiedMLContext(
-        file_path=Path("/tmp/test.pkl"),
-        file_size=100,
-        file_type=".pkl",
-        model_id="unknown-author/unknown-model-12345",
-        model_source="huggingface",
-    )
-
-    _assert_warning_not_downgraded(scanner)
+def test_whitelist_invalid_snapshot_date_does_not_abort_a_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("modelaudit.whitelists.WHITELIST_GENERATED_AT", "unknown")
+    result = _make_whitelisted_scanner(tmp_path / "model.pkl")._create_result()
+    result.add_issue("Anomaly")
+    assert result.issues[0].details["whitelist_downgrade"] is True
 
 
 def test_whitelist_no_model_id() -> None:
     """Test that files without model ID are not whitelisted."""
-    scanner = MockScanner()
+    scanner = PreflightScanner()
     # Create a context without a model ID
     scanner.context = UnifiedMLContext(
         file_path=Path("/tmp/test.pkl"),
@@ -1049,7 +525,7 @@ def test_whitelist_no_downgrade_local_spoofed_config(tmp_path: Path) -> None:
     model_path.write_bytes(b"test")
     (model_dir / "config.json").write_text(f'{{"_name_or_path": "{whitelisted_model}"}}')
 
-    scanner = MockScanner()
+    scanner = PreflightScanner()
     scanner._initialize_context(str(model_path))
 
     assert scanner.context is not None
@@ -1068,7 +544,7 @@ def test_whitelist_no_downgrade_hf_cache_path_without_explicit_provenance(
     monkeypatch.setenv("HF_HOME", str(tmp_path / ".cache" / "huggingface"))
     model_path = _create_hf_cache_model_path(tmp_path, whitelisted_model)
 
-    scanner = MockScanner()
+    scanner = PreflightScanner()
     scanner._initialize_context(str(model_path))
 
     assert scanner.context is not None
@@ -1087,7 +563,7 @@ def test_whitelist_downgrade_explicit_hf_provenance(
     monkeypatch.setenv("HF_HOME", str(tmp_path / ".cache" / "huggingface"))
     model_path = _create_hf_cache_model_path(tmp_path, whitelisted_model)
 
-    scanner = MockScanner(
+    scanner = PreflightScanner(
         config={
             "_trusted_source_provenance": make_trusted_source_provenance(
                 whitelisted_model,
@@ -1110,18 +586,17 @@ def test_whitelist_downgrade_explicit_hf_provenance(
     assert result.issues[0].details.get("original_severity") == "WARNING"
 
 
-def test_whitelist_ignores_raw_config_provenance_override(tmp_path: Path) -> None:
-    """Raw string config overrides must not be enough to trigger downgrades."""
-    whitelisted_model = "Qwen/Qwen2.5-0.5B"
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"_source_model_id": "Qwen/Qwen2.5-0.5B", "_source_model_source": "huggingface"},
+        {"_trusted_source_provenance": {"model_id": "Qwen/Qwen2.5-0.5B", "model_source": "huggingface"}},
+    ],
+)
+def test_whitelist_ignores_raw_config_provenance_override(tmp_path: Path, config: dict[str, object]) -> None:
     model_path = tmp_path / "plain-model.test"
     model_path.write_bytes(b"test")
-
-    scanner = MockScanner(
-        config={
-            "_source_model_id": whitelisted_model,
-            "_source_model_source": "huggingface",
-        }
-    )
+    scanner = PreflightScanner(config=config)
     scanner._initialize_context(str(model_path))
 
     assert scanner.context is not None
@@ -1140,7 +615,7 @@ def test_whitelist_no_downgrade_spoofed_hf_cache_layout(tmp_path: Path) -> None:
         cache_root=tmp_path / "project" / "huggingface" / "hub",
     )
 
-    scanner = MockScanner()
+    scanner = PreflightScanner()
     scanner._initialize_context(str(model_path))
 
     assert scanner.context is not None
@@ -1158,7 +633,7 @@ def test_whitelist_no_downgrade_non_whitelisted_hf_cache_model(
     monkeypatch.setenv("HF_HOME", str(tmp_path / ".cache" / "huggingface"))
     model_path = _create_hf_cache_model_path(tmp_path, "unknown-author/unknown-model-12345")
 
-    scanner = MockScanner()
+    scanner = PreflightScanner()
     scanner._initialize_context(str(model_path))
 
     assert scanner.context is not None
@@ -1168,32 +643,33 @@ def test_whitelist_no_downgrade_non_whitelisted_hf_cache_model(
     _assert_warning_not_downgraded(scanner)
 
 
-def test_whitelist_downgrade_critical_check(tmp_path: Path) -> None:
-    """Policy-grade critical checks remain eligible for trusted HF downgrades."""
-    # Get a model from the whitelist
-    # Create a context with a whitelisted model
-    scanner = _make_whitelisted_scanner(tmp_path / "test.pkl")
-
-    # Create a result and add a failed check (which creates both a Check and an Issue)
-    result = scanner._create_result()
+def test_whitelist_marks_only_failed_policy_checks_and_preserves_detector_details(tmp_path: Path) -> None:
+    result = _make_whitelisted_scanner(tmp_path / "model.pkl")._create_result()
+    evidence = {"scope": "weights"}
+    result.add_issue("Advisory", severity=IssueSeverity.INFO)
+    result.add_check(name="Validation", message="Valid", passed=True)
     result.add_check(
-        name="Test Security Check",
-        passed=False,
-        message="High confidence model anomaly detected",
-        severity=IssueSeverity.CRITICAL,
+        name="Policy", message="Unusual pattern", passed=False, severity=IssueSeverity.WARNING, details=evidence
     )
+    result.add_issue("Model anomaly", severity=IssueSeverity.CRITICAL)
 
-    assert len(result.issues) == 1
-    assert result.issues[0].severity == IssueSeverity.INFO
-    assert result.issues[0].details.get("whitelist_downgrade") is True
-    assert result.issues[0].details.get("original_severity") == "CRITICAL"
-
-    assert len(result.checks) == 1
-    assert result.checks[0].name == "Test Security Check"
-    assert result.checks[0].status == CheckStatus.FAILED
-    assert result.checks[0].severity == IssueSeverity.INFO
-    assert result.checks[0].details.get("whitelist_downgrade") is True
-    assert result.checks[0].details.get("original_severity") == "CRITICAL"
+    advisory, valid, warning, critical = result.checks
+    assert advisory.status == valid.status == CheckStatus.PASSED
+    assert advisory.severity == IssueSeverity.INFO
+    assert "whitelist_downgrade" not in advisory.details and "whitelist_downgrade" not in valid.details
+    assert warning.status == critical.status == CheckStatus.FAILED
+    assert warning.name == "Policy"
+    lower, higher = result.issues
+    for finding in (lower, warning):
+        assert finding.severity == IssueSeverity.INFO
+        assert finding.details["original_severity"] == "WARNING"
+        assert finding.details["whitelist_downgrade"] is True
+        assert finding.details["scope"] == "weights"
+    for finding in (higher, critical):
+        assert finding.severity == IssueSeverity.INFO
+        assert finding.details["original_severity"] == "CRITICAL"
+        assert finding.details["whitelist_downgrade"] is True
+    assert evidence == {"scope": "weights"}
 
 
 @pytest.mark.parametrize(
@@ -1429,88 +905,9 @@ def test_finish_remembers_pre_finish_metadata_restored_critical(tmp_path: Path) 
     assert result.success is False
 
 
-def test_whitelist_downgrade_check_warning(tmp_path: Path) -> None:
-    """Test that whitelisted models have warning checks downgraded to INFO."""
-    # Get a model from the whitelist
-    # Create a context with a whitelisted model
-    scanner = _make_whitelisted_scanner(tmp_path / "test.pkl")
-
-    # Create a result and add a failed check
-    result = scanner._create_result()
-    result.add_check(
-        name="Test Suspicious Pattern",
-        passed=False,
-        message="Unusual pattern found",
-        severity=IssueSeverity.WARNING,
-    )
-
-    # Verify the Issue was downgraded
-    assert len(result.issues) == 1
-    assert result.issues[0].severity == IssueSeverity.INFO
-    assert result.issues[0].details.get("whitelist_downgrade") is True
-    assert result.issues[0].details.get("original_severity") == "WARNING"
-
-    # Verify the Check exists and severity is also downgraded
-    assert len(result.checks) == 1
-    assert result.checks[0].name == "Test Suspicious Pattern"
-    assert result.checks[0].status == CheckStatus.FAILED
-    assert result.checks[0].severity == IssueSeverity.INFO
-    assert result.checks[0].details.get("whitelist_downgrade") is True
-    assert result.checks[0].details.get("original_severity") == "WARNING"
-
-
-def test_whitelist_no_downgrade_passed_check(tmp_path: Path) -> None:
-    """Test that passed checks are not affected by whitelist."""
-    # Get a model from the whitelist
-    # Create a context with a whitelisted model
-    scanner = _make_whitelisted_scanner(tmp_path / "test.pkl")
-
-    # Create a result and add a passed check
-    result = scanner._create_result()
-    result.add_check(
-        name="Test Validation",
-        passed=True,
-        message="Validation successful",
-    )
-
-    # Passed checks don't create issues
-    assert len(result.issues) == 0
-
-    # Check should be marked as passed
-    assert len(result.checks) == 1
-    assert result.checks[0].status == CheckStatus.PASSED
-
-
-def test_whitelist_apply_downgrade_helper_none_details(tmp_path: Path) -> None:
-    """Test _apply_whitelist_downgrade helper with None details."""
-    # Get a model from the whitelist
-    scanner = _make_whitelisted_scanner(tmp_path / "test.pkl")
-
-    new_severity, new_details = scanner._apply_whitelist_downgrade(IssueSeverity.WARNING, None)
-
-    assert new_severity == IssueSeverity.INFO
-    assert new_details is not None
-    assert new_details.get("whitelist_downgrade") is True
-    assert new_details.get("original_severity") == "WARNING"
-
-
-def test_whitelist_apply_downgrade_helper_keeps_exempt_critical_none_details(tmp_path: Path) -> None:
-    """Explicitly active critical checks must not be downgrade eligible."""
-    scanner = _make_whitelisted_scanner(tmp_path / "test.pkl")
-
-    new_severity, new_details = scanner._apply_whitelist_downgrade(
-        IssueSeverity.CRITICAL,
-        {"same_fragment_correlation": True},
-        check_name="Command/Network Correlation Check",
-    )
-
-    assert new_severity == IssueSeverity.CRITICAL
-    assert new_details == {"same_fragment_correlation": True}
-
-
 def test_whitelist_helper_preserves_detector_original_severity_evidence() -> None:
     """Generic detector evidence must not be treated as internal whitelist state."""
-    scanner = MockScanner()
+    scanner = PreflightScanner()
     original_details = {"original_severity": "upstream-high", "source": "nested scanner"}
 
     new_severity, new_details = scanner._apply_whitelist_downgrade(
@@ -1520,19 +917,3 @@ def test_whitelist_helper_preserves_detector_original_severity_evidence() -> Non
 
     assert new_severity == IssueSeverity.WARNING
     assert new_details == original_details
-
-
-def test_whitelist_apply_downgrade_helper_existing_details(tmp_path: Path) -> None:
-    """Test _apply_whitelist_downgrade helper with existing details."""
-    # Get a model from the whitelist
-    scanner = _make_whitelisted_scanner(tmp_path / "test.pkl")
-
-    # Test with existing details
-    existing_details = {"custom_field": "value"}
-    new_severity, new_details = scanner._apply_whitelist_downgrade(IssueSeverity.WARNING, existing_details)
-
-    assert new_severity == IssueSeverity.INFO
-    assert new_details.get("whitelist_downgrade") is True
-    assert new_details.get("original_severity") == "WARNING"
-    assert new_details.get("custom_field") == "value"  # Original details preserved
-    assert existing_details == {"custom_field": "value"}

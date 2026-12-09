@@ -576,67 +576,72 @@ def test_coreml_scanner_exec_word_in_benign_context_is_not_critical(tmp_path: Pa
     assert all(issue.severity != IssueSeverity.CRITICAL for issue in result.issues)
 
 
-def test_coreml_scanner_detects_unsafe_linked_model_paths(tmp_path: Path) -> None:
-    linked_model = _build_linked_model(file_name="../outside.mlmodel", search_path="/tmp/shared-models")
-    model_path = _write_model(
-        tmp_path / "linked_model.mlmodel",
-        _build_model(
-            description=_build_description(),
-            neural_network=_build_neural_network(layers=[_build_layer("dense_1")]),
-            linked_model=linked_model,
-        ),
+def test_linked_filename_and_each_unsafe_search_path_are_reported(tmp_path: Path) -> None:
+    absolute = str(tmp_path.parent / "shared-models")
+    linked = _build_linked_model(
+        file_name="../outside.mlmodel",
+        search_path=rf"relative;$BUNDLE_IDENTIFIER(app);C:\shared;{absolute}",
     )
+    path = _write_model(tmp_path / "model.mlmodel", _build_model(description=_build_description(), linked_model=linked))
+    result = CoreMLScanner().scan(str(path))
 
-    result = CoreMLScanner().scan(str(model_path))
-    linked_path_issues = [
-        issue for issue in result.issues if "Unsafe CoreML linked-model path reference" in issue.message
-    ]
-
-    assert linked_path_issues
-    assert any("model[556].linkedModelFile" in issue.details.get("field_path", "") for issue in linked_path_issues)
-    assert any(issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in linked_path_issues)
-
-
-def test_coreml_scanner_detects_windows_absolute_linked_model_paths(tmp_path: Path) -> None:
-    linked_model = _build_linked_model(file_name=r"C:\Windows\System32\drivers\etc\hosts")
-    model_path = _write_model(
-        tmp_path / "windows_linked_model.mlmodel",
-        _build_model(
-            description=_build_description(),
-            neural_network=_build_neural_network(layers=[_build_layer("dense_1")]),
-            linked_model=linked_model,
+    issues = [i for i in result.issues if "raw_path" in i.details]
+    assert not result.success and all(i.severity == IssueSeverity.CRITICAL for i in issues)
+    prefix = "model[556].linkedModelFile."
+    assert {(i.details["field_path"], i.details["raw_path"], i.details["reason"]) for i in issues} == {
+        (
+            prefix + "linkedModelFileName.defaultValue",
+            "../outside.mlmodel",
+            "path traversal segments in linked model path",
         ),
-    )
-
-    result = CoreMLScanner().scan(str(model_path))
-    linked_path_issues = [
-        issue for issue in result.issues if "Unsafe CoreML linked-model path reference" in issue.message
-    ]
-
-    assert result.success is False
-    assert any(issue.details.get("reason") == "absolute linked model path" for issue in linked_path_issues)
-    assert any(issue.severity == IssueSeverity.CRITICAL for issue in linked_path_issues)
+        (prefix + "linkedModelSearchPath.defaultValue[2]", r"C:\shared", "absolute linked model path"),
+        (prefix + "linkedModelSearchPath.defaultValue[3]", absolute, "absolute linked model path"),
+    }
 
 
-def test_coreml_scanner_detects_bundle_macro_path_traversal(tmp_path: Path) -> None:
-    linked_model = _build_linked_model(file_name="$BUNDLE_MAIN/../../outside.mlmodel")
-    model_path = _write_model(
-        tmp_path / "bundle_macro_traversal.mlmodel",
-        _build_model(
-            description=_build_description(),
-            neural_network=_build_neural_network(layers=[_build_layer("dense_1")]),
-            linked_model=linked_model,
-        ),
-    )
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        (r"C:\Windows\System32\drivers\etc\hosts", "absolute linked model path"),
+        ("$BUNDLE_MAIN/../../outside.mlmodel", "path traversal segments in linked model path"),
+        ("$BUNDLE_IDENTIFIER(app", "malformed bundle macro in linked model path"),
+        ("~/model.mlmodel", "home-path expansion in linked model reference"),
+        ("$BUNDLE_IDENTIFIER(app)/model.mlmodel", None),
+    ],
+)
+def test_coreml_validates_linked_filenames(tmp_path: Path, name: str, reason: str | None) -> None:
+    linked = _build_linked_model(file_name=name)
+    path = _write_model(tmp_path / "model.mlmodel", _build_model(description=_build_description(), linked_model=linked))
+    result = CoreMLScanner().scan(str(path))
+    if reason is None:
+        assert result.success
+        assert any(c.name == "CoreML Linked Model Path Check" and c.status == CheckStatus.PASSED for c in result.checks)
+    else:
+        assert not result.success
+        assert any(
+            i.severity == IssueSeverity.CRITICAL
+            and i.details.get("raw_path") == name
+            and i.details.get("reason") == reason
+            for i in result.issues
+        )
 
-    result = CoreMLScanner().scan(str(model_path))
 
-    assert result.success is False
+@pytest.mark.usefixtures("requires_symlinks")
+def test_relative_linked_model_cannot_escape_through_a_symlink(tmp_path: Path) -> None:
+    models = tmp_path / "models"
+    models.mkdir()
+    outside = tmp_path / "target.mlmodel"
+    outside.touch()
+    (models / "linked.mlmodel").symlink_to(outside)
+    linked = _build_linked_model(file_name="linked.mlmodel")
+    path = _write_model(models / "model.mlmodel", _build_model(description=_build_description(), linked_model=linked))
+    result = CoreMLScanner().scan(str(path))
+    assert not result.success
     assert any(
-        issue.severity == IssueSeverity.CRITICAL
-        and issue.details.get("reason") == "path traversal segments in linked model path"
-        and issue.details.get("raw_path") == "$BUNDLE_MAIN/../../outside.mlmodel"
-        for issue in result.issues
+        i.severity == IssueSeverity.CRITICAL
+        and i.details.get("raw_path") == "linked.mlmodel"
+        and i.details.get("reason") == "linked model path resolves outside model directory"
+        for i in result.issues
     )
 
 

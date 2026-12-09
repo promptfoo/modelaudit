@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from modelaudit.cache.cache_manager import get_cache_manager, reset_cache_manager
+from modelaudit.core import scan_file
 from modelaudit.scanner_results import INCONCLUSIVE_SCAN_OUTCOME, CheckStatus, IssueSeverity, ScanResult
 from modelaudit.scanners.base import BaseScanner
 from modelaudit.utils import _path_hardening
@@ -1144,57 +1145,6 @@ class TestShardedModelDetector:
 class TestMemoryMappedHandler:
     """Test memory-mapped scanning."""
 
-    def test_mmap_scanning(self) -> None:
-        """Test basic memory-mapped scanning."""
-        # Create a test file with suspicious content
-        with tempfile.NamedTemporaryFile(delete=False) as f:
-            # Write some content with suspicious patterns
-            content = b"normal content" * 1000
-            content += b"exec('malicious code')"
-            content += b"more content" * 1000
-            f.write(content)
-            temp_path = f.name
-
-        try:
-            mock_scanner = MagicMock()
-            mock_scanner.name = "test_scanner"
-
-            mmap_scanner = MemoryMappedHandler(temp_path, mock_scanner)
-            result = mmap_scanner.scan_with_mmap()
-
-            # With full scanning, we might not detect patterns in mmap test
-            # The important thing is that the scan completes without errors
-            assert result is not None
-            # Optionally check for exec if detected
-            # assert any("exec" in issue.message for issue in result.issues)
-
-        finally:
-            os.unlink(temp_path)
-
-    def test_mmap_with_large_file(self) -> None:
-        """Test memory mapping with larger file."""
-        # Create a larger test file
-        with tempfile.NamedTemporaryFile(delete=False) as f:
-            # Write 10MB of data
-            chunk = b"x" * (1024 * 1024)  # 1MB
-            for _ in range(10):
-                f.write(chunk)
-            f.write(b"__import__('os').system('bad')")
-            temp_path = f.name
-
-        try:
-            mock_scanner = MagicMock()
-            mock_scanner.name = "test_scanner"
-
-            mmap_scanner = MemoryMappedHandler(temp_path, mock_scanner)
-            result = mmap_scanner.scan_with_mmap()
-
-            # With full scanning, mmap test focuses on completion without errors
-            assert result is not None
-
-        finally:
-            os.unlink(temp_path)
-
     def test_mmap_raw_detector_failure_is_unsuccessful(self, tmp_path: Path) -> None:
         model_path = tmp_path / "detector-error.bin"
         model_path.write_bytes(b"benign model content")
@@ -1287,7 +1237,9 @@ class TestMemoryMappedHandler:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         model_path = tmp_path / "overlap-progress.bin"
-        model_path.write_bytes(b"a" * (3 * 1024 * 1024))
+        # Split the import token across the first window boundary.
+        mib = 1024 * 1024
+        model_path.write_bytes(b"a" * (2 * mib - 5) + b"__import__" + b"a" * (mib - 5))
         handler = MemoryMappedHandler(str(model_path), PatternMemoryMappedScanner())
         monkeypatch.setattr("modelaudit.utils.file.handlers.MMAP_MAX_WINDOW", 2 * 1024 * 1024)
         percentages: list[float] = []
@@ -1296,7 +1248,10 @@ class TestMemoryMappedHandler:
             progress_callback=lambda _message, percentage: percentages.append(percentage),
         )
 
-        assert result.bytes_scanned == model_path.stat().st_size
+        assert [(issue.severity, issue.details.get("pattern")) for issue in result.issues] == [
+            (IssueSeverity.CRITICAL, "__import__"),
+        ]
+        assert result.bytes_scanned == 3 * mib
         assert percentages
         assert max(percentages) == 100.0
 
@@ -1373,45 +1328,94 @@ class TestMemoryMappedHandler:
 class TestAdvancedFileHandler:
     """Test extreme large file handler."""
 
-    @patch("modelaudit.utils.file.handlers.os.path.getsize")
-    def test_extreme_file_detection(self, mock_getsize: Any) -> None:
-        """Test detection of extreme large files."""
-        # Test file over the 50GB advanced-handler threshold
-        mock_getsize.return_value = 300 * 1024 * 1024 * 1024  # 300GB
+    def test_advanced_file_threshold_has_no_upper_cutoff(self, tmp_path: Path) -> None:
+        path = tmp_path / "weights.bin"
+        path.touch()
+        threshold = 50 * 1024**3
+        with patch("modelaudit.utils.file.handlers.os.path.getsize") as getsize:
+            getsize.return_value = threshold
+            assert not should_use_advanced_handler(str(path))
+            getsize.return_value = threshold + 1
+            assert should_use_advanced_handler(str(path))
+            getsize.return_value = 1024**6
+            assert should_use_advanced_handler(str(path))
 
-        assert should_use_advanced_handler("large_model.bin")
+    def test_file_size_limit_allows_the_boundary_and_reports_overflow(self, tmp_path: Path) -> None:
+        path = tmp_path / "model.pkl"
+        path.write_bytes(b"\x80\x04N.")
+        for config in ({"cache_enabled": False}, {"cache_enabled": False, "max_file_size": 4}):
+            allowed = scan_file(str(path), config)
+            assert allowed.scanner_name == "pickle"
+            assert allowed.success
 
-        # Test file under threshold
-        mock_getsize.return_value = 50 * 1024 * 1024 * 1024  # 50GB
+        blocked = scan_file(str(path), {"cache_enabled": False, "max_file_size": 3})
 
-        assert not should_use_advanced_handler("small_model.bin")
+        assert not blocked.success
+        assert blocked.end_time is not None
+        assert blocked.metadata["operational_error_reason"] == "max_file_size_exceeded"
+        (issue,) = blocked.issues
+        assert "too large" in issue.message.lower()
+        assert issue.details["file_size"] == 4
+        assert issue.details["max_file_size"] == 3
+        assert issue.details["path"] == str(path)
+        assert issue.details["hint"]
 
-    @patch("modelaudit.utils.file.handlers.os.path.getsize")
-    @patch("modelaudit.utils.file.handlers.ShardedModelDetector.detect_shards")
-    def test_massive_file_handling(self, mock_detect: Any, mock_getsize: Any) -> None:
-        """Test handling of massive files above the distributed-scan threshold."""
-        mock_detect.return_value = None  # Not sharded
-        mock_getsize.return_value = 600 * 1024 * 1024 * 1024  # 600GB
+    def test_advanced_file_requires_bounded_coverage_even_when_over_the_file_limit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "model.pkl"
+        path.write_bytes(b"\x80\x04N.")
+        monkeypatch.setattr(handlers, "EXTREME_MODEL_THRESHOLD", 3)
 
-        with tempfile.NamedTemporaryFile() as f:
-            f.write(b"\x80\x03test")  # Pickle header
-            f.flush()
+        result = scan_file(str(path), {"cache_enabled": False, "max_file_size": 3})
 
-            mock_scanner = MagicMock()
-            mock_scanner.name = "test_scanner"
+        assert result.scanner_name == "pickle"
+        assert not result.success
+        assert result.metadata["operational_error_reason"] == "unsupported_bounded_large_file_analysis"
 
-            handler = AdvancedFileHandler(f.name, mock_scanner)
+    def test_size_check_error_fails_the_scan(self, tmp_path: Path) -> None:
+        path = tmp_path / "model.pkl"
+        path.write_bytes(b"\x80\x04N.")
+        with patch("modelaudit.core.os.path.getsize", side_effect=OSError("stat failed")):
+            result = scan_file(str(path), {"cache_enabled": False})
+        assert not result.success
+        assert result.end_time is not None
+        assert result.metadata["operational_error_reason"] == "file_size_check_failed"
+        assert any("Error checking file size" in issue.message for issue in result.issues)
 
-            with patch("builtins.open", create=True) as mock_open:
-                mock_file = MagicMock()
-                mock_file.read.return_value = b"\x80\x03test"
-                mock_open.return_value.__enter__.return_value = mock_file
+    def test_massive_file_preserves_scanner_specific_chunk_findings(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class ChunkScanner:
+            name = "custom"
 
-                result = handler.scan()
+            def _analyze_chunk(self, data: bytes, offset: int) -> ScanResult:
+                result = ScanResult(scanner_name=self.name)
+                if b"marker" in data:
+                    result.add_check(
+                        name="Custom marker",
+                        message="Marker detected",
+                        passed=False,
+                        severity=IssueSeverity.CRITICAL,
+                        location=f"offset {offset + data.index(b'marker')}",
+                    )
+                return result
 
-                # With full scanning, we don't warn about size anymore
-                # The scan should complete successfully
-                assert result is not None
+            def check_for_dangerous_imports(self, data: bytes, result: ScanResult, location: str) -> None:
+                if b"import os" in data:
+                    result.add_issue("Imported os", severity=IssueSeverity.WARNING, location=location)
+
+        path = tmp_path / "weights.bin"
+        path.write_bytes(b"_marker;import os")
+        monkeypatch.setattr(handlers, "LARGE_MODEL_THRESHOLD_200GB", 4)
+
+        result = AdvancedFileHandler(str(path), ChunkScanner()).scan()
+
+        assert result.bytes_scanned == 17
+        assert [(issue.severity, issue.location) for issue in result.issues] == [
+            (IssueSeverity.CRITICAL, "offset 1"),
+            (IssueSeverity.WARNING, "offset 0"),
+        ]
 
     @patch("modelaudit.utils.file.handlers.os.path.getsize")
     @patch("modelaudit.utils.file.handlers.ShardedModelDetector.detect_shards")

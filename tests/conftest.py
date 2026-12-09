@@ -190,6 +190,7 @@ def pytest_runtest_setup(item):
             "test_keras_utils.py",  # Shared Keras scanner helper tests
             "test_nemo_scanner.py",  # NeMo scanner CVE-2025-23304 tests
             "test_numpy_scanner.py",  # NumPy scanner CVE-2019-6446 tests
+            "test_security_enhancements.py",  # Joblib and NumPy size limits
             "test_onnx_scanner.py",  # ONNX scanner CVE-2025-51480 tests
             "test_pmml_scanner.py",  # PMML suspicious-content false-positive regressions
             "test_pmml_dependency_handling.py",  # PMML safe-parser fail-closed regressions
@@ -285,11 +286,6 @@ def pytest_runtest_setup(item):
         ]
         allowed_test_nodeids = [
             "tests/test_false_positive_fixes.py::TestFalsePositiveFixes::test_bert_model_no_false_positive_executables",
-            "tests/scanners/test_weight_distribution_scanner.py::TestWeightDistributionScanner::test_blocks_torch_load_for_vulnerable_pytorch_prereleases",
-            "tests/scanners/test_weight_distribution_scanner.py::TestWeightDistributionScanner::test_allows_torch_load_for_stable_patched_pytorch",
-            "tests/scanners/test_weight_distribution_scanner.py::TestWeightDistributionScanner::test_blocks_torch_load_for_unknown_pytorch_version",
-            "tests/scanners/test_weight_distribution_scanner.py::TestWeightDistributionScanner::test_blocks_torch_load_for_unknown_patched_version_suffixes",
-            "tests/test_security_enhancements.py::TestNumPyScannerSecurity::test_negative_dimension_rejection",
         ]
 
         # Check if this is an allowed test file

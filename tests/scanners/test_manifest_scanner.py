@@ -27,40 +27,39 @@ def _write_json_manifest(path: Path, /, **fields: object) -> None:
     path.write_text(json.dumps(fields), encoding="utf-8")
 
 
-def test_manifest_scanner_blacklist(tmp_path):
-    """Test the manifest scanner with blacklisted terms."""
-    test_file = tmp_path / "model_card.json"
-    manifest_content = {
-        "model_name": "test_model",
-        "version": "1.0.0",
-        "description": "This is an UNSAFE model that should be flagged",
+@pytest.mark.parametrize("filename", ["model_card.json", "artifact.manifest"])
+def test_manifest_body_uses_the_configured_patterns(tmp_path: Path, filename: str) -> None:
+    path = tmp_path / filename
+    _write_json_manifest(path, model_name="bert", description="This is a QuArAnTiNeD model")
+    result = ManifestScanner(config={"blacklist_patterns": ["other", "quarantined"]}).scan(str(path))
+
+    assert result.success
+    assert [(i.rule_code, i.severity, i.details.get("blacklisted_term")) for i in result.issues] == [
+        ("S1001", IssueSeverity.CRITICAL, "quarantined"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "patterns", "term"),
+    [("malicious_model", [], "malicious"), (r"\u0051uarantined", ["quarantined"], "quarantined")],
+)
+def test_manifest_name_policy_applies_after_json_decoding(
+    tmp_path: Path, name: str, patterns: list[str], term: str
+) -> None:
+    path = tmp_path / "manifest.json"
+    path.write_text('{"model_name":"bert", "artifacts":[{"Model_Name":"' + name + '"}]}', encoding="utf-8")
+    result = ManifestScanner(config={"blacklist_patterns": patterns}).scan(str(path))
+
+    checks = [c for c in result.checks if c.name == "Model Name Policy Check"]
+    assert {(c.details["key"], c.status) for c in checks} == {
+        ("model_name", CheckStatus.PASSED),
+        ("artifacts[0].Model_Name", CheckStatus.FAILED),
     }
-
-    test_file.write_text(json.dumps(manifest_content))
-
-    # Create scanner with blacklist patterns
-    scanner = ManifestScanner(
-        config={"blacklist_patterns": ["unsafe", "malicious"]},
-    )
-
-    # Test scan
-    result = scanner.scan(str(test_file))
-
-    # Verify scan completed successfully
-    assert result.success is True
-
-    # Check that blacklisted term was detected
-    blacklist_issues = [
-        issue for issue in result.issues if hasattr(issue, "message") and "Blacklisted term" in issue.message
-    ]
-    assert len(blacklist_issues) > 0
-    assert any(issue.severity == IssueSeverity.CRITICAL for issue in blacklist_issues)
-
-    # Verify the specific blacklisted term was identified
-    blacklisted_terms = [
-        issue.details.get("blacklisted_term", "") for issue in blacklist_issues if hasattr(issue, "details")
-    ]
-    assert "unsafe" in blacklisted_terms
+    assert [i.severity for i in result.issues] == [IssueSeverity.CRITICAL]
+    issue = result.issues[0]
+    assert issue.details["key"] == "artifacts[0].Model_Name"
+    assert issue.details["model_name"].lower().startswith(term)
+    assert term in issue.details["reason"]
 
 
 def test_manifest_scanner_reuses_manifest_text_during_scan(
@@ -89,20 +88,11 @@ def test_manifest_scanner_reuses_manifest_text_during_scan(
 
     monkeypatch.setattr(builtins, "open", counting_open)
 
-    result = ManifestScanner(config={"blacklist_patterns": ["blocked"]}).scan(str(test_file))
-
-    assert result.success is True
-    assert open_count == 1
-
-
-def test_manifest_scanner_clears_manifest_text_after_scan(tmp_path: Path) -> None:
-    test_file = tmp_path / "manifest.json"
-    test_file.write_text(json.dumps({"model_name": "safe-model"}))
     scanner = ManifestScanner(config={"blacklist_patterns": ["blocked"]})
-
     result = scanner.scan(str(test_file))
-
-    assert result.scanner is scanner
+    assert result.success and not any(i.severity == IssueSeverity.CRITICAL for i in result.issues)
+    assert any(c.name == "Blacklist Pattern Check" and c.status == CheckStatus.PASSED for c in result.checks)
+    assert open_count == 1
     assert scanner._manifest_text_cache == {}
 
 
@@ -323,71 +313,6 @@ def test_manifest_parser_read_failure_bypasses_stale_clean_cache(
         assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == cached_entries
 
 
-def test_manifest_scanner_case_insensitive_blacklist(tmp_path):
-    """Test that blacklist matching is case-insensitive."""
-    test_file = tmp_path / "inference_config.json"
-
-    test_file.write_text('{"model": "This is a MaLiCiOuS model"}')
-
-    # Create scanner with lowercase blacklist pattern
-    scanner = ManifestScanner(config={"blacklist_patterns": ["malicious"]})
-
-    # Test scan
-    result = scanner.scan(str(test_file))
-
-    # Check that the mixed-case term was detected
-    blacklist_issues = [
-        issue for issue in result.issues if hasattr(issue, "message") and "Blacklisted term" in issue.message
-    ]
-    assert len(blacklist_issues) > 0
-
-
-def test_manifest_scanner_no_blacklist_clean_file(tmp_path):
-    """Test that clean files with no blacklist patterns pass."""
-    test_file = tmp_path / "config.json"
-    clean_config = {
-        "model_type": "bert",
-        "hidden_size": 768,
-        "architectures": ["BertModel"],
-        "_name_or_path": "bert-base-uncased",
-    }
-
-    test_file.write_text(json.dumps(clean_config))
-
-    scanner = ManifestScanner(config={"blacklist_patterns": ["malware", "trojan"]})
-    result = scanner.scan(str(test_file))
-
-    assert result.success is True
-
-    # Should have a passed blacklist check
-    passed_checks = [check for check in result.checks if check.status == CheckStatus.PASSED]
-    assert any("Blacklist" in check.name for check in passed_checks)
-
-    # Should have no critical issues
-    critical_issues = [issue for issue in result.issues if issue.severity == IssueSeverity.CRITICAL]
-    assert len(critical_issues) == 0
-
-
-def test_manifest_scanner_model_name_policy(tmp_path):
-    """Test model name policy checking."""
-    test_file = tmp_path / "config.json"
-    config_with_model_name = {
-        "model_name": "legitimate_model",
-        "model_type": "bert",
-    }
-
-    test_file.write_text(json.dumps(config_with_model_name))
-
-    scanner = ManifestScanner(config={"blacklist_patterns": []})
-    result = scanner.scan(str(test_file))
-
-    assert result.success is True
-
-    # Should have model name policy checks
-    model_name_checks = [check for check in result.checks if "Model Name Policy" in check.name]
-    assert len(model_name_checks) > 0
-
-
 def test_manifest_scanner_metadata_extraction(tmp_path):
     """Test that model metadata is extracted from config.json files."""
     test_file = tmp_path / "config.json"
@@ -460,74 +385,27 @@ def test_parse_file_read_failure_logs_warning(caplog, capsys):
     )
 
 
-def test_manifest_scanner_yaml_not_handled(tmp_path):
-    """Test that YAML files are not handled by the manifest scanner."""
-    yaml_file = tmp_path / "config.yaml"
-    yaml_file.write_text("model_type: bert\nhidden_size: 768\n")
-
-    scanner = ManifestScanner()
-    assert scanner.can_handle(str(yaml_file)) is False
-
-
-def test_manifest_scanner_yml_not_handled(tmp_path):
-    """Test that .yml files are not handled by the manifest scanner."""
-    yml_file = tmp_path / "config.yml"
-    yml_file.write_text("model_type: gpt2\nhidden_size: 768\n")
-
-    scanner = ManifestScanner()
-    assert scanner.can_handle(str(yml_file)) is False
-
-
-def test_manifest_scanner_can_handle(tmp_path: Path) -> None:
-    """Test that scanner correctly identifies supported files."""
-    scanner = ManifestScanner()
-
-    # Create actual files for testing (scanner requires files to exist)
-    (tmp_path / "config.json").write_text('{"model_type": "test"}')
-    (tmp_path / "generation_config.json").write_text("{}")
-    (tmp_path / "model_index.json").write_text("{}")
-    (tmp_path / "manifest.json").write_text("{}")
-    (tmp_path / "hyperparams.yaml").write_text("model_type: bert\n")
-    (tmp_path / "environment.yml").write_text("name: model-env\n")
-    (tmp_path / "conda.yaml").write_text("name: model-env\n")
-    (tmp_path / "artifact.manifest").write_text('{"model_type": "bert"}')
-    (tmp_path / "weights.model").write_text('{"blob": true}')
-    (tmp_path / "weights.metadata").write_text('{"blob": true}')
-    (tmp_path / "tokenizer_config.json").write_text("{}")
-    (tmp_path / "package.json").write_text("{}")
-    (tmp_path / "tsconfig.json").write_text("{}")
-
-    # Should handle HuggingFace configs
-    assert scanner.can_handle(str(tmp_path / "config.json")) is True
-    assert scanner.can_handle(str(tmp_path / "generation_config.json")) is True
-    assert scanner.can_handle(str(tmp_path / "model_index.json")) is True
-    assert scanner.can_handle(str(tmp_path / "manifest.json")) is True
-    assert scanner.can_handle(str(tmp_path / "hyperparams.yaml")) is True
-    assert scanner.can_handle(str(tmp_path / "environment.yml")) is True
-    assert scanner.can_handle(str(tmp_path / "conda.yaml")) is True
-    assert scanner.can_handle(str(tmp_path / "artifact.manifest")) is True
-    assert scanner.can_handle(str(tmp_path / "weights.model")) is False
-    assert scanner.can_handle(str(tmp_path / "weights.metadata")) is False
-
-    # Should not handle tokenizer configs (excluded)
-    assert scanner.can_handle(str(tmp_path / "tokenizer_config.json")) is False
-
-    # Should not handle non-ML configs
-    assert scanner.can_handle(str(tmp_path / "package.json")) is False
-    assert scanner.can_handle(str(tmp_path / "tsconfig.json")) is False
-
-
-def test_manifest_scanner_flags_blacklist_on_manifest_suffix(tmp_path: Path) -> None:
-    test_file = tmp_path / "artifact.manifest"
-    _write_json_manifest(test_file, description="unsafe model")
-
-    result = ManifestScanner(config={"blacklist_patterns": ["unsafe"]}).scan(str(test_file))
-
-    assert result.success is True
-    assert any(
-        issue.details.get("blacklisted_term") == "unsafe" and issue.severity == IssueSeverity.CRITICAL
-        for issue in result.issues
-    )
+def test_manifest_scanner_owns_only_supported_config_names(tmp_path: Path) -> None:
+    for name, content, accepted in [
+        ("config.json", '{"model_type":"bert"}', True),
+        ("generation_config.json", "{}", True),
+        ("model_index.json", "{}", True),
+        ("manifest.json", "{}", True),
+        ("artifact.manifest", '{"model_type":"bert"}', True),
+        ("hyperparams.yaml", "model_type: bert", True),
+        ("environment.yml", "name: model-env", True),
+        ("conda.yaml", "name: model-env", True),
+        ("config.yaml", "model_type: bert", False),
+        ("config.yml", "model_type: gpt2", False),
+        ("weights.model", '{"blob":true}', False),
+        ("weights.metadata", '{"blob":true}', False),
+        ("tokenizer_config.json", "{}", False),
+        ("package.json", "{}", False),
+        ("tsconfig.json", "{}", False),
+    ]:
+        path = tmp_path / name
+        path.write_text(content, encoding="utf-8")
+        assert ManifestScanner.can_handle(str(path)) is accepted, name
 
 
 def test_manifest_scanner_delegates_malicious_chat_templates_to_jinja_analysis(tmp_path: Path) -> None:
