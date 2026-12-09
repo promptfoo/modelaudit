@@ -5904,11 +5904,11 @@ def test_scan_huggingface_standard_dry_run_refuses_unprobed_renamed_candidate_be
 
 def test_scan_huggingface_standard_dry_run_bounds_metadata_to_plan_deadline() -> None:
     """Repository dry-run metadata must not receive a fresh unbounded timeout after planning."""
-    plan_deadline = cli_module.time.monotonic() + 7.0
     with (
+        patch.object(cli_module, "time", wraps=cli_module.time) as clock,
         patch(
             "modelaudit.utils.sources.huggingface.plan_huggingface_model_download",
-            return_value=_hf_streaming_plan(deadline=plan_deadline, selected_sizes={"model.bin": 512}),
+            return_value=_hf_streaming_plan(deadline=107.0, selected_sizes={"model.bin": 512}),
         ) as mock_plan_download,
         patch(
             "modelaudit.utils.sources.huggingface.get_model_info",
@@ -5922,6 +5922,7 @@ def test_scan_huggingface_standard_dry_run_bounds_metadata_to_plan_deadline() ->
         patch("modelaudit.utils.sources.huggingface.plan_huggingface_streaming_download") as mock_streaming_plan,
         _mock_huggingface_acquisition() as assert_no_acquisition,
     ):
+        clock.monotonic.return_value = 104.0
         result = CliRunner().invoke(
             cli,
             [
@@ -5943,8 +5944,7 @@ def test_scan_huggingface_standard_dry_run_bounds_metadata_to_plan_deadline() ->
     mock_plan_download.assert_called_once()
     assert mock_plan_download.call_args.kwargs["timeout_seconds"] == 7
     assert mock_plan_download.call_args.kwargs["allow_content_probes"] is False
-    metadata_timeout = mock_get_model_info.call_args.kwargs["timeout_seconds"]
-    assert 0 < metadata_timeout <= 7
+    assert mock_get_model_info.call_args.kwargs["timeout_seconds"] == 3
     assert mock_get_model_info.call_args.kwargs["allow_content_probes"] is False
     mock_streaming_plan.assert_not_called()
     assert_no_acquisition()

@@ -526,7 +526,7 @@ def test_enterprise_login_and_profile_use_selected_host_and_bearer(
     assert profile.exit_code == 0, profile.output
     assert "new@example.org" in profile.stdout
     assert "Test Org" in profile.stdout
-    assert "https://app.example" in profile.stdout
+    assert profile.stdout.splitlines().count("App URL: https://app.example") == 1
     assert "new-key" not in login.output + profile.output
     assert send.call_count == 2
     for call in send.call_args_list:
