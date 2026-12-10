@@ -4339,7 +4339,7 @@ def test_scan_file_keeps_rebuild_tensor_v2_warning_when_distribution_lookup_load
     def load_torch_during_distribution_lookup(name: str) -> Any:
         distribution = original_distribution(name)
         if name == "torch":
-            sys.modules["torch"] = ModuleType("torch")
+            monkeypatch.setitem(sys.modules, "torch", ModuleType("torch"))
         return distribution
 
     monkeypatch.setattr(

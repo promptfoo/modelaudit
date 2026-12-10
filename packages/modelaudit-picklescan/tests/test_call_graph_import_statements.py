@@ -200,18 +200,16 @@ def test_trusted_origin_rejects_local_distribution_metadata_outside_trusted_inst
     monkeypatch.syspath_prepend(str(overlay))
     for module_name in ("_pytest._py.path", "_pytest._py", "_pytest"):
         monkeypatch.delitem(sys.modules, module_name, raising=False)
-    call_graph._clear_source_sensitive_caches()
-
-    assert call_graph._trusted_module_origin_kind("_pytest._py.path") is None
+    with _ClearedCallGraphCaches():
+        assert call_graph._trusted_module_origin_kind("_pytest._py.path") is None
 
     monkeypatch.setattr(
         call_graph,
         "_TRUSTED_SITE_PACKAGE_PATHS",
         (*call_graph._TRUSTED_SITE_PACKAGE_PATHS, overlay.resolve()),
     )
-    call_graph._clear_source_sensitive_caches()
-
-    assert call_graph._trusted_module_origin_kind("_pytest._py.path") == "site_packages"
+    with _ClearedCallGraphCaches():
+        assert call_graph._trusted_module_origin_kind("_pytest._py.path") == "site_packages"
 
     shadow_root = tmp_path / "shadow"
     shadow_package_dir = shadow_root / "_pytest" / "_py"
@@ -220,9 +218,8 @@ def test_trusted_origin_rejects_local_distribution_metadata_outside_trusted_inst
     (shadow_package_dir / "__init__.py").write_text("", encoding="utf-8")
     (shadow_package_dir / "path.py").write_text("class LocalPath:\n    pass\n", encoding="utf-8")
     monkeypatch.syspath_prepend(str(shadow_root))
-    call_graph._clear_source_sensitive_caches()
-
-    assert call_graph._trusted_module_origin_kind("_pytest._py.path") is None
+    with _ClearedCallGraphCaches():
+        assert call_graph._trusted_module_origin_kind("_pytest._py.path") is None
 
 
 def test_trusted_origin_rejects_inactive_lookalike_environment(
@@ -242,9 +239,8 @@ def test_trusted_origin_rejects_inactive_lookalike_environment(
     monkeypatch.syspath_prepend(str(site_packages))
     for module_name in ("_pytest._py.path", "_pytest._py", "_pytest"):
         monkeypatch.delitem(sys.modules, module_name, raising=False)
-    call_graph._clear_source_sensitive_caches()
-
-    assert call_graph._trusted_module_origin_kind("_pytest._py.path") is None
+    with _ClearedCallGraphCaches():
+        assert call_graph._trusted_module_origin_kind("_pytest._py.path") is None
 
 
 @pytest.mark.parametrize("encoded_path", [False, True], ids=["literal-path", "fsdecode-bytes-path"])
@@ -278,9 +274,8 @@ def test_trusted_origin_recognizes_active_environment_delegated_overlay(
     monkeypatch.syspath_prepend(str(overlay_site_packages))
     for module_name in ("_pytest._py.path", "_pytest._py", "_pytest"):
         monkeypatch.delitem(sys.modules, module_name, raising=False)
-    call_graph._clear_source_sensitive_caches()
-
-    assert call_graph._trusted_module_origin_kind("_pytest._py.path") == "site_packages"
+    with _ClearedCallGraphCaches():
+        assert call_graph._trusted_module_origin_kind("_pytest._py.path") == "site_packages"
 
 
 @pytest.mark.parametrize("filesystem_errors", ["surrogateescape", "surrogatepass"])
@@ -362,9 +357,8 @@ def test_trusted_origin_ignores_nonexecuted_pth_addsitedir(
     monkeypatch.syspath_prepend(str(overlay_site_packages))
     for module_name in ("_pytest._py.path", "_pytest._py", "_pytest"):
         monkeypatch.delitem(sys.modules, module_name, raising=False)
-    call_graph._clear_source_sensitive_caches()
-
-    assert call_graph._trusted_module_origin_kind("_pytest._py.path") is None
+    with _ClearedCallGraphCaches():
+        assert call_graph._trusted_module_origin_kind("_pytest._py.path") is None
 
 
 def test_legacy_builtin_module_alias_does_not_require_origin_review() -> None:
