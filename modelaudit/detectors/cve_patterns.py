@@ -71,51 +71,23 @@ class CVEAttribution:
 
 
 def analyze_cve_patterns(content: str, binary_content: bytes = b"") -> list[CVEAttribution]:
-    """
-    Analyze content for CVE-specific patterns using multi-line aware detection.
+    """Match CVEs across lines, keeping binary evidence in its original case."""
+    text = _content_for_cve_analysis(content).lower()
+    if not text:
+        return []
 
-    Simple, effective approach that detects CVE patterns across multiple lines
-    instead of requiring everything on a single line.
-
-    Args:
-        content: String content to analyze
-        binary_content: Binary content to analyze
-
-    Returns:
-        List of CVE attributions for detected patterns
-    """
     attributions = []
-
-    # Check CVE-2020-13092 patterns
-    cve_2020_matches = _check_cve_2020_13092_multiline(content, binary_content)
-    if cve_2020_matches:
-        attributions.append(_create_cve_attribution("CVE-2020-13092", cve_2020_matches))
-
-    # Check CVE-2024-34997 patterns
-    cve_2024_matches = _check_cve_2024_34997_multiline(content, binary_content)
-    if cve_2024_matches:
-        attributions.append(_create_cve_attribution("CVE-2024-34997", cve_2024_matches))
-
-    # Check CVE-2026-24747 patterns
-    cve_2026_matches = _check_cve_2026_24747_multiline(content, binary_content)
-    if cve_2026_matches:
-        attributions.append(_create_cve_attribution("CVE-2026-24747", cve_2026_matches))
-
-    # Check CVE-2022-45907 patterns
-    cve_2022_matches = _check_cve_2022_45907_multiline(content, binary_content)
-    if cve_2022_matches:
-        attributions.append(_create_cve_attribution("CVE-2022-45907", cve_2022_matches))
-
-    # Check CVE-2024-5480 patterns
-    cve_5480_matches = _check_cve_2024_5480_multiline(content, binary_content)
-    if cve_5480_matches:
-        attributions.append(_create_cve_attribution("CVE-2024-5480", cve_5480_matches))
-
-    # Check CVE-2024-48063 patterns
-    cve_48063_matches = _check_cve_2024_48063_multiline(content, binary_content)
-    if cve_48063_matches:
-        attributions.append(_create_cve_attribution("CVE-2024-48063", cve_48063_matches))
-
+    for cve_id, check in (
+        ("CVE-2020-13092", _check_cve_2020_13092_multiline),
+        ("CVE-2024-34997", _check_cve_2024_34997_multiline),
+        ("CVE-2026-24747", _check_cve_2026_24747_multiline),
+        ("CVE-2022-45907", _check_cve_2022_45907_multiline),
+        ("CVE-2024-5480", _check_cve_2024_5480_multiline),
+        ("CVE-2024-48063", _check_cve_2024_48063_multiline),
+    ):
+        matches = check(text, binary_content)
+        if matches:
+            attributions.append(_create_cve_attribution(cve_id, matches))
     return attributions
 
 
@@ -131,7 +103,7 @@ _DOCUMENTATION_LINE_PREFIXES = ("#", '"""', "'''", "warning:", "note:")
 
 
 def _is_documentation_line(line: str) -> bool:
-    return any(line.startswith(prefix) for prefix in _DOCUMENTATION_LINE_PREFIXES)
+    return line.startswith(_DOCUMENTATION_LINE_PREFIXES)
 
 
 def _is_primarily_documentation(content: str) -> bool:
@@ -158,131 +130,49 @@ def _content_for_cve_analysis(content: str) -> str:
     return "\n".join(executable_lines)
 
 
-def _check_cve_2020_13092_multiline(content: str, binary_content: bytes) -> list[str]:
-    """
-    Check for CVE-2020-13092 using multi-line aware detection.
+def _binary_matches(data: bytes, *indicators: bytes) -> list[str]:
+    return [indicator.decode() for indicator in indicators if indicator in data]
 
-    CVE-2020-13092: sklearn <= 0.23.0 joblib.load deserialization vulnerability
-    Real malicious code spreads indicators across multiple lines.
-    """
-    matches = []
-    analysis_content = _content_for_cve_analysis(content)
-    if not analysis_content:
+
+# __reduce__ alone is normal in legitimate ML pickles.
+_DANGEROUS_OPERATIONS = ("os.system", "subprocess", "eval(", "exec(")
+
+
+def _check_cve_2020_13092_multiline(text: str, data: bytes) -> list[str]:
+    """Check sklearn/joblib deserialization for dangerous operations."""
+    if "sklearn" not in text and "joblib" not in text:
         return []
-    content_lower = analysis_content.lower()
+    if not any(op in text for op in _DANGEROUS_OPERATIONS):
+        return []
 
-    # Required indicators for CVE-2020-13092
-    sklearn_indicators = ["sklearn", "joblib"]
-    # NOTE: __reduce__ was removed because it appears in ALL pickle files
-    # (it is a standard Python serialization protocol method). Keeping it
-    # caused false positives on every legitimate ML model.
-    dangerous_operations = ["os.system", "subprocess", "eval(", "exec("]
-    loading_operations = ["joblib.load", "joblib.dump", "pickle.load"]
-
-    # Check if we have sklearn/joblib context
-    has_sklearn = any(indicator in content_lower for indicator in sklearn_indicators)
-
-    # Check if we have dangerous operations
-    has_dangerous = any(op in content_lower for op in dangerous_operations)
-
-    # Check if we have loading operations (vulnerability trigger)
-    has_loading = any(op in content_lower for op in loading_operations)
-
-    # Also check binary content for additional evidence
-    binary_indicators = []
-    for indicator in [b"os.system", b"subprocess"]:
-        if indicator in binary_content:
-            binary_indicators.append(indicator.decode("utf-8", errors="ignore"))
-
-    # CVE-2020-13092 detection logic:
-    # Need sklearn/joblib context AND dangerous operations
-    if has_sklearn and has_dangerous:
-        matches.append("sklearn/joblib context with dangerous operations")
-
-        # Higher confidence if loading operations present
-        if has_loading:
-            matches.append("loading operations present")
-
-        # Higher confidence with binary evidence
-        if binary_indicators:
-            matches.extend(binary_indicators)
-
-        # Check for specific dangerous combinations
-        if "os.system" in content_lower and "subprocess" in content_lower:
-            matches.append("os.system with subprocess (high risk)")
-
+    matches = ["sklearn/joblib context with dangerous operations"]
+    if any(op in text for op in ("joblib.load", "joblib.dump", "pickle.load")):
+        matches.append("loading operations present")
+    matches.extend(_binary_matches(data, b"os.system", b"subprocess"))
+    if "os.system" in text and "subprocess" in text:
+        matches.append("os.system with subprocess (high risk)")
     return matches
 
 
-def _check_cve_2024_34997_multiline(content: str, binary_content: bytes) -> list[str]:
-    """
-    Check for CVE-2024-34997 using multi-line aware detection.
-
-    CVE-2024-34997: joblib v1.4.2 NumpyArrayWrapper deserialization vulnerability
-    Real malicious code spreads indicators across multiple lines.
-    """
-    matches = []
-    analysis_content = _content_for_cve_analysis(content)
-    if not analysis_content:
+def _check_cve_2024_34997_multiline(text: str, data: bytes) -> list[str]:
+    """Check joblib NumpyArrayWrapper deserialization."""
+    if not any(marker in text for marker in ("numpyarraywrapper", "read_array", "numpy_pickle")):
         return []
-    content_lower = analysis_content.lower()
+    if "pickle.load" not in text and not any(op in text for op in _DANGEROUS_OPERATIONS):
+        return []
 
-    # Required indicators for CVE-2024-34997
-    numpy_indicators = ["numpyarraywrapper", "read_array", "numpy_pickle"]
-    # NOTE: __reduce__ was removed because it appears in ALL pickle files
-    dangerous_operations = ["pickle.load", "os.system", "subprocess", "eval(", "exec("]
-    joblib_context = ["joblib", "joblib.cache"]
-
-    # Check if we have numpy wrapper context
-    has_numpy = any(indicator in content_lower for indicator in numpy_indicators)
-
-    # Check if we have dangerous operations
-    has_dangerous = any(op in content_lower for op in dangerous_operations)
-
-    # Check if we have joblib context
-    has_joblib = any(context in content_lower for context in joblib_context)
-
-    # Also check binary content for additional evidence
-    binary_indicators = []
-    for indicator in [b"NumpyArrayWrapper", b"read_array", b"os.system"]:
-        if indicator in binary_content:
-            binary_indicators.append(indicator.decode("utf-8", errors="ignore"))
-
-    # CVE-2024-34997 detection logic:
-    # Need numpy wrapper context AND dangerous operations
-    if has_numpy and has_dangerous:
-        matches.append("NumpyArrayWrapper context with dangerous operations")
-
-        # Higher confidence with joblib context
-        if has_joblib:
-            matches.append("joblib context present")
-
-        # Higher confidence with binary evidence
-        if binary_indicators:
-            matches.extend(binary_indicators)
-
-        # Check for specific dangerous combinations
-        if "pickle.load" in content_lower and "numpyarraywrapper" in content_lower:
-            matches.append("NumpyArrayWrapper with pickle.load (high risk)")
-
+    matches = ["NumpyArrayWrapper context with dangerous operations"]
+    if "joblib" in text:
+        matches.append("joblib context present")
+    matches.extend(_binary_matches(data, b"NumpyArrayWrapper", b"read_array", b"os.system"))
+    if "pickle.load" in text and "numpyarraywrapper" in text:
+        matches.append("NumpyArrayWrapper with pickle.load (high risk)")
     return matches
 
 
-def _check_cve_2026_24747_multiline(content: str, binary_content: bytes) -> list[str]:
-    """
-    Check for CVE-2026-24747 using multi-line aware detection.
-
-    CVE-2026-24747: PyTorch < 2.10.0 weights_only restricted unpickler bypass
-    via SETITEM/SETITEMS abuse on non-dict objects and tensor metadata mismatches.
-    """
-    matches = []
-    analysis_content = _content_for_cve_analysis(content)
-    if not analysis_content:
-        return []
-    content_lower = analysis_content.lower()
-
-    # Required indicators for CVE-2026-24747
-    pytorch_indicators = [
+def _check_cve_2026_24747_multiline(text: str, data: bytes) -> list[str]:
+    """Check PyTorch weights_only bypass via SETITEM(S) or tensor metadata."""
+    pytorch_indicators = (
         "_rebuild_tensor",
         "torch._utils",
         "torch.storage",
@@ -290,173 +180,65 @@ def _check_cve_2026_24747_multiline(content: str, binary_content: bytes) -> list
         "longstorage",
         "halfstorage",
         "bfloat16storage",
-    ]
-    setitem_indicators = ["setitem", "setitems"]
-    storage_indicators = ["storage_offset", "element_size", "numel"]
-    metadata_mismatch_indicators = [
-        "storage_size",
-        "nbytes",
-        "untyped_storage",
-        "storage_offset",
-    ]
+    )
+    if not any(marker in text for marker in pytorch_indicators):
+        return []
 
-    has_pytorch = any(indicator in content_lower for indicator in pytorch_indicators)
-    has_setitem = any(indicator in content_lower for indicator in setitem_indicators)
-    has_storage = any(indicator in content_lower for indicator in storage_indicators)
-    has_metadata_mismatch = sum(1 for ind in metadata_mismatch_indicators if ind in content_lower) >= 2
-
-    # Binary content evidence
-    binary_indicators = []
-    for indicator in [b"_rebuild_tensor", b"SETITEM", b"storage_offset", b"torch._utils"]:
-        if indicator in binary_content:
-            binary_indicators.append(indicator.decode("utf-8", errors="ignore"))
-
-    # Detection logic: Need PyTorch tensor reconstruction context AND
-    # either SETITEM abuse or metadata-mismatch evidence
-    if has_pytorch and has_setitem:
-        matches.append("PyTorch tensor reconstruction with SETITEM operations")
-
+    has_storage = any(marker in text for marker in ("storage_offset", "element_size", "numel"))
+    mismatch_indicators = ("storage_size", "nbytes", "untyped_storage", "storage_offset")
+    if "setitem" in text:
+        matches = ["PyTorch tensor reconstruction with SETITEM operations"]
         if has_storage:
             matches.append("tensor storage metadata present")
-
-        if binary_indicators:
-            matches.extend(binary_indicators)
-
-    # Independent metadata-mismatch vector (no SETITEM required)
-    elif has_pytorch and has_metadata_mismatch:
-        matches.append("PyTorch tensor metadata mismatch indicators")
-        if binary_indicators:
-            matches.extend(binary_indicators)
-    # Broader storage-metadata path: tensor reconstruction + storage context
-    elif has_pytorch and has_storage:
-        matches.append("PyTorch tensor reconstruction with suspicious storage metadata context")
-        if binary_indicators:
-            matches.extend(binary_indicators)
-
+    elif sum(marker in text for marker in mismatch_indicators) >= 2:
+        matches = ["PyTorch tensor metadata mismatch indicators"]
+    elif has_storage:
+        matches = ["PyTorch tensor reconstruction with suspicious storage metadata context"]
+    else:
+        return []
+    matches.extend(_binary_matches(data, b"_rebuild_tensor", b"SETITEM", b"storage_offset", b"torch._utils"))
     return matches
 
 
-def _check_cve_2022_45907_multiline(content: str, binary_content: bytes) -> list[str]:
-    """
-    Check for CVE-2022-45907 using multi-line aware detection.
-
-    CVE-2022-45907: PyTorch < 1.13.1 torch.jit.annotations.parse_type_line uses eval() unsafely,
-    allowing arbitrary code execution via crafted type annotations.
-    """
-    matches = []
-    analysis_content = _content_for_cve_analysis(content)
-    if not analysis_content:
+def _check_cve_2022_45907_multiline(text: str, data: bytes) -> list[str]:
+    """Check torch.jit.annotations for execution of crafted type annotations."""
+    if "parse_type_line" not in text and "jit.annotations" not in text:
         return []
-    content_lower = analysis_content.lower()
+    if not any(op in text for op in ("eval", "exec", "compile")):
+        return []
 
-    # Required indicators for CVE-2022-45907
-    jit_indicators = ["parse_type_line", "torch.jit.annotations", "jit.annotations"]
-    eval_indicators = ["eval", "exec", "compile"]
-
-    has_jit = any(indicator in content_lower for indicator in jit_indicators)
-    has_eval = any(indicator in content_lower for indicator in eval_indicators)
-
-    # Binary content evidence
-    binary_indicators = []
-    for indicator in [b"parse_type_line", b"torch.jit.annotations", b"eval"]:
-        if indicator in binary_content:
-            binary_indicators.append(indicator.decode("utf-8", errors="ignore"))
-
-    if has_jit and has_eval:
-        matches.append("torch.jit.annotations context with eval/exec operations")
-
-        if binary_indicators:
-            matches.extend(binary_indicators)
-
-        if "parse_type_line" in content_lower and "eval" in content_lower:
-            matches.append("parse_type_line with eval (high risk)")
-
+    matches = ["torch.jit.annotations context with eval/exec operations"]
+    matches.extend(_binary_matches(data, b"parse_type_line", b"torch.jit.annotations", b"eval"))
+    if "parse_type_line" in text and "eval" in text:
+        matches.append("parse_type_line with eval (high risk)")
     return matches
 
 
-def _check_cve_2024_5480_multiline(content: str, binary_content: bytes) -> list[str]:
-    """
-    Check for CVE-2024-5480 using multi-line aware detection.
-
-    CVE-2024-5480: PyTorch < 2.2.3 torch.distributed.rpc framework doesn't validate
-    function calls; attacker sends eval/exec as PythonUDF.
-    """
-    matches = []
-    analysis_content = _content_for_cve_analysis(content)
-    if not analysis_content:
+def _check_cve_2024_5480_multiline(text: str, data: bytes) -> list[str]:
+    """Check torch.distributed.rpc for arbitrary callable execution."""
+    if not any(marker in text for marker in ("torch.distributed.rpc", "rpc_sync", "rpc_async", "pythonudf")):
         return []
-    content_lower = analysis_content.lower()
+    if not any(op in text for op in ("eval", "exec", "__import__", "os.system", "subprocess")):
+        return []
 
-    # Required indicators for CVE-2024-5480
-    rpc_indicators = ["torch.distributed.rpc", "rpc_sync", "rpc_async", "pythonudf"]
-    # Broader dangerous callable list: CVE-2024-5480 allows arbitrary callable
-    # execution, not just eval/exec
-    dangerous_callable_indicators = [
-        "eval",
-        "exec",
-        "__import__",
-        "os.system",
-        "subprocess",
-        "builtins.eval",
-        "builtins.exec",
-    ]
-
-    has_rpc = any(indicator in content_lower for indicator in rpc_indicators)
-    has_eval = any(indicator in content_lower for indicator in dangerous_callable_indicators)
-
-    # Binary content evidence
-    binary_indicators = []
-    for indicator in [b"torch.distributed.rpc", b"rpc_sync", b"PythonUDF", b"rpc_async"]:
-        if indicator in binary_content:
-            binary_indicators.append(indicator.decode("utf-8", errors="ignore"))
-
-    if has_rpc and has_eval:
-        matches.append("torch.distributed.rpc context with eval/exec operations")
-
-        if binary_indicators:
-            matches.extend(binary_indicators)
-
-        if "pythonudf" in content_lower and ("eval" in content_lower or "exec" in content_lower):
-            matches.append("PythonUDF with eval/exec (high risk)")
-
+    matches = ["torch.distributed.rpc context with eval/exec operations"]
+    matches.extend(_binary_matches(data, b"torch.distributed.rpc", b"rpc_sync", b"PythonUDF", b"rpc_async"))
+    if "pythonudf" in text and ("eval" in text or "exec" in text):
+        matches.append("PythonUDF with eval/exec (high risk)")
     return matches
 
 
-def _check_cve_2024_48063_multiline(content: str, binary_content: bytes) -> list[str]:
-    """
-    Check for CVE-2024-48063 using multi-line aware detection.
-
-    CVE-2024-48063: PyTorch < 2.5.0 torch.distributed.rpc.RemoteModule deserialization
-    RCE via pickle. Disputed as "intended behavior."
-    """
-    matches = []
-    analysis_content = _content_for_cve_analysis(content)
-    if not analysis_content:
+def _check_cve_2024_48063_multiline(text: str, data: bytes) -> list[str]:
+    """Check RemoteModule deserialization (disputed as intended behavior)."""
+    if "remotemodule" not in text and "remote_module_pickled" not in text:
         return []
-    content_lower = analysis_content.lower()
+    if not any(op in text for op in ("__reduce__", "pickle", "deserializ", "unpickl")):
+        return []
 
-    # Required indicators for CVE-2024-48063
-    remote_indicators = ["remotemodule", "remote_module_pickled", "torch.distributed.rpc.remotemodule"]
-    deser_indicators = ["__reduce__", "pickle", "deserializ", "unpickl"]
-
-    has_remote = any(indicator in content_lower for indicator in remote_indicators)
-    has_deser = any(indicator in content_lower for indicator in deser_indicators)
-
-    # Binary content evidence
-    binary_indicators = []
-    for indicator in [b"RemoteModule", b"remote_module_pickled", b"torch.distributed.rpc"]:
-        if indicator in binary_content:
-            binary_indicators.append(indicator.decode("utf-8", errors="ignore"))
-
-    if has_remote and has_deser:
-        matches.append("RemoteModule context with deserialization operations")
-
-        if binary_indicators:
-            matches.extend(binary_indicators)
-
-        if "remotemodule" in content_lower and "__reduce__" in content_lower:
-            matches.append("RemoteModule with __reduce__ (high risk)")
-
+    matches = ["RemoteModule context with deserialization operations"]
+    matches.extend(_binary_matches(data, b"RemoteModule", b"remote_module_pickled", b"torch.distributed.rpc"))
+    if "remotemodule" in text and "__reduce__" in text:
+        matches.append("RemoteModule with __reduce__ (high risk)")
     return matches
 
 
@@ -594,19 +376,16 @@ def enhance_scan_result_with_cve(scan_result: Any, detected_patterns: list[str],
         detected_patterns: List of detected pattern strings
         binary_content: Binary content that was scanned
     """
-    # Analyze for CVE patterns
-    cve_attributions = analyze_cve_patterns(" ".join(detected_patterns), binary_content)
+    _record_cve_attributions(scan_result, analyze_cve_patterns(" ".join(detected_patterns), binary_content))
 
-    # Add CVE information to scan result metadata
-    if cve_attributions:
-        scan_result.metadata["cve_attributions"] = [attr.to_dict() for attr in cve_attributions]
-        scan_result.metadata["cve_risk_score"] = calculate_cve_risk_score(cve_attributions)
-        scan_result.metadata["cve_count"] = len(cve_attributions)
 
-        # Add highest severity CVE to metadata
-        highest_cvss = max(attr.cvss for attr in cve_attributions)
-        highest_cve = next(attr for attr in cve_attributions if attr.cvss == highest_cvss)
-        scan_result.metadata["primary_cve"] = highest_cve.cve_id
+def _record_cve_attributions(scan_result: Any, attributions: list[CVEAttribution]) -> None:
+    if not attributions:
+        return
+    scan_result.metadata["cve_attributions"] = [attr.to_dict() for attr in attributions]
+    scan_result.metadata["cve_risk_score"] = calculate_cve_risk_score(attributions)
+    scan_result.metadata["cve_count"] = len(attributions)
+    scan_result.metadata["primary_cve"] = max(attributions, key=lambda attr: attr.cvss).cve_id
 
 
 def format_cve_report(attributions: list[CVEAttribution]) -> str:

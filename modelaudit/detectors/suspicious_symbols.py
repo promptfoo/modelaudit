@@ -944,78 +944,33 @@ JINJA2_SSTI_PATTERNS = {
 
 
 def get_all_suspicious_patterns() -> dict[str, Any]:
-    """
-    Get all suspicious patterns for testing or analysis.
+    """Return the security pattern categories and their risk levels."""
 
-    Returns:
-        Dictionary containing all pattern categories with metadata
-    """
+    def category(patterns: object, description: str, risk_level: str) -> dict[str, object]:
+        return {"patterns": patterns, "description": description, "risk_level": risk_level}
+
     return {
-        "pickle_globals": {
-            "patterns": SUSPICIOUS_GLOBALS,
-            "description": "Dangerous Python modules/functions in pickle files",
-            "risk_level": "HIGH",
-        },
-        "pickle_strings": {
-            "patterns": SUSPICIOUS_STRING_PATTERNS,
-            "description": "Regex patterns for malicious code strings",
-            "risk_level": "MEDIUM-HIGH",
-        },
-        "dangerous_builtins": {
-            "patterns": DANGEROUS_BUILTINS,
-            "description": "Builtin functions enabling dynamic code execution",
-            "risk_level": "HIGH",
-        },
-        "dangerous_opcodes": {
-            "patterns": sorted(DANGEROUS_OPCODES),
-            "description": "Pickle opcodes that can trigger code execution",
-            "risk_level": "HIGH",
-        },
-        "tensorflow_ops": {
-            "patterns": SUSPICIOUS_OPS,
-            "description": "Dangerous TensorFlow operations",
-            "risk_level": "HIGH",
-        },
-        "tensorflow_dangerous_ops": {
-            "patterns": TENSORFLOW_DANGEROUS_OPS,
-            "description": "TensorFlow operations with security risk explanations",
-            "risk_level": "CRITICAL",
-        },
-        "keras_layers": {
-            "patterns": SUSPICIOUS_LAYER_TYPES,
-            "description": "Risky Keras layer types",
-            "risk_level": "MEDIUM",
-        },
-        "config_properties": {
-            "patterns": SUSPICIOUS_CONFIG_PROPERTIES,
-            "description": "Dangerous configuration keys",
-            "risk_level": "MEDIUM",
-        },
-        "manifest_patterns": {
-            "patterns": SUSPICIOUS_CONFIG_PATTERNS,
-            "description": "Manifest file security patterns",
-            "risk_level": "MEDIUM",
-        },
-        "metadata_strings": {
-            "patterns": SUSPICIOUS_METADATA_PATTERNS,
-            "description": "Regex patterns for suspicious metadata values in model files",
-            "risk_level": "MEDIUM",
-        },
-        "jinja2_ssti": {
-            "patterns": JINJA2_SSTI_PATTERNS,
-            "description": "Jinja2 Server-Side Template Injection patterns",
-            "risk_level": "CRITICAL",
-        },
-        "cve_patterns": {
-            "patterns": CVE_COMBINED_PATTERNS,
-            "description": "CVE-specific vulnerability patterns",
-            "risk_level": "CRITICAL",
-        },
-        "cve_binary_signatures": {
-            "patterns": CVE_BINARY_PATTERNS,
-            "description": "Binary signatures for CVE detection",
-            "risk_level": "HIGH",
-        },
+        "pickle_globals": category(SUSPICIOUS_GLOBALS, "Dangerous Python modules/functions in pickle files", "HIGH"),
+        "pickle_strings": category(
+            SUSPICIOUS_STRING_PATTERNS, "Regex patterns for malicious code strings", "MEDIUM-HIGH"
+        ),
+        "dangerous_builtins": category(DANGEROUS_BUILTINS, "Builtin functions enabling dynamic code execution", "HIGH"),
+        "dangerous_opcodes": category(
+            sorted(DANGEROUS_OPCODES), "Pickle opcodes that can trigger code execution", "HIGH"
+        ),
+        "tensorflow_ops": category(SUSPICIOUS_OPS, "Dangerous TensorFlow operations", "HIGH"),
+        "tensorflow_dangerous_ops": category(
+            TENSORFLOW_DANGEROUS_OPS, "TensorFlow operations with security risk explanations", "CRITICAL"
+        ),
+        "keras_layers": category(SUSPICIOUS_LAYER_TYPES, "Risky Keras layer types", "MEDIUM"),
+        "config_properties": category(SUSPICIOUS_CONFIG_PROPERTIES, "Dangerous configuration keys", "MEDIUM"),
+        "manifest_patterns": category(SUSPICIOUS_CONFIG_PATTERNS, "Manifest file security patterns", "MEDIUM"),
+        "metadata_strings": category(
+            SUSPICIOUS_METADATA_PATTERNS, "Regex patterns for suspicious metadata values in model files", "MEDIUM"
+        ),
+        "jinja2_ssti": category(JINJA2_SSTI_PATTERNS, "Jinja2 Server-Side Template Injection patterns", "CRITICAL"),
+        "cve_patterns": category(CVE_COMBINED_PATTERNS, "CVE-specific vulnerability patterns", "CRITICAL"),
+        "cve_binary_signatures": category(CVE_BINARY_PATTERNS, "Binary signatures for CVE detection", "HIGH"),
     }
 
 
