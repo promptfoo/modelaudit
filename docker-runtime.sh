@@ -5,7 +5,7 @@ set -eu
 cd /
 variant=$1
 set -- base-files ca-certificates netbase tzdata \
-    libc6 libcrypt1 libgcc-s1 gcc-14-base libstdc++6 libffi8 \
+    libc-bin libc6 libcrypt1 libgcc-s1 gcc-14-base libstdc++6 libffi8 \
     libssl3t64 openssl openssl-provider-legacy \
     libbz2-1.0 liblzma5 libzstd1 zlib1g \
     libdb5.3t64 libgdbm6t64 libsqlite3-0 libuuid1 \
@@ -22,8 +22,14 @@ mkdir -p /rootfs/var/lib/dpkg/info
 dpkg-query --status "$@" > /rootfs/var/lib/dpkg/status
 dpkg-query --show --showformat='${binary:Package}\n' "$@" > /tmp/packages
 while read -r package; do
-    cp -a /var/lib/dpkg/info/"$package".* /rootfs/var/lib/dpkg/info/
-    cat "/var/lib/dpkg/info/$package.list"
+    if [ "$package" = libc-bin ]; then
+        # LANG=C.UTF-8 needs locale data from libc-bin, but none of its tools.
+        grep -E '^(/usr/lib/locale/C[.]utf8(/|$)|/usr/share/doc/libc-bin/copyright$)' \
+            /var/lib/dpkg/info/libc-bin.list > /rootfs/var/lib/dpkg/info/libc-bin.list
+    else
+        cp -a /var/lib/dpkg/info/"$package".* /rootfs/var/lib/dpkg/info/
+    fi
+    cat "/rootfs/var/lib/dpkg/info/$package.list"
 done < /tmp/packages > /tmp/paths
 
 # Python slim excludes some docs. Keep symlinks even if their targets are

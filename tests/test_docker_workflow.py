@@ -159,6 +159,24 @@ def test_final_stage_loads_native_libraries_as_appuser(dockerfile: str, extra_mo
     assert expected <= set(imports.removeprefix("import ").split(", "))
 
 
+def test_minimal_runtime_changes_check_every_image() -> None:
+    workflow = _load_workflow("docker-image-test.yml")
+    filter_step = next(step for step in _job_steps(workflow, "changes") if step.get("id") == "filter")
+    filters = yaml.safe_load(filter_step["with"]["filters"])
+    triggers = _workflow_triggers(workflow)["pull_request"]["paths"]
+    for paths in (triggers, filters["docker"], filters["full-image"]):
+        assert "docker-entrypoint.py" in paths
+    for paths in [triggers, *filters.values()]:
+        assert {"docker-runtime.sh", "tests/docker_runtime.py"} <= set(paths)
+    for image in ("lightweight", "full", "tensorflow"):
+        steps = _job_steps(workflow, f"build-test-{image}")
+        check = _step_by_name(steps, "Check minimal runtime")
+        assert check["env"]["VARIANT"] == image
+        assert "--network none --read-only --tmpfs /tmp --cap-drop ALL" in check["run"]
+        assert "--security-opt no-new-privileges" in check["run"]
+        assert '--entrypoint python "modelaudit:$VARIANT" -I - "$VARIANT" < tests/docker_runtime.py' in check["run"]
+
+
 def test_compose_protects_model_inputs_and_limits_privileges() -> None:
     services = yaml.safe_load((_REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
     assert set(services) == {"modelaudit-base", "modelaudit-full", "modelaudit-tensorflow"}
@@ -171,6 +189,8 @@ def test_compose_protects_model_inputs_and_limits_privileges() -> None:
 
 
 def test_full_entrypoint_uses_isolated_python() -> None:
+    # Docker CI also watches the retired entrypoint path for reintroductions.
+    assert not (_REPO_ROOT / "docker-entrypoint.sh").exists()
     lines = _dockerfile_lines("Dockerfile.full")
     assert 'ENTRYPOINT ["/usr/local/bin/python", "-I", "/usr/local/bin/docker-entrypoint.py"]' in lines
 
