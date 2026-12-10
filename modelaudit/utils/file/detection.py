@@ -10747,6 +10747,21 @@ def find_sharded_files(directory: str) -> list[str]:
 _EXTENSION_FORMAT_MAP = get_extension_format_map()
 
 
+def is_compressed_tokenizer_name(path: str | Path) -> bool:
+    """Recognize filename-routed tokenizers under one or more supported wrappers."""
+    name = Path(path)
+    if name.suffix.lower() not in _COMPRESSED_EXTENSION_CODECS:
+        return False
+    while name.suffix.lower() in _COMPRESSED_EXTENSION_CODECS:
+        name = name.with_suffix("")
+    return name.suffix.lower() in {".vocab", ".model", ".proto"} or name.name.lower() in {
+        "tokenizer.json",
+        "tokenizer",
+        "spiece",
+        "sentencepiece",
+    }
+
+
 def detect_format_from_extension_pattern_matching(extension: FileExtension) -> FileFormat:
     """Detect format from the descriptor-owned extension-format policy."""
     return _EXTENSION_FORMAT_MAP.get(extension.lower(), "unknown")
@@ -10775,6 +10790,7 @@ def validate_file_type_with_formats(
     header_format: str,
     ext_format: str,
     *,
+    compressed_wrapper_name: str | None = None,
     gzip_tar_trailing_status: _GzipTarTrailingStatus | object | None = _GZIP_TAR_STATUS_UNSET,
 ) -> bool:
     """Validate file type using precomputed magic/header and extension formats."""
@@ -10783,10 +10799,10 @@ def validate_file_type_with_formats(
         if ext_format == "unknown":
             return True
 
-        # Small files (< 4 bytes) are always valid - can't determine magic bytes reliably
+        # Tiny files are ambiguous, but cannot be complete compression wrappers.
         file_path = Path(path)
         if file_path.is_file() and file_path.stat().st_size < 4:
-            return True
+            return compressed_wrapper_name is None
 
         # Handle special cases where different formats are compatible first
         # before doing the unknown header check
@@ -10874,7 +10890,7 @@ def validate_file_type_with_formats(
 
         # Standalone compressed wrappers must match their declared codecs.
         if ext_format == "compressed":
-            file_extension = Path(path).suffix.lower()
+            file_extension = Path(compressed_wrapper_name or path).suffix.lower()
             expected_codec = _COMPRESSED_EXTENSION_CODECS.get(file_extension)
             if expected_codec is None:
                 return False

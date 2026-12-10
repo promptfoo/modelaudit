@@ -13,7 +13,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import AnyUrl, BaseModel
 
@@ -40,6 +40,7 @@ from modelaudit.integrations.license_checker import (
     collect_license_metadata,
 )
 from modelaudit.models import ModelAuditResultModel, ScanConfigModel, create_initial_audit_result
+from modelaudit.scanner_registry_metadata import EXTENSION_FORMAT_MAP
 from modelaudit.scanner_results import (
     ACTIONABLE_FAILED_CHECKS_METADATA_KEY,
     INCONCLUSIVE_SCAN_OUTCOME,
@@ -111,6 +112,7 @@ from modelaudit.utils import (
     should_skip_file,
 )
 from modelaudit.utils._path_hardening import _file_stat_matches
+from modelaudit.utils.file._compression import COMPRESSED_WRAPPER_NAME_CONFIG_KEY, compressed_wrapper_name
 from modelaudit.utils.file.detection import (
     EXECUTABLE_ZIP_POLYGLOT_FORMAT,
     LLAMAFILE_ROUTING_INCONCLUSIVE_FORMAT,
@@ -140,6 +142,7 @@ from modelaudit.utils.file.detection import (
     huggingface_tokenizer_json_eof_proof_scope,
     huggingface_tokenizer_json_has_jax_route_evidence,
     huggingface_tokenizer_json_has_template_route_evidence,
+    is_compressed_tokenizer_name,
     is_confirmed_jax_json_checkpoint_file,
     is_huggingface_tokenizer_json_file,
     is_jax_json_checkpoint_file,
@@ -3206,35 +3209,31 @@ def _hf_cache_snapshot_alias_has_safe_parent_components(snapshot_path: Path, hf_
     return False
 
 
-def _should_scan_hf_cache_alias_lexically(
-    snapshot_path: Path, hf_cache_root: Path | None, resolved_path: Path | None = None
-) -> bool:
-    """Retain snapshot names for ONNX sidecars, tokenizers, and compressed payloads."""
+def _hf_cache_alias_route(
+    snapshot_path: Path, hf_cache_root: Path | None, resolved_path: Path
+) -> Literal["lexical", "compressed"] | None:
+    """Compressed aliases retain their wrapper name but read only the validated blob."""
     suffix = snapshot_path.suffix.lower()
     if suffix == ".onnx":
-        return True
+        return "lexical"
     if not _hf_cache_snapshot_alias_has_safe_parent_components(snapshot_path, hf_cache_root):
-        return False
-    from .scanners.compressed_scanner import CompressedScanner
-
-    if suffix in CompressedScanner.supported_extensions:
-        if resolved_path is None:
-            return False
-        try:
-            with resolved_path.open("rb") as handle:
-                codec = CompressedScanner._detect_codec_from_header(handle.read(8))
-            return codec == CompressedScanner._expected_codec_for_path(str(snapshot_path))
-        except OSError:
-            return False
+        return None
     if snapshot_path.name.lower() == "tokenizer.json" or suffix == ".vocab":
         from .utils.tokenizer import is_tokenizer_artifact
 
         if is_tokenizer_artifact(snapshot_path):
-            return True
+            return "lexical"
+    if is_compressed_tokenizer_name(snapshot_path):
+        # Never resolve ONNX sidecars relative to the shared blobs directory.
+        if detect_file_format_for_skip_filter(str(resolved_path)) != "onnx":
+            return "compressed"
+        if snapshot_path.resolve(strict=True) != resolved_path:
+            raise OSError("Hugging Face ONNX alias changed during scan")
+        return "lexical"
     try:
-        return detect_file_format_for_skip_filter(str(snapshot_path)) == "onnx"
+        return "lexical" if detect_file_format_for_skip_filter(str(snapshot_path)) == "onnx" else None
     except (OSError, RuntimeError, ValueError):
-        return False
+        return None
 
 
 def _unclassified_symlink_names(root: str, dirs: list[str], files: list[str]) -> list[str]:
@@ -3596,7 +3595,11 @@ def scan_model_directory_or_file(
             directory_walk_covered_directories: set[str] = set()
             hf_shard_blob_paths: set[str] = set()
             hf_alias_hash_sources: dict[str, str] = {}
-            hf_compressed_alias_sources: dict[str, str] = {}
+            hf_compressed_aliases: set[str] = set()
+
+            def content_source(file_path: str) -> str:
+                return hf_alias_hash_sources[file_path] if file_path in hf_compressed_aliases else file_path
+
             weight_snapshot_aliases: dict[str, Path] = {}
             reported_traversal_targets: set[str] = set()
 
@@ -3921,19 +3924,23 @@ def scan_model_directory_or_file(
                     route_hf_shard_alias = (
                         is_hf_cache_symlink and resolved_file.exists() and snapshot_shard_family_key is not None
                     )
-                    route_hf_alias = is_hf_cache_symlink and _should_scan_hf_cache_alias_lexically(
-                        snapshot_path,
-                        hf_cache_root,
-                        resolved_file,
-                    )
-                    route_hf_compressed_alias = False
-                    if route_hf_alias:
-                        from .scanners.compressed_scanner import CompressedScanner
-
-                        route_hf_compressed_alias = (
-                            snapshot_path.suffix.lower() in CompressedScanner.supported_extensions
-                        )
-                    scan_source = snapshot_path if route_hf_shard_alias or route_hf_alias else resolved_file
+                    hf_alias_route = None
+                    if is_hf_cache_symlink:
+                        try:
+                            hf_alias_route = _hf_cache_alias_route(snapshot_path, hf_cache_root, resolved_file)
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            aggregate_hash_complete = False
+                            scan_metadata["has_operational_errors"] = True
+                            _add_issue_to_model(
+                                results,
+                                f"Hugging Face snapshot alias unavailable: {exc}",
+                                severity=IssueSeverity.INFO.value,
+                                location=file_path,
+                                details={"analysis_incomplete": True, "operational_error": True},
+                            )
+                            continue
+                    route_hf_compressed_alias = hf_alias_route == "compressed"
+                    scan_source = snapshot_path if route_hf_shard_alias or hf_alias_route else resolved_file
 
                     # Skip non-model files early if filtering is enabled
                     # Note: skip_file_types parameter already contains the correct value
@@ -3986,10 +3993,7 @@ def scan_model_directory_or_file(
                     for target_path in target_paths:
                         # The root walk already discovers files below resolved DVC
                         # directory outputs. Do not queue the directory as a file.
-                        target_content_path = (
-                            resolved_file if route_hf_compressed_alias and target_path == scan_source else target_path
-                        )
-                        if target_content_path.is_dir():
+                        if not route_hf_compressed_alias and target_path.is_dir():
                             if dvc_pointer_file is not None:
                                 dvc_directory_output_owners.append((target_path, dvc_pointer_file))
                             continue
@@ -4013,11 +4017,11 @@ def scan_model_directory_or_file(
                             continue
                         if is_hf_shard_alias:
                             hf_shard_blob_paths.add(str(resolved_file))
-                        is_hf_named_alias = route_hf_alias and target_path == scan_source
+                        is_hf_named_alias = hf_alias_route is not None and target_path == scan_source
                         if is_hf_named_alias:
                             hf_alias_hash_sources[target_str] = str(resolved_file)
                             if route_hf_compressed_alias:
-                                hf_compressed_alias_sources[target_str] = str(resolved_file)
+                                hf_compressed_aliases.add(target_str)
                         if (
                             is_hf_cache_symlink
                             and target_path == resolved_file
@@ -4191,7 +4195,8 @@ def scan_model_directory_or_file(
                 files_to_scan = [
                     file_path
                     for file_path in files_to_scan
-                    if _resolve_or_absolute_path(file_path) not in hf_shard_blob_paths
+                    if file_path in hf_compressed_aliases
+                    or _resolve_or_absolute_path(file_path) not in hf_shard_blob_paths
                 ]
             scan_entries: list[_ScanEntry] = [
                 (file_path, [file_path], None, repository_member_by_scan_path.get(file_path))
@@ -4453,7 +4458,7 @@ def scan_model_directory_or_file(
                     _repository_member,
                 ) in scan_entries:
                     for scanned_file_path in scanned_file_paths:
-                        scanned_path = Path(hf_compressed_alias_sources.get(scanned_file_path, scanned_file_path))
+                        scanned_path = Path(content_source(scanned_file_path))
                         scanned_identity = _snapshot_file_identity(scanned_path)
                         scanned_target_key = _file_target_identity_key(scanned_path, scanned_identity)
                         if scanned_target_key is not None:
@@ -4492,7 +4497,7 @@ def scan_model_directory_or_file(
                         representative_external_sources: list[str] = []
                         representative_external_bytes = 0
                         discovered_external_data_paths = _streamed_onnx_external_data_hash_paths(
-                            Path(hf_compressed_alias_sources.get(representative_file, representative_file)),
+                            Path(content_source(representative_file)),
                             deadline=start_time + timeout,
                         )
                         if discovered_external_data_paths is None:
@@ -4573,7 +4578,7 @@ def scan_model_directory_or_file(
 
                 top_level_hashing_started_at = _start_phase_timing(phase_timings)
                 routing_paths_by_source = {
-                    hash_source: hf_compressed_alias_sources.get(scanned_file_path, scanned_file_path)
+                    hash_source: content_source(scanned_file_path)
                     for scanned_file_path, hash_source in hash_source_by_path.items()
                 }
                 routing_paths_by_source.update(onnx_external_data_routing_paths)
@@ -4982,15 +4987,10 @@ def scan_model_directory_or_file(
                         file_scan_started_at = _start_phase_timing(phase_timings)
                         try:
                             file_config = dict(config)
-                            scan_content_path = hf_compressed_alias_sources.get(
-                                representative_file, representative_file
-                            )
+                            scan_content_path = content_source(representative_file)
                             if scan_content_path != representative_file:
-                                from .scanners.compressed_scanner import CompressedScanner
-
-                                file_config[CompressedScanner.SOURCE_ALIAS_CONFIG_KEY] = {
-                                    "path": scan_content_path,
-                                    "name": Path(representative_file).name,
+                                file_config[COMPRESSED_WRAPPER_NAME_CONFIG_KEY] = {
+                                    scan_content_path: Path(representative_file).name
                                 }
                             file_config[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] = repository_inventory_context
                             file_config.setdefault(REPOSITORY_SCAN_ROOT_CONFIG_KEY, str(base_dir))
@@ -5024,11 +5024,7 @@ def scan_model_directory_or_file(
                             if file_result is None:
                                 file_result = scan_file(scan_content_path, file_config)
                             if scan_content_path != representative_file:
-                                compressed_findings: Iterable[Issue | Check] = (
-                                    *file_result.issues,
-                                    *file_result.checks,
-                                )
-                                for finding in compressed_findings:
+                                for finding in itertools.chain[Issue | Check](file_result.issues, file_result.checks):
                                     finding.location = core_results.normalize_streamed_location(
                                         finding.location, representative_file, scan_content_path
                                     )
@@ -5127,7 +5123,7 @@ def scan_model_directory_or_file(
                         from .models import FileMetadataModel
 
                         for scanned_file_path in scanned_file_paths:
-                            metadata_source = hf_compressed_alias_sources.get(scanned_file_path, scanned_file_path)
+                            metadata_source = content_source(scanned_file_path)
                             license_metadata_started_at = _start_phase_timing(phase_timings)
                             try:
                                 license_metadata = collect_license_metadata(
@@ -6401,7 +6397,13 @@ def _scan_file_internal(path: str, config: dict[str, Any] | None = None) -> Scan
         # once extension routing selects their ownership.
         header_format = "unknown"
         format_probe_error = e
-    ext_format = detect_format_from_extension(path)
+    wrapper_name = compressed_wrapper_name(path, config)
+    # Validate a declared wrapper even if the blob is uncompressed or uses another codec.
+    # Scanner selection and decoding still follow the actual content.
+    compressed_alias = (
+        wrapper_name != path and EXTENSION_FORMAT_MAP.get(Path(wrapper_name).suffix.lower()) == "compressed"
+    )
+    ext_format = "compressed" if compressed_alias else detect_format_from_extension(path)
     ext = os.path.splitext(path)[1].lower()
     pytorch_binary_supplemental_scanner_id = (
         detect_pytorch_binary_supplemental_format(path) if ext == ".bin" and header_format == "pytorch_binary" else None
@@ -6538,6 +6540,10 @@ def _scan_file_internal(path: str, config: dict[str, Any] | None = None) -> Scan
                         None if gzip_tar_trailing_status == "entry_limit" else gzip_tar_trailing_status
                     ),
                 )
+            elif compressed_alias:
+                file_type_valid = validate_file_type_with_formats(
+                    path, magic_format, ext_format, compressed_wrapper_name=wrapper_name
+                )
             else:
                 file_type_valid = validate_file_type_with_formats(path, magic_format, ext_format)
         except OSError as e:
@@ -6553,6 +6559,7 @@ def _scan_file_internal(path: str, config: dict[str, Any] | None = None) -> Scan
         )
     elif (
         header_format != ext_format
+        and not compressed_alias
         and header_format != "unknown"
         and ext_format != "unknown"
         and not (
@@ -7707,18 +7714,15 @@ def scan_model_streaming(
                         )
                         continue
                     snapshot_path = Path(os.path.abspath(source_path))
-                    route_hf_alias = is_hf_cache_symlink and _should_scan_hf_cache_alias_lexically(
-                        snapshot_path,
-                        hf_cache_root,
-                        resolved_path,
+                    hf_alias_route = (
+                        _hf_cache_alias_route(snapshot_path, hf_cache_root, resolved_path)
+                        if is_hf_cache_symlink
+                        else None
                     )
-                    if route_hf_alias:
-                        from .scanners.compressed_scanner import CompressedScanner
-
-                        if snapshot_path.suffix.lower() in CompressedScanner.supported_extensions:
-                            compressed_source_alias = {"path": str(resolved_path), "name": snapshot_path.name}
-                        else:
-                            scan_path = snapshot_path
+                    if hf_alias_route == "compressed":
+                        compressed_source_alias = {str(resolved_path): snapshot_path.name}
+                    elif hf_alias_route == "lexical":
+                        scan_path = snapshot_path
                     elif is_hf_cache_symlink and snapshot_path.suffix.lower() == ".onnx_data":
                         onnx_weight_alias = snapshot_path
                 consumed_onnx_external_data_target = consumed_onnx_external_data_aliases.get(source_key)
@@ -7820,9 +7824,7 @@ def scan_model_streaming(
                     **scan_kwargs,
                 }
                 if compressed_source_alias is not None:
-                    from .scanners.compressed_scanner import CompressedScanner
-
-                    scan_config[CompressedScanner.SOURCE_ALIAS_CONFIG_KEY] = compressed_source_alias
+                    scan_config[COMPRESSED_WRAPPER_NAME_CONFIG_KEY] = compressed_source_alias
                 scan_repository_inventory_context = streaming_repository_inventory_context()
                 if scan_repository_inventory_context.files:
                     scan_config[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] = scan_repository_inventory_context
