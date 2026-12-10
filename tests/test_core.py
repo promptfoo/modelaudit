@@ -2602,7 +2602,7 @@ def _write_tar_hdf5_userblock(
     members: list[tuple[str, bytes]],
     *,
     compressed: bool = False,
-    userblock_size: int = 1024 * 1024,
+    userblock_size: int = 16 * 1024,
 ) -> int:
     h5py = pytest.importorskip("h5py")
     with h5py.File(path, "w", userblock_size=userblock_size) as h5_file:
@@ -2624,7 +2624,7 @@ def _write_compressed_hdf5_userblock(
     payload: bytes,
     *,
     codec: str,
-    userblock_size: int = 1024 * 1024,
+    userblock_size: int = 16 * 1024,
 ) -> int:
     h5py = pytest.importorskip("h5py")
     with h5py.File(path, "w", userblock_size=userblock_size) as h5_file:
@@ -6325,8 +6325,10 @@ def test_scan_file_preserves_nested_binary_pickle_structural_tamper_in_flax_over
     [{"exclude_scanners": ["flax_msgpack"]}, {"scanners": ["pickle"]}],
     ids=["excluded-flax", "exact-pickle"],
 )
-def test_scan_file_preserves_selected_pickle_findings_in_flax_content_overlap(
+@pytest.mark.parametrize("scan", [scan_file, archive_dispatch.scan_nested_file])
+def test_selected_pickle_findings_survive_flax_content_overlap(
     tmp_path: Path,
+    scan: Callable[[str, dict[str, Any]], ScanResult],
     scanner_config: dict[str, list[str]],
 ) -> None:
     _require_msgpack()
@@ -6335,11 +6337,13 @@ def test_scan_file_preserves_selected_pickle_findings_in_flax_content_overlap(
     pickle_stream = b"\x80\x04]NaK\x00cos\nsystem\n(S'id'\ntRs."
     checkpoint.write_bytes(pickle_stream + _pack_benign_flax_checkpoint())
 
-    result = scan_file(str(checkpoint), config={**scanner_config, "cache_scan_results": False})
+    result = scan(str(checkpoint), {**scanner_config, "cache_scan_results": False})
 
     assert result.scanner_name == "pickle"
     assert any(
-        issue.rule_code == "S201" and any(global_name in issue.message.lower() for global_name in _SYSTEM_GLOBAL_NAMES)
+        issue.rule_code == "S201"
+        and issue.severity == IssueSeverity.CRITICAL
+        and any(global_name in issue.message.lower() for global_name in _SYSTEM_GLOBAL_NAMES)
         for issue in result.issues
     )
     assert any(
@@ -7720,6 +7724,22 @@ def test_scan_file_preserves_keras_finding_for_ratio_limited_tar_inside_valid_hd
     assert determine_exit_code(aggregate_result) == 1
 
 
+def _assert_userblock_pickle_result(result: ScanResult, location: str, malicious: bool) -> None:
+    assert result.success is not malicious
+    assert not result.metadata.get("scan_outcome_reasons")
+    expected = {location} if malicious else set()
+    assert {
+        check.location for check in result.checks if check.rule_code == "S201" and check.status == CheckStatus.FAILED
+    } == expected
+    assert {
+        issue.location
+        for issue in result.issues
+        if issue.rule_code == "S201"
+        and issue.severity == IssueSeverity.CRITICAL
+        and issue.details.get("associated_global") in _SYSTEM_GLOBAL_NAMES
+    } == expected
+
+
 @pytest.mark.parametrize("codec", ["gzip", "bzip2", "xz", "zlib"])
 @pytest.mark.parametrize("malicious", [False, True], ids=["benign", "malicious"])
 def test_scan_file_bounds_standalone_compressed_payload_inside_valid_hdf5_userblock(
@@ -7736,14 +7756,9 @@ def test_scan_file_bounds_standalone_compressed_payload_inside_valid_hdf5_userbl
 
     result = scan_file(str(model_path), config={"cache_enabled": False})
 
-    pickle_checks = [
-        check for check in result.checks if check.rule_code == "S201" and check.status == CheckStatus.FAILED
-    ]
     assert result.scanner_name == "keras_h5"
     assert "compressed" in result.metadata["supplemental_scanners"]
-    assert bool(pickle_checks) is malicious
-    assert "hdf5_tar_prefix_ownership_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
-    assert "compressed_stream_decode_failed" not in result.metadata.get("scan_outcome_reasons", [])
+    _assert_userblock_pickle_result(result, f"{model_path} -> {model_path.name}.inner", malicious)
     assert result.metadata["file_size"] == model_path.stat().st_size
     assert result.bytes_scanned <= model_path.stat().st_size
 
@@ -7963,10 +7978,11 @@ def test_hdf5_userblock_padding_does_not_inflate_standalone_compressed_ratio_den
     tmp_path: Path,
 ) -> None:
     model_path = tmp_path / "gzip-ratio-bomb-userblock.h5"
-    userblock_size = _write_compressed_hdf5_userblock(
+    _write_compressed_hdf5_userblock(
         model_path,
         b"A" * (2 * 1024 * 1024),
         codec="gzip",
+        userblock_size=1024 * 1024,
     )
 
     result = scan_file(
@@ -7978,7 +7994,6 @@ def test_hdf5_userblock_padding_does_not_inflate_standalone_compressed_ratio_den
         },
     )
 
-    assert userblock_size == 1024 * 1024
     assert result.scanner_name == "keras_h5"
     assert result.success is False
     assert "compressed_decompression_limit_exceeded" in result.metadata["scan_outcome_reasons"]
@@ -8045,35 +8060,38 @@ def test_hdf5_userblock_compressed_size_limit_preserves_earlier_member_finding(t
     assert any(check.rule_code == "S201" and check.status == CheckStatus.FAILED for check in result.checks)
 
 
+def _assert_hydra_target_findings(result: ScanResult | ModelAuditResultModel, path: Path, dangerous: bool) -> None:
+    expected = {("os.system", f"{path}:model_config.yaml")} if dangerous else set()
+    assert {
+        (check.details.get("target"), check.location)
+        for check in result.checks
+        if check.name == "CVE-2025-23304: Dangerous Hydra _target_" and check.status == CheckStatus.FAILED
+    } == expected
+    assert {
+        (issue.details.get("target"), issue.location)
+        for issue in result.issues
+        if issue.severity == IssueSeverity.CRITICAL
+    } == expected
+
+
+@pytest.mark.parametrize("compressed", [False, True], ids=["tar", "gzip"])
 @pytest.mark.parametrize("target", ["torch.nn.Linear", "os.system"], ids=["benign", "malicious"])
-def test_scan_file_bounds_complete_raw_nemo_tar_inside_valid_hdf5_userblock(
-    tmp_path: Path,
-    target: str,
-) -> None:
-    model_path = tmp_path / f"nemo-raw-tar-userblock-{target.rsplit('.', 1)[-1]}.h5"
-    userblock_size = _write_tar_hdf5_userblock(
-        model_path,
-        [
-            ("model_config.yaml", f"model:\n  _target_: {target}\n".encode()),
-            ("weights.bin", b"benign weights"),
-        ],
+def test_nemo_in_hdf5_userblock_reports_the_hydra_member(tmp_path: Path, compressed: bool, target: str) -> None:
+    path = tmp_path / "model.h5"
+    _write_tar_hdf5_userblock(
+        path,
+        [("model_config.yaml", f"model:\n  _target_: {target}\n".encode()), ("weights.bin", b"benign weights")],
+        compressed=compressed,
     )
+    assert file_detection.detect_file_format(str(path)) == "nemo"
 
-    assert find_hdf5_signature_offset(str(model_path)) == userblock_size
-    assert file_detection.detect_file_format(str(model_path)) == "nemo"
-
-    result = scan_file(str(model_path), config={"cache_enabled": False})
+    result = scan_file(str(path), config={"cache_enabled": False})
 
     assert result.scanner_name == "keras_h5"
     assert "nemo" in result.metadata["supplemental_scanners"]
-    assert any(
-        check.name == "CVE-2025-23304: Dangerous Hydra _target_"
-        and check.status == CheckStatus.FAILED
-        and check.details["target"] == "os.system"
-        for check in result.checks
-    ) is (target == "os.system")
-    assert "hdf5_tar_prefix_ownership_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
-    assert "tar_analysis_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
+    assert not result.metadata.get("scan_outcome_reasons")
+    assert result.success is (target != "os.system")
+    _assert_hydra_target_findings(result, path, dangerous=target == "os.system")
 
 
 @pytest.mark.parametrize("malicious", [False, True], ids=["benign", "malicious"])
@@ -8090,46 +8108,9 @@ def test_scan_file_bounds_complete_raw_tar_inside_valid_hdf5_userblock(
 
     result = scan_file(str(model_path), config={"cache_enabled": False})
 
-    pickle_checks = [
-        check for check in result.checks if check.rule_code == "S201" and check.status == CheckStatus.FAILED
-    ]
     assert result.scanner_name == "keras_h5"
     assert "tar" in result.metadata["supplemental_scanners"]
-    assert bool(pickle_checks) is malicious
-    assert "hdf5_tar_prefix_ownership_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
-    assert "tar_analysis_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
-
-
-@pytest.mark.parametrize("target", ["torch.nn.Linear", "os.system"], ids=["benign", "malicious"])
-def test_scan_file_bounds_compressed_nemo_tar_inside_valid_hdf5_userblock(
-    tmp_path: Path,
-    target: str,
-) -> None:
-    model_path = tmp_path / f"nemo-compressed-tar-userblock-{target.rsplit('.', 1)[-1]}.h5"
-    userblock_size = _write_tar_hdf5_userblock(
-        model_path,
-        [
-            ("model_config.yaml", f"model:\n  _target_: {target}\n".encode()),
-            ("weights.bin", b"benign weights"),
-        ],
-        compressed=True,
-    )
-
-    assert find_hdf5_signature_offset(str(model_path)) == userblock_size
-    assert file_detection.detect_file_format(str(model_path)) == "nemo"
-
-    result = scan_file(str(model_path), config={"cache_enabled": False})
-
-    assert result.scanner_name == "keras_h5"
-    assert "nemo" in result.metadata["supplemental_scanners"]
-    assert any(
-        check.name == "CVE-2025-23304: Dangerous Hydra _target_"
-        and check.status == CheckStatus.FAILED
-        and check.details["target"] == "os.system"
-        for check in result.checks
-    ) is (target == "os.system")
-    assert "tar_compressed_trailing_data" not in result.metadata.get("scan_outcome_reasons", [])
-    assert "tar_analysis_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
+    _assert_userblock_pickle_result(result, f"{model_path}:payload.pkl", malicious)
 
 
 @pytest.mark.parametrize(
@@ -8176,12 +8157,7 @@ def test_compressed_tar_hdf5_ownership_limits_preserve_early_nemo_findings(
         assert "nemo" in file_result.metadata["supplemental_scanners"]
         assert expected_reason in file_result.metadata["scan_outcome_reasons"]
         assert "hdf5_tar_prefix_ownership_incomplete" not in file_result.metadata.get("scan_outcome_reasons", [])
-        assert any(
-            check.name == "CVE-2025-23304: Dangerous Hydra _target_"
-            and check.status == CheckStatus.FAILED
-            and check.details["target"] == "os.system"
-            for check in file_result.checks
-        )
+        _assert_hydra_target_findings(file_result, model_path, dangerous=True)
     assert cache_entries == 0
 
 
@@ -8209,12 +8185,7 @@ def test_raw_tar_hdf5_entry_limit_preserves_early_nemo_finding(tmp_path: Path) -
     assert "nemo" in result.metadata["supplemental_scanners"]
     assert "tar_entry_count_limit_exceeded" in result.metadata["scan_outcome_reasons"]
     assert "hdf5_tar_prefix_ownership_incomplete" not in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "CVE-2025-23304: Dangerous Hydra _target_"
-        and check.status == CheckStatus.FAILED
-        and check.details["target"] == "os.system"
-        for check in result.checks
-    )
+    _assert_hydra_target_findings(result, model_path, dangerous=True)
 
 
 @pytest.mark.parametrize(("target", "dangerous"), [("os.system", True), ("torch.nn.Linear", False)])
@@ -8238,15 +8209,7 @@ def test_raw_tar_hdf5_padding_limit_preserves_early_nemo_finding(tmp_path: Path,
     assert result.scanner_name == "keras_h5"
     assert "nemo" in result.metadata["supplemental_scanners"]
     assert "tar_scan_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert (
-        any(
-            check.name == "CVE-2025-23304: Dangerous Hydra _target_"
-            and check.status == CheckStatus.FAILED
-            and check.details["target"] == target
-            for check in result.checks
-        )
-        is dangerous
-    )
+    _assert_hydra_target_findings(result, model_path, dangerous=dangerous)
     assert result.success is False
     assert any(entry["path"].endswith(":model_config.yaml") for entry in result.metadata["contents"])
 
@@ -8283,12 +8246,7 @@ def test_raw_tar_hdf5_metadata_limit_preserves_early_nemo_finding(tmp_path: Path
     assert result.scanner_name == "keras_h5"
     assert "nemo" in result.metadata["supplemental_scanners"]
     assert "tar_metadata_read_limit_exceeded" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "CVE-2025-23304: Dangerous Hydra _target_"
-        and check.status == CheckStatus.FAILED
-        and check.details["target"] == "os.system"
-        for check in result.checks
-    )
+    _assert_hydra_target_findings(result, model_path, dangerous=True)
 
 
 @pytest.mark.parametrize("high_ratio", [False, True], ids=["within-limit", "ratio-bomb"])
@@ -8298,7 +8256,9 @@ def test_hdf5_userblock_padding_does_not_inflate_compressed_tar_ratio_denominato
 ) -> None:
     model_path = tmp_path / f"userblock-ratio-{'bomb' if high_ratio else 'safe'}.tar.gz"
     payload = b"A" * (12 * 1024 * 1024) if high_ratio else os.urandom(128 * 1024)
-    userblock_size = _write_tar_hdf5_userblock(model_path, [("weights.bin", payload)], compressed=True)
+    userblock_size = _write_tar_hdf5_userblock(
+        model_path, [("weights.bin", payload)], compressed=True, userblock_size=1024 * 1024
+    )
 
     result = scan_file(
         str(model_path),
@@ -8331,7 +8291,9 @@ def test_empty_concatenated_gzip_members_do_not_inflate_hdf5_tar_ratio_denominat
     empty_gzip[3] |= 0x04
     empty_with_extra = bytes(empty_gzip[:10]) + struct.pack("<H", 65_535) + (b"X" * 65_535) + bytes(empty_gzip[10:])
     wrapper = (empty_with_extra * 10) + gzip.compress(raw_tar.getvalue(), mtime=0)
-    userblock_size = _write_tar_hdf5_userblock(model_path, [("placeholder", b"safe")], compressed=True)
+    userblock_size = _write_tar_hdf5_userblock(
+        model_path, [("placeholder", b"safe")], compressed=True, userblock_size=1024 * 1024
+    )
     assert len(wrapper) < userblock_size
     with model_path.open("r+b") as handle:
         handle.write(wrapper)
@@ -8426,12 +8388,7 @@ def test_scan_file_preserves_findings_without_cache_for_incomplete_raw_tar_hdf5_
         check.name == "HDF5 User-Block TAR Ownership" and check.details["ownership_state"] == "incomplete"
         for check in aggregate.checks
     )
-    assert any(
-        check.name == "CVE-2025-23304: Dangerous Hydra _target_"
-        and check.status == CheckStatus.FAILED
-        and check.details["target"] == "os.system"
-        for check in aggregate.checks
-    )
+    _assert_hydra_target_findings(aggregate, model_path, dangerous=True)
     assert cache_entries == 0
     assert determine_exit_code(aggregate) == 1
 
@@ -8556,13 +8513,9 @@ def test_explicit_compressed_tar_hdf5_overlap_preserves_top_level_and_nested_tar
     }
     top_level = scan_file(str(model_path), config=overlap_config)
 
-    top_level_pickle_checks = [
-        check for check in top_level.checks if check.rule_code == "S201" and check.status == CheckStatus.FAILED
-    ]
     assert top_level.scanner_name == "keras_h5"
     assert "tar" in top_level.metadata["supplemental_scanners"]
-    assert bool(top_level_pickle_checks) is malicious
-    assert "tar_compressed_trailing_data" not in top_level.metadata.get("scan_outcome_reasons", [])
+    _assert_userblock_pickle_result(top_level, f"{model_path}:nested.tar:late-payload.pkl", malicious)
     assert not any(check.name == "Compressed TAR Trailing Data" for check in top_level.checks)
 
     outer_path = tmp_path / f"explicit-overlap-{'malicious' if malicious else 'benign'}.zip"
@@ -8570,12 +8523,10 @@ def test_explicit_compressed_tar_hdf5_overlap_preserves_top_level_and_nested_tar
         archive.write(model_path, arcname="models/payload.tar.gz")
 
     nested = scan_file(str(outer_path), config=overlap_config)
-    nested_pickle_checks = [
-        check for check in nested.checks if check.rule_code == "S201" and check.status == CheckStatus.FAILED
-    ]
     assert nested.scanner_name == "zip"
-    assert bool(nested_pickle_checks) is malicious
-    assert "tar_compressed_trailing_data" not in nested.metadata.get("scan_outcome_reasons", [])
+    _assert_userblock_pickle_result(
+        nested, f"{outer_path}:models/payload.tar.gz:nested.tar:late-payload.pkl", malicious
+    )
     assert not any(check.name == "Compressed TAR Trailing Data" for check in nested.checks)
 
 
