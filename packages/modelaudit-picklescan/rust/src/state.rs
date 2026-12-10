@@ -161,19 +161,6 @@ const TEMPLATE_PASSIVE_PREFIX_OPCODES: &[&str] = &[
     "REDUCE",
 ];
 
-#[derive(Clone, Copy)]
-enum CallbackDispatchGuard {
-    Always,
-    NonEmptyIterable {
-        arg_index: usize,
-    },
-    LiteralRegexMatch {
-        pattern_arg_index: usize,
-        input_arg_index: usize,
-        flags_arg_index: Option<usize>,
-    },
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RegexLiteralInputMatch {
     Matches,
@@ -229,170 +216,6 @@ const EXACT_ARITY_STDLIB_EAGER_ITERABLE_CONSUMERS: &[(&str, &str, usize, usize)]
     ("weakref", "WeakKeyDictionary", 1, 0),
     ("weakref", "WeakSet", 1, 0),
     ("weakref", "WeakValueDictionary", 1, 0),
-];
-
-const EXACT_ARITY_CALLBACK_DISPATCH_CONSUMERS: &[(
-    &str,
-    &str,
-    usize,
-    usize,
-    usize,
-    CallbackDispatchGuard,
-)] = &[
-    (
-        "heapq",
-        "nlargest",
-        3,
-        2,
-        1,
-        CallbackDispatchGuard::NonEmptyIterable { arg_index: 1 },
-    ),
-    (
-        "heapq",
-        "nsmallest",
-        3,
-        2,
-        1,
-        CallbackDispatchGuard::NonEmptyIterable { arg_index: 1 },
-    ),
-    (
-        "re",
-        "sub",
-        3,
-        1,
-        1,
-        CallbackDispatchGuard::LiteralRegexMatch {
-            pattern_arg_index: 0,
-            input_arg_index: 2,
-            flags_arg_index: None,
-        },
-    ),
-    ("weakref", "ref", 2, 1, 1, CallbackDispatchGuard::Always),
-    ("weakref", "proxy", 2, 1, 1, CallbackDispatchGuard::Always),
-    (
-        "weakref",
-        "WeakMethod",
-        2,
-        1,
-        1,
-        CallbackDispatchGuard::Always,
-    ),
-    (
-        "tokenize",
-        "tokenize",
-        1,
-        0,
-        0,
-        CallbackDispatchGuard::Always,
-    ),
-    (
-        "re",
-        "sub",
-        4,
-        1,
-        1,
-        CallbackDispatchGuard::LiteralRegexMatch {
-            pattern_arg_index: 0,
-            input_arg_index: 2,
-            flags_arg_index: None,
-        },
-    ),
-    (
-        "re",
-        "sub",
-        5,
-        1,
-        1,
-        CallbackDispatchGuard::LiteralRegexMatch {
-            pattern_arg_index: 0,
-            input_arg_index: 2,
-            flags_arg_index: Some(4),
-        },
-    ),
-    (
-        "re",
-        "subn",
-        3,
-        1,
-        1,
-        CallbackDispatchGuard::LiteralRegexMatch {
-            pattern_arg_index: 0,
-            input_arg_index: 2,
-            flags_arg_index: None,
-        },
-    ),
-    (
-        "re",
-        "subn",
-        4,
-        1,
-        1,
-        CallbackDispatchGuard::LiteralRegexMatch {
-            pattern_arg_index: 0,
-            input_arg_index: 2,
-            flags_arg_index: None,
-        },
-    ),
-    (
-        "re",
-        "subn",
-        5,
-        1,
-        1,
-        CallbackDispatchGuard::LiteralRegexMatch {
-            pattern_arg_index: 0,
-            input_arg_index: 2,
-            flags_arg_index: Some(4),
-        },
-    ),
-    (
-        "re",
-        "Pattern.sub",
-        3,
-        1,
-        1,
-        CallbackDispatchGuard::LiteralRegexMatch {
-            pattern_arg_index: 0,
-            input_arg_index: 2,
-            flags_arg_index: None,
-        },
-    ),
-    (
-        "re",
-        "Pattern.sub",
-        4,
-        1,
-        1,
-        CallbackDispatchGuard::LiteralRegexMatch {
-            pattern_arg_index: 0,
-            input_arg_index: 2,
-            flags_arg_index: None,
-        },
-    ),
-    (
-        "re",
-        "Pattern.subn",
-        3,
-        1,
-        1,
-        CallbackDispatchGuard::LiteralRegexMatch {
-            pattern_arg_index: 0,
-            input_arg_index: 2,
-            flags_arg_index: None,
-        },
-    ),
-    (
-        "re",
-        "Pattern.subn",
-        4,
-        1,
-        1,
-        CallbackDispatchGuard::LiteralRegexMatch {
-            pattern_arg_index: 0,
-            input_arg_index: 2,
-            flags_arg_index: None,
-        },
-    ),
 ];
 
 const EXACT_ARITY_ITERABLE_DESCRIPTOR_CONSUMERS: &[(&str, &str, usize, usize)] = &[
@@ -2363,36 +2186,51 @@ impl<'a> ScanState<'a> {
                 args: argument_values.as_deref().unwrap_or_default().to_vec(),
             });
         }
-        invocations.extend(self.protocol_dispatch_invocations(
+        // Only these opcodes dispatch through the modeled global consumers.
+        let ("REDUCE" | "OBJ", Some(StackValue::Global(reference)), Some(arguments)) = (
+            opcode.name,
             callable_value.as_ref(),
             argument_values.as_deref(),
+        ) else {
+            return invocations;
+        };
+        if reference.malformed {
+            return invocations;
+        }
+        invocations.extend(self.protocol_dispatch_invocations(
+            reference,
+            arguments,
             opcode.name,
             position,
         ));
-        invocations.extend(self.callback_dispatch_invocations(
-            callable_value.as_ref(),
-            argument_values.as_deref(),
+        invocations.extend(self.callback_dispatch_invocation(
+            reference,
+            arguments,
             opcode.name,
             position,
         ));
         invocations.extend(self.future_callback_invocations(
-            callable_value.as_ref(),
-            argument_values.as_deref(),
+            reference,
+            arguments,
             opcode.name,
             position,
         ));
-        invocations.extend(Self::call_iterator_consumption_invocations(
-            callable_value.as_ref(),
-            argument_values.as_deref(),
-            opcode.name,
-            position,
-        ));
-        invocations.extend(self.defaultdict_factory_invocations(
-            callable_value.as_ref(),
-            argument_values.as_deref(),
-            opcode.name,
-            position,
-        ));
+        if let Some(callable) =
+            Self::consumed_iterator_callable(&reference.module, &reference.name, arguments)
+        {
+            invocations.push(Self::zero_arg_invocation(callable, opcode.name, position));
+        }
+        if Self::is_defaultdict_factory_lookup(&reference.module, &reference.name) {
+            let key = arguments
+                .get(1)
+                .and_then(|value| stack_value_string(value, self.payload));
+            invocations.extend(self.mapping_lookup_invocations(
+                arguments.first(),
+                key.as_deref(),
+                opcode.name,
+                position,
+            ));
+        }
         invocations
     }
 
@@ -2975,23 +2813,11 @@ impl<'a> ScanState<'a> {
 
     fn protocol_dispatch_invocations(
         &mut self,
-        callable_value: Option<&StackValue>,
-        argument_values: Option<&[StackValue]>,
+        callable_reference: &GlobalRef,
+        arguments: &[StackValue],
         op_name: &'static str,
         position: usize,
     ) -> Vec<CallableInvocation> {
-        if !matches!(op_name, "REDUCE" | "OBJ") {
-            return Vec::new();
-        }
-        let Some(StackValue::Global(callable_reference)) = callable_value else {
-            return Vec::new();
-        };
-        if callable_reference.malformed {
-            return Vec::new();
-        }
-        let Some(arguments) = argument_values else {
-            return Vec::new();
-        };
         match (
             callable_reference.module.as_str(),
             callable_reference.name.as_str(),
@@ -3019,102 +2845,55 @@ impl<'a> ScanState<'a> {
         }
     }
 
-    fn callback_dispatch_invocations(
+    fn callback_dispatch_invocation(
         &self,
-        callable_value: Option<&StackValue>,
-        argument_values: Option<&[StackValue]>,
+        callable: &GlobalRef,
+        arguments: &[StackValue],
         op_name: &'static str,
         position: usize,
-    ) -> Vec<CallableInvocation> {
-        if !matches!(op_name, "REDUCE" | "OBJ") {
-            return Vec::new();
+    ) -> Option<CallableInvocation> {
+        let module = callable.module.as_str();
+        let name = callable.name.as_str();
+        if let Some(invocation) =
+            self.regex_scanner_scan_invocation(module, name, arguments, op_name, position)
+        {
+            return Some(invocation);
         }
-        let Some(StackValue::Global(callable_reference)) = callable_value else {
-            return Vec::new();
+        let (callback_index, callback_arity) = match (module, name, arguments.len()) {
+            ("heapq", "nlargest" | "nsmallest", 3)
+                if Self::is_definitely_non_empty_iterable_argument(arguments.get(1)) =>
+            {
+                (2, 1)
+            }
+            ("weakref", "ref" | "proxy" | "WeakMethod", 2) => (1, 1),
+            ("tokenize", "tokenize", 1) => (0, 0),
+            ("re", "sub" | "subn", 3..=5) | ("re", "Pattern.sub" | "Pattern.subn", 3..=4)
+                if self.literal_regex_pattern_matches_argument(
+                    arguments.first(),
+                    arguments.get(2),
+                    arguments.get(4),
+                ) =>
+            {
+                (1, 1)
+            }
+            _ => return None,
         };
-        if callable_reference.malformed {
-            return Vec::new();
-        }
-        let Some(arguments) = argument_values else {
-            return Vec::new();
-        };
-        if let Some(invocation) = self.regex_scanner_scan_invocation(
-            &callable_reference.module,
-            &callable_reference.name,
-            arguments,
-            op_name,
-            position,
-        ) {
-            return vec![invocation];
-        }
-        let Some((_, _, _, callback_arg_index, callback_arg_count, guard)) =
-            EXACT_ARITY_CALLBACK_DISPATCH_CONSUMERS.iter().find(
-                |(consumer_module, consumer_name, arity, _, _, _)| {
-                    Self::consumer_module_matches(&callable_reference.module, consumer_module)
-                        && *consumer_name == callable_reference.name
-                        && *arity == arguments.len()
-                },
-            )
-        else {
-            return Vec::new();
-        };
-        if !self.callback_dispatch_guard_is_satisfied(*guard, arguments) {
-            return Vec::new();
-        }
-        let Some(reference) =
-            Self::callable_reference_from_value(arguments.get(*callback_arg_index))
-        else {
-            return Vec::new();
-        };
-        vec![Self::callable_invocation(
+        let reference = Self::callable_reference_from_value(arguments.get(callback_index))?;
+        Some(Self::callable_invocation(
             reference,
             op_name,
             position,
-            Some(*callback_arg_count),
-        )]
-    }
-
-    fn callback_dispatch_guard_is_satisfied(
-        &self,
-        guard: CallbackDispatchGuard,
-        arguments: &[StackValue],
-    ) -> bool {
-        match guard {
-            CallbackDispatchGuard::Always => true,
-            CallbackDispatchGuard::NonEmptyIterable { arg_index } => {
-                Self::is_definitely_non_empty_iterable_argument(arguments.get(arg_index))
-            }
-            CallbackDispatchGuard::LiteralRegexMatch {
-                pattern_arg_index,
-                input_arg_index,
-                flags_arg_index,
-            } => self.literal_regex_pattern_matches_argument(
-                arguments.get(pattern_arg_index),
-                arguments.get(input_arg_index),
-                flags_arg_index.and_then(|arg_index| arguments.get(arg_index)),
-            ),
-        }
+            Some(callback_arity),
+        ))
     }
 
     fn future_callback_invocations(
         &mut self,
-        callable_value: Option<&StackValue>,
-        argument_values: Option<&[StackValue]>,
+        callable_reference: &GlobalRef,
+        arguments: &[StackValue],
         op_name: &'static str,
         position: usize,
     ) -> Vec<CallableInvocation> {
-        if !matches!(op_name, "REDUCE" | "OBJ") {
-            return Vec::new();
-        }
-        let Some(StackValue::Global(callable_reference)) = callable_value else {
-            return Vec::new();
-        };
-        if callable_reference.malformed {
-            return Vec::new();
-        }
-        let Some(arguments) = argument_values else {
-            return Vec::new();
-        };
         if Self::is_concurrent_future_symbol(callable_reference, "Future.add_done_callback")
             && arguments.len() == 2
         {
@@ -4449,86 +4228,31 @@ impl<'a> ScanState<'a> {
         })
     }
 
-    fn call_iterator_consumption_invocations(
-        callable_value: Option<&StackValue>,
-        argument_values: Option<&[StackValue]>,
-        op_name: &'static str,
-        position: usize,
-    ) -> Vec<CallableInvocation> {
-        if !matches!(op_name, "REDUCE" | "OBJ") {
-            return Vec::new();
-        }
-        let Some(StackValue::Global(callable_reference)) = callable_value else {
-            return Vec::new();
-        };
-        if callable_reference.malformed {
-            return Vec::new();
-        }
-
-        let Some(arguments) = argument_values else {
-            return Vec::new();
-        };
-        if let Some(callable) = Self::eager_call_iterator_consumed_callable(
-            &callable_reference.module,
-            &callable_reference.name,
-            arguments,
-        ) {
-            return vec![Self::zero_arg_invocation(callable, op_name, position)];
-        }
-        if let Some(callable) = Self::itertools_eager_call_iterator_consumed_callable(
-            &callable_reference.module,
-            &callable_reference.name,
-            arguments,
-        ) {
-            return vec![Self::zero_arg_invocation(callable, op_name, position)];
-        }
-        if let Some(callable) = Self::stdlib_eager_call_iterator_consumed_callable(
-            &callable_reference.module,
-            &callable_reference.name,
-            arguments,
-        ) {
-            return vec![Self::zero_arg_invocation(callable, op_name, position)];
-        }
-        if let Some(callable) = Self::builtin_iterable_consumed_callable(
-            &callable_reference.module,
-            &callable_reference.name,
-            arguments,
-        ) {
-            return vec![Self::zero_arg_invocation(callable, op_name, position)];
-        }
-        if let Some(callable) = Self::method_descriptor_iterable_consumed_callable(
-            &callable_reference.module,
-            &callable_reference.name,
-            arguments,
-        ) {
-            return vec![Self::zero_arg_invocation(callable, op_name, position)];
-        }
-        if let Some(callable) = Self::operator_sequence_search_consumed_callable(
-            &callable_reference.module,
-            &callable_reference.name,
-            arguments,
-        ) {
-            return vec![Self::zero_arg_invocation(callable, op_name, position)];
-        }
-        if let Some(callable) = Self::operator_protocol_consumed_callable(
-            &callable_reference.module,
-            &callable_reference.name,
-            arguments,
-        ) {
-            return vec![Self::zero_arg_invocation(callable, op_name, position)];
-        }
-
-        if !Self::is_next_call_iterator_consumer(
-            &callable_reference.module,
-            &callable_reference.name,
-        ) || !(1..=2).contains(&arguments.len())
-        {
-            return Vec::new();
-        }
-        let Some(StackValue::CallIterator { callable }) = arguments.first() else {
-            return Vec::new();
-        };
-        vec![Self::zero_arg_invocation(callable, op_name, position)]
+    fn consumed_iterator_callable<'b>(
+        module: &str,
+        name: &str,
+        arguments: &'b [StackValue],
+    ) -> Option<&'b GlobalRef> {
+        Self::eager_call_iterator_consumed_callable(module, name, arguments)
+            .or_else(|| {
+                Self::itertools_eager_call_iterator_consumed_callable(module, name, arguments)
+            })
+            .or_else(|| Self::stdlib_eager_call_iterator_consumed_callable(module, name, arguments))
+            .or_else(|| Self::builtin_iterable_consumed_callable(module, name, arguments))
+            .or_else(|| Self::method_descriptor_iterable_consumed_callable(module, name, arguments))
+            .or_else(|| Self::operator_sequence_search_consumed_callable(module, name, arguments))
+            .or_else(|| Self::operator_protocol_consumed_callable(module, name, arguments))
+            .or_else(|| {
+                if !Self::is_next_call_iterator_consumer(module, name)
+                    || !(1..=2).contains(&arguments.len())
+                {
+                    return None;
+                }
+                let StackValue::CallIterator { callable } = arguments.first()? else {
+                    return None;
+                };
+                Some(callable)
+            })
     }
 
     fn eager_call_iterator_consumed_callable<'b>(
@@ -4838,52 +4562,6 @@ impl<'a> ScanState<'a> {
             (module, name),
             ("builtins" | "__builtin__" | "__builtins__", "next")
         )
-    }
-
-    fn defaultdict_factory_invocations(
-        &mut self,
-        callable_value: Option<&StackValue>,
-        argument_values: Option<&[StackValue]>,
-        op_name: &'static str,
-        position: usize,
-    ) -> Vec<CallableInvocation> {
-        if !matches!(op_name, "REDUCE" | "OBJ") {
-            return Vec::new();
-        }
-        let Some(StackValue::Global(callable_reference)) = callable_value else {
-            return Vec::new();
-        };
-        if callable_reference.malformed
-            || !Self::is_defaultdict_factory_lookup(
-                &callable_reference.module,
-                &callable_reference.name,
-            )
-        {
-            return Vec::new();
-        }
-        let Some(argument_values) = argument_values else {
-            return Vec::new();
-        };
-        let key = argument_values
-            .get(1)
-            .and_then(|value| stack_value_string(value, self.payload));
-        match self.mapping_lookup_default_factory(argument_values.first(), key.as_deref()) {
-            Some(MappingLookup::Found(default_factory)) => {
-                vec![Self::zero_arg_invocation(
-                    default_factory,
-                    op_name,
-                    position,
-                )]
-            }
-            Some(MappingLookup::BudgetExceeded) => {
-                self.record_tracked_state_budget_exhausted(
-                    "mapping_traversal_nodes",
-                    MAX_MAPPING_TRAVERSAL_NODES + 1,
-                );
-                Vec::new()
-            }
-            Some(MappingLookup::Shadowed) | None => Vec::new(),
-        }
     }
 
     fn is_defaultdict_factory_lookup(module: &str, name: &str) -> bool {
