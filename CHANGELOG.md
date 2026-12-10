@@ -4,18 +4,35 @@ All notable changes to this project will be documented in this file.
 
 Features and fixes increment the patch version. Breaking changes increment the minor version during 0.x. See the [version policy](docs/agents/release-process.md#version-scheme-0ver).
 
+## [Unreleased]
+
+[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/v0.2.61...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit` from the repository root.
+
 ## [0.2.61](https://github.com/promptfoo/modelaudit/compare/v0.2.60...v0.2.61) (2026-12-10)
 
+<!-- release-note-source: 59000a6ebff30b0a65dd21a2aaf6b33efbfc09e1 -->
+
+<!-- release-note-entries: 4 -->
+
+### Security
+
+- ModelAudit Docker images now omit package managers, login and mount tools, Perl and shells while retaining SQLite and Debian package records. The full image still accepts Python commands.
+- Preserve privacy and template checks for nested compressed tokenizers, including vocabulary files that also need binary security checks.
+- Preserve tokenizer privacy and unsafe-template findings when scanning compressed tokenizer files through Hugging Face cache snapshot directories or streams.
+- Upgrade Debian's login.defs and passwd for CVE-2026-135901 in all Docker images. Remove pip and ensurepip from the full and TensorFlow runtimes. Docker Compose now drops capabilities and mounts the root filesystem and model inputs read-only. The full image no longer replaces Python commands mentioning test_numpy.pkl with a file write.
+
+<details>
+<summary>All changes</summary>
 
 ### Bug Fixes
 
-* **docker:** patch Debian shadow utilities and harden scanner runtimes ([#2144](https://github.com/promptfoo/modelaudit/issues/2144)) ([59000a6](https://github.com/promptfoo/modelaudit/commit/59000a6ebff30b0a65dd21a2aaf6b33efbfc09e1))
-* **scanners:** preserve compressed Hugging Face tokenizer routing ([#2141](https://github.com/promptfoo/modelaudit/issues/2141)) ([a177365](https://github.com/promptfoo/modelaudit/commit/a177365037fd58efb1c323408fed57efec9eba82))
-* **scanners:** preserve tokenizer checks in nested compressed archives ([#2115](https://github.com/promptfoo/modelaudit/issues/2115)) ([8741ae9](https://github.com/promptfoo/modelaudit/commit/8741ae9c9aa33446d8c1f61c1d46cde0ffc43c58))
+- **docker:** patch Debian shadow utilities and harden scanner runtimes ([#2144](https://github.com/promptfoo/modelaudit/issues/2144)) ([59000a6](https://github.com/promptfoo/modelaudit/commit/59000a6ebff30b0a65dd21a2aaf6b33efbfc09e1))
+- **scanners:** preserve compressed Hugging Face tokenizer routing ([#2141](https://github.com/promptfoo/modelaudit/issues/2141)) ([a177365](https://github.com/promptfoo/modelaudit/commit/a177365037fd58efb1c323408fed57efec9eba82))
+- **scanners:** preserve tokenizer checks in nested compressed archives ([#2115](https://github.com/promptfoo/modelaudit/issues/2115)) ([8741ae9](https://github.com/promptfoo/modelaudit/commit/8741ae9c9aa33446d8c1f61c1d46cde0ffc43c58))
 
-## [Unreleased]
+[Full comparison](https://github.com/promptfoo/modelaudit/compare/v0.2.60...v0.2.61)
 
-[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/v0.2.60...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit` from the repository root.
+</details>
 
 ## [0.2.60](https://github.com/promptfoo/modelaudit/compare/v0.2.59...v0.2.60) (2026-12-08)
 
