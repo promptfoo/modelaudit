@@ -1,296 +1,132 @@
-"""Tests for secure file hashing functionality."""
+"""Content digests for model inventories and cached scan results."""
 
-import builtins
-import contextlib
 import os
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from modelaudit.utils.helpers.secure_hasher import (
     SecureFileHasher,
     benchmark_hashing_performance,
+    compute_aggregate_hash,
     hash_file_secure,
     verify_file_hash,
 )
 
+# b2sum -l 256 of b"abc"
+_ABC_HASH = "secure:bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319"
 
-class TestSecureFileHasher:
-    """Test cases for SecureFileHasher class."""
 
-    def test_init_default_threshold(self):
-        """Test hasher initialization with default threshold."""
-        hasher = SecureFileHasher()
-        assert hasher.full_hash_threshold == 2 * 1024**3  # 2GB
-        assert hasher.chunk_size == 8 * 1024 * 1024  # 8MB
+def test_aggregate_hash_preserves_sorted_hex_digests_including_duplicates() -> None:
+    a, b = "a" * 64, "b" * 64
+    assert compute_aggregate_hash([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert compute_aggregate_hash([a]) == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+    # SHA-256 of 64 ASCII a's followed by 128 ASCII b's.
+    assert compute_aggregate_hash([b, a, b]) == "c40e34c3f17759f94ff5ebb98799bb39dbd44330bf2f4f21e179068286351650"
 
-    def test_init_custom_threshold(self):
-        """Test hasher initialization with custom threshold."""
-        threshold = 100 * 1024 * 1024  # 100MB
-        hasher = SecureFileHasher(threshold)
-        assert hasher.full_hash_threshold == threshold
 
-    def test_hash_small_file_secure_method(self, tmp_path):
-        """Test hashing of small files uses secure method."""
-        # Create test file < 2GB
-        test_file = tmp_path / "small_test.bin"
-        test_content = b"Hello, ModelAudit!" * 1000  # ~18KB
-        test_file.write_bytes(test_content)
+def test_full_hash_at_threshold_and_verification_after_replacement(tmp_path: Path) -> None:
+    path = tmp_path / "weights.bin"
+    path.write_bytes(b"abc")
 
-        hasher = SecureFileHasher()
-        result = hasher.hash_file(str(test_file))
+    assert hash_file_secure(str(path), threshold=3) == _ABC_HASH
+    assert verify_file_hash(str(path), _ABC_HASH)
+    path.write_bytes(b"abd")
+    assert not verify_file_hash(str(path), _ABC_HASH)
+    path.unlink()
+    assert not verify_file_hash(str(path), _ABC_HASH)
 
-        # Should use secure method for small files
-        assert result.startswith("secure:")
-        assert len(result.split(":")[1]) == 64  # Blake2b 256-bit = 64 hex chars
 
-    def test_hash_large_file_fingerprint_method(self, tmp_path):
-        """Test hashing of large files uses fingerprint method."""
-        # Create test file > 2GB threshold by setting low threshold
-        test_file = tmp_path / "large_test.bin"
-        test_content = b"A" * 1024 * 1024  # 1MB
-        test_file.write_bytes(test_content)
+def test_default_threshold_requires_full_hash_through_two_gib() -> None:
+    assert SecureFileHasher().full_hash_threshold == 2 * 1024**3
 
-        # Use hasher with very low threshold to trigger fingerprint method
-        hasher = SecureFileHasher(full_hash_threshold=512 * 1024)  # 512KB threshold
-        result = hasher.hash_file(str(test_file))
 
-        # Should use fingerprint method for "large" files
-        assert result.startswith("fingerprint:")
-        assert len(result.split(":")[1]) == 64  # Blake2b 256-bit = 64 hex chars
-
-    def test_hash_nonexistent_file(self):
-        """Test hashing nonexistent file raises ValueError."""
-        hasher = SecureFileHasher()
-
-        with pytest.raises(ValueError, match="File does not exist"):
-            hasher.hash_file("/nonexistent/file.bin")
-
-    def test_hash_empty_file(self, tmp_path):
-        """Test hashing empty file raises ValueError."""
-        empty_file = tmp_path / "empty.bin"
-        empty_file.write_bytes(b"")
-
-        hasher = SecureFileHasher()
-
-        with pytest.raises(ValueError, match="File is empty"):
-            hasher.hash_file(str(empty_file))
-
-    def test_hash_consistency(self, tmp_path):
-        """Test that identical files produce identical hashes."""
-        # Create two identical files
-        content = b"Test content for consistency check" * 1000
-
-        file1 = tmp_path / "file1.bin"
-        file2 = tmp_path / "file2.bin"
-
-        file1.write_bytes(content)
-        file2.write_bytes(content)
-
-        hasher = SecureFileHasher()
-        hash1 = hasher.hash_file(str(file1))
-        hash2 = hasher.hash_file(str(file2))
-
-        assert hash1 == hash2
-
-    def test_hash_different_content(self, tmp_path):
-        """Test that different files produce different hashes."""
-        file1 = tmp_path / "file1.bin"
-        file2 = tmp_path / "file2.bin"
-
-        file1.write_bytes(b"Content A" * 1000)
-        file2.write_bytes(b"Content B" * 1000)
-
-        hasher = SecureFileHasher()
-        hash1 = hasher.hash_file(str(file1))
-        hash2 = hasher.hash_file(str(file2))
-
-        assert hash1 != hash2
-
-    def test_verify_hash_success(self, tmp_path):
-        """Test successful hash verification."""
-        test_file = tmp_path / "verify_test.bin"
-        test_content = b"Verification test content"
-        test_file.write_bytes(test_content)
-
-        hasher = SecureFileHasher()
-        file_hash = hasher.hash_file(str(test_file))
-
-        # Verification should succeed
-        assert hasher.verify_hash(str(test_file), file_hash) is True
-
-    def test_verify_hash_failure(self, tmp_path):
-        """Test hash verification failure."""
-        test_file = tmp_path / "verify_test.bin"
-        test_content = b"Original content"
-        test_file.write_bytes(test_content)
-
-        hasher = SecureFileHasher()
-        original_hash = hasher.hash_file(str(test_file))
-
-        # Modify file
-        test_file.write_bytes(b"Modified content")
-
-        # Verification should fail
-        assert hasher.verify_hash(str(test_file), original_hash) is False
-
-    def test_get_hash_info_secure(self):
-        """Test parsing secure hash info."""
-        _assert_secure_hash_metadata(
-            ("secure:abcd1234ef567890"), ("full_hash"), ("blake2b"), ("high"), ("abcd1234ef567890")
-        )
-
-    def test_get_hash_info_fingerprint(self):
-        """Test parsing fingerprint hash info."""
-        _assert_secure_hash_metadata(
-            ("fingerprint:1234abcd5678ef90"), ("enhanced_fingerprint"), ("blake2b"), ("medium"), ("1234abcd5678ef90")
-        )
-
-    def test_get_hash_info_unknown(self):
-        """Test parsing unknown hash format."""
-        _assert_secure_hash_metadata(
-            ("unknown_format:hash_value"), ("unknown"), ("unknown"), ("unknown"), ("unknown_format:hash_value")
-        )
-
-
-class TestConvenienceFunctions:
-    """Test convenience functions."""
-
-    def test_hash_file_secure_function(self, tmp_path):
-        """Test hash_file_secure convenience function."""
-        test_file = tmp_path / "convenience_test.bin"
-        test_file.write_bytes(b"Test content for convenience function")
-
-        result = hash_file_secure(str(test_file))
-
-        assert result.startswith("secure:")
-        assert len(result.split(":")[1]) == 64
-
-    def test_hash_file_secure_with_threshold(self, tmp_path):
-        """Test hash_file_secure with custom threshold."""
-        test_file = tmp_path / "threshold_test.bin"
-        test_content = b"A" * 1024  # 1KB
-        test_file.write_bytes(test_content)
-
-        # Set very low threshold to force fingerprint method
-        result = hash_file_secure(str(test_file), threshold=512)
-
-        assert result.startswith("fingerprint:")
-
-    def test_verify_file_hash_function(self, tmp_path):
-        """Test verify_file_hash convenience function."""
-        test_file = tmp_path / "verify_convenience_test.bin"
-        test_file.write_bytes(b"Content for verification test")
-
-        # Get hash
-        file_hash = hash_file_secure(str(test_file))
-
-        # Verification should succeed
-        assert verify_file_hash(str(test_file), file_hash) is True
-
-        # Modify file
-        test_file.write_bytes(b"Modified content")
-
-        # Verification should fail
-        assert verify_file_hash(str(test_file), file_hash) is False
-
-
-class TestBenchmarking:
-    """Test benchmarking functionality."""
-
-    def test_benchmark_hashing_performance(self, tmp_path):
-        """Test benchmarking function."""
-        # Create test file
-        test_file = tmp_path / "benchmark_test.bin"
-        test_content = b"Benchmark content " * 1000  # ~17KB
-        test_file.write_bytes(test_content)
-
-        # Run benchmark
-        results = benchmark_hashing_performance(str(test_file), iterations=2)
-
-        # Verify results structure
-        assert "file_size_mb" in results
-        assert "avg_time_seconds" in results
-        assert "min_time_seconds" in results
-        assert "max_time_seconds" in results
-        assert "throughput_mbps" in results
-        assert "hash_method" in results
-        assert "hash_result" in results
-
-        # Verify reasonable values
-        # Timing values may be 0.0 on fast CI runners (Windows timer resolution ~15.6ms)
-        assert results["file_size_mb"] > 0
-        assert results["avg_time_seconds"] >= 0
-        assert results["throughput_mbps"] > 0 or results["avg_time_seconds"] == 0
-        assert results["hash_method"] in ["full_hash", "enhanced_fingerprint"]
-        assert results["hash_result"].startswith(("secure:", "fingerprint:"))
-
-    def test_benchmark_nonexistent_file(self):
-        """Test benchmarking with nonexistent file."""
-        with pytest.raises(ValueError, match="Test file does not exist"):
-            benchmark_hashing_performance("/nonexistent/file.bin")
-
-
-class TestErrorHandling:
-    """Test error handling scenarios."""
-
-    @pytest.mark.skipif(not hasattr(os, "geteuid"), reason="Unix-like file permissions required")
-    def test_hash_permission_denied(self, tmp_path):
-        """Test handling of permission denied errors."""
-        # This test is platform-specific and may not work on all systems
-        test_file = tmp_path / "permission_test.bin"
-        test_file.write_bytes(b"Test content")
-
-        # Try to make file unreadable (may not work on all systems)
-        try:
-            test_file.chmod(0o000)
-
-            hasher = SecureFileHasher()
-            with pytest.raises(OSError):
-                hasher.hash_file(str(test_file))
-
-        finally:
-            # Restore permissions for cleanup
-            with contextlib.suppress(builtins.BaseException):
-                test_file.chmod(0o644)
-
-
-# Integration test with actual pickle file
-def test_integration_with_pickle_file(tmp_path):
-    """Test integration with a real pickle file."""
-    import pickle
-
-    # Create a simple pickle file
-    test_data = {"model": "test", "weights": [1, 2, 3, 4, 5]}
-    pickle_file = tmp_path / "test_model.pkl"
-
-    with open(pickle_file, "wb") as f:
-        pickle.dump(test_data, f)
-
-    # Hash the pickle file
+def test_full_hash_falls_back_when_mmap_unavailable(tmp_path: Path) -> None:
+    path = tmp_path / "weights.bin"
+    path.write_bytes(b"abc")
     hasher = SecureFileHasher()
-    result = hasher.hash_file(str(pickle_file))
-
-    # Verify result format
-    assert result.startswith("secure:")
-    assert len(result.split(":")[1]) == 64
-
-    # Verify consistency
-    result2 = hasher.hash_file(str(pickle_file))
-    assert result == result2
-
-    # Verify verification works
-    assert hasher.verify_hash(str(pickle_file), result) is True
+    hasher.chunk_size = 2
+    with patch("mmap.mmap", side_effect=OSError("mapping unavailable")):
+        assert hasher.hash_file_with_stat(str(path), path.stat()) == _ABC_HASH
 
 
-def _assert_secure_hash_metadata(
-    case_hash_string: str, case_method: str, case_algorithm: str, case_security_level: str, case_hash_value: str
-) -> None:
-    hasher = SecureFileHasher()
-    hash_string = case_hash_string
+def test_fingerprint_detects_middle_change_with_same_size_and_timestamp(tmp_path: Path) -> None:
+    path = tmp_path / "weights.bin"
+    # One byte between the first and last 2 MiB samples.
+    middle = 2 * 1024 * 1024
+    with path.open("wb") as stream:
+        stream.truncate(2 * middle + 1)
+    before = path.stat()
+    digest = hash_file_secure(str(path), threshold=2 * middle)
+    assert digest.startswith("fingerprint:")
+    assert len(digest.removeprefix("fingerprint:")) == 64
 
-    info = hasher.get_hash_info(hash_string)
+    with path.open("r+b") as stream:
+        stream.seek(middle)
+        stream.write(b"X")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
 
-    assert info["method"] == case_method
-    assert info["algorithm"] == case_algorithm
-    assert info["security_level"] == case_security_level
-    assert info["hash"] == case_hash_value
+    assert hash_file_secure(str(path), threshold=2 * middle) != digest
+
+
+def test_secure_hash_rejects_missing_or_empty_file(tmp_path: Path) -> None:
+    path = tmp_path / "weights.bin"
+    with pytest.raises(ValueError, match="File does not exist"):
+        hash_file_secure(str(path))
+    path.touch()
+    with pytest.raises(ValueError, match="File is empty"):
+        hash_file_secure(str(path))
+
+
+@pytest.mark.parametrize("threshold", [2, 3], ids=["fingerprint", "full"])
+def test_secure_hash_propagates_read_failure(tmp_path: Path, threshold: int) -> None:
+    path = tmp_path / "weights.bin"
+    path.write_bytes(b"abc")
+    with (
+        patch("modelaudit.utils.helpers.secure_hasher.open", side_effect=PermissionError("access denied")),
+        pytest.raises(OSError, match="access denied"),
+    ):
+        hash_file_secure(str(path), threshold=threshold)
+
+
+def test_hash_metadata_identifies_full_sampled_and_unknown_digests() -> None:
+    info = SecureFileHasher().get_hash_info
+    assert info("secure:abc") == {
+        "method": "full_hash",
+        "algorithm": "blake2b",
+        "security_level": "high",
+        "hash": "abc",
+    }
+    assert info("fingerprint:abc") == {
+        "method": "enhanced_fingerprint",
+        "algorithm": "blake2b",
+        "security_level": "medium",
+        "hash": "abc",
+    }
+    assert info("legacy:abc") == {
+        "method": "unknown",
+        "algorithm": "unknown",
+        "security_level": "unknown",
+        "hash": "legacy:abc",
+    }
+
+
+def test_benchmark_hashing_performance(tmp_path: Path) -> None:
+    path = tmp_path / "weights.bin"
+    path.write_bytes(b"abc")
+    result = benchmark_hashing_performance(str(path), iterations=2)
+    assert result["file_size_mb"] == 3 / 1024**2
+    assert result["hash_result"] == _ABC_HASH
+    assert result["hash_method"] == "full_hash"
+    assert 0 <= result["min_time_seconds"] <= result["avg_time_seconds"] <= result["max_time_seconds"]
+    assert result["throughput_mbps"] > 0
+
+
+def test_benchmark_rejects_missing_input_or_zero_iterations(tmp_path: Path) -> None:
+    path = tmp_path / "weights.bin"
+    with pytest.raises(ValueError, match="Test file does not exist"):
+        benchmark_hashing_performance(str(path))
+    path.write_bytes(b"abc")
+    with pytest.raises(ValueError, match="Iterations"):
+        benchmark_hashing_performance(str(path), iterations=0)
