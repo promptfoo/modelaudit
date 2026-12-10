@@ -1093,7 +1093,8 @@ class CompressedScanner(BaseScanner):
             inner_owns_executable_content=(
                 len(member_temp_paths) == 1 and inner_result.scanner_name == "llamafile" and inner_result.success
             ),
-            sniff_python_source=bool(self.config.get(ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY)),
+            sniff_python_source=bool(self.config.get(ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY))
+            or (wrapper_name != path and Path(path).suffix in {"", ".bin"}),
             result=result,
         )
 
