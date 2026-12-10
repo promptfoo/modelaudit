@@ -16,7 +16,7 @@ from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.cache.scan_results_cache import _source_resolution_context
 from modelaudit.core import scan_file
 from modelaudit.scanners import keras_h5_scanner, safetensors_scanner
-from modelaudit.scanners.base import ScanResult
+from modelaudit.scanners.base import IssueSeverity, ScanResult
 from modelaudit.scanners.keras_h5_scanner import KerasH5Scanner
 from modelaudit.scanners.onnx_scanner import OnnxScanner
 from modelaudit.scanners.safetensors_scanner import MAX_HEADER_BYTES, SafeTensorsScanner
@@ -67,6 +67,13 @@ class DummyMmapScanner:
     def _scan_with_mmap(self, file_path: str, _progress_callback: object | None = None) -> ScanResult:
         result = ScanResult(scanner_name=self.name)
         result.bytes_scanned = Path(file_path).stat().st_size
+        result.add_check(
+            name="Custom mmap analysis",
+            message="Scanner warning",
+            location=file_path,
+            passed=False,
+            severity=IssueSeverity.WARNING,
+        )
         result.finish(success=True)
         return result
 
@@ -411,49 +418,30 @@ def test_chunked_scan_falls_back_to_normal_for_non_chunk_scanner(
     assert result.success is True
 
 
-def test_advanced_large_file_fails_closed_without_bounded_scanner_support(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(("file_size", "threshold"), [(8, 4), (9, 8)])
+def test_advanced_scan_rejects_unbounded_scanners_on_both_sides_of_the_mmap_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_size: int, threshold: int
 ) -> None:
-    """Scanners without chunked or mmap support must not claim coverage on huge files."""
-    test_file = tmp_path / "model.bin"
-    test_file.write_bytes(b"0" * 64)
-
-    monkeypatch.setattr(advanced_handlers, "LARGE_MODEL_THRESHOLD_200GB", 1)
-
+    monkeypatch.setattr(advanced_handlers, "EXTREME_MODEL_THRESHOLD", 4)
+    monkeypatch.setattr(advanced_handlers, "LARGE_MODEL_THRESHOLD_200GB", 8)
+    path = tmp_path / "model.bin"
+    path.write_bytes(b"0" * file_size)
     scanner = DummyNonChunkScanner()
-    handler = advanced_handlers.AdvancedFileHandler(str(test_file), scanner)
-    result = handler.scan()
+
+    result = advanced_handlers.AdvancedFileHandler(str(path), scanner).scan()
 
     assert scanner.scan_calls == 0
-    assert result.success is False
+    assert not result.success
     assert result.metadata["operational_error"] is True
     assert result.metadata["operational_error_reason"] == "unsupported_bounded_large_file_analysis"
-    assert any("bounded large-file analysis" in issue.message.lower() for issue in result.issues)
-
-
-def test_advanced_extreme_file_fails_closed_without_bounded_scanner_support(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Unsupported scanners must also fail closed in the 50GB-500GB mmap path."""
-    test_file = tmp_path / "model.bin"
-    test_file.write_bytes(b"0" * 64)
-
-    monkeypatch.setattr(advanced_handlers, "EXTREME_MODEL_THRESHOLD", 1)
-    monkeypatch.setattr(advanced_handlers, "LARGE_MODEL_THRESHOLD_200GB", 10_000)
-
-    scanner = DummyNonChunkScanner()
-    handler = advanced_handlers.AdvancedFileHandler(str(test_file), scanner)
-    result = handler.scan()
-
-    assert scanner.scan_calls == 0
-    assert result.success is False
-    assert result.metadata["operational_error"] is True
-    assert result.metadata["operational_error_reason"] == "unsupported_bounded_large_file_analysis"
-    assert any("bounded large-file analysis" in issue.message.lower() for issue in result.issues)
+    assert any(
+        "bounded large-file analysis" in issue.message and issue.details["threshold_bytes"] == threshold
+        for issue in result.issues
+    )
 
 
 def test_advanced_large_file_uses_supported_bounded_analysis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Chunk-aware or mmap-aware scanners should still scan successfully."""
+    """The generic byte scan would miss this scanner-defined finding."""
     test_file = tmp_path / "model.bin"
     test_file.write_bytes(b"0" * 64)
 
@@ -464,3 +452,4 @@ def test_advanced_large_file_uses_supported_bounded_analysis(tmp_path: Path, mon
 
     assert result.success is True
     assert result.bytes_scanned == 64
+    assert [(issue.severity, issue.location) for issue in result.issues] == [(IssueSeverity.WARNING, str(test_file))]

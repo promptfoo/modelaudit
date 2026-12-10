@@ -124,25 +124,6 @@ from tests.helpers.tensorflow import _build_malicious_tf_savedmodel, _require_tf
 _SYSTEM_GLOBAL_NAMES = ("os.system", "posix.system", "nt.system")
 
 
-def _install_advanced_handler_selection(
-    monkeypatch: pytest.MonkeyPatch,
-    shard: Path,
-    captured_selection_allowed_paths: list[list[str] | None],
-    captured_allowed_targets: list[core_module.ValidatedShardTargets | None],
-) -> None:
-    def fake_should_use_advanced_handler(
-        path: str,
-        *,
-        allowed_shard_paths: list[str] | None = None,
-        allowed_shard_targets: core_module.ValidatedShardTargets | None = None,
-    ) -> bool:
-        captured_selection_allowed_paths.append(allowed_shard_paths)
-        captured_allowed_targets.append(allowed_shard_targets)
-        return path == str(shard)
-
-    monkeypatch.setattr(core_module, "should_use_advanced_handler", fake_should_use_advanced_handler)
-
-
 def _assert_file_format_routes(path: Path, expected_format: str) -> None:
     assert file_detection.detect_file_format(str(path)) == expected_format
     assert file_detection.detect_file_format_from_magic(str(path)) == expected_format
@@ -3592,91 +3573,50 @@ def test_directory_scan_handles_broken_hf_shard_alias_per_file(
     )
 
 
-def test_scan_file_passes_shard_allowlist_to_advanced_handler(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    shard = tmp_path / "model-00001-of-00002.safetensors"
-    shard.write_bytes(b"inside-shard")
-    allowed_path = str(shard.resolve())
-    captured_selection_allowed_paths: list[list[str] | None] = []
-    captured_allowed_paths: list[list[str] | None] = []
-    captured_allowed_targets: list[core_module.ValidatedShardTargets | None] = []
+@pytest.mark.parametrize("preferred", [None, "safetensors"], ids=["registry", "preferred"])
+def test_shard_handoff_rejects_unvalidated_siblings(tmp_path: Path, preferred: str | None) -> None:
+    first = tmp_path / "model-00001-of-00002.safetensors"
+    second = tmp_path / "model-00002-of-00002.safetensors"
+    _write_minimal_safetensors(first)
+    second.write_bytes(_build_malicious_pickle())
+    stat = first.stat()
+    identity = {
+        "device": stat.st_dev,
+        "inode": stat.st_ino,
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "ctime_ns": stat.st_ctime_ns,
+    }
+    allowed = str(first.resolve())
+    member = {"source_path": str(first), "path": allowed, **identity}
+    key = core_module._SHARD_FAMILY_CACHE_FINGERPRINT_CONFIG_KEY
+    config = {"cache_enabled": False, key: {"members": [member, {"path": 123}, {"path": None}, "invalid"]}}
 
-    class DummyScanner:
-        name = "dummy"
+    registry = core_module._registry
+    with (
+        patch.object(core_module, "_select_preferred_scanner_id", return_value=preferred),
+        patch.object(registry, "get_scanner_for_path", wraps=registry.get_scanner_for_path) as fallback,
+        patch.object(
+            core_module, "should_use_advanced_handler", wraps=core_module.should_use_advanced_handler
+        ) as select,
+        patch.object(core_module, "scan_advanced_large_file", wraps=core_module.scan_advanced_large_file) as scan,
+    ):
+        result = scan_file(str(first), config=config)
 
-        def __init__(self, config: dict[str, Any] | None = None) -> None:
-            self.config = config or {}
-
-    def fake_select_preferred_scanner_id(
-        path: str,
-        header_format: str,
-        ext: str,
-        config: dict[str, Any] | None = None,
-    ) -> str | None:
-        del config
-        assert path == str(shard)
-        assert isinstance(header_format, str)
-        assert ext == ".safetensors"
-        return None
-
-    def fake_get_scanner_for_path(path: str, **kwargs: Any) -> type[DummyScanner]:
-        assert path == str(shard)
-        assert kwargs == {"scanner_selection": None}
-        return DummyScanner
-
-    def fake_scan_advanced_large_file(
-        path: str,
-        scanner: DummyScanner,
-        progress_callback: Any,
-        timeout: int,
-        *,
-        allowed_shard_paths: list[str] | None = None,
-        allowed_shard_targets: core_module.ValidatedShardTargets | None = None,
-    ) -> ScanResult:
-        assert path == str(shard)
-        assert progress_callback is None
-        assert timeout == 7200
-        captured_allowed_paths.append(allowed_shard_paths)
-        captured_allowed_targets.append(allowed_shard_targets)
-        assert core_module._SHARD_FAMILY_CACHE_FINGERPRINT_CONFIG_KEY not in scanner.config
-        result = ScanResult(scanner_name=scanner.name)
-        result.bytes_scanned = shard.stat().st_size
-        result.finish(success=True)
-        return result
-
-    _install_advanced_handler_selection(monkeypatch, shard, captured_selection_allowed_paths, captured_allowed_targets)
-    monkeypatch.setattr(core_module, "_select_preferred_scanner_id", fake_select_preferred_scanner_id)
-    monkeypatch.setattr(core_module._registry, "get_scanner_for_path", fake_get_scanner_for_path)
-    monkeypatch.setattr(core_module, "scan_advanced_large_file", fake_scan_advanced_large_file)
-
-    result = scan_file(
-        str(shard),
-        config={
-            "cache_scan_results": False,
-            core_module._SHARD_FAMILY_CACHE_FINGERPRINT_CONFIG_KEY: {
-                "members": [
-                    {
-                        "source_path": str(shard),
-                        "path": allowed_path,
-                        "device": shard.stat().st_dev,
-                        "inode": shard.stat().st_ino,
-                        "content_hash": "sha256:inside",
-                    },
-                    {"path": 123, "content_hash": "invalid"},
-                    "not-a-member",
-                ],
-            },
-        },
-    )
-
-    assert result.scanner_name == "dummy"
-    assert captured_selection_allowed_paths == [[allowed_path]]
-    assert captured_allowed_paths == [[allowed_path]]
-    assert all(
-        targets is not None and targets[str(shard)]["resolved_path"] == allowed_path
-        for targets in captured_allowed_targets
+    assert fallback.called == (preferred is None)
+    # Both discovery and scanning must receive the validated file identity.
+    for call in (select.call_args, scan.call_args):
+        assert call.kwargs["allowed_shard_paths"] == [allowed]
+        assert call.kwargs["allowed_shard_targets"] == {str(first): {"resolved_path": allowed, **identity}}
+    assert key not in scan.call_args.args[1].config
+    assert not result.success
+    assert result.scanner_name == "safetensors"
+    assert "unvalidated_model_shards" in result.metadata["scan_outcome_reasons"]
+    assert any(
+        issue.location == str(first)
+        and issue.details.get("missing_shard_indices") == [2]
+        and issue.details.get("unvalidated_shards") == [str(second)]
+        for issue in result.issues
     )
 
 
@@ -3986,6 +3926,30 @@ def test_unclassified_symlink_names_recovers_omitted_broken_link(tmp_path: Path)
 
 
 @pytest.mark.usefixtures("requires_symlinks")
+def test_directory_scan_reports_external_target_once_and_excludes_it_from_assets(tmp_path: Path) -> None:
+    root = tmp_path / "model"
+    root.mkdir()
+    safe = root / "safe.pkl"
+    safe.write_bytes(pickle.dumps({"weights": [1]}))
+    outside = tmp_path / "model-secret.pkl"
+    outside.write_bytes(pickle.dumps({"private": [2]}))
+    links = [root / "link.txt", root / "alias.txt"]
+    for link in links:
+        link.symlink_to(outside)
+
+    result = scan_model_directory_or_file(str(root), cache_enabled=False)
+
+    assert {asset.path for asset in result.assets} == {str(safe)}
+    assert set(result.file_metadata) == {str(safe)}
+    traversal = [issue for issue in result.issues if issue.message == "Path traversal outside scanned directory"]
+    assert len(traversal) == 1
+    assert traversal[0].severity == IssueSeverity.CRITICAL
+    assert traversal[0].location in {str(link) for link in links}
+    assert traversal[0].details["resolved_path"] == str(outside.resolve())
+    assert determine_exit_code(result) == 1
+
+
+@pytest.mark.usefixtures("requires_symlinks")
 @pytest.mark.parametrize("classified_as_directory", [False, True], ids=["omitted", "directory"])
 def test_directory_scan_reports_broken_symlink_outside_file_classification(
     tmp_path: Path,
@@ -4040,99 +4004,6 @@ def test_directory_scan_continues_after_cyclic_symlink(tmp_path: Path) -> None:
         and issue.location == str(cyclic_shard)
         and issue.details["scan_outcome_reason"] == "directory_entry_unavailable"
         for issue in result.issues
-    )
-
-
-def test_scan_file_passes_shard_allowlist_to_preferred_advanced_handler(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    shard = tmp_path / "model-00001-of-00002.safetensors"
-    shard.write_bytes(b"inside-shard")
-    allowed_path = str(shard.resolve())
-    captured_selection_allowed_paths: list[list[str] | None] = []
-    captured_allowed_paths: list[list[str] | None] = []
-    captured_allowed_targets: list[core_module.ValidatedShardTargets | None] = []
-
-    class DummyPreferredScanner:
-        name = "dummy_preferred"
-
-        def __init__(self, config: dict[str, Any] | None = None) -> None:
-            self.config = config or {}
-
-        @staticmethod
-        def can_handle(path: str) -> bool:
-            return path == str(shard)
-
-    def fake_select_preferred_scanner_id(
-        path: str,
-        header_format: str,
-        ext: str,
-        config: dict[str, Any] | None = None,
-    ) -> str | None:
-        del config
-        assert path == str(shard)
-        assert isinstance(header_format, str)
-        assert ext == ".safetensors"
-        return "dummy_preferred"
-
-    def fake_scan_advanced_large_file(
-        path: str,
-        scanner: DummyPreferredScanner,
-        progress_callback: Any,
-        timeout: int,
-        *,
-        allowed_shard_paths: list[str] | None = None,
-        allowed_shard_targets: core_module.ValidatedShardTargets | None = None,
-    ) -> ScanResult:
-        assert path == str(shard)
-        assert scanner.name == "dummy_preferred"
-        assert progress_callback is None
-        assert timeout == 7200
-        captured_allowed_paths.append(allowed_shard_paths)
-        captured_allowed_targets.append(allowed_shard_targets)
-        assert core_module._SHARD_FAMILY_CACHE_FINGERPRINT_CONFIG_KEY not in scanner.config
-        result = ScanResult(scanner_name=scanner.name)
-        result.bytes_scanned = shard.stat().st_size
-        result.finish(success=True)
-        return result
-
-    _install_advanced_handler_selection(monkeypatch, shard, captured_selection_allowed_paths, captured_allowed_targets)
-    monkeypatch.setattr(core_module, "_select_preferred_scanner_id", fake_select_preferred_scanner_id)
-    monkeypatch.setattr(core_module._registry, "load_scanner_by_id", lambda scanner_id: DummyPreferredScanner)
-    monkeypatch.setattr(
-        core_module._registry,
-        "get_scanner_for_path",
-        lambda *args, **kwargs: pytest.fail("preferred scanner path should not use registry fallback"),
-    )
-    monkeypatch.setattr(core_module, "scan_advanced_large_file", fake_scan_advanced_large_file)
-
-    result = scan_file(
-        str(shard),
-        config={
-            "cache_scan_results": False,
-            core_module._SHARD_FAMILY_CACHE_FINGERPRINT_CONFIG_KEY: {
-                "members": [
-                    {
-                        "source_path": str(shard),
-                        "path": allowed_path,
-                        "device": shard.stat().st_dev,
-                        "inode": shard.stat().st_ino,
-                        "content_hash": "sha256:inside",
-                    },
-                    {"path": None, "content_hash": "invalid"},
-                    "not-a-member",
-                ],
-            },
-        },
-    )
-
-    assert result.scanner_name == "dummy_preferred"
-    assert captured_selection_allowed_paths == [[allowed_path]]
-    assert captured_allowed_paths == [[allowed_path]]
-    assert all(
-        targets is not None and targets[str(shard)]["resolved_path"] == allowed_path
-        for targets in captured_allowed_targets
     )
 
 
