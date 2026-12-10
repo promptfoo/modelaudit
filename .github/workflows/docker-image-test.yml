@@ -20,6 +20,9 @@ on:
       - main
   workflow_dispatch:
 
+env:
+  TRIVY_RELEASE: "0.77.0"
+
 permissions:
   contents: read
   pull-requests: read
@@ -52,11 +55,11 @@ jobs:
               - '.github/scripts/fetch-verified-release.sh'
             full-image:
               - 'Dockerfile.full'
-              - 'docker-entrypoint.sh'
               - '.dockerignore'
               - 'pyproject.toml'
               - 'modelaudit/**'
               - 'docker-install-rust.sh'
+              - 'docker-entrypoint.sh'
               - 'packages/modelaudit-picklescan/!(changes/**)'
               - '.github/workflows/docker-image-test.yml'
               - '.github/scripts/fetch-verified-release.sh'
@@ -125,14 +128,14 @@ jobs:
         name: Cache Trivy archive
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ${{ runner.temp }}/trivy-0.77.0-linux-${{ runner.arch }}.tar.gz
-          key: trivy-linux-${{ runner.arch }}-0.77.0
+          path: ${{ runner.temp }}/trivy-${{ env.TRIVY_RELEASE }}-linux-${{ runner.arch }}.tar.gz
+          key: trivy-linux-${{ runner.arch }}-${{ env.TRIVY_RELEASE }}
 
       - &install-trivy
         name: Install verified Trivy
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/trivy-0.77.0-linux-$RUNNER_ARCH.tar.gz"
+          archive="$RUNNER_TEMP/trivy-$TRIVY_RELEASE-linux-$RUNNER_ARCH.tar.gz"
           case "$RUNNER_ARCH" in
             X64)
               platform=64bit
@@ -147,19 +150,20 @@ jobs:
             *) exit 1 ;;
           esac
           bash .github/scripts/fetch-verified-release.sh "$archive" "$sha256" \
-            "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-$platform.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v$TRIVY_RELEASE/trivy_${TRIVY_RELEASE}_Linux-$platform.tar.gz" \
             "https://api.github.com/repos/aquasecurity/trivy/releases/assets/$asset"
           mkdir -p "$RUNNER_TEMP/trivy-bin"
           tar -xzf "$archive" -C "$RUNNER_TEMP/trivy-bin" trivy
-          echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
 
       - &scan-image
         name: Scan image for vulnerabilities
+        # Keep repository-local Trivy configuration and ignore files out of the scan.
+        working-directory: ${{ runner.temp }}/trivy-bin
         run: |
           set -euo pipefail
           # Critical findings block even when a vendor has no patch yet.
-          trivy image --timeout 15m --image-src docker --exit-code 1 --severity CRITICAL "$IMAGE"
-          trivy image --timeout 15m --image-src docker --exit-code 1 --severity HIGH --ignore-unfixed "$IMAGE"
+          ./trivy image --timeout 15m --image-src docker --exit-code 1 --severity CRITICAL "$IMAGE"
+          ./trivy image --timeout 15m --image-src docker --exit-code 1 --severity HIGH --ignore-unfixed "$IMAGE"
 
       - &scan-fixture
         name: Test scanning a read-only model
@@ -286,23 +290,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check if required jobs succeeded
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          LIGHTWEIGHT: ${{ needs.changes.outputs.docker }}:${{ needs.build-test-lightweight.result }}
+          FULL: ${{ needs.changes.outputs.full-image }}:${{ needs.build-test-full.result }}
+          TENSORFLOW: ${{ needs.changes.outputs.tensorflow-image }}:${{ needs.build-test-tensorflow.result }}
         run: |
-          test "${{ needs.changes.result }}" = success
-          LIGHTWEIGHT_RESULT="${{ needs.build-test-lightweight.result }}"
-          FULL_RESULT="${{ needs.build-test-full.result }}"
-          TENSORFLOW_RESULT="${{ needs.build-test-tensorflow.result }}"
-          echo "Lightweight Docker build result: $LIGHTWEIGHT_RESULT"
-          echo "Full Docker build result: $FULL_RESULT"
-          echo "TensorFlow Docker build result: $TENSORFLOW_RESULT"
-
-          # Success or skipped are both acceptable
-          # (skipped means the path filters determined the job wasn't needed)
-          if [[ ("$LIGHTWEIGHT_RESULT" == "success" || "$LIGHTWEIGHT_RESULT" == "skipped") && \
-                ("$FULL_RESULT" == "success" || "$FULL_RESULT" == "skipped") && \
-                ("$TENSORFLOW_RESULT" == "success" || "$TENSORFLOW_RESULT" == "skipped") ]]; then
-            echo "Docker CI checks passed (or were skipped due to path filters)!"
-            exit 0
-          else
-            echo "Docker CI checks failed!"
-            exit 1
-          fi
+          test "$CHANGES" = success
+          for build in "$LIGHTWEIGHT" "$FULL" "$TENSORFLOW"; do
+            [[ "$build" == true:success || "$build" == false:skipped ]] || exit 1
+          done
