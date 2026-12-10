@@ -2163,6 +2163,20 @@ class KerasZipScanner(BaseKerasScanner):
                 ):
                     break
 
+    def _get_file_fields(
+        self, node: dict[str, Any], context: str, state: _ConfigTraversalState, result: ScanResult
+    ) -> Iterator[tuple[str, Any, str, bool]]:
+        """Yield fields for literal scanning, reserving direct strings before extraction."""
+        for key, value in node.items():
+            value_context = self._config_child_path(context, f".{redact_evidence_string(str(key), max_chars=64)}")
+            direct = isinstance(value, str)
+            if direct or state.item_limit_reached:
+                if not self._reserve_config_direct_item(state, result, context=value_context, depth=1):
+                    break
+                if not direct:
+                    continue
+            yield key, value, value_context, direct
+
     def _check_get_file_gadget(self, model_config: Any, result: ScanResult) -> None:
         """Check for CVE-2025-8747: keras.utils.get_file gadget bypass.
 
@@ -2182,29 +2196,7 @@ class KerasZipScanner(BaseKerasScanner):
                 direct_string_values: list[str] = []
                 url_candidate_values: list[str] = []
                 nested_url_candidates: list[tuple[Any, str]] = []
-                for key, value in node.items():
-                    value_context = self._config_child_path(
-                        context,
-                        f".{redact_evidence_string(str(key), max_chars=64)}",
-                    )
-                    value_is_direct_string = isinstance(value, str)
-                    if value_is_direct_string:
-                        if not self._reserve_config_direct_item(
-                            literal_state,
-                            result,
-                            context=value_context,
-                            depth=1,
-                        ):
-                            break
-                    elif literal_state.item_limit_reached:
-                        if not self._reserve_config_direct_item(
-                            literal_state,
-                            result,
-                            context=value_context,
-                            depth=1,
-                        ):
-                            break
-                        continue
+                for key, value, value_context, reserved in self._get_file_fields(node, context, literal_state, result):
                     key_lower = str(key).lower()
                     is_url_candidate_field = key_lower in {"url", "origin", "args", "kwargs"}
                     extracted_literals = self._extract_string_literals(
@@ -2212,7 +2204,7 @@ class KerasZipScanner(BaseKerasScanner):
                         result=result,
                         state=literal_state,
                         context=value_context,
-                        root_reserved=value_is_direct_string,
+                        root_reserved=reserved,
                     )
                     if not isinstance(value, dict):
                         direct_string_values.extend(extracted_literals)
@@ -2287,36 +2279,14 @@ class KerasZipScanner(BaseKerasScanner):
             has_get_file = self._node_has_direct_get_file_reference(node)
             if not literal_state.halted and not literal_state.direct_item_limit_reached:
                 direct_string_values: list[str] = []
-                for key, value in node.items():
-                    value_context = self._config_child_path(
-                        context,
-                        f".{redact_evidence_string(str(key), max_chars=64)}",
-                    )
-                    value_is_direct_string = isinstance(value, str)
-                    if value_is_direct_string:
-                        if not self._reserve_config_direct_item(
-                            literal_state,
-                            result,
-                            context=value_context,
-                            depth=1,
-                        ):
-                            break
-                    elif literal_state.item_limit_reached:
-                        if not self._reserve_config_direct_item(
-                            literal_state,
-                            result,
-                            context=value_context,
-                            depth=1,
-                        ):
-                            break
-                        continue
+                for _, value, value_context, reserved in self._get_file_fields(node, context, literal_state, result):
                     direct_string_values.extend(
                         self._extract_string_literals(
                             value,
                             result=result,
                             state=literal_state,
                             context=value_context,
-                            root_reserved=value_is_direct_string,
+                            root_reserved=reserved,
                         )
                     )
 
@@ -3897,33 +3867,34 @@ class KerasZipScanner(BaseKerasScanner):
         return module_segments[0] in allowed_roots
 
     @staticmethod
-    def _is_vulnerable_to_cve_2024_3660(version: str) -> bool | None:
-        """Return True/False for parseable Keras versions, else None.
-
-        Handles two-part versions (e.g. "2.10") by treating missing patch as 0.
-        """
-        version_match = _KERAS_RELEASE_VERSION_PATTERN.match(version)
-        if not version_match:
+    def _parse_keras_release(version: str) -> tuple[int, int, int | None, str] | None:
+        """Keep omitted patches distinct from zero for wildcard releases."""
+        match = _KERAS_RELEASE_VERSION_PATTERN.match(version)
+        if not match:
             return None
-
+        major, minor, patch, suffix = match.groups()
         try:
-            major = int(version_match.group(1))
-            minor = int(version_match.group(2))
-            patch = int(version_match.group(3) or 0)
+            return int(major), int(minor), int(patch) if patch is not None else None, suffix.strip().lower()
         except ValueError:
             return None
 
-        suffix = (version_match.group(4) or "").strip().lower()
-        parsed = (major, minor, patch)
-        if parsed < (2, 13, 0):
-            return True
-
-        suffix_status = KerasZipScanner._classify_keras_release_suffix(suffix)
-        if suffix_status is None:
+    @staticmethod
+    def _is_affected_before(version: str, fixed: tuple[int, int, int]) -> bool | None:
+        release = KerasZipScanner._parse_keras_release(version)
+        if release is None:
             return None
-        if parsed > (2, 13, 0):
-            return False
-        return suffix_status
+        major, minor, patch, suffix = release
+        parsed = (major, minor, patch or 0)
+        if parsed < fixed:
+            return True
+        prerelease = KerasZipScanner._classify_keras_release_suffix(suffix)
+        if prerelease is None:
+            return None
+        return parsed == fixed and prerelease
+
+    @staticmethod
+    def _is_vulnerable_to_cve_2024_3660(version: str) -> bool | None:
+        return KerasZipScanner._is_affected_before(version, (2, 13, 0))
 
     @staticmethod
     def _classify_keras_release_suffix(suffix: str) -> bool | None:
@@ -3941,53 +3912,23 @@ class KerasZipScanner(BaseKerasScanner):
 
     @staticmethod
     def _is_vulnerable_to_cve_2025_12058(version: str) -> bool | None:
-        """Classify Keras versions lower than 3.12.0, including fixed-boundary prereleases."""
-        version_match = _KERAS_RELEASE_VERSION_PATTERN.match(version)
-        if not version_match:
-            return None
-
-        try:
-            major = int(version_match.group(1))
-            minor = int(version_match.group(2))
-            patch = int(version_match.group(3) or 0)
-            suffix = (version_match.group(4) or "").strip().lower()
-        except ValueError:
-            return None
-
-        parsed = (major, minor, patch)
-        if parsed < (3, 12, 0):
-            return True
-
-        suffix_status = KerasZipScanner._classify_keras_release_suffix(suffix)
-        if suffix_status is None:
-            return None
-        if parsed > (3, 12, 0):
-            return False
-        return suffix_status
+        return KerasZipScanner._is_affected_before(version, (3, 12, 0))
 
     @staticmethod
     def _is_vulnerable_to_cve_2026_1669(version: str) -> bool | None:
         """Return vulnerability status for Keras versions in the known CVE-2026-1669 ranges."""
-        version_match = _KERAS_RELEASE_VERSION_PATTERN.match(version)
-        if not version_match:
+        release = KerasZipScanner._parse_keras_release(version)
+        if release is None:
             return None
-
-        try:
-            major = int(version_match.group(1))
-            minor = int(version_match.group(2))
-            patch = int(version_match.group(3) or 0)
-        except ValueError:
-            return None
-
-        suffix = (version_match.group(4) or "").strip().lower()
-        if version_match.group(3) is None and suffix in {"x", ".x", "-x", "_x", "*", ".*", "-*", "_*"}:
+        major, minor, patch, suffix = release
+        if patch is None and suffix in {"x", ".x", "-x", "_x", "*", ".*", "-*", "_*"}:
             if (3, 0) <= (major, minor) < (3, 12):
                 return True
             if (major, minor) in {(3, 12), (3, 13)}:
                 return None
             return False
 
-        parsed = (major, minor, patch)
+        parsed = (major, minor, patch or 0)
         if (3, 0, 0) <= parsed < (3, 12, 1) or (3, 13, 0) <= parsed < (3, 13, 2):
             return True
 
