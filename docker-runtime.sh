@@ -12,8 +12,7 @@ set -- base-files ca-certificates netbase tzdata \
     libncursesw6 libtinfo6 ncurses-base libreadline8t64 readline-common
 case "$variant" in
     lightweight) set -- "$@" libmpdec4 ;;
-    tensorflow) ;;
-    full) set -- "$@" bash ;;  # docker-entrypoint.sh uses Bash syntax
+    tensorflow|full) ;;
     *) exit 1 ;;
 esac
 
@@ -39,14 +38,42 @@ tar --no-recursion -cf /tmp/debian.tar -T /tmp/payload
 tar -xf /tmp/debian.tar -C /rootfs
 
 # Generated files and merged-/usr links are outside the package lists.
-cp -a bin lib sbin /rootfs/
-if [ -L lib64 ]; then cp -a lib64 /rootfs/; fi
-cp -a etc/passwd etc/group etc/nsswitch.conf etc/os-release etc/localtime /rootfs/etc/
-cp -a etc/ssl/certs /rootfs/etc/ssl/
-if [ "$variant" = full ]; then cp -a data /rootfs/; fi
+for link in bin lib sbin; do
+    test -L "$link"
+    cp -P "$link" /rootfs/
+done
+if [ -L lib64 ]; then cp -P lib64 /rootfs/; fi
+cp -P etc/passwd etc/group etc/nsswitch.conf etc/os-release etc/localtime /rootfs/etc/
+# Only generated CA links and the trust bundle belong outside the dpkg lists.
+mkdir -p /rootfs/etc/ssl/certs
+cp etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/
+find etc/ssl/certs -type l -printf '%p\n' > /tmp/ca-links
+find etc/ssl/certs -type l -exec cp -P -t /rootfs/etc/ssl/certs/ {} +
+if [ "$variant" = full ]; then
+    mkdir /rootfs/data
+    chown --reference=data /rootfs/data
+fi
 
 # Rebuild the loader cache against only the shipped libraries.
 mkdir -p /rootfs/usr/local/lib
 cp -a usr/local/lib/libpython*.so* /rootfs/usr/local/lib/
 ldconfig -r /rootfs /usr/local/lib
 rm /rootfs/usr/local/lib/libpython*.so*
+
+# Verify both the package database and the files that will actually ship.
+printf '%s\n' "$@" | sort > /tmp/expected
+dpkg-query --admindir=/rootfs/var/lib/dpkg -W -f='${Package}\n' > /tmp/installed
+sort /tmp/installed > /tmp/actual
+diff -u /tmp/expected /tmp/actual
+cat /tmp/payload /tmp/ca-links > /tmp/allowed
+printf '%s\n' bin lib lib64 sbin etc/passwd etc/group etc/nsswitch.conf etc/os-release \
+    etc/localtime etc/ssl/certs/ca-certificates.crt etc/ld.so.cache var/cache/ldconfig/aux-cache >> /tmp/allowed
+sort -u /tmp/allowed -o /tmp/allowed
+find /rootfs -path /rootfs/var/lib/dpkg -prune -o ! -type d -printf '%P\n' > /tmp/files
+sort /tmp/files -o /tmp/files
+comm -23 /tmp/files /tmp/allowed > /tmp/unexpected
+if [ -s /tmp/unexpected ]; then
+    echo "Unexpected Debian files" >&2
+    cat /tmp/unexpected >&2
+    exit 1
+fi

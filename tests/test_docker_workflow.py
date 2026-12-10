@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -135,6 +137,27 @@ def test_runtime_checks_dependencies_before_removing_installers(dockerfile: str)
     ]
 
 
+@pytest.mark.parametrize(
+    ("dockerfile", "extra_modules"),
+    [
+        ("Dockerfile", set()),
+        ("Dockerfile.tensorflow", {"tensorflow", "h5py"}),
+        ("Dockerfile.full", {"tensorflow", "h5py", "torch", "onnx", "sklearn"}),
+    ],
+)
+def test_final_stage_loads_native_libraries_as_appuser(dockerfile: str, extra_modules: set[str]) -> None:
+    lines = _dockerfile_lines(dockerfile)
+    runtime = lines[lines.index("FROM scratch AS runtime") :]
+    checks = [line for line in runtime if line.startswith("RUN ")]
+    assert len(checks) == 1
+    assert runtime.index("USER appuser") < runtime.index(checks[0])
+    *command, imports = json.loads(checks[0].removeprefix("RUN "))
+    assert command == ["/usr/local/bin/python", "-I", "-B", "-c"]
+    assert imports.startswith("import ")
+    expected = {"sqlite3", "ssl", "numpy", "scipy.linalg", "modelaudit_picklescan._rust"} | extra_modules
+    assert expected <= set(imports.removeprefix("import ").split(", "))
+
+
 def test_compose_protects_model_inputs_and_limits_privileges() -> None:
     services = yaml.safe_load((_REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
     assert set(services) == {"modelaudit-base", "modelaudit-full", "modelaudit-tensorflow"}
@@ -146,16 +169,33 @@ def test_compose_protects_model_inputs_and_limits_privileges() -> None:
         assert "no-new-privileges:true" in service["security_opt"]
 
 
-@pytest.mark.skipif(shutil.which("bash") is None, reason="Docker entrypoint requires bash")
-def test_full_entrypoint_passes_python_commands_through(tmp_path: Path) -> None:
-    result = subprocess.run(
-        ["bash", str(_REPO_ROOT / "docker-entrypoint.sh"), "python", "-c", "print('test_numpy.pkl')"],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert result.stdout.strip() == "test_numpy.pkl"
+def test_full_entrypoint_uses_isolated_python() -> None:
+    lines = _dockerfile_lines("Dockerfile.full")
+    assert 'ENTRYPOINT ["/usr/local/bin/python", "-I", "/usr/local/bin/docker-entrypoint.py"]' in lines
+
+
+@pytest.mark.parametrize(
+    ("args", "command", "forwarded"),
+    [
+        ([], "modelaudit", []),
+        (["--help"], "modelaudit", ["--help"]),
+        (["scan", "a b; $(echo x)*.pkl"], "modelaudit", ["scan", "a b; $(echo x)*.pkl"]),
+        (["python.pkl"], "modelaudit", ["python.pkl"]),
+        (["python"], "python", []),
+        (["python", "-c", "print('a b')", ""], "python", ["-c", "print('a b')", ""]),
+        (["-m", "module", "--flag"], "python", ["-m", "module", "--flag"]),
+        (["-c", "print('$HOME; *')"], "python", ["-c", "print('$HOME; *')"]),
+    ],
+)
+def test_full_entrypoint_dispatch(
+    monkeypatch: pytest.MonkeyPatch, args: list[str], command: str, forwarded: list[str]
+) -> None:
+    script = _REPO_ROOT / "docker-entrypoint.py"
+    monkeypatch.setattr(sys, "argv", [str(script), *args])
+    with patch.object(os, "execv") as execute:
+        runpy.run_path(str(script), run_name="__main__")
+    executable = f"/usr/local/bin/{command}"
+    execute.assert_called_once_with(executable, [executable, *forwarded])
 
 
 def test_release_please_calls_docker_publisher_for_root_releases() -> None:

@@ -66,5 +66,8 @@ COPY --from=prepare /usr/local/ /usr/local/
 ENV PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8
 USER appuser
 
+# Load native extensions as the runtime user with only the final image libraries.
+RUN ["/usr/local/bin/python", "-I", "-B", "-c", "import _decimal, _uuid, bz2, ctypes, curses, dbm.gnu, dbm.ndbm, lzma, readline, sqlite3, ssl, zlib, modelaudit_picklescan._rust, numpy, scipy.linalg"]
+
 ENTRYPOINT ["modelaudit"]
 CMD ["--help"]

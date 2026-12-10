@@ -14,6 +14,7 @@ on:
       - "uv.lock"
       - ".github/workflows/docker-image-test.yml"
       - ".github/scripts/fetch-verified-release.sh"
+      - "docker-entrypoint.py"
       - "docker-runtime.sh"
       - "tests/docker_runtime.py"
   push:
@@ -42,6 +43,7 @@ jobs:
           filters: |
             docker:
               - 'Dockerfile*'
+              - 'docker-entrypoint.py'
               - 'docker-install-rust.sh'
               - '.dockerignore'
               - 'modelaudit/**'
@@ -54,6 +56,7 @@ jobs:
               - 'tests/docker_runtime.py'
             full-image:
               - 'Dockerfile.full'
+              - 'docker-entrypoint.py'
               - 'docker-install-rust.sh'
               - 'packages/modelaudit-picklescan/!(changes/**)'
               - '.github/workflows/docker-image-test.yml'
