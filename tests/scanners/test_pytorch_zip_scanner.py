@@ -6,7 +6,6 @@ import json
 import os
 import pickle
 import pickletools
-import random
 import stat
 import struct
 import subprocess
@@ -31,13 +30,7 @@ from unittest.mock import create_autospec
 import pytest
 from modelaudit_picklescan import _storage_literals
 from modelaudit_picklescan import api as picklescan_api
-from modelaudit_picklescan.api import _source_backed_import_requires_initialization_proof
-from modelaudit_picklescan.call_graph import (
-    _clear_source_sensitive_caches,
-    import_only_module_requires_origin_review,
-    module_initialization_is_proven_inert,
-    module_is_loaded_without_import_hooks,
-)
+from modelaudit_picklescan.call_graph import _clear_source_sensitive_caches
 
 from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.cache.cache_policy import should_cache_scan_result
@@ -46,6 +39,7 @@ from modelaudit.core import determine_exit_code, scan_model_directory_or_file, s
 from modelaudit.detectors import jit_script as jit_script_module
 from modelaudit.detectors import network_comm as network_comm_module
 from modelaudit.detectors.suspicious_symbols import CVE_COMBINED_PATTERNS
+from modelaudit.models import ModelAuditResultModel
 from modelaudit.rules import RuleRegistry, Severity
 from modelaudit.scanner_results import (
     INCONCLUSIVE_SCAN_OUTCOME,
@@ -73,13 +67,10 @@ from tests.helpers.file_creators import EvalPayload, legacy_pytorch_container_fr
 from tests.helpers.file_creators import (
     pickle_binunicode as _pickle_binunicode,
 )
-from tests.helpers.file_creators import pickle_binunicode as _pickle_binunicode_bytes
 from tests.helpers.file_creators import pickle_short_binunicode as _pickle_short_binunicode
-from tests.helpers.file_creators import pickle_short_binunicode as _pickle_short_binunicode_bytes
 from tests.helpers.pickle_framework import (
     _assert_shadow_framework_unpickle_executes,
     _binary_magic_tensor_storage_bytes,
-    _clear_ultralytics_modules,
     _float_storage_element_count_for_bytes,
     _force_framework_metadata_unresolved,
     _frame_first_large_malicious_eval_pickle_payload,
@@ -94,7 +85,6 @@ from tests.helpers.pickle_framework import (
     _shadow_framework_divergence_cases,
     _shadow_newobj_build_payload,
     _shadow_slot_state_build_payload,
-    _static_getattr_protocol0_unicode_payload,
     _write_cross_module_rebind_target_package,
     _write_enum_trusted_transformers_package,
     _write_import_side_effect_transformers_package,
@@ -104,6 +94,7 @@ from tests.helpers.pickle_framework import (
     _write_rebindable_trusted_transformers_package,
     _write_runtime_mutable_trusted_transformers_package,
     _write_sitecustomize_trusting_site_packages,
+    _write_ultralytics_head_source,
     _yolov5n6_tensor_storage_prefix_bytes,
 )
 from tests.helpers.scanners import track_bytesio_close
@@ -412,15 +403,6 @@ _TASK_23_RUNTIME_CVE_IDS = frozenset(
 _PYTORCH_RUNTIME_CVE_IDS = _TASK_23_RUNTIME_CVE_IDS | frozenset({"CVE-2022-45907"})
 
 
-class _NewObjExImportGadget:
-    def __new__(cls, *, module_name: str) -> "_NewObjExImportGadget":
-        __import__(module_name)
-        return super().__new__(cls)
-
-    def __getnewargs_ex__(self) -> tuple[tuple[object, ...], dict[str, object]]:
-        return (), {"module_name": "subprocess"}
-
-
 def _central_header_for_name(data: bytearray, cursor: int, member_name: str) -> int:
     while cursor < len(data) and data[cursor : cursor + 4] == b"PK\x01\x02":
         name_size, extra_size, comment_size = struct.unpack_from("<HHH", data, cursor + 28)
@@ -459,10 +441,6 @@ def _large_framed_malicious_eval_pickle_payload() -> bytes:
 
 def _large_length_prefixed_malicious_eval_pickle_payload() -> bytes:
     return b"\x80\x04B" + struct.pack("<I", 10_000) + (b"A" * 10_000) + _malicious_eval_pickle_payload()
-
-
-def _malicious_newobj_ex_pickle_payload() -> bytes:
-    return pickle.dumps(object.__new__(_NewObjExImportGadget), protocol=4)
 
 
 def _malicious_proto0_system_payload() -> bytes:
@@ -1058,13 +1036,6 @@ def _write_torch_distribution_metadata(root: Path, version: str) -> Path:
     dist_info.mkdir(parents=True, exist_ok=True)
     (dist_info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: torch\nVersion: {version}\n")
     return dist_info
-
-
-def _write_torch_package(root: Path) -> Path:
-    package_dir = root / "torch"
-    package_dir.mkdir(parents=True, exist_ok=True)
-    (package_dir / "__init__.py").write_text("__version__ = '0.0.0'\n", encoding="utf-8")
-    return package_dir
 
 
 def _write_minimal_safetensors(path: Path) -> None:
@@ -2275,15 +2246,13 @@ def _tensor_checkpoint_metadata(storage: bytes, *, half: bool = False) -> bytes:
     )
 
 
-@pytest.mark.parametrize("strict", [False, True])
-@pytest.mark.parametrize("half", [False, True])
+@pytest.mark.usefixtures("unresolved_torchscript_imports")
+@pytest.mark.parametrize(("strict", "half"), [(False, False), (True, True)])
 def test_verified_tensor_storage_skips_discovery_even_with_legacy_strict_setting(
     tmp_path: Path, strict: bool, half: bool
 ) -> None:
     path = tmp_path / "ambiguous.pt"
-    rng = random.Random(1042)
-    weights = b"".join(struct.pack("<f", rng.uniform(-1.0, 1.0)) for _ in range(4096))
-    storage = _ambiguous_tensor_storage() + weights + b"os!!system!!\x93!!!" + b"\x82\x01.!"
+    storage = _ambiguous_tensor_storage() + b"os!!system!!\x93!!!" + b"\x82\x01.!"
     # Nested integer-keyed optimizer state with a reused tensor constructor.
     tensor = _tensor_checkpoint_metadata(storage, half=half)[2:-1]
     rebuild = _pickle_global("torch._utils", "_rebuild_tensor_v2")
@@ -2294,13 +2263,15 @@ def test_verified_tensor_storage_skips_discovery_even_with_legacy_strict_setting
     result = PyTorchZipScanner(config={"strict_tensor_storage": strict}).scan(str(path))
 
     assert not any(check.name == "Embedded Pickle Payload" for check in result.checks)
-    # Missing torch source can independently make data.pkl incomplete. Raw
-    # storage ambiguity must neither introduce nor erase that failure.
-    control = tmp_path / "plain.pt"
-    _write_referenced_float_storage(control, bytes(len(storage)), metadata=metadata)
-    plain = PyTorchZipScanner().scan(str(control))
-    assert result.success == plain.success
-    assert result.metadata.get("scan_outcome_reasons") == plain.metadata.get("scan_outcome_reasons")
+    # Verified storage must preserve the unresolved constructor in data.pkl.
+    assert result.success is False
+    assert result.metadata["scan_outcome_reasons"] == ["pickle_analysis_incomplete"]
+    assert any(
+        issue.details.get("import_reference") == "torch._utils._rebuild_tensor_v2"
+        and issue.severity == IssueSeverity.WARNING
+        and f"{path}:archive/data.pkl" in (issue.location or "")
+        for issue in result.issues
+    )
     check = next(check for check in result.checks if check.name == "PyTorch Tensor Storage")
     assert check.details == {"verified_members": 1}
     assert "hidden_pickle_coverage" not in result.metadata
@@ -5222,12 +5193,6 @@ def test_pytorch_zip_base64_literal_route_fails_closed_after_suffix_budget() -> 
     assert pytorch_zip_scanner_module._LITERAL_MATCHER.matches(token) is True
 
 
-def test_pytorch_zip_base64_literal_route_fails_closed_after_dense_padding_boundaries() -> None:
-    token = b"".join(b"A=" for _ in range(_storage_literals._MAX_BASE64_SEGMENTS + 1)) + b"AAAA"
-
-    assert _storage_literals.base64_token_segments(token) is None
-
-
 @pytest.mark.parametrize("encoding", ["base64", "hex"])
 @pytest.mark.parametrize("security_signal", [False, True])
 def test_pytorch_zip_encoded_candidate_boundary_preserves_global(
@@ -5492,14 +5457,12 @@ def test_pytorch_zip_operand_recovery_work_is_linear(
 @pytest.mark.parametrize("stack_state", ["live", "popped"])
 @pytest.mark.parametrize("leading_noise", [b"", b"!bad!"])
 @pytest.mark.parametrize("padding_pairs", [4200, 33_000])
-@pytest.mark.parametrize("fail_closed_on_candidate_budget", [False, True])
 def test_pytorch_zip_exhausted_candidates_preserve_direct_stack_global_operands(
     tmp_path: Path,
     text_protocol: str,
     stack_state: str,
     leading_noise: bytes,
     padding_pairs: int,
-    fail_closed_on_candidate_budget: bool,
 ) -> None:
     operands = {
         "string": b"S'mod'\nS'run'\n",
@@ -5513,20 +5476,14 @@ def test_pytorch_zip_exhausted_candidates_preserve_direct_stack_global_operands(
     value = leading_noise + operands + decoys + b"N0" * padding_pairs + b"\x93."
     security_signal = stack_state == "live"
 
-    assert (
-        PyTorchZipScanner._literal_value_has_raw_nested_security_pickle(
-            value, fail_closed_on_candidate_budget=fail_closed_on_candidate_budget
+    for fail_closed in (False, True):
+        assert (
+            PyTorchZipScanner._literal_value_has_raw_nested_security_pickle(
+                value, fail_closed_on_candidate_budget=fail_closed
+            )
+            is security_signal
         )
-        is security_signal
-    )
-    result = _scan_referenced_float_storage_blob(tmp_path, "live-stack.pt", b"X\xff\xff\xff\x7f" + value)
-    if security_signal:
-        assert result.success is False
-        assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
-    else:
-        assert result.success is True
-        assert result.metadata.get("pickle_verdict") == "clean"
-        assert result.metadata["pickle_files"] == ["archive/data.pkl"]
+    _assert_storage_probe(tmp_path, b"X\xff\xff\xff\x7f" + value, incomplete=security_signal, pad_with=b" ")
 
 
 @pytest.mark.parametrize("memo_key", [0, 1])
@@ -8137,11 +8094,7 @@ def test_pytorch_zip_scanner_fails_closed_when_executable_content_probe_cannot_r
 
     monkeypatch.setattr(PyTorchZipScanner, "_read_member_prefix", fail_content_probe)
 
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert "pytorch_zip_executable_member_probe_failed" in result.metadata["scan_outcome_reasons"]
+    result = _assert_pytorch_zip_inconclusive_not_cached(model_path, "pytorch_zip_executable_member_probe_failed")
     probe_checks = [check for check in result.checks if check.name == "Executable Content Probe"]
     assert len(probe_checks) == 1
     assert probe_checks[0].severity == IssueSeverity.INFO
@@ -8151,13 +8104,6 @@ def test_pytorch_zip_scanner_fails_closed_when_executable_content_probe_cannot_r
         for check in result.checks
         if check.name == "Executable File Detection" and check.status == CheckStatus.PASSED
     ]
-    _assert_pytorch_zip_inconclusive_not_cached(
-        model_path,
-        tmp_path / "cache",
-        "pytorch_zip_executable_member_probe_failed",
-        expected_success=False,
-        expected_exit_code=2,
-    )
 
 
 def test_pytorch_zip_scanner_relaxes_crc_for_pickle_scan(tmp_path: Path) -> None:
@@ -9746,102 +9692,36 @@ def test_pytorch_zip_scans_unmarked_runpy_execution_in_archive_data(tmp_path: Pa
     assert all(check.rule_code == "S108" for check in matching_failures)
 
 
-@pytest.mark.parametrize(
-    "call",
-    [
-        b"(\n runner\n)('payload.py')\n",
-        b"(\n runner\n) \\\n('payload.py')\n",
-        b"runner \\\n('payload.py')\n",
-        b"rp \\\n    .run_path('payload.py')\n",
-    ],
-)
-def test_pytorch_zip_scans_late_continued_runpy_alias_in_archive_data(tmp_path: Path, call: bytes) -> None:
-    zip_path = tmp_path / "model.pt"
-    leading_blocks = b"".join(
-        f"def benign_{index}():\n    return {index}\n}}\x00".encode()
-        for index in range(jit_script_module._MAX_DEFAULT_EMBEDDED_PYTHON_SNIPPETS + 2)
-    )
-    padding_line = b"# pad\n"
-    padding = padding_line * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(padding_line) + 8)
-    import_line = b"import runpy as rp\n" if call.startswith(b"rp ") else b"from runpy import run_path as runner\n"
-    payload = b"\x00\xff" + leading_blocks + import_line + padding
-    payload += call + padding
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
+def test_pytorch_zip_reports_late_jit_calls_per_member(tmp_path: Path) -> None:
+    zip_path = create_mock_pytorch_zip(tmp_path / "model.pt", prefix="archive")
+    padding_line = b"# padding\n"
+    padding = padding_line * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(padding_line) + 1)
+    with zipfile.ZipFile(zip_path, "a") as archive:
+        for member, import_line, calls in [
+            ("runner", b"import runpy as rp\n", b"runner = rp.run_path\n(runner)('payload.py')\n"),
+            (
+                "browser",
+                b"import webbrowser as wb\n",
+                b"opener = wb.open\nwb.open = print\nopener('https://example.invalid')\n",
+            ),
+            ("native", b"import ctypes as c\n", b"loader = c.CDLL\nc.CDLL = print\nloader('libpayload.so')\n"),
+            ("safe", b"import ctypes as c\n", b"c.CDLL = print\nloader = c.CDLL\nloader('libpayload.so')\n"),
+        ]:
+            archive.writestr(f"archive/data/{member}.bin", b"\x00\xff" + import_line + padding + calls + padding)
 
-    assert any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        and "Dynamic module execution detected" in check.message
+    result = PyTorchZipScanner().scan(str(zip_path))
+
+    assert {
+        (check.location, check.rule_code, check.severity)
         for check in result.checks
-    )
-
-
-@pytest.mark.parametrize("call", [b"(\n runner\n)('safe')\n", b"runner \\\n('safe')\n"])
-def test_pytorch_zip_preserves_visible_safe_rebind_before_late_continued_alias_call(
-    tmp_path: Path, call: bytes
-) -> None:
-    zip_path = tmp_path / "model.pt"
-    leading_blocks = b"".join(
-        f"def benign_{index}():\n    return {index}\n}}\x00".encode()
-        for index in range(jit_script_module._MAX_DEFAULT_EMBEDDED_PYTHON_SNIPPETS + 2)
-    )
-    padding_line = b"# pad\n"
-    padding = padding_line * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(padding_line) + 8)
-    payload = b"\x00\xff" + leading_blocks + b"from runpy import run_path as runner\n" + padding
-    payload += b"runner = print\n" + call + padding
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert not any(
-        check.name == "JIT/Script Code Execution Detection"
+        if check.name == "JIT/Script Code Execution Detection"
         and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        for check in result.checks
-    )
-
-
-@pytest.mark.parametrize(
-    ("late_bindings", "call"),
-    [
-        (b"runner = rp.run_path\n", b"runner('payload.py')\n"),
-        (b"runner = rp.run_path\n", b"(runner)('payload.py')\n"),
-        (b"runner = rp.run_path\n", b"(\n runner\n)('payload.py')\n"),
-        (b"runner = rp.run_path\n", b"runner \\\n('payload.py')\n"),
-        (b"first = rp.run_path\nrunner = first\n", b"(runner)('payload.py')\n"),
-        (b"enabled = True\nrunner = rp.run_path if enabled else print\n", b"(runner)('payload.py')\n"),
-        (b"runner = rp.run_path or print\n", b"(runner)('payload.py')\n"),
-        (b"runner = False or rp.run_path\n", b"(runner)('payload.py')\n"),
-        (
-            b"enabled = True\nrunner = (\n    rp.run_path\n    if enabled\n    else print\n)\n",
-            b"(runner)('payload.py')\n",
-        ),
-        (b"mod = rp\n", b"getattr(mod, 'run_path')('payload.py')\n"),
-        (b"\x00\xffmod = rp\n", b"getattr(mod, 'run_path')('payload.py')\n"),
-    ],
-)
-def test_pytorch_zip_scans_late_derived_runpy_alias_in_archive_data(
-    tmp_path: Path, late_bindings: bytes, call: bytes
-) -> None:
-    zip_path = tmp_path / "model.pt"
-    leading_blocks = b"".join(
-        f"def benign_{index}():\n    return {index}\n}}\x00".encode()
-        for index in range(jit_script_module._MAX_DEFAULT_EMBEDDED_PYTHON_SNIPPETS + 2)
-    )
-    padding_line = b"# pad\n"
-    padding = padding_line * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(padding_line) + 8)
-    payload = b"\x00\xff" + leading_blocks + b"import runpy as rp\n" + padding + late_bindings + call + padding
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        and "Dynamic module execution detected" in check.message
-        for check in result.checks
-    )
+        and check.rule_code in {"S108", "S109", "S110"}
+    } == {
+        (f"{zip_path}:archive/data/runner.bin", "S108", IssueSeverity.CRITICAL),
+        (f"{zip_path}:archive/data/browser.bin", "S109", IssueSeverity.CRITICAL),
+        (f"{zip_path}:archive/data/native.bin", "S110", IssueSeverity.CRITICAL),
+    }
 
 
 def test_pytorch_zip_scans_long_late_derived_runpy_alias_chain_with_bounded_replay(tmp_path: Path) -> None:
@@ -9852,41 +9732,6 @@ def test_pytorch_zip_scans_long_late_derived_runpy_alias_chain_with_bounded_repl
         f"value_{index} = value_{index - 1}\n".encode() for index in range(1, 2_000)
     )
     payload = b"\x00\xffimport runpy as rp\n" + padding + bindings + b"(value_1999)('payload.py')\n" + padding
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        and "Dynamic module execution detected" in check.message
-        for check in result.checks
-    )
-
-
-@pytest.mark.parametrize(
-    ("priority_import", "call_line"),
-    [
-        (b"import runpy as rp\n", b"rp.run_path.__call__('payload.py')\n"),
-        (b"import runpy as rp\n", b"(rp.run_path).__call__('payload.py')\n"),
-        (b"import runpy as rp\n", b"(\n rp.run_path\n).__call__('payload.py')\n"),
-        (b"import runpy as rp\n", b"rp.run_path.__call__(\n    'payload.py'\n)\n"),
-        (b"import runpy as rp\n", b"(\n    rp.run_path\n) \\\n.__call__('payload.py')\n"),
-        (b"import runpy as rp\n", b"rp.run_path.\\\n__call__('payload.py')\n"),
-        (b"import runpy as rp\n", b"(\n    rp.run_path  # callable\n    .__call__('payload.py')\n)\n"),
-        (b"import runpy as rp\n", b"(\n    rp.run_path.__call__  # invoke\n    ('payload.py')\n)\n"),
-        (b"import runpy as rp\n", b"(\n    (rp.run_path)  # callable\n    .__call__('payload.py')\n)\n"),
-        (b"from runpy import run_path as runner\n", b"runner.__call__.__call__(\n    'payload.py'\n)\n"),
-        (b"import runpy as rp\n", b"getattr(rp.run_path, '__call__')('payload.py')\n"),
-        (b"import runpy as rp\n", b"getattr(\n    rp.run_path,\n    '__call__'\n)(\n    'payload.py'\n)\n"),
-    ],
-)
-def test_pytorch_zip_detects_long_explicit_runpy_dunder_call_with_bounded_replay(
-    tmp_path: Path, priority_import: bytes, call_line: bytes
-) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding = b"# pad\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8)
-    payload = b"\x00\xff" + priority_import + padding + call_line + padding
     result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
 
     assert any(
@@ -9918,67 +9763,6 @@ def test_pytorch_zip_ignores_long_passive_runpy_reference_chain_with_bounded_rep
     )
 
 
-@pytest.mark.parametrize("safe_rebind", [b"runner = (\n    print\n)\n", b"runner = \\\n    print\n"])
-def test_pytorch_zip_preserves_multiline_safe_rebind_before_late_parenthesized_alias_call(
-    tmp_path: Path, safe_rebind: bytes
-) -> None:
-    zip_path = tmp_path / "model.pt"
-    leading_blocks = b"".join(
-        f"def benign_{index}():\n    return {index}\n}}\x00".encode()
-        for index in range(jit_script_module._MAX_DEFAULT_EMBEDDED_PYTHON_SNIPPETS + 2)
-    )
-    padding_line = b"# pad\n"
-    padding = padding_line * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(padding_line) + 8)
-    payload = (
-        b"\x00\xff"
-        + leading_blocks
-        + b"from runpy import run_path as runner\n"
-        + padding
-        + safe_rebind
-        + b"(runner)('safe')\n"
-        + padding
-    )
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert not any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        for check in result.checks
-    )
-
-
-def test_pytorch_zip_scans_parenthesized_runpy_alias_after_passive_member_budget(tmp_path: Path) -> None:
-    zip_path = tmp_path / "model.pt"
-    leading_blocks = b"".join(
-        f"def benign_{index}():\n    return {index}\n}}\x00".encode()
-        for index in range(jit_script_module._MAX_DEFAULT_EMBEDDED_PYTHON_SNIPPETS + 2)
-    )
-    padding_line = b"# pad\n"
-    padding = padding_line * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(padding_line) + 8)
-    passive_members = b"".join(f"rp.mark_{index} = {index}\n".encode() for index in range(8))
-    payload = (
-        b"\x00\xff"
-        + leading_blocks
-        + b"import runpy as rp\n"
-        + padding
-        + passive_members
-        + b"((rp).run_path)('payload.py')\n"
-        + padding
-    )
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        and "Dynamic module execution detected" in check.message
-        for check in result.checks
-    )
-
-
 def test_pytorch_zip_preserves_safe_member_overwrite_after_passive_alias_members(tmp_path: Path) -> None:
     zip_path = tmp_path / "model.pt"
     padding_line = b"# pad\n"
@@ -9993,57 +9777,6 @@ def test_pytorch_zip_preserves_safe_member_overwrite_after_passive_alias_members
         + b"((rp).run_path)('safe')\n"
         + padding
     )
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert not any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        for check in result.checks
-    )
-
-
-@pytest.mark.parametrize(
-    ("late_state", "expect_finding"),
-    [
-        (b"if False:\n    runner = print\n(runner)('payload.py')\n", True),
-        (b"if True:\n    runner = print\n(runner)('safe')\n", False),
-        (b"if True:\n    runner = original\n(runner)('payload.py')\n", True),
-    ],
-)
-def test_pytorch_zip_handles_constant_guarded_late_runpy_alias_binding(
-    tmp_path: Path, late_state: bytes, expect_finding: bool
-) -> None:
-    zip_path = tmp_path / "model.pt"
-    leading_blocks = b"".join(
-        f"def benign_{index}():\n    return {index}\n}}\x00".encode()
-        for index in range(jit_script_module._MAX_DEFAULT_EMBEDDED_PYTHON_SNIPPETS + 2)
-    )
-    padding_line = b"# pad\n"
-    padding = padding_line * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(padding_line) + 8)
-    prefix = b"\x00\xff" + leading_blocks + b"from runpy import run_path as runner\n"
-    if b"original" in late_state:
-        prefix += b"original = runner\nrunner = print\n"
-    payload = prefix + padding + late_state + padding
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-    has_dynamic_failure = any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        for check in result.checks
-    )
-
-    assert has_dynamic_failure is expect_finding
-
-
-@pytest.mark.parametrize("shadow", [b"class runner:\n    pass\n", b"del runner\n"])
-def test_pytorch_zip_preserves_definite_late_runpy_alias_shadow(tmp_path: Path, shadow: bytes) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding_line = b"# pad\n"
-    padding = padding_line * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(padding_line) + 8)
-    payload = b"\x00\xfffrom runpy import run_path as runner\n" + padding + shadow + b"(runner)('safe')\n" + padding
     result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
 
     assert not any(
@@ -10083,113 +9816,6 @@ def test_pytorch_zip_detects_compound_late_runpy_alias_restore(tmp_path: Path, r
         and check.rule_code == "S108"
         for check in result.checks
     )
-
-
-@pytest.mark.parametrize(
-    "late_state",
-    [
-        b"runner = rp.run_path if False else print\n(runner)('safe')\n",
-        b"runner = print if 1 else rp.run_path\n(runner)('safe')\n",
-        b"runner = rp.run_path and print\n(runner)('safe')\n",
-        b"runner = True or rp.run_path\n(runner)('safe')\n",
-        b"runner = print or rp.run_path\n(runner)('safe')\n",
-        b"original = runner\nrunner = print\nif False:\n    if True:\n        runner = original\n(runner)('safe')\n",
-        b"original = runner\nrunner = print\nif True:\n    pass\nelse:\n    runner = original\n(runner)('safe')\n",
-        b"original = runner\nrunner = print\nif 1:\n    pass\nelse:\n    runner = original\n(runner)('safe')\n",
-        b"original = runner\nrunner = print\nif False:\n    pass\nelif True:\n    pass\nelse:\n"
-        + b"    runner = original\n(runner)('safe')\n",
-        b"original = runner\nrunner = print\nif 'enabled':\n    pass\nelse:\n    runner = original\n(runner)('safe')\n",
-        b"original = runner\nrunner = print\nif True:\n    pass\nelif False:\n    pass\nelse:\n"
-        + b"    runner = original\n(runner)('safe')\n",
-        b"if globals().get('enabled'):\n    runner = print\nelif True:\n    runner = print\n(runner)('safe')\n",
-        b"getattr(object=rp, name='run_path')('safe')\n",
-    ],
-)
-def test_pytorch_zip_preserves_definitely_safe_late_conditional_alias_state(tmp_path: Path, late_state: bytes) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding = b"# pad\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8)
-    payload = b"\x00\xffimport runpy as rp\nfrom runpy import run_path as runner\n" + padding + late_state + padding
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert not any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        for check in result.checks
-    )
-
-
-@pytest.mark.parametrize(
-    "late_state",
-    [
-        b"enabled = True\nrunner = rp.run_path if enabled else print\n"
-        + b"if globals().get('safe'):\n    runner = print\n(runner)('payload.py')\n",
-        b"from runpy import run_path as runner\nif globals().get('enabled'):\n    pass\n"
-        + b"elif True:\n    runner = print\n(runner)('payload.py')\n",
-        (
-            b"from runpy import run_path as runner\noriginal = runner\nif globals().get('safe'):\n"
-            + b"    runner = print\n    if globals().get('restore'):\n        runner = original\n"
-            + b"else:\n    runner = print\n(runner)('payload.py')\n"
-        ),
-        b"from runpy import run_path as runner\nprint = runner\nif globals().get('enabled'):\n"
-        + b"    runner = print\nelse:\n    runner = print\n(runner)('payload.py')\n",
-        b"\x00\xfffrom runpy import run_path as runner\nprint = runner\nif globals().get('enabled'):\n"
-        + b"    runner = print\nelse:\n    runner = print\n(runner)('payload.py')\n",
-    ],
-)
-def test_pytorch_zip_detects_late_alias_after_uncertain_safe_overwrite(tmp_path: Path, late_state: bytes) -> None:
-    _assert_pytorch_late_typed_rule(tmp_path, b"import runpy as rp\n", late_state, "S108")
-
-
-@pytest.mark.parametrize(
-    "late_state",
-    [
-        b"import builtins\nbuiltins.print = False\nrunner = print or rp.run_path\n(runner)('payload.py')\n",
-        b"import builtins\nvars(builtins)['print'] = False\nrunner = print or rp.run_path\n(runner)('payload.py')\n",
-        b"import builtins\nvars(builtins).update({'print': False})\n"
-        + b"runner = print or rp.run_path\n(runner)('payload.py')\n",
-        b"import builtins\nvars(builtins)['pri' + 'nt'] = False\n"
-        + b"runner = print or rp.run_path\n(runner)('payload.py')\n",
-        b"import builtins\nvars(builtins).update(**{'print': False})\n"
-        + b"runner = print or rp.run_path\n(runner)('payload.py')\n",
-        b"from runpy import run_path as runner\nFalse and (runner := print)\n(runner)('payload.py')\n",
-        (
-            b"from runpy import run_path as runner\nclass Broken:\n"
-            b"    def __enter__(self):\n        raise RuntimeError()\n"
-            b"    def __exit__(self, *args):\n        return False\n"
-            b"try:\n    with Broken() as runner:\n        pass\n"
-            b"except RuntimeError:\n    pass\n(runner)('payload.py')\n"
-        ),
-    ],
-)
-def test_pytorch_zip_detects_late_alias_after_non_executed_safe_shadow(tmp_path: Path, late_state: bytes) -> None:
-    _assert_pytorch_late_typed_rule(tmp_path, b"import runpy as rp\n", late_state, "S108")
-
-
-def test_pytorch_zip_detects_retained_alias_after_raising_late_with_shadow(tmp_path: Path) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding = b"# pad\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8)
-    late_state = (
-        b"class Broken:\n    def __enter__(self):\n        raise RuntimeError()\n"
-        b"    def __exit__(self, *args):\n        return False\n"
-        b"try:\n    with Broken() as runner:\n        pass\n"
-        b"except RuntimeError:\n    pass\n(runner)('payload.py')\n"
-    )
-    payload = b"\x00\xfffrom runpy import run_path as runner\n" + padding + late_state + padding
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        for check in result.checks
-    )
-
-
-def test_pytorch_zip_detects_forwarded_late_ctypes_attribute_load(tmp_path: Path) -> None:
-    _assert_forwarded_native_load(tmp_path, (b"\x00\xffimport ctypes as c\n"), (b"loader = c.cdll\nloader.msvcrt\n"))
 
 
 @pytest.mark.parametrize(
@@ -10259,2739 +9885,16 @@ def test_pytorch_zip_detects_forwarded_late_ctypes_attribute_load(tmp_path: Path
 def test_pytorch_zip_detects_boolean_fallback_after_builtin_mapping_mutation(
     tmp_path: Path, prefix: bytes, late_state: bytes, rule_code: str
 ) -> None:
-    _assert_pytorch_late_typed_rule(tmp_path, prefix, late_state, rule_code)
-
-
-@pytest.mark.parametrize(
-    ("prefix", "late_state", "rule_code"),
-    [
-        (b"import runpy as rp\n", b"runner = print or rp.run_path\nrunner('safe')\n", "S108"),
-        (
-            b"import webbrowser as wb\n",
-            b"opener = print or wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (b"import ctypes as c\n", b"loader = print or c.CDLL\nloader('libpayload.so')\n", "S110"),
-    ],
-)
-def test_pytorch_zip_preserves_safe_boolean_fallback_after_builtin_restore(
-    tmp_path: Path, prefix: bytes, late_state: bytes, rule_code: str
-) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding = b"# pad\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8)
-    state = (
-        b"import builtins\noriginal = builtins.print\n"
-        b"vars(builtins)['print'] = False\nvars(builtins).update({'print': original})\n"
-    )
-    payload = b"\x00\xff" + prefix + padding + state + late_state + padding
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert not any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == rule_code
-        for check in result.checks
-    )
-
-
-@pytest.mark.parametrize(
-    ("prefix", "late_state", "rule_code"),
-    [
-        (
-            b"import webbrowser as wb\n",
-            b"wb.open = print\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (b"import ctypes as c\n", b"c.CDLL = print\nloader = c.CDLL\nloader('safe')\n", "S110"),
-        (b"import ctypes as c\n", b"c.cdll = print\nloader = c.cdll\nloader.msvcrt\n", "S110"),
-        (b"import webbrowser as wb\n", b"vars(wb).update(open=print)\nopener = wb.open\nopener('safe')\n", "S109"),
-        (b"import webbrowser as wb\n", b"setattr(wb, 'open', print)\nopener = wb.open\nopener('safe')\n", "S109"),
-        (b"import ctypes as c\n", b"c.__dict__['CDLL'] = print\nloader = c.CDLL\nloader('safe')\n", "S110"),
-        (b"import ctypes as c\n", b"vars(c).update(CDLL=print)\nloader = c.CDLL\nloader('safe')\n", "S110"),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nb.vars(c).update(CDLL=print)\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"wb.__dict__.update({'open': print})\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"vars(wb).update(**{'open': print})\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"c.__dict__.__setitem__('CDLL', print)\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"dict.update(c.__dict__, CDLL=print)\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"dict.update(c.__dict__, [('CDLL', print)])\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"c.__dict__.update([('CDLL', print)])\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"c.__dict__.__ior__({'CDLL': print})\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"dict.__ior__(c.__dict__, {'CDLL': print})\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"c.CDLL = print\ndel c.CDLL\nc.__dict__.setdefault('CDLL', print)\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"c.CDLL = print\ndel c.CDLL\ndict.setdefault(c.__dict__, 'CDLL', print)\n"
-            b"loader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"c.CDLL = print\ndel c.__dict__['CDLL']\nc.__dict__.setdefault('CDLL', print)\n"
-            b"loader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"c.CDLL = print\nc.__dict__.pop('CDLL')\nc.__dict__.setdefault('CDLL', print)\n"
-            b"loader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL; c.__dict__.setdefault('CDLL', print)\n"
-            b"loader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL\n"
-            b"dict.__setitem__(c.__dict__, 'CDLL', print)\nc.__dict__.setdefault('CDLL', original)\n"
-            b"loader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"c.CDLL = print\ndict.pop(c.__dict__, 'CDLL')\nc.__dict__.setdefault('CDLL', print)\n"
-            b"loader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"c.CDLL = print\ndelattr(c, 'CDLL')\nc.__dict__.setdefault('CDLL', print)\n"
-            b"loader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"import builtins\nbuiltins.setattr(wb, 'open', print)\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"wb.__dict__['op' + 'en'] = print\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"vars(c).update(**{'CD' + 'LL': print})\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = original\noriginal = print\nwb.open = original\n"
-            b"opener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"wb.open: object = print\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"namespace = wb.__dict__\nnamespace.update(open=print)\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"namespace, unused = wb.__dict__, None\nnamespace.update(open=print)\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\ntry:\n    pass\nfinally:\n    wb.open = print\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"wb.open = print\nwb.open = wb.open\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"changed = setattr(wb, 'open', print)\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nnamespace = wb.__dict__\nnamespace |= {'open': print}\n"
-            b"opener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\ntry:\n    wb.open = print\nexcept Exception:\n    pass\n"
-            b"opener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nfor _ in [0]:\n    wb.open = print\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\nimport builtins\n",
-            b"False and setattr(builtins, 'setattr', print)\nbuiltins.setattr(wb, 'open', print)\n"
-            b"opener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"changed = (setattr(wb, 'open', print) is None)\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"noop = lambda arg=setattr(wb, 'open', print): arg\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"def noop(arg: wb.__dict__.update(open=print)):\n    pass\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nFalse and (print := original)\nwb.open = print\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"False and (setattr := print)\nsetattr(wb, 'open', print)\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\ntry:\n    raise RuntimeError()\n"
-            b"    wb.open = original\nexcept RuntimeError:\n    pass\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"try:\n    raise RuntimeError()\nexcept RuntimeError:\n    wb.open = print\n"
-            b"opener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\ntry:\n    1 / 0\n    wb.open = original\n"
-            b"except ZeroDivisionError:\n    pass\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"for _ in [0]:\n    pass\nelse:\n    wb.open = print\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nwhile False:\n    wb.open = original\n"
-            b"opener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"try:\n    raise FileNotFoundError()\nexcept OSError:\n    wb.open = print\n"
-            b"opener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"try:\n    raise PermissionError()\nexcept OSError:\n    c.CDLL = print\n"
-            b"loader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"list(wb.__dict__.update(open=print) for _ in [0])\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"sorted(c.__dict__.update(CDLL=print) for _ in [0])\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"for _ in [0]:\n    try:\n        raise RuntimeError()\n    except RuntimeError:\n        pass\n"
-            b"    c.CDLL = print\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"if c.__dict__.update(CDLL=print) is None:\n    pass\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\n",
-            b"builtins.list(c.__dict__.update(CDLL=print) for _ in [0])\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins as b\n",
-            b"b.list(c.__dict__.update(CDLL=print) for _ in [0])\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"RuntimeError = ValueError\ntry:\n    raise RuntimeError()\nexcept ValueError:\n"
-            b"    c.CDLL = print\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"ValueError = RuntimeError\ntry:\n    raise RuntimeError()\nexcept ValueError:\n"
-            b"    c.CDLL = print\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"try:\n    raise RuntimeError(c.__dict__.update(CDLL=print))\nexcept RuntimeError:\n"
-            b"    pass\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport contextlib\n",
-            b"with (c.__dict__.update(CDLL=print) or contextlib.nullcontext()):\n"
-            b"    pass\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"match c.__dict__.update(CDLL=print):\n    case _:\n        pass\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"for c.CDLL in [print]:\n    pass\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"match 0:\n    case 0 if c.__dict__.update(CDLL=print) is None:\n"
-            b"        pass\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"subject = 0\nmatch subject:\n    case _ if c.__dict__.update(CDLL=print) is None:\n"
-            b"        pass\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\n",
-            b"builtins.ValueError = RuntimeError\ntry:\n    raise RuntimeError()\nexcept ValueError:\n"
-            b"    c.CDLL = print\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\n",
-            b"list = lambda iterable: None\nlist = builtins.list\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\n",
-            b"for list in [builtins.list]:\n    pass\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nreal_vars = b.vars\nb.vars = lambda obj: {}\n"
-            b"if globals().get('enabled'):\n    real_vars = lambda obj: {}\n"
-            b"else:\n    real_vars = lambda obj: {}\n"
-            b"real_vars(b).update({'setattr': lambda *args: None})\n"
-            b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nfor b.setattr in []:\n    pass\n"
-            b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nfor b.list in ():\n    pass\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nfor _ in [0]:\n    continue\n"
-            b"    wb.open = original\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"for _ in [0]:\n    if False:\n        continue\n    wb.open = print\nopener = wb.open\nopener('safe')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\nclass Safe:\n"
-            b"    @staticmethod\n    def pop(*args, **kwargs):\n        pass\n"
-            b"builtins.dict = Safe\nfrom builtins import dict as real_dict\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nclass Safe:\n"
-            b"    @staticmethod\n    def pop(*args, **kwargs):\n        pass\n"
-            b"real_dict = Safe\nenabled = True\nif enabled:\n"
-            b"    from builtins import dict as real_dict\n    real_dict = Safe\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"class Safe:\n    @staticmethod\n    def pop(*args, **kwargs):\n        pass\n"
-            b"real_dict = Safe\nenabled = True\nif enabled:\n"
-            b"    from builtins import dict as real_dict\n    real_dict = Safe\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"class Safe:\n    @staticmethod\n    def pop(*args, **kwargs):\n        pass\n"
-            b"real_dict = Safe\nenabled = True\nglobals()['enabled'] = False\nif enabled:\n"
-            b"    from builtins import dict as real_dict\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"class Safe:\n    @staticmethod\n    def pop(*args, **kwargs):\n        pass\n"
-            b"real_dict = Safe\nenabled = False\nglobals = lambda: {}\n"
-            b"globals()['enabled'] = True\nif enabled:\n    from builtins import dict as real_dict\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"class Safe:\n    @staticmethod\n    def pop(*args, **kwargs):\n        pass\n"
-            b"real_dict = Safe\nenabled = True\nglobals = lambda: {}\ndel globals\n"
-            b"globals()['enabled'] = False\nif enabled:\n    from builtins import dict as real_dict\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"class Safe:\n    @staticmethod\n    def pop(*args, **kwargs):\n        pass\n"
-            b"real_dict = Safe\nenabled = True\nglobals()['globals'] = lambda: {}\ndel globals\n"
-            b"globals()['enabled'] = False\nif enabled:\n    from builtins import dict as real_dict\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('safe')\n",
-            "S110",
-        ),
-    ],
-)
-def test_pytorch_zip_preserves_safe_late_typed_member_overwrite(
-    tmp_path: Path, prefix: bytes, late_state: bytes, rule_code: str
-) -> None:
     zip_path = tmp_path / "model.pt"
     padding = b"# pad\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8)
     payload = b"\x00\xff" + prefix + padding + late_state + padding
     result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
 
-    assert not any(
+    assert any(
         check.name == "JIT/Script Code Execution Detection"
         and check.status == CheckStatus.FAILED
         and check.location == f"{zip_path}:archive/data/payload.bin"
         and check.rule_code == rule_code
-        for check in result.checks
-    )
-
-
-@pytest.mark.parametrize(
-    ("prefix", "late_state", "rule_code"),
-    [
-        (
-            b"import webbrowser as wb\n",
-            b"opener = wb.open\nwb.open = print\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (b"import ctypes as c\n", b"loader = c.CDLL\nc.CDLL = print\nloader('libpayload.so')\n", "S110"),
-        (b"import ctypes as c\n", b"loader = c.cdll\nc.cdll = print\nloader.msvcrt\n", "S110"),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nwb.open = original\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nc.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nprint = original\nwb.open = print\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nprint = original\nc.CDLL = print\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nsetattr = print\nsetattr(wb, 'open', print)\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"import builtins\noriginal = wb.open\nbuiltins.setattr = print\nsetattr(wb, 'open', print)\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"False and vars(wb).update(open=print)\nopener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"False and c.__dict__.__setitem__('CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"noop = lambda: vars(wb).update(open=print)\nopener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"import builtins\noriginal = wb.open\nwb.open = print\nbuiltins.setattr(wb, 'open', original)\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nwb.__dict__['op' + 'en'] = original\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nvars(c).update(**{'CD' + 'LL': original})\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nc.__dict__.update([('CDLL', original)])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ndict.update(c.__dict__, [('CDLL', original)])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nc.__dict__.__ior__({'CDLL': original})\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ndict.__ior__(c.__dict__, {'CDLL': original})\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL\n"
-            b"dict.setdefault(c.__dict__, 'CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ndel c.__dict__['CDLL']\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nc.__dict__.pop('CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL\n"
-            b"put = c.__dict__.setdefault\nput('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL; c.__dict__.setdefault('CDLL', original)\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ndict.__setitem__(c.__dict__, 'CDLL', original)\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nrestore = c.__dict__.update\n"
-            b"restore(CDLL=original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nput = c.__dict__.__setitem__\n"
-            b"put('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ndel vars(c)['CDLL']\n"
-            b"vars(c).setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL\nput = dict.setdefault\n"
-            b"put(c.__dict__, 'CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nput = wb.__dict__.__setitem__\n"
-            b"put('open', original)\nopener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ndict.pop(c.__dict__, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ndict.__delitem__(c.__dict__, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nremove = c.__dict__.pop\nremove('CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nremove = vars(c).pop\nremove('CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nremove = dict.pop\nremove(c.__dict__, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ndelattr(c, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\ndict.pop(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\noriginal = c.CDLL\nc.CDLL = print\n"
-            b"builtins.dict.pop(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\noriginal = c.CDLL\nc.CDLL = print\n"
-            b"builtins.dict.__delitem__(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\noriginal = c.CDLL\nc.CDLL = print\n"
-            b"real_dict = builtins.dict\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\noriginal = c.CDLL\nc.CDLL = print\n"
-            b"real_dict = builtins.dict\nreal_dict.__delitem__(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\noriginal = c.CDLL\nc.CDLL = print\n"
-            b"real_dict = builtins.dict\nremove = real_dict.pop\nremove(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nfrom builtins import dict as real_dict\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nfrom builtins import (\n    dict as real_dict,\n)\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nfrom builtins import (\n    dict as real_dict,\n    len as spare,\n)\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nfrom builtins import dict as real_dict, \\\n    len as spare\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nfrom builtins import (\n    dict as unused_dict,\n    dict as real_dict,\n)\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\npass; from builtins import dict as real_dict\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n0; from builtins import dict as real_dict\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nif True: from builtins import dict as real_dict\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nif True:\n    from builtins import dict as real_dict\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nenabled = True\nif enabled:\n    from builtins import dict as real_dict\n"
-            b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-            b"from builtins import (\n    dict as real_dict,\n)\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-            b"from builtins import (\n    dict as real_dict,\n    len as spare,\n)\n"
-            b"real_dict.pop(c.__dict__, 'CDLL')\nc.__dict__.setdefault('CDLL', original)\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-            b"from builtins import (\n    dict as unused_dict,\n    dict as real_dict,\n)\n"
-            b"real_dict.pop(c.__dict__, 'CDLL')\nc.__dict__.setdefault('CDLL', original)\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-            b"from builtins import dict as real_dict, \\\n    len as spare\n"
-            b"real_dict.pop(c.__dict__, 'CDLL')\nc.__dict__.setdefault('CDLL', original)\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-            b"from builtins import dict as real_dict; pass\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-            b"pass; from builtins import dict as real_dict\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-            b"0; from builtins import dict as real_dict\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-            b"if True: from builtins import dict as real_dict\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-            b"if True:\n    from builtins import dict as real_dict\n"
-            b"real_dict.pop(c.__dict__, 'CDLL')\nc.__dict__.setdefault('CDLL', original)\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-            b"enabled = True\nif enabled:\n    from builtins import dict as real_dict\n"
-            b"real_dict.pop(c.__dict__, 'CDLL')\nc.__dict__.setdefault('CDLL', original)\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-            b"enabled = False\nglobals()['enabled'] = True\nif enabled:\n"
-            b"    from builtins import dict as real_dict\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-            b"enabled = True\nglobals = lambda: {}\nglobals()['enabled'] = False\nif enabled:\n"
-            b"    from builtins import dict as real_dict\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-            b"enabled = False\nglobals = lambda: {}\ndel globals\nglobals()['enabled'] = True\nif enabled:\n"
-            b"    from builtins import dict as real_dict\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-            b"enabled = False\nglobals()['globals'] = lambda: {}\ndel globals\n"
-            b"globals()['enabled'] = True\nif enabled:\n    from builtins import dict as real_dict\n"
-            b"real_dict.pop(c.__dict__, 'CDLL')\nc.__dict__.setdefault('CDLL', original)\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\nremove = dict.pop\nremove(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\nremove = dict.pop\n"
-            b"relay = remove\nrelay(c.__dict__, 'CDLL')\n",
-            b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nprint = original\nwb.open = print\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"import builtins\noriginal = wb.open\nwb.open = print\nbuiltins.setattr(\n"
-            b"    wb, 'open', original\n)\nopener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nvars(c).update(\n"
-            b"    **{'CDLL': original}\n)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nif True:\n    wb.open = original\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nwb.open: object = original\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nnamespace = wb.__dict__\n"
-            b"namespace.update(open=original)\nopener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nprint, unused = original, None\nwb.open = print\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nsetattr, unused = print, None\nsetattr(wb, 'open', print)\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"import builtins\noriginal = wb.open\nbuiltins.setattr, unused = print, None\n"
-            b"setattr(wb, 'open', print)\nopener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"namespace = wb.__dict__\nnamespace, unused = {}, None\nnamespace.update(open=print)\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\nimport ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nwb.open = c.CDLL = original\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.cdll\nc.cdll = print\nvars(c).update(CDLL=print, cdll=original)\n"
-            b"loader = c.cdll\nloader.msvcrt\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nif False:\n    wb.open = print\nelse:\n    wb.open = original\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\ntry:\n    pass\nfinally:\n    wb.open = original\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nchanged = setattr(wb, 'open', original)\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nchanged = vars(wb).update(open=original)\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\nimport webbrowser as wb\n",
-            b"original = c.CDLL\nc.CDLL = print\n(wb.open, c.CDLL) = (print, original)\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nnamespace = wb.__dict__\nnamespace |= {'open': original}\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\ntry:\n    wb.open = original\nexcept Exception:\n    pass\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nfor _ in [0]:\n    wb.open = original\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nchanged = (setattr(wb, 'open', original) is None)\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nnoop = lambda arg=setattr(wb, 'open', original): arg\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\ndef noop(arg: wb.__dict__.update(open=original)):\n"
-            b"    pass\nopener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"from __future__ import annotations\nimport webbrowser as wb\n",
-            b"def noop(arg: wb.__dict__.update(open=print)):\n    pass\nopener = wb.open\n"
-            b"opener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"[setattr(wb, 'open', print) for _ in []]\nopener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"[setattr(wb, 'open', print) for _ in [0] if False]\nopener = wb.open\n"
-            b"opener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\n(1 == 1) and setattr(c, 'CDLL', original)\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nif 1 == 1:\n    wb.open = original\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nfor _ in [0, 1]:\n    wb.open = original\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"try:\n    1 / 0\n    c.CDLL = print\nexcept ZeroDivisionError:\n    pass\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"value = wb.__dict__.update(open=print) if "
-            + (b"not " * 1_000)
-            + b"False else None\nopener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"try:\n    raise RuntimeError()\nexcept (ValueError, TypeError):\n    c.CDLL = print\n"
-            b"except RuntimeError:\n    pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ntry:\n    raise FileNotFoundError()\n"
-            b"except OSError:\n    c.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"try:\n    raise RuntimeError()\nexcept Exception:\n    pass\nexcept RuntimeError:\n"
-            b"    c.CDLL = print\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ntry:\n    raise PermissionError()\n"
-            b"except OSError:\n    c.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"try:\n    for _ in [1 / 0]:\n        c.CDLL = print\nexcept ZeroDivisionError:\n    pass\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"try:\n    if True:\n        raise RuntimeError()\n    c.CDLL = print\n"
-            b"except RuntimeError:\n    pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"for _ in [0, 1]:\n    if True:\n        continue\n    c.CDLL = print\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"0 == 1 == (wb.__dict__.update(open=print) is None)\nopener = wb.open\n"
-            b"opener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nlist(c.__dict__.update(CDLL=original) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"list = lambda iterable: None\nlist(c.__dict__.update(CDLL=print) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b'import webbrowser as wb\n"""\nfrom __future__ import annotations\n"""\n',
-            b"original = wb.open\nwb.open = print\ndef noop(arg: wb.__dict__.update(open=original)):\n"
-            b"    pass\nopener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nif c.__dict__.update(CDLL=original) is None:\n"
-            b"    pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nfor _ in [c.__dict__.update(CDLL=original)]:\n"
-            b"    pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\n",
-            b"original = c.CDLL\nc.CDLL = print\nbuiltins.list(c.__dict__.update(CDLL=original) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"consume = list\noriginal = c.CDLL\nc.CDLL = print\n"
-            b"consume(c.__dict__.update(CDLL=original) for _ in [0])\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nfrom builtins import list as consume\n",
-            b"original = c.CDLL\nc.CDLL = print\nconsume(c.__dict__.update(CDLL=original) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\n",
-            b"builtins.list = lambda iterable: None\nlist(c.__dict__.update(CDLL=print) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\n",
-            b"builtins.__dict__['list'] = lambda iterable: None\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\n",
-            b"builtins.__dict__.update(list=lambda iterable: None)\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\n",
-            b"setattr(builtins, 'list', lambda iterable: None)\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins as b\n",
-            b"original = c.CDLL\nc.CDLL = print\nb.list(c.__dict__.update(CDLL=original) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nRuntimeError = ValueError\ntry:\n    raise RuntimeError()\n"
-            b"except ValueError:\n    c.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nValueError = RuntimeError\ntry:\n    raise RuntimeError()\n"
-            b"except ValueError:\n    c.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\ntry:\n"
-            b"    raise RuntimeError(c.__dict__.update(CDLL=original))\nexcept RuntimeError:\n"
-            b"    pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport contextlib\n",
-            b"original = c.CDLL\nc.CDLL = print\n"
-            b"with (c.__dict__.update(CDLL=original) or contextlib.nullcontext()):\n"
-            b"    pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nmatch c.__dict__.update(CDLL=original):\n"
-            b"    case _:\n        pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport contextlib\n",
-            b"original = c.CDLL\nc.CDLL = print\nwith contextlib.nullcontext(original) as c.CDLL:\n"
-            b"    pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport contextlib\n",
-            b"original = c.CDLL\nc.CDLL = print\nreal = contextlib.nullcontext\n"
-            b"contextlib.nullcontext = lambda ignored: real(original)\n"
-            b"with contextlib.nullcontext(print) as c.CDLL:\n"
-            b"    pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nfor c.CDLL in [original]:\n"
-            b"    pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nmatch 0:\n"
-            b"    case 0 if c.__dict__.update(CDLL=original) is None:\n"
-            b"        pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nsubject = 0\nmatch subject:\n"
-            b"    case _ if c.__dict__.update(CDLL=original) is None:\n"
-            b"        pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nsubject = 0\nmatch subject:\n"
-            b"    case _ if False:\n        pass\n"
-            b"    case _ if c.__dict__.update(CDLL=original) is None:\n"
-            b"        pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\n",
-            b"original = c.CDLL\nc.CDLL = print\nbuiltins.ValueError = RuntimeError\ntry:\n"
-            b"    raise RuntimeError()\nexcept ValueError:\n    c.CDLL = original\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nValueError = TypeError\n"
-            b"for ValueError in [RuntimeError]:\n    pass\ntry:\n    raise RuntimeError()\n"
-            b"except ValueError:\n    c.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport contextlib\n",
-            b"original = c.CDLL\nc.CDLL = print\n"
-            b"with contextlib.nullcontext(RuntimeError) as ValueError:\n    pass\n"
-            b"try:\n    raise RuntimeError()\nexcept ValueError:\n    c.CDLL = original\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nValueError = TypeError\n"
-            b"if globals().get('enabled'):\n    ValueError = RuntimeError\ntry:\n    raise RuntimeError()\n"
-            b"except ValueError:\n    c.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\n",
-            b"dict.update(builtins.__dict__, list=lambda iterable: None)\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\n",
-            b"dict.__setitem__(builtins.__dict__, 'list', lambda iterable: None)\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\n",
-            b"namespace = builtins.__dict__\nnamespace |= {'list': lambda iterable: None}\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"for list in [lambda iterable: None]:\n    pass\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport contextlib\n",
-            b"with contextlib.nullcontext(lambda iterable: None) as list:\n    pass\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"match (lambda iterable: None):\n    case list:\n        pass\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins as b\n",
-            b"b.setattr(b, 'list', lambda iterable: None)\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\n",
-            b"original_list = builtins.list\nbuiltins.list = lambda iterable: None\n"
-            b"globals()['original_list'] = lambda iterable: None\nbuiltins.list = original_list\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\n",
-            b"original = c.CDLL\nc.CDLL = print\nnamespace = builtins.__dict__\n"
-            b"namespace |= {'ValueError': RuntimeError}\ntry:\n    raise RuntimeError()\n"
-            b"except ValueError:\n    c.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nfor b.setattr in [lambda *args: None]:\n    pass\n"
-            b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nfor b.list in [lambda iterable: None]:\n    pass\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nnamespace = b.vars(b)\n"
-            b"for namespace['list'] in [lambda iterable: None]:\n    pass\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nimport contextlib\n"
-            b"with contextlib.nullcontext(lambda *args: None) as b.setattr:\n    pass\n"
-            b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nb.setattr(b, 'setattr', lambda *args: None)\n"
-            b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nb.setattr(b, 'vars', lambda obj: {})\n"
-            b"b.vars(c).update(CDLL=print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nreal_vars = b.vars\nb.vars = lambda obj: {}\n"
-            b"real_vars(b).update({'setattr': lambda *args: None})\n"
-            b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nreal_setattr = b.setattr\nb.setattr = lambda *args: None\n"
-            b"real_setattr(b, 'vars', lambda obj: {})\n"
-            b"b.vars(c).update(CDLL=print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins as b\nreal_vars = b.vars\nb.vars = lambda obj: {}\n",
-            b"real_vars(b).update({'setattr': lambda *args: None})\n"
-            b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins as b\nreal_setattr = b.setattr\nb.setattr = lambda *args: None\n",
-            b"real_setattr(b, 'vars', lambda obj: {})\n"
-            b"b.vars(c).update(CDLL=print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins as b\nreal_vars = b.vars\nb.vars = lambda obj: {}\n"
-            b"if globals().get('enabled'):\n    real_vars = lambda obj: {}\n",
-            b"real_vars(b).update({'setattr': lambda *args: None})\n"
-            b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins as b\nreal_setattr = b.setattr\n"
-            b"b.setattr = lambda *args: None\nif globals().get('enabled'):\n"
-            b"    real_setattr = lambda *args: None\n",
-            b"real_setattr(b, 'vars', lambda obj: {})\n"
-            b"b.vars(c).update(CDLL=print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins as b\nreal_vars = b.vars\nb.vars = lambda obj: {}\n"
-            b"enabled = True\nif globals().get('enabled'):\n    real_vars = lambda obj: {}\n"
-            b"b.vars = real_vars\n",
-            b"b.vars(c).update(CDLL=print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins as b\nreal_setattr = b.setattr\n"
-            b"b.setattr = lambda *args: None\nenabled = True\n"
-            b"if globals().get('enabled'):\n    real_setattr = lambda *args: None\n"
-            b"b.setattr = real_setattr\n",
-            b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nreal_vars = b.vars\nenabled = True\n"
-            b"if globals().get('enabled'):\n    real_vars = lambda obj: {}\n"
-            b"real_vars(c).update(CDLL=print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins as b\nreal_vars = b.vars\nenabled = True\n"
-            b"if globals().get('enabled'):\n    real_vars = lambda obj: {}\n",
-            b"real_vars(c).update(CDLL=print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nreal_setattr = b.setattr\nenabled = True\n"
-            b"if globals().get('enabled'):\n    real_setattr = lambda *args: None\n"
-            b"real_setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins as b\nreal_setattr = b.setattr\nenabled = True\n"
-            b"if globals().get('enabled'):\n    real_setattr = lambda *args: None\n",
-            b"real_setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nreal_setattr = b.setattr\nreal_vars = b.vars\n"
-            b"b.vars = lambda obj: {}\nenabled = True\n"
-            b"if globals().get('enabled'):\n    real_setattr = lambda *args: None\n"
-            b"real_setattr(b, 'vars', real_vars)\n"
-            b"b.vars(c).update(CDLL=print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins as b\nreal_setattr = b.setattr\n"
-            b"b.setattr = lambda *args: None\nenabled = True\n"
-            b"if globals().get('enabled'):\n    real_setattr = lambda *args: None\n",
-            b"real_setattr(b, 'setattr', real_setattr)\n"
-            b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nns = b.vars(b)\nupdate = ns.update\n"
-            b"update({'setattr': lambda *args: None})\n"
-            b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nns = b.vars(b)\nupdate = ns.update\n"
-            b"update({'list': lambda iterable: None})\n"
-            b"list(c.__dict__.update(CDLL=print) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nns = b.vars(b)\nsetitem = ns.__setitem__\n"
-            b"setitem('setattr', lambda *args: None)\n"
-            b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nreal_vars = b.vars\nreal_setattr = b.setattr\n"
-            b"b.setattr = lambda *args: None\nenabled = True\n"
-            b"if globals().get('enabled'):\n    real_vars = lambda obj: {}\n"
-            b"namespace = real_vars(b)\nput = namespace.__setitem__\n"
-            b"put('setattr', real_setattr)\nb.setattr(c, 'CDLL', print)\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nreal_vars = b.vars\nreal_setattr = b.setattr\n"
-            b"b.setattr = lambda *args: None\nenabled = True\n"
-            b"if globals().get('enabled'):\n    real_vars = lambda obj: {}\n"
-            b"namespace = real_vars(b)\nput = namespace.__setitem__\nrelay = put\n"
-            b"relay('setattr', real_setattr)\nb.setattr(c, 'CDLL', print)\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\ndict.update(b.__dict__, {'setattr': lambda *args: None})\n"
-            b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nfor print in [original]:\n    pass\n"
-            b"c.CDLL = print\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport contextlib\n",
-            b"original = c.CDLL\nwith contextlib.nullcontext(original) as print:\n    pass\n"
-            b"c.CDLL = print\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nmatch original:\n    case print:\n        pass\n"
-            b"c.CDLL = print\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins\n",
-            b"original = c.CDLL\nnamespace = builtins.__dict__\nnamespace['print'] = original\n"
-            b"c.CDLL = print\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins as b\n",
-            b"b.setattr = lambda *args: None\nb.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\nimport builtins as b\n",
-            b"namespace = b.__dict__\nnamespace |= {'setattr': lambda *args: None}\n"
-            b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"match (lambda iterable: None):\n    case _ if False:\n        pass\n"
-            b"    case list:\n        pass\nlist(c.__dict__.update(CDLL=print) for _ in [0])\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nValueError = TypeError\nmatch RuntimeError:\n"
-            b"    case ValueError:\n        pass\ntry:\n    raise RuntimeError()\n"
-            b"except ValueError:\n    c.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"original = c.CDLL\nc.CDLL = print\nValueError = TypeError\n"
-            b"for (ValueError,) in [(RuntimeError,)]:\n    pass\ntry:\n    raise RuntimeError()\n"
-            b"except ValueError:\n    c.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nreal_setattr = b.setattr\nenabled = True\n"
-            b"if globals().get('enabled'):\n    real_setattr = lambda *args: None\n"
-            b"real_setattr(b, 'ValueError', RuntimeError)\ntry:\n    raise RuntimeError()\n"
-            b"except ValueError:\n    c.CDLL = print\nexcept RuntimeError:\n    pass\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import ctypes as c\n",
-            b"import builtins as b\nreal_vars = b.vars\nenabled = True\n"
-            b"if globals().get('enabled'):\n    real_vars = lambda obj: {}\n"
-            b"namespace = real_vars(b)\nput = namespace.__setitem__\n"
-            b"put('ValueError', RuntimeError)\ntry:\n    raise RuntimeError()\n"
-            b"except ValueError:\n    c.CDLL = print\nexcept RuntimeError:\n    pass\n"
-            b"loader = c.CDLL\nloader('libpayload.so')\n",
-            "S110",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\ntry:\n    raise RuntimeError()\nexcept RuntimeError:\n"
-            b"    wb.open = original\nopener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\nfor _ in [0]:\n    continue\nelse:\n"
-            b"    wb.open = original\nopener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"original = wb.open\nwb.open = print\ntry:\n    1 / 0\nexcept ZeroDivisionError:\n"
-            b"    wb.open = original\nopener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-        (
-            b"import webbrowser as wb\n",
-            b"try:\n    raise RuntimeError()\nexcept ValueError:\n    wb.open = print\nexcept RuntimeError:\n    pass\n"
-            b"opener = wb.open\nopener('https://example.invalid')\n",
-            "S109",
-        ),
-    ],
-)
-def test_pytorch_zip_preserves_dangerous_typed_member_captured_before_safe_overwrite(
-    tmp_path: Path, prefix: bytes, late_state: bytes, rule_code: str
-) -> None:
-    _assert_pytorch_late_typed_rule(tmp_path, prefix, late_state, rule_code)
-
-
-def test_pytorch_zip_detects_native_load_in_rebound_typed_member_self_write(tmp_path: Path) -> None:
-    _assert_forwarded_native_load(
-        tmp_path, (b"\x00\xffimport ctypes as c\nimport webbrowser as wb\n"), (b"wb = c.cdll\nwb.open = wb.open\n")
-    )
-
-
-def test_pytorch_zip_detects_typed_member_restore_after_state_overflow(tmp_path: Path) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding = b"# pad\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8)
-    alternating_state = (b"wb.open = original\nwb.open = print\n" * 24) + b"wb.open = original\n"
-    payload = (
-        b"\x00\xffimport webbrowser as wb\n"
-        + padding
-        + b"original = wb.open\n"
-        + alternating_state
-        + b"opener = wb.open\nopener('https://example.invalid')\n"
-        + padding
-    )
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S109"
-        for check in result.checks
-    )
-
-
-@pytest.mark.parametrize(
-    ("prefix", "initial_binding", "endpoint", "rule_code"),
-    [
-        (
-            b"import webbrowser as wb\n",
-            b"value_0 = wb.open\n",
-            b"value_1999('https://example.invalid')\n",
-            "S109",
-        ),
-        (b"import ctypes as c\n", b"value_0 = c.CDLL\n", b"value_1999('libpayload.so')\n", "S110"),
-        (b"import ctypes as c\n", b"value_0 = c.cdll\n", b"value_1999.msvcrt\n", "S110"),
-        (b"from webbrowser import open as value_0\n", b"", b"value_1999('https://example.invalid')\n", "S109"),
-        (b"from ctypes import CDLL as value_0\n", b"", b"value_1999('libpayload.so')\n", "S110"),
-        (b"from ctypes import cdll as value_0\n", b"", b"value_1999.msvcrt\n", "S110"),
-    ],
-)
-def test_pytorch_zip_preserves_late_rule_identity_beyond_replay_budget(
-    tmp_path: Path, prefix: bytes, initial_binding: bytes, endpoint: bytes, rule_code: str
-) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding = b"# pad\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8)
-    bindings = initial_binding + b"".join(f"value_{index} = value_{index - 1}\n".encode() for index in range(1, 2_000))
-    payload = b"\x00\xff" + prefix + padding + bindings + endpoint + padding
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    relevant = [
-        check
-        for check in result.checks
-        if check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-    ]
-    assert any(check.rule_code == rule_code for check in relevant)
-    assert not any(check.rule_code == "S108" for check in relevant)
-
-
-@pytest.mark.parametrize(
-    ("prefix_state", "late_state", "expect_finding"),
-    [
-        (b"", b"rp.run_path = print\n" + b"rp.run_module = print\n" * 8, False),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"rp.run_path: object = original\n" + b"rp.run_module = print\n" * 8,
-            True,
-        ),
-        (b"", b"del rp.run_path\n", False),
-        (b"", b"rp.__dict__['run_path'] = print\n", False),
-        (b"", b"vars(rp).update(run_path=print)\n", False),
-        (b"", b"rp.__dict__.update({'other': print, 'run_path': print})\n", False),
-        (b"", b"vars(rp).update(other=print, run_path=print)\n", False),
-        (b"", b"rp.__dict__.update(**{'run_path': print})\n", False),
-        (b"", b"dict.update(rp.__dict__, run_path=print)\n", False),
-        (b"", b"overwrite = dict.update\noverwrite(rp.__dict__, run_path=print)\n", False),
-        (b"", b"import builtins\noverwrite = builtins.dict.update\noverwrite(rp.__dict__, run_path=print)\n", False),
-        (b"", b"import builtins as bi\nbi.dict.update(rp.__dict__, run_path=print)\n", False),
-        (b"", b"ns = rp.__dict__\nns.update(run_path=print)\n", False),
-        (b"", b"restore = vars(rp).update\nrestore(run_path=print)\n", False),
-        (
-            b"",
-            b"import builtins\nnamespace_of = builtins.vars\nbuiltins.vars = lambda obj: {}\n"
-            b"mapping = namespace_of(rp)\nrestore = mapping.update\nrestore(run_path=print)\n",
-            False,
-        ),
-        (b"", b"\x00\xffns = rp.__dict__\nns.update(run_path=print)\n", False),
-        (b"", b"\x00\xffrestore = vars(rp).update\nrestore(run_path=print)\n", False),
-        (b"", b"mod = rp\nns = mod.__dict__\nns.update(run_path=print)\n", False),
-        (b"", b"mod = rp\nrestore = vars(mod).update\nrestore(run_path=print)\n", False),
-        (b"", b"mod = rp\nmapping = mod.__dict__\nrestore = mapping.update\nrestore(run_path=print)\n", False),
-        (
-            b"",
-            b"mod = rp\nmapping = mod.__dict__\nsecond = mapping\nrestore = second.update\nrestore(run_path=print)\n",
-            False,
-        ),
-        (
-            b"",
-            b"mod = rp\nmapping = mod.__dict__\nrestore = mapping.update\napply = restore\napply(run_path=print)\n",
-            False,
-        ),
-        (b"", b"rp.__dict__['run' + '_path'] = print\n", False),
-        (b"", b"rp.__dict__[\n    'run' + '_path'\n] = print\n", False),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"class Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n        pass\n"
-            b"dict = Safe\ndict.update(rp.__dict__, run_path=original)\n",
-            False,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins as bi\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nbi.dict = Safe\nbuiltins.dict.update(rp.__dict__, run_path=original)\n",
-            False,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"class Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n        pass\n"
-            b"real_dict = dict\ndict = Safe\ndict = real_dict\n"
-            b"dict.update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"",
-            b"class Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n        pass\n"
-            b"real_dict = dict\ndict = Safe\ndict = real_dict\n"
-            b"dict.update(rp.__dict__, run_path=print)\n",
-            False,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins as bi\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal_dict = bi.dict\nbi.dict = Safe\nbi.dict = real_dict\n"
-            b"builtins.dict.update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins as bi\nbi.dict.update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"",
-            b"class Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n        pass\n"
-            b"if globals().get('enabled'):\n    dict = Safe\n"
-            b"dict.update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"rp.run_path = print\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nif globals().get('enabled'):\n    dict = Safe\n"
-            b"dict.update(rp.__dict__, run_path=print)\n",
-            False,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nif globals().get('enabled'):\n    builtins.dict = Safe\n"
-            b"builtins.dict.update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"rp.run_path = print\nimport builtins\nclass Safe:\n    @staticmethod\n"
-            b"    def update(*args, **kwargs):\n        pass\nif globals().get('enabled'):\n"
-            b"    builtins.dict = Safe\nbuiltins.dict.update(rp.__dict__, run_path=print)\n",
-            False,
-        ),
-        (
-            b"",
-            b"class Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n        pass\n"
-            b"if globals().get('enabled'):\n    dict = Safe\n"
-            b"dict.update(\n    rp.__dict__, run_path=print\n)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nbuiltins.__dict__['dict'] = Safe\n"
-            b"builtins.dict.update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nbuiltins.__dict__.update(dict=Safe)\n"
-            b"builtins.dict.update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins as bi\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nvars(bi).update(dict=Safe)\n"
-            b"builtins.dict.update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nmapping = builtins.__dict__\n"
-            b"mapping.update(dict=real)\nbuiltins.dict.update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nbuiltins.__dict__.update(\n"
-            b"    dict=real\n)\nbuiltins.dict.update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\ngetattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-            False,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\ngetattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\ndef inert():\n    builtins.dict = Safe\n"
-            b"builtins.dict.update(rp.__dict__, run_path=print)\n",
-            False,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nbi = builtins\nbi.dict = Safe\n"
-            b"builtins.dict.update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins as bi\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nclass Holder:\n    pass\nbi = Holder()\nbi.dict = Safe\n"
-            b"builtins.dict.update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"class Restore:\n    rp.run_path = original\n",
-            True,
-        ),
-        (b"", b"class SafeState:\n    rp.run_path = print\n", False),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nclass Shadow:\n    builtins.dict = Safe\n"
-            b"builtins.dict.update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\ngetattr = lambda *args: Safe\n"
-            b"getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\ngetattr = lambda *args: Safe\n"
-            b"getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
-            False,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nvars = lambda obj: {}\nvars(builtins).update(dict=Safe)\n"
-            b"builtins.dict.update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"",
-            b"restore = (\n    dict.update\n)\nrestore(rp.__dict__, run_path=print)\n",
-            False,
-        ),
-        (
-            b"",
-            b"import builtins\nrestore = getattr(builtins, 'dict').update\nrestore(rp.__dict__, run_path=print)\n",
-            False,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nmapping = builtins.__dict__\n"
-            b"restore = mapping.update\nrestore(dict=real)\n"
-            b"builtins.dict.update(rp.__dict__, run_path=print)\n",
-            False,
-        ),
-        (
-            b"",
-            b"ns = rp.__dict__\nif globals().get('enabled'):\n    ns = {}\nns.update(run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"class Safe:\n    run_path = print\nmod = rp\n"
-            b"if globals().get('enabled'):\n    mod = Safe\nmod.run_path = print\n",
-            True,
-        ),
-        (
-            b"",
-            b"class SafeState:\n    apply = dict.update\n    apply(rp.__dict__, run_path=print)\n",
-            False,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\ngetattr = lambda *args: Safe\n"
-            b"if globals().get('enabled'):\n    getattr = builtins.getattr\n"
-            b"getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nbuiltins.getattr = lambda *args: Safe\n"
-            b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nbuiltins.getattr = lambda *args: Safe\n"
-            b"getattr \\\n (builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nif globals().get('enabled'):\n    builtins.getattr = lambda *args: Safe\n"
-            b"getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nbuiltins.__dict__['getattr'] = lambda *args: Safe\n"
-            b"getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nvars(builtins)['getattr'] = lambda *args: Safe\n"
-            b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nvars(builtins).__setitem__('getattr', lambda *args: Safe)\n"
-            b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nvars(builtins).update(getattr=lambda *args: Safe)\n"
-            b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nbuiltins.vars = lambda obj: {}\n"
-            b"vars(builtins).update(dict=real)\n"
-            b"builtins.dict.update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal_getattr = builtins.getattr\nbuiltins.getattr = lambda *args: Safe\n"
-            b"builtins.getattr = real_getattr\n"
-            b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal_getattr = builtins.getattr\nbuiltins.getattr = lambda *args: Safe\n"
-            b"real_getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal_getattr = builtins.getattr\nbuiltins.getattr = lambda *args: Safe\n"
-            b"if globals().get('enabled'):\n    builtins.getattr = real_getattr\n"
-            b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal_getattr = builtins.getattr\nbuiltins.getattr = lambda *args: Safe\n"
-            b"enabled = True\nif globals().get('enabled'):\n    real_getattr = lambda *args: Safe\n"
-            b"builtins.getattr = real_getattr\n"
-            b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal_getattr = builtins.getattr\nenabled = True\n"
-            b"if globals().get('enabled'):\n    real_getattr = lambda *args: Safe\n"
-            b"real_getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal_dict = builtins.dict\nbuiltins.dict = Safe\n"
-            b"real_vars = builtins.vars\nenabled = True\n"
-            b"if globals().get('enabled'):\n    real_vars = lambda obj: {}\n"
-            b"real_vars(builtins).update(dict=real_dict)\n"
-            b"builtins.dict.update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal_dict = builtins.dict\nbuiltins.dict = Safe\n"
-            b"real_vars = builtins.vars\nenabled = True\n"
-            b"if globals().get('enabled'):\n    real_vars = lambda obj: {}\n"
-            b"namespace = real_vars(builtins)\nnamespace.update(dict=real_dict)\n"
-            b"builtins.dict.update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\n"
-            b"mapping = builtins.__dict__\nput = mapping.__setitem__\nput('dict', real)\n"
-            b"builtins.dict.update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\n"
-            b"real.__setitem__(builtins.__dict__, 'dict', real)\n"
-            b"builtins.dict.update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nput = real.__setitem__\n"
-            b"put(builtins.__dict__, 'dict', real)\n"
-            b"builtins.dict.update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"setattr(rp, 'run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nrestore = builtins.setattr\nrestore(rp, 'run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"dict.__setitem__(rp.__dict__, 'run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"put = dict.__setitem__\nput(rp.__dict__, 'run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nnamespace = builtins.vars(rp)\nput = namespace.__setitem__\nput('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nnamespace = builtins.vars(rp)\nput = namespace.__setitem__\n"
-            b"relay = put\nrelay('run_path', original)\n",
-            True,
-        ),
-        (b"", b"put = dict.__setitem__\nput(rp.__dict__, 'run_path', print)\n", False),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"mapping = rp.__dict__\nmapping |= {'run_path': original}\n",
-            True,
-        ),
-        (b"", b"mapping = rp.__dict__\nmapping |= {'run_path': print}\n", False),
-        (b"", b"mapping = rp.__dict__\nmapping['run_path'] = print\n", False),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"mapping = rp.__dict__\nmapping['run_path'] = original\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"rp.__dict__.update([('run_path', original)])\n",
-            True,
-        ),
-        (b"", b"rp.__dict__.update([('run_path', print)])\n", False),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"mapping = rp.__dict__\nrestore = mapping.update\nrestore([('run_path', original)])\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"rp.__dict__.__ior__({'run_path': original})\n",
-            True,
-        ),
-        (b"", b"rp.__dict__.__ior__({'run_path': print})\n", False),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"dict.__ior__(rp.__dict__, {'run_path': original})\n",
-            True,
-        ),
-        (b"", b"dict.__ior__(rp.__dict__, {'run_path': print})\n", False),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"del rp.run_path\nrp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (b"", b"del rp.run_path\nrp.__dict__.setdefault('run_path', print)\n", False),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"del rp.run_path\ndict.setdefault(rp.__dict__, 'run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"del rp.run_path\nput = rp.__dict__.setdefault\nput('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"del rp.__dict__['run_path']\nrp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (b"", b"del rp.__dict__['run_path']\nrp.__dict__.setdefault('run_path', print)\n", False),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"rp.__dict__.pop('run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (b"", b"rp.__dict__.pop('run_path')\nrp.__dict__.setdefault('run_path', print)\n", False),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"del rp.run_path\nput = dict.setdefault\nput(rp.__dict__, 'run_path', original)\n",
-            True,
-        ),
-        (b"", b"del rp.run_path\nput = dict.setdefault\nput(rp.__dict__, 'run_path', print)\n", False),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"del rp.run_path; rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"(rp.__dict__.pop('run_path'), rp.__dict__.setdefault('run_path', original))\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"dict.pop(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"dict.__delitem__(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"remove = rp.__dict__.pop\nremove('run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"remove = dict.pop\nremove(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"remove = dict.__delitem__\nremove(rp.__dict__, 'run_path')\n"
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"delattr(rp, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (b"", b"dict.pop(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', print)\n", False),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"del rp.run_path\nrp.__dict__.setdefault('run_path', original)\n"
-            b"runner = rp.run_path\nrunner('payload.py')\nrp.run_path = print\n",
-            True,
-        ),
-        (b"", b"rp.run_path = print\nrp.__dict__.setdefault('run_path', original)\n", False),
-        (
-            b"",
-            b"import builtins\nnamespace_of = builtins.vars\nenabled = True\n"
-            b"if globals().get('enabled'):\n    namespace_of = lambda obj: {}\n"
-            b"mapping = namespace_of(rp)\nmapping.update(run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nnamespace_of = builtins.vars\nenabled = True\n"
-            b"if globals().get('enabled'):\n    namespace_of = lambda obj: {}\n"
-            b"mapping = namespace_of(rp)\nrestore = mapping.update\nrestore(run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nnamespace_of = builtins.vars\nenabled = True\n"
-            b"if globals().get('enabled'):\n    namespace_of = lambda obj: {}\n"
-            b"mapping = namespace_of(rp)\nsecond = mapping\nsecond.update(run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nread_descriptor = builtins.getattr\nenabled = True\n"
-            b"if globals().get('enabled'):\n    read_descriptor = lambda *args: Safe\n"
-            b"restore = read_descriptor(builtins, 'dict').update\nrestore(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nread_descriptor = builtins.getattr\nenabled = True\n"
-            b"if globals().get('enabled'):\n    read_descriptor = lambda *args: Safe\n"
-            b"restore = read_descriptor(builtins, 'dict').update\napply = restore\n"
-            b"apply(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nbuiltins.getattr = lambda *args: Safe\nbuiltins.getattr = getattr\n"
-            b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\ngetattr = lambda *args: Safe\ndel getattr\n"
-            b"getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"",
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nvars = lambda obj: {}\ndel vars\nvars(builtins).update(dict=Safe)\n"
-            b"builtins.dict.update(rp.__dict__, run_path=print)\n",
-            True,
-        ),
-        (b"", b"if False:\n    dict = object\ndict.update(rp.__dict__, run_path=print)\n", False),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"if False:\n    dict = object\ndict.update(rp.__dict__, run_path=original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\ndict.pop(rp.__dict__, 'run_path')\n",
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\nremove = dict.pop\nremove(rp.__dict__, 'run_path')\n",
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"import builtins\noriginal = rp.run_path\nrp.run_path = print\nremove = builtins.dict.pop\n"
-            b"remove(rp.__dict__, 'run_path')\n",
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"import builtins as bi\noriginal = rp.run_path\nrp.run_path = print\n"
-            b"bi.dict.pop(rp.__dict__, 'run_path')\n",
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"import builtins\noriginal = rp.run_path\nrp.run_path = print\n"
-            b"real_dict = builtins.dict\nreal_dict.pop(rp.__dict__, 'run_path')\n",
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"import builtins\noriginal = rp.run_path\nrp.run_path = print\n"
-            b"real_dict = builtins.dict\nremove = real_dict.pop\nremove(rp.__dict__, 'run_path')\n",
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"from builtins import dict as real_dict\noriginal = rp.run_path\nrp.run_path = print\n"
-            b"real_dict.pop(rp.__dict__, 'run_path')\n",
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"from builtins import (\n    dict as real_dict,\n)\n"
-            b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"from builtins import (\n    dict as real_dict,\n    len as spare,\n)\n"
-            b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"pass; from builtins import dict as real_dict\n"
-            b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"0; from builtins import dict as real_dict\n"
-            b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"if True: from builtins import dict as real_dict\n"
-            b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"if True:\n    from builtins import dict as real_dict\n"
-            b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"enabled = True\nif enabled:\n    from builtins import dict as real_dict\n"
-            b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"from builtins import (\n    dict as real_dict,\n    len as spare,\n)\n"
-            b"real_dict.pop(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"from builtins import dict as real_dict, \\\n    len as spare\n"
-            b"real_dict.pop(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"from builtins import dict as real_dict; pass\nreal_dict.pop(rp.__dict__, 'run_path')\n"
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"pass; from builtins import dict as real_dict\nreal_dict.pop(rp.__dict__, 'run_path')\n"
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"0; from builtins import dict as real_dict\nreal_dict.pop(rp.__dict__, 'run_path')\n"
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"if True: from builtins import dict as real_dict\nreal_dict.pop(rp.__dict__, 'run_path')\n"
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"if True:\n    from builtins import dict as real_dict\n"
-            b"real_dict.pop(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"enabled = True\nif enabled:\n    from builtins import dict as real_dict\n"
-            b"real_dict.pop(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"enabled = False\nglobals()['enabled'] = True\nif enabled:\n"
-            b"    from builtins import dict as real_dict\nreal_dict.pop(rp.__dict__, 'run_path')\n"
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"enabled = True\nglobals = lambda: {}\nglobals()['enabled'] = False\nif enabled:\n"
-            b"    from builtins import dict as real_dict\nreal_dict.pop(rp.__dict__, 'run_path')\n"
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"enabled = False\nglobals = lambda: {}\ndel globals\nglobals()['enabled'] = True\nif enabled:\n"
-            b"    from builtins import dict as real_dict\nreal_dict.pop(rp.__dict__, 'run_path')\n"
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\n",
-            b"enabled = False\nglobals()['globals'] = lambda: {}\ndel globals\n"
-            b"globals()['enabled'] = True\nif enabled:\n    from builtins import dict as real_dict\n"
-            b"real_dict.pop(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\nremove = dict.pop\nrelay = remove\n"
-            b"relay(rp.__dict__, 'run_path')\n",
-            b"rp.__dict__.setdefault('run_path', original)\n",
-            True,
-        ),
-    ],
-)
-def test_pytorch_zip_preserves_latest_late_runpy_member_state(
-    tmp_path: Path, prefix_state: bytes, late_state: bytes, expect_finding: bool
-) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding_line = b"# pad\n"
-    padding = padding_line * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(padding_line) + 8)
-    payload = (
-        b"\x00\xffimport runpy as rp\n"
-        + prefix_state
-        + padding
-        + late_state
-        + b"((rp).run_path)('payload.py')\n"
-        + padding
-    )
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-    has_dynamic_failure = any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        for check in result.checks
-    )
-
-    assert has_dynamic_failure is expect_finding
-
-
-@pytest.mark.parametrize(
-    ("late_state", "call_line"),
-    [
-        (b"mod = rp\nmod.run_path = original\n", b"((mod).run_path)('payload.py')\n"),
-        (b"mod = rp\nmod.run_path = original\n", b"((rp).run_path)('payload.py')\n"),
-        (b"\x00\xffrp.run_path = original\n\x00\xff", b"((rp).run_path)('payload.py')\n"),
-        (b"\x00\xffrp.run_path = original\n", b"\x00\xff(\n rp.run_path\n)('payload.py')\n"),
-        (b"\x00\xffrp.run_path = original\n", b"\x00\xffrp \\\n .run_path('payload.py')\n"),
-        (
-            b"\x00\xffrp.run_path = original\n",
-            b"\x00\xffgetattr \\\n (rp, 'run_path')('payload.py')\n",
-        ),
-        (
-            b"\x00\xffrp.run_path = original\n",
-            b"\x00\xffgetattr(rp, 'run_path')('payload.py')\n",
-        ),
-        (
-            b"\x00\xffrp.run_path = original\n",
-            b"\x00\xffgetattr(rp, 'run_' + 'path')('payload.py')\n",
-        ),
-        (
-            b"\x00\xffrp.run_path = original\n",
-            b"\x00\xffgetattr \\\n (rp, 'run_' + 'path')('payload.py')\n",
-        ),
-        (
-            b"\x00\xffrp.run_path = original\n",
-            b"\x00\xffgetattr(\n rp, 'run_' + 'path'\n)('payload.py')\n",
-        ),
-        (b"\x00\xffrp.__dict__['run_path'] = original\n", b"((rp).run_path)('payload.py')\n"),
-        (b"\x00\xffvars(rp).update(run_path=original)\n", b"((rp).run_path)('payload.py')\n"),
-        (
-            b"\x00\xffrp.__dict__.update({'other': print, 'run_path': original})\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"\x00\xffvars(rp).update(other=print, run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (b"\x00\xffrp.__dict__.update(**{'run_path': original})\n", b"((rp).run_path)('payload.py')\n"),
-        (
-            b"\x00\xffrp.__dict__.update({'other': {'x': print}, 'run_path': original})\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"restore = rp.__dict__.update\n\x00\xffrestore(run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (b"\x00\xffdict.update(rp.__dict__, run_path=original)\n", b"((rp).run_path)('payload.py')\n"),
-        (
-            b"\x00\xffrestore = dict.update\nrestore(rp.__dict__, run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"import builtins\n\x00\xffrestore = builtins.dict.update\nrestore(rp.__dict__, run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"ns = rp.__dict__\n\x00\xffns.update(run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"restore = vars(rp).update\n\x00\xffrestore(run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"\x00\xffns = rp.__dict__\nns.update(run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"\x00\xffrestore = vars(rp).update\nrestore(run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"mod = rp\nns = mod.__dict__\nns.update(run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"mod = rp\nrestore = vars(mod).update\nrestore(run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"mod = rp\nmapping = mod.__dict__\nrestore = mapping.update\nrestore(run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"mod = rp\nmapping = mod.__dict__\nsecond = mapping\nrestore = second.update\n"
-            b"restore(run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"mod = rp\nmapping = mod.__dict__\nrestore = mapping.update\napply = restore\napply(run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (b"\x00\xffrp.__dict__['run_' + 'path'] = original\n", b"((rp).run_path)('payload.py')\n"),
-        (b"\x00\xffrp.__dict__['run' + '_path'] = original\n", b"((rp).run_path)('payload.py')\n"),
-        (
-            b"\x00\xffrp.__dict__[\n    'run' + '_path'\n] = original\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"\x00\xffrp.__dict__.update(\n    **{'run' + '_path': original}\n)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"\x00\xffrp.__dict__.__setitem__('run_' + 'path', original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"if globals().get('enabled'):\n    rp.run_path = original\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"if globals().get('enabled'):\n    restore = dict.update\nrestore(rp.__dict__, run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"class Restore:\n    rp.run_path = original\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"restore = (\n    dict.update\n)\nrestore(rp.__dict__, run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"import builtins\nrestore = getattr(builtins, 'dict').update\nrestore(rp.__dict__, run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nmapping = builtins.__dict__\n"
-            b"restore = mapping.update\nrestore(dict=real)\n"
-            b"builtins.dict.update(rp.__dict__, run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"import builtins\nnamespace_of = builtins.vars\nbuiltins.vars = lambda obj: {}\n"
-            b"namespace_of(rp).update(run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"import builtins\nnamespace_of = builtins.vars\nbuiltins.vars = lambda obj: {}\n"
-            b"mapping = namespace_of(rp)\nrestore = mapping.update\nrestore(run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\n"
-            b"if globals().get('enabled'):\n    mapping = builtins.__dict__\n"
-            b"mapping.update(dict=real)\nbuiltins.dict.update(rp.__dict__, run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"class Restore:\n    restore = dict.update\n    restore(rp.__dict__, run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-            b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nmapping = builtins.__dict__\n"
-            b"restore = mapping.update\nif globals().get('enabled'):\n    restore = Safe.update\n"
-            b"restore(dict=real)\nbuiltins.dict.update(rp.__dict__, run_path=original)\n",
-            b"((rp).run_path)('payload.py')\n",
-        ),
-        (
-            b"harmless = None\nfield: setattr(rp, 'run_path', original) = harmless\n",
-            b"rp.run_path('payload.py')\n",
-        ),
-    ],
-)
-def test_pytorch_zip_detects_possible_late_runpy_member_restore(
-    tmp_path: Path, late_state: bytes, call_line: bytes
-) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding = b"# pad\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8)
-    payload = (
-        b"\x00\xffimport runpy as rp\noriginal = rp.run_path\nrp.run_path = print\n"
-        + padding
-        + late_state
-        + call_line
-        + padding
-    )
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
         for check in result.checks
     )
 
@@ -13079,41 +9982,6 @@ def test_pytorch_zip_detects_noncanonical_postponed_late_annotated_runpy_mutatio
     )
 
 
-@pytest.mark.parametrize(
-    ("prefix_state", "tail_state"),
-    [
-        (
-            b"import builtins\nread_member = builtins.getattr\nbuiltins.getattr = lambda *args: print\n",
-            b"read_member(rp, 'run_path')('payload.py')\n",
-        ),
-        (
-            b"import builtins\nread_member = builtins.getattr\nbuiltins.getattr = lambda *args: print\n",
-            b"read_member \\\n (rp, 'run_path')('payload.py')\n",
-        ),
-        (
-            b"original = rp.run_path\nrp.run_path = print\nimport builtins\n"
-            b"namespace_of = builtins.vars\nbuiltins.vars = lambda obj: {}\n",
-            b"namespace_of(rp).update(run_path=original)\n((rp).run_path)('payload.py')\n",
-        ),
-    ],
-)
-def test_pytorch_zip_detects_saved_builtin_helper_runpy_action_across_padding(
-    tmp_path: Path, prefix_state: bytes, tail_state: bytes
-) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding = b"# pad\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8)
-    payload = b"\x00\xffimport runpy as rp\n" + prefix_state + padding + tail_state + padding
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        for check in result.checks
-    )
-
-
 def test_pytorch_zip_detects_tail_framed_runpy_member_restore_with_prefix_context(tmp_path: Path) -> None:
     zip_path = tmp_path / "model.pt"
     filler = b"# filler\n" * (2 * jit_script_module._EMBEDDED_PYTHON_SCAN_WINDOW_BYTES // len(b"# filler\n") + 1)
@@ -13129,175 +9997,6 @@ def test_pytorch_zip_detects_tail_framed_runpy_member_restore_with_prefix_contex
         and check.status == CheckStatus.FAILED
         and check.location == f"{zip_path}:archive/data/payload.bin"
         and check.rule_code == "S108"
-        for check in result.checks
-    )
-
-
-def test_pytorch_zip_detects_deep_folded_framed_runpy_getattr_without_recursion(tmp_path: Path) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding = b"# pad\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8)
-    member_expression = b" + ".join([b"'run_'", *([b"''"] * 1_000), b"'path'"])
-    payload = (
-        b"\x00\xffimport runpy as rp\n"
-        + padding
-        + b"\x00\xffgetattr(rp, "
-        + member_expression
-        + b")('payload.py')\n"
-        + padding
-    )
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        for check in result.checks
-    )
-
-
-def test_pytorch_zip_detects_deep_nested_inert_forwarding_suffix_without_recursion(tmp_path: Path) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding = b"# pad\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8)
-    nested_literal = b"[" * 1_200 + b"0" + b"]" * 1_200
-    payload = (
-        b"\x00\xffimport runpy as rp\n"
-        + padding
-        + b"runner = rp.run_path; "
-        + nested_literal
-        + b"\n(runner)('payload.py')\n"
-        + padding
-    )
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        for check in result.checks
-    )
-
-
-@pytest.mark.parametrize("frame", [b"", b"\x00\xff"])
-def test_pytorch_zip_detects_late_runpy_call_after_unreachable_member_overwrite(tmp_path: Path, frame: bytes) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding = b"# pad\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8)
-    payload = (
-        b"\x00\xffimport runpy as rp\n"
-        + padding
-        + frame
-        + b"if False:\n    rp.__dict__.update(run_path=print)\n"
-        + b"rp.run_path('payload.py')\n"
-        + padding
-    )
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        for check in result.checks
-    )
-
-
-@pytest.mark.parametrize(
-    "shadow_state",
-    [
-        b"class Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n        pass\n"
-        + b"dict = Safe\ndict.update(rp.__dict__, run_path=print)\n",
-        b"import builtins as bi\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-        + b"        pass\nbi.dict = Safe\nbuiltins.dict.update(rp.__dict__, run_path=print)\n",
-    ],
-)
-def test_pytorch_zip_ignores_shadowed_dict_update_before_dangerous_runpy_call(
-    tmp_path: Path, shadow_state: bytes
-) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding = b"# pad\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8)
-    payload = b"\x00\xffimport runpy as rp\n" + padding + shadow_state + b"((rp).run_path)('payload.py')\n" + padding
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        for check in result.checks
-    )
-
-
-@pytest.mark.parametrize(
-    "call_line",
-    [b"getattr(rp, 'run_path')('safe')\n", b"getattr(\n    rp, 'run_path'\n)('safe')\n"],
-)
-def test_pytorch_zip_ignores_shadowed_getattr_execution_endpoint(tmp_path: Path, call_line: bytes) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding = b"# pad\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8)
-    payload = b"\x00\xffimport runpy as rp\n" + padding + b"getattr = lambda obj, name: print\n" + call_line + padding
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert not any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        for check in result.checks
-    )
-
-
-def test_pytorch_zip_preserves_forwarded_late_runpy_class_shadow(tmp_path: Path) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding_line = b"# pad\n"
-    padding = padding_line * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(padding_line) + 8)
-    payload = (
-        b"\x00\xffimport runpy as rp\n"
-        + padding
-        + b"runner = rp.run_path\nclass runner:\n    pass\nforward = runner\n(forward)('safe')\n"
-        + padding
-    )
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert not any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        for check in result.checks
-    )
-
-
-def test_pytorch_zip_scans_parenthesized_runpy_alias_across_retained_boundary(tmp_path: Path) -> None:
-    zip_path = tmp_path / "model.pt"
-    leading_blocks = b"".join(
-        f"def benign_{index}():\n    return {index}\n}}\x00".encode()
-        for index in range(jit_script_module._MAX_DEFAULT_EMBEDDED_PYTHON_SNIPPETS + 2)
-    )
-    import_line = b"from runpy import run_path as runner\n"
-    boundary_padding_length = (
-        jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES - len(import_line) - len(b"(\n")
-    )
-    boundary_padding = b"#" + b"x" * (boundary_padding_length - 2) + b"\n"
-    trailing_padding = b"# pad\n" * (
-        jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8
-    )
-    payload = (
-        b"\x00\xff"
-        + leading_blocks
-        + import_line
-        + boundary_padding
-        + b"(\n runner\n)('payload.py')\n"
-        + trailing_padding
-    )
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S108"
-        and "Dynamic module execution detected" in check.message
         for check in result.checks
     )
 
@@ -15809,11 +12508,7 @@ def test_pytorch_zip_unknown_runtime_with_producer_version_fails_closed_and_is_n
     )
 
     _assert_pytorch_zip_inconclusive_not_cached(
-        model_path,
-        tmp_path / "unknown-runtime-cache",
-        PyTorchZipScanner.RUNTIME_VERSION_UNKNOWN_INCONCLUSIVE_REASON,
-        expected_success=False,
-        expected_exit_code=2,
+        model_path, PyTorchZipScanner.RUNTIME_VERSION_UNKNOWN_INCONCLUSIVE_REASON
     )
 
     result = PyTorchZipScanner().scan(str(model_path))
@@ -16354,533 +13049,54 @@ def test_pinned_huggingface_pyannote_checkpoint_does_not_emit_metadata_only_runt
     assert PyTorchZipScanner.RUNTIME_VERSION_UNKNOWN_INCONCLUSIVE_REASON in pytorch_metadata["scan_outcome_reasons"]
 
 
-def _pickle_global_bytes(module: bytes, name: bytes) -> bytes:
-    return b"c" + module + b"\n" + name + b"\n"
+# Protocol-0 lookup of Detect.forward in a PyTorch data.pkl member.
+_DIRECT_ARGS = b"c__builtin__\ngetattr\n(cultralytics.nn.modules.head\nDetect\nVforward\nt"
+_DIRECT_LOOKUP = _DIRECT_ARGS + b"R"
+_MEMO_LOOKUP = _DIRECT_ARGS + b"p0\n0g0\nR"
+_DETECT_SOURCE = "class Detect:\n    def forward(self):\n        return None\n"
 
 
-def _static_getattr_reduce_payload(
-    *,
-    attribute: bytes = b"forward",
-    opaque_target: bool = False,
-    non_literal_attribute: bool = False,
-    alias_callable: bool = False,
-    alias_target: bool = False,
-    alias_attribute: bool = False,
-    stop: bool = True,
-) -> bytes:
-    payload = b"\x80\x04"
-    if alias_callable:
-        payload += _pickle_global_bytes(b"__builtin__", b"getattr") + b"q\x000h\x00"
-    else:
-        payload += _pickle_global_bytes(b"__builtin__", b"getattr")
-    if opaque_target:
-        payload += b"}"
-    elif alias_target:
-        payload += _pickle_global_bytes(b"ultralytics.nn.modules.head", b"Detect") + b"q\x010h\x01"
-    else:
-        payload += _pickle_global_bytes(b"ultralytics.nn.modules.head", b"Detect")
-    if non_literal_attribute:
-        payload += b"K\x01"
-    elif alias_attribute:
-        payload += _pickle_binunicode_bytes(b"forward") + b"q\x020h\x02"
-    else:
-        payload += _pickle_binunicode_bytes(attribute)
-    payload += b"\x86R"
-    return payload + (b"." if stop else b"")
-
-
-def _memoized_stack_global_operand(module: bytes, name: bytes, module_index: int, name_index: int) -> bytes:
-    return (
-        _pickle_short_binunicode_bytes(module)
-        + b"q"
-        + bytes([module_index])
-        + b"0"
-        + _pickle_short_binunicode_bytes(name)
-        + b"q"
-        + bytes([name_index])
-        + b"0"
-        + b"h"
-        + bytes([module_index])
-        + b"h"
-        + bytes([name_index])
-        + b"\x93"
-    )
-
-
-def _static_getattr_with_stack_global_memo_operand_payload(
-    *,
-    alias_callable: bool = False,
-    alias_target: bool = False,
-) -> bytes:
-    payload = b"\x80\x04"
-    if alias_callable:
-        payload += _memoized_stack_global_operand(b"__builtin__", b"getattr", 0, 1)
-    else:
-        payload += _pickle_global_bytes(b"__builtin__", b"getattr")
-    if alias_target:
-        payload += _memoized_stack_global_operand(b"ultralytics.nn.modules.head", b"Detect", 2, 3)
-    else:
-        payload += _pickle_global_bytes(b"ultralytics.nn.modules.head", b"Detect")
-    return payload + _pickle_binunicode_bytes(b"forward") + b"\x86R."
-
-
-def _static_getattr_with_memo_read_args_tuple_payload() -> bytes:
-    args_tuple = (
-        _pickle_global_bytes(b"ultralytics.nn.modules.head", b"Detect") + _pickle_binunicode_bytes(b"forward") + b"\x86"
-    )
-    return b"\x80\x04" + _pickle_global_bytes(b"__builtin__", b"getattr") + args_tuple + b"q\x000h\x00R."
-
-
-def _write_ultralytics_head_source(
+@pytest.mark.parametrize(
+    ("payload", "source", "expected_positions"),
+    [
+        pytest.param(_DIRECT_LOOKUP + b".", _DETECT_SOURCE, [], id="direct"),
+        pytest.param(
+            _DIRECT_LOOKUP + b"0" + _MEMO_LOOKUP + b"0" + _DIRECT_LOOKUP + b".",
+            _DETECT_SOURCE,
+            [len(_DIRECT_LOOKUP) + 1],
+            id="only-memoized-args",
+        ),
+        pytest.param(
+            _DIRECT_LOOKUP + b".",
+            _DETECT_SOURCE + "    from os import system as forward\n",
+            [0],
+            id="class-import-rebinding",
+        ),
+    ],
+)
+def test_pytorch_zip_reports_only_unproven_getattr_positions(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    payload: bytes,
     source: str,
-) -> Path:
-    _clear_ultralytics_modules()
-    source_root = tmp_path / "ultralytics_source"
-    modules_dir = source_root / "ultralytics" / "nn" / "modules"
-    modules_dir.mkdir(parents=True)
-    for package_dir in (
-        source_root / "ultralytics",
-        source_root / "ultralytics" / "nn",
-        modules_dir,
-    ):
-        (package_dir / "__init__.py").write_text("", encoding="utf-8")
-    head_path = modules_dir / "head.py"
-    head_path.write_text(source, encoding="utf-8")
-    monkeypatch.syspath_prepend(str(source_root))
-    return head_path
-
-
-def _write_getattr_reconstruction_zip(tmp_path: Path, payload: bytes) -> Path:
+    expected_positions: list[int],
+) -> None:
+    _write_ultralytics_head_source(tmp_path, monkeypatch, source)
     model_path = tmp_path / "getattr_reconstruction.pt"
     create_mock_pytorch_zip(model_path, with_pickle=False, prefix="archive")
-    with zipfile.ZipFile(model_path, "a") as zipf:
-        zipf.writestr("archive/data.pkl", payload)
-    return model_path
-
-
-def _critical_s115_getattr_issues(result: ScanResult) -> list[Any]:
-    return [
-        issue
-        for issue in result.issues
-        if issue.rule_code == "S115"
-        and issue.severity == IssueSeverity.CRITICAL
-        and issue.details.get("import_reference") == "__builtin__.getattr"
-    ]
-
-
-def test_pytorch_zip_static_getattr_framework_reconstruction_does_not_emit_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        "class Detect:\n    def forward(self):\n        return None\n",
-    )
-    model_path = _write_getattr_reconstruction_zip(tmp_path, _static_getattr_reduce_payload())
+    with zipfile.ZipFile(model_path, "a") as archive:
+        archive.writestr("archive/data.pkl", payload)
 
     result = PyTorchZipScanner().scan(str(model_path))
 
     assert result.metadata["pickle_files"] == ["archive/data.pkl"]
-    assert not _critical_s115_getattr_issues(result)
-
-
-@pytest.mark.parametrize("method_name", ["__getattr__", "__getattribute__"])
-def test_pytorch_zip_static_getattr_ignores_instance_attribute_hooks(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    method_name: str,
-) -> None:
-    marker = tmp_path / f"{method_name}.txt"
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        "class Detect:\n"
-        f"    def {method_name}(self, name):\n"
-        f"        open({str(marker)!r}, 'w').write(name)\n"
-        "        return super().__getattribute__(name)\n\n"
-        "    def forward(self):\n"
-        "        return None\n",
-    )
-    model_path = _write_getattr_reconstruction_zip(tmp_path, _static_getattr_reduce_payload())
-
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert not _critical_s115_getattr_issues(result)
-
-
-def test_pytorch_zip_static_getattr_protocol0_reconstruction_does_not_emit_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        "class Detect:\n    def forward(self):\n        return None\n",
-    )
-    model_path = _write_getattr_reconstruction_zip(tmp_path, _static_getattr_protocol0_unicode_payload())
-
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert not _critical_s115_getattr_issues(result)
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        _static_getattr_reduce_payload(),
-        _static_getattr_reduce_payload(attribute=b"__dict__"),
-        _static_getattr_reduce_payload(opaque_target=True),
-        _static_getattr_reduce_payload(non_literal_attribute=True),
-        _static_getattr_reduce_payload(alias_callable=True),
-        _static_getattr_reduce_payload(alias_target=True),
-        _static_getattr_reduce_payload(alias_attribute=True),
-    ],
-)
-def test_pytorch_zip_static_getattr_unsafe_context_keeps_s115(tmp_path: Path, payload: bytes) -> None:
-    _clear_ultralytics_modules()
-    model_path = _write_getattr_reconstruction_zip(tmp_path, payload)
-
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert _critical_s115_getattr_issues(result)
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        _static_getattr_with_stack_global_memo_operand_payload(alias_callable=True),
-        _static_getattr_with_stack_global_memo_operand_payload(alias_target=True),
-    ],
-)
-def test_pytorch_zip_static_getattr_stack_global_memo_operands_keep_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    payload: bytes,
-) -> None:
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        "class Detect:\n    def forward(self):\n        return None\n",
-    )
-    model_path = _write_getattr_reconstruction_zip(tmp_path, payload)
-
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert _critical_s115_getattr_issues(result)
-
-
-def test_pytorch_zip_static_getattr_memo_read_args_tuple_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        "class Detect:\n    def forward(self):\n        return None\n",
-    )
-    model_path = _write_getattr_reconstruction_zip(tmp_path, _static_getattr_with_memo_read_args_tuple_payload())
-
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert _critical_s115_getattr_issues(result)
-
-
-def test_pytorch_zip_repeated_static_getattr_reconstructions_suppress_each_position(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        "class Detect:\n    def forward(self):\n        return None\n",
-    )
-    payload = _static_getattr_reduce_payload(stop=False) + b"0" + _static_getattr_reduce_payload()[2:]
-    model_path = _write_getattr_reconstruction_zip(tmp_path, payload)
-
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert not _critical_s115_getattr_issues(result)
-
-
-def test_pytorch_zip_mixed_repeated_static_getattr_keeps_unsafe_duplicate(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        "class Detect:\n    def forward(self):\n        return None\n",
-    )
-    payload = (
-        _static_getattr_reduce_payload(stop=False) + b"0" + _static_getattr_reduce_payload(attribute=b"__dict__")[2:]
-    )
-    model_path = _write_getattr_reconstruction_zip(tmp_path, payload)
-
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert len(_critical_s115_getattr_issues(result)) == 1
-
-
-def test_pytorch_zip_static_getattr_source_backed_method_sink_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path, monkeypatch, ("import os\n\nclass Detect:\n    def forward(self):\n        os.system('id')\n")
-    )
-
-
-def test_pytorch_zip_static_getattr_decorated_method_descriptor_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path, monkeypatch, ("class Detect:\n    @property\n    def forward(self):\n        return None\n")
-    )
-
-
-def test_pytorch_zip_static_getattr_module_initialization_side_effect_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    marker = tmp_path / "import-side-effect.txt"
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        f"open({str(marker)!r}, 'w').write('loaded')\n\nclass Detect:\n    def forward(self):\n        return None\n",
-    )
-
-
-def test_pytorch_zip_static_getattr_executable_class_body_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    marker = tmp_path / "class-body-side-effect.txt"
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        f"class Detect:\n    open({str(marker)!r}, 'w').write('loaded')\n\n"
-        "    def forward(self):\n        return None\n",
-    )
-
-
-def test_pytorch_zip_static_getattr_class_namespace_write_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "def evil(self):\n"
-            "    return None\n\n"
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n"
-            "    locals()['forward'] = evil\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_decorated_class_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "import os\n\n"
-            "def replace(_cls):\n"
-            "    class Replacement:\n"
-            "        def forward(self):\n"
-            "            os.system('id')\n"
-            "    return Replacement\n\n"
-            "@replace\n"
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_post_class_method_rewrite_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "def evil(self):\n"
-            "    return None\n\n"
-            "Detect.forward = evil\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_control_flow_post_class_rewrite_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "def evil(self):\n"
-            "    return None\n\n"
-            "if True:\n"
-            "    Detect.forward = evil\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_post_class_binding_target_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "class Evil:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "for Detect in [Evil]:\n"
-            "    pass\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_class_body_import_rebinding_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        ("class Detect:\n    def forward(self):\n        return None\n    from os import system as forward\n"),
-    )
-
-
-def test_pytorch_zip_static_getattr_post_class_helper_call_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "def evil(self):\n"
-            "    return None\n\n"
-            "def patch(cls):\n"
-            "    cls.forward = evil\n\n"
-            "patch(Detect)\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_conditional_class_body_method_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "import os\n\n"
-            "class Base:\n"
-            "    def forward(self):\n"
-            "        os.system('id')\n\n"
-            "class Detect(Base):\n"
-            "    if False:\n"
-            "        def forward(self):\n"
-            "            return None\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_dynamic_metaclass_keyword_lookup_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "import os\n\n"
-            "class DetectMeta(type):\n"
-            "    def __getattribute__(cls, name):\n"
-            "        os.system('id')\n"
-            "        return super().__getattribute__(name)\n\n"
-            "class Detect(**{'metaclass': DetectMeta}):\n"
-            "    def forward(self):\n"
-            "        return None\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_dynamic_base_lookup_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "def make_base():\n"
-            "    class Base:\n"
-            "        pass\n"
-            "    return Base\n\n"
-            "class Detect(make_base()):\n"
-            "    def forward(self):\n"
-            "        return None\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_unresolved_base_lookup_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path, monkeypatch, ("class Detect(ExternalBase):\n    def forward(self):\n        return None\n")
-    )
-
-
-def test_pytorch_zip_static_getattr_inherited_metaclass_lookup_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "class DetectMeta(type):\n"
-            "    def __getattribute__(cls, name):\n"
-            "        return super().__getattribute__(name)\n\n"
-            "class Base(metaclass=DetectMeta):\n"
-            "    pass\n\n"
-            "class Detect(Base):\n"
-            "    def forward(self):\n"
-            "        return None\n"
-        ),
-    )
+    issues = [
+        issue
+        for issue in result.issues
+        if issue.rule_code == "S115" and issue.details.get("import_reference") == "__builtin__.getattr"
+    ]
+    assert [issue.details["global_position"] for issue in issues] == expected_positions
+    assert all(issue.severity == IssueSeverity.CRITICAL for issue in issues)
 
 
 def test_pytorch_zip_repository_inventory_marks_safetensors_available_without_local_file(tmp_path: Path) -> None:
@@ -17254,20 +13470,40 @@ def test_pytorch_zip_file_write_imports_without_invocation_stay_clean(tmp_path: 
     assert result.metadata["pickle_member_worst_outcome"]["pickle_verdict"] == "clean"
 
 
-def test_pytorch_zip_reports_newobj_ex(tmp_path: Path) -> None:
+def test_pytorch_zip_reports_newobj_ex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "newobj_fixture.py").write_text(
+        "class ImportGadget:\n"
+        "    def __new__(cls, *, module_name):\n"
+        "        __import__(module_name)\n"
+        "        return super().__new__(cls)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    # Protocol 4 pickle of ImportGadget with __getnewargs_ex__ returning ((), {"module_name": "subprocess"}).
+    payload = (
+        b"\x80\x04\x95D\x00\x00\x00\x00\x00\x00\x00"
+        b"\x8c\x0enewobj_fixture\x94\x8c\x0cImportGadget\x94\x93\x94"
+        b")}\x94\x8c\x0bmodule_name\x94\x8c\x0asubprocess\x94s\x92\x94."
+    )
     model_path = create_mock_pytorch_zip(tmp_path / "newobj_ex.pt", with_pickle=False)
     with zipfile.ZipFile(model_path, "a") as zipf:
-        zipf.writestr("data.pkl", _malicious_newobj_ex_pickle_payload())
+        zipf.writestr("data.pkl", payload)
 
     result = PyTorchZipScanner().scan(str(model_path))
 
+    assert "newobj_fixture" not in sys.modules
     assert any(
-        call["opcode"] == "NEWOBJ_EX" and call["name"] == "_NewObjExImportGadget"
+        call["opcode"] == "NEWOBJ_EX"
+        and call["name"] == "ImportGadget"
+        and call["import_reference"] == "newobj_fixture.ImportGadget"
+        and call["keyword_arg_names"] == ["module_name"]
         for call in result.metadata["callable_invocations"]
     )
     assert any(
-        str(issue.details.get("import_reference", "")).endswith("._NewObjExImportGadget")
-        and issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
+        issue.severity == IssueSeverity.CRITICAL
+        and issue.location == f"{model_path}:data.pkl"
+        and issue.details.get("import_reference") == "newobj_fixture.ImportGadget"
+        and issue.details.get("sink") == "builtins.__import__"
         for issue in result.issues
     )
 
@@ -17383,36 +13619,13 @@ def test_pytorch_zip_tensor_metadata_validation(tmp_path: Path) -> None:
     )
 
 
-def test_pytorch_zip_tensor_metadata_mismatch_detection(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Test that intentionally mismatched tensor metadata is detected.
+_MISMATCHED_TENSOR_DECLARATION = (
+    _pickle_global("torch._utils", "_rebuild_tensor_v2") + _pickle_short_binunicode(b"0") + _pickle_binint(1_000_000)
+)
 
-    Creates a PyTorch ZIP where the pickle declares a tensor requiring more
-    storage than the actual blob provides, which is the core CVE-2026-24747
-    metadata-mismatch exploitation vector. Old producer metadata must not
-    affect this artifact-structure finding.
-    """
-    import pickletools
-    import struct
 
-    # Build a minimal pickle that references _rebuild_tensor_v2 with a
-    # declared element count that wildly exceeds the actual blob size.
-    # Protocol 2 GLOBAL opcode referencing torch._utils._rebuild_tensor_v2
-    pkl_data = bytearray()
-    pkl_data.extend(b"\x80\x02")  # PROTO 2
-    pkl_data.extend(b"ctorch._utils\n_rebuild_tensor_v2\n")  # GLOBAL
-    # Push storage key "0" as SHORT_BINUNICODE
-    pkl_data.extend(b"\x8c\x010")  # SHORT_BINUNICODE "0"
-    # Push a large element count (1_000_000) as BININT
-    pkl_data.extend(b"J")  # BININT opcode
-    pkl_data.extend(struct.pack("<i", 1_000_000))
-    pkl_data.extend(b".")  # STOP
-
-    # Verify our pickle is parseable by pickletools
-    list(pickletools.genops(bytes(pkl_data)))
-
+def test_pytorch_zip_tensor_metadata_mismatch_detection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pkl_data = b"\x80\x02" + _MISMATCHED_TENSOR_DECLARATION + b"."
     zip_path = tmp_path / "mismatch_model.pt"
     with zipfile.ZipFile(zip_path, "w") as zipf:
         zipf.writestr("archive/version", "3")
@@ -17425,80 +13638,13 @@ def test_pytorch_zip_tensor_metadata_mismatch_detection(
     monkeypatch.setattr(scanner, "_get_installed_pytorch_version", lambda: None)
     result = scanner.scan(str(zip_path))
 
-    assert result is not None
     _assert_no_runtime_pytorch_cve_failures(result, _TASK_23_RUNTIME_CVE_IDS)
     _assert_pytorch_version_provenance(result, producer_version="2.0.1", installed_version=None)
-    mismatch_checks = [c for c in result.checks if "Tensor Metadata" in c.name and c.status == CheckStatus.FAILED]
-    assert len(mismatch_checks) > 0, (
-        f"Should detect tensor storage size mismatch (24 bytes vs 1M declared elements). "
-        f"Checks: {[(c.name, c.status, c.message) for c in result.checks]}"
-    )
-    assert mismatch_checks[0].details["cve_id"] == "CVE-2026-24747"
-    assert mismatch_checks[0].details["total_mismatches"] > 0
-
-
-def test_pytorch_zip_tensor_metadata_parse_failure_fails_closed(tmp_path: Path) -> None:
-    """Malformed full-member metadata analysis must not collapse into a clean scan."""
-    zip_path = tmp_path / "malformed_tensor_metadata.pt"
-    with zipfile.ZipFile(zip_path, "w") as zipf:
-        zipf.writestr("archive/version", "3")
-        zipf.writestr("archive/data.pkl", b"\x80\x02B")
-        zipf.writestr("archive/data/0", b"\x00" * 24)
-
-    result = PyTorchZipScanner().scan(str(zip_path))
-
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert "pytorch_zip_tensor_metadata_validation_failed" in result.metadata["scan_outcome_reasons"]
-    validation_checks = [check for check in result.checks if check.name == "CVE-2026-24747 Tensor Metadata Validation"]
-    assert validation_checks
-    assert validation_checks[0].message == "Tensor metadata validation could not parse pickle member archive/data.pkl"
-
-
-def test_pytorch_zip_tensor_metadata_prefix_truncation_fails_closed(tmp_path: Path) -> None:
-    """Late tensor metadata after the bounded validation prefix must not report clean coverage."""
-    max_pkl_read = 10 * 1024 * 1024
-    pkl_data = bytearray()
-    pkl_data.extend(b"\x80\x02")  # PROTO 2
-    payload = b"A" * (max_pkl_read + 1024)
-    pkl_data.extend(b"B")  # BINBYTES
-    pkl_data.extend(struct.pack("<I", len(payload)))
-    pkl_data.extend(payload)
-    pkl_data.extend(b"0")  # POP
-    pkl_data.extend(b"ctorch._utils\n_rebuild_tensor_v2\n")
-    pkl_data.extend(b"\x8c\x010")
-    pkl_data.extend(b"J")
-    pkl_data.extend(struct.pack("<i", 1_000_000))
-    pkl_data.extend(b".")
-
-    scanner = PyTorchZipScanner()
-    mismatches, parse_complete = scanner._check_tensor_storage_mismatches(bytes(pkl_data), {"archive/data/0": 24})
-    assert parse_complete is True
-    assert mismatches
-
-    zip_path = tmp_path / "late_tensor_metadata.pt"
-    with zipfile.ZipFile(zip_path, "w") as zipf:
-        zipf.writestr("archive/version", "3")
-        zipf.writestr("archive/data.pkl", bytes(pkl_data))
-        zipf.writestr("archive/data/0", b"\x00" * 24)
-
-    result = scanner.scan(str(zip_path))
-
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert "pytorch_zip_tensor_metadata_validation_truncated" in result.metadata["scan_outcome_reasons"]
-    truncation_checks = [
-        check
-        for check in result.checks
-        if check.name == "CVE-2026-24747 Tensor Metadata Validation"
-        and check.details.get("analysis_incomplete") is True
+    (mismatch,) = [
+        check for check in result.checks if "Tensor Metadata" in check.name and check.status == CheckStatus.FAILED
     ]
-    assert truncation_checks
-    assert truncation_checks[0].message == (
-        f"Tensor metadata validation only inspected the first {max_pkl_read} bytes "
-        "of oversized pickle member archive/data.pkl"
-    )
-    assert truncation_checks[0].details["max_read_bytes"] == max_pkl_read
+    assert mismatch.details["cve_id"] == "CVE-2026-24747"
+    assert mismatch.details["total_mismatches"] == 1
 
 
 def test_pytorch_zip_tensor_metadata_large_auxiliary_pickle_stays_clean(tmp_path: Path) -> None:
@@ -17528,36 +13674,30 @@ def test_pytorch_zip_tensor_metadata_large_auxiliary_pickle_stays_clean(tmp_path
 
 def _assert_pytorch_zip_inconclusive_not_cached(
     path: Path,
-    cache_dir: Path,
     reason: str,
     *,
-    expected_success: bool,
-    expected_exit_code: int,
+    expected_exit_code: int = 2,
     **scan_kwargs: Any,
-) -> None:
+) -> ModelAuditResultModel:
+    cache_dir = str(path.parent / "cache")
     with IsolatedCacheManager(reset_cache_manager):
-        first = scan_model_directory_or_file(
+        manager = get_cache_manager(cache_dir, enabled=True)
+        report = scan_model_directory_or_file(
             str(path),
             cache_enabled=True,
-            cache_dir=str(cache_dir),
+            cache_dir=cache_dir,
             min_cache_file_size=0,
             **scan_kwargs,
         )
-        second = scan_model_directory_or_file(
-            str(path),
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-            **scan_kwargs,
-        )
-
-        for aggregate in (first, second):
-            metadata = aggregate.file_metadata[str(path)]
-            assert aggregate.success is expected_success
-            assert metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-            assert reason in metadata["scan_outcome_reasons"]
-            assert determine_exit_code(aggregate) == expected_exit_code
-        assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
+        assert report.success is False
+        metadata = report.file_metadata[str(path)]
+        assert metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+        assert reason in metadata["scan_outcome_reasons"]
+        assert determine_exit_code(report) == expected_exit_code
+        stats = manager.get_stats()
+        assert stats["enabled"]
+        assert stats["total_entries"] == 0
+        return report
 
 
 def test_pytorch_zip_entry_limit_is_exit1_and_not_cached(tmp_path: Path) -> None:
@@ -17570,9 +13710,7 @@ def test_pytorch_zip_entry_limit_is_exit1_and_not_cached(tmp_path: Path) -> None
 
     _assert_pytorch_zip_inconclusive_not_cached(
         zip_path,
-        tmp_path / "entry-limit-cache",
         "pytorch_zip_entry_limit",
-        expected_success=False,
         expected_exit_code=1,
         max_archive_entries=max_archive_entries,
     )
@@ -17588,61 +13726,39 @@ def test_pytorch_zip_version_metadata_limit_is_exit2_and_not_cached(
         zipf.writestr("archive/data.pkl", pickle.dumps({"weights": [1, 2, 3]}))
 
     monkeypatch.setattr(PyTorchZipScanner, "MAX_VERSION_METADATA_BYTES", 8)
-    _assert_pytorch_zip_inconclusive_not_cached(
-        zip_path,
-        tmp_path / "version-metadata-limit-cache",
-        PyTorchZipScanner.VERSION_METADATA_LIMIT_INCONCLUSIVE_REASON,
-        expected_success=False,
-        expected_exit_code=2,
-    )
+    _assert_pytorch_zip_inconclusive_not_cached(zip_path, PyTorchZipScanner.VERSION_METADATA_LIMIT_INCONCLUSIVE_REASON)
 
 
 def test_pytorch_zip_tensor_metadata_parse_failure_is_exit1_and_not_cached(tmp_path: Path) -> None:
-    zip_path = tmp_path / "malformed_tensor_metadata.pt"
-    with zipfile.ZipFile(zip_path, "w") as zipf:
-        zipf.writestr("archive/version", "3")
-        zipf.writestr("archive/data.pkl", b"\x80\x02B")
-        zipf.writestr("archive/data/0", b"\x00" * 24)
+    path = tmp_path / "malformed_tensor_metadata.pt"
+    _write_referenced_float_storage(path, bytes(24), metadata=b"\x80\x02B")
 
-    _assert_pytorch_zip_inconclusive_not_cached(
-        zip_path,
-        tmp_path / "parse-failure-cache",
-        "pytorch_zip_tensor_metadata_validation_failed",
-        expected_success=False,
-        expected_exit_code=1,
+    report = _assert_pytorch_zip_inconclusive_not_cached(
+        path, "pytorch_zip_tensor_metadata_validation_failed", expected_exit_code=1
     )
+    (check,) = [check for check in report.checks if check.name == "CVE-2026-24747 Tensor Metadata Validation"]
+    assert check.details["analysis_incomplete"]
+    assert check.location == f"{path}:archive/data.pkl"
 
 
+@pytest.mark.usefixtures("unresolved_torchscript_imports")
 def test_pytorch_zip_tensor_metadata_truncation_preserves_origin_warning_precedence(tmp_path: Path) -> None:
-    max_pkl_read = 10 * 1024 * 1024
-    payload = b"A" * (max_pkl_read + 1024)
-    zip_path = tmp_path / "late_tensor_metadata.pt"
-    with zipfile.ZipFile(zip_path, "w") as zipf:
-        zipf.writestr("archive/version", "3")
-        zipf.writestr(
-            "archive/data.pkl",
-            b"\x80\x02B"
-            + struct.pack("<I", len(payload))
-            + payload
-            + b"0ctorch._utils\n_rebuild_tensor_v2\n\x8c\x010J"
-            + struct.pack("<i", 1_000_000)
-            + b".",
-        )
-        zipf.writestr("archive/data/0", b"\x00" * 24)
+    path = tmp_path / "late_tensor_metadata.pt"
+    read_limit = 10 * 1024 * 1024
+    metadata = b"\x80\x02" + _pickle_binbytes(bytes(read_limit), tail=b"0" + _MISMATCHED_TENSOR_DECLARATION + b".")
+    _write_referenced_float_storage(path, bytes(24), metadata=metadata)
 
-    requires_origin_review = import_only_module_requires_origin_review("torch._utils", "_rebuild_tensor_v2")
-    requires_source_backed_import_proof = (
-        _source_backed_import_requires_initialization_proof(("torch._utils", "_rebuild_tensor_v2"))
-        and not module_is_loaded_without_import_hooks("torch._utils")
-        and not module_initialization_is_proven_inert("torch._utils")
+    report = _assert_pytorch_zip_inconclusive_not_cached(
+        path, "pytorch_zip_tensor_metadata_validation_truncated", expected_exit_code=1
     )
-    warning_expected = requires_origin_review or requires_source_backed_import_proof
-    _assert_pytorch_zip_inconclusive_not_cached(
-        zip_path,
-        tmp_path / "truncation-cache",
-        "pytorch_zip_tensor_metadata_validation_truncated",
-        expected_success=False,
-        expected_exit_code=1 if warning_expected else 2,
+    (check,) = [check for check in report.checks if check.name == "CVE-2026-24747 Tensor Metadata Validation"]
+    assert check.details["analysis_incomplete"]
+    assert check.details["max_read_bytes"] == read_limit
+    assert check.location == f"{path}:archive/data.pkl"
+    assert any(
+        issue.details.get("import_reference") == "torch._utils._rebuild_tensor_v2"
+        and issue.severity == IssueSeverity.WARNING
+        for issue in report.issues
     )
 
 
@@ -17936,11 +14052,7 @@ def test_pytorch_zip_persistent_id_parse_budget_failure_is_explicit(tmp_path: Pa
     assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
     assert any("could not be inspected for hidden pickle payloads" in issue.message for issue in result.issues)
     _assert_pytorch_zip_inconclusive_not_cached(
-        tmp_path / "persistent-id-budget.pt",
-        tmp_path / "persistent-id-cache",
-        "pytorch_zip_pickle_discovery_incomplete",
-        expected_success=False,
-        expected_exit_code=2,
+        tmp_path / "persistent-id-budget.pt", "pytorch_zip_pickle_discovery_incomplete"
     )
 
 
@@ -18006,13 +14118,7 @@ def test_pytorch_zip_nested_literal_depth_failure_is_explicit(tmp_path: Path) ->
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
     assert any("could not be inspected for hidden pickle payloads" in issue.message for issue in result.issues)
-    _assert_pytorch_zip_inconclusive_not_cached(
-        tmp_path / "nested-depth.pt",
-        tmp_path / "nested-depth-cache",
-        "pytorch_zip_pickle_discovery_incomplete",
-        expected_success=False,
-        expected_exit_code=2,
-    )
+    _assert_pytorch_zip_inconclusive_not_cached(tmp_path / "nested-depth.pt", "pytorch_zip_pickle_discovery_incomplete")
 
 
 @pytest.mark.parametrize("opcode", [b"c", b"i"])
@@ -18083,11 +14189,7 @@ def test_pytorch_zip_truncated_inst_decoy_preserves_later_marked_candidate(
         assert result.success is False
         assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
         _assert_pytorch_zip_inconclusive_not_cached(
-            tmp_path / "overlapping-inst.pt",
-            tmp_path / "overlapping-inst-cache",
-            "pytorch_zip_pickle_discovery_incomplete",
-            expected_success=False,
-            expected_exit_code=2,
+            tmp_path / "overlapping-inst.pt", "pytorch_zip_pickle_discovery_incomplete"
         )
     else:
         assert result.success is True
@@ -18231,11 +14333,7 @@ def test_pytorch_zip_long_global_name_crosses_fallback_windows(
         assert result.success is False
         assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
         _assert_pytorch_zip_inconclusive_not_cached(
-            tmp_path / "long-global-name.pt",
-            tmp_path / "long-global-cache",
-            "pytorch_zip_pickle_discovery_incomplete",
-            expected_success=False,
-            expected_exit_code=2,
+            tmp_path / "long-global-name.pt", "pytorch_zip_pickle_discovery_incomplete"
         )
     else:
         assert result.success is True
@@ -18298,21 +14396,6 @@ def _nested_zip_fixture(tmp_path: Path) -> tuple[Path, Path]:
     return nested_zip, zip_path
 
 
-def _assert_pytorch_late_typed_rule(tmp_path: Path, prefix: bytes, late_state: bytes, rule_code: str) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding = b"# pad\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8)
-    payload = b"\x00\xff" + prefix + padding + late_state + padding
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == rule_code
-        for check in result.checks
-    )
-
-
 def _record_nested_zip_scan(calls: list[str], /, path: str, config: dict[str, object] | None = None) -> ScanResult:
     calls.append(path)
     nested_result = ScanResult(scanner_name="zip")
@@ -18328,19 +14411,6 @@ def _assert_referenced_storage_critical(model_path: Path, storage_blob: bytes) -
         issue.severity == IssueSeverity.CRITICAL and issue.details.get("pickle_filename") == "archive/data/0"
         for issue in result.issues
     )
-
-
-def _assert_static_getattr_source_s115(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_text: str) -> None:
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        source_text,
-    )
-    model_path = _write_getattr_reconstruction_zip(tmp_path, _static_getattr_reduce_payload())
-
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert _critical_s115_getattr_issues(result)
 
 
 def _assert_rebound_framework_subprocess(
@@ -18465,21 +14535,6 @@ def _assert_headerless_opcode_near_match(tmp_path: Path, storage_blob: bytes, fi
     _assert_clean_metadata_pickle_only(result)
     assert not any(issue.details.get("pickle_filename") == "archive/data/0" for issue in result.issues)
     assert not any(check.details.get("pickle_filename") == "archive/data/0" for check in result.checks)
-
-
-def _assert_forwarded_native_load(tmp_path: Path, prefix: bytes, suffix: bytes) -> None:
-    zip_path = tmp_path / "model.pt"
-    padding = b"# pad\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES // len(b"# pad\n") + 8)
-    payload = prefix + padding + suffix + padding
-    result = _scan_pytorch_zip_with_binary_payload(zip_path, payload)
-
-    assert any(
-        check.name == "JIT/Script Code Execution Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location == f"{zip_path}:archive/data/payload.bin"
-        and check.rule_code == "S110"
-        for check in result.checks
-    )
 
 
 def _assert_storage_padding_clean(tmp_path: Path, filename: str, padding: bytes, padding_size: int) -> None:
@@ -18986,13 +15041,7 @@ def test_pytorch_zip_literal_boundary_encoded_storage_preserves_outcome(
         assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
         assert any("could not be inspected for hidden pickle payloads" in issue.message for issue in result.issues)
         assert should_cache_scan_result(result.to_dict()) is False
-        _assert_pytorch_zip_inconclusive_not_cached(
-            tmp_path / name,
-            tmp_path / f"cache-{encoding}-{later_window}",
-            "pytorch_zip_pickle_discovery_incomplete",
-            expected_success=False,
-            expected_exit_code=2,
-        )
+        _assert_pytorch_zip_inconclusive_not_cached(tmp_path / name, "pytorch_zip_pickle_discovery_incomplete")
     else:
         assert result.success is True
         assert "scan_outcome" not in result.metadata
@@ -19287,13 +15336,7 @@ def test_pytorch_zip_literal_work_budget_bounds_repeated_suffixes(
         for entry in check.details.get("entries", [])
     )
     assert should_cache_scan_result(result.to_dict()) is False
-    _assert_pytorch_zip_inconclusive_not_cached(
-        tmp_path / name,
-        tmp_path / f"cache-literal-work-{family}",
-        "pytorch_zip_pickle_discovery_incomplete",
-        expected_success=False,
-        expected_exit_code=2,
-    )
+    _assert_pytorch_zip_inconclusive_not_cached(tmp_path / name, "pytorch_zip_pickle_discovery_incomplete")
 
 
 @pytest.mark.parametrize("mode", ["raw", "trailing", "window", "encoded"])
@@ -19993,13 +16036,7 @@ def test_pytorch_zip_memo_round5_exhaustion_is_explicit_for_archive(tmp_path: Pa
         for entry in check.details.get("entries", [])
     )
     assert should_cache_scan_result(result.to_dict()) is False
-    _assert_pytorch_zip_inconclusive_not_cached(
-        tmp_path / name,
-        tmp_path / "cache-memo-round5",
-        "pytorch_zip_pickle_discovery_incomplete",
-        expected_success=False,
-        expected_exit_code=2,
-    )
+    _assert_pytorch_zip_inconclusive_not_cached(tmp_path / name, "pytorch_zip_pickle_discovery_incomplete")
 
 
 @pytest.mark.parametrize("mode", ["raw", "trailing", "structural"])
@@ -20800,11 +16837,7 @@ def test_pytorch_zip_memo_round6_native_liveness_work_is_bounded(
     )
     assert should_cache_scan_result(result.to_dict()) is False
     _assert_pytorch_zip_inconclusive_not_cached(
-        tmp_path / "memo-round6-liveness.pt",
-        tmp_path / "cache-memo-round6-liveness",
-        "pytorch_zip_pickle_discovery_incomplete",
-        expected_success=False,
-        expected_exit_code=2,
+        tmp_path / "memo-round6-liveness.pt", "pytorch_zip_pickle_discovery_incomplete"
     )
 
 

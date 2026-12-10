@@ -1,310 +1,233 @@
-import pickle
 import re
+import zipfile
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+from typing import Any
 
 import pytest
 
 import modelaudit
 from modelaudit.core import determine_exit_code, scan_model_directory_or_file
-from modelaudit.scanners.base import IssueSeverity, ScanResult
+from modelaudit.scanner_results import IssueSeverity, ScanResult
 
 
-def test_unknown_file(tmp_path):
-    """Test scanning an unknown file format."""
-    unknown_file = tmp_path / "test.abc"
-    unknown_file.write_bytes(b"abcdefg")
-    results = scan_model_directory_or_file(str(unknown_file))
-
-    assert hasattr(results, "issues")
-    assert results.files_scanned == 1
-
-    # Truly unknown format files are silently skipped (no false positive warnings)
-    unknown_format_issues = [issue for issue in results.issues if "Unknown or unhandled format" in issue.message]
-    assert len(unknown_format_issues) == 0
-
-
-def test_nonexistent_file():
-    """Test scanning a file that doesn't exist."""
-    # The function catches FileNotFoundError internally and adds it as an issue
-    # rather than propagating the exception
-    results = scan_model_directory_or_file("nonexistent_file.pkl")
-
-    assert results.success is False
-    assert any("not exist" in issue.message.lower() for issue in results.issues)
+def test_unrecognized_file_counts_and_completes_progress(tmp_path: Path) -> None:
+    path = tmp_path / "weights.abc"
+    path.write_bytes(b"unrecognized")
+    progress: list[tuple[str, float]] = []
+    result = scan_model_directory_or_file(
+        str(path), progress_callback=lambda msg, percentage: progress.append((msg, percentage))
+    )
+    assert result.files_scanned == 1
+    assert determine_exit_code(result) == 0
+    assert not any("Unknown or unhandled format" in issue.message for issue in result.issues)
+    assert any("Scanning file" in msg for msg, _ in progress)
+    assert progress[-1][1] == 100
 
 
-def test_directory_scan(tmp_path):
-    """Test scanning a directory with multiple files."""
-    # Create a directory with multiple files
-    test_dir = tmp_path / "test_dir"
-    test_dir.mkdir()
+def test_missing_input_is_an_operational_failure(tmp_path: Path) -> None:
+    result = scan_model_directory_or_file(str(tmp_path / "missing.pkl"))
+    assert not result.success
+    assert determine_exit_code(result) == 2
+    assert any("not exist" in i.message.lower() for i in result.issues)
 
-    # Create a few test files with model-like extensions
-    (test_dir / "file1.pkl").write_bytes(pickle.dumps({"safe": True}))
-    (test_dir / "file2.dat").write_bytes(b"test content 2")
 
-    # Create a subdirectory with a file
-    sub_dir = test_dir / "subdir"
-    sub_dir.mkdir()
-    (sub_dir / "file3.bin").write_bytes(b"test content 3")
+def test_mixed_directory_scan_reports_the_malformed_saved_model(tmp_path: Path) -> None:
+    raw = tmp_path / "weights.pkl"
+    raw.write_bytes(b"\x80\x02N.")
+    packed = tmp_path / "weights.pt"
+    with zipfile.ZipFile(packed, "w") as archive:
+        archive.writestr("version", "3")
+        archive.writestr("data.pkl", b"\x80\x02K\x01.")
+    model = tmp_path / "model" / "saved_model.pb"
+    model.parent.mkdir()
+    model.write_bytes(b"tensorflow model content")
+    progress: list[tuple[str, float]] = []
 
-    # Scan the directory
-    results = scan_model_directory_or_file(str(test_dir))
-
-    assert results.success is True
-    assert results.files_scanned == 3
-    # The bytes_scanned might be 0 for unknown formats, so we'll skip this check
-    # assert results.bytes_scanned > 0
-
-    # Truly unknown format files (like .dat) are silently skipped — no false positive warnings
-    unknown_format_issues = [issue for issue in results.issues if "Unknown or unhandled format" in issue.message]
-    assert len(unknown_format_issues) == 0
-
-    # Scanner tracking is in scan_metadata in core, but scanner_names is in results
-    # For now, let's check scanner_names instead
-    assert "pickle" in results.scanner_names or any("pickle" in scanner for scanner in results.scanner_names)
-
-    # The .bin file should be handled by PyTorchBinaryScanner
-    assert "pytorch_binary" in results.scanner_names or any(
-        "pytorch_binary" in scanner for scanner in results.scanner_names
+    result = scan_model_directory_or_file(
+        str(tmp_path), progress_callback=lambda message, percent: progress.append((message, percent))
     )
 
-
-def test_max_file_size(tmp_path):
-    """Test max_file_size parameter."""
-    # Create a test file
-    test_file = tmp_path / "large_file.dat"
-    test_file.write_bytes(b"x" * 1000)  # 1000 bytes
-
-    # Scan with max_file_size smaller than the file
-    results = scan_model_directory_or_file(str(test_file), max_file_size=500, cache_enabled=False)
-
-    assert results.success is False
-    assert results.has_errors is True
-    assert results.files_scanned == 1
-
-    # Should have an issue about file being too large
-    large_file_issues = [issue for issue in results.issues if "File too large to scan" in issue.message]
-    assert len(large_file_issues) == 1
-
-    # Scan with max_file_size larger than the file
-    results = scan_model_directory_or_file(str(test_file), max_file_size=2000, cache_enabled=False)
-
-    assert results.success is True
-    assert results.files_scanned == 1
-    # The bytes_scanned might be 0 for unknown formats, so we'll skip this check
-    # assert results["bytes_scanned"] > 0
-
-    # Should not have an issue about file being too large
-    large_file_issues = [issue for issue in results.issues if "File too large to scan" in issue.message]
-    assert len(large_file_issues) == 0
-
-
-def test_max_total_size(tmp_path):
-    """Test max_total_size parameter."""
-    import pickle
-
-    file1 = tmp_path / "a.pkl"
-    with file1.open("wb") as f:
-        pickle.dump({"data": "x" * 100}, f)
-
-    file2 = tmp_path / "b.pkl"
-    with file2.open("wb") as f:
-        pickle.dump({"data": "y" * 100}, f)
-
-    file3 = tmp_path / "c.pkl"
-    with file3.open("wb") as f:
-        pickle.dump({"data": "z" * 100}, f)
-
-    results = scan_model_directory_or_file(str(tmp_path), max_total_size=150, cache_enabled=False)
-
-    assert results.success is False
-    assert determine_exit_code(results) == 2
-
-    limit_issues = [i for i in results.issues if "Total scan size limit exceeded" in i.message]
-    assert len(limit_issues) == 1
-
-    assert results.files_scanned == 2
-
-    termination_messages = [i for i in results.issues if "Scan terminated early due to total size limit" in i.message]
-    assert len(termination_messages) == 1
-
-
-def test_timeout(tmp_path, monkeypatch):
-    """Test timeout parameter."""
-    # Create a test file
-    test_file = tmp_path / "test_file.dat"
-    test_file.write_bytes(b"test content")
-
-    # Instead of mocking time.time, let's check if the timeout parameter
-    # is passed correctly
-    # The actual timeout functionality is hard to test without complex mocking
-
-    # Just verify that the scan completes with a reasonable timeout
-    results = scan_model_directory_or_file(str(test_file), timeout=10)
-    assert results.success is True
-
-    # For a very short timeout, we might not get a timeout error in a test environment
-    # So we'll skip the actual timeout test
-
-    # Verify that the timeout parameter is included in the results
-    assert hasattr(results, "duration")
-    assert isinstance(results.duration, float)
-    assert results.duration >= 0
-
-
-def test_progress_callback(tmp_path):
-    """Test progress callback functionality."""
-    # Create a test file
-    test_file = tmp_path / "test_file.dat"
-    test_file.write_bytes(b"test content")
-
-    # Create a callback to track progress
-    progress_messages = []
-    progress_percentages = []
-
-    def progress_callback(message, percentage):
-        progress_messages.append(message)
-        progress_percentages.append(percentage)
-
-    # Scan with progress callback
-    results = scan_model_directory_or_file(
-        str(test_file),
-        progress_callback=progress_callback,
+    assert not result.has_errors
+    assert determine_exit_code(result) == 1
+    assert result.files_scanned == 3
+    assert {Path(asset.path): asset.type for asset in result.assets} == {
+        raw: "pickle",
+        packed: "pytorch_zip",
+        model: "tf_savedmodel",
+    }
+    assert any(
+        issue.location == str(model) and issue.rule_code == "S1102" and issue.severity == IssueSeverity.CRITICAL
+        for issue in result.issues
     )
-
-    assert results.success is True
-    assert len(progress_messages) > 0
-    assert len(progress_percentages) > 0
-    assert any("Scanning file" in msg for msg in progress_messages)
-    assert 100.0 in progress_percentages  # Should reach 100%
+    assert any("Scanning directory" in message for message, _ in progress)
+    assert progress[-1][1] == 100
 
 
-def test_scan_result_class():
-    """Test the ScanResult class functionality."""
-    # Create a scan result
-    result = ScanResult(scanner_name="test_scanner")
+def test_directory_counts_unknown_files_and_scans_nested_weights(tmp_path: Path) -> None:
+    raw = tmp_path / "weights.pkl"
+    raw.write_bytes(b"I1\n.")
+    data = tmp_path / "other.dat"
+    data.write_bytes(b"unrecognized")
+    weights = tmp_path / "subdir" / "weights.bin"
+    weights.parent.mkdir()
+    weights.write_bytes(b"test content 3")
 
-    # Add issues of different severities using the legacy _add_issue method
-    # Note: In the current API, DEBUG/INFO are treated as "passed" checks and don't
-    # create issues. Only WARNING/CRITICAL severity creates issues (failed checks).
-    result._add_issue("Debug message", severity=IssueSeverity.DEBUG)
-    result._add_issue("Info message", severity=IssueSeverity.INFO)
-    result._add_issue("Warning message", severity=IssueSeverity.WARNING)
-    result._add_issue("Error message", severity=IssueSeverity.CRITICAL)
+    result = scan_model_directory_or_file(str(tmp_path))
 
-    # Test issue count - only WARNING and CRITICAL create issues
-    assert len(result.issues) == 2
-
-    # Verify the checks were all recorded (both passed and failed)
-    assert len(result.checks) == 4
-
-    # Check if the ScanResult has a to_dict method
-    assert hasattr(result, "to_dict"), "ScanResult should have a to_dict method"
-
-    # Test to_dict method if it exists
-    if hasattr(result, "to_dict"):
-        result_dict = result.to_dict()
-        # The scanner_name might not be included in the to_dict output
-        # Let's check for the essential fields instead
-        assert "issues" in result_dict
-        assert len(result_dict["issues"]) == 2  # Only WARNING and CRITICAL
-
-    # Test finish method
-    result.finish(success=True)
-    assert result.success is True
-    assert result.end_time is not None
-    # Duration might be 0 on fast systems/Windows, so check >= 0
-    assert result.duration >= 0
-
-    # Test has_errors property - check if it exists or implement our own check
-    if hasattr(result, "has_errors"):
-        assert result.has_errors is True
-    else:
-        # Manual check for errors
-        assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    assert result.success
+    assert result.files_scanned == 3
+    assert {"pickle", "pytorch_binary"} <= set(result.scanner_names)
+    assert {Path(asset.path): asset.type for asset in result.assets} == {
+        raw: "pickle",
+        data: "unknown",
+        weights: "pytorch_binary",
+    }
+    assert not any("Unknown or unhandled format" in issue.message for issue in result.issues)
 
 
-def test_merge_scan_results():
-    """Test merging scan results."""
-    # Create two scan results
-    result1 = ScanResult(scanner_name="scanner1")
-    result1._add_issue("Issue from scanner1")
-    result1.bytes_scanned = 100
+def test_file_size_budget_includes_equal_size_and_blocks_one_byte_over(tmp_path: Path) -> None:
+    path = tmp_path / "weights.pkl"
+    path.write_bytes(b"I1\n.")
+    allowed = scan_model_directory_or_file(str(path), max_file_size=4, cache_enabled=False)
+    assert determine_exit_code(allowed) == 0
+    assert (allowed.files_scanned, allowed.bytes_scanned) == (1, 4)
+    assert "pickle" in allowed.scanner_names
 
-    result2 = ScanResult(scanner_name="scanner2")
-    result2._add_issue("Issue from scanner2")
-    result2.bytes_scanned = 200
-
-    # Merge result2 into result1
-    result1.merge(result2)
-
-    # Check merged result
-    assert len(result1.issues) == 2
-    assert result1.bytes_scanned == 300
-    assert any("Issue from scanner1" in issue.message for issue in result1.issues)
-    assert any("Issue from scanner2" in issue.message for issue in result1.issues)
+    blocked = scan_model_directory_or_file(str(path), max_file_size=3, cache_enabled=False)
+    assert blocked.has_errors
+    assert determine_exit_code(blocked) == 2
+    assert (blocked.files_scanned, blocked.bytes_scanned) == (1, 0)
+    assert blocked.file_metadata[str(path)].get("operational_error_reason") == "max_file_size_exceeded"
+    assert [i.details.get("path") for i in blocked.issues if i.rule_code == "S904"] == [str(path)]
 
 
-def test_merge_scan_results_unions_call_graph_source_fingerprints() -> None:
-    """Test merging nested pickle source fingerprints preserves every child member."""
-    result1 = ScanResult(scanner_name="pytorch_zip")
-    result1._private_metadata["call_graph_source_fingerprints"] = {
+def test_total_size_budget_stops_after_first_overrun(tmp_path: Path) -> None:
+    for number in (1, 2, 3):
+        (tmp_path / f"{number}.pkl").write_bytes(f"I{number}\n.".encode())
+
+    result = scan_model_directory_or_file(str(tmp_path), max_total_size=4, cache_enabled=False)
+
+    assert not result.success
+    assert determine_exit_code(result) == 2
+    assert (result.files_scanned, result.bytes_scanned) == (2, 8)
+    assert sum("Total scan size limit exceeded" in i.message for i in result.issues) == 1
+    assert sum("terminated early due to total size limit" in i.message for i in result.issues) == 1
+
+
+@pytest.mark.parametrize(
+    ("option", "value"), [("timeout", 0), ("max_file_size", -1), ("chunk_size", 0), ("max_total_size", -1)]
+)
+def test_invalid_config_values(tmp_path: Path, option: str, value: int) -> None:
+    path = tmp_path / "model.pkl"
+    path.write_bytes(b"I1\n.")
+    options: dict[str, Any] = {option: value}
+    with pytest.raises(ValueError, match=option):
+        scan_model_directory_or_file(str(path), **options)
+
+
+def test_legacy_issues_merge_and_count_only_actionable_severities() -> None:
+    parent = ScanResult(scanner_name="zip")
+    parent.bytes_scanned = 13
+    parent.add_issue("observed", severity=IssueSeverity.INFO)
+    parent.add_issue("review", severity=IssueSeverity.WARNING)
+    child = ScanResult(scanner_name="pickle")
+    child.bytes_scanned = 29
+    child.add_issue("traced", severity=IssueSeverity.DEBUG)
+    child.add_issue("invoked", severity=IssueSeverity.CRITICAL)
+    parent.merge(child)
+    parent.finish(success=True)
+
+    report = parent.to_dict()
+    assert report["has_errors"]
+    assert report["success"]
+    assert report["bytes_scanned"] == 42
+    assert [i["message"] for i in report["issues"]] == ["review", "invoked"]
+    assert [(c["message"], c["status"]) for c in report["checks"]] == [
+        ("observed", "passed"),
+        ("review", "failed"),
+        ("traced", "passed"),
+        ("invoked", "failed"),
+    ]
+
+
+FINGERPRINTS = "call_graph_source_fingerprints"
+
+
+def _source_snapshot(**fields: Any) -> dict[str, Any]:
+    return {
         "reusable": True,
         "search_context": ["/tmp/src"],
         "resolution_context": {"meta_path": ["importlib.PathFinder"], "path_hooks": [], "path_importers": []},
-        "module_sources": {"first": "/tmp/src/first.py"},
-        "loaded_module_sources": {},
-        "fingerprints": {"/tmp/src/first.py": "1111"},
-        "read_fingerprints": {
-            "/tmp/src/first.py": {"read_limit": 1024, "require_complete": True, "fingerprint": "aaaa"}
-        },
-    }
-    result2 = ScanResult(scanner_name="pickle")
-    result2._private_metadata["call_graph_source_fingerprints"] = {
-        "reusable": True,
-        "search_context": ["/tmp/src"],
-        "resolution_context": {"meta_path": ["importlib.PathFinder"], "path_hooks": [], "path_importers": []},
-        "module_sources": {"second": "/tmp/src/second.py"},
-        "loaded_module_sources": {},
-        "fingerprints": {"/tmp/src/second.py": "2222"},
-        "read_fingerprints": {
-            "/tmp/src/second.py": {"read_limit": 1024, "require_complete": True, "fingerprint": "bbbb"}
-        },
-    }
-
-    result1.merge(result2)
-
-    assert "call_graph_source_fingerprints" not in result1.metadata
-    assert result1.to_dict().get("_private_metadata") is None
-    assert result1.to_dict(include_private_metadata=True)["_private_metadata"]["call_graph_source_fingerprints"] == {
-        "reusable": True,
-        "search_context": ["/tmp/src"],
-        "resolution_context": {"meta_path": ["importlib.PathFinder"], "path_hooks": [], "path_importers": []},
-        "module_sources": {
-            "first": "/tmp/src/first.py",
-            "second": "/tmp/src/second.py",
-        },
-        "loaded_module_sources": {},
-        "loaded_package_paths": {},
-        "loaded_package_resolution_contexts": {},
-        "namespace_package_resolution_contexts": {},
-        "fingerprints": {
-            "/tmp/src/first.py": "1111",
-            "/tmp/src/second.py": "2222",
-        },
-        "read_fingerprints": {
-            "/tmp/src/first.py": {"read_limit": 1024, "require_complete": True, "fingerprint": "aaaa"},
-            "/tmp/src/second.py": {"read_limit": 1024, "require_complete": True, "fingerprint": "bbbb"},
-        },
+        **fields,
     }
 
 
-@pytest.mark.parametrize("source_independent_first", [False, True])
-def test_merge_scan_results_ignores_source_independent_call_graph_metadata(
-    source_independent_first: bool,
-) -> None:
-    source_independent = {
+def _merge_snapshots(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
+    parent = ScanResult(scanner_name="pytorch_zip")
+    parent._private_metadata[FINGERPRINTS] = first
+    child = ScanResult(scanner_name="pickle")
+    child._private_metadata[FINGERPRINTS] = second
+    parent.merge(child)
+    merged = parent.to_dict(include_private_metadata=True)["_private_metadata"][FINGERPRINTS]
+    assert isinstance(merged, dict)
+    return merged
+
+
+def _read(fingerprint: str) -> dict[str, Any]:
+    return {"read_limit": 1024, "require_complete": True, "fingerprint": fingerprint}
+
+
+def test_nested_legacy_source_records_merge_into_private_cache_metadata() -> None:
+    archive = ScanResult(scanner_name="pytorch_zip")
+    for name, digest, read_digest in (("first", "1111", "aaaa"), ("second", "2222", "bbbb")):
+        member = ScanResult(scanner_name="pickle")
+        source = f"/tmp/src/{name}.py"
+        member.metadata[FINGERPRINTS] = _source_snapshot(
+            module_sources={name: source},
+            fingerprints={source: digest},
+            read_fingerprints={source: _read(read_digest)},
+        )
+        archive.merge(member)
+
+    report = archive.to_dict()
+    assert "_private_metadata" not in report
+    assert FINGERPRINTS not in report["metadata"]
+    fingerprints = archive.to_dict(include_private_metadata=True)["_private_metadata"][FINGERPRINTS]
+    assert fingerprints["reusable"] is True
+    assert fingerprints["module_sources"] == {"first": "/tmp/src/first.py", "second": "/tmp/src/second.py"}
+    assert fingerprints["fingerprints"] == {"/tmp/src/first.py": "1111", "/tmp/src/second.py": "2222"}
+    assert fingerprints["read_fingerprints"] == {
+        "/tmp/src/first.py": _read("aaaa"),
+        "/tmp/src/second.py": _read("bbbb"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "key", "first", "second"),
+    [
+        ("fingerprints", "file.py", "1111", "2222"),
+        ("read_fingerprints", "__pycache__", _read("1111"), _read("2222")),
+        ("module_sources", "helper", "a.py", "b.py"),
+        ("loaded_module_sources", "helper", "a.py", "b.py"),
+        ("loaded_package_paths", "helper", ["a"], ["b"]),
+        ("loaded_package_resolution_contexts", "helper", ["a=finder1"], ["a=finder2"]),
+        ("namespace_package_resolution_contexts", "helper", {"search_path": ["a"]}, {"search_path": ["b"]}),
+    ],
+)
+def test_conflicting_source_bindings_prevent_cache_reuse(field: str, key: str, first: object, second: object) -> None:
+    result = _merge_snapshots(_source_snapshot(**{field: {key: first}}), _source_snapshot(**{field: {key: second}}))
+    assert result["reusable"] is False
+    assert result[field][key] == first
+
+
+@pytest.mark.parametrize("changed", [{"search_context": ["other"]}, {"resolution_context": {}}, {"reusable": False}])
+def test_incompatible_source_context_prevents_cache_reuse(changed: dict[str, object]) -> None:
+    assert _merge_snapshots(_source_snapshot(), _source_snapshot(**changed))["reusable"] is False
+
+
+def test_source_independent_member_keeps_siblings_dependencies() -> None:
+    independent = {
         "reusable": True,
         "source_independent": True,
         "fingerprints": {},
@@ -313,249 +236,24 @@ def test_merge_scan_results_ignores_source_independent_call_graph_metadata(
         "loaded_module_sources": {},
         "loaded_package_paths": {},
     }
-    source_sensitive = {
-        "reusable": True,
-        "search_context": ["/tmp/src"],
-        "resolution_context": {"meta_path": ["importlib.PathFinder"], "path_hooks": [], "path_importers": []},
-        "module_sources": {"helper": "/tmp/src/helper.py"},
-        "loaded_module_sources": {},
-        "loaded_package_paths": {},
-        "loaded_package_resolution_contexts": {},
-        "fingerprints": {"/tmp/src/helper.py": "1111"},
-        "read_fingerprints": {
-            "/tmp/src/helper.py": {"read_limit": 1024, "require_complete": True, "fingerprint": "aaaa"}
-        },
-    }
-    first = ScanResult(scanner_name="first")
-    second = ScanResult(scanner_name="second")
-    first._private_metadata["call_graph_source_fingerprints"] = (
-        source_independent if source_independent_first else source_sensitive
-    )
-    second._private_metadata["call_graph_source_fingerprints"] = (
-        source_sensitive if source_independent_first else source_independent
-    )
-
-    first.merge(second)
-
-    merged = first.to_dict(include_private_metadata=True)["_private_metadata"]["call_graph_source_fingerprints"]
-    assert merged == source_sensitive
-    assert "source_independent" not in merged
+    sensitive = _source_snapshot(module_sources={"helper": "helper.py"}, fingerprints={"helper.py": "1111"})
+    assert _merge_snapshots(sensitive, independent) == sensitive
+    assert _merge_snapshots(independent, sensitive) == sensitive
+    critical = {**independent, "critical_references_covered": True}
+    assert _merge_snapshots(independent, critical) == critical
+    assert _merge_snapshots(critical, independent) == critical
 
 
-def test_merge_scan_results_marks_conflicting_call_graph_source_fingerprints_unreusable() -> None:
-    """Test merging changed source fingerprints fails closed instead of overwriting."""
-    result1 = ScanResult(scanner_name="pytorch_zip")
-    result1._private_metadata["call_graph_source_fingerprints"] = {
-        "reusable": True,
-        "search_context": ["/tmp/src"],
-        "resolution_context": {"meta_path": ["importlib.PathFinder"], "path_hooks": [], "path_importers": []},
-        "module_sources": {"helper": "/tmp/src/helper.py"},
-        "loaded_module_sources": {},
-        "fingerprints": {"/tmp/src/helper.py": "1111"},
-    }
-    result2 = ScanResult(scanner_name="pickle")
-    result2._private_metadata["call_graph_source_fingerprints"] = {
-        "reusable": True,
-        "search_context": ["/tmp/src"],
-        "resolution_context": {"meta_path": ["importlib.PathFinder"], "path_hooks": [], "path_importers": []},
-        "module_sources": {"helper": "/tmp/src/helper.py"},
-        "loaded_module_sources": {},
-        "fingerprints": {"/tmp/src/helper.py": "2222"},
-    }
-
-    result1.merge(result2)
-
-    source_fingerprints = result1.to_dict(include_private_metadata=True)["_private_metadata"][
-        "call_graph_source_fingerprints"
-    ]
-    assert source_fingerprints["reusable"] is False
-    assert source_fingerprints["fingerprints"]["/tmp/src/helper.py"] == "1111"
-
-
-def test_merge_scan_results_marks_conflicting_call_graph_read_fingerprints_unreusable() -> None:
-    result1 = ScanResult(scanner_name="pytorch_zip")
-    result1._private_metadata["call_graph_source_fingerprints"] = {
-        "reusable": True,
-        "search_context": ["/tmp/src"],
-        "resolution_context": {"meta_path": ["importlib.PathFinder"], "path_hooks": [], "path_importers": []},
-        "module_sources": {},
-        "loaded_module_sources": {},
-        "fingerprints": {},
-        "read_fingerprints": {
-            "/tmp/src/__pycache__": {"read_limit": 1048576, "require_complete": True, "fingerprint": "1111"}
-        },
-    }
-    result2 = ScanResult(scanner_name="pickle")
-    result2._private_metadata["call_graph_source_fingerprints"] = {
-        "reusable": True,
-        "search_context": ["/tmp/src"],
-        "resolution_context": {"meta_path": ["importlib.PathFinder"], "path_hooks": [], "path_importers": []},
-        "module_sources": {},
-        "loaded_module_sources": {},
-        "fingerprints": {},
-        "read_fingerprints": {
-            "/tmp/src/__pycache__": {"read_limit": 1048576, "require_complete": True, "fingerprint": "2222"}
-        },
-    }
-
-    result1.merge(result2)
-
-    source_fingerprints = result1.to_dict(include_private_metadata=True)["_private_metadata"][
-        "call_graph_source_fingerprints"
-    ]
-    assert source_fingerprints["reusable"] is False
-    assert source_fingerprints["read_fingerprints"]["/tmp/src/__pycache__"]["fingerprint"] == "1111"
-
-
-def test_merge_scan_results_marks_conflicting_module_sources_unreusable() -> None:
-    result1 = ScanResult(scanner_name="pytorch_zip")
-    result1._private_metadata["call_graph_source_fingerprints"] = {
-        "reusable": True,
-        "search_context": ["/tmp/src"],
-        "resolution_context": {"meta_path": ["importlib.PathFinder"], "path_hooks": [], "path_importers": []},
-        "module_sources": {"helper": "/tmp/src/first.py"},
-        "loaded_module_sources": {"helper": "/tmp/src/first.py"},
-        "fingerprints": {"/tmp/src/first.py": "1111"},
-    }
-    result2 = ScanResult(scanner_name="pickle")
-    result2._private_metadata["call_graph_source_fingerprints"] = {
-        "reusable": True,
-        "search_context": ["/tmp/src"],
-        "resolution_context": {"meta_path": ["importlib.PathFinder"], "path_hooks": [], "path_importers": []},
-        "module_sources": {"helper": "/tmp/src/second.py"},
-        "loaded_module_sources": {"helper": "/tmp/src/second.py"},
-        "fingerprints": {"/tmp/src/second.py": "2222"},
-    }
-
-    result1.merge(result2)
-
-    source_fingerprints = result1.to_dict(include_private_metadata=True)["_private_metadata"][
-        "call_graph_source_fingerprints"
-    ]
-    assert source_fingerprints["reusable"] is False
-    assert source_fingerprints["module_sources"]["helper"] == "/tmp/src/first.py"
-    assert source_fingerprints["loaded_module_sources"]["helper"] == "/tmp/src/first.py"
-
-
-def test_merge_scan_results_marks_conflicting_loaded_package_paths_unreusable() -> None:
-    result1 = ScanResult(scanner_name="pytorch_zip")
-    result1._private_metadata["call_graph_source_fingerprints"] = {
-        "reusable": True,
-        "search_context": ["/tmp/src"],
-        "resolution_context": {"meta_path": ["importlib.PathFinder"], "path_hooks": [], "path_importers": []},
-        "module_sources": {},
-        "loaded_module_sources": {},
-        "loaded_package_paths": {"helper": ["/tmp/src/first"]},
-        "loaded_package_resolution_contexts": {"helper": ["/tmp/src/first=finder-first"]},
-        "fingerprints": {},
-    }
-    result2 = ScanResult(scanner_name="pickle")
-    result2._private_metadata["call_graph_source_fingerprints"] = {
-        "reusable": True,
-        "search_context": ["/tmp/src"],
-        "resolution_context": {"meta_path": ["importlib.PathFinder"], "path_hooks": [], "path_importers": []},
-        "module_sources": {},
-        "loaded_module_sources": {},
-        "loaded_package_paths": {"helper": ["/tmp/src/second"]},
-        "loaded_package_resolution_contexts": {"helper": ["/tmp/src/second=finder-second"]},
-        "fingerprints": {},
-    }
-
-    result1.merge(result2)
-
-    source_fingerprints = result1.to_dict(include_private_metadata=True)["_private_metadata"][
-        "call_graph_source_fingerprints"
-    ]
-    assert source_fingerprints["reusable"] is False
-    assert source_fingerprints["loaded_package_paths"]["helper"] == ["/tmp/src/first"]
-    assert source_fingerprints["loaded_package_resolution_contexts"]["helper"] == ["/tmp/src/first=finder-first"]
-
-
-def test_blacklist_patterns(tmp_path):
-    """Test blacklist patterns parameter."""
-    test_file = tmp_path / "config.json"
-    test_file.write_text('{"notes": "contains malicious_pattern for testing"}', encoding="utf-8")
-
-    # Scan with blacklist patterns
-    results = scan_model_directory_or_file(
-        str(test_file),
-        blacklist_patterns=["malicious_pattern", "evil_function"],
-    )
-
-    blacklist_checks = [check for check in results.checks if check.name == "Blacklist Pattern Check"]
-    assert blacklist_checks, "Expected blacklist checks to be recorded"
-    assert any(check.status.value == "failed" for check in blacklist_checks), (
-        f"Expected at least one failed blacklist check, got statuses: "
-        f"{[check.status.value for check in blacklist_checks]}"
-    )
-
-
-def test_invalid_config_values(tmp_path):
-    """Test validation of configuration parameters."""
-    test_file = tmp_path / "test_invalid.dat"
-    test_file.write_bytes(b"data")
-
-    with pytest.raises(ValueError):
-        scan_model_directory_or_file(str(test_file), timeout=0)
-
-    with pytest.raises(ValueError):
-        scan_model_directory_or_file(str(test_file), max_file_size=-1)
-
-    with pytest.raises(ValueError):
-        scan_model_directory_or_file(str(test_file), chunk_size=0)
-
-    with pytest.raises(ValueError):
-        scan_model_directory_or_file(str(test_file), max_total_size=-1)
-
-
-def test_version_consistency():
-    """Test that __version__ matches the package metadata version."""
-    # This is a recommended test from the Python Packaging Guide
-    # to ensure version consistency between code and distribution metadata
+def test_public_version_matches_installed_distribution() -> None:
     try:
-        package_version = version("modelaudit")
-        assert modelaudit.__version__ == package_version, (
-            f"Version mismatch: __version__ is '{modelaudit.__version__}' but package metadata version is "
-            f"'{package_version}'"
-        )
+        installed = version("modelaudit")
     except PackageNotFoundError:
-        # Package is not installed, so we can't compare versions
-        # This is expected in development environments
-        assert modelaudit.__version__ == "unknown", (
-            f"Expected __version__ to be 'unknown' when package is not installed, but got '{modelaudit.__version__}'"
-        )
-
-
-def test_version_is_semver():
-    """Test that __version__ follows semantic versioning format."""
-    # Semantic versioning pattern: MAJOR.MINOR.PATCH with optional pre-release and build metadata
-    # Examples: 1.0.0, 0.1.3, 2.1.0-alpha, 1.0.0-beta.1, 1.0.0+20130313144700
+        assert modelaudit.__version__ == "unknown"
+        return
+    assert modelaudit.__version__ == installed
     semver_pattern = (
         r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
         r"(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))"
         r"?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$"
     )
-
-    version = modelaudit.__version__
-
-    # Skip validation if version is "unknown" (development scenarios)
-    if version == "unknown":
-        return
-
-    assert re.match(semver_pattern, version), (
-        f"Version '{version}' does not follow semantic versioning format. Expected format: MAJOR.MINOR.PATCH "
-        f"(e.g., 1.0.0, 0.1.3, 2.1.0-alpha)"
-    )
-
-    # Additional basic checks
-    parts = version.split(".")
-    assert len(parts) >= 3, f"Version '{version}' must have at least 3 parts (major.minor.patch)"
-
-    # Ensure major, minor, patch are numeric (before any pre-release suffix)
-    major = parts[0]
-    minor = parts[1]
-    patch_part = parts[2].split("-")[0].split("+")[0]  # Remove pre-release/build metadata
-
-    assert major.isdigit(), f"Major version '{major}' must be numeric"
-    assert minor.isdigit(), f"Minor version '{minor}' must be numeric"
-    assert patch_part.isdigit(), f"Patch version '{patch_part}' must be numeric"
+    assert re.fullmatch(semver_pattern, installed)

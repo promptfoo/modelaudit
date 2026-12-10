@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pickle
 import sys
-from collections.abc import Callable
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -12,7 +11,6 @@ import pytest
 from pickle_test_helpers import (
     _global_operand,
     _has_critical_call_graph_finding,
-    _shell_command,
     _text_operand,
     _tuple_payload_operands,
 )
@@ -27,124 +25,50 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _command_tuple(command: str) -> bytes:
-    return _tuple_payload_operands(
-        [
-            _text_operand("exec"),
-            _text_operand("/bin/sh"),
-            _text_operand("-c"),
-            _text_operand(command),
-        ]
-    )
+def _command_operands(program: Path) -> list[bytes]:
+    return [_text_operand("exec"), _text_operand(sys.executable), _text_operand(str(program))]
 
 
-def _tkinter_misc_unbind_payload(marker: Path, *, include_call: bool) -> tuple[bytes, str]:
-    marker_content = "owned-by-tkinter-misc-unbind"
-    command = _shell_command(marker, marker_content)
-    command_tuple = _command_tuple(command)
-    if not include_call:
-        return b"\x80\x04" + command_tuple + b".", marker_content
-
-    payload = b"".join(
-        [
-            b"\x80\x04",
-            _global_operand("tkinter", "Tcl"),
-            b")R\x94",
-            _global_operand("tkinter", "Misc._unbind"),
-            _tuple_payload_operands([b"h\x00", command_tuple]),
-            b"R.",
-        ]
-    )
-    return payload, marker_content
+def test_scan_bytes_allows_command_tuple_without_tcl_dispatch(tmp_path: Path) -> None:
+    args = _tuple_payload_operands(_command_operands(tmp_path / "program.py"))
+    assert scan_bytes(b"\x80\x04" + args + b".").is_clean
 
 
-def _tkinter_misc_getconfigure_payload(marker: Path, *, include_call: bool) -> tuple[bytes, str]:
-    marker_content = "owned-by-tkinter-misc-getconfigure"
-    command = _shell_command(marker, marker_content)
-    if not include_call:
-        return b"\x80\x04" + _command_tuple(command) + b".", marker_content
-
-    payload = b"".join(
-        [
-            b"\x80\x04",
-            _global_operand("tkinter", "Tcl"),
-            b")R\x94",
-            _global_operand("tkinter", "Misc._getconfigure"),
-            _tuple_payload_operands(
-                [
-                    b"h\x00",
-                    _text_operand("exec"),
-                    _text_operand("/bin/sh"),
-                    _text_operand("-c"),
-                    _text_operand(command),
-                ]
-            ),
-            b"R.",
-        ]
-    )
-    return payload, marker_content
-
-
-def test_call_graph_marks_parameter_controlled_tcl_dispatchers() -> None:
-    unbind_path = _find_sink_path("tkinter.Misc._unbind")
-    if unbind_path is not None:
-        assert unbind_path == ("tkinter.Misc._unbind", "tkinter.Misc.tk.call")
-    getconfigure_path = _find_sink_path("tkinter.Misc._getconfigure")
-    if getconfigure_path is None and find_spec("_tkinter") is None:
-        pytest.skip("tkinter runtime/source is unavailable")
-    assert getconfigure_path == (
-        "tkinter.Misc._getconfigure",
-        "tkinter.Misc.tk.call",
-    )
-    assert _find_sink_path("tkinter.Misc._getconfigure1") == (
-        "tkinter.Misc._getconfigure1",
-        "tkinter.Misc.tk.call",
-    )
-
-
-def test_call_graph_ignores_fixed_tk_widget_dispatchers() -> None:
+def test_call_graph_distinguishes_parameter_controlled_tcl_commands() -> None:
+    if find_spec("tkinter") is None:
+        pytest.skip("tkinter source is unavailable")
+    for name in ("Misc._getconfigure", "Misc._getconfigure1"):
+        entrypoint = f"tkinter.{name}"
+        assert _find_sink_path(entrypoint) == (entrypoint, "tkinter.Misc.tk.call")
     assert _find_sink_path("tkinter.Misc._configure") is None
     assert _find_sink_path("tkinter.Misc.grid_bbox") is None
     assert _find_sink_path("tkinter.Canvas.delete") is None
 
 
-@pytest.mark.skipif(find_spec("_tkinter") is None, reason="_tkinter is unavailable")
-@pytest.mark.skipif(sys.platform == "win32", reason="proof uses POSIX shell redirection")
-@pytest.mark.parametrize(
-    ("method_name", "payload_builder", "expected_result"),
-    [
-        ("Misc._unbind", _tkinter_misc_unbind_payload, None),
-        ("Misc._getconfigure", _tkinter_misc_getconfigure_payload, {}),
-    ],
-)
-def test_scan_bytes_blocks_tkinter_misc_tcl_dispatch_rce(
-    tmp_path: Path,
-    method_name: str,
-    payload_builder: Callable[..., tuple[bytes, str]],
-    expected_result: object,
-) -> None:
-    marker = tmp_path / f"tkinter_{method_name.rsplit('.', 1)[1]}_rce_marker"
-    control_payload, _ = payload_builder(marker, include_call=False)
-    payload, marker_content = payload_builder(marker, include_call=True)
+@pytest.mark.parametrize("method_name", ["_unbind", "_getconfigure", "_getconfigure1"])
+def test_scan_bytes_blocks_tkinter_misc_tcl_dispatch_rce(tmp_path: Path, method_name: str) -> None:
+    tkinter = pytest.importorskip("tkinter")
+    if method_name == "_unbind" and not hasattr(tkinter.Misc, method_name):
+        pytest.skip("this tkinter version predates Misc._unbind")
+    program = tmp_path / "program.py"
+    program.write_text(
+        "from pathlib import Path\nPath(__file__).with_suffix('.called').touch()\nprint('-name')\n",
+        encoding="utf-8",
+    )
+    marker = program.with_suffix(".called")
+    arguments = _command_operands(program)
+    if method_name == "_unbind":
+        arguments = [_tuple_payload_operands(arguments)]
+    receiver = _global_operand("tkinter", "Tcl") + b")R"
+    entrypoint = f"Misc.{method_name}"
+    payload = (
+        b"\x80\x04" + _global_operand("tkinter", entrypoint) + _tuple_payload_operands([receiver, *arguments]) + b"R."
+    )
 
-    control_report = scan_bytes(control_payload, source=f"tkinter-{method_name}-control.pkl")
-    assert control_report.verdict == SafetyVerdict.CLEAN
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert isinstance(control_result, tuple)
-    assert control_result[0] == "exec"
-    assert not marker.exists()
-
-    report = scan_bytes(payload, source=f"tkinter-{method_name}-rce.pkl")
-
-    if method_name == "Misc._unbind" and _find_sink_path("tkinter.Misc._unbind") is None:
-        return
+    report = scan_bytes(payload)
 
     assert report.verdict == SafetyVerdict.MALICIOUS
-    assert _has_critical_call_graph_finding(report, "tkinter", method_name, "tkinter.Misc.tk.call")
-
+    assert _has_critical_call_graph_finding(report, "tkinter", entrypoint, "tkinter.Misc.tk.call")
     assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result == expected_result
-    assert marker.read_text() == marker_content
+    pickle.loads(payload)
+    assert marker.exists()

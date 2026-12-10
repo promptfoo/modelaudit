@@ -1,6 +1,5 @@
 import ctypes
 import ctypes.wintypes
-import hashlib
 import logging
 import os
 import sys
@@ -12,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from modelaudit.core import determine_exit_code
+from modelaudit.core import determine_exit_code, scan_model_directory_or_file
 from modelaudit.integrations.mlflow import (
     _capture_mlflow_download_root,
     _copy_local_mlflow_artifact,
@@ -933,161 +932,63 @@ def test_scan_mlflow_model_import_error(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("quote", "control"),
-    [("", "")] + [(quote, control) for quote in ["'", '"'] for control in ["\r", "\n", "\t", "\r\n"]],
+    ("uri", "root"),
+    [
+        ("models:/TestModel/Production", "models:/TestModel/Production"),
+        ("models:/TestModel/2/path/to/model", "models:/TestModel/2"),
+        ("models:/TestModel/2/path/to/model/model.pkl", "models:/TestModel/2"),
+    ],
 )
-@_patch_mlflow_scan_and_cleanup()
-def test_scan_mlflow_model_success(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
+def test_local_scan_snapshots_only_the_selected_artifact_from_one_resolution(
     tmp_path: Path,
     local_artifact_repository: type[_LocalArtifactRepository],
-    caplog: pytest.LogCaptureFixture,
-    quote: str,
-    control: str,
+    monkeypatch: pytest.MonkeyPatch,
+    uri: str,
+    root: str,
 ) -> None:
-    """Test successful MLflow model scanning."""
-    caplog.set_level(logging.DEBUG, logger="modelaudit.integrations.mlflow")
-    source = "models:/TestModel/1"
-    if control:
-        source += f"?token={quote}synthetic-secret{control}FORGED{quote}"
-    # Mock MLflow
-    mock_mlflow = MagicMock()
-    mock_mlflow.artifacts.download_artifacts.return_value = "/tmp/test_model"
-    source_root = tmp_path / "mlflow_artifacts"
-    _write_local_artifacts(source_root, {"model.pkl": 1024})
+    source = tmp_path / "source"
+    payload = source / "path/to/model/model.pkl"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"\x80\x04N.")
+    if uri != root:
+        (source / "other.pkl").write_bytes(b"outside the selected budget")
+    repository = local_artifact_repository(source)
+    mlflow = MagicMock()
+    mlflow.artifacts.get_artifact_repository.return_value = repository
+    monkeypatch.setitem(sys.modules, "mlflow", mlflow)
+    cache = tmp_path / "cache"
 
-    # Create a temporary directory for the test
-    temp_dir = tmp_path / "modelaudit_mlflow_test"
-    temp_dir.mkdir()
-    mock_mkdtemp.return_value = str(temp_dir)
-
-    # Mock the scan results
-    expected_results = {
-        "bytes_scanned": 1024,
-        "issues": [],
-        "files_scanned": 1,
-        "assets": [],
-        "has_errors": False,
-        "scanners": ["test_scanner"],
-    }
-    mock_scan.return_value = expected_results
-
-    mock_repo = local_artifact_repository(source_root)
-    mock_mlflow.artifacts.get_artifact_repository.return_value = mock_repo
-    with patch.dict(sys.modules, {"mlflow": mock_mlflow}):
-        results = scan_mlflow_model(
-            source,
-            registry_uri="http://localhost:5000",
+    with patch("modelaudit.core.scan_model_directory_or_file", wraps=scan_model_directory_or_file) as scan:
+        result = scan_mlflow_model(
+            uri,
+            registry_uri="https://registry.example",
             timeout=300,
-            blacklist_patterns=["malicious"],
-            max_file_size=1000000,
-            max_total_size=5000000,
+            blacklist_patterns=["blocked"],
+            max_file_size=4,
+            max_total_size=8,
+            cache_dir=str(cache),
         )
 
-    # Verify MLflow interactions
-    mock_mlflow.set_registry_uri.assert_called_once_with("http://localhost:5000")
-    mock_mlflow.artifacts.get_artifact_repository.assert_called_once_with(source)
-    mock_repo.list_artifacts.assert_not_called()
-    mock_repo._download_file.assert_not_called()
-    mock_repo.download_artifacts.assert_not_called()
-    mock_mlflow.artifacts.download_artifacts.assert_not_called()
+    mlflow.set_registry_uri.assert_called_once_with("https://registry.example")
+    mlflow.artifacts.get_artifact_repository.assert_called_once_with(root)
+    repository.list_artifacts.assert_not_called()
+    repository._download_file.assert_not_called()
+    repository.download_artifacts.assert_not_called()
+    mlflow.artifacts.download_artifacts.assert_not_called()
+    assert result.files_scanned == 1
+    options = scan.call_args.kwargs
+    assert options["timeout"] == 300
+    assert options["blacklist_patterns"] == ["blocked"]
+    assert options["max_file_size"] == 4
+    assert options["max_total_size"] == 8
+    assert options["cache_enabled"] is True
+    assert options["cache_dir"] == str(cache)
 
-    # Verify scan was called with correct parameters
-    mock_scan.assert_called_once_with(
-        str(temp_dir),
-        timeout=300,
-        blacklist_patterns=["malicious"],
-        max_file_size=1000000,
-        max_total_size=5000000,
-        cache_enabled=True,
-        cache_dir=None,
-    )
-
-    # Verify cleanup
-    mock_rmtree.assert_called_once_with(str(temp_dir), ignore_errors=True)
-
-    # Verify results
-    assert results == mock_scan.return_value  # Verify the mock was called correctly
-
-    messages = [record.message for record in caplog.records if record.message.startswith("Downloading MLflow model ")]
-    assert len(messages) == 1 and len(messages[0].splitlines()) == 1
-    if control:
-        assert control + "FORGED" not in messages[0]
-        assert "synthetic-secret" in messages[0]
-    assert (temp_dir / "model.pkl").read_bytes() == b"x" * 1024
-
-
-@_patch_mlflow_scan_and_cleanup()
-def test_scan_mlflow_model_splits_subpath_and_downloads_from_resolved_repo(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
-    tmp_path: Path,
-    local_artifact_repository: type[_LocalArtifactRepository],
-) -> None:
-    """Finite-budget MLflow scans should snapshot and copy the same resolved subpath."""
-    mock_mlflow = MagicMock()
-    source_root = tmp_path / "mlflow_artifacts"
-    _write_local_artifacts(source_root, {"path/to/model/model.pkl": 1024})
-    mock_scan.return_value = {"bytes_scanned": 1024, "issues": []}
-    download_dir = tmp_path / "modelaudit_mlflow_test"
-    download_dir.mkdir()
-    mock_mkdtemp.return_value = str(download_dir)
-
-    mock_repo = local_artifact_repository(source_root)
-    mock_mlflow.artifacts.get_artifact_repository.return_value = mock_repo
-    with patch.dict(sys.modules, {"mlflow": mock_mlflow}):
-        scan_mlflow_model("models:/TestModel/2/path/to/model", max_file_size=2048)
-
-    mock_mlflow.artifacts.get_artifact_repository.assert_called_once_with("models:/TestModel/2")
-    mock_repo.list_artifacts.assert_not_called()
-    mock_repo._download_file.assert_not_called()
-    mock_repo.download_artifacts.assert_not_called()
-    mock_mlflow.artifacts.download_artifacts.assert_not_called()
-    mock_scan.assert_called_once()
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    assert (download_dir / "path/to/model/model.pkl").read_bytes() == b"x" * 1024
-
-
-@_patch_mlflow_scan_and_cleanup()
-def test_scan_mlflow_model_accepts_single_file_artifact_with_size_metadata(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
-    tmp_path: Path,
-    local_artifact_repository: type[_LocalArtifactRepository],
-) -> None:
-    """Finite-budget MLflow scans should accept exact file artifact URIs without SDK listing metadata."""
-    download_dir = tmp_path / "modelaudit_mlflow_test"
-    download_dir.mkdir()
-    mock_mlflow = MagicMock()
-    source_root = tmp_path / "mlflow_artifacts"
-    _write_local_artifacts(source_root, {"model.pkl": 1024})
-    mock_scan.return_value = {"bytes_scanned": 1024, "issues": []}
-    mock_mkdtemp.return_value = str(download_dir)
-
-    mock_repo = local_artifact_repository(source_root)
-    mock_mlflow.artifacts.get_artifact_repository.return_value = mock_repo
-    with patch.dict(sys.modules, {"mlflow": mock_mlflow}):
-        scan_mlflow_model("models:/TestModel/2/model.pkl", max_file_size=2048)
-
-    mock_repo.list_artifacts.assert_not_called()
-    mock_repo._download_file.assert_not_called()
-    mock_repo.download_artifacts.assert_not_called()
-    mock_mlflow.artifacts.download_artifacts.assert_not_called()
-    mock_scan.assert_called_once_with(
-        str(download_dir),
-        timeout=3600,
-        blacklist_patterns=None,
-        max_file_size=2048,
-        max_total_size=0,
-        cache_enabled=True,
-        cache_dir=None,
-    )
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    assert (download_dir / "model.pkl").read_bytes() == b"x" * 1024
+    assert result.content_hash == "f8cf8e63862d53f82e786158bdfdb8d3a9c3f11a2ac20f7f7074d5a34935b702"
+    (staged,) = result.file_metadata
+    assert Path(staged).relative_to((cache / "mlflow").resolve()).parts[1:] == ("path", "to", "model", "model.pkl")
+    assert not list((cache / "mlflow").iterdir())
+    assert payload.read_bytes() == b"\x80\x04N."
 
 
 @pytest.mark.parametrize("artifact_path", ["model.pkl", "nested/model.pkl"])
@@ -1103,74 +1004,14 @@ def test_delegated_mlflow_single_file_listing_uses_parent_metadata(artifact_path
     assert [call.args for call in repository.list_artifacts.call_args_list] == [(artifact_path,), (parent_path,)]
 
 
-@_patch_mlflow_scan_and_cleanup()
-def test_scan_mlflow_model_downloads_mutable_ref_from_preflight_repo(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
-    tmp_path: Path,
-    local_artifact_repository: type[_LocalArtifactRepository],
+def test_empty_local_directory_fits_a_finite_download_budget(
+    tmp_path: Path, local_artifact_repository: type[_LocalArtifactRepository]
 ) -> None:
-    """Mutable refs should not be resolved again after the finite-budget preflight."""
-    mock_mlflow = MagicMock()
-    source_root = tmp_path / "mlflow_artifacts"
-    _write_local_artifacts(source_root, {"model.pkl": 1024})
-    mock_scan.return_value = {"bytes_scanned": 1024, "issues": []}
-    download_dir = tmp_path / "modelaudit_mlflow_test"
-    download_dir.mkdir()
-    mock_mkdtemp.return_value = str(download_dir)
-
-    mock_repo = local_artifact_repository(source_root)
-    mock_mlflow.artifacts.get_artifact_repository.return_value = mock_repo
-    with patch.dict(sys.modules, {"mlflow": mock_mlflow}):
-        scan_mlflow_model("models:/TestModel/Production", max_total_size=2048)
-
-    mock_mlflow.artifacts.get_artifact_repository.assert_called_once_with("models:/TestModel/Production")
-    mock_repo.list_artifacts.assert_not_called()
-    mock_repo._download_file.assert_not_called()
-    mock_repo.download_artifacts.assert_not_called()
-    mock_mlflow.artifacts.download_artifacts.assert_not_called()
-    mock_scan.assert_called_once()
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    assert (download_dir / "model.pkl").read_bytes() == b"x" * 1024
-
-
-@_patch_mlflow_scan_and_cleanup()
-def test_scan_mlflow_model_accepts_empty_local_artifact_directory(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
-    tmp_path: Path,
-    local_artifact_repository: type[_LocalArtifactRepository],
-) -> None:
-    """An empty local artifact is known to be within every finite byte budget."""
-    mock_mlflow = MagicMock()
-    source_root = tmp_path / "mlflow_artifacts"
-    source_root.mkdir()
-    download_dir = tmp_path / "modelaudit_mlflow_empty"
-    download_dir.mkdir()
-    mock_mkdtemp.return_value = str(download_dir)
-    mock_scan.return_value = {"bytes_scanned": 0, "issues": []}
-
-    mock_repo = local_artifact_repository(source_root)
-    mock_mlflow.artifacts.get_artifact_repository.return_value = mock_repo
-    result = _scan_with_mock_mlflow(mock_mlflow, max_file_size=10)
-
-    assert result == mock_scan.return_value
-    mock_scan.assert_called_once_with(
-        str(download_dir),
-        timeout=3600,
-        blacklist_patterns=None,
-        max_file_size=10,
-        max_total_size=0,
-        cache_enabled=True,
-        cache_dir=None,
-    )
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    mock_repo.list_artifacts.assert_not_called()
-    assert list(download_dir.iterdir()) == []
-    mock_repo._download_file.assert_not_called()
-    mock_repo.download_artifacts.assert_not_called()
+    mlflow = MagicMock()
+    mlflow.artifacts.get_artifact_repository.return_value = local_artifact_repository(tmp_path)
+    result = _scan_with_mock_mlflow(mlflow, max_file_size=1)
+    assert result.files_scanned == 0
+    assert not result.has_errors
 
 
 @_patch_mlflow_scan()
@@ -2525,85 +2366,28 @@ def test_scan_mlflow_model_bounds_generator_listing_before_download(
     assert not download_dir.exists()
 
 
-@_patch_mlflow_scan_and_cleanup()
-def test_scan_mlflow_model_uses_cache_dir_for_downloads(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Test MLflow model downloads use a dedicated subdirectory under cache_dir."""
-    mock_mlflow = MagicMock()
-    monkeypatch.setenv("MODELAUDIT_MLFLOW_ALLOWED_ARTIFACT_URIS", "s3://trusted-bucket/models")
-    cache_dir = tmp_path / "cache"
-    cache_key = hashlib.sha256(b"models:/TestModel/1").hexdigest()[:16]
-    expected_download_root = cache_dir / "mlflow"
-    expected_download_dir = expected_download_root / f"{cache_key}-run"
-    expected_download_dir.mkdir(parents=True)
-    mock_mkdtemp.return_value = str(expected_download_dir)
-    artifact_repository = MagicMock()
-    artifact_repository.artifact_uri = "s3://trusted-bucket/models/TestModel"
-    artifact_repository.download_artifacts.return_value = str(expected_download_dir)
-    mock_mlflow.artifacts.get_artifact_repository.return_value = artifact_repository
-    mock_scan.return_value = {"bytes_scanned": 256, "issues": []}
+def test_single_file_return_scans_its_staged_siblings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mlflow = MagicMock()
+    repository = _configure_trusted_remote_repository(mlflow, monkeypatch)
+    previous = tmp_path / "mlflow" / "previous-run"
+    previous.mkdir(parents=True)
 
-    with patch.dict(sys.modules, {"mlflow": mock_mlflow}):
-        scan_mlflow_model("models:/TestModel/1", cache_enabled=True, cache_dir=str(cache_dir))
+    def download(*, artifact_path: str, dst_path: str) -> str:
+        assert artifact_path == ""
+        staging = Path(dst_path)
+        assert staging.parent == tmp_path / "mlflow"
+        path = staging / "model.pkl"
+        path.write_bytes(b"\x80\x04N.")
+        (staging / "other.pkl").write_bytes(b"\x80\x04K\x01.")
+        return str(path)
 
-    mock_mkdtemp.assert_called_once_with(prefix=f"{cache_key}-", dir=str(expected_download_root))
-    artifact_repository.download_artifacts.assert_called_once_with(
-        artifact_path="",
-        dst_path=str(expected_download_dir),
-    )
-    mock_mlflow.artifacts.download_artifacts.assert_not_called()
-    mock_scan.assert_called_once_with(
-        str(expected_download_dir),
-        timeout=3600,
-        blacklist_patterns=None,
-        max_file_size=0,
-        max_total_size=0,
-        cache_enabled=True,
-        cache_dir=str(cache_dir),
-    )
-    mock_rmtree.assert_called_once_with(str(expected_download_dir), ignore_errors=True)
+    repository.download_artifacts = download
+    result = _scan_with_mock_mlflow(mlflow, cache_dir=str(tmp_path))
 
-
-@_patch_mlflow_scan_and_cleanup()
-def test_scan_mlflow_model_file_path(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Test MLflow model scanning when download returns a file path."""
-    # Mock MLflow
-    mock_mlflow = MagicMock()
-    monkeypatch.setenv("MODELAUDIT_MLFLOW_ALLOWED_ARTIFACT_URIS", "s3://trusted-bucket/models")
-
-    # Create a temporary file path (simulating MLflow returning a file)
-    temp_dir = tmp_path / "modelaudit_mlflow_test"
-    temp_dir.mkdir()
-    temp_file = temp_dir / "model.pkl"
-    temp_file.write_bytes(b"model")
-    artifact_repository = MagicMock()
-    artifact_repository.artifact_uri = "s3://trusted-bucket/models/TestModel"
-    artifact_repository.download_artifacts.return_value = str(temp_file)
-    mock_mlflow.artifacts.get_artifact_repository.return_value = artifact_repository
-    mock_mkdtemp.return_value = str(temp_dir)
-
-    with (
-        patch.dict(sys.modules, {"mlflow": mock_mlflow}),
-    ):
-        mock_scan.return_value = {"bytes_scanned": 512, "issues": []}
-
-        scan_mlflow_model("models:/TestModel/1")
-
-        # Verify scan was called with the directory path, not the file path
-        mock_scan.assert_called_once()
-        args, _kwargs = mock_scan.call_args
-        assert args[0] == str(temp_dir.resolve())  # Should be directory, not file
+    mlflow.set_registry_uri.assert_not_called()
+    mlflow.artifacts.download_artifacts.assert_not_called()
+    assert {Path(name).name for name in result.file_metadata} == {"model.pkl", "other.pkl"}
+    assert list((tmp_path / "mlflow").iterdir()) == [previous]
 
 
 @_patch_mlflow_scan_and_cleanup()
@@ -3046,90 +2830,33 @@ def test_scan_mlflow_model_bounds_staging_tree_validation(
     assert result.checks[0].details["max_artifact_entries"] == 1
 
 
-@patch("modelaudit.integrations.mlflow.shutil.rmtree")
-@patch("modelaudit.integrations.mlflow.tempfile.mkdtemp")
-def test_scan_mlflow_model_download_error(
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_failed_remote_transfer_cleans_staging_and_keeps_source_in_one_log_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Test error handling when MLflow download fails."""
-    # Mock MLflow with download error
-    mock_mlflow = MagicMock()
-    monkeypatch.setenv("MODELAUDIT_MLFLOW_ALLOWED_ARTIFACT_URIS", "s3://trusted-bucket/models")
-    artifact_repository = MagicMock()
-    artifact_repository.artifact_uri = "s3://trusted-bucket/models/TestModel"
-    artifact_repository.download_artifacts.side_effect = Exception("Download failed")
-    mock_mlflow.artifacts.get_artifact_repository.return_value = artifact_repository
+    mlflow = _new_trusted_remote_mlflow(monkeypatch)
+    monkeypatch.setitem(sys.modules, "mlflow", mlflow)
+    controls = "\rcr\nlf\tTAB\r\nFORGED"
+    source = f"models:/TestModel/1?token='first-secret{controls}'&access_token=\"second-secret{controls}\""
 
-    temp_dir = tmp_path / "modelaudit_mlflow_test"
-    temp_dir.mkdir()
-    mock_mkdtemp.return_value = str(temp_dir)
+    def interrupted(*, artifact_path: str, dst_path: str) -> None:
+        (Path(dst_path) / "partial.pkl").write_bytes(b"partial")
+        raise RuntimeError("transfer interrupted")
 
-    with (
-        patch.dict(sys.modules, {"mlflow": mock_mlflow}),
-        pytest.raises(Exception, match="Download failed"),
-    ):
-        scan_mlflow_model("models:/TestModel/1")
-
-    # Verify cleanup still happens
-    mock_rmtree.assert_called_once_with(str(temp_dir), ignore_errors=True)
-
-
-@patch("modelaudit.integrations.mlflow.shutil.rmtree")
-@patch("modelaudit.integrations.mlflow.tempfile.mkdtemp")
-def test_scan_mlflow_model_debug_log_preserves_source_uri(
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
-    caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    model_uri = "models:/PrivateModel/access_token=DEBUGSECRET123"
-    monkeypatch.setenv("MODELAUDIT_MLFLOW_ALLOWED_ARTIFACT_URIS", "s3://trusted-bucket/models")
-    mock_mlflow = MagicMock()
-    artifact_repository = MagicMock()
-    artifact_repository.artifact_uri = "s3://trusted-bucket/models/PrivateModel"
-    artifact_repository.download_artifacts.side_effect = RuntimeError("Download failed")
-    mock_mlflow.artifacts.get_artifact_repository.return_value = artifact_repository
-    temp_dir = tmp_path / "modelaudit_mlflow_test"
-    temp_dir.mkdir()
-    mock_mkdtemp.return_value = str(temp_dir)
-
+    mlflow.artifacts.download_artifacts.side_effect = interrupted
     with (
         caplog.at_level(logging.DEBUG, logger="modelaudit.integrations.mlflow"),
-        patch.dict(sys.modules, {"mlflow": mock_mlflow}),
-        pytest.raises(RuntimeError, match="Download failed"),
+        pytest.raises(RuntimeError, match="transfer interrupted"),
     ):
-        scan_mlflow_model(model_uri)
+        scan_mlflow_model(source, cache_dir=str(tmp_path))
 
-    assert model_uri in caplog.text
-    assert "DEBUGSECRET123" in caplog.text
-    mock_rmtree.assert_called_once_with(str(temp_dir), ignore_errors=True)
-
-
-def test_scan_mlflow_model_no_registry_uri(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test MLflow model scanning without registry URI."""
-    mock_mlflow = MagicMock()
-    monkeypatch.setenv("MODELAUDIT_MLFLOW_ALLOWED_ARTIFACT_URIS", "s3://trusted-bucket/models")
-    download_dir = tmp_path / "test"
-    download_dir.mkdir()
-    artifact_repository = MagicMock()
-    artifact_repository.artifact_uri = "s3://trusted-bucket/models/TestModel"
-    artifact_repository.download_artifacts.return_value = str(download_dir)
-    mock_mlflow.artifacts.get_artifact_repository.return_value = artifact_repository
-
-    with (
-        patch.dict(sys.modules, {"mlflow": mock_mlflow}),
-        patch("modelaudit.integrations.mlflow.tempfile.mkdtemp", return_value=str(download_dir)),
-        patch("modelaudit.core.scan_model_directory_or_file", return_value={}),
-        patch("modelaudit.integrations.mlflow.shutil.rmtree"),
-    ):
-        scan_mlflow_model("models:/TestModel/1")
-
-        # Verify set_registry_uri was not called
-        mock_mlflow.set_registry_uri.assert_not_called()
+    mlflow.artifacts.get_artifact_repository.assert_called_once_with(source)
+    assert not list((tmp_path / "mlflow").iterdir())
+    messages = [record.message for record in caplog.records if record.name == "modelaudit.integrations.mlflow"]
+    assert any(
+        "models:/TestModel/1" in message and "first-secret" in message and "second-secret" in message
+        for message in messages
+    )
+    assert all(not any(char in message for char in "\r\n\t") for message in messages)
 
 
 def _parse_runs_fixture_uri(uri: str) -> tuple[str, str | None]:

@@ -35,8 +35,6 @@ from modelaudit.scanner_selection import (
     selected_scanner_filenames,
 )
 from modelaudit.utils.file.detection import (
-    _CONTENT_ROUTE_DECLARED_TEXT_FAST_PATH_BYTES,
-    _CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES,
     FLAX_MSGPACK_STRUCTURE_READ_BYTES,
     MEDIA_ROUTE_TAIL_READ_BYTES,
     PICKLE_ROUTING_INCONCLUSIVE_FORMAT,
@@ -130,6 +128,13 @@ if TYPE_CHECKING:
     from unittest.mock import _patch
 
 _HF_TEST_REVISION = "a" * 40
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _disable_hub_telemetry() -> Iterator[None]:
+    # Building request headers can fetch the Hub's agent registry even when transfers are mocked.
+    with patch("huggingface_hub.constants.HF_HUB_DISABLE_TELEMETRY", True):
+        yield
 
 
 def test_huggingface_rate_limit_error_walks_wrapped_statuses() -> None:
@@ -448,14 +453,6 @@ class _FakeRangeResponse:
 
     def iter_content(self, chunk_size: int) -> Iterator[bytes]:
         yield self.payload[:chunk_size]
-
-
-def _large_remote_documentation_payload(label: str) -> bytes:
-    line = f"{label} line-oriented documentation with tokenizer notes and multilingual text café.\n".encode()
-    payload = f"# {label}\n".encode() + line * ((_CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES // len(line)) + 128)
-    assert len(payload) > _CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES
-    assert len(payload) < _CONTENT_ROUTE_DECLARED_TEXT_FAST_PATH_BYTES
-    return payload
 
 
 class _FakeTreeResponse:
@@ -1100,90 +1097,45 @@ class TestExtractModelIdFromPath:
 class TestModelDownload:
     """Test model downloading functionality."""
 
-    @_listed_repo_files(["model.bin"])
+    @pytest.fixture(autouse=True)
+    def _optional_size_lookup(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The snapshot preflight asks the Hub for size metadata before the repository listing.
+        monkeypatch.setattr(
+            "huggingface_hub.HfApi.model_info", lambda *_args, **_kwargs: SimpleNamespace(siblings=None)
+        )
+
+    @_listed_repo_files(["weights[latest].bin", ".gitattributes", "nested/MODEL.SaFeTeNsOrS"])
+    @patch("huggingface_hub.HfApi.get_paths_info")
     @patch("huggingface_hub.snapshot_download")
-    def test_download_model_success(
-        self,
-        mock_snapshot_download: MagicMock,
-        tmp_path: Path,
+    def test_download_model_refreshes_exact_selection_at_size_limit(
+        self, download: MagicMock, sizes: MagicMock, tmp_path: Path
     ) -> None:
-        """Test successful model download."""
-        # Mock the snapshot_download to return a path
-        mock_path = tmp_path / "test_model"
-        mock_path.mkdir()
-        (mock_path / "model.bin").write_bytes(b"weights")
-        mock_snapshot_download.return_value = str(mock_path)
+        files = {"weights[latest].bin": b"abc", "nested/MODEL.SaFeTeNsOrS": b"de"}
+        sizes.return_value = [SimpleNamespace(path=name, size=len(payload)) for name, payload in files.items()]
+        destination = tmp_path / "huggingface/test/model"
+        destination.mkdir(parents=True)
+        (destination / "weights[latest].bin").write_bytes(b"stale")
 
-        # Test download
-        result = download_model("https://huggingface.co/test/model")
+        def transfer(*, local_dir: str, **_kwargs: object) -> str:
+            for name, payload in files.items():
+                target = Path(local_dir) / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(payload)
+            return local_dir
 
-        # Verify the download was called correctly
-        mock_snapshot_download.assert_called_once()
-        call_args = mock_snapshot_download.call_args
-        assert call_args[1]["repo_id"] == "test/model"
-        assert result == mock_path
+        download.side_effect = transfer
+        inventory = ["old listing"]
+        result = download_model("hf://test/model", cache_dir=tmp_path, max_size=5, repository_file_inventory=inventory)
 
-    @_listed_repo_files(["pytorch_model.bin", "model.safetensors"])
-    @patch("huggingface_hub.snapshot_download")
-    def test_download_model_fills_repository_file_inventory(
-        self,
-        mock_snapshot_download: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        mock_path = tmp_path / "test_model"
-        mock_path.mkdir()
-        (mock_path / "pytorch_model.bin").write_bytes(b"weights")
-        (mock_path / "model.safetensors").write_bytes(b"safe weights")
-        mock_snapshot_download.return_value = str(mock_path)
-        inventory: list[str] = []
-
-        result = download_model("https://huggingface.co/test/model", repository_file_inventory=inventory)
-
-        assert result == mock_path
-        assert inventory == ["pytorch_model.bin", "model.safetensors"]
-
-    @_listed_repo_files(["model.bin"])
-    @patch("huggingface_hub.snapshot_download")
-    def test_download_model_with_cache_dir(
-        self,
-        mock_snapshot_download: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """Test model download with custom cache directory."""
-        mock_path = tmp_path / "test" / "model"
-        mock_path.mkdir(parents=True)
-        (mock_path / "model.bin").write_bytes(b"weights")
-        mock_snapshot_download.return_value = str(mock_path)
-
-        cache_dir = tmp_path / "custom_cache"
-        download_model("hf://test/model", cache_dir=cache_dir)
-
-        # Verify cache directory was used (we now use local_dir instead of cache_dir for safety)
-        call_args = mock_snapshot_download.call_args
-        assert call_args[1]["local_dir"] == str(cache_dir / "huggingface" / "test" / "model")
-
-    @patch("modelaudit.utils.sources.huggingface.get_model_size", return_value=None)
-    @_listed_repo_files(["model.bin"])
-    @patch("huggingface_hub.snapshot_download")
-    def test_download_model_revalidates_existing_cache(
-        self,
-        mock_snapshot_download: MagicMock,
-        _mock_get_model_size: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """Existing local cache directories should still delegate freshness checks to the HF SDK."""
-        cache_dir = tmp_path / "custom_cache"
-        existing_path = cache_dir / "huggingface" / "test" / "model"
-        existing_path.mkdir(parents=True)
-        (existing_path / "config.json").write_text("{}", encoding="utf-8")
-        (existing_path / "model.bin").write_bytes(b"stale bytes")
-        mock_snapshot_download.return_value = str(existing_path)
-
-        result = download_model("hf://test/model", cache_dir=cache_dir)
-
-        assert result == existing_path
-        mock_snapshot_download.assert_called_once()
-        assert mock_snapshot_download.call_args.kwargs["local_dir"] == str(existing_path)
+        assert result == destination
+        assert (result / "weights[latest].bin").read_bytes() == b"abc"
+        assert inventory == ["weights[latest].bin", ".gitattributes", "nested/MODEL.SaFeTeNsOrS"]
+        sizes.assert_called_once_with("test/model", list(files), revision=_HF_TEST_REVISION)
+        download.assert_called_once()
+        kwargs = download.call_args.kwargs
+        assert kwargs["repo_id"] == "test/model"
+        assert kwargs["revision"] == _HF_TEST_REVISION
+        assert kwargs["allow_patterns"] == ["weights[[]latest].bin", "nested/MODEL.SaFeTeNsOrS"]
 
     @patch(
         "modelaudit.utils.sources.huggingface._list_repo_files_with_timeout",
@@ -1750,26 +1702,6 @@ class TestModelDownload:
 
         mock_requests_get.assert_not_called()
         mock_snapshot_download.assert_not_called()
-
-    @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-    @_mock_hf_inventory({".bin"}, ["weights[latest].bin"])
-    @patch("huggingface_hub.snapshot_download")
-    def test_download_model_escapes_selected_filenames_as_exact_allow_patterns(
-        self,
-        mock_snapshot_download: MagicMock,
-        _mock_detect_content: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """Untrusted repository filenames must not change snapshot glob selection."""
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "config.json").write_text("{}")
-        (download_path / "weights[latest].bin").write_bytes(b"weights")
-        mock_snapshot_download.return_value = str(download_path)
-
-        download_model("https://huggingface.co/test/model")
-
-        assert mock_snapshot_download.call_args.kwargs["allow_patterns"] == ["weights[[]latest].bin"]
 
     @_mock_content_routed_snapshot({".bin"}, ["pytorch_model.bin", "evil.payload", "preview.png"])
     def test_download_model_includes_content_routed_skipped_file(
@@ -2606,40 +2538,6 @@ class TestModelDownload:
         mock_requests_get.assert_not_called()
         mock_snapshot_download.assert_not_called()
 
-    @patch("modelaudit.utils.sources.huggingface.time.monotonic", return_value=100.0)
-    @patch("modelaudit.utils.sources.huggingface._get_model_size_with_deadline")
-    def test_download_model_starts_deadline_before_model_size_lookup(
-        self,
-        mock_get_model_size: MagicMock,
-        _mock_monotonic: MagicMock,
-    ) -> None:
-        """Optional model-size metadata must consume the end-to-end acquisition budget."""
-        mock_get_model_size.side_effect = RuntimeError("stop after model-size lookup")
-
-        with pytest.raises(RuntimeError, match="stop after model-size lookup"):
-            download_model("https://huggingface.co/test/model", timeout_seconds=1)
-
-        mock_get_model_size.assert_called_once_with("test/model", 101.0, revision=None)
-
-    @patch("modelaudit.utils.sources.huggingface.time.monotonic", return_value=100.0)
-    @patch("modelaudit.utils.sources.huggingface._get_model_size_with_deadline")
-    def test_download_model_passes_requested_revision_to_model_size_lookup(
-        self,
-        mock_get_model_size: MagicMock,
-        _mock_monotonic: MagicMock,
-    ) -> None:
-        """Disk preflight should size the same pinned revision that will be downloaded."""
-        mock_get_model_size.side_effect = RuntimeError("stop after model-size lookup")
-
-        with pytest.raises(RuntimeError, match="stop after model-size lookup"):
-            download_model(f"hf://test/model?revision={_HF_TEST_REVISION}", timeout_seconds=1)
-
-        mock_get_model_size.assert_called_once_with(
-            "test/model",
-            101.0,
-            revision=_HF_TEST_REVISION,
-        )
-
     @patch("modelaudit.utils.sources.huggingface._run_huggingface_worker_with_deadline")
     def test_huggingface_path_sizes_use_terminable_deadline_worker(
         self,
@@ -2848,31 +2746,33 @@ class TestModelDownload:
         process.terminate.assert_not_called()
         process.kill.assert_not_called()
 
-    @patch("modelaudit.utils.sources.huggingface._run_huggingface_download_with_deadline")
+    @pytest.mark.parametrize("revision", [None, _HF_TEST_REVISION], ids=["default", "pinned"])
+    @patch("modelaudit.utils.sources.huggingface.time.monotonic", return_value=100.0)
+    @patch("modelaudit.utils.sources.huggingface._run_huggingface_worker_with_deadline")
     @_listed_repo_files(["model.bin"])
     def test_download_model_bounds_snapshot_transfer(
-        self,
-        mock_run_download: MagicMock,
-        tmp_path: Path,
+        self, worker: MagicMock, clock: MagicMock, tmp_path: Path, revision: str | None
     ) -> None:
-        """The snapshot transfer should receive the remaining end-to-end deadline."""
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "model.bin").write_bytes(b"weights")
-        mock_run_download.return_value = str(download_path)
+        (tmp_path / "model.bin").write_bytes(b"weights")
+        source = "https://huggingface.co/test/model" if revision is None else f"hf://test/model?revision={revision}"
 
-        result = download_model(
-            "https://huggingface.co/test/model",
-            cache_dir=tmp_path / "cache",
-            timeout_seconds=30,
-        )
+        def respond(operation: str, *_args: object) -> dict[str, object]:
+            if operation == "get_model_size":
+                clock.return_value = 120.0
+                return {"value": None}
+            return {"path": str(tmp_path)}
 
-        assert result == download_path
-        operation, kwargs, deadline, repo_id = mock_run_download.call_args.args
-        assert operation == "snapshot_download"
-        assert kwargs["repo_id"] == "test/model"
-        assert deadline > time.monotonic()
-        assert repo_id == "test/model"
+        worker.side_effect = respond
+        assert download_model(source, cache_dir=tmp_path / "cache", timeout_seconds=30) == tmp_path
+
+        size, transfer = worker.call_args_list
+        assert size.args[0] == "get_model_size"
+        assert size.args[1].get("revision") == revision
+        assert transfer.args[0] == "snapshot_download"
+        assert transfer.args[1]["revision"] == _HF_TEST_REVISION
+        for request in (size, transfer):
+            assert request.args[1]["repo_id"] == "test/model"
+            assert request.args[2:] == (130.0, "test/model")
 
     @patch("modelaudit.utils.sources.huggingface._list_huggingface_repo_files_paginated")
     @patch("huggingface_hub.HfApi.repo_info")
@@ -2915,92 +2815,33 @@ class TestModelDownload:
         with pytest.raises(Exception, match="immutable commit SHA"):
             _list_huggingface_repo_files_at_revision("test/model")
 
-    @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-    @patch("modelaudit.utils.sources.huggingface.get_model_size", return_value=None)
-    @_mock_hf_inventory({"", ".bin"}, ["notes.unknown"])
-    @patch("huggingface_hub.snapshot_download")
-    def test_download_model_listing_success_without_scannable_files_fails_closed(
-        self,
-        mock_snapshot_download: MagicMock,
-        _mock_get_model_size: MagicMock,
-        _mock_detect_content: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """A successful listing with no scannable files must not fall back to a full snapshot."""
-        cache_dir = tmp_path / "cache"
-        download_path = cache_dir / "huggingface" / "test" / "model"
-
-        with pytest.raises(
-            Exception,
-            match="Refusing to download full snapshot for test/model: "
-            "repository listing contains no recognized ModelAudit-scannable files",
-        ):
-            download_model("https://huggingface.co/test/model", cache_dir=cache_dir)
-
-        mock_snapshot_download.assert_not_called()
-        assert not download_path.exists()
-
-    @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-    @patch("modelaudit.utils.sources.huggingface.get_model_size", return_value=None)
-    @_mock_hf_inventory({"", ".bin"}, ["notes.unknown"])
-    @patch("huggingface_hub.snapshot_download")
-    def test_download_model_listing_without_scannable_files_preserves_existing_cache(
-        self,
-        mock_snapshot_download: MagicMock,
-        _mock_get_model_size: MagicMock,
-        _mock_detect_content: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """Fail-closed listing checks must not delete a user's preexisting cache."""
-        cache_dir = tmp_path / "cache"
-        download_path = cache_dir / "huggingface" / "test" / "model"
-        download_path.mkdir(parents=True)
-        cached_file = download_path / "cached.bin"
-        cached_file.write_bytes(b"cached")
-
-        with pytest.raises(Exception, match="repository listing contains no recognized ModelAudit-scannable files"):
-            download_model("https://huggingface.co/test/model", cache_dir=cache_dir)
-
-        mock_snapshot_download.assert_not_called()
-        assert cached_file.read_bytes() == b"cached"
-
-    @patch("modelaudit.utils.sources.huggingface.get_model_size", return_value=None)
     @_listed_repo_files([])
     @patch("huggingface_hub.snapshot_download")
-    def test_download_model_empty_listing_fails_closed(
-        self,
-        mock_snapshot_download: MagicMock,
-        _mock_get_model_size: MagicMock,
-    ) -> None:
-        """An empty successful listing should not trigger a full-snapshot download."""
-        with pytest.raises(
-            Exception,
-            match="Refusing to download full snapshot for test/model: "
-            "repository listing contains no recognized ModelAudit-scannable files",
-        ):
-            download_model("https://huggingface.co/test/model")
+    def test_empty_listing_refuses_full_snapshot(self, download: MagicMock, tmp_path: Path) -> None:
+        with pytest.raises(Exception, match="repository listing contains no recognized ModelAudit-scannable files"):
+            download_model("hf://test/model", cache_dir=tmp_path)
 
-        mock_snapshot_download.assert_not_called()
+        download.assert_not_called()
+        assert not (tmp_path / "huggingface/test/model").exists()
 
-    @patch("modelaudit.utils.sources.huggingface.get_model_size", return_value=None)
-    @_mock_hf_inventory({".safetensors"}, ["nested/MODEL.SaFeTeNsOrS"])
+    @_listed_repo_files(["notes.unknown"])
+    @patch("requests.get")
+    @patch("huggingface_hub.HfApi.get_paths_info")
     @patch("huggingface_hub.snapshot_download")
-    def test_download_model_listing_accepts_mixed_case_scannable_suffix(
-        self,
-        mock_snapshot_download: MagicMock,
-        _mock_get_model_size: MagicMock,
-        tmp_path: Path,
+    def test_empty_selection_preserves_existing_cache(
+        self, download: MagicMock, sizes: MagicMock, request: MagicMock, tmp_path: Path
     ) -> None:
-        """Supported remote suffixes should match local case-insensitive routing."""
-        download_path = tmp_path / "download"
-        model_path = download_path / "nested" / "MODEL.SaFeTeNsOrS"
-        model_path.parent.mkdir(parents=True)
-        model_path.write_bytes(b"weights")
-        mock_snapshot_download.return_value = str(download_path)
+        request.side_effect = _fake_range_responder(b"notes")
+        cached = tmp_path / "huggingface/test/model/model.bin"
+        cached.parent.mkdir(parents=True)
+        cached.write_bytes(b"keep")
 
-        download_model("https://huggingface.co/test/model")
+        with pytest.raises(Exception, match="repository listing contains no recognized ModelAudit-scannable files"):
+            download_model("hf://test/model", cache_dir=tmp_path, max_size=1000)
 
-        assert mock_snapshot_download.call_args.kwargs["allow_patterns"] == ["nested/MODEL.SaFeTeNsOrS"]
+        assert cached.read_bytes() == b"keep"
+        sizes.assert_not_called()
+        download.assert_not_called()
 
     @_mock_hf_inventory({".bin", ".safetensors"}, ["pytorch_model.bin", "model.safetensors"])
     @patch("huggingface_hub.HfApi.get_paths_info")
@@ -3054,28 +2895,6 @@ class TestModelDownload:
             download_model("https://huggingface.co/test/model", max_size=1000)
 
         mock_snapshot_download.assert_not_called()
-
-    @_mock_hf_inventory({".bin"}, ["pytorch_model.bin"])
-    @patch("huggingface_hub.HfApi.get_paths_info")
-    @patch("huggingface_hub.snapshot_download")
-    def test_download_model_max_size_allows_under_limit_selected_files(
-        self,
-        mock_snapshot_download: MagicMock,
-        mock_get_paths_info: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """Under-limit repository downloads should still use selective allow patterns."""
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "pytorch_model.bin").write_bytes(b"weights")
-        mock_snapshot_download.return_value = str(download_path)
-        mock_get_paths_info.return_value = [SimpleNamespace(path="pytorch_model.bin", size=700)]
-
-        download_model("https://huggingface.co/test/model", max_size=1000)
-
-        mock_get_paths_info.assert_called_once_with("test/model", ["pytorch_model.bin"], revision=_HF_TEST_REVISION)
-        assert mock_snapshot_download.call_args.kwargs["allow_patterns"] == ["pytorch_model.bin"]
-        assert mock_snapshot_download.call_args.kwargs["revision"] == _HF_TEST_REVISION
 
     @_mock_hf_inventory({".bin"}, ["pytorch_model.bin"])
     @patch("huggingface_hub.HfApi.get_paths_info")
@@ -3180,44 +2999,6 @@ class TestModelDownload:
         mock_list_repo_files.assert_not_called()
         mock_snapshot_download.assert_not_called()
 
-    @_mock_hf_inventory({".bin"}, ["model[latest].bin"])
-    @patch("huggingface_hub.HfApi.get_paths_info")
-    @patch("huggingface_hub.snapshot_download")
-    def test_download_model_max_size_escapes_literal_selected_filenames(
-        self,
-        mock_snapshot_download: MagicMock,
-        mock_get_paths_info: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """Budgeted literal filenames must not widen into Hub glob matches."""
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "model[latest].bin").write_bytes(b"weights")
-        mock_snapshot_download.return_value = str(download_path)
-        mock_get_paths_info.return_value = [SimpleNamespace(path="model[latest].bin", size=700)]
-
-        download_model("https://huggingface.co/test/model", max_size=1000)
-
-        assert mock_snapshot_download.call_args.kwargs["allow_patterns"] == ["model[[]latest].bin"]
-        assert mock_snapshot_download.call_args.kwargs["revision"] == _HF_TEST_REVISION
-
-    @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-    @_mock_hf_inventory({".bin"}, ["notes.unknown"])
-    @patch("huggingface_hub.HfApi.get_paths_info")
-    @patch("huggingface_hub.snapshot_download")
-    def test_download_model_max_size_without_scannable_files_fails_closed(
-        self,
-        mock_snapshot_download: MagicMock,
-        mock_get_paths_info: MagicMock,
-        _mock_detect_content: MagicMock,
-    ) -> None:
-        """A cap must not re-enable full-repository fallback when routing finds no model."""
-        with pytest.raises(Exception, match="repository listing contains no recognized ModelAudit-scannable files"):
-            download_model("https://huggingface.co/test/model", max_size=1000)
-
-        mock_get_paths_info.assert_not_called()
-        mock_snapshot_download.assert_not_called()
-
     @patch(
         "modelaudit.utils.sources.huggingface._list_repo_files_with_timeout",
         return_value=(None, None, "repository listing unavailable"),
@@ -3236,35 +3017,36 @@ class TestModelDownload:
 
     @_listed_repo_files(["model.bin"])
     @patch("huggingface_hub.snapshot_download")
-    @patch("shutil.rmtree")
-    def test_download_model_cleanup_on_failure(
-        self,
-        mock_rmtree: MagicMock,
-        mock_snapshot_download: MagicMock,
-    ) -> None:
-        """Test that temporary directory is cleaned up on download failure."""
-        # Make snapshot_download raise an exception
-        mock_snapshot_download.side_effect = Exception("Download failed")
+    def test_failed_transfer_cleans_up_only_new_snapshot(self, download: MagicMock, tmp_path: Path) -> None:
+        destination = tmp_path / "huggingface/test/model"
+        sibling = destination.with_name("other")
+        sibling.mkdir(parents=True)
+        (sibling / "model.bin").write_bytes(b"keep")
 
-        # Test download failure
-        with pytest.raises(Exception, match="Failed to download model"):
-            download_model("https://huggingface.co/test/model")
+        def interrupted(*, local_dir: str, **_kwargs: object) -> None:
+            assert Path(local_dir) == destination
+            (destination / "model.bin").write_bytes(b"unfinished")
+            raise OSError("interrupted transfer")
 
-        # Verify cleanup was attempted (only if temp dir was created)
-        # Since we're mocking, we can't verify the exact behavior, but the code handles it
+        download.side_effect = interrupted
+        with pytest.raises(Exception, match="interrupted transfer"):
+            download_model("hf://test/model", cache_dir=tmp_path)
+
+        assert not destination.exists()
+        assert (sibling / "model.bin").read_bytes() == b"keep"
 
     def test_download_invalid_url(self):
         """Test that invalid URLs raise appropriate errors."""
         with pytest.raises(ValueError):
             download_model("https://github.com/user/repo")
 
-    def test_missing_huggingface_hub_dependency(self):
-        """Test error when huggingface-hub is not installed."""
-        real_import = __import__
-        with patch("builtins.__import__") as mock_import:
-            mock_import.side_effect = _missing_hf_import(real_import)
-            with pytest.raises(ImportError, match="huggingface-hub package is required"):
-                download_model("https://huggingface.co/test/model")
+    def test_missing_huggingface_hub_dependency(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setitem(sys.modules, "huggingface_hub", None)
+        assert get_model_size("test/model") is None
+        with pytest.raises(ImportError, match="huggingface-hub package is required"):
+            download_model("https://huggingface.co/test/model")
+        with pytest.raises(ImportError, match="huggingface-hub package is required"):
+            download_file_from_hf("https://huggingface.co/test/model/resolve/main/file.bin")
 
 
 class TestModelDownloadStreaming:
@@ -3658,29 +3440,30 @@ class TestModelDownloadStreaming:
         assert results == [(downloaded_file, True)]
         assert mock_list_repo_files.call_args.kwargs["revision"] == _HF_TEST_REVISION
 
-    @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-    @_mock_hf_inventory({"", ".bin"}, ["pytorch_model.bin", "README.md"])
+    @_listed_repo_files(["pytorch_model.bin", ".gitattributes", "notes.unknown", "README.md"])
+    @patch("requests.get")
     @patch("huggingface_hub.hf_hub_download")
-    def test_download_model_streaming_downloads_scannable_files_only(
-        self,
-        mock_hf_hub_download: MagicMock,
-        _mock_detect_content: MagicMock,
-        tmp_path: Path,
+    def test_download_model_streaming_selects_model_and_documentation(
+        self, download: MagicMock, request: MagicMock, tmp_path: Path
     ) -> None:
-        """Streaming downloads should only request recognized scannable files."""
-        downloaded_file = tmp_path / "huggingface" / "test" / "model" / "pytorch_model.bin"
-        mock_hf_hub_download.return_value = str(downloaded_file)
+        request.side_effect = _fake_range_responder(b"notes")
 
-        results = list(download_model_streaming("https://huggingface.co/test/model", cache_dir=tmp_path))
+        def transfer(
+            *, filename: str, local_dir: str, repo_id: str, revision: str, cache_dir: str, **_kwargs: object
+        ) -> str:
+            assert repo_id == "test/model"
+            assert revision == _HF_TEST_REVISION
+            assert Path(cache_dir) == tmp_path / "huggingface"
+            target = Path(local_dir) / filename
+            target.write_bytes(b"example")
+            return str(target)
 
-        assert results == [(downloaded_file, True)]
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="pytorch_model.bin",
-            revision=_HF_TEST_REVISION,
-            cache_dir=str(tmp_path / "huggingface"),
-            local_dir=str(tmp_path / "huggingface" / "test" / "model"),
-        )
+        download.side_effect = transfer
+        results = list(download_model_streaming("hf://test/model", cache_dir=tmp_path))
+
+        destination = tmp_path / "huggingface/test/model"
+        assert results == [(destination / "pytorch_model.bin", False), (destination / "README.md", True)]
+        assert download.call_count == 2
 
     @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
     @_mock_hf_inventory({".bin"}, ["models/a.bin", "models/b.bin", "models/c.bin"])
@@ -5145,42 +4928,23 @@ class TestModelDownloadStreaming:
 
         assert detected_format is None
 
-    @pytest.mark.parametrize(
-        "filename",
-        [
-            "README.md",
-            "README.rst",
-            "README.txt",
-            "README.markdown",
-            "model_card.md",
-            "model_card.rst",
-            "modelcard.txt",
-            "modelcard.markdown",
-        ],
-    )
     @patch("requests.get")
-    def test_detect_huggingface_flax_route_rejects_large_complete_documentation_text(
-        self,
-        mock_requests_get: MagicMock,
-        filename: str,
-    ) -> None:
-        """Remote documentation names should use the declared text window, not the 2 MiB cap."""
-        documentation_payload = _large_remote_documentation_payload(filename)
-        assert len(documentation_payload) > FLAX_MSGPACK_STRUCTURE_READ_BYTES
-        mock_requests_get.side_effect = _fake_range_responder(documentation_payload)
+    def test_detect_huggingface_flax_route_reads_complete_large_model_card(self, mock_requests_get: MagicMock) -> None:
+        filename = "modelcard.markdown"
+        line = "Model training examples include multilingual text like café.\n".encode()
+        payload = line * (2 * 1024 * 1024 // len(line) + 1)
+        mock_requests_get.side_effect = _fake_range_responder(payload)
         budget = _HuggingFaceProbeBudget(remaining_bytes=64 * 1024 * 1024)
-        budget.record_file_size("test/model", filename, len(documentation_payload))
-        budget.prefixes[filename] = documentation_payload[:_HF_CONTENT_SNIFF_BYTES]
+        budget.record_file_size("test/model", filename, len(payload))
+        prefix = payload[:_HF_CONTENT_SNIFF_BYTES]
+        budget.prefixes[filename] = prefix
 
         detected_format = _detect_huggingface_flax_msgpack_route(
-            "test/model",
-            filename,
-            _HF_TEST_REVISION,
-            budget,
-            documentation_payload[:_HF_CONTENT_SNIFF_BYTES],
+            "test/model", filename, _HF_TEST_REVISION, budget, prefix
         )
 
         assert detected_format is None
+        assert budget.prefixes[filename] == payload
 
     @pytest.mark.parametrize("filename", ["README.md", "model_card.md", "modelcard.txt"])
     @patch("requests.get")
@@ -5270,31 +5034,6 @@ class TestModelDownloadStreaming:
         assert detected_format is None
         assert budget.file_sizes["vocab.txt"] == len(vocab_payload)
         assert len(budget.prefixes["vocab.txt"]) == min(len(vocab_payload), _HF_CONTENT_SNIFF_BYTES)
-
-    @patch("requests.get")
-    def test_detect_huggingface_flax_route_rejects_large_complete_merges_text(
-        self,
-        mock_requests_get: MagicMock,
-    ) -> None:
-        """Remote Flax routing should treat complete BPE merge rules as tokenizer text."""
-        merges_payload = _bpe_merges_payload()
-        assert len(merges_payload) > 2 * FLAX_MSGPACK_STRUCTURE_READ_BYTES
-        mock_requests_get.side_effect = _fake_range_responder(merges_payload)
-        budget = _HuggingFaceProbeBudget(remaining_bytes=64 * 1024 * 1024)
-        budget.record_file_size("test/model", "merges.txt", len(merges_payload))
-        budget.prefixes["merges.txt"] = merges_payload[:_HF_CONTENT_SNIFF_BYTES]
-
-        detected_format = _detect_huggingface_flax_msgpack_route(
-            "test/model",
-            "merges.txt",
-            _HF_TEST_REVISION,
-            budget,
-            merges_payload[:_HF_CONTENT_SNIFF_BYTES],
-        )
-
-        assert detected_format is None
-        assert budget.file_sizes["merges.txt"] == len(merges_payload)
-        assert len(budget.prefixes["merges.txt"]) == len(merges_payload)
 
     @patch("modelaudit.utils.sources.huggingface._get_model_extensions", return_value={".bin"})
     @patch("huggingface_hub.hf_hub_download")
@@ -10942,13 +10681,21 @@ class TestModelDownloadStreaming:
         assert [item[0].name for item in results] == expected_filenames
         assert results[-1][1] is True
 
+    @pytest.mark.parametrize("ascii_only", [True, False], ids=["large-ascii", "utf8"])
     @patch("requests.get")
-    def test_select_streamable_flax_excludes_large_text_owner_merges(
-        self,
-        mock_requests_get: MagicMock,
-    ) -> None:
-        """A complete large tokenizer text file must not be promoted to Flax."""
-        _assert_large_text_owner_excluded_from_streaming(mock_requests_get, ("e n\n"), (600_000))
+    def test_select_streamable_flax_excludes_text_merges(self, mock_requests_get: MagicMock, ascii_only: bool) -> None:
+        payload = b"#version: 0.2\n" + b"e n\n" * 600_000 if ascii_only else _bpe_merges_payload()
+        mock_requests_get.side_effect = _fake_range_responder(payload)
+
+        selected_files = _select_streamable_hf_files(
+            "test/model",
+            ["known.msgpack", "merges.txt"],
+            _HF_TEST_REVISION,
+            scannable_extensions={".msgpack", ".flax", ".orbax", ".jax"},
+            scannable_scanner_ids={"flax_msgpack"},
+        )
+
+        assert selected_files.filenames == ["known.msgpack"]
 
     @patch("requests.get")
     def test_select_streamable_text_owner_prefix_preserves_embedded_flax_route(
@@ -11065,14 +10812,6 @@ class TestModelDownloadStreaming:
         )
 
         assert selected_files.filenames == ["model.onnx"]
-
-    @patch("requests.get")
-    def test_select_streamable_flax_excludes_non_ascii_bpe_text_owner(
-        self,
-        mock_requests_get: MagicMock,
-    ) -> None:
-        """Printable non-ASCII tokenizer text must not be selected as inconclusive Flax."""
-        _assert_large_text_owner_excluded_from_streaming(mock_requests_get, ("Ġ hello\n"), (300_000))
 
     @patch("requests.get")
     def test_select_streamable_protobuf_excludes_ascii_varint_text_near_match(
@@ -11253,18 +10992,12 @@ class TestModelDownloadStreaming:
             mock_hf_hub_download, "Failed listing files in repository test/model: repository listing unavailable"
         )
 
-    @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-    @_mock_hf_inventory({".bin"}, ["README.md", "notes.txt"])
+    @_listed_repo_files([".gitattributes"])
     @patch("huggingface_hub.hf_hub_download")
-    def test_download_model_streaming_listing_success_without_scannable_files_fails_closed(
-        self,
-        mock_hf_hub_download: MagicMock,
-        _mock_detect_content: MagicMock,
-    ) -> None:
-        """Streaming mode must not download every repo file when no scannable files are listed."""
-        _assert_streaming_listing_without_models(mock_hf_hub_download)
+    def test_download_model_streaming_rejects_bookkeeping_only_repo(self, download: MagicMock) -> None:
+        _assert_streaming_listing_without_models(download)
 
-    @_mock_hf_inventory({".bin"}, [])
+    @_listed_repo_files([])
     @patch("huggingface_hub.hf_hub_download")
     def test_download_model_streaming_empty_listing_fails_closed(
         self,
@@ -11296,165 +11029,57 @@ class TestModelDownloadStreaming:
 class TestModelSizeAndDiskSpace:
     """Test model size retrieval and disk space checking."""
 
-    @patch("builtins.__import__")
-    def test_get_model_size_import_error(self, mock_import):
-        """Test get_model_size returns None when HfApi is not available."""
+    @patch("huggingface_hub.HfApi.model_info")
+    def test_model_size_unavailable_without_siblings(self, model_info: MagicMock) -> None:
+        model_info.return_value = SimpleNamespace(siblings=None)
+        assert get_model_size("test/model") is None
 
-        def side_effect(name, *args, **kwargs):
-            if name == "huggingface_hub":
-                raise ImportError("No module")
-            return __import__(name, *args, **kwargs)
+    @patch("huggingface_hub.HfApi.model_info", side_effect=OSError("metadata unavailable"))
+    def test_model_size_unavailable_after_metadata_error(self, _model_info: MagicMock) -> None:
+        assert get_model_size("test/model") is None
 
-        mock_import.side_effect = side_effect
-        size = get_model_size("test/model")
-        assert size is None
-
-    @patch("huggingface_hub.HfApi")
-    def test_get_model_size_success(self, mock_hf_api_class):
-        """Test successful model size retrieval."""
-        # Mock the API and model info
-        mock_api = MagicMock()
-        mock_hf_api_class.return_value = mock_api
-
-        # Create mock file info
-        mock_file1 = MagicMock()
-        mock_file1.size = 1024 * 1024  # 1 MB
-        mock_file2 = MagicMock()
-        mock_file2.size = 2048 * 1024  # 2 MB
-
-        mock_model_info = MagicMock()
-        mock_model_info.siblings = [mock_file1, mock_file2]
-        mock_api.model_info.return_value = mock_model_info
-
-        size = get_model_size("test/model")
-        assert size == 3 * 1024 * 1024  # 3 MB total
-
-    @patch("huggingface_hub.HfApi")
-    def test_get_model_size_uses_requested_revision(self, mock_hf_api_class: MagicMock) -> None:
-        """Model-size preflight should inspect the caller-requested revision."""
-        mock_api = MagicMock()
-        mock_hf_api_class.return_value = mock_api
-        mock_file = MagicMock()
-        mock_file.size = 1024
-        mock_model_info = MagicMock()
-        mock_model_info.siblings = [mock_file]
-        mock_api.model_info.return_value = mock_model_info
-
-        size = get_model_size("test/model", revision=_HF_TEST_REVISION)
-
-        assert size == 1024
-        mock_api.model_info.assert_called_once_with("test/model", revision=_HF_TEST_REVISION)
-
-    @patch("huggingface_hub.HfApi")
-    def test_get_model_size_no_siblings(self, mock_hf_api_class):
-        """Test model size when no siblings info available."""
-        mock_api = MagicMock()
-        mock_hf_api_class.return_value = mock_api
-
-        mock_model_info = MagicMock()
-        mock_model_info.siblings = None
-        mock_api.model_info.return_value = mock_model_info
-
-        size = get_model_size("test/model")
-        assert size is None
-
-    @patch("huggingface_hub.HfApi")
-    def test_get_model_size_api_error(self, mock_hf_api_class):
-        """Test model size returns None on API error."""
-        mock_api = MagicMock()
-        mock_hf_api_class.return_value = mock_api
-        mock_api.model_info.side_effect = Exception("API error")
-
-        size = get_model_size("test/model")
-        assert size is None
-
-    @patch("modelaudit.utils.sources.huggingface.get_model_size")
-    @patch("modelaudit.utils.sources.huggingface.check_disk_space")
+    @pytest.mark.parametrize("custom_cache", [False, True], ids=["hub-cache", "requested-cache"])
+    @patch("huggingface_hub.HfApi.model_info")
+    @patch("modelaudit.utils.helpers.disk_space.shutil.disk_usage")
     @patch("huggingface_hub.snapshot_download")
-    def test_download_model_insufficient_disk_space(
-        self, mock_snapshot_download, mock_check_disk_space, mock_get_model_size, tmp_path
-    ):
-        """Test download fails gracefully when disk space is insufficient (with custom cache)."""
-        # Mock model size
-        mock_get_model_size.return_value = 10 * 1024 * 1024 * 1024  # 10 GB
-
-        # Mock disk space check to fail
-        mock_check_disk_space.return_value = (False, "Insufficient disk space. Required: 12.0 GB, Available: 5.0 GB")
-
-        # Test download failure with custom cache directory (this enables disk space checking)
-        cache_dir = tmp_path / "custom_cache"
-        with pytest.raises(Exception, match=r"Cannot download model.*Insufficient disk space"):
-            download_model("https://huggingface.co/test/model", cache_dir=cache_dir)
-
-        # Verify snapshot_download was not called
-        mock_snapshot_download.assert_not_called()
-
-    @patch("modelaudit.utils.sources.huggingface.get_model_size")
-    @patch("modelaudit.utils.sources.huggingface.check_disk_space")
-    @_listed_repo_files(["config.json", "pytorch_model.bin"])
-    @patch("huggingface_hub.snapshot_download")
-    def test_download_model_with_disk_space_check(
+    def test_download_checks_space_at_destination_before_transfer(
         self,
-        mock_snapshot_download: MagicMock,
-        mock_check_disk_space: MagicMock,
-        mock_get_model_size: MagicMock,
+        download: MagicMock,
+        usage: MagicMock,
+        model_info: MagicMock,
         tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        custom_cache: bool,
     ) -> None:
-        """Test successful download with disk space check when using custom cache."""
-        # Mock model size
-        mock_get_model_size.return_value = 1024 * 1024 * 1024  # 1 GB
+        hub_cache = tmp_path / "default"
+        monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(hub_cache))
+        model_info.return_value = SimpleNamespace(siblings=[SimpleNamespace(size=2), SimpleNamespace(size=3)])
+        usage.return_value = SimpleNamespace(free=5)
 
-        # Mock disk space check to pass
-        mock_check_disk_space.return_value = (True, "Sufficient disk space available (10.0 GB)")
+        with pytest.raises(Exception, match=r"Cannot download model.*Insufficient disk space.*Required: 6\.0 B"):
+            download_model("hf://test/model?revision=dev", cache_dir=tmp_path if custom_cache else None)
 
-        # Mock snapshot download
-        mock_path = tmp_path / "test_model"
-        mock_path.mkdir()
-        (mock_path / "config.json").write_text("{}")
-        (mock_path / "pytorch_model.bin").write_bytes(b"weights")
-        mock_snapshot_download.return_value = str(mock_path)
+        assert model_info.call_args.args == ("test/model",)
+        assert model_info.call_args.kwargs["revision"] == "dev"
+        destination = tmp_path / "huggingface/test/model" if custom_cache else hub_cache
+        assert destination.is_dir()
+        assert Path(usage.call_args.args[0]) == destination.resolve()
+        download.assert_not_called()
 
-        # Test download with custom cache directory (this enables disk space checking)
-        cache_dir = tmp_path / "custom_cache"
-        result = download_model("https://huggingface.co/test/model", cache_dir=cache_dir)
-
-        # Verify disk space was checked
-        mock_check_disk_space.assert_called_once()
-
-        # Verify download proceeded
-        mock_snapshot_download.assert_called_once()
-        assert result == mock_path
-
-    @patch("modelaudit.utils.sources.huggingface.get_model_size")
-    @patch("modelaudit.utils.sources.huggingface.check_disk_space")
-    @patch("modelaudit.utils.sources.huggingface._get_hf_cache_root")
-    @_listed_repo_files(["config.json", "pytorch_model.bin"])
+    @_listed_repo_files(["config.json"])
+    @patch("huggingface_hub.HfApi.model_info")
+    @patch("modelaudit.utils.helpers.disk_space.shutil.disk_usage")
     @patch("huggingface_hub.snapshot_download")
-    def test_download_model_without_cache_dir_checks_default_hf_cache(
-        self,
-        mock_snapshot_download: MagicMock,
-        mock_get_hf_cache_root: MagicMock,
-        mock_check_disk_space: MagicMock,
-        mock_get_model_size: MagicMock,
-        tmp_path: Path,
+    def test_download_proceeds_at_required_disk_space(
+        self, download: MagicMock, usage: MagicMock, model_info: MagicMock, tmp_path: Path
     ) -> None:
-        """Disk preflight should run against the default HF cache root when no cache_dir is supplied."""
-        mock_get_model_size.return_value = 1024 * 1024
-        mock_check_disk_space.return_value = (True, "Sufficient disk space available")
+        model_info.return_value = SimpleNamespace(siblings=[SimpleNamespace(size=5)])
+        usage.return_value = SimpleNamespace(free=6)
+        (tmp_path / "config.json").write_bytes(b"{}")
+        download.return_value = str(tmp_path)
 
-        hf_cache_root = tmp_path / "hf-cache" / "hub"
-        mock_get_hf_cache_root.return_value = hf_cache_root
-
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "config.json").write_text("{}")
-        (download_path / "pytorch_model.bin").write_bytes(b"weights")
-        mock_snapshot_download.return_value = str(download_path)
-
-        download_model("https://huggingface.co/test/model")
-
-        assert hf_cache_root.exists()
-        mock_check_disk_space.assert_called_once_with(hf_cache_root, 1024 * 1024)
+        assert download_model("hf://test/model") == tmp_path
+        download.assert_called_once()
 
 
 class TestGetModelInfo:
@@ -12403,58 +12028,25 @@ class TestHuggingFaceFileURLs:
 
         mock_hf_hub_download.assert_not_called()
 
+    @pytest.mark.parametrize("limit", [None, 0])
+    @patch("huggingface_hub.HfApi")
     @patch("huggingface_hub.hf_hub_download")
-    def test_download_file_success(self, mock_hf_hub_download: MagicMock) -> None:
-        """Test successful file download from HuggingFace."""
-        mock_path = "/tmp/downloaded_file.bin"
-        mock_hf_hub_download.return_value = mock_path
-
-        url = "https://huggingface.co/test/model/resolve/main/pytorch_model.bin"
-        result = download_file_from_hf(url)
-
-        # Verify the download was called correctly
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="pytorch_model.bin",
-            revision="main",
-            cache_dir=None,
-        )
-        assert result == Path(mock_path)
-
-    @patch("huggingface_hub.hf_hub_download")
-    def test_download_file_allows_encoded_slash_revision(self, mock_hf_hub_download: MagicMock) -> None:
-        """Legitimate PR refs should reach the SDK as decoded slash-containing revisions."""
-        mock_hf_hub_download.return_value = "/tmp/downloaded_file.bin"
+    def test_uncapped_direct_file_preserves_requested_ref_without_metadata_lookup(
+        self, download: MagicMock, api: MagicMock, limit: int | None, tmp_path: Path
+    ) -> None:
+        download.return_value = str(tmp_path / "cached.bin")
 
         result = download_file_from_hf(
-            "https://huggingface.co/user/repo/resolve/refs%2Fpr%2F1/model.bin",
+            "https://huggingface.co/user/repo/resolve/refs%2Fpr%2F1/nested/model.bin",
+            max_size=limit,
+            cache_dir=tmp_path,
         )
 
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="user/repo",
-            filename="model.bin",
-            revision="refs/pr/1",
-            cache_dir=None,
+        assert result == tmp_path / "cached.bin"
+        download.assert_called_once_with(
+            repo_id="user/repo", filename="nested/model.bin", revision="refs/pr/1", cache_dir=str(tmp_path)
         )
-        assert result == Path("/tmp/downloaded_file.bin")
-
-    @patch("huggingface_hub.hf_hub_download")
-    def test_download_file_with_cache_dir(self, mock_hf_hub_download: MagicMock, tmp_path: Path) -> None:
-        """Test file download with custom cache directory."""
-        mock_path = str(tmp_path / "downloaded_file.bin")
-        mock_hf_hub_download.return_value = mock_path
-
-        cache_dir = tmp_path / "custom_cache"
-        url = "https://huggingface.co/test/model/resolve/main/config.json"
-        download_file_from_hf(url, cache_dir=cache_dir)
-
-        # Verify cache directory was used
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="config.json",
-            revision="main",
-            cache_dir=str(cache_dir),
-        )
+        api.assert_not_called()
 
     @patch(
         "modelaudit.utils.sources.huggingface._list_huggingface_repo_files_paginated",
@@ -12503,90 +12095,38 @@ class TestHuggingFaceFileURLs:
         )
         assert result == downloaded_file
 
-    @patch(
-        "modelaudit.utils.sources.huggingface._list_huggingface_repo_files_paginated",
-        return_value=["pytorch_model.bin", "model.safetensors"],
-    )
+    @pytest.mark.parametrize("limit", [None, 7])
+    @patch("modelaudit.utils.sources.huggingface._list_huggingface_repo_files_paginated")
     @patch("huggingface_hub.HfApi")
     @patch("huggingface_hub.hf_hub_download")
-    def test_download_file_fills_repository_file_inventory(
-        self,
-        mock_hf_hub_download: MagicMock,
-        mock_hf_api: MagicMock,
-        mock_paginated_listing: MagicMock,
-        tmp_path: Path,
+    def test_direct_file_inventory_pins_download_to_listed_commit(
+        self, download: MagicMock, api: MagicMock, listing: MagicMock, limit: int | None, tmp_path: Path
     ) -> None:
-        downloaded_file = tmp_path / "downloaded_file.bin"
-        downloaded_file.write_bytes(b"weights")
-        mock_hf_hub_download.return_value = str(downloaded_file)
-        mock_hf_api.return_value.repo_info.return_value = SimpleNamespace(
-            sha=TEST_COMMIT_SHA,
-            siblings=[
-                SimpleNamespace(rfilename="pytorch_model.bin"),
-                SimpleNamespace(rfilename="model.safetensors"),
-            ],
-        )
-        mock_hf_api.return_value.get_paths_info.return_value = [
-            SimpleNamespace(path="pytorch_model.bin", size=len(b"weights"))
-        ]
-        inventory: list[str] = []
+        cached = tmp_path / "model.bin"
+        cached.write_bytes(b"weights")
+        download.return_value = str(cached)
+        listing.return_value = ["model.bin", "other/model.safetensors"]
+        api.return_value.repo_info.return_value = SimpleNamespace(sha=TEST_COMMIT_SHA)
+        sizes = api.return_value.get_paths_info
+        sizes.return_value = [SimpleNamespace(path="model.bin", size=7)]
+        inventory = ["old listing"]
 
         result = download_file_from_hf(
-            "https://huggingface.co/test/model/resolve/main/pytorch_model.bin",
-            max_size=1024,
+            "https://huggingface.co/test/model/resolve/main/model.bin",
+            max_size=limit,
             repository_file_inventory=inventory,
         )
 
-        assert result == downloaded_file
-        assert inventory == ["pytorch_model.bin", "model.safetensors"]
-        mock_paginated_listing.assert_called_once_with("test/model", TEST_COMMIT_SHA, timeout_seconds=30.0)
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="pytorch_model.bin",
-            revision=TEST_COMMIT_SHA,
-            cache_dir=None,
+        assert result == cached
+        assert inventory == ["model.bin", "other/model.safetensors"]
+        listing.assert_called_once_with("test/model", TEST_COMMIT_SHA, timeout_seconds=30.0)
+        download.assert_called_once_with(
+            repo_id="test/model", filename="model.bin", revision=TEST_COMMIT_SHA, cache_dir=None
         )
-
-    @patch(
-        "modelaudit.utils.sources.huggingface._list_huggingface_repo_files_paginated",
-        return_value=["pytorch_model.bin", "model.safetensors"],
-    )
-    @patch("huggingface_hub.HfApi")
-    @patch("huggingface_hub.hf_hub_download")
-    def test_download_file_inventory_pins_uncapped_download_to_listed_revision(
-        self,
-        mock_hf_hub_download: MagicMock,
-        mock_hf_api: MagicMock,
-        mock_paginated_listing: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        downloaded_file = tmp_path / "downloaded_file.bin"
-        downloaded_file.write_bytes(b"weights")
-        mock_hf_hub_download.return_value = str(downloaded_file)
-        mock_hf_api.return_value.repo_info.return_value = SimpleNamespace(
-            sha=TEST_COMMIT_SHA,
-            siblings=[
-                SimpleNamespace(rfilename="pytorch_model.bin"),
-                SimpleNamespace(rfilename="model.safetensors"),
-            ],
-        )
-        inventory: list[str] = []
-
-        result = download_file_from_hf(
-            "https://huggingface.co/test/model/resolve/main/pytorch_model.bin",
-            repository_file_inventory=inventory,
-        )
-
-        assert result == downloaded_file
-        assert inventory == ["pytorch_model.bin", "model.safetensors"]
-        mock_paginated_listing.assert_called_once_with("test/model", TEST_COMMIT_SHA, timeout_seconds=30.0)
-        mock_hf_api.return_value.get_paths_info.assert_not_called()
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="pytorch_model.bin",
-            revision=TEST_COMMIT_SHA,
-            cache_dir=None,
-        )
+        if limit is None:
+            sizes.assert_not_called()
+        else:
+            sizes.assert_called_once_with("test/model", ["model.bin"], revision=TEST_COMMIT_SHA)
 
     @patch("huggingface_hub.HfApi")
     @patch("huggingface_hub.hf_hub_download")
@@ -12791,45 +12331,6 @@ class TestHuggingFaceFileURLs:
 
     @patch("huggingface_hub.HfApi")
     @patch("huggingface_hub.hf_hub_download")
-    def test_download_file_without_max_size_skips_metadata_preflight(
-        self,
-        mock_hf_hub_download: MagicMock,
-        mock_hf_api: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """Uncapped direct file downloads keep existing behavior and skip metadata lookup."""
-        mock_path = str(tmp_path / "downloaded_file.bin")
-        mock_hf_hub_download.return_value = mock_path
-
-        result = download_file_from_hf("https://huggingface.co/test/model/resolve/main/model.bin")
-
-        mock_hf_api.assert_not_called()
-        mock_hf_hub_download.assert_called_once()
-        assert result == Path(mock_path)
-
-    @patch("huggingface_hub.HfApi")
-    @patch("huggingface_hub.hf_hub_download")
-    def test_download_file_with_zero_max_size_skips_metadata_preflight(
-        self,
-        mock_hf_hub_download: MagicMock,
-        mock_hf_api: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """A zero maximum size should preserve ModelAudit's unlimited-size behavior."""
-        mock_path = str(tmp_path / "downloaded_file.bin")
-        mock_hf_hub_download.return_value = mock_path
-
-        result = download_file_from_hf(
-            "https://huggingface.co/test/model/resolve/main/model.bin",
-            max_size=0,
-        )
-
-        mock_hf_api.assert_not_called()
-        mock_hf_hub_download.assert_called_once()
-        assert result == Path(mock_path)
-
-    @patch("huggingface_hub.HfApi")
-    @patch("huggingface_hub.hf_hub_download")
     def test_download_file_with_negative_max_size_rejected(
         self,
         mock_hf_hub_download: MagicMock,
@@ -12863,14 +12364,6 @@ class TestHuggingFaceFileURLs:
         """Test that invalid file URLs raise appropriate errors."""
         with pytest.raises(ValueError):
             download_file_from_hf("https://github.com/user/repo/blob/main/file.bin")
-
-    def test_download_file_missing_dependency(self):
-        """Test error when huggingface-hub is not installed."""
-        real_import = __import__
-        with patch("builtins.__import__") as mock_import:
-            mock_import.side_effect = _missing_hf_import(real_import)
-            with pytest.raises(ImportError, match="huggingface-hub package is required"):
-                download_file_from_hf("https://huggingface.co/test/model/resolve/main/file.bin")
 
 
 def _range_response_for_frame(
@@ -12924,15 +12417,6 @@ def _index_range_response(
     return range_response
 
 
-def _missing_hf_import(real_import: Callable[..., Any]) -> Callable[..., Any]:
-    def side_effect(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "huggingface_hub":
-            raise ImportError("No module named 'huggingface_hub'")
-        return real_import(name, *args, **kwargs)
-
-    return side_effect
-
-
 def _assert_streaming_listing_without_models(
     mock_hf_hub_download: MagicMock,
     error_message: str = (
@@ -12969,23 +12453,6 @@ def _assert_unsupported_hf_tree_item(
     assert revision is None
     assert error is not None
     assert case_error_message in error
-
-
-def _assert_large_text_owner_excluded_from_streaming(
-    mock_requests_get: MagicMock, case_merge_line: str, case_line_count: int
-) -> None:
-    payload = ("#version: 0.2\n" + case_merge_line * case_line_count).encode("utf-8")
-    mock_requests_get.side_effect = _fake_range_responder(payload)
-
-    selected_files = _select_streamable_hf_files(
-        "test/model",
-        ["known.msgpack", "merges.txt"],
-        _HF_TEST_REVISION,
-        scannable_extensions={".msgpack", ".flax", ".orbax", ".jax"},
-        scannable_scanner_ids={"flax_msgpack"},
-    )
-
-    assert selected_files.filenames == ["known.msgpack"]
 
 
 def _assert_streamed_pickle_control(

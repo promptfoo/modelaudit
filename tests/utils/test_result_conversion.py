@@ -1,326 +1,111 @@
-"""Tests for result conversion utilities."""
+"""Cache compatibility and preservation of security findings."""
 
 from modelaudit.scanners.base import Check, CheckStatus, Issue, IssueSeverity, ScanResult
 from modelaudit.utils.helpers.result_conversion import scan_result_from_dict, scan_result_to_dict
 
-FIXED_TIMESTAMP = 1_700_000_000.0
-FIXED_END_TIME = 1_700_000_100.0
 
-
-class TestScanResultToDict:
-    """Tests for scan_result_to_dict function."""
-
-    def test_basic_conversion(self) -> None:
-        """Test basic ScanResult to dict conversion."""
-        result = ScanResult(scanner_name="test_scanner")
-        result.bytes_scanned = 1000
-        result.success = True
-
-        result_dict = scan_result_to_dict(result)
-
-        assert result_dict["scanner"] == "test_scanner"
-        assert result_dict["bytes_scanned"] == 1000
-        assert result_dict["success"] is True
-
-    def test_with_issues(self) -> None:
-        """Test conversion with issues."""
-        result = ScanResult(scanner_name="test")
-        result.issues.append(
-            Issue(
-                message="Test issue",
-                severity=IssueSeverity.WARNING,
-                location="/test/file.pkl",
-                details={"key": "value"},
-                timestamp=FIXED_TIMESTAMP,
-            )
+def test_cache_preserves_failed_checks_and_rule_identity() -> None:
+    result = ScanResult(scanner_name="pickle")
+    result.bytes_scanned = 400
+    result.success = False
+    result.metadata["format"] = "pickle"
+    result.issues.append(
+        Issue(
+            message="Unsafe global",
+            location="model.pkl (pos 42)",
+            severity=IssueSeverity.CRITICAL,
+            details={"global": "os.system"},
+            type="dangerous_global",
+            why="Runs user code",
+            rule_code="S104",
+            timestamp=1_700_000_000,
         )
-
-        result_dict = scan_result_to_dict(result)
-
-        assert len(result_dict["issues"]) == 1
-        assert result_dict["issues"][0]["message"] == "Test issue"
-
-    def test_with_checks(self) -> None:
-        """Test conversion with checks."""
-        result = ScanResult(scanner_name="test")
-        result.checks.append(
-            Check(
-                name="test_check",
-                status=CheckStatus.PASSED,
-                message="Check passed",
-                timestamp=FIXED_TIMESTAMP,
-            )
+    )
+    result.checks.append(
+        Check(
+            name="REDUCE opcode",
+            status=CheckStatus.FAILED,
+            message="Invokes os.system",
+            severity=IssueSeverity.CRITICAL,
+            rule_code="S201",
+            timestamp=1_700_000_001,
         )
+    )
 
-        result_dict = scan_result_to_dict(result)
+    cached = scan_result_to_dict(result)
 
-        assert len(result_dict["checks"]) == 1
-        assert result_dict["checks"][0]["name"] == "test_check"
+    assert cached["scanner"] == "pickle"
+    assert cached["bytes_scanned"] == 400
+    assert cached["success"] is False
+    assert cached["metadata"]["format"] == "pickle"
+    assert cached["issues"][0]["message"] == "Unsafe global"
+    assert cached["issues"][0]["rule_code"] == "S104"
+    assert cached["issues"][0]["severity"] == "critical"
+    assert cached["checks"][0]["name"] == "REDUCE opcode"
+    assert cached["checks"][0]["status"] == "failed"
+    assert cached["checks"][0]["rule_code"] == "S201"
 
-    def test_with_metadata(self) -> None:
-        """Test conversion with metadata."""
-        result = ScanResult(scanner_name="test")
-        result.metadata = {"format": "pickle", "version": "4"}
-
-        result_dict = scan_result_to_dict(result)
-
-        assert result_dict["metadata"]["format"] == "pickle"
-
-
-class TestScanResultFromDict:
-    """Tests for scan_result_from_dict function."""
-
-    def test_basic_conversion(self) -> None:
-        """Test basic dict to ScanResult conversion."""
-        result_dict = {
-            "scanner": "test_scanner",
-            "bytes_scanned": 1000,
-            "success": True,
-            "duration": 1.5,
-            "metadata": {},
-            "issues": [],
-            "checks": [],
-        }
-
-        result = scan_result_from_dict(result_dict)
-
-        assert result.scanner_name == "test_scanner"
-        assert result.bytes_scanned == 1000
-        assert result.success is True
-
-    def test_with_issues(self) -> None:
-        """Test conversion with issues."""
-        result_dict = {
-            "scanner": "test",
-            "issues": [
-                {
-                    "message": "Test issue",
-                    "severity": "warning",
-                    "location": "/test/file.pkl",
-                    "details": {"key": "value"},
-                    "timestamp": FIXED_TIMESTAMP,
-                }
-            ],
-            "checks": [],
-        }
-
-        result = scan_result_from_dict(result_dict)
-
-        assert len(result.issues) == 1
-        assert result.issues[0].message == "Test issue"
-        assert result.issues[0].severity == IssueSeverity.WARNING
-
-    def test_with_checks(self) -> None:
-        """Test conversion with checks."""
-        result_dict = {
-            "scanner": "test",
-            "issues": [],
-            "checks": [
-                {
-                    "name": "test_check",
-                    "status": "passed",
-                    "message": "Check passed",
-                    "timestamp": FIXED_TIMESTAMP,
-                }
-            ],
-        }
-
-        result = scan_result_from_dict(result_dict)
-
-        assert len(result.checks) == 1
-        assert result.checks[0].name == "test_check"
-        assert result.checks[0].status == CheckStatus.PASSED
-
-    def test_severity_normalization_warn(self) -> None:
-        """Test 'warn' is normalized to 'warning'."""
-        result = _restore_cached_issue({"severity": "warn"})
-
-        assert result.issues[0].severity == IssueSeverity.WARNING
-
-    def test_severity_normalization_error(self) -> None:
-        """Test 'error' is normalized to 'critical'."""
-        result = _restore_cached_issue({"severity": "error"})
-
-        assert result.issues[0].severity == IssueSeverity.CRITICAL
-
-    def test_severity_normalization_invalid(self) -> None:
-        """Test invalid severity defaults to INFO."""
-        result = _restore_cached_issue({"severity": "invalid_value"})
-
-        assert result.issues[0].severity == IssueSeverity.INFO
-
-    def test_missing_issue_severity_defaults_to_info(self) -> None:
-        """Missing cached issue severity should not become a warning."""
-        result = _restore_cached_issue({})
-
-        assert result.issues[0].severity == IssueSeverity.INFO
-
-    def test_check_status_normalization_ok(self) -> None:
-        """Test 'ok' is normalized to 'passed'."""
-        result = _restore_cached_check("ok")
-
-        assert result.checks[0].status == CheckStatus.PASSED
-
-    def test_check_status_normalization_fail(self) -> None:
-        """Test 'fail' is normalized to 'failed'."""
-        result = _restore_cached_check("fail")
-
-        assert result.checks[0].status == CheckStatus.FAILED
-
-    def test_check_status_normalization_invalid(self) -> None:
-        """Test invalid status defaults to PASSED."""
-        result = _restore_cached_check("invalid")
-
-        assert result.checks[0].status == CheckStatus.PASSED
-
-    def test_end_time_from_duration(self) -> None:
-        """Test end_time is calculated from duration."""
-        result_dict = {
-            "scanner": "test",
-            "duration": 2.0,
-            "issues": [],
-            "checks": [],
-        }
-
-        result = scan_result_from_dict(result_dict)
-
-        # end_time should be set based on start_time + duration
-        assert result.end_time is not None
-
-    def test_end_time_explicit(self) -> None:
-        """Test explicit end_time is preserved."""
-        result_dict = {
-            "scanner": "test",
-            "end_time": FIXED_END_TIME,
-            "issues": [],
-            "checks": [],
-        }
-
-        result = scan_result_from_dict(result_dict)
-
-        assert result.end_time == FIXED_END_TIME
-
-    def test_metadata_restored(self) -> None:
-        """Test metadata is restored."""
-        result_dict = {
-            "scanner": "test",
-            "metadata": {"format": "pickle", "version": "4"},
-            "issues": [],
-            "checks": [],
-        }
-
-        result = scan_result_from_dict(result_dict)
-
-        assert result.metadata["format"] == "pickle"
-        assert result.metadata["version"] == "4"
-
-    def test_missing_optional_fields(self) -> None:
-        """Test handling of missing optional fields."""
-        result_dict = {"scanner": "test", "issues": [], "checks": []}
-
-        result = scan_result_from_dict(result_dict)
-
-        assert result.bytes_scanned == 0
-        assert result.success is True
+    restored = scan_result_from_dict(cached)
+    assert restored.scanner_name == "pickle"
+    assert restored.bytes_scanned == 400
+    assert not restored.success
+    assert restored.metadata["format"] == "pickle"
+    assert restored.issues == result.issues
+    assert restored.checks == result.checks
 
 
-class TestRoundTrip:
-    """Tests for round-trip conversion."""
-
-    def test_roundtrip_basic(self) -> None:
-        """Test round-trip conversion."""
-        original = ScanResult(scanner_name="test")
-        original.bytes_scanned = 1000
-        original.success = True
-
-        # Convert to dict and back
-        result_dict = scan_result_to_dict(original)
-        restored = scan_result_from_dict(result_dict)
-
-        assert restored.scanner_name == original.scanner_name
-        assert restored.bytes_scanned == original.bytes_scanned
-
-    def test_roundtrip_with_issues(self) -> None:
-        """Test round-trip with issues."""
-        original = ScanResult(scanner_name="test")
-        original.issues.append(
-            Issue(
-                message="Test issue",
-                severity=IssueSeverity.CRITICAL,
-                location="/test/file.pkl",
-                timestamp=FIXED_TIMESTAMP,
-            )
-        )
-
-        result_dict = scan_result_to_dict(original)
-        restored = scan_result_from_dict(result_dict)
-
-        assert len(restored.issues) == 1
-        assert restored.issues[0].message == original.issues[0].message
-
-    def test_roundtrip_with_checks(self) -> None:
-        """Test round-trip with checks."""
-        original = ScanResult(scanner_name="test")
-        original.checks.append(
-            Check(
-                name="security_check",
-                status=CheckStatus.FAILED,
-                message="Security issue found",
-                timestamp=FIXED_TIMESTAMP,
-            )
-        )
-
-        result_dict = scan_result_to_dict(original)
-        restored = scan_result_from_dict(result_dict)
-
-        assert len(restored.checks) == 1
-        assert restored.checks[0].name == original.checks[0].name
-
-    def test_roundtrip_preserves_rule_codes(self) -> None:
-        """Rule codes should survive cache serialization and restoration."""
-        original = ScanResult(scanner_name="pickle")
-        original.issues.append(
-            Issue(
-                message="Found REDUCE opcode invoking dangerous global: os.system",
-                severity=IssueSeverity.CRITICAL,
-                location="/tmp/model.pkl (pos 42)",
-                timestamp=FIXED_TIMESTAMP,
-                rule_code="S201",
-            )
-        )
-        original.checks.append(
-            Check(
-                name="REDUCE Opcode Safety Check",
-                status=CheckStatus.FAILED,
-                message="Found REDUCE opcode invoking dangerous global: os.system",
-                severity=IssueSeverity.CRITICAL,
-                location="/tmp/model.pkl (pos 42)",
-                timestamp=FIXED_TIMESTAMP,
-                rule_code="S201",
-            )
-        )
-
-        restored = scan_result_from_dict(scan_result_to_dict(original))
-
-        assert restored.issues[0].rule_code == "S201"
-        assert restored.checks[0].rule_code == "S201"
-
-
-def _restore_cached_issue(severity_fields: dict[str, str]) -> ScanResult:
-    return scan_result_from_dict(
+def test_reading_legacy_cache_records_preserves_status_and_severity() -> None:
+    restored = scan_result_from_dict(
         {
-            "scanner": "test",
-            "issues": [{"message": "Test", **severity_fields, "timestamp": FIXED_TIMESTAMP}],
-            "checks": [],
+            "issues": [
+                {"severity": "warn"},
+                {"severity": "ERROR", "details": "legacy detail"},
+                {"severity": "err"},
+                {"severity": "unrecognized"},
+                {},
+            ],
+            "checks": [
+                {"status": "ok"},
+                {"status": "fail", "severity": "warn"},
+                {"status": "error"},
+                {"status": "skipped"},
+                {"status": "unrecognized"},
+            ],
         }
     )
 
+    assert restored.scanner_name == "cached"
+    assert restored.bytes_scanned == 0
+    assert restored.success
+    assert [issue.severity for issue in restored.issues] == [
+        IssueSeverity.WARNING,
+        IssueSeverity.CRITICAL,
+        IssueSeverity.CRITICAL,
+        IssueSeverity.INFO,
+        IssueSeverity.INFO,
+    ]
+    assert restored.issues[1].details == {"value": "legacy detail"}
+    assert [check.status for check in restored.checks] == [
+        CheckStatus.PASSED,
+        CheckStatus.FAILED,
+        CheckStatus.FAILED,
+        CheckStatus.SKIPPED,
+        CheckStatus.PASSED,
+    ]
+    assert restored.checks[0].severity is None
+    assert restored.checks[1].severity == IssueSeverity.WARNING
 
-def _restore_cached_check(case_status: str) -> ScanResult:
-    result_dict = {
-        "scanner": "test",
-        "issues": [],
-        "checks": [{"name": "test", "status": case_status, "message": "", "timestamp": FIXED_TIMESTAMP}],
-    }
 
-    return scan_result_from_dict(result_dict)
+def test_explicit_end_time_takes_precedence_over_duration() -> None:
+    assert scan_result_from_dict({"duration": 2.5}).duration == 2.5
+    assert scan_result_from_dict({"duration": 2.5, "end_time": None}).end_time is None
+    assert scan_result_from_dict({"duration": 2.5, "end_time": 1_700_000_100}).end_time == 1_700_000_100
+
+
+def test_editing_restored_fingerprints_preserves_the_cached_snapshot() -> None:
+    fingerprints = {"module.py": {"sha256": "a" * 64}}
+    restored = scan_result_from_dict({"_private_metadata": {"call_graph_source_fingerprints": fingerprints}})
+    restored._private_metadata["call_graph_source_fingerprints"]["module.py"]["sha256"] = "b" * 64
+
+    assert fingerprints["module.py"]["sha256"] == "a" * 64
+    assert "_private_metadata" not in scan_result_to_dict(restored)

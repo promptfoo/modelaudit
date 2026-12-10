@@ -1,5 +1,6 @@
 """Default scan dispatch and top-level CLI commands."""
 
+import json
 import pickle
 from pathlib import Path
 
@@ -8,7 +9,6 @@ from click import Context
 from click.testing import CliRunner
 
 from modelaudit.cli import cli
-from tests.cli_output import parse_click_json_output
 
 
 @pytest.mark.parametrize(
@@ -31,7 +31,7 @@ def test_scan_argument_order(args: list[str], tmp_path: Path, monkeypatch: pytes
     result = CliRunner().invoke(cli, args, catch_exceptions=False)
     flagged = "second.pkl" in args
     assert result.exit_code == int(flagged), result.output
-    report = parse_click_json_output(result.output)
+    report = json.loads(result.stdout)
     assert report["files_scanned"] == 1 + int(flagged)
     assert any(issue["severity"] == "critical" for issue in report["issues"]) is flagged
     # Catch leaked handles before fixture teardown on Windows.

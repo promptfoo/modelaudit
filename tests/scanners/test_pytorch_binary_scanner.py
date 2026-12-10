@@ -408,30 +408,17 @@ def test_pytorch_binary_scanner_detects_longest_spaced_code_pattern_across_chunk
     )
 
 
-@pytest.mark.skip(
-    reason="ML context filtering now ignores executable signatures in weight-like data to reduce false positives"
-)
-def test_pytorch_binary_scanner_executable_signatures_at_start(tmp_path):
-    """Test detection of executable signatures at file start."""
-    scanner = PyTorchBinaryScanner()
-
-    # Create a binary file with Windows executable signature at the beginning
-    binary_file = tmp_path / "real_exe.bin"
-    # MZ header at offset 0 - should be detected
-    data = b"MZ" + b"\x00" * 1000
-    binary_file.write_bytes(data)
-
-    result = scanner.scan(str(binary_file))
-
-    assert result.success
-
-    # Should find the Windows executable at offset 0
-    found_pe = False
-    for issue in result.issues:
-        if "Windows executable" in issue.message and issue.location is not None and "(offset: 0)" in issue.location:
-            found_pe = True
-
-    assert found_pe, "Should detect Windows executable at offset 0"
+def test_pytorch_binary_reports_mz_at_offset_zero(tmp_path: Path) -> None:
+    path = tmp_path / "executable.bin"
+    path.write_bytes(b"MZ" + bytes(1000))
+    result = PyTorchBinaryScanner().scan(str(path))
+    assert any(
+        issue.rule_code == "S501"
+        and issue.severity == IssueSeverity.CRITICAL
+        and issue.details.get("signature") == b"MZ".hex()
+        and issue.details["offset"] == 0
+        for issue in result.issues
+    )
 
 
 def test_pytorch_binary_scanner_no_false_positive_mz(tmp_path):
@@ -503,36 +490,18 @@ def test_pytorch_binary_scanner_detects_embedded_pe_across_chunk_boundary(tmp_pa
     )
 
 
-def test_pytorch_binary_scanner_detects_executable_signature_after_first_chunk(tmp_path: Path) -> None:
-    scanner = PyTorchBinaryScanner()
-    binary_file = tmp_path / "late_elf.bin"
-    chunk_size = 1024 * 1024
-    elf_offset = chunk_size + 10
-    binary_file.write_bytes(b"\x00" * elf_offset + _valid_elf64_header() + b"\x00" * 128)
+@pytest.mark.parametrize("offset", [100, 1024 * 1024 + 10, 2 * 1024 * 1024 - 2], ids=["early", "late", "split"])
+def test_pytorch_binary_reports_embedded_elf_at_exact_offset(tmp_path: Path, offset: int) -> None:
+    path = tmp_path / "elf.bin"
+    path.write_bytes(bytes(offset) + _valid_elf64_header() + bytes(128))
 
-    result = scanner.scan(str(binary_file))
-    aggregate = scan_model_directory_or_file(str(binary_file), cache_scan_results=False)
+    report = scan_model_directory_or_file(str(path), cache_enabled=False)
 
-    assert any(
-        issue.rule_code == "S501" and "Linux executable" in issue.message and issue.details.get("offset") == elf_offset
-        for issue in result.issues
-    )
-    assert determine_exit_code(aggregate) == 1
-
-
-def test_pytorch_binary_scanner_detects_late_executable_signature_across_chunk_boundary(tmp_path: Path) -> None:
-    scanner = PyTorchBinaryScanner()
-    binary_file = tmp_path / "late_boundary_elf.bin"
-    chunk_size = 1024 * 1024
-    elf_offset = 2 * chunk_size - 2
-    binary_file.write_bytes(b"\x00" * elf_offset + _valid_elf64_header() + b"\x00" * 128)
-
-    result = scanner.scan(str(binary_file))
-
-    assert any(
-        issue.rule_code == "S501" and "Linux executable" in issue.message and issue.details.get("offset") == elf_offset
-        for issue in result.issues
-    )
+    assert determine_exit_code(report) == 1
+    (finding,) = [issue for issue in report.issues if issue.rule_code == "S501"]
+    assert finding.severity == IssueSeverity.CRITICAL
+    assert finding.details["signature"] == b"\x7fELF".hex()
+    assert finding.details["offset"] == offset
 
 
 def test_pytorch_binary_scanner_ignores_invalid_mz_after_first_chunk(tmp_path: Path) -> None:
@@ -686,35 +655,40 @@ def test_pytorch_binary_scanner_ignores_invalid_late_shebang_interpreter_subpath
     scanner = PyTorchBinaryScanner()
     binary_file = tmp_path / "late_invalid_shebang_subpath.bin"
     chunk_size = 1024 * 1024
-    binary_file.write_bytes(b"\xff" * (chunk_size + 512) + b"#!/bin/bash/not-an-interpreter\n" + b"\xff" * 128)
+    binary_file.write_bytes(b"\xff" * (chunk_size + 512) + b"#!/bin/bash/not-an-interpreter\n#!/bin/")
 
     _assert_no_signature(scanner, binary_file, "Shell script shebang")
 
 
-@pytest.mark.skip(
-    reason="ML context filtering now ignores executable signatures in weight-like data to reduce false positives"
-)
-def test_pytorch_binary_scanner_longer_signatures_still_detected(tmp_path):
-    """Test that longer executable signatures are still detected regardless of position."""
-    scanner = PyTorchBinaryScanner()
+def test_pytorch_binary_reports_only_complete_interpreter_lines(tmp_path: Path) -> None:
+    lines = [
+        b"#!/bin/bash -e\n",
+        b"#!/bin/sh\r\n",
+        b"#!/bin/zsh\n",
+        b"#!/bin/dash\n",
+        b"#!/usr/bin/python\n",
+        b"#!/usr/bin/python3\n",
+        b"#!/usr/bin/perl\n",
+        b"#!/usr/bin/ruby\n",
+        b"#!/usr/bin/env\tpython3\n",
+    ]
+    decoys = b"#!/\xfc\x8a\x12\xff\x03\n#!/bin/\n#!/usr/bin/python39\n#!/bin/bash"
+    path = tmp_path / "scripts.bin"
+    data = bytearray()
+    expected = []
+    for line in lines:
+        expected.append(len(data))
+        data.extend(line)
+    path.write_bytes(data + decoys)
 
-    # Create a binary file with longer signatures in the middle
-    binary_file = tmp_path / "with_elf.bin"
-    # ELF signature is 4 bytes - should still be detected even in middle
-    data = b"\x00" * 100 + _valid_elf64_header() + b"\x00" * 100
-    binary_file.write_bytes(data)
+    result = PyTorchBinaryScanner().scan(str(path))
 
-    result = scanner.scan(str(binary_file))
-
-    assert result.success
-
-    # Should find the ELF executable (longer signature)
-    found_elf = False
-    for issue in result.issues:
-        if "Linux executable" in issue.message:
-            found_elf = True
-
-    assert found_elf, "Should detect Linux executable (4-byte signature) even in middle of file"
+    offsets = sorted(
+        issue.details["offset"]
+        for issue in result.issues
+        if issue.rule_code == "S501" and issue.details.get("signature") == b"#!/".hex()
+    )
+    assert offsets == expected
 
 
 def test_pytorch_binary_scanner_blacklist_patterns(tmp_path):

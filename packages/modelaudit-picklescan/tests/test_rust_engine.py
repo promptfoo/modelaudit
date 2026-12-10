@@ -2,70 +2,16 @@ from __future__ import annotations
 
 import base64
 import binascii
+import io
 import pickle
 import pickletools
-import re
-import zipfile
 from importlib.util import find_spec
-from pathlib import Path
 
 import pytest
-from parity_corpus import (
-    generated_parity_payloads,
-    malicious_reduce_payload,
-    prefix_truncation_payloads,
-)
-from pickle_test_helpers import (
-    _short_binunicode,
-)
+from pickle_test_helpers import _short_binunicode
 
-from modelaudit_picklescan import SafetyVerdict, ScanOptions, ScanStatus, scan_bytes, scan_file
+from modelaudit_picklescan import SafetyVerdict, ScanOptions, ScanStatus, scan_bytes
 from modelaudit_picklescan.api import _RUST_EXTENSION_MODULE
-
-_SUSPICIOUS_STRING_LITERAL_INDICES = {*range(8, 20), 22, 23, 24}
-_GENERATED_EXPECTED_VERDICTS: dict[str, SafetyVerdict] = {
-    **{
-        f"string-{index}-protocol-{protocol}": SafetyVerdict.SUSPICIOUS
-        for index in _SUSPICIOUS_STRING_LITERAL_INDICES
-        for protocol in range(6)
-    },
-    "bytes-small-limit-2": SafetyVerdict.MALICIOUS,
-    "bytes-3": SafetyVerdict.MALICIOUS,
-    "bytes-small-limit-3": SafetyVerdict.MALICIOUS,
-    "base64-3": SafetyVerdict.MALICIOUS,
-    "hex-3": SafetyVerdict.MALICIOUS,
-    "bytes-small-limit-4": SafetyVerdict.MALICIOUS,
-    "raw-4": SafetyVerdict.MALICIOUS,
-    "raw-5": SafetyVerdict.MALICIOUS,
-    "raw-6": SafetyVerdict.MALICIOUS,
-    "raw-7": SafetyVerdict.MALICIOUS,
-    "raw-8": SafetyVerdict.MALICIOUS,
-    "raw-9": SafetyVerdict.MALICIOUS,
-    "raw-10": SafetyVerdict.MALICIOUS,
-    "raw-11": SafetyVerdict.MALICIOUS,
-    "raw-12": SafetyVerdict.MALICIOUS,
-    "raw-15": SafetyVerdict.MALICIOUS,
-    "raw-16": SafetyVerdict.MALICIOUS,
-    "raw-17": SafetyVerdict.SUSPICIOUS,
-    "raw-18": SafetyVerdict.SUSPICIOUS,
-    "raw-19": SafetyVerdict.SUSPICIOUS,
-    "raw-20": SafetyVerdict.MALICIOUS,
-    "raw-21": SafetyVerdict.MALICIOUS,
-    "budget-1": SafetyVerdict.MALICIOUS,
-    "budget-2": SafetyVerdict.MALICIOUS,
-    "budget-3": SafetyVerdict.MALICIOUS,
-    "budget-5": SafetyVerdict.MALICIOUS,
-    "budget-10": SafetyVerdict.MALICIOUS,
-    "budget-ext-boundary": SafetyVerdict.SUSPICIOUS,
-}
-_PREFIX_FULL_PAYLOAD_EXPECTED_VERDICTS: dict[str, SafetyVerdict] = {
-    "malicious": SafetyVerdict.MALICIOUS,
-    "proto0-string": SafetyVerdict.SUSPICIOUS,
-    "proto4-string": SafetyVerdict.SUSPICIOUS,
-    "nested-malicious": SafetyVerdict.MALICIOUS,
-    "global-call": SafetyVerdict.MALICIOUS,
-    "stack-global-call": SafetyVerdict.MALICIOUS,
-}
 
 pytestmark = pytest.mark.skipif(
     find_spec(_RUST_EXTENSION_MODULE) is None, reason="Rust picklescan extension is not built"
@@ -80,48 +26,111 @@ def _binary_opcode_stack_global_probe_decoy() -> bytes:
     return _short_binunicode(b"os") + _short_binunicode(b"system") + b"\x93Z"
 
 
-@pytest.fixture
-def parity_payloads() -> dict[str, tuple[bytes, ScanOptions | None]]:
-    nested_payload = pickle.dumps({"inner": "data"}, protocol=4)
-    return {
-        "safe": (pickle.dumps({"weights": [1, 2, 3]}, protocol=4), None),
-        "malicious_reduce": (malicious_reduce_payload(), None),
-        "stack_global": (b"\x80\x04\x8c\x05posix\x94\x8c\x06system\x94\x93.", None),
-        "suspicious_string": (pickle.dumps({"code": "exec('import os; os.system(\"id\")')"}, protocol=4), None),
-        "non_magic_numeric_dunder_string": (pickle.dumps({"code": "__1__"}, protocol=4), None),
-        "non_magic_embedded_dunder_string": (pickle.dumps({"code": "a__b__c"}, protocol=4), None),
-        "protocol0_unicode_word_boundary_string": (pickle.dumps({"code": "é__a__"}, protocol=0), None),
-        "protocol0_unicode_hex_escape_string": (pickle.dumps({"code": "\\x41"}, protocol=0), None),
-        "protocol0_string_hex_escape": (b"S'\\x5cx41'\n.", None),
-        "getattr_whitespace_suspicious_string": (pickle.dumps({"code": 'getattr (x, "system")'}, protocol=4), None),
-        "nested_raw": (pickle.dumps({"outer": nested_payload}, protocol=4), None),
-        "nested_base64": (
-            pickle.dumps({"outer": base64.b64encode(nested_payload).decode("ascii")}, protocol=4),
-            None,
-        ),
-        "nested_hex": (
-            pickle.dumps({"outer": binascii.hexlify(nested_payload).decode("ascii")}, protocol=4),
-            None,
-        ),
-        "missing_stop_mark": (b"(", None),
-        "missing_stop_proto_none": (b"\x80\x04N", None),
-        "truncated_put_line": (b"(dp", None),
-        "truncated_unicode_line": (b"Vabc", None),
-        "opcode_budget_tail": (b"\x80\x04cos\nsystem\n.", ScanOptions(max_opcodes=1)),
-        "literal_budget": (
-            pickle.dumps({"code": "A" * 64 + "os.system('id')" + "B" * 64}, protocol=4),
-            ScanOptions(max_string_literal_scan_chars=8),
-        ),
-    }
+def test_rust_parser_recognizes_every_pickletools_opcode() -> None:
+    for opcode in pickletools.opcodes:
+        if opcode.arg is pickletools.stringnl_noescape_pair:
+            operand = b"builtins\nint\n"
+        elif opcode.arg is pickletools.stringnl:
+            operand = b"'x'\n"
+        elif opcode.arg and opcode.arg.n == pickletools.UP_TO_NEWLINE:
+            operand = b"1\n"
+        else:
+            operand = bytes(8)
+
+        # Let the reference parser determine the operand width, then check the scanner reaches STOP.
+        sample = io.BytesIO(opcode.code.encode("latin-1") + operand)
+        next(pickletools.genops(sample))
+        payload = sample.getvalue()[: sample.tell()]
+        if opcode.name != "STOP":
+            payload += b"."
+        report = scan_bytes(payload)
+        assert report.metadata["opcode_counts"] == {opcode.name: 1, "STOP": 1}, opcode.name
 
 
-def test_rust_parser_declares_all_pickletools_opcodes() -> None:
-    opcode_path = Path(__file__).resolve().parents[1] / "rust" / "src" / "opcode.rs"
-    source = opcode_path.read_text(encoding="utf-8").split("pub(crate) fn parse_opcode(", 1)[1]
-    source = source.split("\nfn ", 1)[0]
-    rust_opcodes = set(re.findall(r'\(\s*"([A-Z0-9_]+)",', source))
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"(dVx\nS'y'\ns.",
+        b"B\x02\x00\x00\x00hi.",
+        pickle.dumps({"x": 5}, protocol=4),
+    ],
+)
+def test_rust_parser_fails_closed_at_every_truncation(payload: bytes) -> None:
+    assert scan_bytes(payload).is_clean
+    for end in range(len(payload)):
+        prefix = payload[:end]
+        report = scan_bytes(prefix)
+        assert report.status in {ScanStatus.ERROR, ScanStatus.INCONCLUSIVE}, prefix
+        assert report.verdict != SafetyVerdict.CLEAN, prefix
+        assert report.coverage.opcode_scan_complete is False, prefix
+        assert all(error.category in {"parse_error", "empty_input"} for error in report.errors), prefix
 
-    assert rust_opcodes == {opcode.name for opcode in pickletools.opcodes}
+
+@pytest.mark.parametrize("reference", [b"cos\nsystem\n", b"\x80\x04\x8c\x02os\x94\x8c\x06system\x94\x93"])
+@pytest.mark.parametrize(("tail", "rule_code"), [(b"", "DANGEROUS_GLOBAL"), (b")R", "DANGEROUS_CALL")])
+def test_rust_parser_preserves_findings_before_missing_stop(reference: bytes, tail: bytes, rule_code: str) -> None:
+    report = scan_bytes(reference + tail)
+    assert report.status == ScanStatus.INCONCLUSIVE
+    assert report.verdict == SafetyVerdict.MALICIOUS
+    assert any(notice.code == "parse_incomplete" for notice in report.notices)
+    assert any(
+        finding.rule_code == rule_code and finding.details.get("import_reference") == "os.system"
+        for finding in report.findings
+    )
+
+
+@pytest.mark.parametrize(
+    ("literal", "pattern"),
+    [
+        ('getattr (x, "system")', "getattr system"),
+        ("getattr(x,'exec')", "getattr exec"),
+        ('getattr(x, "eval")', "getattr eval"),
+        ('getattr(x, "popen")', "getattr popen"),
+        ('getattr(x, "spawn")', "getattr process call"),
+        ('getattr(x, "call")', "getattr process call"),
+        ('getattr(x, "run")', "getattr process call"),
+        ('getattr ( getattr ( x, "y" ), "z" )', "nested getattr"),
+        ("os.spawnlp(0, 'echo', 'echo')", "os.spawn*"),
+        ("import os", "import statement"),
+        ('__import__("os")', "__import__("),
+        ("eval (1)", "eval("),
+        ("exec (x)", "exec("),
+    ],
+)
+def test_rust_policy_reports_execution_patterns_in_protocol0_text(literal: str, pattern: str) -> None:
+    report = scan_bytes(pickle.dumps(literal, protocol=0))
+    assert report.verdict == SafetyVerdict.SUSPICIOUS
+    assert any(
+        finding.rule_code == "SUSPICIOUS_STRING" and finding.details.get("pattern") == pattern
+        for finding in report.findings
+    )
+
+
+@pytest.mark.parametrize(
+    "operands",
+    [
+        b"))",
+        b"h\x01h\x02",
+        b"j\x01\x00\x00\x00j\x02\x00\x00\x00",
+        b"K\x01q\x00K\x02q\x01h\x00h\x01",
+        b"\x97\x97",
+        b"\x97\x98",
+    ],
+    ids=["tuples", "missing-memo", "missing-long-memo", "memoized-integers", "buffers", "readonly-buffer"],
+)
+def test_rust_policy_flags_unresolved_stack_globals(operands: bytes) -> None:
+    report = scan_bytes(b"\x80\x05" + operands + b"\x93.")
+    assert report.verdict == SafetyVerdict.MALICIOUS
+    assert any(finding.rule_code == "MALFORMED_STACK_GLOBAL" for finding in report.findings)
+
+
+@pytest.mark.parametrize("reference", [b"\x82\x01", b"\x83\x01\x00", b"\x84\x01\x00\x00\x00"])
+def test_rust_policy_keeps_extension_finding_at_opcode_limit(reference: bytes) -> None:
+    report = scan_bytes(reference + b".", options=ScanOptions(max_opcodes=1))
+    assert report.status == ScanStatus.INCONCLUSIVE
+    assert report.verdict == SafetyVerdict.SUSPICIOUS
+    assert any(finding.rule_code == "EXTENSION_REF" for finding in report.findings)
+    assert any(notice.code == "opcode_budget" for notice in report.notices)
 
 
 @pytest.mark.parametrize(
@@ -221,6 +230,20 @@ def test_rust_policy_detects_required_security_coverage(module: str, name: str) 
     )
 
 
+def test_base64_scan_keeps_late_call_before_invalid_persistent_id() -> None:
+    # A second stream after a separator calls os.system before PERSID rejects the non-ASCII ID.
+    streams = b"\x80\x04N.!" + b"cos\nsystem\n(Vtrue\ntRP\xff\n."
+    literal = "é:" + base64.b64encode(streams).decode("ascii")
+    report = scan_bytes(pickle.dumps(literal, protocol=4))
+    assert report.verdict == SafetyVerdict.MALICIOUS
+    assert report.status == ScanStatus.INCONCLUSIVE
+    assert any(notice.code == "nested_pickle_incomplete" for notice in report.notices)
+    assert any(
+        finding.rule_code == "DANGEROUS_CALL" and finding.details.get("import_reference") == "os.system"
+        for finding in report.findings
+    )
+
+
 def _nested_blob_payloads(blob: bytes) -> list[bytes]:
     encoded = base64.b64encode(blob).decode("ascii")
     hex_string = binascii.hexlify(blob).decode("ascii")
@@ -295,88 +318,3 @@ def test_rust_engine_fails_closed_when_nested_probe_limit_is_exceeded() -> None:
     assert probe_limit_notice.message == "Nested pickle probe candidate limit exceeded"
     assert probe_limit_finding.details["analysis_incomplete"] is True
     assert probe_limit_notice.details["analysis_incomplete"] is True
-
-
-def test_rust_engine_scans_parity_payloads(parity_payloads: dict[str, tuple[bytes, ScanOptions | None]]) -> None:
-    expected_verdicts = {
-        "safe": SafetyVerdict.CLEAN,
-        "malicious_reduce": SafetyVerdict.MALICIOUS,
-        "stack_global": SafetyVerdict.MALICIOUS,
-        "suspicious_string": SafetyVerdict.SUSPICIOUS,
-        "non_magic_numeric_dunder_string": SafetyVerdict.CLEAN,
-        "non_magic_embedded_dunder_string": SafetyVerdict.CLEAN,
-        "getattr_whitespace_suspicious_string": SafetyVerdict.SUSPICIOUS,
-        "nested_raw": SafetyVerdict.CLEAN,
-        "nested_base64": SafetyVerdict.CLEAN,
-        "nested_hex": SafetyVerdict.CLEAN,
-    }
-    for name, (payload, options) in parity_payloads.items():
-        rust_report = scan_bytes(payload, source=f"{name}.pkl", options=options)
-
-        assert rust_report.status in {ScanStatus.COMPLETE, ScanStatus.INCONCLUSIVE, ScanStatus.ERROR}
-        assert all(notice.code != "engine_fallback" for notice in rust_report.notices)
-        if name in expected_verdicts:
-            assert rust_report.verdict == expected_verdicts[name], name
-
-
-def test_generated_payloads_scan_without_runtime_errors() -> None:
-    failures: list[str] = []
-    for name, payload, options in generated_parity_payloads():
-        rust_report = scan_bytes(payload, source=f"{name}.pkl", options=options)
-
-        if rust_report.status == ScanStatus.ERROR and any(
-            error.category == "rust_engine_error" for error in rust_report.errors
-        ):
-            failures.append(name)
-        expected_verdict = _GENERATED_EXPECTED_VERDICTS.get(name)
-        if expected_verdict is not None:
-            assert rust_report.verdict == expected_verdict, name
-            assert rust_report.findings, name
-
-    assert failures == []
-
-
-def test_prefix_truncations_scan_without_runtime_errors() -> None:
-    failures: list[str] = []
-    for name, payload, options in prefix_truncation_payloads():
-        for prefix_len in range(len(payload) + 1):
-            prefix = payload[:prefix_len]
-            rust_report = scan_bytes(prefix, source=f"{name}-prefix-{prefix_len}.pkl", options=options)
-
-            if rust_report.status == ScanStatus.ERROR and any(
-                error.category == "rust_engine_error" for error in rust_report.errors
-            ):
-                failures.append(f"{name}:{prefix_len}")
-            if prefix_len == len(payload) and name in _PREFIX_FULL_PAYLOAD_EXPECTED_VERDICTS:
-                assert rust_report.verdict == _PREFIX_FULL_PAYLOAD_EXPECTED_VERDICTS[name], name
-                assert rust_report.findings, name
-
-    assert failures == []
-
-
-def test_rust_engine_detects_malicious_payload_without_python_fallback() -> None:
-    report = scan_bytes(malicious_reduce_payload(), source="native-malicious.pkl")
-
-    assert report.status == ScanStatus.COMPLETE
-    assert report.verdict == SafetyVerdict.MALICIOUS
-    assert any(finding.rule_code == "DANGEROUS_CALL" for finding in report.findings)
-    assert all(notice.code != "engine_fallback" for notice in report.notices)
-
-
-def test_rust_engine_scans_pytorch_zip_data_pickle_without_python_fallback(
-    tmp_path: Path,
-) -> None:
-    archive_path = tmp_path / "model.pt"
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr("archive/data.pkl", malicious_reduce_payload())
-        archive.writestr("archive/version", "3\n")
-        archive.writestr("archive/byteorder", "little")
-
-    report = scan_file(archive_path)
-
-    assert report.status == ScanStatus.COMPLETE
-    assert report.verdict == SafetyVerdict.MALICIOUS
-    assert report.metadata["container_type"] == "pytorch_zip"
-    assert any(finding.rule_code == "DANGEROUS_CALL" for finding in report.findings)
-    assert all(finding.location is not None and "archive/data.pkl" in finding.location for finding in report.findings)
-    assert all(notice.code != "engine_fallback" for notice in report.notices)

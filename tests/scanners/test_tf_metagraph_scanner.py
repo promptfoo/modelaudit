@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import importlib
 import json
 import os
@@ -618,10 +619,6 @@ def test_tf_metagraph_scanner_redacts_secret_after_encoded_url_path(tmp_path: Pa
     )
 
 
-def test_redact_metagraph_evidence_canonicalizes_wholly_redacted_payload() -> None:
-    assert _redact_metagraph_evidence("A" * (_MAX_ATTR_VALUE_BYTES + 1), max_chars=200) == REDACTED_EVIDENCE_VALUE
-
-
 def test_redact_metagraph_evidence_redacts_complete_payload_with_slashes() -> None:
     encoded_payload = f"{'A' * 130}/{'B' * 20}"
 
@@ -1144,41 +1141,23 @@ def test_tf_metagraph_scanner_func_reference_false_positive_control(tmp_path: Pa
 
 
 def test_tf_metagraph_scanner_detects_split_encoded_payload_and_oversized_attrs(tmp_path: Path) -> None:
-    suspicious_meta = tmp_path / "split-payload.meta"
-    encoded_blob = "A" * 192
-    suspicious_meta.write_bytes(
-        _build_pyfunc_metagraph(
-            "pyfunc_node",
-            {
-                "decoder": "base64.b64decode",
-                "payload": encoded_blob,
-                "script": "A" * (_MAX_ATTR_VALUE_BYTES + 512),
-            },
-        )
+    encoded_blob = base64.b64encode(b"print(42)\n" * 330).decode("ascii")
+    # Trimming the preview must not hide the actual attribute size.
+    oversized = " " * (_MAX_ATTR_VALUE_BYTES + 1)
+    result = _scan_pyfunc_metagraph(
+        tmp_path / "split-payload.meta",
+        "pyfunc_node",
+        {"decoder": "base64.b64decode", "payload": encoded_blob, "script": oversized},
     )
-
-    result = TensorFlowMetaGraphScanner().scan(str(suspicious_meta))
 
     assert result.success is False
-    encoded_payload_issues = [
-        issue for issue in result.issues if issue.message and "Encoded payload indicator found" in issue.message
-    ]
-    assert encoded_payload_issues
-    serialized_result = json.dumps(
-        {
-            "checks": [check.to_dict() for check in result.checks],
-            "issues": [issue.to_dict() for issue in result.issues],
-        }
-    )
-    assert encoded_blob not in serialized_result
-    assert encoded_payload_issues[0].details["value_preview"] == "<redacted>"
-    assert any(
-        issue.message
-        and "Large executable-context attribute detected" in issue.message
-        and issue.details.get("attribute") == "script"
-        and issue.details.get("attribute_length") == _MAX_ATTR_VALUE_BYTES + 512
-        for issue in result.issues
-    )
+    (encoded,) = [issue for issue in result.issues if "Encoded payload indicator found" in issue.message]
+    assert encoded.details["attribute"] == "payload"
+    assert encoded.details["value_preview"] == REDACTED_EVIDENCE_VALUE
+    assert encoded_blob not in result.to_json()
+    (size,) = [issue for issue in result.issues if "Large executable-context attribute detected" in issue.message]
+    assert size.details["attribute"] == "script"
+    assert size.details["attribute_length"] == len(oversized)
 
 
 def test_tf_metagraph_scanner_checkpoint_io_ops_not_critical(tmp_path: Path) -> None:

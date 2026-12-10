@@ -4,6 +4,7 @@ import re
 
 import pytest
 
+from modelaudit.detectors import suspicious_symbols
 from modelaudit.detectors.suspicious_symbols import (
     BINARY_CODE_PATTERNS,
     DANGEROUS_BUILTINS,
@@ -13,7 +14,6 @@ from modelaudit.detectors.suspicious_symbols import (
     SUSPICIOUS_CONFIG_PROPERTIES,
     SUSPICIOUS_GLOBALS,
     SUSPICIOUS_LAYER_TYPES,
-    SUSPICIOUS_METADATA_PATTERNS,
     SUSPICIOUS_OPS,
     SUSPICIOUS_STRING_PATTERNS,
     get_all_suspicious_patterns,
@@ -67,7 +67,7 @@ class TestDangerousBuiltins:
 
     def test_dangerous_builtins_contents(self) -> None:
         assert isinstance(DANGEROUS_BUILTINS, list)
-        for func in ["eval", "exec", "__import__"]:
+        for func in ["eval", "exec", "__import__", "compile", "globals", "locals", "setattr", "getattr"]:
             assert func in DANGEROUS_BUILTINS
 
 
@@ -82,11 +82,6 @@ class TestDangerousOpcodes:
 
 class TestBinaryCodePatterns:
     """Test BINARY_CODE_PATTERNS list."""
-
-    def test_binary_code_patterns_bytes(self) -> None:
-        assert isinstance(BINARY_CODE_PATTERNS, list)
-        for pattern in BINARY_CODE_PATTERNS:
-            assert isinstance(pattern, bytes)
 
     def test_detects_ctypes_cdll(self) -> None:
         """Test that ctypes native code loading patterns are detected."""
@@ -125,56 +120,27 @@ class TestExecutableSignatures:
 class TestSuspiciousStringPatterns:
     """Test SUSPICIOUS_STRING_PATTERNS regex patterns."""
 
-    def test_string_patterns_are_valid_regex(self) -> None:
-        """Test that all string patterns are valid regex."""
-        for pattern in SUSPICIOUS_STRING_PATTERNS:
-            try:
-                re.compile(pattern)
-            except re.error as e:
-                pytest.fail(f"Invalid regex pattern '{pattern}': {e}")
-
     def test_patterns_match_dangerous_code(self) -> None:
-        """Test that patterns correctly match dangerous code examples."""
-        test_cases = [
-            (r"eval\(", "eval('malicious code')"),
-            (r"exec\(", "exec(dangerous_string)"),
-            (r"os\.system", "os.system('rm -rf /')"),
-            (
-                r"subprocess\.(?:Popen|call|check_output)",
-                "subprocess.call(['rm', 'file'])",
-            ),
-            (
-                r"(?<!\w)__(?:reduce(?:_ex)?|setstate|getstate|getnewargs(?:_ex)?|getinitargs|new|class|subclasses|globals|builtins|mro)__(?!\w)",
-                "__reduce__",
-            ),
-            (r"base64\.b64decode", "base64.b64decode(encoded_payload)"),
-            (r"\bimport\s+[\w\.]+", "import os"),
-            (r"\\x[0-9a-fA-F]{2}", "\\x41\\x42\\x43"),
-        ]
-
-        for pattern, test_string in test_cases:
-            assert re.search(pattern, test_string), f"Pattern '{pattern}' failed to match '{test_string}'"
+        for source in (
+            "eval('malicious code')",
+            "exec(dangerous_string)",
+            "os.system('id')",
+            "subprocess.call(['rm', 'file'])",
+            "base64.b64decode(encoded_payload)",
+            "import os",
+            r"\x41\x42\x43",
+            "getattr(os, 'system')('whoami')",
+            "getattr(os,'popen')('id')",
+            "getattr( os , 'spawn' )",
+            "getattr(builtins, 'exec')(code)",
+            "getattr(__builtins__, 'eval')('1+1')",
+            "getattr(getattr(obj, 'os'), 'system')",
+        ):
+            assert any(re.search(pattern, source) for pattern in SUSPICIOUS_STRING_PATTERNS), source
 
     def test_patterns_dont_match_safe_code(self) -> None:
-        """Test that patterns don't match legitimate ML code."""
-        safe_examples = [
-            "torch.nn.Linear(10, 5)",
-            "model.eval()",  # This might match eval( pattern - that's expected
-            "data.shape",
-            "model.parameters()",
-            "important_variable",  # Contains 'import' substring but isn't a module import
-        ]
-
-        # Count false positives for documentation
-        false_positives = []
-        for safe_code in safe_examples:
-            for pattern in SUSPICIOUS_STRING_PATTERNS:
-                if re.search(pattern, safe_code):
-                    false_positives.append((pattern, safe_code))
-
-        # Document known false positives but don't fail
-        # (These are trade-offs between security and usability)
-        print(f"Known false positives: {false_positives}")
+        for source in ("torch.nn.Linear(10, 5)", "data.shape", "model.parameters()", "important_variable"):
+            assert not any(re.search(pattern, source) for pattern in SUSPICIOUS_STRING_PATTERNS), source
 
     def test_magic_method_pattern_only_matches_dangerous_dunders(self) -> None:
         """Common dunder metadata keys should not match the magic-method pattern."""
@@ -187,48 +153,6 @@ class TestSuspiciousStringPatterns:
         benign_examples = ["__version__", "__metadata__", "__schema__", "__name__", "__doc__"]
         for example in benign_examples:
             assert not re.search(magic_method_pattern, example), f"Pattern should not match benign key {example}"
-
-    def test_detects_getattr_system_evasion(self) -> None:
-        """Test that getattr-based system call evasion is detected."""
-        evasion_patterns = [
-            "getattr(os, 'system')('whoami')",
-            "getattr(os,'popen')('cat /etc/passwd')",
-            "getattr( os , 'spawn' )",
-        ]
-        system_pattern = r"getattr\s*\(\s*\w+\s*,\s*['\"]system['\"]\s*\)"
-        popen_pattern = r"getattr\s*\(\s*\w+\s*,\s*['\"]popen['\"]\s*\)"
-        spawn_pattern = r"getattr\s*\(\s*\w+\s*,\s*['\"]spawn['\"]\s*\)"
-
-        assert re.search(system_pattern, evasion_patterns[0])
-        assert re.search(popen_pattern, evasion_patterns[1])
-        assert re.search(spawn_pattern, evasion_patterns[2])
-
-    def test_detects_getattr_exec_evasion(self) -> None:
-        """Test that getattr-based exec/eval evasion is detected."""
-        exec_pattern = r"getattr\s*\(\s*\w+\s*,\s*['\"]exec['\"]\s*\)"
-        eval_pattern = r"getattr\s*\(\s*\w+\s*,\s*['\"]eval['\"]\s*\)"
-
-        assert re.search(exec_pattern, "getattr(builtins, 'exec')(code)")
-        assert re.search(eval_pattern, "getattr(__builtins__, 'eval')('1+1')")
-
-    def test_detects_nested_getattr_chains(self) -> None:
-        """Test that nested getattr chains are detected."""
-        chain_pattern = r"getattr\s*\(\s*getattr\s*\("
-
-        # Nested getattr used to obfuscate attribute access
-        obfuscated = "getattr(getattr(__import__('os'), 'path'), 'join')"
-        assert re.search(chain_pattern, obfuscated)
-
-
-class TestSuspiciousMetadataPatterns:
-    """Test SUSPICIOUS_METADATA_PATTERNS regex patterns."""
-
-    def test_metadata_patterns_valid_regex(self) -> None:
-        for pattern in SUSPICIOUS_METADATA_PATTERNS:
-            try:
-                re.compile(pattern)
-            except re.error as e:
-                pytest.fail(f"Invalid regex pattern '{pattern}': {e}")
 
 
 class TestSuspiciousOps:
@@ -379,58 +303,22 @@ class TestUtilityFunctions:
             ]
 
     def test_validate_patterns(self) -> None:
-        """Test validate_patterns function."""
+        assert validate_patterns() == []
+
+    def test_validate_patterns_with_invalid_entries(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(suspicious_symbols, "SUSPICIOUS_GLOBALS", {123: "*", "valid_module": 123})
+        monkeypatch.setattr(suspicious_symbols, "DANGEROUS_BUILTINS", [123])
+        monkeypatch.setattr(suspicious_symbols, "DANGEROUS_OPCODES", {123})
+        monkeypatch.setattr(suspicious_symbols, "SUSPICIOUS_STRING_PATTERNS", ["["])
+        monkeypatch.setattr(suspicious_symbols, "BINARY_CODE_PATTERNS", ["eval("])
+
         warnings = validate_patterns()
-
-        # Should return list (empty if all patterns valid)
-        assert isinstance(warnings, list)
-
-        # If there are warnings, they should be strings
-        for warning in warnings:
-            assert isinstance(warning, str)
-            assert len(warning) > 0
-
-        # For this test, we expect no warnings with our current patterns
-        assert len(warnings) == 0, f"Pattern validation failed: {warnings}"
-
-    def test_validate_patterns_with_invalid_regex(self) -> None:
-        """Test that validate_patterns catches invalid regex."""
-        # This test would require modifying the patterns temporarily
-        # For now, we just test that the function handles regex errors gracefully
-
-        # Test that the function can be called without errors
-        warnings = validate_patterns()
-        assert isinstance(warnings, list)
-
-    def test_validate_patterns_with_invalid_entries(self) -> None:
-        """Inject invalid entries and verify warnings are produced."""
-        original_globals = SUSPICIOUS_GLOBALS.copy()
-        original_builtins = DANGEROUS_BUILTINS.copy()
-        original_opcodes = DANGEROUS_OPCODES.copy()
-        original_strings = SUSPICIOUS_STRING_PATTERNS.copy()
-
-        try:
-            SUSPICIOUS_GLOBALS[123] = "*"  # type: ignore[index]
-            SUSPICIOUS_GLOBALS["valid_module"] = 123  # type: ignore[assignment]
-            DANGEROUS_BUILTINS.append(123)  # type: ignore[arg-type]
-            DANGEROUS_OPCODES.add(123)  # type: ignore[arg-type]
-            SUSPICIOUS_STRING_PATTERNS.append("[")
-
-            warnings = validate_patterns()
-
-            # Since we removed unreachable type checks, we now only validate:
-            # 1. Functions must be '*' or list (for valid module names)
-            # 2. Invalid regex patterns
-            assert any("Functions must be '*'" in w for w in warnings)
-            assert any("Invalid regex pattern" in w for w in warnings)
-            assert len(warnings) >= 2
-        finally:
-            SUSPICIOUS_GLOBALS.clear()
-            SUSPICIOUS_GLOBALS.update(original_globals)
-            DANGEROUS_BUILTINS[:] = original_builtins
-            DANGEROUS_OPCODES.clear()
-            DANGEROUS_OPCODES.update(original_opcodes)
-            SUSPICIOUS_STRING_PATTERNS[:] = original_strings
+        assert any(w.startswith("Invalid regex pattern '['") for w in warnings)
+        assert "Module name must be string: 123" in warnings
+        assert "Functions must be '*' or list for module valid_module" in warnings
+        assert "Builtin name must be string: 123" in warnings
+        assert "Opcode name must be string: 123" in warnings
+        assert "Binary code pattern must be bytes: 'eval('" in warnings
 
 
 class TestSecurityCoverage:

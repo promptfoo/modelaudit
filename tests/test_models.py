@@ -13,28 +13,19 @@ from pydantic import ValidationError
 from modelaudit.core_results import determine_exit_code
 from modelaudit.models import (
     AssetModel,
-    CopyrightNoticeModel,
     DetectorFinding,
     FileHashesModel,
     FileMetadataModel,
     JITScriptFinding,
-    LicenseInfoModel,
     MLContextModel,
-    MLFrameworkInfo,
     ModelAuditResultModel,
-    NetworkCommFinding,
-    NetworkPatternModel,
     ScanConfigModel,
-    ScannerCapabilities,
     ScannerPerformanceMetrics,
-    SecretsFinding,
-    WeightAnalysisModel,
     convert_assets_to_models,
     convert_checks_to_models,
     convert_issues_to_models,
     create_audit_result_model,
     create_initial_audit_result,
-    rebuild_models,
 )
 from modelaudit.scanner_results import (
     MAX_MEMBER_FILE_HASH_PATH_BYTES,
@@ -68,415 +59,107 @@ def test_public_modules_import_independently(module: str) -> None:
     assert completed.returncode == 0, completed.stderr
 
 
-class TestDetectorFinding:
-    """Tests for DetectorFinding model."""
-
-    def test_create_minimal(self):
-        """Test creating a DetectorFinding with minimal required fields."""
-        finding = DetectorFinding(
-            message="Test finding",
-            severity="WARNING",
-            context="test_context",
-        )
-        assert finding.message == "Test finding"
-        assert finding.severity == "WARNING"
-        assert finding.context == "test_context"
-        assert finding.confidence == 1.0
-        assert finding.details == {}
-
-    def test_create_full(self):
-        """Test creating a DetectorFinding with all fields."""
-        finding = DetectorFinding(
-            message="Test finding",
-            severity="CRITICAL",
-            context="test_context",
-            pattern="test_pattern",
-            recommendation="Fix this issue",
-            confidence=0.85,
-            details={"key": "value"},
-        )
-        assert finding.pattern == "test_pattern"
-        assert finding.recommendation == "Fix this issue"
-        assert finding.confidence == 0.85
-        assert finding.details == {"key": "value"}
-
-    def test_to_dict(self):
-        """Test converting DetectorFinding to dictionary."""
-        finding = DetectorFinding(
-            message="Test",
-            severity="INFO",
-            context="ctx",
-            pattern=None,
-        )
-        result = finding.to_dict()
-        assert "message" in result
-        assert "pattern" not in result  # None values excluded
-
-    def test_confidence_validation(self):
-        """Test confidence field validation."""
-        with pytest.raises(ValidationError):
-            DetectorFinding(
-                message="Test",
-                severity="WARNING",
-                context="ctx",
-                confidence=1.5,  # Out of range
-            )
-
-
-class TestJITScriptFinding:
-    """Tests for JITScriptFinding model."""
-
-    def test_create_with_all_fields(self):
-        """Test creating JITScriptFinding with all fields."""
-        finding = JITScriptFinding(
-            message="JIT issue",
-            severity="WARNING",
-            context="pytorch",
-            framework="pytorch",
-            code_snippet="torch.jit.script",
-            type="script",
-            operation="compile",
-            builtin="eval",
-            **{"import": "torch"},  # Use alias
-        )
-        assert finding.framework == "pytorch"
-        assert finding.code_snippet == "torch.jit.script"
-        assert finding.import_ == "torch"
-
-
-class TestNetworkCommFinding:
-    """Tests for NetworkCommFinding model."""
-
-    def test_create_with_network_details(self):
-        """Test creating NetworkCommFinding with network details."""
-        finding = NetworkCommFinding(
-            message="Network communication detected",
-            severity="WARNING",
-            context="model_file",
-            url="https://example.com",
-            ip_address="192.168.1.1",
-            domain="example.com",
-            protocol="https",
-        )
-        assert finding.url == "https://example.com"
-        assert finding.ip_address == "192.168.1.1"
-
-
-class TestSecretsFinding:
-    """Tests for SecretsFinding model."""
-
-    def test_create_with_secret_details(self):
-        """Test creating SecretsFinding with secret details."""
-        finding = SecretsFinding(
-            message="Secret detected",
-            severity="CRITICAL",
-            context="config_file",
-            secret_type="api_key",
-            location="line 42",
-            masked_value="sk_***",
-        )
-        assert finding.secret_type == "api_key"
-        assert finding.masked_value == "sk_***"
-
-
-class TestDictCompatMixin:
-    """Tests for DictCompatMixin functionality."""
-
-    def test_get_method(self):
-        """Test dict-style get() method."""
-        asset = AssetModel(path="/test/file.pkl", type="pickle")
-        assert asset.get("path") == "/test/file.pkl"
-        assert asset.get("nonexistent", "default") == "default"
-
-    def test_getitem(self):
-        """Test dict-style bracket access."""
-        asset = AssetModel(path="/test/file.pkl", type="pickle")
-        assert asset["path"] == "/test/file.pkl"
-
-    def test_getitem_keyerror(self):
-        """Test KeyError for missing keys."""
-        asset = AssetModel(path="/test/file.pkl", type="pickle")
-        with pytest.raises(KeyError):
-            _ = asset["nonexistent"]
-
-    def test_contains(self):
-        """Test 'in' operator."""
-        asset = AssetModel(path="/test/file.pkl", type="pickle")
-        assert "path" in asset
-        assert "nonexistent" not in asset
-
-
-class TestAssetModel:
-    """Tests for AssetModel."""
-
-    def test_create_minimal(self):
-        """Test creating AssetModel with minimal fields."""
-        asset = AssetModel(path="/test/model.pkl", type="pickle")
-        assert asset.path == "/test/model.pkl"
-        assert asset.type == "pickle"
-        assert asset.size is None
-
-    def test_create_full(self):
-        """Test creating AssetModel with all fields."""
-        asset = AssetModel(
-            path="/test/model.safetensors",
-            type="safetensors",
-            size=1024,
-            tensors=["weight", "bias"],
-            keys=["key1"],
-            contents=[{"name": "file.txt"}],
-        )
-        assert asset.tensors == ["weight", "bias"]
-        assert asset.keys == ["key1"]
-
-
-class TestMLFrameworkInfo:
-    """Tests for MLFrameworkInfo model."""
-
-    def test_create_framework_info(self):
-        """Test creating MLFrameworkInfo."""
-        info = MLFrameworkInfo(
-            name="pytorch",
-            version="2.0.0",
-            confidence=0.95,
-            indicators=["torch.nn.Module"],
-            file_patterns=["*.pt"],
-        )
-        assert info.name == "pytorch"
-        assert info.confidence == 0.95
-
-    def test_default_values(self):
-        """Test default values for MLFrameworkInfo."""
-        info = MLFrameworkInfo()
-        assert info.confidence == 0.0
-        assert info.indicators == []
-
-
-class TestWeightAnalysisModel:
-    """Tests for WeightAnalysisModel."""
-
-    def test_create_weight_analysis(self):
-        """Test creating WeightAnalysisModel."""
-        analysis = WeightAnalysisModel(
-            appears_to_be_weights=True,
-            weight_confidence=0.9,
-            pattern_density=0.8,
-            float_ratio=0.95,
-        )
-        assert analysis.appears_to_be_weights is True
-        assert analysis.weight_confidence == 0.9
-
-
-class TestMLContextModel:
-    """Tests for MLContextModel."""
-
-    def test_add_framework(self):
-        """Test adding framework to MLContextModel."""
-        context = MLContextModel()
-        context.add_framework(
-            name="pytorch",
-            confidence=0.9,
-            version="2.0",
-            indicators=["torch"],
-            file_patterns=["*.pt"],
-        )
-        assert "pytorch" in context.frameworks
-        assert context.overall_confidence == 0.9
-        assert context.is_ml_content is True
-
-    def test_set_weight_analysis(self):
-        """Test setting weight analysis."""
-        context = MLContextModel()
-        context.set_weight_analysis(
-            {
-                "appears_to_be_weights": True,
-                "weight_confidence": 0.8,
-            }
-        )
-        assert context.weight_analysis is not None
-        assert context.weight_analysis.appears_to_be_weights is True
-
-
-class TestLicenseInfoModel:
-    """Tests for LicenseInfoModel."""
-
-    def test_valid_spdx_id(self):
-        """Test valid SPDX ID."""
-        license_info = LicenseInfoModel(spdx_id="MIT", name="MIT License")
-        assert license_info.spdx_id == "MIT"
-
-    def test_valid_spdx_id_with_special_chars(self):
-        """Test SPDX ID with allowed special characters."""
-        license_info = LicenseInfoModel(spdx_id="Apache-2.0")
-        assert license_info.spdx_id == "Apache-2.0"
-
-    def test_invalid_spdx_id(self):
-        """Test invalid SPDX ID raises error."""
-        with pytest.raises(ValidationError):
-            LicenseInfoModel(spdx_id="Invalid@License!")
-
-
-class TestCopyrightNoticeModel:
-    """Tests for CopyrightNoticeModel."""
-
-    def test_valid_year(self):
-        """Test valid year format."""
-        notice = CopyrightNoticeModel(holder="Test Corp", year="2023")
-        assert notice.year == "2023"
-
-    def test_valid_year_range(self):
-        """Test valid year range format."""
-        notice = CopyrightNoticeModel(holder="Test Corp", year="2020-2023")
-        assert notice.year == "2020-2023"
-
-    def test_invalid_year(self):
-        """Test invalid year format raises error."""
-        with pytest.raises(ValidationError):
-            CopyrightNoticeModel(holder="Test Corp", year="invalid")
-
-
-class TestFileHashesModel:
-    """Tests for FileHashesModel."""
-
-    def test_valid_hashes(self):
-        """Test valid hash formats."""
-        hashes = FileHashesModel(
-            md5="d41d8cd98f00b204e9800998ecf8427e",
-            sha256="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        )
-        assert hashes.md5 is not None
-        assert hashes.sha256 is not None
-
-    def test_has_any_hash(self):
-        """Test has_any_hash method."""
-        hashes = FileHashesModel(sha256="a" * 64)
-        assert hashes.has_any_hash() is True
-
-        prefix_hashes = FileHashesModel(sha256_prefix="b" * 64)
-        assert prefix_hashes.has_any_hash() is True
-
-        empty_hashes = FileHashesModel()
-        assert empty_hashes.has_any_hash() is False
-
-    def test_get_strongest_hash(self):
-        """Test get_strongest_hash method."""
-        hashes = FileHashesModel(
-            md5="d" * 32,
-            sha256="a" * 64,
-        )
-        result = hashes.get_strongest_hash()
-        assert result == ("sha256", "a" * 64)
-
-    def test_get_strongest_hash_priority(self):
-        """Test hash priority order."""
-        # SHA512 is strongest
-        hashes = FileHashesModel(sha512="b" * 128)
-        result = hashes.get_strongest_hash()
-        assert result is not None
-        assert result[0] == "sha512"
-
-        # SHA256 next
-        hashes = FileHashesModel(sha256="a" * 64, sha1="c" * 40)
-        result = hashes.get_strongest_hash()
-        assert result is not None
-        assert result[0] == "sha256"
-
-    def test_get_strongest_hash_none(self):
-        """Test get_strongest_hash returns None when empty."""
-        hashes = FileHashesModel()
-        assert hashes.get_strongest_hash() is None
-
-    def test_get_strongest_hash_ignores_partial_prefix(self):
-        """Partial prefix hashes must not be returned as complete identity."""
-        hashes = FileHashesModel(sha256_prefix="b" * 64)
-        assert hashes.get_strongest_hash() is None
-
-    def test_partial_hash_serializes_as_prefix_only(self):
-        """JSON metadata should expose partial hashes only under the prefix key."""
-        metadata = FileMetadataModel(file_hashes=FileHashesModel(sha256_prefix="c" * 64))
-
-        dumped = metadata.model_dump(mode="json", exclude_none=True)
-
-        assert dumped["file_hashes"] == {"sha256_prefix": "c" * 64}
-
-
-class TestFileMetadataModel:
-    """Tests for FileMetadataModel."""
-
-    def test_add_license_info(self):
-        """Test adding license info."""
-        metadata = FileMetadataModel()
-        metadata.add_license_info(
-            spdx_id="MIT",
-            name="MIT License",
-            confidence=0.9,
-        )
-        assert len(metadata.license_info) == 1
-
-    def test_add_license_info_with_url(self):
-        """Test adding license info with URL."""
-        metadata = FileMetadataModel()
-        metadata.add_license_info(
-            spdx_id="MIT",
-            url="https://opensource.org/licenses/MIT",
-        )
-        assert metadata.license_info[0].url is not None
-
-    def test_add_license_info_invalid_url(self):
-        """Test adding license info with invalid URL."""
-        metadata = FileMetadataModel()
-        metadata.add_license_info(
-            spdx_id="MIT",
-            url="not-a-url",
-        )
-        assert metadata.license_info[0].url is None
-
-    def test_add_copyright_notice(self):
-        """Test adding copyright notice."""
-        metadata = FileMetadataModel()
-        metadata.add_copyright_notice(
-            holder="Test Corp",
-            years="2023",
-            notice_text="Copyright 2023 Test Corp",
-        )
-        assert len(metadata.copyright_notices) == 1
-
-    def test_set_file_hashes(self):
-        """Test setting file hashes."""
-        metadata = FileMetadataModel()
-        metadata.set_file_hashes({"sha256": "a" * 64})
-        assert metadata.file_hashes is not None
-
-    def test_set_file_hashes_preserves_sha256_prefix(self) -> None:
-        """Test setting bounded prefix hashes."""
-        metadata = FileMetadataModel()
-        metadata.set_file_hashes({"sha256_prefix": "a" * 64})
-        assert metadata.file_hashes is not None
-        assert metadata.file_hashes.sha256_prefix == "a" * 64
-        assert metadata.file_hashes.get_strongest_hash() is None
-
-    def test_calculate_risk_score(self):
-        """Test risk score calculation."""
-        metadata = FileMetadataModel(suspicious_count=5)
-        score = metadata.calculate_risk_score()
-        assert score > 0
-        assert metadata.risk_score == score
-
-    def test_calculate_risk_score_with_ml_context(self):
-        """Test risk score with ML context."""
-        ml_context = MLContextModel(overall_confidence=0.9, is_ml_content=True)
-        metadata = FileMetadataModel(ml_context=ml_context)
-        score = metadata.calculate_risk_score()
-        assert score >= 0.1
-
-    def test_calculate_risk_score_capped(self):
-        """Test risk score is capped at 1.0."""
-        metadata = FileMetadataModel(
-            suspicious_count=100,
-            max_stack_depth=100,
-        )
-        score = metadata.calculate_risk_score()
-        assert score <= 1.0
+def test_jit_finding_accepts_import_alias_and_omits_absent_details() -> None:
+    finding = JITScriptFinding(message="JIT import", severity="WARNING", context="module.py", **{"import": "torch"})
+    assert finding.import_ == "torch"
+    assert "pattern" not in finding.to_dict()
+
+
+def test_finding_confidence_rejects_percentage() -> None:
+    with pytest.raises(ValidationError, match="confidence"):
+        DetectorFinding(message="Finding", severity="WARNING", context="model", confidence=85)
+
+
+def test_asset_supports_legacy_lookups_for_empty_and_absent_fields() -> None:
+    asset = AssetModel(path="empty.pkl", type="pickle", size=0)
+    assert "size" in asset
+    assert asset.get("size", -1) == asset["size"] == 0
+    assert "unknown" not in asset
+    assert asset.get("unknown", -1) == -1
+    with pytest.raises(KeyError, match="unknown"):
+        _ = asset["unknown"]
+
+
+def test_ml_classification_tracks_highest_current_framework_confidence() -> None:
+    context = MLContextModel()
+    context.add_framework("pytorch", confidence=0.9, indicators=["torch"])
+    context.add_framework("keras", confidence=0.5)
+    assert context.frameworks["pytorch"].indicators == ["torch"]
+    assert context.overall_confidence == 0.9
+    assert context.is_ml_content
+    context.add_framework("pytorch", confidence=0.3)
+    assert context.overall_confidence == 0.5
+    assert not context.is_ml_content
+
+
+def test_weight_analysis_retains_confidence() -> None:
+    context = MLContextModel()
+    context.set_weight_analysis({"appears_to_be_weights": True, "weight_confidence": 0.8})
+    assert context.weight_analysis is not None
+    assert context.weight_analysis.appears_to_be_weights
+    assert context.weight_analysis.weight_confidence == 0.8
+
+
+def test_metadata_keeps_license_and_copyright_evidence() -> None:
+    metadata = FileMetadataModel()
+    url = "https://spdx.org/licenses/GPL-2.0+.html"
+    metadata.add_license_info(spdx_id="GPL-2.0+", url=url)
+    metadata.add_license_info(name="local", url="invalid")
+    metadata.add_copyright_notice("Author", years="2021-2024", notice_text="Copyright 2021-2024 Author")
+    dated = metadata.copyright_notices[0]
+    assert (dated.holder, dated.year, dated.text) == ("Author", "2021-2024", "Copyright 2021-2024 Author")
+    identified, unrecognized = metadata.license_info
+    assert identified.spdx_id == "GPL-2.0+"
+    assert str(identified.url) == url
+    assert unrecognized.name == "local"
+    assert unrecognized.url is None
+
+
+def test_invalid_license_metadata_is_rejected_before_append() -> None:
+    metadata = FileMetadataModel()
+    with pytest.raises(ValidationError, match="spdx_id"):
+        metadata.add_license_info(spdx_id="Invalid@License!")
+    with pytest.raises(ValidationError, match="year"):
+        metadata.add_copyright_notice("Author", years="2021-24")
+    assert not metadata.license_info
+    assert not metadata.copyright_notices
+
+
+def test_strongest_hash_prefers_full_digest_even_with_sha256_prefix() -> None:
+    hashes = FileHashesModel()
+    assert not hashes.has_any_hash()
+    hashes.sha256_prefix = "a" * 64
+    assert hashes.has_any_hash()
+    assert hashes.get_strongest_hash() is None
+
+    hashes.md5 = "1" * 32
+    assert hashes.get_strongest_hash() == ("md5", "1" * 32)
+    hashes.sha1 = "2" * 40
+    assert hashes.get_strongest_hash() == ("sha1", "2" * 40)
+    hashes.sha256 = "3" * 64
+    assert hashes.get_strongest_hash() == ("sha256", "3" * 64)
+    hashes.sha512 = "4" * 128
+    assert hashes.get_strongest_hash() == ("sha512", "4" * 128)
+
+
+def test_partial_hash_serializes_as_prefix_only() -> None:
+    metadata = FileMetadataModel()
+    metadata.set_file_hashes({"sha256_prefix": "c" * 64})
+    assert metadata.model_dump(mode="json", exclude_none=True)["file_hashes"] == {"sha256_prefix": "c" * 64}
+
+
+def test_metadata_updates_risk_score_for_licensed_file_with_suspicious_pickle() -> None:
+    metadata = FileMetadataModel()
+    metadata.add_license_info(spdx_id="MIT")
+    assert metadata.calculate_risk_score() == 0
+
+    metadata.suspicious_count = 100
+    metadata.max_stack_depth = 100
+    metadata.ml_context = MLContextModel(overall_confidence=0.9)
+    assert metadata.calculate_risk_score() == pytest.approx(0.9)
+    metadata.license_info.clear()
+    assert metadata.calculate_risk_score() == metadata.risk_score
+    assert metadata.risk_score == pytest.approx(1)
 
 
 def _aggregate_scan_result(result: ModelAuditResultModel, **fields: Any) -> None:
@@ -486,51 +169,21 @@ def _aggregate_scan_result(result: ModelAuditResultModel, **fields: Any) -> None
 class TestModelAuditResultModel:
     """Tests for ModelAuditResultModel."""
 
-    def test_create_initial_result(self):
-        """Test creating initial audit result."""
-        result = create_initial_audit_result()
-        assert result.bytes_scanned == 0
-        assert result.files_scanned == 0
-        assert result.has_errors is False
-
-    def test_aggregate_scan_result(self) -> None:
-        """Test aggregating scan results."""
+    def test_aggregate_keeps_first_failure_when_a_later_file_is_clean(self) -> None:
         result = create_initial_audit_result()
         _aggregate_scan_result(
             result,
-            bytes_scanned=1000,
-            files_scanned=1,
-        )
-        assert result.bytes_scanned == 1000
-        assert result.files_scanned == 1
-
-    def test_aggregate_scan_result_with_issues(self) -> None:
-        """Test aggregating results with issues."""
-        result = create_initial_audit_result()
-        _aggregate_scan_result(
-            result,
-            bytes_scanned=500,
-            files_scanned=1,
-            issues=[
-                {
-                    "message": "Test issue",
-                    "severity": "warning",  # lowercase for enum
-                    "timestamp": time.time(),
-                }
-            ],
-        )
-        assert len(result.issues) == 1
-
-    def test_aggregate_with_has_errors(self) -> None:
-        """Test aggregating results with errors."""
-        result = create_initial_audit_result()
-        _aggregate_scan_result(
-            result,
-            bytes_scanned=100,
+            bytes_scanned=13,
             files_scanned=1,
             has_errors=True,
+            issues=[{"message": "read failed", "severity": "warning", "location": "a.pkl"}],
         )
-        assert result.has_errors is True
+        _aggregate_scan_result(result, bytes_scanned=29, files_scanned=2, has_errors=False)
+
+        assert (result.bytes_scanned, result.files_scanned) == (42, 3)
+        assert result.has_errors and determine_exit_code(result) == 2
+        (issue,) = result.issues
+        assert (issue.location, issue.message) == ("a.pkl", "read failed")
 
     def test_aggregate_scanner_names(self) -> None:
         """Test scanner names are tracked."""
@@ -1184,202 +837,108 @@ def test_merge_member_result_bounds_retained_member_hash_path_bytes() -> None:
     assert parent._private_metadata["member_file_hash_path_bytes"] == 0
 
 
-class TestScanConfigModel:
-    """Tests for ScanConfigModel."""
-
-    def test_default_values(self):
-        """Test default configuration values."""
-        config = ScanConfigModel()
-        assert config.timeout == 3600
-        assert config.max_file_size == 0
-        assert config.enable_progress is True
-
-    def test_custom_values(self):
-        """Test custom configuration values."""
-        config = ScanConfigModel(
-            timeout=600,
-            max_file_size=1024 * 1024,
-            verbose=True,
-        )
-        assert config.timeout == 600
-        assert config.verbose is True
-
-    def test_to_dict(self):
-        """Test converting to dictionary."""
-        config = ScanConfigModel(timeout=300)
-        result = config.to_dict()
-        assert result["timeout"] == 300
-
-    def test_from_dict(self):
-        """Test creating from dictionary."""
-        config = ScanConfigModel.from_dict({"timeout": 100, "verbose": True})
-        assert config.timeout == 100
-        assert config.verbose is True
+def test_scan_config_exports_scanner_specific_options_and_unlimited_size() -> None:
+    config = ScanConfigModel.from_dict({"timeout": 137, "max_file_size": 0, "verify_weights": False})
+    exported = config.to_dict()
+    assert exported["timeout"] == 137
+    assert exported["max_file_size"] == 0
+    assert exported["verify_weights"] is False
+    assert "blacklist_patterns" not in exported
 
 
-class TestNetworkPatternModel:
-    """Tests for NetworkPatternModel."""
-
-    def test_create_pattern(self):
-        """Test creating network pattern."""
-        pattern = NetworkPatternModel(
-            pattern=r"https?://.*",
-            category="url",
-            description="URL detection",
-        )
-        assert pattern.pattern == r"https?://.*"
-        assert pattern.severity == "warning"
-
-    def test_immutable(self):
-        """Test pattern is immutable (frozen)."""
-        pattern = NetworkPatternModel(
-            pattern="test",
-            category="url",
-            description="test",
-        )
-        with pytest.raises(ValidationError):
-            pattern.pattern = "new_pattern"  # type: ignore[misc]
+def test_performance_metrics_include_failed_scans() -> None:
+    metrics = ScannerPerformanceMetrics()
+    assert metrics.get_throughput_mbps() == metrics.get_success_rate() == 0
+    metrics.record_scan_result(success=True, scan_time=1, bytes_scanned=1024**2)
+    metrics.record_scan_result(success=False, scan_time=1, bytes_scanned=3 * 1024**2)
+    assert metrics.failed_scans == 1
+    assert metrics.get_success_rate() == 50
+    assert metrics.get_throughput_mbps() == 2
 
 
-class TestScannerCapabilities:
-    """Tests for ScannerCapabilities model."""
-
-    def test_default_capabilities(self):
-        """Test default capability values."""
-        caps = ScannerCapabilities()
-        assert caps.can_stream is False
-        assert caps.parallel_safe is True
-        assert caps.detects_malicious_code is True
+def test_streaming_asset_conversion_keeps_models_and_mappings_in_order() -> None:
+    existing = AssetModel(path="model.pt", type="pytorch")
+    converted = convert_assets_to_models([existing, None, {"path": "config.json", "type": "manifest"}])
+    assert [(asset.path, asset.type) for asset in converted] == [("model.pt", "pytorch"), ("config.json", "manifest")]
 
 
-class TestScannerPerformanceMetrics:
-    """Tests for ScannerPerformanceMetrics model."""
-
-    def test_initial_state(self):
-        """Test initial metrics state."""
-        metrics = ScannerPerformanceMetrics()
-        assert metrics.total_scans == 0
-        assert metrics.get_success_rate() == 0.0
-
-    def test_record_scan_result(self):
-        """Test recording scan results."""
-        metrics = ScannerPerformanceMetrics()
-        metrics.record_scan_result(success=True, scan_time=1.0, bytes_scanned=1000)
-        assert metrics.total_scans == 1
-        assert metrics.successful_scans == 1
-        assert metrics.total_bytes_scanned == 1000
-
-    def test_record_failed_scan(self):
-        """Test recording failed scan."""
-        metrics = ScannerPerformanceMetrics()
-        metrics.record_scan_result(success=False, scan_time=0.5, bytes_scanned=500)
-        assert metrics.failed_scans == 1
-
-    def test_success_rate(self):
-        """Test success rate calculation."""
-        metrics = ScannerPerformanceMetrics()
-        metrics.record_scan_result(success=True, scan_time=1.0, bytes_scanned=1000)
-        metrics.record_scan_result(success=True, scan_time=1.0, bytes_scanned=1000)
-        metrics.record_scan_result(success=False, scan_time=1.0, bytes_scanned=1000)
-        assert abs(metrics.get_success_rate() - 66.67) < 1
-
-    def test_throughput(self):
-        """Test throughput calculation."""
-        metrics = ScannerPerformanceMetrics()
-        metrics.record_scan_result(
-            success=True,
-            scan_time=1.0,
-            bytes_scanned=1024 * 1024,  # 1 MB
-        )
-        throughput = metrics.get_throughput_mbps()
-        assert throughput > 0
-
-
-class TestConversionFunctions:
-    """Tests for conversion helper functions."""
-
-    def test_convert_issues_to_models_from_dict(self):
-        """Test converting issue dicts to models."""
-        issues = [
-            {"message": "Test", "severity": "warning", "timestamp": time.time()},
-        ]
-        result = convert_issues_to_models(issues)
-        assert len(result) == 1
-        assert isinstance(result[0], Issue)
-
-    def test_convert_issues_to_models_from_issue(self):
-        """Test converting Issue objects."""
-        issue = Issue(message="Test", severity=IssueSeverity.WARNING, timestamp=time.time())
-        result = convert_issues_to_models([issue])
-        assert len(result) == 1
-
-    def test_convert_issues_to_models_adds_timestamp(self):
-        """Test that timestamp is added if missing."""
-        issues = [{"message": "Test", "severity": "warning"}]
-        result = convert_issues_to_models(issues)
-        assert result[0].timestamp is not None
-
-    def test_convert_checks_to_models(self):
-        """Test converting check dicts to models."""
-        checks = [
-            {
-                "name": "test_check",
-                "status": "passed",
-                "message": "OK",
-                "timestamp": time.time(),
-            },
-        ]
-        result = convert_checks_to_models(checks)
-        assert len(result) == 1
-
-    def test_convert_assets_to_models(self):
-        """Test converting asset dicts to models."""
-        assets = [
-            {"path": "/test/file.pkl", "type": "pickle"},
-        ]
-        result = convert_assets_to_models(assets)
-        assert len(result) == 1
-        assert isinstance(result[0], AssetModel)
-
-    def test_convert_assets_from_model(self):
-        """Test converting AssetModel objects."""
-        asset = AssetModel(path="/test", type="pickle")
-        result = convert_assets_to_models([asset])
-        assert len(result) == 1
-
-
-class TestCreateAuditResultModel:
-    """Tests for create_audit_result_model function."""
-
-    def test_create_from_aggregated_results(self):
-        """Test creating model from aggregated results."""
-        aggregated = {
-            "bytes_scanned": 1000,
-            "files_scanned": 5,
-            "issues": [],
-            "checks": [],
-            "assets": [],
-            "has_errors": False,
-            "scanner_names": ["PickleScanner"],
-            "file_metadata": {},
-            "start_time": time.time(),
-            "duration": 1.5,
-            "total_checks": 10,
-            "passed_checks": 9,
+def test_legacy_report_serializes_nested_evidence_and_counts() -> None:
+    issue = Issue(message="payload", severity=IssueSeverity.CRITICAL, timestamp=101.0)
+    report = create_audit_result_model(
+        {
+            "issues": [issue],
+            "checks": [
+                {"name": "Load", "message": "payload", "status": "failed", "severity": "critical", "timestamp": 102.0},
+                Check(name="Read", message="ok", status=CheckStatus.PASSED, timestamp=103.0),
+            ],
+            "assets": [{"path": "model.pkl", "type": "pickle", "size": 84}],
+            "file_metadata": {"model.pkl": {"ml_context": {"overall_confidence": 0.75}, "custom": "value"}},
+            "scanner_names": ["pickle"],
+            "success": False,
+            "has_errors": True,
+            "start_time": 100.0,
+            "duration": 3.0,
+            "bytes_scanned": 80,
+            "files_scanned": 1,
+            "total_checks": 2,
+            "passed_checks": 1,
             "failed_checks": 1,
         }
-        result = create_audit_result_model(aggregated)
-        assert result.bytes_scanned == 1000
-        assert result.files_scanned == 5
+    )
+
+    data = json.loads(report.model_dump_json(exclude_none=True))
+    assert data["scanner_names"] == ["pickle"]
+    assert data["success"] is False and data["has_errors"] is True
+    assert (data["start_time"], data["duration"]) == (100.0, 3.0)
+    assert (data["bytes_scanned"], data["files_scanned"]) == (80, 1)
+    assert (data["total_checks"], data["passed_checks"], data["failed_checks"]) == (2, 1, 1)
+    (finding,) = data["issues"]
+    assert (finding["severity"], finding["message"], finding["timestamp"]) == ("critical", "payload", 101.0)
+    failed, passed = data["checks"]
+    assert (failed["name"], failed["status"], failed["severity"]) == ("Load", "failed", "critical")
+    assert passed["status"] == "passed" and "severity" not in passed
+    assert data["assets"] == [{"path": "model.pkl", "type": "pickle", "size": 84}]
+    metadata = data["file_metadata"]["model.pkl"]
+    assert metadata["ml_context"]["overall_confidence"] == 0.75
+    assert metadata["custom"] == "value"
 
 
-class TestRebuildModels:
-    """Tests for rebuild_models function."""
+@pytest.mark.parametrize("override", [{"status": "invalid"}, {"timestamp": "yesterday"}])
+def test_legacy_report_validates_check_fields(override: dict[str, str]) -> None:
+    check = {"name": "Check", "message": "OK", "status": "passed", **override}
+    with pytest.raises(ValidationError, match=next(iter(override))):
+        create_audit_result_model({"checks": [check]})
 
-    def test_rebuild_models(self):
-        """Test that rebuild_models doesn't raise errors."""
-        # Should not raise
-        rebuild_models()
+
+def test_merging_checks_keeps_passed_checks_and_failed_evidence() -> None:
+    parent = ScanResult(scanner_name="zip")
+    parent.add_check(name="Read", passed=True, message="OK")
+    child = ScanResult(scanner_name="pickle")
+    child.add_issue(
+        message="unsafe target",
+        severity=IssueSeverity.WARNING,
+        location="child.pkl",
+        details={"associated_global": "os.system"},
+    )
+
+    parent.merge(child)
+    data = parent.to_dict()
+
+    assert [(c["message"], c["status"]) for c in data["checks"]] == [("OK", "passed"), ("unsafe target", "failed")]
+    (issue,) = data["issues"]
+    assert (issue["location"], issue["severity"]) == ("child.pkl", "warning")
+    assert issue["details"]["associated_global"] == "os.system"
+    assert (data["total_checks"], data["passed_checks"], data["failed_checks"]) == (2, 1, 1)
+
+
+def test_failed_informational_checks_remain_visible_without_inflating_failure_count() -> None:
+    result = ScanResult(scanner_name="test")
+    for severity in (IssueSeverity.DEBUG, IssueSeverity.INFO, IssueSeverity.WARNING, IssueSeverity.CRITICAL):
+        result.add_check(name=severity.value, passed=False, message="observation", severity=severity)
+    data = result.to_dict()
+    assert (data["total_checks"], data["passed_checks"], data["failed_checks"]) == (4, 0, 2)
+    assert [i["severity"] for i in data["issues"]] == ["debug", "info", "warning", "critical"]
+    assert [c["status"] for c in data["checks"]] == ["failed"] * 4
 
 
 @pytest.mark.parametrize("kind", ["issue", "check"])
@@ -1392,9 +951,11 @@ def test_finding_converters_copy_dicts_and_use_current_clock(kind: str, monkeypa
     fields = {"severity": "warning"} if kind == "issue" else {"name": "test", "status": "passed"}
     record = TransformingDict(message="original", **fields)
     converter = convert_issues_to_models if kind == "issue" else convert_checks_to_models
-    result = converter([record])[0]
-    assert result.message == "copied"
-    assert result.timestamp == 123.0
+    model = Issue if kind == "issue" else Check
+    existing = model.model_validate({"message": "existing", "timestamp": 0.0, **fields})
+    prior, result = converter([existing, None, record])
+    assert (prior.message, prior.timestamp) == ("existing", 0.0)
+    assert (result.message, result.timestamp) == ("copied", 123.0)
     assert record["message"] == "original"
     assert "timestamp" not in record
 

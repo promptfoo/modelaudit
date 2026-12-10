@@ -17,8 +17,7 @@ import pytest
 
 from modelaudit import core
 from modelaudit.cache import get_cache_manager, reset_cache_manager
-from modelaudit.cache.optimized_config import build_cache_version_context
-from modelaudit.scanner_selection import normalize_scanner_selection_config
+from modelaudit.models import ModelAuditResultModel
 from modelaudit.scanners.base import CheckStatus, IssueSeverity, ScanResult
 from modelaudit.scanners.torchserve_mar_scanner import TorchServeMarScanner
 from modelaudit.scanners.zip_scanner import ZipScanner
@@ -108,64 +107,33 @@ def _build_malicious_pickle() -> bytes:
     return pickle.dumps(SystemCommandPayload("echo torchserve-mar-test", lambda: os_module.system))
 
 
-def _failed_checks(result: ScanResult, check_name: str) -> list[Any]:
+def _failed_checks(result: ScanResult | ModelAuditResultModel, check_name: str) -> list[Any]:
     return [check for check in result.checks if check.name == check_name and check.status == CheckStatus.FAILED]
 
 
-def _checks_named(result: ScanResult, check_name: str) -> list[Any]:
+def _checks_named(result: ScanResult | ModelAuditResultModel, check_name: str) -> list[Any]:
     return [check for check in result.checks if check.name == check_name]
 
 
-def _assert_inconclusive_aggregate_not_cached(
-    path: Path,
-    expected_reason: str,
-    cache_dir: Path,
-    **scan_kwargs: Any,
-) -> None:
+def _scan_incomplete_mar(path: Path, reason: str, **scan_kwargs: Any) -> ModelAuditResultModel:
+    cache_dir = str(path.parent / "cache")
     with IsolatedCacheManager(reset_cache_manager):
-        first = core.scan_model_directory_or_file(
-            str(path),
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-            **scan_kwargs,
+        manager = get_cache_manager(cache_dir, enabled=True)
+        report = core.scan_model_directory_or_file(
+            str(path), cache_enabled=True, cache_dir=cache_dir, min_cache_file_size=0, **scan_kwargs
         )
-        second = core.scan_model_directory_or_file(
-            str(path),
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-            **scan_kwargs,
-        )
+        stats = manager.get_stats()
+        assert stats["enabled"]
+        assert stats["total_entries"] == 0
 
-        for aggregate in (first, second):
-            metadata = aggregate.file_metadata[str(path)]
-            assert metadata["scan_outcome"] == "inconclusive"
-            assert expected_reason in metadata["scan_outcome_reasons"]
-            assert not [
-                issue for issue in aggregate.issues if issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
-            ]
-            assert core.determine_exit_code(aggregate) == 2
-
-        top_level_config = normalize_scanner_selection_config(
-            {
-                "blacklist_patterns": None,
-                "max_file_size": 0,
-                "max_total_size": 0,
-                "timeout": 3600,
-                "skip_file_types": True,
-                "strict_license": False,
-                "cache_enabled": True,
-                "cache_dir": str(cache_dir),
-                "min_cache_file_size": 0,
-                **scan_kwargs,
-            }
-        )
-        cached_parent = get_cache_manager(str(cache_dir), enabled=True).get_cached_result(
-            str(path),
-            version_context=build_cache_version_context(top_level_config),
-        )
-        assert cached_parent is None
+    metadata = report.file_metadata[str(path)]
+    assert metadata["analysis_incomplete"] is True
+    assert metadata["scan_outcome"] == "inconclusive"
+    assert reason in metadata["scan_outcome_reasons"]
+    assert not any(issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in report.issues)
+    assert report.success is False
+    assert core.determine_exit_code(report) == 2
+    return report
 
 
 def test_can_handle_valid_mar_archive(tmp_path: Path) -> None:
@@ -198,20 +166,11 @@ def test_depth_limit_returns_inconclusive_exit_code_without_security_finding(tmp
         tmp_path, b"def handle(data, context):\n    return data\n", filename="bounded_depth.mar"
     )
 
-    direct = TorchServeMarScanner(config={"_mar_depth": 1, "max_mar_depth": 1}).scan(str(mar_path))
-    _assert_inconclusive_aggregate_not_cached(
-        mar_path,
-        "torchserve_mar_depth_limit",
-        tmp_path / "depth-limit-cache",
-        _mar_depth=1,
-        max_mar_depth=1,
-    )
+    result = _scan_incomplete_mar(mar_path, "torchserve_mar_depth_limit", _mar_depth=1, max_mar_depth=1)
 
-    depth_checks = _failed_checks(direct, "TorchServe MAR Depth Limit")
+    depth_checks = _failed_checks(result, "TorchServe MAR Depth Limit")
     assert len(depth_checks) == 1
     assert depth_checks[0].severity == IssueSeverity.INFO
-    assert direct.metadata["scan_outcome"] == "inconclusive"
-    assert "torchserve_mar_depth_limit" in direct.metadata["scan_outcome_reasons"]
 
 
 def test_scan_benign_mar_with_safe_handler(tmp_path: Path) -> None:
@@ -643,16 +602,10 @@ def test_unreadable_handler_returns_inconclusive_exit_code_and_is_not_cached(
     )
     _install_member_read_failure(monkeypatch, "handler.py")
 
-    direct = TorchServeMarScanner().scan(str(mar_path))
-    handler_failures = _failed_checks(direct, "TorchServe Handler Static Analysis")
+    result = _scan_incomplete_mar(mar_path, "torchserve_handler_read_failed")
+    handler_failures = _failed_checks(result, "TorchServe Handler Static Analysis")
     assert len(handler_failures) == 1
     assert handler_failures[0].severity == IssueSeverity.INFO
-    assert "torchserve_handler_read_failed" in direct.metadata["scan_outcome_reasons"]
-    _assert_inconclusive_aggregate_not_cached(
-        mar_path,
-        "torchserve_handler_read_failed",
-        tmp_path / "handler-read-cache",
-    )
 
 
 def test_unparseable_handler_returns_inconclusive_exit_code_and_is_not_cached(tmp_path: Path) -> None:
@@ -660,16 +613,10 @@ def test_unparseable_handler_returns_inconclusive_exit_code_and_is_not_cached(tm
         tmp_path, b"def handle(data, context):\n    return (\n", filename="unparseable_handler.mar"
     )
 
-    direct = TorchServeMarScanner().scan(str(mar_path))
-    handler_failures = _failed_checks(direct, "TorchServe Handler Static Analysis")
+    result = _scan_incomplete_mar(mar_path, "torchserve_handler_parse_failed")
+    handler_failures = _failed_checks(result, "TorchServe Handler Static Analysis")
     assert len(handler_failures) == 1
     assert handler_failures[0].severity == IssueSeverity.INFO
-    assert "torchserve_handler_parse_failed" in direct.metadata["scan_outcome_reasons"]
-    _assert_inconclusive_aggregate_not_cached(
-        mar_path,
-        "torchserve_handler_parse_failed",
-        tmp_path / "handler-parse-cache",
-    )
 
 
 def test_scan_detects_getattr_wrapped_handler_execution_primitive(tmp_path: Path) -> None:
@@ -3376,19 +3323,11 @@ def test_benign_mar_entry_limit_returns_inconclusive_exit_code(tmp_path: Path) -
         filename="benign_entry_limit.mar",
     )
 
-    direct = TorchServeMarScanner(config={"max_mar_entries": 3}).scan(str(mar_path))
-    _assert_inconclusive_aggregate_not_cached(
-        mar_path,
-        "torchserve_mar_entry_limit",
-        tmp_path / "benign-entry-limit-cache",
-        max_mar_entries=3,
-    )
+    result = _scan_incomplete_mar(mar_path, "torchserve_mar_entry_limit", max_mar_entries=3)
 
-    entry_limit_failures = _failed_checks(direct, "TorchServe MAR Entry Limit")
+    entry_limit_failures = _failed_checks(result, "TorchServe MAR Entry Limit")
     assert len(entry_limit_failures) == 1
     assert entry_limit_failures[0].severity == IssueSeverity.INFO
-    assert not [issue for issue in direct.issues if issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}]
-    assert direct.metadata["scan_outcome"] == "inconclusive"
 
 
 def test_non_handler_python_analysis_respects_uncompressed_budget(tmp_path: Path) -> None:
@@ -3406,21 +3345,13 @@ def test_non_handler_python_analysis_respects_uncompressed_budget(tmp_path: Path
         member_sizes = {info.filename: info.file_size for info in archive.infolist()}
 
     budget = member_sizes["MAR-INF/MANIFEST.json"] + member_sizes["handler.py"]
-    result = TorchServeMarScanner(config={"max_mar_uncompressed_bytes": budget}).scan(str(mar_path))
+    result = _scan_incomplete_mar(mar_path, "torchserve_mar_uncompressed_budget", max_mar_uncompressed_bytes=budget)
 
     non_handler_failures = _failed_checks(result, "MAR Non-Handler Python Analysis")
     assert len(non_handler_failures) == 0
     budget_failures = _failed_checks(result, "TorchServe MAR Uncompressed Size Budget")
     assert len(budget_failures) == 1
     assert budget_failures[0].severity == IssueSeverity.INFO
-    assert result.success is False
-    assert result.metadata["analysis_incomplete"] is True
-    _assert_inconclusive_aggregate_not_cached(
-        mar_path,
-        "torchserve_mar_uncompressed_budget",
-        tmp_path / "non-handler-budget-cache",
-        max_mar_uncompressed_bytes=budget,
-    )
 
 
 def test_non_handler_python_analysis_handles_valueerror_from_ast_parse(
@@ -3449,7 +3380,7 @@ def test_non_handler_python_analysis_handles_valueerror_from_ast_parse(
 
     monkeypatch.setattr(TorchServeMarScanner, "_parse_python_source", parse_with_valueerror)
 
-    result = TorchServeMarScanner().scan(str(mar_path))
+    result = _scan_incomplete_mar(mar_path, "torchserve_non_handler_python_parse_failed")
 
     non_handler_failures = _failed_checks(result, "MAR Non-Handler Python Analysis")
     assert any(
@@ -3460,13 +3391,6 @@ def test_non_handler_python_analysis_handles_valueerror_from_ast_parse(
         for check in non_handler_failures
     )
     assert not _failed_checks(result, "TorchServe MAR Scan")
-    assert result.success is False
-    assert "torchserve_non_handler_python_parse_failed" in result.metadata["scan_outcome_reasons"]
-    _assert_inconclusive_aggregate_not_cached(
-        mar_path,
-        "torchserve_non_handler_python_parse_failed",
-        tmp_path / "non-handler-parse-cache",
-    )
 
 
 def test_non_handler_python_analysis_read_failure_is_reported_without_aborting(
@@ -3485,7 +3409,7 @@ def test_non_handler_python_analysis_read_failure_is_reported_without_aborting(
 
     _install_member_read_failure(monkeypatch, "utils.py")
 
-    result = TorchServeMarScanner().scan(str(mar_path))
+    result = _scan_incomplete_mar(mar_path, "torchserve_non_handler_python_read_failed")
 
     non_handler_failures = _failed_checks(result, "MAR Non-Handler Python Analysis")
     assert any(
@@ -3496,13 +3420,6 @@ def test_non_handler_python_analysis_read_failure_is_reported_without_aborting(
         for check in non_handler_failures
     )
     assert not _failed_checks(result, "TorchServe MAR Scan")
-    assert result.success is False
-    assert "torchserve_non_handler_python_read_failed" in result.metadata["scan_outcome_reasons"]
-    _assert_inconclusive_aggregate_not_cached(
-        mar_path,
-        "torchserve_non_handler_python_read_failed",
-        tmp_path / "non-handler-read-cache",
-    )
 
 
 def test_scan_resolves_bare_module_handler_names(tmp_path: Path) -> None:
@@ -3609,16 +3526,8 @@ def test_scan_fails_closed_when_manifest_payload_falls_after_entry_limit(tmp_pat
         filename="late_payload_after_entry_limit.mar",
     )
 
-    result = TorchServeMarScanner(config={"max_mar_entries": 3}).scan(str(mar_path))
-    _assert_inconclusive_aggregate_not_cached(
-        mar_path,
-        "torchserve_mar_entry_limit",
-        tmp_path / "late-payload-entry-cache",
-        max_mar_entries=3,
-    )
+    result = _scan_incomplete_mar(mar_path, "torchserve_mar_entry_limit", max_mar_entries=3)
 
-    assert result.success is False
-    assert result.metadata["analysis_incomplete"] is True
     entry_limit_checks = _failed_checks(result, "TorchServe MAR Entry Limit")
     coverage_checks = _failed_checks(result, "TorchServe Manifest Referenced Payload Coverage")
     assert len(entry_limit_checks) == 1
@@ -3668,16 +3577,8 @@ def test_scan_fails_closed_when_manifest_payload_exceeds_member_limit(tmp_path: 
         filename="serialized_payload_too_large.mar",
     )
 
-    result = TorchServeMarScanner(config={"max_mar_member_bytes": 128}).scan(str(mar_path))
-    _assert_inconclusive_aggregate_not_cached(
-        mar_path,
-        "torchserve_mar_member_size_limit",
-        tmp_path / "payload-member-cache",
-        max_mar_member_bytes=128,
-    )
+    result = _scan_incomplete_mar(mar_path, "torchserve_mar_member_size_limit", max_mar_member_bytes=128)
 
-    assert result.success is False
-    assert result.metadata["analysis_incomplete"] is True
     member_limit_checks = _failed_checks(result, "TorchServe MAR Member Size Limit")
     coverage_checks = _failed_checks(result, "TorchServe Manifest Referenced Payload Coverage")
     assert len(member_limit_checks) == 1
@@ -3703,16 +3604,8 @@ def test_scan_fails_closed_when_manifest_payload_falls_after_uncompressed_budget
         member_sizes = {info.filename: info.file_size for info in archive.infolist()}
 
     budget = member_sizes["MAR-INF/MANIFEST.json"] + member_sizes["handler.py"]
-    result = TorchServeMarScanner(config={"max_mar_uncompressed_bytes": budget}).scan(str(mar_path))
-    _assert_inconclusive_aggregate_not_cached(
-        mar_path,
-        "torchserve_mar_uncompressed_budget",
-        tmp_path / "payload-budget-cache",
-        max_mar_uncompressed_bytes=budget,
-    )
+    result = _scan_incomplete_mar(mar_path, "torchserve_mar_uncompressed_budget", max_mar_uncompressed_bytes=budget)
 
-    assert result.success is False
-    assert result.metadata["analysis_incomplete"] is True
     budget_checks = _failed_checks(result, "TorchServe MAR Uncompressed Size Budget")
     coverage_checks = _failed_checks(result, "TorchServe Manifest Referenced Payload Coverage")
     assert len(budget_checks) == 1
@@ -3756,17 +3649,11 @@ def test_unreadable_symlink_target_returns_inconclusive_exit_code(tmp_path: Path
     with zipfile.ZipFile(mar_path, "a") as archive:
         archive.writestr(symlink_info, b"a" * 4097)
 
-    direct = TorchServeMarScanner().scan(str(mar_path))
-    _assert_inconclusive_aggregate_not_cached(
-        mar_path,
-        "torchserve_mar_symlink_target_read_failed",
-        tmp_path / "symlink-read-cache",
-    )
+    result = _scan_incomplete_mar(mar_path, "torchserve_mar_symlink_target_read_failed")
 
-    symlink_failures = _failed_checks(direct, "TorchServe MAR Symlink Safety Validation")
+    symlink_failures = _failed_checks(result, "TorchServe MAR Symlink Safety Validation")
     assert len(symlink_failures) == 1
     assert symlink_failures[0].severity == IssueSeverity.INFO
-    assert "torchserve_mar_symlink_target_read_failed" in direct.metadata["scan_outcome_reasons"]
 
 
 def test_scan_allows_normalized_safe_member_names(tmp_path: Path) -> None:
@@ -4129,16 +4016,10 @@ def test_unexpected_scan_failure_returns_inconclusive_exit_code_and_is_not_cache
 
     monkeypatch.setattr(TorchServeMarScanner, "_scan_archive_members", fail_archive_member_scan)
 
-    direct = TorchServeMarScanner().scan(str(mar_path))
-    scan_failures = _failed_checks(direct, "TorchServe MAR Scan")
+    result = _scan_incomplete_mar(mar_path, "torchserve_mar_scan_failed")
+    scan_failures = _failed_checks(result, "TorchServe MAR Scan")
     assert len(scan_failures) == 1
     assert scan_failures[0].severity == IssueSeverity.INFO
-    assert "torchserve_mar_scan_failed" in direct.metadata["scan_outcome_reasons"]
-    _assert_inconclusive_aggregate_not_cached(
-        mar_path,
-        "torchserve_mar_scan_failed",
-        tmp_path / "scan-failure-cache",
-    )
 
 
 def test_scan_redacts_url_like_manifest_references(tmp_path: Path) -> None:
@@ -4775,7 +4656,7 @@ def test_scan_bounds_requirements_reads_to_dedicated_limit(
         filename="requirements_oversized.mar",
     )
 
-    result = TorchServeMarScanner(config={"max_mar_member_bytes": 1024 * 1024}).scan(str(mar_path))
+    result = _scan_incomplete_mar(mar_path, "torchserve_requirements_size_limit", max_mar_member_bytes=1024 * 1024)
     requirements_failures = _failed_checks(result, "TorchServe Requirements Supply Chain Analysis")
     coverage_failures = _failed_checks(result, "TorchServe Requirements Supply Chain Coverage")
 
@@ -4785,13 +4666,6 @@ def test_scan_bounds_requirements_reads_to_dedicated_limit(
     assert any(
         "exceeds size limit" in member["message"]
         for member in coverage_failures[0].details.get("incomplete_requirements_members", [])
-    )
-    assert "torchserve_requirements_size_limit" in result.metadata["scan_outcome_reasons"]
-    _assert_inconclusive_aggregate_not_cached(
-        mar_path,
-        "torchserve_requirements_size_limit",
-        tmp_path / "requirements-size-cache",
-        max_mar_member_bytes=1024 * 1024,
     )
 
 
