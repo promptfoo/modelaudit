@@ -462,11 +462,16 @@ def write_ordered_hf_tokenizer_json(
     model_fields: str = '"type":"BPE","vocab":{"hello":0},"merges":[]',
     version_json: str = '"1.0"',
 ) -> Path:
-    padding = f',"padding":"{"x" * padding_size}"' if padding_size else ""
-    path.write_text(
-        (f'{{"version":{version_json},"added_tokens":[],"model":{{{model_fields}}}{padding}{late_fields}}}'),
-        encoding="utf-8",
-    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write(f'{{"version":{version_json},"added_tokens":[],"model":{{{model_fields}}}')
+        if padding_size:
+            handle.write(',"padding":"')
+            chunk_size = 1024 * 1024
+            for offset in range(0, padding_size, chunk_size):
+                handle.write("x" * min(chunk_size, padding_size - offset))
+            handle.write('"')
+        handle.write(f"{late_fields}}}")
     return path
 
 
@@ -514,16 +519,10 @@ def write_malicious_lightgbm(path: Path, valid: bool = True) -> None:
     path.write_text(body, encoding="utf-8")
 
 
-def bpe_merges_payload(min_bytes: int = 3 * 1024 * 1024) -> bytes:
-    lines = ["#version: 0.2"]
-    total_bytes = len(lines[0]) + 1
-    index = 0
-    while total_bytes <= min_bytes:
-        line = f"token_{index % 8192} token_{(index * 17) % 8192}"
-        lines.append(line)
-        total_bytes += len(line) + 1
-        index += 1
-    return ("\n".join(lines) + "\n").encode("utf-8")
+def bpe_merges_payload() -> bytes:
+    # In MessagePack, UTF-8 "é" is true (0xc3) followed by a nine-byte string (0xa9).
+    # Each merge line consumes a string node, exhausting the 4,096-node probe if text loses ownership.
+    return b"#version: 0.2\n" + "éton nant\n".encode() * 4097
 
 
 def joblib_numpy_wrapper_control(
@@ -679,7 +678,9 @@ def write_delayed_flax_cntk_overlap(path: Path) -> None:
         {"params": {"w": [1, 2, 3]}, "__reduce__": "attacker_callable"},
         use_bin_type=True,
     )
-    path.write_bytes(prefix + structure + (b"\xc0" * (FLAX_MSGPACK_STRUCTURE_READ_BYTES + 1)) + delayed_flax_root)
+    # Empty arrays exhaust the structural probe before it reaches the late root.
+    padding = flax_msgpack_scanner.msgpack.packb([]) * (FLAX_MSGPACK_STRUCTURE_READ_BYTES + 1)
+    path.write_bytes(prefix + structure + padding + delayed_flax_root)
 
 
 def corrupt_zip_member_crc(path: Path, member_name: str) -> None:

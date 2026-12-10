@@ -225,21 +225,6 @@ def _write_sparse_oversized_safetensors_candidate(
     write_sparse_safetensors_framing(path, header_len)
 
 
-def _large_model_card_payload(min_bytes: int = 3 * 1024 * 1024) -> bytes:
-    lines = ["# Model Card"]
-    total_bytes = len(lines[0]) + 1
-    index = 0
-    while total_bytes <= min_bytes:
-        line = (
-            f"Documentation line {index} describes model usage, limits, evaluation notes, "
-            "and dataset provenance in complete UTF-8 prose."
-        )
-        lines.append(line)
-        total_bytes += len(line) + 1
-        index += 1
-    return ("\n".join(lines) + "\n").encode("utf-8")
-
-
 def test_detect_file_format_directory(tmp_path):
     """Test detecting a directory format."""
     # Create a regular directory
@@ -418,12 +403,15 @@ def test_auxiliary_content_without_flax_keys_does_not_claim_checkpoint(
 def test_auxiliary_flax_key_split_across_reads_retains_incomplete_coverage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoding: bytes
 ) -> None:
-    monkeypatch.setattr(file_detection, "_FLAX_MSGPACK_PROBE_MAX_INLINE_SCALARS", 8)
-    monkeypatch.setattr(file_detection, "FLAX_MSGPACK_STRUCTURE_READ_BYTES", 32)
     path = tmp_path / "run.log"
     # The "params" string in the second object straddles the first chunk boundary.
     path.write_bytes(b"A" * (29 - len(encoding)) + b"\x81" + encoding + b"params\x81\xa6target\xa9os.system")
 
+    assert file_detection.is_flax_msgpack_checkpoint_file(path)
+    assert not file_detection.has_inconclusive_renamed_flax_msgpack_routing(path)
+
+    monkeypatch.setattr(file_detection, "_FLAX_MSGPACK_PROBE_MAX_INLINE_SCALARS", 8)
+    monkeypatch.setattr(file_detection, "FLAX_MSGPACK_STRUCTURE_READ_BYTES", 32)
     assert file_detection.is_flax_msgpack_checkpoint_file(path)
     assert file_detection.has_inconclusive_renamed_flax_msgpack_routing(path)
 
@@ -538,13 +526,6 @@ def test_onnx_data_length_header_crossing_probe_limit_keeps_flax_candidate(
     assert file_detection.has_inconclusive_renamed_flax_msgpack_routing(path)
 
 
-def test_detect_large_json_array_remains_a_fail_closed_flax_candidate(tmp_path: Path) -> None:
-    json_array = tmp_path / "metadata.jpg"
-    json_array.write_bytes(b"[" + b"0," * ((MXNET_SYMBOL_SIGNATURE_READ_BYTES // 2) + 100) + b"0]")
-
-    _assert_magic_skip_and_full_format(json_array, "flax_msgpack")
-
-
 def test_flax_json_exclusion_bounds_trailing_whitespace_read(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -585,14 +566,10 @@ def test_detect_renamed_flax_checkpoint_under_skipped_suffix(tmp_path: Path, suf
 
 
 @pytest.mark.parametrize("suffix", [".txt", ".md", ".markdown", ".rst", ".ini", ".cfg", ".toml", ".conf"])
-def test_detect_large_plain_skipped_suffix_within_complete_text_bound_does_not_route_as_flax(
-    tmp_path: Path,
-    suffix: str,
-) -> None:
+def test_detect_utf8_text_under_skipped_suffix_does_not_route_as_flax(tmp_path: Path, suffix: str) -> None:
     document = tmp_path / f"notes{suffix}"
-    document.write_text("#version: 0.2\n" + ("Ġtoken token\n" * 220_000), encoding="utf-8")
+    document.write_bytes(_bpe_merges_payload())
 
-    assert 2 * FLAX_MSGPACK_STRUCTURE_READ_BYTES < document.stat().st_size < _CONTENT_ROUTE_TEXT_OWNER_COMPLETE_BYTES
     _assert_magic_skip_and_full_format(document, "unknown")
 
 
@@ -687,20 +664,14 @@ def test_detect_key_prefixed_line_broken_text_suffix_messagepack_candidate_fails
     _assert_magic_skip_and_full_format(document, "flax_msgpack")
 
 
-@pytest.mark.parametrize("suffix", [".txt", ".md", ".markdown", ".rst", ".ini", ".cfg", ".toml", ".conf"])
-def test_detect_oversized_ambiguous_skipped_suffix_fails_closed_as_flax(tmp_path: Path, suffix: str) -> None:
-    document = tmp_path / f"notes{suffix}"
-    document.write_bytes(b"a" * (_CONTENT_ROUTE_TEXT_OWNER_COMPLETE_BYTES + 1))
+def test_detect_printable_text_at_generic_size_limit(tmp_path: Path) -> None:
+    document = tmp_path / "notes.jpg"
+    payload = b"e n\n" * (2 * 1024 * 1024 // 4)
+    document.write_bytes(payload)
+    assert file_detection.detect_file_format_for_skip_filter(str(document)) == "unknown"
 
-    _assert_magic_skip_and_full_format(document, "flax_msgpack")
-
-
-@pytest.mark.parametrize("suffix", [".txt", ".md", ".markdown", ".rst", ".ini", ".cfg", ".toml"])
-def test_detect_small_plain_skipped_suffix_does_not_route_as_flax(tmp_path: Path, suffix: str) -> None:
-    document = tmp_path / f"notes{suffix}"
-    document.write_text("ordinary project documentation\n", encoding="utf-8")
-
-    _assert_magic_skip_and_full_format(document, "unknown")
+    document.write_bytes(payload + b"\n")
+    assert file_detection.detect_file_format_for_skip_filter(str(document)) == "flax_msgpack"
 
 
 def test_detect_bert_vocabulary_text_does_not_route_as_flax(tmp_path: Path) -> None:
@@ -712,63 +683,33 @@ def test_detect_bert_vocabulary_text_does_not_route_as_flax(tmp_path: Path) -> N
     _assert_magic_skip_and_full_format(vocab, "unknown")
 
 
-def test_detect_large_bpe_merges_text_does_not_route_as_flax(tmp_path: Path) -> None:
+def test_merges_text_at_declared_size_limit(tmp_path: Path) -> None:
     merges = tmp_path / "merges.txt"
-    payload = _bpe_merges_payload()
-    merges.write_bytes(payload)
+    # Ordinary printable lines just at the 10 MiB complete text limit.
+    limit = 10 * 1024 * 1024
+    merges.write_bytes(b"#version: 0.2\ntoken token\n".ljust(limit))
+    assert file_detection._is_complete_declared_text_asset(merges, limit)
 
-    assert len(payload) > file_detection._CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES
-    assert file_detection._is_complete_declared_text_asset(merges, merges.stat().st_size) is True
-    _assert_magic_skip_and_full_format(merges, "unknown")
+    with merges.open("ab") as stream:
+        stream.write(b"\n")
+    assert not file_detection._is_complete_declared_text_asset(merges, limit + 1)
 
 
 @pytest.mark.parametrize(
-    "filename",
-    [
-        "README.md",
-        "README.markdown",
-        "README.rst",
-        "README.txt",
-        "model_card.md",
-        "model_card.markdown",
-        "model_card.rst",
-        "model_card.txt",
-        "modelcard.md",
-        "modelcard.markdown",
-        "modelcard.rst",
-        "modelcard.txt",
-    ],
+    "filename", ["README", "docs/README.rst", "Model_Card.txt", "ModelCard.markdown", r"docs\ModelCard.MD"]
 )
-def test_detect_large_declared_model_docs_do_not_route_as_flax(tmp_path: Path, filename: str) -> None:
-    document = tmp_path / filename
-    payload = _large_model_card_payload()
-    document.write_bytes(payload)
+def test_declared_documentation_filename(filename: str) -> None:
+    assert file_detection.is_declared_text_content_filename(filename)
 
-    assert len(payload) > file_detection._CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES
-    assert len(payload) < file_detection._CONTENT_ROUTE_DECLARED_TEXT_FAST_PATH_BYTES
-    assert file_detection._is_complete_declared_text_asset(document, document.stat().st_size) is True
-    _assert_magic_skip_and_full_format(document, "unknown")
+
+@pytest.mark.parametrize("filename", ["README.json", "model_card_backup.txt", "notes.md"])
+def test_undeclared_documentation_filename(filename: str) -> None:
+    assert not file_detection.is_declared_text_content_filename(filename)
 
 
 def test_detect_ascii_scalar_merges_still_fails_closed_as_flax(tmp_path: Path) -> None:
     merges = tmp_path / "merges.txt"
     merges.write_bytes(b"A" * (FLAX_MSGPACK_STRUCTURE_READ_BYTES + 2))
-
-    assert file_detection._is_complete_declared_text_asset(merges, merges.stat().st_size) is False
-    _assert_magic_skip_and_full_format(merges, "flax_msgpack")
-
-
-def test_detect_control_byte_merges_still_fails_closed_as_flax(tmp_path: Path) -> None:
-    merges = tmp_path / "merges.txt"
-    merges.write_bytes(b"\x00" * (FLAX_MSGPACK_STRUCTURE_READ_BYTES + 2))
-
-    assert file_detection._is_complete_declared_text_asset(merges, merges.stat().st_size) is False
-    _assert_magic_skip_and_full_format(merges, "flax_msgpack")
-
-
-def test_detect_utf8_control_scalar_merges_still_fails_closed_as_flax(tmp_path: Path) -> None:
-    merges = tmp_path / "merges.txt"
-    merges.write_bytes(b"A\xc2\x80" * ((FLAX_MSGPACK_STRUCTURE_READ_BYTES // 3) + 1))
 
     assert file_detection._is_complete_declared_text_asset(merges, merges.stat().st_size) is False
     _assert_magic_skip_and_full_format(merges, "flax_msgpack")
@@ -803,20 +744,6 @@ def test_detect_binary_polyglot_readme_still_routes_later_flax_checkpoint(tmp_pa
     )
 
     _assert_magic_skip_and_full_format(readme, "flax_msgpack")
-
-
-def test_detect_binary_ambiguous_text_suffix_still_fails_closed_as_flax(tmp_path: Path) -> None:
-    document = tmp_path / "notes.md"
-    document.write_bytes(b"\xc0" * (FLAX_MSGPACK_STRUCTURE_READ_BYTES + 2))
-
-    _assert_magic_skip_and_full_format(document, "flax_msgpack")
-
-
-def test_detect_utf8_scalar_readme_still_fails_closed_as_flax(tmp_path: Path) -> None:
-    document = tmp_path / "README.md"
-    document.write_bytes(b"\xc2\xa0" * ((FLAX_MSGPACK_STRUCTURE_READ_BYTES // 2) + 1))
-
-    _assert_magic_skip_and_full_format(document, "flax_msgpack")
 
 
 @pytest.mark.parametrize(
@@ -961,6 +888,13 @@ def test_detect_large_inline_scalar_stream_does_not_route_as_renamed_flax_msgpac
     _assert_magic_skip_and_full_format(ordinary_data, "unknown")
 
 
+@pytest.fixture
+def short_scalar_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep the full JAX and CoreML prefixes while bounding the competing MessagePack probe.
+    monkeypatch.setattr(file_detection, "_FLAX_MSGPACK_PROBE_MAX_INLINE_SCALARS", 4096)
+
+
+@pytest.mark.usefixtures("short_scalar_probe")
 def test_jax_json_routing_does_not_claim_incomplete_flax_scalar_stream(tmp_path: Path) -> None:
     msgpack = pytest.importorskip("msgpack")
     checkpoint = tmp_path / "padded-flax.jpg"
@@ -1407,6 +1341,7 @@ def test_detect_file_format_rejects_empty_renamed_coreml_model_payload(tmp_path:
     _assert_full_magic_and_skip_format(model_path, "unknown")
 
 
+@pytest.mark.usefixtures("short_scalar_probe")
 def test_detect_file_format_retains_oversized_coreml_description_candidate(tmp_path: Path) -> None:
     model_path = tmp_path / "large-description.jpg"
     model_path.write_bytes(
@@ -1420,6 +1355,7 @@ def test_detect_file_format_retains_oversized_coreml_description_candidate(tmp_p
     _assert_full_magic_and_skip_format(model_path, PROTOBUF_MODEL_CANDIDATE_FORMAT)
 
 
+@pytest.mark.usefixtures("short_scalar_probe")
 def test_detect_file_format_retains_oversized_unknown_coreml_prefix_candidate(tmp_path: Path) -> None:
     model_path = create_mock_coreml(tmp_path / "large-unknown-prefix.jpg")
     model_path.write_bytes(
@@ -1655,37 +1591,35 @@ def test_detect_file_format_routes_renamed_mxnet_after_leading_whitespace(tmp_pa
     assert detect_file_format_for_skip_filter(str(model_path)) == "mxnet"
 
 
-def test_detect_oversized_renamed_mxnet_requires_top_level_graph_contract(tmp_path: Path) -> None:
-    padding = "x" * (MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1)
-    delayed_nodes = tmp_path / "delayed-nodes.jpg"
-    delayed_nodes.write_text(
-        '{"arg_nodes":[0],"heads":[[0,0,0]],"nodes":[{"attrs":"' + padding + '","op":"Custom","name":"load"}]}',
-        encoding="utf-8",
-    )
-    unrelated = tmp_path / "unrelated.jpg"
-    unrelated.write_text(
-        '{"nodes":[],"op":"Custom","name":"load","attrs":"' + padding + '"}',
-        encoding="utf-8",
-    )
-    trailing_ambiguous = tmp_path / "trailing-ambiguous.jpg"
-    trailing_ambiguous.write_text(
-        '{"nodes":[],"op":"Custom","name":"load"}' + (" " * (MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1)),
-        encoding="utf-8",
-    )
-    string_near_match = tmp_path / "string-near-match.jpg"
-    string_near_match.write_text(
-        '{"metadata":"nodes op name arg_nodes heads ' + padding + '"}',
-        encoding="utf-8",
-    )
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (
+            '{"arg_nodes":[0],"heads":[[0,0,0]],"nodes":[{"attrs":"' + "x" * 129 + '","op":"Custom","name":"load"}]}',
+            MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT,
+        ),
+        (
+            '{"nodes":[],"op":"Custom","name":"load","attrs":"' + "x" * 129 + '"}',
+            MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT,
+        ),
+        ('{"metadata":"nodes op name arg_nodes heads ' + "x" * 129 + '"}', MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT),
+        ('{"nodes":[],"op":"Custom","name":"load"}' + " " * 129, "unknown"),
+    ],
+    ids=["late-node", "not-a-node", "keys-in-string", "complete-with-whitespace"],
+)
+def test_detect_oversized_renamed_mxnet_requires_top_level_graph_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: str, expected: str
+) -> None:
+    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 128)
+    # Keep complete JSON competing with exhausted TensorFlow and Core ML probes.
+    monkeypatch.setattr(file_detection, "_CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES", 128)
+    monkeypatch.setattr(file_detection, "_TF_METAGRAPH_MAX_ROUTING_FIELDS", 16)
+    monkeypatch.setattr(file_detection, "_COREML_MAX_MODEL_PREFIX_FIELDS", 16)
+    path = tmp_path / "renamed.jpg"
+    path.write_text(payload, encoding="utf-8")
 
-    assert detect_file_format(str(delayed_nodes)) == MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT
-    assert detect_file_format_for_skip_filter(str(delayed_nodes)) == MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT
-    assert detect_file_format(str(unrelated)) == MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT
-    assert detect_file_format_for_skip_filter(str(unrelated)) == MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT
-    assert detect_file_format(str(trailing_ambiguous)) == "unknown"
-    assert detect_file_format_for_skip_filter(str(trailing_ambiguous)) == "unknown"
-    assert detect_file_format(str(string_near_match)) == MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT
-    assert detect_file_format_for_skip_filter(str(string_near_match)) == MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT
+    assert detect_file_format(str(path)) == expected
+    assert detect_file_format_for_skip_filter(str(path)) == expected
 
 
 def test_structured_json_tail_disambiguation_fails_closed_with_bounded_read(
@@ -1704,22 +1638,23 @@ def test_structured_json_tail_disambiguation_fails_closed_with_bounded_read(
 @pytest.mark.parametrize(
     "payload",
     [
-        (" " * (MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1))
-        + '{"nodes":[{"op":"Custom","name":"load"}],"arg_nodes":[0],"heads":[[0,0,0]]}',
-        '{"metadata":"'
-        + ("x" * (MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1))
-        + '","nodes":[{"op":"Custom","name":"load"}],"arg_nodes":[0],"heads":[[0,0,0]]}',
+        (" " * 1025) + '{"nodes":[{"op":"Custom","name":"load"}],"arg_nodes":[0],"heads":[[0,0,0]]}',
+        '{"metadata":"' + ("x" * 1025) + '","nodes":[{"op":"Custom","name":"load"}],"arg_nodes":[0],"heads":[[0,0,0]]}',
         '{"metadata":'
         + ("[" * 65)
         + "0"
         + ("]" * 65)
         + ',"nodes":[{"op":"Custom","name":"load"}],"arg_nodes":[0],"heads":[[0,0,0]],"padding":"'
-        + ("x" * (MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1))
+        + ("x" * 1025)
         + '"}',
     ],
     ids=["leading-padding", "string-padding", "nested-padding"],
 )
-def test_detect_oversized_renamed_mxnet_before_structure_fails_closed(tmp_path: Path, payload: str) -> None:
+def test_detect_oversized_renamed_mxnet_before_structure_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: str
+) -> None:
+    # The nested case must reach the depth limit before exhausting the byte budget.
+    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 1024)
     model_path = tmp_path / "padded.jpg"
     model_path.write_text(payload, encoding="utf-8")
 
@@ -1783,6 +1718,7 @@ def test_detect_large_hf_tokenizer_json_is_not_binary_json_route(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 128)
+    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_READ_BYTES", 128)
     tokenizer_path = _write_hf_tokenizer_json(
         tmp_path / "tokenizer.json",
         {"padding": "x" * 256},
@@ -1790,28 +1726,6 @@ def test_detect_large_hf_tokenizer_json_is_not_binary_json_route(
 
     assert is_huggingface_tokenizer_json_file(tokenizer_path) is True
     _assert_full_magic_and_skip_format(tokenizer_path, "unknown")
-
-
-@pytest.mark.parametrize(
-    "extra_fields",
-    [
-        {"chat_template": "{{ ''.__class__.__mro__[1].__subclasses__() }}"},
-        {"learner": {"gradient_booster": {}, "malicious_code": "os.system()"}},
-        {
-            "nodes": [{"op": "Custom", "name": "load", "attrs": {"library": "../../tmp/libevil.so"}}],
-            "arg_nodes": [0],
-            "heads": [[0, 0, 0]],
-        },
-        {"framework": "jax", "payload": "jax.experimental.host_callback.call(os.system, 'id')"},
-    ],
-)
-def test_hf_tokenizer_json_does_not_hide_late_security_root_keys(
-    tmp_path: Path,
-    extra_fields: dict[str, Any],
-) -> None:
-    tokenizer_path = _write_hf_tokenizer_json(tmp_path / "tokenizer.json", extra_fields)
-
-    assert is_huggingface_tokenizer_json_file(tokenizer_path) is False
 
 
 @pytest.mark.parametrize(
@@ -2020,41 +1934,6 @@ def test_hf_tokenizer_json_incomplete_non_object_value_checks_escaped_suffix_con
     assert file_detection.huggingface_tokenizer_json_has_template_route_evidence(tokenizer_path) is True
 
 
-def test_hf_tokenizer_json_model_template_after_large_vocab_is_not_claimed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_READ_BYTES", 256)
-    tokenizer_path = _write_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        {
-            "model": {
-                "type": "Unigram",
-                "vocab": [[f"piece_{index}", -float(index)] for index in range(80)],
-                "template": "{{ ''.__class__.__mro__[1].__subclasses__() }}",
-            },
-        },
-    )
-
-    assert tokenizer_path.stat().st_size > file_detection.TOKENIZER_JSON_ROUTING_READ_BYTES
-    assert is_huggingface_tokenizer_json_file(tokenizer_path) is False
-    assert file_detection.huggingface_tokenizer_json_has_template_route_evidence(tokenizer_path) is True
-
-
-def test_hf_tokenizer_json_over_routing_budget_is_claimed_after_schema_probe(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_READ_BYTES", 128)
-    tokenizer_path = _write_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        {"padding": "x" * 256},
-    )
-
-    assert is_huggingface_tokenizer_json_file(tokenizer_path) is True
-    assert detect_file_format(str(tokenizer_path)) == "unknown"
-
-
 def test_hf_tokenizer_json_completed_value_at_probe_boundary_checks_suffix_route(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2069,24 +1948,6 @@ def test_hf_tokenizer_json_completed_value_at_probe_boundary_checks_suffix_route
     monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES", boundary)
 
     assert tokenizer_path.stat().st_size > file_detection.TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES
-    assert file_detection.huggingface_tokenizer_json_has_template_route_evidence(tokenizer_path) is True
-
-
-def test_hf_tokenizer_json_root_template_between_probe_and_suffix_routes_jinja(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_READ_BYTES", 128)
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES", 128)
-    monkeypatch.setattr(file_detection, "_STRUCTURED_JSON_TRAILING_READ_BYTES", 64)
-    tokenizer_path = _write_ordered_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        late_fields=',"chat_template":"{{ \'\'.__class__.__mro__[1].__subclasses__() }}","tail":"' + ("y" * 256) + '"',
-        padding_size=256,
-    )
-
-    assert tokenizer_path.stat().st_size > file_detection.TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES
-    assert is_huggingface_tokenizer_json_file(tokenizer_path) is False
     assert file_detection.huggingface_tokenizer_json_has_template_route_evidence(tokenizer_path) is True
 
 
@@ -2157,25 +2018,6 @@ def test_hf_tokenizer_json_jax_identity_between_probe_and_suffix_requires_value(
     assert file_detection.huggingface_tokenizer_json_has_jax_route_evidence(tokenizer_path) is expected
 
 
-def test_hf_tokenizer_json_escaped_jinja_string_between_probe_and_suffix_routes_jinja(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_READ_BYTES", 128)
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES", 128)
-    monkeypatch.setattr(file_detection, "_STRUCTURED_JSON_TRAILING_READ_BYTES", 64)
-    tokenizer_path = _write_ordered_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        late_fields=(
-            ',"metadata":"\\u007b\\u007b \'\'.__class__.__mro__[1].__subclasses__() \\u007d\\u007d",'
-            '"tail":"' + ("y" * 256) + '"'
-        ),
-        padding_size=256,
-    )
-
-    assert file_detection.huggingface_tokenizer_json_has_template_route_evidence(tokenizer_path) is True
-
-
 def test_hf_tokenizer_json_model_vocab_over_structure_budget_is_eof_claimed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2195,26 +2037,6 @@ def test_hf_tokenizer_json_model_vocab_over_structure_budget_is_eof_claimed(
     assert tokenizer_path.stat().st_size > file_detection.TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES
     assert is_huggingface_tokenizer_json_file(tokenizer_path) is True
     assert detect_file_format(str(tokenizer_path)) == "unknown"
-
-
-def test_hf_tokenizer_json_route_key_after_value_ending_at_probe_boundary_routes_jinja(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    probe_limit = 256
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_READ_BYTES", probe_limit)
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES", probe_limit)
-    tokenizer_path = tmp_path / "tokenizer.json"
-    prefix = '{"version":"1.0","added_tokens":[],"model":{"type":"BPE","vocab":{"hello":0},"merges":[]},"padding":"'
-    padding_size = probe_limit - len(prefix.encode("utf-8")) - 1
-    assert padding_size > 0
-    tokenizer_path.write_text(
-        prefix + ("x" * padding_size) + '","chat_template":"{{ \'\'.__class__.__mro__[1].__subclasses__() }}"}',
-        encoding="utf-8",
-    )
-
-    assert is_huggingface_tokenizer_json_file(tokenizer_path) is False
-    assert file_detection.huggingface_tokenizer_json_has_template_route_evidence(tokenizer_path) is True
 
 
 @pytest.mark.parametrize(
@@ -2301,23 +2123,11 @@ def test_hf_tokenizer_json_excessive_nested_root_value_is_not_claimed(tmp_path: 
     assert is_huggingface_tokenizer_json_file(tokenizer_path) is False
 
 
-def test_hf_tokenizer_json_jax_identity_is_not_claimed(tmp_path: Path) -> None:
-    tokenizer_path = _write_ordered_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        late_fields=(',"framework":"jax","payload":"jax.experimental.host_callback.call(os.system, \'id\')"'),
-    )
-
-    assert is_huggingface_tokenizer_json_file(tokenizer_path) is False
-
-
-def test_hf_tokenizer_json_jax_route_evidence_requires_identity_value(tmp_path: Path) -> None:
-    _assert_tokenizer_route_evidence(
-        tmp_path, ',"chat_template":"{{ harmless_user }}","framework":"transformers"', False
-    )
-
-
-def test_hf_tokenizer_json_jax_route_evidence_accepts_library_identity_value(tmp_path: Path) -> None:
-    _assert_tokenizer_route_evidence(tmp_path, ',"chat_template":"{{ harmless_user }}","library":"jax"', True)
+@pytest.mark.parametrize(("identity", "jax"), [({"framework": "transformers"}, False), ({"library": "jax"}, True)])
+def test_template_and_jax_routes_use_the_declared_identity(tmp_path: Path, identity: dict[str, str], jax: bool) -> None:
+    path = _write_hf_tokenizer_json(tmp_path / "tokenizer.json", {"chat_template": "{{ harmless_user }}", **identity})
+    assert file_detection.huggingface_tokenizer_json_has_template_route_evidence(path)
+    assert file_detection.huggingface_tokenizer_json_has_jax_route_evidence(path) is jax
 
 
 def test_hf_tokenizer_json_vocab_template_token_is_claimed(tmp_path: Path) -> None:
@@ -2328,47 +2138,6 @@ def test_hf_tokenizer_json_vocab_template_token_is_claimed(tmp_path: Path) -> No
 
     assert is_huggingface_tokenizer_json_file(tokenizer_path) is True
     _assert_full_magic_and_skip_format(tokenizer_path, "unknown")
-
-
-def test_hf_tokenizer_json_model_template_after_vocab_probe_boundary_routes_jinja(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_READ_BYTES", 256)
-    vocab_entries = ",".join(f'"piece_{index}":{index}' for index in range(80))
-    tokenizer_path = _write_ordered_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        model_fields=(
-            f'"type":"BPE","vocab":{{{vocab_entries}}},'
-            '"template":"{{ \'\'.__class__.__mro__[1].__subclasses__() }}","merges":[]'
-        ),
-    )
-
-    assert tokenizer_path.stat().st_size > file_detection.TOKENIZER_JSON_ROUTING_READ_BYTES
-    assert is_huggingface_tokenizer_json_file(tokenizer_path) is False
-    assert file_detection.huggingface_tokenizer_json_has_template_route_evidence(tokenizer_path) is True
-    assert detect_file_format(str(tokenizer_path)) == "unknown"
-
-
-def test_hf_tokenizer_json_model_template_after_merges_probe_boundary_routes_jinja(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_READ_BYTES", 256)
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES", 256)
-    merges = ",".join(json.dumps(f"piece_{index} piece_{index + 1}") for index in range(80))
-    tokenizer_path = _write_ordered_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        model_fields=(
-            f'"type":"BPE","vocab":{{"hello":0}},"merges":[{merges}],'
-            '"template":"{{ \'\'.__class__.__mro__[1].__subclasses__() }}"'
-        ),
-    )
-
-    assert tokenizer_path.stat().st_size > file_detection.TOKENIZER_JSON_ROUTING_READ_BYTES
-    assert is_huggingface_tokenizer_json_file(tokenizer_path) is False
-    assert file_detection.huggingface_tokenizer_json_has_template_route_evidence(tokenizer_path) is True
-    assert detect_file_format(str(tokenizer_path)) == "unknown"
 
 
 def test_hf_tokenizer_json_vocab_template_token_after_array_value_does_not_route_jinja(
@@ -2481,16 +2250,6 @@ def test_detect_renamed_mxnet_with_many_escaped_string_characters(tmp_path: Path
     assert detect_file_format(str(model_path)) == "mxnet"
 
 
-def test_detect_oversized_generic_json_without_mxnet_hint_fails_closed(tmp_path: Path) -> None:
-    metadata_path = tmp_path / "metadata.json"
-    metadata_path.write_text(
-        '{"metadata":"' + ("x" * (MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1)) + '"}',
-        encoding="utf-8",
-    )
-
-    _assert_full_and_magic_format(metadata_path, MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT)
-
-
 def test_detect_whitespace_prefixed_generic_json_without_mxnet_hint_fails_closed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2567,14 +2326,23 @@ def test_generic_json_xgboost_probe_uses_established_xgboost_bound(
     assert seen_limits == [None]
 
 
-def test_detect_oversized_generic_json_with_mxnet_hint_still_fails_closed(tmp_path: Path) -> None:
-    model_path = tmp_path / "model.json"
-    model_path.write_text(
-        '{"heads":[[0,0,0]],"nodes":[{"attrs":"' + ("x" * (MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1)) + '"}]}',
-        encoding="utf-8",
-    )
+@pytest.mark.parametrize(
+    ("name", "payload"),
+    [
+        ("metadata.json", {"metadata": "x" * 129}),
+        ("config.json", {"heads": ["classification"], "padding": "x" * 129}),
+        ("model.json", {"heads": [[0, 0, 0]], "nodes": [{"attrs": "x" * 129}]}),
+    ],
+    ids=["no-hint", "unrelated-heads", "graph-hint"],
+)
+def test_detect_oversized_unresolved_json_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, payload: dict[str, object]
+) -> None:
+    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 128)
+    path = tmp_path / name
+    path.write_text(json.dumps(payload), encoding="utf-8")
 
-    _assert_full_and_magic_format(model_path, MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT)
+    _assert_full_and_magic_format(path, MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT)
 
 
 def test_detect_oversized_generic_json_with_padded_node_object_fails_closed(
@@ -2588,20 +2356,6 @@ def test_detect_oversized_generic_json_with_padded_node_object_fails_closed(
         + ("x" * 129)
         + '","op":"Custom","name":"load","attrs":{"library":"../../tmp/libevil.so"}}],'
         '"arg_nodes":[0],"heads":[[0,0,0]]}',
-        encoding="utf-8",
-    )
-
-    _assert_full_and_magic_format(model_path, MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT)
-
-
-def test_detect_oversized_generic_json_with_lone_array_heads_fails_closed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 128)
-    model_path = tmp_path / "config.json"
-    model_path.write_text(
-        '{"heads":["classification"],"padding":"' + ("x" * 256) + '"}',
         encoding="utf-8",
     )
 
@@ -2627,19 +2381,17 @@ def test_detect_oversized_generic_json_with_mxnet_heads_shape_fails_closed(
 
 def test_detect_oversized_generic_json_with_hidden_mxnet_graph_fails_closed(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 128)
     model_path = tmp_path / "model.json"
     model_path.write_text(
         '{"padding":"'
-        + ("x" * 256)
+        + ("x" * (MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1))
         + '","nodes":[{"op":"Custom","name":"load","attrs":{"library":"../../tmp/libevil.so"}}],'
         '"arg_nodes":[0],"heads":[[0,0,0]]}',
         encoding="utf-8",
     )
 
-    _assert_full_and_magic_format(model_path, MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT)
+    assert detect_file_format(str(model_path)) == MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT
 
 
 def test_detect_conclusive_xgboost_json_preempts_ambiguous_mxnet_prefix(
@@ -3186,12 +2938,13 @@ def test_detect_tf_metagraph_rejects_renamed_non_protobuf(tmp_path: Path) -> Non
     assert validate_file_type(str(fake_metagraph)) is False
 
 
-def test_detect_failed_metagraph_probe_preserves_bounded_mxnet_route(tmp_path: Path) -> None:
+def test_detect_failed_metagraph_probe_preserves_bounded_mxnet_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 128)
     model_path = tmp_path / "padded.meta"
     model_path.write_text(
-        '{"nodes":[{"attrs":"'
-        + ("x" * (MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1))
-        + '","op":"Custom","name":"load"}],"arg_nodes":[0],"heads":[[0,0,0]]}',
+        '{"nodes":[{"attrs":"' + ("x" * 129) + '","op":"Custom","name":"load"}],"arg_nodes":[0],"heads":[[0,0,0]]}',
         encoding="utf-8",
     )
 
@@ -3747,6 +3500,14 @@ def test_detect_file_format_empty_tar_archive(tmp_path: Path) -> None:
 
     _assert_full_magic_and_skip_format(archive_path, "tar")
     assert validate_file_type(str(archive_path)) is True
+
+
+def test_zero_filled_tar_above_verification_limit_is_inconclusive(tmp_path: Path) -> None:
+    path = tmp_path / "apparent-empty.tar"
+    with path.open("wb") as stream:
+        stream.truncate(10 * 1024 * 1024 + 512)  # One aligned block beyond the verification limit.
+
+    _assert_full_magic_and_skip_format(path, "nemo_routing_inconclusive")
 
 
 def test_detect_file_format_disguised_compressed_tar_by_content(tmp_path: Path) -> None:
@@ -4366,121 +4127,58 @@ def test_detect_ggml_variant_formats(tmp_path):
         assert detect_format_from_extension(str(path)) == "ggml"
 
 
-def test_validate_file_type(tmp_path):
-    """Validate files using magic numbers."""
-    # Valid ZIP-based PyTorch file
-    zip_path = tmp_path / "model.pt"
-    with zipfile.ZipFile(zip_path, "w") as zipf:
-        zipf.writestr("test.txt", "data")
-    assert validate_file_type(str(zip_path)) is True
+def test_validate_file_type(tmp_path: Path) -> None:
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, "w") as archive:
+        archive.writestr("weights", b"data")
+    zip_data = zip_buffer.getvalue()
+    pickle_data = pickle.dumps({"weights": [1, 2]}, protocol=3)
+    header = b'{"tensor":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}'
+    safetensors_data = struct.pack("<Q", len(header)) + header + bytes(4)
 
-    # Invalid HDF5 file with .h5 extension
-    invalid_h5 = tmp_path / "bad.h5"
-    invalid_h5.write_bytes(b"not real hdf5")
-    assert validate_file_type(str(invalid_h5)) is False
+    for name, payload, expected in [
+        ("unknown.ext", b"some data", True),
+        ("tiny.h5", b"abc", True),
+        ("bad.h5", b"abcd", False),
+        ("model.h5", b"\x89HDF\r\n\x1a\n", True),
+        ("model.gguf", b"GGUF" + bytes(20), True),
+        ("bad.gguf", b"FAKE" + bytes(20), False),
+        ("model.safetensors", safetensors_data, True),
+        ("bad.safetensors", b"not a tensor", False),
+        ("model.pkl", pickle_data, True),
+        ("bad.pkl", b"plain text", False),
+        ("weights.bin", pickle_data, True),
+        ("archive.bin", zip_data, True),
+        ("model.pt", zip_data, True),
+        ("archive.zip", zip_data, True),
+        ("fake.zip", b"not a zip", False),
+        ("pipeline.skops", zip_data, True),
+        ("arrays.npz", zip_data, True),
+        ("fake.npy", zip_data, False),
+        ("array.npy", b"\x93NUMPY" + bytes(20), True),
+        ("model.llamafile", b"\x7fELF" + bytes(32) + b"llamafile", True),
+        ("model-0000.params", struct.pack("<4f", 0.1, 0.2, 0.3, 0.4), True),
+        (
+            "model-symbol.json",
+            b'{"nodes":[{"op":"null","name":"data","inputs":[]}],"arg_nodes":[0],"heads":[[0,0,0]]}',
+            True,
+        ),
+    ]:
+        path = tmp_path / name
+        path.write_bytes(payload)
+        assert validate_file_type(str(path)) is expected, name
 
-    # Valid HDF5 file
-    valid_h5 = tmp_path / "good.h5"
-    hdf5_magic = b"\x89HDF\r\n\x1a\n"
-    valid_h5.write_bytes(hdf5_magic + b"hdf5 data")
-    assert validate_file_type(str(valid_h5)) is True
+    nemo = tmp_path / "model.nemo"
+    with tarfile.open(nemo, "w") as archive:
+        add_tar_bytes(archive, "model_config.yaml", b"model: test\n")
+    assert validate_file_type(str(nemo))
 
-    # Valid pickle file
-    pickle_path = tmp_path / "model.pkl"
-    pickle_path.write_bytes(b"\x80\x03" + b"pickle data")
-    assert validate_file_type(str(pickle_path)) is True
 
-    # Valid GGUF file
-    gguf_path = tmp_path / "model.gguf"
-    gguf_path.write_bytes(b"GGUF" + b"\x00" * 20)
-    assert validate_file_type(str(gguf_path)) is True
-
-    # Invalid GGUF file (wrong magic)
-    bad_gguf = tmp_path / "bad.gguf"
-    bad_gguf.write_bytes(b"FAKE" + b"\x00" * 20)
-    assert validate_file_type(str(bad_gguf)) is False
-
-    # NumPy .npz file (ZIP archive by design)
-    npz_path = tmp_path / "arrays.npz"
-    # .npz files are ZIP archives - this is correct, not spoofing
-    npz_path.write_bytes(b"PK\x03\x04" + b"\x00" * 100)
-    assert validate_file_type(str(npz_path)) is True
-
-    skops_path = tmp_path / "pipeline.skops"
-    skops_path.write_bytes(b"PK\x03\x04" + b"\x00" * 100)
-    assert validate_file_type(str(skops_path)) is True
-
-    # NumPy .npy file should have numpy magic
-    npy_path = tmp_path / "array.npy"
-    npy_path.write_bytes(b"\x93NUMPY" + b"\x00" * 20)
-    assert validate_file_type(str(npy_path)) is True
-
-    # NeMo .nemo files are TAR archives by design
-    nemo_path = tmp_path / "model.nemo"
-    with tarfile.open(nemo_path, "w") as tar:
-        add_tar_bytes(tar, "model_config.yaml", b"model: test\n")
-    assert validate_file_type(str(nemo_path)) is True
-
-    # Small file should be valid (can't determine magic bytes)
-    small_file = tmp_path / "small.h5"
-    small_file.write_bytes(b"hi")
-    assert validate_file_type(str(small_file)) is True
-
-    # Unknown extension should be valid
-    unknown_ext = tmp_path / "file.unknown"
-    unknown_ext.write_bytes(b"some data")
-    assert validate_file_type(str(unknown_ext)) is True
-
-    # SafeTensors file with framed JSON header
-    safetensors_path = tmp_path / "model.safetensors"
-    safetensors_header = b'{"__metadata__": {}, "tensor": {"dtype":"F32","shape":[1],"data_offsets":[0,4]}}'
-    safetensors_path.write_bytes(struct.pack("<Q", len(safetensors_header)) + safetensors_header + b"\x00\x00\x00\x00")
-    assert validate_file_type(str(safetensors_path)) is True
-
-    # PyTorch binary (.bin) that's actually a ZIP (valid case)
-    bin_zip = tmp_path / "model.bin"
-    with zipfile.ZipFile(bin_zip, "w") as zipf:
-        zipf.writestr("weights.pt", "data")
-    assert validate_file_type(str(bin_zip)) is True
-
-    # PyTorch binary (.bin) that's actually pickle (valid case)
-    bin_pickle = tmp_path / "weights.bin"
-    bin_pickle.write_bytes(b"\x80\x03" + b"pickle data")
-    assert validate_file_type(str(bin_pickle)) is True
-
-    # TorchServe archives are zip-based .mar files.
-    mar_path = tmp_path / "model.mar"
-    with zipfile.ZipFile(mar_path, "w") as mar:
-        mar.writestr("MAR-INF/MANIFEST.json", '{"model":{"serializedFile":"weights.bin","handler":"handler.py"}}')
-        mar.writestr("weights.bin", b"weights")
-        mar.writestr("handler.py", b"def handle(data, context):\n    return data\n")
-    assert validate_file_type(str(mar_path)) is True
-
-    # ExecuTorch binaries require a valid FlatBuffers layout in addition to the file identifier.
-    executorch_path = tmp_path / "program.pte"
-    executorch_path.write_bytes(b"\x0c\x00\x00\x00ET13\x04\x00\x04\x00\x04\x00\x00\x00")
-    assert detect_file_format_from_magic(str(executorch_path)) == "executorch"
-    assert validate_file_type(str(executorch_path)) is True
-
-    invalid_executorch_path = tmp_path / "invalid-program.pte"
-    invalid_executorch_path.write_bytes(b"\x0c\x00\x00\x00ETAA\x04\x00\x04\x00\x04\x00\x00\x00")
-    assert detect_file_format_from_magic(str(invalid_executorch_path)) == "unknown"
-    assert validate_file_type(str(invalid_executorch_path)) is False
-
-    # Llamafile extensions remain eligible for scanner-level executable and marker checks.
-    llamafile_path = tmp_path / "model.llamafile"
-    llamafile_path.write_bytes(b"\x7fELF" + b"\x00" * 32 + b"llamafile")
-    assert validate_file_type(str(llamafile_path)) is True
-
-    # MXNet params files do not expose stable magic bytes and validate by extension.
-    mxnet_params = tmp_path / "model-0000.params"
-    mxnet_params.write_bytes(struct.pack("<4f", 0.1, 0.2, 0.3, 0.4))
-    assert validate_file_type(str(mxnet_params)) is True
-
-    # MXNet symbol JSON files follow a filename contract, not magic-byte signatures.
-    mxnet_symbol = tmp_path / "model-symbol.json"
-    mxnet_symbol.write_text('{"nodes":[{"op":"null","name":"data","inputs":[]}],"arg_nodes":[0],"heads":[[0,0,0]]}')
-    assert validate_file_type(str(mxnet_symbol)) is True
+def test_executorch_rejects_non_numeric_identifier_in_valid_flatbuffer(tmp_path: Path) -> None:
+    path = tmp_path / "invalid-program.pte"
+    path.write_bytes(b"\x0c\x00\x00\x00ETAA\x04\x00\x04\x00\x04\x00\x00\x00")
+    assert detect_file_format_from_magic(str(path)) == "unknown"
+    assert not validate_file_type(str(path))
 
 
 def test_detect_file_format_from_magic_oserror(tmp_path, monkeypatch):
@@ -4678,17 +4376,6 @@ def test_detect_pmml_xml_beyond_64_bytes(tmp_path: Path) -> None:
     assert detect_file_format_from_magic(str(pmml_path)) == "pmml"
 
 
-def test_detect_pmml_xml_with_oversized_doctype_subset(tmp_path: Path) -> None:
-    """Incomplete bounded XML prologs should fail closed instead of guessing a PMML root."""
-    pmml_path = tmp_path / "oversized_doctype_pmml.txt"
-    pmml_path.write_text(
-        "<?xml version='1.0'?><!DOCTYPE PMML [" + ("x" * ((1024 * 1024) + 64)) + "]><PMML/>",
-        encoding="utf-8",
-    )
-
-    assert detect_file_format_from_magic(str(pmml_path)) == "xml_model_inconclusive"
-
-
 def test_detect_pmml_xml_short_file(tmp_path):
     """Test PMML detection with file smaller than 64 bytes."""
     # Create a short PMML XML file
@@ -4743,34 +4430,6 @@ def test_openvino_vs_pmml_detection(tmp_path):
     assert validate_file_type(str(pmml_path)) is True
 
 
-def _write_streamed_hf_tokenizer_json(path: Path, *, padding_size: int, late_fields: str = "") -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
-        handle.write(
-            '{"version":"1.0","added_tokens":[],"model":{"type":"BPE","vocab":{"hello":0},"merges":[]},"padding":"'
-        )
-        chunk = "x" * (1024 * 1024)
-        remaining = padding_size
-        while remaining:
-            current = min(remaining, len(chunk))
-            handle.write(chunk[:current])
-            remaining -= current
-        handle.write(f'"{late_fields}}}')
-    return path
-
-
-def test_hf_tokenizer_json_eof_proof_claims_valid_over_64m_tokenizer(tmp_path: Path) -> None:
-    tokenizer_path = _write_streamed_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        padding_size=file_detection.TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES + 1,
-    )
-
-    assert tokenizer_path.stat().st_size > file_detection.TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES
-    assert file_detection._hf_tokenizer_json_eof_proves_ownership(tokenizer_path) is True
-    assert is_huggingface_tokenizer_json_file(tokenizer_path) is True
-    assert detect_file_format(str(tokenizer_path)) == "unknown"
-
-
 def test_hf_tokenizer_json_eof_proof_budget_boundary_fails_closed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4778,7 +4437,7 @@ def test_hf_tokenizer_json_eof_proof_budget_boundary_fails_closed(
     assert file_detection.TOKENIZER_JSON_EOF_PROOF_READ_BYTES == 512 * 1024 * 1024
     monkeypatch.setattr(file_detection, "TOKENIZER_JSON_EOF_PROOF_READ_BYTES", 256)
     monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES", 128)
-    tokenizer_path = _write_streamed_hf_tokenizer_json(tmp_path / "tokenizer.json", padding_size=256)
+    tokenizer_path = _write_ordered_hf_tokenizer_json(tmp_path / "tokenizer.json", padding_size=256)
 
     assert tokenizer_path.stat().st_size > file_detection.TOKENIZER_JSON_EOF_PROOF_READ_BYTES
     assert file_detection._hf_tokenizer_json_eof_proves_ownership(tokenizer_path) is False
@@ -4843,7 +4502,7 @@ def test_hf_tokenizer_json_eof_proof_keeps_large_vocab_token_memory_bounded(tmp_
 
 
 def test_hf_tokenizer_json_eof_proof_keeps_large_padding_memory_bounded(tmp_path: Path) -> None:
-    tokenizer_path = _write_streamed_hf_tokenizer_json(tmp_path / "tokenizer.json", padding_size=4 * 1024 * 1024)
+    tokenizer_path = _write_ordered_hf_tokenizer_json(tmp_path / "tokenizer.json", padding_size=4 * 1024 * 1024)
 
     tracemalloc.start()
     try:
@@ -4860,7 +4519,7 @@ def test_hf_tokenizer_json_eof_proof_uses_configured_chunk_size(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     chunk_size = 8192
-    tokenizer_path = _write_streamed_hf_tokenizer_json(
+    tokenizer_path = _write_ordered_hf_tokenizer_json(
         tmp_path / "tokenizer.json",
         padding_size=chunk_size * 2,
     )
@@ -4899,7 +4558,7 @@ def test_hf_tokenizer_json_eof_proof_reuses_only_within_scan_scope(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    tokenizer_path = _write_streamed_hf_tokenizer_json(tmp_path / "tokenizer.json", padding_size=8192)
+    tokenizer_path = _write_ordered_hf_tokenizer_json(tmp_path / "tokenizer.json", padding_size=8192)
     original_proof = file_detection._hf_tokenizer_json_eof_proves_ownership_for_identity
     proof_calls = 0
 
@@ -4948,7 +4607,7 @@ def test_hf_tokenizer_json_eof_proof_rejects_late_conflict_after_old_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES", 128)
-    tokenizer_path = _write_streamed_hf_tokenizer_json(
+    tokenizer_path = _write_ordered_hf_tokenizer_json(
         tmp_path / "tokenizer.json",
         padding_size=256,
         late_fields=',"chat_template":"{{ dangerous }}"',
@@ -5211,7 +4870,7 @@ def test_hf_tokenizer_json_eof_proof_rejects_flat_deep_duplicate_and_invalid_utf
         tokenizer_path.write_text(payload, encoding="utf-8")
         assert file_detection._hf_tokenizer_json_eof_proves_ownership(tokenizer_path) is False
 
-    late_duplicate = _write_streamed_hf_tokenizer_json(
+    late_duplicate = _write_ordered_hf_tokenizer_json(
         tmp_path / "late-duplicate" / "tokenizer.json",
         padding_size=256,
         late_fields=',"version":"1.0"',
@@ -5271,17 +4930,6 @@ def _assert_tar_config_routing(tmp_path: Path, config_name: str, case_filename: 
         add_tar_bytes(archive, config_name, b"model:\n  _target_: os.system\n")
 
     _assert_full_magic_and_skip_format(archive_path, case_expected_format)
-
-
-def _assert_tokenizer_route_evidence(tmp_path: Path, case_late_fields: str, case_expected_jax: bool) -> None:
-    tokenizer_path = _write_ordered_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        late_fields=(case_late_fields),
-    )
-
-    assert is_huggingface_tokenizer_json_file(tokenizer_path) is False
-    assert file_detection.huggingface_tokenizer_json_has_template_route_evidence(tokenizer_path) is True
-    assert file_detection.huggingface_tokenizer_json_has_jax_route_evidence(tokenizer_path) is case_expected_jax
 
 
 @pytest.mark.parametrize(

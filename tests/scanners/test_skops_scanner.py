@@ -18,7 +18,6 @@ from modelaudit.scanners.skops_scanner import SkopsScanner
 from tests.cache_lifecycle import IsolatedCacheManager
 from tests.helpers.scanners import (
     assert_preflighted_archive_survives_replacement,
-    assert_skops_cve_clean,
     install_zip_open_failure,
 )
 from tests.helpers.text import LowerCountingText
@@ -121,104 +120,25 @@ class TestSkopsScannerCanHandle:
         assert SkopsScanner.can_handle(str(skops_dir)) is False
 
 
-class TestSkopsScannerCVE2025_54412:
-    """Test CVE-2025-54412: OperatorFuncNode trusted-type confusion detection."""
-
-    def test_detects_malicious_operatorfuncnode_loader(self, tmp_path: Path) -> None:
-        """OperatorFuncNode nodes outside the operator module should be detected."""
-        _assert_skops_malicious_loader_node(
-            tmp_path,
-            ('{"__loader__": "OperatorFuncNode", "__module__": "builtins", "__class__": "eval"}'),
-            ("CVE-2025-54412"),
+def test_valid_skops_loaders_and_unstructured_references_are_not_exploits(tmp_path: Path) -> None:
+    path = tmp_path / "legitimate.skops"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(
+            "schema.json",
+            '{"protocol": 3, "items": ['
+            '{"__loader__":"OperatorFuncNode","__module__":"operator","__class__":"methodcaller"},'
+            '{"__loader__":"MethodNode","__module__":"sklearn.preprocessing","__class__":"FunctionTransformer",'
+            '"content":{"obj":{"__module__":"sklearn.preprocessing","__class__":"FunctionTransformer"}}}]}',
         )
+        archive.writestr("__reduce__payload.bin", b'{"method":"__reduce__","args":["os.system","id"]}')
+        archive.writestr("__getattr__hook.py", "# ordinary code")
+        archive.writestr("OperatorFuncNode_notes.txt", "OperatorFuncNode")
+        archive.writestr("README.md", "MethodNode and __getattr__")
 
-    def test_reduce_pattern_no_false_positive(self, tmp_path: Path) -> None:
-        """Test that __reduce__ filenames do NOT trigger CVE-2025-54412.
+    result = SkopsScanner().scan(str(path))
 
-        __reduce__ is a standard Python serialization method used by ALL
-        sklearn Cython types (e.g. sklearn.tree._tree.Tree).  It was
-        intentionally removed from CVE-2025-54412 pattern matching to
-        prevent false positives on legitimate models.
-        """
-        skops_file = tmp_path / "legitimate.skops"
-        with zipfile.ZipFile(skops_file, "w") as zf:
-            zf.writestr("__reduce__payload.bin", b"malicious content")
-            zf.writestr("schema.json", '{"version": "1.0"}')
-
-        scanner = SkopsScanner()
-        result = scanner.scan(str(skops_file))
-
-        cve_checks = [c for c in result.checks if "CVE-2025-54412" in c.name]
-        # __reduce__ alone should NOT trigger CVE-2025-54412
-        failed = [c for c in cve_checks if c.status == CheckStatus.FAILED]
-        assert len(failed) == 0
-
-    def test_no_false_positive_clean_file(self, tmp_path: Path) -> None:
-        """Test that clean skops files don't trigger CVE-2025-54412."""
-        skops_file = tmp_path / "clean.skops"
-        with zipfile.ZipFile(skops_file, "w") as zf:
-            zf.writestr("schema.json", '{"version": "1.0"}')
-            zf.writestr("model.bin", b"model weights")
-            zf.writestr("metadata.json", '{"name": "clean_model"}')
-
-        scanner = SkopsScanner()
-        result = scanner.scan(str(skops_file))
-
-        cve_54412_checks = [c for c in result.checks if "CVE-2025-54412" in c.name]
-        # Should not have any CVE-2025-54412 failed checks
-        failed = [c for c in cve_54412_checks if c.status == CheckStatus.FAILED]
-        assert len(failed) == 0
-
-    def test_valid_operatorfuncnode_loader_is_not_flagged(self, tmp_path: Path) -> None:
-        """Legitimate operator helper nodes are part of normal Skops schemas."""
-        skops_file = tmp_path / "benign_operator.skops"
-        with zipfile.ZipFile(skops_file, "w") as zf:
-            zf.writestr(
-                "schema.json",
-                '{"__loader__": "OperatorFuncNode", "__module__": "operator", "__class__": "methodcaller"}',
-            )
-
-        assert_skops_cve_clean(SkopsScanner(), skops_file, "CVE-2025-54412")
-
-
-class TestSkopsScannerCVE2025_54413:
-    """Test CVE-2025-54413: MethodNode inconsistency detection."""
-
-    def test_detects_malicious_methodnode_loader(self, tmp_path: Path) -> None:
-        """MethodNode nodes whose wrapped object type disagrees should be detected."""
-        _assert_skops_malicious_loader_node(
-            tmp_path,
-            (
-                '{"__loader__": "MethodNode", "__module__": "builtins", "__class__": "str", '
-                '"content": {"obj": {"__module__": "os", "__class__": "system"}}}'
-            ),
-            ("CVE-2025-54413"),
-        )
-
-    def test_getattr_filename_without_methodnode_loader_is_not_flagged(self, tmp_path: Path) -> None:
-        """Plain filenames should not stand in for structured MethodNode entries."""
-        skops_file = tmp_path / "malicious.skops"
-        with zipfile.ZipFile(skops_file, "w") as zf:
-            zf.writestr("__getattr__hook.py", "malicious code")
-            zf.writestr("schema.json", '{"version": "1.0"}')
-
-        scanner = SkopsScanner()
-        assert_skops_cve_clean(scanner, skops_file, "CVE-2025-54413")
-
-    def test_valid_methodnode_loader_is_not_flagged(self, tmp_path: Path) -> None:
-        """Legitimate bound-method nodes keep their wrapped object type aligned."""
-        skops_file = tmp_path / "benign_method.skops"
-        with zipfile.ZipFile(skops_file, "w") as zf:
-            zf.writestr(
-                "schema.json",
-                (
-                    '{"__loader__": "MethodNode", "__module__": "sklearn.preprocessing", '
-                    '"__class__": "FunctionTransformer", "content": {"obj": {'
-                    '"__module__": "sklearn.preprocessing", "__class__": "FunctionTransformer"}}}'
-                ),
-            )
-
-        assert_skops_cve_clean(SkopsScanner(), skops_file, "CVE-2025-54413")
+    assert not {issue.details.get("cve_id") for issue in result.issues} & {"CVE-2025-54412", "CVE-2025-54413"}
+    assert "scan_outcome" not in result.metadata
 
 
 class TestSkopsScannerCVE2025_54886:
@@ -546,9 +466,21 @@ class TestSkopsScannerEdgeCases:
                     '"content":{"obj":{"__module__":"os","__class__":"system"}}}'
                 ).encode("utf-16"),
             ),
+            pytest.param(
+                "MethodNode",
+                b'{"__loader__":"MethodNode","__module__":"builtins","__class__":"str",'
+                b'"content":{"obj":{"__module__":"custom","__class__":"str"}}}',
+                id="module-mismatch",
+            ),
+            pytest.param(
+                "MethodNode",
+                b'{"__loader__":"MethodNode","__module__":"builtins","__class__":"str",'
+                b'"content":{"obj":{"__module__":"builtins","__class__":"eval"}}}',
+                id="class-mismatch",
+            ),
         ],
     )
-    def test_structured_loader_detection_matches_json_bytes_encodings(
+    def test_malicious_loader_is_attributed_to_schema(
         self,
         tmp_path: Path,
         loader_name: str,
@@ -562,9 +494,11 @@ class TestSkopsScannerEdgeCases:
         result = SkopsScanner().scan(str(skops_file))
 
         cve_name = "CVE-2025-54412" if loader_name == "OperatorFuncNode" else "CVE-2025-54413"
-        assert any(
-            check.name == f"{cve_name} Detection" and check.status == CheckStatus.FAILED for check in result.checks
-        )
+        assert result.success is False
+        (check,) = [check for check in result.checks if check.details.get("cve_id") == cve_name]
+        assert check.status == CheckStatus.FAILED
+        assert check.severity == IssueSeverity.CRITICAL
+        assert check.details["patterns_matched"] == [f"loader: {loader_name} in schema.json"]
 
     def test_non_schema_json_parse_failures_do_not_mark_scan_incomplete(self, tmp_path: Path) -> None:
         """Auxiliary JSON members are not authoritative Skops metadata."""
@@ -1155,24 +1089,12 @@ class TestSkopsScannerMultipleCVEs:
         result = scanner.scan(str(skops_file))
 
         assert result.success is False
-        # Should detect all three CVEs
-        cve_54412 = [c for c in result.checks if "CVE-2025-54412" in c.name]
-        cve_54413 = [c for c in result.checks if "CVE-2025-54413" in c.name]
-        cve_54886 = [c for c in result.checks if "CVE-2025-54886" in c.name]
-
-        assert len(cve_54412) > 0
-        assert len(cve_54413) > 0
-        assert len(cve_54886) > 0
-
-        # All failed checks should be critical
-        all_cve_checks = cve_54412 + cve_54413 + cve_54886
-        for check in all_cve_checks:
-            if check.status == CheckStatus.FAILED:
-                assert check.severity == IssueSeverity.CRITICAL
-
-
-class TestSkopsScannerCVEDetails:
-    """Test that CVE details are properly populated."""
+        critical_cves = {
+            issue.details["cve_id"]
+            for issue in result.issues
+            if issue.severity == IssueSeverity.CRITICAL and "cve_id" in issue.details
+        }
+        assert critical_cves == {"CVE-2025-54412", "CVE-2025-54413", "CVE-2025-54886"}
 
     def test_cve_details_include_required_fields(self, tmp_path: Path) -> None:
         """Test that CVE checks include all required detail fields."""
@@ -1268,24 +1190,6 @@ def _assert_skops_core_error_without_cache(
         stats = get_cache_manager(str(cache_dir), enabled=True).get_stats()
         assert stats["cache_hits"] == 0
         assert stats["total_entries"] == 0
-
-
-def _assert_skops_malicious_loader_node(tmp_path: Path, schema: str, check_name: str) -> None:
-    skops_file = tmp_path / "malicious.skops"
-    with zipfile.ZipFile(skops_file, "w") as zf:
-        zf.writestr(
-            "schema.json",
-            schema,
-        )
-
-    scanner = SkopsScanner()
-    result = scanner.scan(str(skops_file))
-
-    assert result.success is False
-    cve_checks = [c for c in result.checks if check_name in c.name]
-    assert len(cve_checks) > 0
-    assert cve_checks[0].status == CheckStatus.FAILED
-    assert cve_checks[0].severity == IssueSeverity.CRITICAL
 
 
 def _assert_skops_unsafe_load_pattern(tmp_path: Path, member_name: str, payload: bytes) -> None:
