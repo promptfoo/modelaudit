@@ -5,6 +5,7 @@ on:
     paths:
       - "Dockerfile*"
       - "docker-install-rust.sh"
+      - "docker-entrypoint.sh"
       - ".dockerignore"
       - "modelaudit/**"
       - "packages/modelaudit-picklescan/**"
@@ -40,6 +41,7 @@ jobs:
           filters: |
             docker:
               - 'Dockerfile*'
+              - 'docker-entrypoint.sh'
               - 'docker-install-rust.sh'
               - '.dockerignore'
               - 'modelaudit/**'
@@ -50,12 +52,17 @@ jobs:
               - '.github/scripts/fetch-verified-release.sh'
             full-image:
               - 'Dockerfile.full'
+              - 'docker-entrypoint.sh'
+              - '.dockerignore'
+              - 'pyproject.toml'
+              - 'modelaudit/**'
               - 'docker-install-rust.sh'
               - 'packages/modelaudit-picklescan/!(changes/**)'
               - '.github/workflows/docker-image-test.yml'
               - '.github/scripts/fetch-verified-release.sh'
             tensorflow-image:
               - 'Dockerfile.tensorflow'
+              - '.dockerignore'
               - 'docker-install-rust.sh'
               - 'requirements-tensorflow.txt'
               - 'modelaudit/**'
@@ -65,11 +72,17 @@ jobs:
               - '.github/scripts/fetch-verified-release.sh'
 
   build-test-lightweight:
-    name: Build and Test Lightweight Docker Image
+    env:
+      IMAGE: modelaudit:lightweight
+    name: Build and Test Lightweight Docker Image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     needs: changes
     # Only run if Docker-related files changed
     if: needs.changes.outputs.docker == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 30 # Increased for reliability
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -83,10 +96,10 @@ jobs:
         with:
           context: .
           file: Dockerfile
-          tags: modelaudit:lightweight
+          tags: ${{ env.IMAGE }}
           load: true
-          cache-from: type=gha,scope=lightweight
-          cache-to: type=gha,mode=max,scope=lightweight
+          cache-from: type=gha,scope=lightweight-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=lightweight-${{ matrix.arch }}
           build-args: &inline-cache-build-args |
             BUILDKIT_INLINE_CACHE=1
 
@@ -112,45 +125,58 @@ jobs:
         name: Cache Trivy archive
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ${{ runner.temp }}/trivy-0.69.2-linux-amd64.tar.gz
-          key: trivy-linux-amd64-0.69.2
+          path: ${{ runner.temp }}/trivy-0.77.0-linux-${{ runner.arch }}.tar.gz
+          key: trivy-linux-${{ runner.arch }}-0.77.0
 
       - &install-trivy
         name: Install verified Trivy
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/trivy-0.69.2-linux-amd64.tar.gz"
-          bash .github/scripts/fetch-verified-release.sh "$archive" \
-            affa59a1e37d86e4b8ab2cd02f0ab2e63d22f1bf9cf6a7aa326c884e25e26ce3 \
-            https://github.com/aquasecurity/trivy/releases/download/v0.69.2/trivy_0.69.2_Linux-64bit.tar.gz \
-            https://api.github.com/repos/aquasecurity/trivy/releases/assets/364790855
+          archive="$RUNNER_TEMP/trivy-0.77.0-linux-$RUNNER_ARCH.tar.gz"
+          case "$RUNNER_ARCH" in
+            X64)
+              platform=64bit
+              sha256=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+              asset=816999499
+              ;;
+            ARM64)
+              platform=ARM64
+              sha256=fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595
+              asset=816999478
+              ;;
+            *) exit 1 ;;
+          esac
+          bash .github/scripts/fetch-verified-release.sh "$archive" "$sha256" \
+            "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-$platform.tar.gz" \
+            "https://api.github.com/repos/aquasecurity/trivy/releases/assets/$asset"
           mkdir -p "$RUNNER_TEMP/trivy-bin"
           tar -xzf "$archive" -C "$RUNNER_TEMP/trivy-bin" trivy
           echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
 
-      - name: Scan image for vulnerabilities
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
-        with:
-          skip-setup-trivy: true
-          image-ref: modelaudit:lightweight
-          format: table
-          exit-code: "1"
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-
-      - name: Test lightweight container with actual scan
+      - &scan-image
+        name: Scan image for vulnerabilities
         run: |
-          # Create a test model file using Docker to ensure Python is available
-          docker run --rm -v $(pwd):/data python:3.11-slim@sha256:543d6cace00ffc96bc95d332493bb28a4332c6dd614aab5fcbd649ae8a7953d9 sh -c "python -c \"import pickle; pickle.dump({'test': 'data'}, open('/data/test.pkl', 'wb'))\""
-          # Now scan the created file
-          docker run --rm -v $(pwd):/data modelaudit:lightweight /data/test.pkl
+          set -euo pipefail
+          # Critical findings block even when a vendor has no patch yet.
+          trivy image --timeout 15m --image-src docker --exit-code 1 --severity CRITICAL "$IMAGE"
+          trivy image --timeout 15m --image-src docker --exit-code 1 --severity HIGH --ignore-unfixed "$IMAGE"
+
+      - &scan-fixture
+        name: Test scanning a read-only model
+        run: |
+          fixture=$(mktemp "$RUNNER_TEMP/fixture.XXXXXXXX")
+          python3 -I -c "import pickle, sys; sys.stdout.buffer.write(pickle.dumps({'test': 'data', 'numbers': [1, 2, 3]}))" > "$fixture"
+          chmod 644 "$fixture"
+          docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+            -e PROMPTFOO_DISABLE_TELEMETRY=1 -v "$fixture:/data/test.pkl:ro" "$IMAGE" /data/test.pkl
 
   build-test-full:
+    env:
+      IMAGE: modelaudit:full
     name: Build and Test Full Docker Image
     needs: [changes, build-test-lightweight]
     runs-on: ubuntu-latest
     timeout-minutes: 90 # Increased for large ML dependency builds
-    # Only run if Dockerfile.full specifically changed
     if: needs.changes.outputs.full-image == 'true'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -165,7 +191,7 @@ jobs:
         with:
           context: .
           file: Dockerfile.full
-          tags: modelaudit:full
+          tags: ${{ env.IMAGE }}
           load: true
           cache-from: type=gha,scope=full
           cache-to: type=gha,mode=max,scope=full
@@ -192,29 +218,18 @@ jobs:
       - *cache-trivy
       - *install-trivy
 
-      - name: Scan image for vulnerabilities
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
-        with:
-          skip-setup-trivy: true
-          image-ref: modelaudit:full
-          format: table
-          exit-code: "1"
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
+      - *scan-image
 
       - name: Verify ML dependencies in full image
         run: |
           # Test that ML dependencies are available
           docker run --rm modelaudit:full python -c "import tensorflow, torch, onnx; print('All ML dependencies available')"
 
-      - name: Test full container with ML model scan
-        run: |
-          # Create the fixture with a root Python image because the full image intentionally runs as UID 10001.
-          docker run --rm -v $(pwd):/data python:3.11-slim@sha256:543d6cace00ffc96bc95d332493bb28a4332c6dd614aab5fcbd649ae8a7953d9 sh -c "python -c \"import pickle; pickle.dump({'test': 'data', 'numbers': [1, 2, 3]}, open('/data/test_numpy.pkl', 'wb')); print('Created test model')\""
-          # Scan the bind-mounted model as the non-root full image.
-          docker run --rm -v $(pwd):/data modelaudit:full /data/test_numpy.pkl
+      - *scan-fixture
 
   build-test-tensorflow:
+    env:
+      IMAGE: modelaudit:tensorflow
     name: Build and Test TensorFlow Docker Image
     needs: changes
     runs-on: ubuntu-latest
@@ -230,7 +245,7 @@ jobs:
         with:
           context: .
           file: Dockerfile.tensorflow
-          tags: modelaudit:tensorflow
+          tags: ${{ env.IMAGE }}
           load: true
           cache-from: type=gha,scope=tensorflow
           cache-to: type=gha,mode=max,scope=tensorflow
@@ -261,24 +276,18 @@ jobs:
       - *cache-trivy
       - *install-trivy
 
-      - name: Scan TensorFlow image for vulnerabilities
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
-        with:
-          skip-setup-trivy: true
-          image-ref: modelaudit:tensorflow
-          format: table
-          exit-code: "1"
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
+      - *scan-image
 
   docker-ci-success:
     name: Docker CI Success
-    needs: [build-test-lightweight, build-test-full, build-test-tensorflow]
+    needs:
+      [changes, build-test-lightweight, build-test-full, build-test-tensorflow]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Check if required jobs succeeded
         run: |
+          test "${{ needs.changes.result }}" = success
           LIGHTWEIGHT_RESULT="${{ needs.build-test-lightweight.result }}"
           FULL_RESULT="${{ needs.build-test-full.result }}"
           TENSORFLOW_RESULT="${{ needs.build-test-tensorflow.result }}"

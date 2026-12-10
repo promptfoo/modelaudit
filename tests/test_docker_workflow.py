@@ -57,19 +57,53 @@ def _job_steps(workflow: dict[str, Any], job_name: str) -> list[dict[str, Any]]:
 
 @pytest.mark.parametrize("image", ("lightweight", "full", "tensorflow"))
 def test_image_scans_use_the_verified_trivy_binary(image: str) -> None:
-    steps = _job_steps(_load_workflow("docker-image-test.yml"), f"build-test-{image}")
+    workflow = _load_workflow("docker-image-test.yml")
+    job_name = f"build-test-{image}"
+    job = _jobs(workflow)[job_name]
+    steps = _job_steps(workflow, job_name)
     installer = _step_by_name(steps, "Install verified Trivy")
-    scan = next(step for step in steps if step.get("uses", "").startswith("aquasecurity/trivy-action@"))
+    scan = _step_by_name(steps, "Scan image for vulnerabilities")
     assert steps.index(installer) < steps.index(scan)
     assert "fetch-verified-release.sh" in installer["run"]
-    assert scan["with"] == {
-        "skip-setup-trivy": True,
-        "image-ref": f"modelaudit:{image}",
-        "format": "table",
-        "exit-code": "1",
-        "severity": "CRITICAL,HIGH",
-        "ignore-unfixed": True,
-    }
+    assert job["env"]["IMAGE"] == f"modelaudit:{image}"
+    build = next(step for step in steps if step.get("uses", "").startswith("docker/build-push-action@"))
+    assert build["with"]["tags"] == "${{ env.IMAGE }}"
+    assert build["with"]["load"] is True
+    assert [line.strip() for line in scan["run"].splitlines() if "trivy image" in line] == [
+        'trivy image --timeout 15m --image-src docker --exit-code 1 --severity CRITICAL "$IMAGE"',
+        'trivy image --timeout 15m --image-src docker --exit-code 1 --severity HIGH --ignore-unfixed "$IMAGE"',
+    ]
+
+
+@pytest.mark.parametrize("image", ("lightweight", "full"))
+def test_container_scan_uses_only_a_read_only_fixture(image: str) -> None:
+    steps = _job_steps(_load_workflow("docker-image-test.yml"), f"build-test-{image}")
+    run = _step_by_name(steps, "Test scanning a read-only model")["run"]
+    assert "python3 -I" in run
+    assert ' -v "$fixture:/data/test.pkl:ro" "$IMAGE" /data/test.pkl' in run
+    assert "--cap-drop ALL" in run and "--read-only" in run
+
+
+def test_lightweight_scan_covers_both_published_architectures() -> None:
+    workflow = _load_workflow("docker-image-test.yml")
+    job = _jobs(workflow)["build-test-lightweight"]
+    assert job["strategy"]["matrix"]["arch"] == ["amd64", "arm64"]
+    assert "ubuntu-24.04-arm" in job["runs-on"]
+    installer = _step_by_name(job["steps"], "Install verified Trivy")["run"]
+    assert "X64)" in installer and "ARM64)" in installer
+    assert len(set(re.findall(r"sha256=([a-f0-9]{64})", installer))) == 2
+
+
+def test_image_filters_cover_shared_inputs_and_full_entrypoint() -> None:
+    workflow = _load_workflow("docker-image-test.yml")
+    paths = _workflow_triggers(workflow)["pull_request"]["paths"]
+    steps = _job_steps(workflow, "changes")
+    filters = yaml.safe_load(next(step for step in steps if step.get("id") == "filter")["with"]["filters"])
+    for inputs in [paths, *filters.values()]:
+        assert {"pyproject.toml", "modelaudit/**", ".dockerignore", "docker-install-rust.sh"} <= set(inputs)
+    # The full job depends on lightweight, which must also run for entrypoint changes.
+    for inputs in (paths, filters["docker"], filters["full-image"]):
+        assert "docker-entrypoint.sh" in inputs
 
 
 @pytest.mark.parametrize(
@@ -323,12 +357,13 @@ def test_docker_success_job_waits_for_all_image_results() -> None:
 
     success_job = _jobs(workflow)["docker-ci-success"]
     assert isinstance(success_job, dict)
-    assert success_job["needs"] == ["build-test-lightweight", "build-test-full", "build-test-tensorflow"]
+    assert success_job["needs"] == ["changes", "build-test-lightweight", "build-test-full", "build-test-tensorflow"]
     assert success_job["if"] == "always()"
 
     steps = _job_steps(workflow, "docker-ci-success")
     check_step = _step_by_name(steps, "Check if required jobs succeeded")
     check_run = check_step["run"]
+    assert 'test "${{ needs.changes.result }}" = success' in check_run
     assert 'LIGHTWEIGHT_RESULT="${{ needs.build-test-lightweight.result }}"' in check_run
     assert 'FULL_RESULT="${{ needs.build-test-full.result }}"' in check_run
     assert 'TENSORFLOW_RESULT="${{ needs.build-test-tensorflow.result }}"' in check_run
