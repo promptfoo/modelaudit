@@ -447,6 +447,32 @@ def test_directory_onnx_uses_snapshot_companion_through_symlinked_hf_cache_root(
 
 
 @pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("linked", [False, True])
+def test_onnx_in_compressed_tokenizer_alias_cannot_consume_unlinked_blobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requires_symlinks: None, streaming: bool, linked: bool
+) -> None:
+    hub = tmp_path / "hub"
+    monkeypatch.setenv("HF_HUB_CACHE", str(hub))
+    snapshot, model, sidecar = _write_onnx_cache_snapshot(tmp_path, hub / "models--test--model", "tokenizer.json.gz")
+    reference = "model.onnx_data" if linked else "f" * 40
+    if not linked:
+        (snapshot / "model.onnx_data").unlink()
+        sidecar.rename(sidecar.with_name(reference))
+        model.write_bytes(create_external_onnx_payload(tmp_path, external_path=reference))
+
+    if streaming:
+        result = scan_model_streaming(
+            iterate_files_streaming(snapshot), scan_root=str(snapshot), delete_after_scan=False, cache_enabled=False
+        )
+    else:
+        result = scan_model_directory_or_file(str(snapshot), cache_enabled=False)
+    assert not result.success
+    assert determine_exit_code(result) == 1
+    assert any(issue.rule_code == "S901" for issue in result.issues)
+    assert not _external_references(result)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
 def test_onnx_rejects_nested_hf_cache_lookalike(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -122,6 +122,7 @@ def test_docker_runtime_images_upgrade_vulnerable_debian_packages(dockerfile: st
 def test_runtime_checks_dependencies_before_removing_installers(dockerfile: str) -> None:
     content = (_REPO_ROOT / dockerfile).read_text(encoding="utf-8")
     assert "COPY . ." not in content
+    assert content.index("COPY pyproject.toml README.md LICENSE ./") < content.index("pip wheel")
     if dockerfile != "Dockerfile.tensorflow":
         assert "--no-index /wheels/*.whl" in content
     prepare, runtime = content.split("FROM scratch AS runtime")
@@ -450,6 +451,8 @@ def test_docker_image_filters_ignore_standalone_release_fragments() -> None:
     for image in ("docker", "full-image", "tensorflow-image"):
         sibling = [path for path in filters[image] if path.startswith("packages/modelaudit-picklescan/")]
         assert sibling == ["packages/modelaudit-picklescan/!(changes/**)"]
+        assert "LICENSE" in filters[image]
+    assert "LICENSE" in _workflow_triggers(_load_workflow("docker-image-test.yml"))["pull_request"]["paths"]
 
 
 def test_tensorflow_image_changes_are_built_and_probed() -> None:

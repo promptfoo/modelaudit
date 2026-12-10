@@ -14,7 +14,7 @@ ARG TARGETARCH
 
 WORKDIR /build
 
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md LICENSE ./
 COPY packages/modelaudit-picklescan ./packages/modelaudit-picklescan
 COPY modelaudit ./modelaudit
 COPY docker-install-rust.sh ./
