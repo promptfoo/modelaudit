@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 Features and fixes increment the patch version. Breaking changes increment the minor version during 0.x. See the [version policy](docs/agents/release-process.md#version-scheme-0ver).
 
+## [0.2.61](https://github.com/promptfoo/modelaudit/compare/v0.2.60...v0.2.61) (2026-12-10)
+
+
+### Bug Fixes
+
+* **docker:** patch Debian shadow utilities and harden scanner runtimes ([#2144](https://github.com/promptfoo/modelaudit/issues/2144)) ([59000a6](https://github.com/promptfoo/modelaudit/commit/59000a6ebff30b0a65dd21a2aaf6b33efbfc09e1))
+* **scanners:** preserve compressed Hugging Face tokenizer routing ([#2141](https://github.com/promptfoo/modelaudit/issues/2141)) ([a177365](https://github.com/promptfoo/modelaudit/commit/a177365037fd58efb1c323408fed57efec9eba82))
+* **scanners:** preserve tokenizer checks in nested compressed archives ([#2115](https://github.com/promptfoo/modelaudit/issues/2115)) ([8741ae9](https://github.com/promptfoo/modelaudit/commit/8741ae9c9aa33446d8c1f61c1d46cde0ffc43c58))
+
 ## [Unreleased]
 
 [Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/v0.2.60...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit` from the repository root.
