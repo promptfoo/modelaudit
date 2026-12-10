@@ -28,23 +28,16 @@ from tests.helpers.file_creators import (
     write_hf_cachedir_tag as _write_hf_cachedir_tag,
 )
 
+_PICKLED_NONE_SHA256 = "9c298d589a2158eb513cb52191144518a2acab2cb0c04f1df14fca0f712fa4a1"
 
-def create_mock_scan_result(
-    bytes_scanned=1024, issues=None, files_scanned=1, assets=None, has_errors=False, scanners=None
-):
-    """Create a mock scan result for testing."""
-    from modelaudit.models import create_initial_audit_result
 
+def _scan_result(
+    files_scanned: int = 1, *, issues: list[Issue] | None = None, assets: list[AssetModel] | None = None
+) -> ModelAuditResultModel:
     result = create_initial_audit_result()
-    result.bytes_scanned = bytes_scanned
     result.files_scanned = files_scanned
-    result.has_errors = has_errors
-    if issues:
-        result.issues = issues
-    if assets:
-        result.assets = assets
-    if scanners:
-        result.scanner_names = scanners
+    result.issues = issues or []
+    result.assets = assets or []
     return result
 
 
@@ -71,7 +64,7 @@ class TestSBOMURLFixes:
         model_path.write_bytes(b"outer")
         secret_path = "https://user:password@storage.example/payload.pkl?token=member-secret"
         member_identity = json.dumps({"occurrence": 1, "path": [secret_path]}, sort_keys=True, separators=(",", ":"))
-        scan_result = create_mock_scan_result(
+        scan_result = _scan_result(
             assets=[AssetModel(path=str(model_path), type="pytorch", size=model_path.stat().st_size)]
         )
         scan_result.file_metadata[str(model_path)] = FileMetadataModel(
@@ -101,7 +94,7 @@ class TestSBOMURLFixes:
             "https://storage.example/model.pkl?revision=second&token=secret-two",
         ]
 
-        scan_result = create_mock_scan_result(
+        scan_result = _scan_result(
             issues=[
                 Issue(
                     message="Critical remote model",
@@ -134,7 +127,7 @@ class TestSBOMURLFixes:
             "https://storage.example/model.pkl?token=secret-one",
             "https://storage.example/model.pkl?token=secret-two",
         ]
-        scan_result = create_mock_scan_result(
+        scan_result = _scan_result(
             files_scanned=2,
             issues=[
                 Issue(
@@ -171,7 +164,7 @@ class TestSBOMURLFixes:
     def test_safe_schemeless_provenance_has_stable_risk_attribution(self, legacy_generator: bool) -> None:
         safe_path = "bucket/model.pkl?revision=v1"
         signed_path = f"{safe_path}&token=source-secret"
-        result = create_mock_scan_result(
+        result = _scan_result(
             files_scanned=2,
             issues=[Issue(message="critical", severity=IssueSeverity.CRITICAL, location=signed_path)],
         )
@@ -196,7 +189,7 @@ class TestSBOMURLFixes:
     ) -> None:
         model_path = tmp_path / "model.pkl"
         model_path.write_bytes(b"model")
-        result = create_mock_scan_result(files_scanned=1)
+        result = _scan_result(files_scanned=1)
 
         if legacy_generator:
             sbom_json = generate_sbom([str(model_path), str(model_path)], result.model_dump(mode="python"))
@@ -216,7 +209,7 @@ class TestSBOMURLFixes:
         literal = tmp_path / "model.pkl#modelaudit-component-2"
         literal.write_bytes(b"model")
         paths = [first, second, str(literal)]
-        result = create_mock_scan_result(files_scanned=3)
+        result = _scan_result(files_scanned=3)
 
         def refs(input_paths: Any) -> set[str]:
             if legacy_generator:
@@ -239,7 +232,7 @@ class TestSBOMURLFixes:
         literal = tmp_path / "model.pkl"
         literal.write_bytes(b"literal model")
         signed = f"{literal}?token=source-secret"
-        result = create_mock_scan_result(
+        result = _scan_result(
             files_scanned=2,
             issues=[Issue(message="critical", severity=IssueSeverity.CRITICAL, location=signed)],
         )
@@ -264,7 +257,7 @@ class TestSBOMURLFixes:
     def test_equal_risk_sources_keep_metadata_identity(self, legacy_generator: bool) -> None:
         first = "https://storage.example/model.pkl?token=first-secret"
         second = "https://storage.example/model.pkl?token=second-secret"
-        result = create_mock_scan_result(files_scanned=2)
+        result = _scan_result(files_scanned=2)
         result.file_metadata = {
             first: FileMetadataModel(file_size=10, license="MIT"),
             second: FileMetadataModel(file_size=20, license="Apache-2.0"),
@@ -286,7 +279,7 @@ class TestSBOMURLFixes:
         sbom = json.loads(
             generate_sbom_pydantic(
                 [str(first_path), str(second_path)],
-                create_mock_scan_result(files_scanned=2),
+                _scan_result(files_scanned=2),
             )
         )
 
@@ -296,197 +289,89 @@ class TestSBOMURLFixes:
             str(second_path),
         }
 
-    def test_sbom_with_huggingface_file_url_success(self, tmp_path):
-        """Test SBOM generation after downloading HuggingFace file URL."""
-        # Create a test file that simulates downloaded content
-        downloaded_file = tmp_path / "pytorch_model.bin"
-        downloaded_file.write_bytes(b"dummy model content for SBOM test")
-
-        # Create mock scan result
-        scan_result = create_mock_scan_result(
-            bytes_scanned=len(b"dummy model content for SBOM test"),
-            files_scanned=1,
-            has_errors=False,
-            scanners=["test_scanner"],
-        )
-
-        # Test SBOM generation with the downloaded file path (not the URL)
-        sbom_json = generate_sbom_pydantic([str(downloaded_file)], scan_result)
-        sbom_data = json.loads(sbom_json)
-
-        # Verify SBOM structure
-        assert sbom_data["bomFormat"] == "CycloneDX"
-        assert sbom_data["specVersion"] == "1.6"
-        assert "components" in sbom_data
-        assert len(sbom_data["components"]) == 1
-
-        component = sbom_data["components"][0]
-        assert component["name"] == "pytorch_model.bin"
-        assert component["type"] == "machine-learning-model"  # .bin files are ML models
-        assert "hashes" in component
-        assert len(component["hashes"]) == 1
-
-    def test_sbom_with_huggingface_model_url_success(self, tmp_path):
-        """Test SBOM generation after downloading HuggingFace model URL."""
-        # Create a test directory that simulates downloaded model
-        model_dir = tmp_path / "downloaded_model"
+    def test_local_model_components_keep_paths_sizes_and_distinct_hashes(self, tmp_path: Path) -> None:
+        model_dir = tmp_path / "download"
         model_dir.mkdir()
-        (model_dir / "config.json").write_text('{"model_type": "bert"}')
-        (model_dir / "pytorch_model.bin").write_bytes(b"model weights")
-        (model_dir / "tokenizer.json").write_text('{"vocab": {}}')
+        first = model_dir / "模型.onnx"
+        second = tmp_path / "local weights.safetensors"
+        # FIPS 180 SHA-256 examples. The second input spans multiple reads.
+        first.write_bytes(b"abc")
+        second.write_bytes(b"a" * 1_000_000)
+        (model_dir / "config.json").write_text("{}", encoding="utf-8")
+        (model_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
 
-        # Create mock scan result for directory
-        scan_result = create_mock_scan_result(
-            bytes_scanned=100, files_scanned=3, has_errors=False, scanners=["test_scanner"]
+        document = json.loads(generate_sbom_pydantic([str(model_dir), str(second)], _scan_result(files_scanned=4)))
+
+        assert document["bomFormat"] == "CycloneDX"
+        assert document["specVersion"] == "1.6"
+        components = {entry["name"]: entry for entry in document["components"]}
+        assert len(document["components"]) == 4
+        assert components.keys() == {first.name, second.name, "config.json", "tokenizer.json"}
+        for path, size, digest in (
+            (first, "3", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            (second, "1000000", "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"),
+        ):
+            component = components[path.name]
+            assert component["bom-ref"] == str(path)
+            assert component["type"] == "machine-learning-model"
+            assert {"name": "size", "value": size} in component["properties"]
+            assert component["hashes"] == [{"alg": "SHA-256", "content": digest}]
+
+    @pytest.mark.parametrize(
+        ("source", "downloader", "filename"),
+        [
+            ("https://huggingface.co/test/model/resolve/main/model.bin", "download_file_from_hf", "model.bin"),
+            ("s3://bucket/weights.pkl", "download_from_cloud", "model.pkl"),
+        ],
+    )
+    def test_cli_sbom_hashes_downloaded_file_before_cleanup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, downloader: str, filename: str
+    ) -> None:
+        staged: list[Path] = []
+
+        def download(url: str, *, cache_dir: Path | None, **_kwargs: Any) -> Path:
+            assert url == source
+            path = (cache_dir or tmp_path) / filename
+            path.write_bytes(b"\x80\x04N.")
+            staged.append(path)
+            return path
+
+        monkeypatch.setattr(f"modelaudit.cli.{downloader}", download)
+        output = tmp_path / "sbom.json"
+        result = CliRunner().invoke(
+            cli, ["scan", "--no-cache", "--quiet", "--format", "json", "--sbom", str(output), source]
         )
 
-        # Test SBOM generation with the downloaded directory path
-        sbom_json = generate_sbom_pydantic([str(model_dir)], scan_result)
-        sbom_data = json.loads(sbom_json)
-
-        # Verify SBOM structure for directory
-        assert sbom_data["bomFormat"] == "CycloneDX"
-        assert len(sbom_data["components"]) == 3  # Three files in directory
-
-        # Check that all files are included
-        component_names = {comp["name"] for comp in sbom_data["components"]}
-        expected_names = {"config.json", "pytorch_model.bin", "tokenizer.json"}
-        assert component_names == expected_names
-
-    def test_sbom_with_cloud_storage_url_success(self, tmp_path):
-        """Test SBOM generation after downloading from cloud storage."""
-        # Simulate downloaded content from cloud storage
-        downloaded_file = tmp_path / "model.pkl"
-        downloaded_file.write_bytes(b"pickled model data")
-
-        scan_result = create_mock_scan_result(
-            bytes_scanned=len(b"pickled model data"), files_scanned=1, has_errors=False
-        )
-
-        # Test SBOM generation
-        sbom_json = generate_sbom_pydantic([str(downloaded_file)], scan_result)
-        sbom_data = json.loads(sbom_json)
-
-        assert len(sbom_data["components"]) == 1
-        component = sbom_data["components"][0]
-        assert component["name"] == "model.pkl"
+        assert result.exit_code == 0, result.output
+        (path,) = staged
+        (component,) = json.loads(output.read_text(encoding="utf-8"))["components"]
+        assert component["bom-ref"] == str(path)
+        assert component["name"] == filename
         assert component["type"] == "machine-learning-model"
+        assert component.get("hashes") == [{"alg": "SHA-256", "content": _PICKLED_NONE_SHA256}]
+        assert not path.exists()
 
-    def test_sbom_with_mixed_local_and_url_inputs(self, tmp_path):
-        """Test SBOM generation with both local files and downloaded content."""
-        # Create local file
-        local_file = tmp_path / "local_model.onnx"
-        local_file.write_bytes(b"local model")
+    def test_cli_sbom_inventories_downloaded_repository(self, tmp_path: Path) -> None:
+        def download(_repo: str, *, cache_dir: Path, **_kwargs: Any) -> Path:
+            (cache_dir / "model.bin").write_bytes(b"\x80\x04N.")
+            (cache_dir / "config.json").write_text("{}", encoding="utf-8")
+            return cache_dir
 
-        # Create downloaded file (simulating URL download)
-        downloaded_file = tmp_path / "downloaded_model.safetensors"
-        downloaded_file.write_bytes(b"downloaded model")
+        output = tmp_path / "sbom.json"
+        with patch("modelaudit.cli.download_model", side_effect=download):
+            result = CliRunner().invoke(
+                cli, ["scan", "--no-cache", "--quiet", "--format", "json", "--sbom", str(output), "hf://test/model"]
+            )
 
-        scan_result = create_mock_scan_result(bytes_scanned=200, files_scanned=2, has_errors=False)
-
-        # Test SBOM generation with both paths
-        paths = [str(local_file), str(downloaded_file)]
-        sbom_json = generate_sbom_pydantic(paths, scan_result)
-        sbom_data = json.loads(sbom_json)
-
-        assert len(sbom_data["components"]) == 2
-        component_names = {comp["name"] for comp in sbom_data["components"]}
-        expected_names = {"local_model.onnx", "downloaded_model.safetensors"}
-        assert component_names == expected_names
-
-    @pytest.mark.integration
-    @patch("modelaudit.cli.is_huggingface_file_url")
-    @patch("modelaudit.cli.download_file_from_hf")
-    @patch("modelaudit.cli.scan_model_directory_or_file")
-    @patch("modelaudit.cli.should_show_spinner", return_value=False)
-    def test_cli_sbom_with_huggingface_file_url(
-        self, mock_spinner, mock_scan, mock_download, mock_is_hf_file_url, tmp_path
-    ):
-        """Test CLI SBOM generation with HuggingFace file URL."""
-        # Setup mocks
-        mock_is_hf_file_url.return_value = True
-        downloaded_file = tmp_path / "model.bin"
-        downloaded_file.write_bytes(b"test model content")
-        mock_download.return_value = downloaded_file
-
-        mock_scan.return_value = create_mock_scan_result(bytes_scanned=100, files_scanned=1, has_errors=False)
-
-        # Test CLI with SBOM output
-        sbom_output = tmp_path / "test.sbom.json"
-        runner = CliRunner()
-        result = runner.invoke(
-            cli,
-            [
-                "scan",
-                "--no-cache",
-                "--quiet",
-                "--sbom",
-                str(sbom_output),
-                "https://huggingface.co/test/model/resolve/main/model.bin",
+        assert result.exit_code == 0, result.output
+        components = json.loads(output.read_text(encoding="utf-8"))["components"]
+        assert len(components) == 2
+        assert {component["name"]: component.get("hashes") for component in components} == {
+            "config.json": [
+                {"alg": "SHA-256", "content": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}
             ],
-        )
-
-        # Should succeed
-        assert result.exit_code == 0, f"CLI failed: {result.output}\n{result.exception}"
-
-        # SBOM file should be created
-        assert sbom_output.exists()
-
-        # Verify SBOM content
-        sbom_data = json.loads(sbom_output.read_text())
-        assert sbom_data["bomFormat"] == "CycloneDX"
-        assert len(sbom_data["components"]) == 1
-        assert sbom_data["components"][0]["name"] == "model.bin"
-
-        # Verify download and scan were called correctly
-        mock_download.assert_called_once()
-        mock_scan.assert_called_once()
-        # Verify scan was called with downloaded path, not URL
-        assert mock_scan.call_args[0][0] == str(downloaded_file)
-
-    @pytest.mark.integration
-    @patch("modelaudit.cli.is_huggingface_url")
-    @patch("modelaudit.cli.is_huggingface_file_url", return_value=False)
-    @patch("modelaudit.cli.download_model")
-    @patch("modelaudit.cli.scan_model_directory_or_file")
-    @patch("modelaudit.cli.should_show_spinner", return_value=False)
-    def test_cli_sbom_with_huggingface_model_url(
-        self, mock_spinner, mock_scan, mock_download, mock_is_hf_file_url, mock_is_hf_url, tmp_path
-    ):
-        """Test CLI SBOM generation with HuggingFace model URL."""
-        # Setup mocks
-        mock_is_hf_url.return_value = True
-        downloaded_dir = tmp_path / "model"
-        downloaded_dir.mkdir()
-        (downloaded_dir / "config.json").write_text("{}")
-        (downloaded_dir / "model.bin").write_bytes(b"model")
-        mock_download.return_value = downloaded_dir
-
-        mock_scan.return_value = create_mock_scan_result(
-            bytes_scanned=200,
-            files_scanned=2,
-            assets=[
-                AssetModel(path=str(downloaded_dir / "config.json"), type="json"),
-                AssetModel(path=str(downloaded_dir / "model.bin"), type="binary"),
-            ],
-            has_errors=False,
-        )
-
-        # Test CLI with SBOM output
-        sbom_output = tmp_path / "model.sbom.json"
-        runner = CliRunner()
-        result = runner.invoke(cli, ["scan", "--no-cache", "--quiet", "--sbom", str(sbom_output), "hf://test/model"])
-
-        # Should succeed
-        assert result.exit_code == 0, f"CLI failed: {result.output}\n{result.exception}"
-        assert sbom_output.exists()
-
-        # Verify SBOM content has components from directory
-        sbom_data = json.loads(sbom_output.read_text())
-        assert len(sbom_data["components"]) == 2
-        component_names = {comp["name"] for comp in sbom_data["components"]}
-        assert "config.json" in component_names
-        assert "model.bin" in component_names
+            "model.bin": [{"alg": "SHA-256", "content": _PICKLED_NONE_SHA256}],
+        }
 
     def test_cli_non_streaming_sbom_uses_scanned_local_dir_assets(self, tmp_path: Path) -> None:
         """Directory SBOMs must reflect scanned assets, not an independent tree walk."""
@@ -552,165 +437,21 @@ class TestSBOMURLFixes:
         assert sbom_data.get("components", []) == []
         assert str(cachedir_tag) not in json.dumps(sbom_data)
 
-    @pytest.mark.integration
-    @patch("modelaudit.cli.is_cloud_url")
-    @patch("modelaudit.cli.is_huggingface_file_url", return_value=False)
-    @patch("modelaudit.cli.is_huggingface_url", return_value=False)
-    @patch("modelaudit.cli.download_from_cloud")
-    @patch("modelaudit.cli.scan_model_directory_or_file")
-    @patch("modelaudit.cli.should_show_spinner", return_value=False)
-    def test_cli_sbom_with_cloud_url(
-        self, mock_spinner, mock_scan, mock_download, mock_is_hf_url, mock_is_hf_file_url, mock_is_cloud_url, tmp_path
-    ):
-        """Test CLI SBOM generation with cloud storage URL."""
-        # Setup mocks
-        mock_is_cloud_url.return_value = True
-        downloaded_file = tmp_path / "cloud_model.pkl"
-        downloaded_file.write_bytes(b"cloud model data")
-        mock_download.return_value = downloaded_file
+    def test_failed_acquisition_reports_an_error_without_claiming_downloaded_bytes(self, tmp_path: Path) -> None:
+        output = tmp_path / "sbom.json"
+        with patch("modelaudit.cli.download_model", side_effect=RuntimeError("model download interrupted")):
+            result = CliRunner().invoke(
+                cli,
+                ["scan", "--no-cache", "--quiet", "--format", "json", "--sbom", str(output), "hf://test/failing-model"],
+            )
 
-        mock_scan.return_value = create_mock_scan_result(bytes_scanned=150, files_scanned=1, has_errors=False)
-
-        # Test CLI with SBOM
-        sbom_output = tmp_path / "cloud.sbom.json"
-        runner = CliRunner()
-        result = runner.invoke(
-            cli, ["scan", "--no-cache", "--quiet", "--sbom", str(sbom_output), "s3://bucket/model.pkl"]
-        )
-
-        assert result.exit_code == 0, f"CLI failed: {result.output}\n{result.exception}"
-        assert sbom_output.exists()
-
-        sbom_data = json.loads(sbom_output.read_text())
-        assert len(sbom_data["components"]) == 1
-        assert sbom_data["components"][0]["name"] == "cloud_model.pkl"
-
-    def test_sbom_file_not_found_error_prevention(self, tmp_path):
-        """Test that SBOM generation handles URLs gracefully (may succeed or fail)."""
-        # This test documents the behavior - URLs might work depending on SBOM implementation
-        url = "https://huggingface.co/test/model/resolve/main/file.bin"
-
-        # Create a mock scan result
-        scan_result = create_mock_scan_result()
-
-        # The SBOM implementation may handle URLs gracefully or raise FileNotFoundError
-        # The important thing is that the CLI fix ensures only file paths reach SBOM generation
-        try:
-            sbom_json = generate_sbom_pydantic([url], scan_result)
-            # If it succeeds, that's fine - some SBOM implementations are robust
-            assert isinstance(sbom_json, str)
-        except FileNotFoundError:
-            # If it fails, that's also expected for URLs that don't exist as files
-            pass
-
-    def test_sbom_with_nonexistent_local_file_handling(self, tmp_path):
-        """Test SBOM generation gracefully handles nonexistent files."""
-        nonexistent_file = tmp_path / "missing.pkl"
-        # Note: file doesn't exist
-
-        scan_result = create_mock_scan_result()
-
-        # Should not crash, but may have empty hashes
-        sbom_json = generate_sbom_pydantic([str(nonexistent_file)], scan_result)
-        sbom_data = json.loads(sbom_json)
-
-        assert len(sbom_data["components"]) == 1
-        component = sbom_data["components"][0]
-        # For nonexistent files, hashes field may be empty or missing
-        if "hashes" in component:
-            # If hashes field is present, it should be a list (may be empty)
-            assert isinstance(component["hashes"], list)
-
-    @pytest.mark.integration
-    @patch("modelaudit.cli.is_huggingface_url")
-    @patch("modelaudit.cli.is_huggingface_file_url", return_value=False)
-    @patch("modelaudit.cli.download_model")
-    @patch("modelaudit.cli.scan_model_directory_or_file")
-    @patch("modelaudit.cli.should_show_spinner", return_value=False)
-    def test_cli_sbom_with_download_failure(
-        self, mock_spinner, mock_scan, mock_download, mock_is_hf_file_url, mock_is_hf_url, tmp_path
-    ):
-        """Test CLI behavior when download fails but SBOM is requested."""
-        # Setup mocks for download failure
-        mock_is_hf_url.return_value = True
-        mock_download.side_effect = Exception("Download failed")
-
-        sbom_output = tmp_path / "failed.sbom.json"
-        runner = CliRunner()
-        result = runner.invoke(
-            cli, ["scan", "--no-cache", "--quiet", "--sbom", str(sbom_output), "hf://test/failing-model"]
-        )
-
-        # Should handle the error gracefully
-        assert result.exit_code != 0  # Should fail due to download error
-        # SBOM file should not be created when no successful scans occurred
-        # (This is expected behavior - no scanned content means no SBOM)
-
-    def test_sbom_cross_platform_file_paths(self, tmp_path):
-        """Test SBOM generation works with different file path formats (Windows/Unix)."""
-        # Create test files with different path characteristics
-        files = [
-            tmp_path / "simple.pkl",
-            tmp_path / "file with spaces.bin",
-            tmp_path / "unicode_文件.onnx",
-        ]
-
-        for file_path in files:
-            file_path.write_bytes(b"test content")
-
-        scan_result = create_mock_scan_result(files_scanned=len(files))
-
-        # Test SBOM generation with all file types
-        file_paths = [str(f) for f in files]
-        sbom_json = generate_sbom_pydantic(file_paths, scan_result)
-        sbom_data = json.loads(sbom_json)
-
-        assert len(sbom_data["components"]) == len(files)
-
-        # Verify all components have valid hashes (indicating successful file access)
-        for component in sbom_data["components"]:
-            assert "hashes" in component
-            assert len(component["hashes"]) == 1
-            assert component["hashes"][0]["alg"] == "SHA-256"
-            assert len(component["hashes"][0]["content"]) == 64  # SHA-256 hex length
-
-    @pytest.mark.parametrize("python_version", ["3.9", "3.12"])
-    def test_sbom_python_version_compatibility(self, tmp_path, python_version):
-        """Test that SBOM generation works across Python versions."""
-        # This is more of a smoke test - actual version testing happens in CI
-        test_file = tmp_path / f"model_py{python_version.replace('.', '_')}.pkl"
-        test_file.write_bytes(b"version test content")
-
-        scan_result = create_mock_scan_result()
-
-        # Should work regardless of Python version
-        sbom_json = generate_sbom_pydantic([str(test_file)], scan_result)
-        sbom_data = json.loads(sbom_json)
-
-        assert sbom_data["bomFormat"] == "CycloneDX"
-        assert sbom_data["specVersion"] == "1.6"
-        assert len(sbom_data["components"]) == 1
-
-    def test_sbom_large_file_handling(self, tmp_path):
-        """Test SBOM generation with larger files (simulating real model files)."""
-        # Create a larger test file (1MB)
-        large_file = tmp_path / "large_model.bin"
-        large_content = b"x" * (1024 * 1024)  # 1MB of data
-        large_file.write_bytes(large_content)
-
-        scan_result = create_mock_scan_result(bytes_scanned=len(large_content), files_scanned=1)
-
-        # Should handle large files without issues
-        sbom_json = generate_sbom_pydantic([str(large_file)], scan_result)
-        sbom_data = json.loads(sbom_json)
-
-        assert len(sbom_data["components"]) == 1
-        component = sbom_data["components"][0]
-
-        # Verify file size is recorded correctly
-        properties = {prop["name"]: prop["value"] for prop in component.get("properties", [])}
-        assert "size" in properties
-        assert int(properties["size"]) == len(large_content)
+        assert result.exit_code == 2
+        report = json.loads(result.stdout)
+        assert report["has_errors"]
+        assert report["files_scanned"] == 0
+        assert "model download interrupted" in result.stdout
+        components = json.loads(output.read_text(encoding="utf-8"))["components"]
+        assert not any(component.get("hashes") for component in components)
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["typed", "legacy"])
@@ -723,7 +464,7 @@ def test_sbom_directory_overlap_reserves_literal_component_refs(tmp_path: Path, 
     paths = [str(tmp_path), str(model), str(literal)]
     if reverse:
         paths.reverse()
-    result = create_mock_scan_result(files_scanned=2)
+    result = _scan_result(files_scanned=2)
     output = generate_sbom(paths, result.model_dump(mode="python")) if legacy else generate_sbom_pydantic(paths, result)
     refs = [component["bom-ref"] for component in json.loads(output)["components"]]
     assert len(refs) == len(set(refs)) == 4
@@ -742,7 +483,7 @@ def test_oversized_source_refs_preserve_risk_and_content_identity(legacy: bool, 
 
     prefix = "https://storage.example/" + "x" * (256 * 1024)
     first, second = f"{prefix}/a.pkl", f"{prefix}/b.pkl"
-    result = create_mock_scan_result(
+    result = _scan_result(
         files_scanned=2,
         issues=[Issue(message="Critical model", severity=IssueSeverity.CRITICAL, location=second)],
     )
@@ -808,7 +549,7 @@ def test_sbom_entrypoint_metadata_contracts(legacy: bool, case: str) -> None:
             return "Apache-2.0"
 
     path = "https://models.example/model.pkl"
-    result = create_mock_scan_result()
+    result = _scan_result()
     metadata: dict[str, FileMetadataModel] = {
         "copyright": FileMetadataModel(copyright_notices=[{"holder": ""}, {"holder": "Example"}]),
         "members": FileMetadataModel(member_file_hashes={"weights": {"file_size": 1}}),
@@ -926,32 +667,26 @@ def test_sbom_deleted_local_paths_keep_literal_classification(
 
 
 @pytest.mark.parametrize("generator", ["legacy", "pydantic", "cli"])
-@pytest.mark.parametrize(
-    "extension, kind", [(".pkl", "machine-learning-model"), (".zip", "container"), (".json", "data")]
-)
-@pytest.mark.parametrize(
-    "template, cli_uses_extension",
-    [
-        ("s3://bucket/model{extension}?token=synthetic", True),
-        ("stream://https://bucket.s3.amazonaws.com/model{extension}%3Ftoken%3Dsynthetic", True),
-        ("https://example.test/model{extension}?token=synthetic", True),
-        ("https://user:synthetic@bucket.s3.amazonaws.com/model{extension}%3Ftoken%3Dsynthetic", False),
-        ("https://huggingface.co/org/model/resolve/main/model{extension}?token=synthetic", True),
-        ("hf://org/model/model{extension}%3Ftoken%3Dsynthetic", False),
-        ("https://user:synthetic@example.jfrog.io/artifactory/repo/model{extension}?token=synthetic", True),
-        ("models:/Example/1/model{extension}?token=synthetic", False),
-    ],
-)
-def test_sbom_public_source_types_preserve_cli_boundary(
-    tmp_path: Path, generator: str, extension: str, kind: str, template: str, cli_uses_extension: bool
-) -> None:
-    source = template.format(extension=extension)
+def test_sbom_public_source_types_preserve_cli_boundary(tmp_path: Path, generator: str) -> None:
+    cli_types = {
+        "s3://bucket/model.pkl?token=synthetic": "machine-learning-model",
+        "stream://https://bucket.s3.amazonaws.com/model.zip%3Ftoken%3Dsynthetic": "container",
+        "https://example.test/model.json?token=synthetic": "data",
+        "https://user:synthetic@bucket.s3.amazonaws.com/model.pkl%3Ftoken%3Dsynthetic": "file",
+        "https://huggingface.co/org/model/resolve/main/model.pkl?token=synthetic": "machine-learning-model",
+        "hf://org/model/model.pkl%3Ftoken%3Dsynthetic": "file",
+        "https://user:synthetic@example.jfrog.io/artifactory/repo/model.zip?token=synthetic": "container",
+        "models:/Example/1/model.pkl?token=synthetic": "file",
+    }
     result = create_initial_audit_result()
-    result.assets = [AssetModel(path=source, type="pickle", size=3, is_streamed=True)]
-    output = _sbom_for_generator(generator, [source], result, tmp_path)
-    # Public generators historically classify the literal input; the CLI first normalizes its sources.
-    expected = kind if generator == "cli" and cli_uses_extension else "file"
-    assert json.loads(output)["components"][0]["type"] == expected
+    result.assets = [AssetModel(path=source, type="pickle", size=3, is_streamed=True) for source in cli_types]
+    output = _sbom_for_generator(generator, list(cli_types), result, tmp_path)
+
+    # Public generators classify literal inputs. The CLI classifies normalized sources but reports raw references.
+    components = json.loads(output)["components"]
+    expected = cli_types if generator == "cli" else dict.fromkeys(cli_types, "file")
+    assert len(components) == len(expected)
+    assert {component["bom-ref"]: component["type"] for component in components} == expected
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows filenames cannot contain a question mark")
@@ -1050,7 +785,6 @@ def test_sbom_stream_variants_keep_historical_logical_risk_after_deduplication(
     )
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows truncate can allocate the full 11 GiB sparse test file")
 def test_cli_auto_stream_sbom_preserves_producer_component_semantics(tmp_path: Path) -> None:
     payloads = {"malicious": b"cos\nsystem\n(S'printf sample'\ntR.", "benign": b"\x80\x04N."}
     sources = [f"https://bucket.s3.amazonaws.com/model.pkl?versionId={kind}" for kind in payloads]
@@ -1062,13 +796,19 @@ def test_cli_auto_stream_sbom_preserves_producer_component_semantics(tmp_path: P
     filesystem.info.side_effect = lambda path: {"size": len(payload_for(path))}
     filesystem.open.side_effect = lambda path, *args, **kwargs: io.BytesIO(payload_for(path))
     trigger = tmp_path / "large.pkl"
-    with trigger.open("wb") as stream:
-        stream.truncate(11 * 1024 * 1024 * 1024)
+    # Only auto-detection needs a >10 GiB input. The size check and SBOM hash read the real file.
+    trigger.write_bytes(b"x" * 1025)
     sbom = tmp_path / "scan.sbom.json"
-    with patch("fsspec.filesystem", return_value=filesystem):
+    with (
+        patch(
+            "modelaudit.utils.helpers.auto_defaults.detect_file_size",
+            side_effect=lambda path: 10 * 1024**3 + 1 if path == str(trigger) else 0,
+        ),
+        patch("fsspec.filesystem", return_value=filesystem),
+    ):
         invocation = CliRunner().invoke(
             cli,
-            ["scan", str(trigger), *sources, "--quiet", "--no-cache", "--max-size", "1MB", "--sbom", str(sbom)],
+            ["scan", str(trigger), *sources, "--quiet", "--no-cache", "--max-size", "1KB", "--sbom", str(sbom)],
         )
     assert invocation.exit_code == 2  # The local file activates streaming, then exceeds the scan limit.
     remote = [
@@ -1076,7 +816,11 @@ def test_cli_auto_stream_sbom_preserves_producer_component_semantics(tmp_path: P
         for component in json.loads(sbom.read_text())["components"]
         if component["bom-ref"].startswith("https:")
     ]
-    assert remote
+    assert len(remote) == 2
+    assert {component["bom-ref"]: component["hashes"][0]["content"] for component in remote} == {
+        sources[0]: "08d6b7a2f9b70e033a2dc0f5aabe6d0714ffdf1636f23538de27c7847b2d4a0d",
+        sources[1]: _PICKLED_NONE_SHA256,
+    }
     assert all(component["type"] == "machine-learning-model" for component in remote)
     assert all(
         next(prop["value"] for prop in component["properties"] if prop["name"] == "risk_score") == "5"
@@ -1152,7 +896,7 @@ def test_cli_mlflow_sbom_classifies_source_before_display_bound(
     source = "models:/PublicModel/1/" + artifact.format(token="x" * 700)
     sbom = tmp_path / "scan.sbom.json"
     invocation = CliRunner().invoke(
-        cli, ["scan", source, "--quiet", "--no-cache", "--max-size", "1MB", "--sbom", str(sbom)]
+        cli, ["scan", source, "--quiet", "--no-cache", "--max-size", "1KB", "--sbom", str(sbom)]
     )
     assert invocation.exit_code == 2
     component = json.loads(sbom.read_text())["components"][0]
@@ -1172,7 +916,7 @@ def test_cli_mlflow_sbom_keeps_sources_with_the_same_bounded_prefix(
     for index, paths in enumerate([sources, list(reversed(sources))]):
         sbom = tmp_path / f"scan-{index}.sbom.json"
         invocation = CliRunner().invoke(
-            cli, ["scan", *paths, "--quiet", "--no-cache", "--max-size", "1MB", "--sbom", str(sbom)]
+            cli, ["scan", *paths, "--quiet", "--no-cache", "--max-size", "1KB", "--sbom", str(sbom)]
         )
         assert invocation.exit_code == 2
         components = json.loads(sbom.read_text())["components"]
