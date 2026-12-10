@@ -1082,6 +1082,19 @@ class TestXGBoostJSONScanning:
         assert XGBOOST_JSON_ROUTING_CHUNK_BYTES in read_sizes
         assert all(size <= XGBoostScanner._JSON_PROBE_READ_BYTES for size in read_sizes)
 
+    def test_json_routing_preserves_escapes_and_key_bytes_across_chunks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("modelaudit.scanners.xgboost_scanner.XGBOOST_JSON_ROUTING_CHUNK_BYTES", 5)
+        path = tmp_path / "model.json"
+        # Each backslash ends a chunk. The complete u0061 chunk must clear the escape state.
+        path.write_bytes(rb'{"p":"abcdefghijklm\"xyz12345\u0061","version":[1,0],"learner":{}}')
+        assert XGBoostScanner.can_handle(str(path))
+
+        # Dropping an entire chunk of key text would manufacture a version field.
+        path.write_bytes(b'{"verXXXXXsion":[1,0,2,3],"learner":{}}')
+        assert not XGBoostScanner.can_handle(str(path))
+
     def test_can_handle_json_detects_malicious_xgboost_after_large_prefix(self, tmp_path: Path) -> None:
         """Routing should find malicious XGBoost JSON markers beyond the first read chunk."""
         delayed_malicious_model = {
