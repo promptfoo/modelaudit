@@ -67,7 +67,7 @@ class TestDangerousBuiltins:
 
     def test_dangerous_builtins_contents(self) -> None:
         assert isinstance(DANGEROUS_BUILTINS, list)
-        for func in ["eval", "exec", "__import__"]:
+        for func in ["eval", "exec", "__import__", "compile", "globals", "locals", "setattr", "getattr"]:
             assert func in DANGEROUS_BUILTINS
 
 
