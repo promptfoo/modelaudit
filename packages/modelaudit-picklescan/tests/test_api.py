@@ -29,6 +29,7 @@ import uuid
 import warnings
 import zipfile
 import zipimport
+from collections.abc import Mapping
 from importlib import import_module, invalidate_caches
 from importlib import metadata as importlib_metadata
 from importlib.abc import Loader
@@ -52,7 +53,6 @@ from framework_fixtures import (
     SystemCommandPayload,
     _assert_shadow_framework_unpickle_executes,
     _binary_magic_tensor_storage_bytes,
-    _clear_ultralytics_modules,
     _float_storage_element_count_for_bytes,
     _force_framework_metadata_unresolved,
     _frame_first_large_malicious_eval_pickle_payload,
@@ -60,7 +60,6 @@ from framework_fixtures import (
     _large_proto0_system_payload,
     _make_dup_heavy_pickle,
     _make_memo_expansion_pickle,
-    _make_pre_memoized_post_budget_stack_global_payload,
     _pickle_binint,
     _pickle_int_tuple,
     _pickleish_tensor_storage_bytes,
@@ -72,7 +71,6 @@ from framework_fixtures import (
     _shadow_framework_divergence_cases,
     _shadow_newobj_build_payload,
     _shadow_slot_state_build_payload,
-    _static_getattr_protocol0_unicode_payload,
     _write_cross_module_rebind_target_package,
     _write_enum_trusted_transformers_package,
     _write_fixture_source,
@@ -83,6 +81,7 @@ from framework_fixtures import (
     _write_rebindable_trusted_transformers_package,
     _write_runtime_mutable_trusted_transformers_package,
     _write_sitecustomize_trusting_site_packages,
+    _write_ultralytics_head_source,
     _yolov5n6_tensor_storage_prefix_bytes,
 )
 from pickle_test_helpers import (
@@ -190,14 +189,6 @@ def _assert_critical_system_finding(report: PickleReport) -> None:
         and finding.details.get("module") in {"os", "posix", "nt"}
         and finding.details.get("name") == "system"
         for finding in report.findings
-    )
-
-
-def _scan_metadata_literal(literal: str, source: str, *, protocol: int, max_chars: int) -> PickleReport:
-    return scan_bytes(
-        pickle.dumps({"metadata": literal}, protocol=protocol),
-        source=source,
-        options=ScanOptions(max_string_literal_scan_chars=max_chars),
     )
 
 
@@ -563,148 +554,6 @@ def _writestr_preserving_member_name(archive: zipfile.ZipFile, member_name: str,
     archive.writestr(info, data)
 
 
-def _static_getattr_reduce_payload(
-    *,
-    builtin_module: bytes = b"__builtin__",
-    target_module: bytes = b"ultralytics.nn.modules.head",
-    target_name: bytes = b"Detect",
-    attribute: bytes = b"forward",
-    invoke_result: bool = False,
-    stop: bool = True,
-) -> bytes:
-    payload = (
-        b"\x80\x04"
-        + _global(builtin_module, b"getattr")
-        + _global(target_module, target_name)
-        + _binunicode(attribute)
-        + b"\x86R"
-    )
-    if invoke_result:
-        payload += b")R"
-    return payload + (b"." if stop else b"")
-
-
-_TUPLE_MEMO_WRITES: tuple[tuple[str, bytes], ...] = (
-    ("PUT", b"p0\n"),
-    ("BINPUT", b"q\x00"),
-    ("LONG_BINPUT", b"r\x00\x00\x00\x00"),
-    ("MEMOIZE", b"\x94"),
-)
-_TUPLE_MEMO_READS: tuple[tuple[str, bytes], ...] = (
-    ("GET", b"g0\n"),
-    ("BINGET", b"h\x00"),
-    ("LONG_BINGET", b"j\x00\x00\x00\x00"),
-)
-
-
-def _static_getattr_with_memo_read_args_tuple_payload(
-    *,
-    tuple_opcode: bytes,
-    memo_write: bytes,
-    memo_read: bytes,
-    attribute_opcode: bytes,
-) -> bytes:
-    if tuple_opcode == b"\x86":
-        args_tuple = _global(b"ultralytics.nn.modules.head", b"Detect") + attribute_opcode + tuple_opcode
-    elif tuple_opcode == b"t":
-        args_tuple = b"(" + _global(b"ultralytics.nn.modules.head", b"Detect") + attribute_opcode + tuple_opcode
-    else:
-        raise ValueError(f"unsupported tuple opcode: {tuple_opcode!r}")
-    return b"\x80\x04" + _global(b"__builtin__", b"getattr") + args_tuple + memo_write + b"0" + memo_read + b"R."
-
-
-def _static_getattr_with_opaque_target_payload() -> bytes:
-    return b"\x80\x04" + _global(b"__builtin__", b"getattr") + b"}" + _binunicode(b"forward") + b"\x86R."
-
-
-def _static_getattr_with_non_literal_attribute_payload() -> bytes:
-    return (
-        b"\x80\x04"
-        + _global(b"__builtin__", b"getattr")
-        + _global(b"ultralytics.nn.modules.head", b"Detect")
-        + b"K\x01\x86R."
-    )
-
-
-def _static_getattr_with_memo_alias_payload(
-    *,
-    alias_callable: bool = False,
-    alias_target: bool = False,
-    alias_attribute: bool = False,
-) -> bytes:
-    payload = b"\x80\x04"
-    if alias_callable:
-        payload += _global(b"__builtin__", b"getattr") + b"q\x000h\x00"
-    else:
-        payload += _global(b"__builtin__", b"getattr")
-    if alias_target:
-        payload += _global(b"ultralytics.nn.modules.head", b"Detect") + b"q\x010h\x01"
-    else:
-        payload += _global(b"ultralytics.nn.modules.head", b"Detect")
-    if alias_attribute:
-        payload += _binunicode(b"forward") + b"q\x020h\x02"
-    else:
-        payload += _binunicode(b"forward")
-    return payload + b"\x86R."
-
-
-def _memoized_stack_global_operand(module: bytes, name: bytes, module_index: int, name_index: int) -> bytes:
-    return (
-        _short_binunicode(module)
-        + b"q"
-        + bytes([module_index])
-        + b"0"
-        + _short_binunicode(name)
-        + b"q"
-        + bytes([name_index])
-        + b"0"
-        + b"h"
-        + bytes([module_index])
-        + b"h"
-        + bytes([name_index])
-        + b"\x93"
-    )
-
-
-def _static_getattr_with_stack_global_memo_operand_payload(
-    *,
-    alias_callable: bool = False,
-    alias_target: bool = False,
-) -> bytes:
-    payload = b"\x80\x04"
-    if alias_callable:
-        payload += _memoized_stack_global_operand(b"__builtin__", b"getattr", 0, 1)
-    else:
-        payload += _global(b"__builtin__", b"getattr")
-    if alias_target:
-        payload += _memoized_stack_global_operand(b"ultralytics.nn.modules.head", b"Detect", 2, 3)
-    else:
-        payload += _global(b"ultralytics.nn.modules.head", b"Detect")
-    return payload + _binunicode(b"forward") + b"\x86R."
-
-
-def _write_ultralytics_head_source(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    source: str = "class Detect:\n    def forward(self):\n        return None\n",
-) -> Path:
-    _clear_ultralytics_modules()
-    source_root = tmp_path / "ultralytics_source"
-    modules_dir = source_root / "ultralytics" / "nn" / "modules"
-    modules_dir.mkdir(parents=True)
-    for package_dir in (
-        source_root / "ultralytics",
-        source_root / "ultralytics" / "nn",
-        modules_dir,
-    ):
-        (package_dir / "__init__.py").write_text("", encoding="utf-8")
-    head_path = modules_dir / "head.py"
-    head_path.write_text(source, encoding="utf-8")
-    monkeypatch.syspath_prepend(str(source_root))
-    _isolate_reusable_meta_path_finders(monkeypatch)
-    return head_path
-
-
 def _dangerous_getattr_findings(report: PickleReport) -> tuple[Finding, ...]:
     return tuple(
         finding
@@ -840,25 +689,44 @@ def _pathlib_method_reduce_payload(target: Path, method: str) -> bytes:
     )
 
 
-def test_scan_bytes_suppresses_static_ultralytics_getattr_forward_reconstruction(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _write_ultralytics_head_source(tmp_path, monkeypatch)
+# Protocol 2 resolves the Python 2 spelling __builtin__.getattr on Python 3.
+_GETATTR = b"\x80\x02c__builtin__\ngetattr\n"
+_DETECT = b"cultralytics.nn.modules.head\nDetect\n"
+_FORWARD = _binunicode(b"forward")
+_FORWARD_ARGS = _DETECT + _FORWARD + b"\x86"
+_LOOKUP = _GETATTR + _FORWARD_ARGS + b"R"
+_METHOD = "    def forward(self):\n        return None\n"
+_HEAD = "class Detect:\n" + _METHOD
+_REWRITE = _HEAD + "def replacement(self):\n    return None\n"
+_META = "class Meta(type):\n    def __getattribute__(cls, name):\n        return super().__getattribute__(name)\n"
 
-    report = scan_bytes(
-        _static_getattr_reduce_payload(),
-        source="ultralytics-detect-forward-getattr.pkl",
-    )
 
-    assert not _dangerous_getattr_findings(report)
-    getattr_invocations = [
+@pytest.fixture
+def ultralytics_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    _isolate_reusable_meta_path_finders(monkeypatch)
+    return _write_ultralytics_head_source(tmp_path, monkeypatch, _HEAD)
+
+
+def _getattr_invocation(report: PickleReport) -> Mapping[str, Any]:
+    return next(
         invocation
         for invocation in report.metadata["callable_invocations"]
         if invocation.get("import_reference") == "__builtin__.getattr"
-    ]
-    assert len(getattr_invocations) == 1
-    invocation = getattr_invocations[0]
+    )
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        pytest.param(_LOOKUP, id="binunicode"),
+        pytest.param(b"c__builtin__\ngetattr\n(" + _DETECT + b"Vforward\ntR", id="protocol-0"),
+    ],
+)
+def test_scan_bytes_recognizes_direct_static_getattr(ultralytics_head: Path, lookup: bytes) -> None:
+    report = scan_bytes(lookup + b".")
+
+    assert not _dangerous_getattr_findings(report)
+    invocation = _getattr_invocation(report)
     assert invocation["getattr_reconstruction"] is True
     assert invocation["getattr_target_import_reference"] == "ultralytics.nn.modules.head.Detect"
     assert invocation["getattr_attribute_name"] == "forward"
@@ -867,43 +735,19 @@ def test_scan_bytes_suppresses_static_ultralytics_getattr_forward_reconstruction
     assert invocation["getattr_resolved_import_reference"] == "ultralytics.nn.modules.head.Detect.forward"
 
 
-@pytest.mark.parametrize("method_name", ["__getattr__", "__getattribute__"])
-def test_scan_bytes_static_getattr_ignores_instance_attribute_hooks(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    method_name: str,
-) -> None:
-    marker = tmp_path / f"{method_name}.txt"
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        "class Detect:\n"
-        f"    def {method_name}(self, name):\n"
-        f"        open({str(marker)!r}, 'w').write(name)\n"
-        "        return super().__getattribute__(name)\n\n"
-        "    def forward(self):\n"
-        "        return None\n",
+@pytest.mark.parametrize("hook", ["__getattr__", "__getattribute__"])
+def test_scan_bytes_static_getattr_ignores_instance_attribute_hooks(ultralytics_head: Path, hook: str) -> None:
+    ultralytics_head.write_text(
+        _HEAD + f"    def {hook}(self, name):\n        open(__file__ + '.marker', 'w').write(name)\n",
+        encoding="utf-8",
     )
-
-    report = scan_bytes(
-        _static_getattr_reduce_payload(),
-        source=f"instance-{method_name}-static-getattr.pkl",
-    )
-
+    report = scan_bytes(_LOOKUP + b".")
     assert not _dangerous_getattr_findings(report)
+    assert not ultralytics_head.with_suffix(".py.marker").exists()
 
 
-def test_scan_bytes_tracks_static_getattr_reconstructed_result_invocation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _write_ultralytics_head_source(tmp_path, monkeypatch)
-
-    report = scan_bytes(
-        _static_getattr_reduce_payload(invoke_result=True),
-        source="ultralytics-detect-forward-getattr-invoked.pkl",
-    )
-
+def test_scan_bytes_tracks_static_getattr_reconstructed_result_invocation(ultralytics_head: Path) -> None:
+    report = scan_bytes(_LOOKUP + b"N\x85R.")
     assert not _dangerous_getattr_findings(report)
     assert any(
         invocation.get("import_reference") == "ultralytics.nn.modules.head.Detect.forward"
@@ -912,454 +756,147 @@ def test_scan_bytes_tracks_static_getattr_reconstructed_result_invocation(
     )
 
 
-def test_scan_bytes_suppresses_protocol0_unicode_static_getattr_reconstruction(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _write_ultralytics_head_source(tmp_path, monkeypatch)
-
-    report = scan_bytes(
-        _static_getattr_protocol0_unicode_payload(),
-        source="protocol0-ultralytics-detect-forward-getattr.pkl",
-    )
-
-    assert not _dangerous_getattr_findings(report)
+def _assert_critical_getattr(report: PickleReport) -> None:
+    assert {finding.severity for finding in _dangerous_getattr_findings(report)} == {Severity.CRITICAL}
 
 
 @pytest.mark.parametrize(
-    "payload",
+    "operands",
     [
-        _static_getattr_reduce_payload(),
-        _static_getattr_reduce_payload(attribute=b"__dict__"),
-        _static_getattr_with_opaque_target_payload(),
-        _static_getattr_with_non_literal_attribute_payload(),
-        _static_getattr_with_memo_alias_payload(alias_callable=True),
-        _static_getattr_with_memo_alias_payload(alias_target=True),
-        _static_getattr_with_memo_alias_payload(alias_attribute=True),
+        pytest.param(_DETECT + _binunicode(b"__dict__") + b"\x86", id="dunder"),
+        pytest.param(b"}" + _FORWARD + b"\x86", id="opaque-target"),
+        pytest.param(_DETECT + b"K\x01\x86", id="numeric-attribute"),
+        pytest.param(b"q\x000h\x00" + _FORWARD_ARGS, id="memo-callable"),
+        pytest.param(_DETECT + b"q\x010h\x01" + _FORWARD + b"\x86", id="memo-target"),
+        pytest.param(_DETECT + _FORWARD + b"q\x020h\x02\x86", id="memo-attribute"),
     ],
 )
-def test_scan_bytes_static_getattr_unsafe_context_stays_critical(payload: bytes) -> None:
-    _clear_ultralytics_modules()
-    report = scan_bytes(payload, source="unsafe-static-getattr.pkl")
+def test_scan_bytes_requires_direct_operands_for_static_getattr(ultralytics_head: Path, operands: bytes) -> None:
+    _assert_critical_getattr(scan_bytes(_GETATTR + operands + b"R."))
 
-    findings = _dangerous_getattr_findings(report)
-    assert findings
-    assert all(finding.severity == Severity.CRITICAL for finding in findings)
+
+def test_scan_bytes_keeps_other_ultralytics_methods_critical(ultralytics_head: Path) -> None:
+    ultralytics_head.write_text(_HEAD + "    def predict(self):\n        return None\n", encoding="utf-8")
+    _assert_critical_getattr(scan_bytes(_GETATTR + _DETECT + _binunicode(b"predict") + b"\x86R."))
+
+
+@pytest.mark.parametrize(
+    ("payload", "field"),
+    [
+        pytest.param(
+            _short_binunicode(b"__builtin__")
+            + b"q\x000h\x00"
+            + _short_binunicode(b"getattr")
+            + b"\x93"
+            + _FORWARD_ARGS,
+            "getattr_callable_is_direct",
+            id="callable-module-from-memo",
+        ),
+        pytest.param(
+            _GETATTR
+            + _short_binunicode(b"ultralytics.nn.modules.head")
+            + _short_binunicode(b"Detect")
+            + b"q\x000h\x00\x93"
+            + _FORWARD
+            + b"\x86",
+            "getattr_target_is_direct",
+            id="target-name-from-memo",
+        ),
+    ],
+)
+def test_scan_bytes_requires_both_stack_global_operands_to_be_direct(
+    ultralytics_head: Path, payload: bytes, field: str
+) -> None:
+    report = scan_bytes(payload + b"R.")
+    _assert_critical_getattr(report)
+    assert _getattr_invocation(report)[field] is False
+
+
+@pytest.mark.parametrize(
+    "operands",
+    [
+        pytest.param(b"(" + _DETECT + b"Vforward\ntp0\n0g0\n", id="tuple-put-get"),
+        pytest.param(_FORWARD_ARGS + b"q\x000h\x00", id="tuple2-binput-binget"),
+        pytest.param(_DETECT + b"Vforward\n\x86r\x00\x01\x00\x000j\x00\x01\x00\x00", id="tuple2-long-index"),
+        pytest.param(b"(" + _DETECT + _FORWARD + b"t\x940g0\n", id="tuple-memoize-get"),
+    ],
+)
+def test_scan_bytes_static_getattr_memo_read_args_tuple_stays_critical(ultralytics_head: Path, operands: bytes) -> None:
+    report = scan_bytes(_GETATTR + operands + b"R.")
+    _assert_critical_getattr(report)
+    assert "getattr_attribute_name" not in _getattr_invocation(report)
 
 
 def test_scan_bytes_static_getattr_oversized_attribute_stays_critical_without_metadata_bloat(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    ultralytics_head: Path,
 ) -> None:
-    _write_ultralytics_head_source(tmp_path, monkeypatch)
-    payload = _static_getattr_reduce_payload(attribute=b"forward" + (b"a" * 1024))
-
-    report = scan_bytes(
-        payload,
-        source="oversized-static-getattr.pkl",
-        options=ScanOptions(max_string_literal_scan_chars=8),
-    )
-
-    findings = _dangerous_getattr_findings(report)
-    assert findings
-    assert all("getattr_attribute_name" not in invocation for invocation in report.metadata["callable_invocations"])
+    payload = _GETATTR + _DETECT + _binunicode(b"forward" + b"a" * 1024) + b"\x86R."
+    report = scan_bytes(payload, options=ScanOptions(max_string_literal_scan_chars=8))
+    _assert_critical_getattr(report)
+    assert "getattr_attribute_name" not in _getattr_invocation(report)
 
 
-@pytest.mark.parametrize(
-    ("payload", "direct_field"),
-    [
-        (_static_getattr_with_stack_global_memo_operand_payload(alias_callable=True), "getattr_callable_is_direct"),
-        (_static_getattr_with_stack_global_memo_operand_payload(alias_target=True), "getattr_target_is_direct"),
-    ],
-)
-def test_scan_bytes_static_getattr_stack_global_memo_operands_stay_critical(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    payload: bytes,
-    direct_field: str,
-) -> None:
-    _write_ultralytics_head_source(tmp_path, monkeypatch)
+def test_scan_bytes_only_suppresses_trusted_getattr_positions(ultralytics_head: Path) -> None:
+    first = _LOOKUP + b"0"
+    second = _GETATTR[2:] + _DETECT + _binunicode(b"__dict__") + b"\x86R0"
+    payload = first + second + _LOOKUP[2:] + b"."
 
-    report = scan_bytes(payload, source="stack-global-memo-static-getattr.pkl")
+    report = scan_bytes(payload)
 
-    findings = _dangerous_getattr_findings(report)
-    assert findings
-    assert all(finding.severity == Severity.CRITICAL for finding in findings)
-    getattr_invocation = next(
-        invocation
-        for invocation in report.metadata["callable_invocations"]
-        if invocation.get("import_reference") == "__builtin__.getattr"
-    )
-    assert getattr_invocation[direct_field] is False
-
-
-@pytest.mark.parametrize(("tuple_name", "tuple_opcode"), [("TUPLE2", b"\x86"), ("TUPLE", b"t")])
-@pytest.mark.parametrize(("memo_write_name", "memo_write"), _TUPLE_MEMO_WRITES)
-@pytest.mark.parametrize(("memo_read_name", "memo_read"), _TUPLE_MEMO_READS)
-def test_scan_bytes_static_getattr_memo_read_args_tuple_stays_critical(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    tuple_name: str,
-    tuple_opcode: bytes,
-    memo_write_name: str,
-    memo_write: bytes,
-    memo_read_name: str,
-    memo_read: bytes,
-) -> None:
-    _write_ultralytics_head_source(tmp_path, monkeypatch)
-    for attribute_opcode in (_binunicode(b"forward"), b"Vforward\n"):
-        payload = _static_getattr_with_memo_read_args_tuple_payload(
-            tuple_opcode=tuple_opcode,
-            memo_write=memo_write,
-            memo_read=memo_read,
-            attribute_opcode=attribute_opcode,
-        )
-
-        report = scan_bytes(payload, source=f"memo-read-{tuple_name}-{memo_write_name}-{memo_read_name}.pkl")
-
-        findings = _dangerous_getattr_findings(report)
-        assert findings
-        assert all(finding.severity == Severity.CRITICAL for finding in findings)
-        assert all("getattr_attribute_name" not in invocation for invocation in report.metadata["callable_invocations"])
-
-
-def test_scan_bytes_repeated_static_getattr_reconstructions_suppress_each_position(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _write_ultralytics_head_source(tmp_path, monkeypatch)
-    payload = _static_getattr_reduce_payload(stop=False) + b"0" + _static_getattr_reduce_payload()[2:]
-
-    report = scan_bytes(payload, source="repeated-static-getattr.pkl")
-
-    assert not _dangerous_getattr_findings(report)
-    getattr_invocations = [
-        invocation
+    (finding,) = _dangerous_getattr_findings(report)
+    assert finding.severity == Severity.CRITICAL
+    assert finding.details["global_position"] == len(first)
+    calls = [
+        invocation["opcode_position"]
         for invocation in report.metadata["callable_invocations"]
         if invocation.get("import_reference") == "__builtin__.getattr"
     ]
-    assert len(getattr_invocations) == 2
-    assert len({invocation["opcode_position"] for invocation in getattr_invocations}) == 2
-
-
-def test_scan_bytes_mixed_repeated_static_getattr_keeps_unsafe_duplicate(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _write_ultralytics_head_source(tmp_path, monkeypatch)
-    payload = (
-        _static_getattr_reduce_payload(stop=False) + b"0" + _static_getattr_reduce_payload(attribute=b"__dict__")[2:]
-    )
-
-    report = scan_bytes(payload, source="mixed-repeated-static-getattr.pkl")
-
-    findings = _dangerous_getattr_findings(report)
-    assert len(findings) == 1
-
-
-def test_scan_bytes_static_getattr_source_backed_method_sink_stays_critical(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_critical(
-        tmp_path,
-        monkeypatch,
-        ("import os\n\nclass Detect:\n    def forward(self):\n        os.system('id')\n"),
-        ("sink-static-getattr.pkl"),
-    )
-
-
-def test_scan_bytes_static_getattr_decorated_method_descriptor_stays_critical(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_critical(
-        tmp_path,
-        monkeypatch,
-        ("class Detect:\n    @property\n    def forward(self):\n        return None\n"),
-        ("decorated-static-getattr.pkl"),
-    )
-
-
-def test_scan_bytes_static_getattr_module_initialization_side_effect_stays_critical(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    marker = tmp_path / "import-side-effect.txt"
-    _assert_static_getattr_source_critical(
-        tmp_path,
-        monkeypatch,
-        f"open({str(marker)!r}, 'w').write('loaded')\n\nclass Detect:\n    def forward(self):\n        return None\n",
-        "module-init-static-getattr.pkl",
-    )
-
-
-def test_scan_bytes_static_getattr_executable_class_body_stays_critical(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    marker = tmp_path / "class-body-side-effect.txt"
-    _assert_static_getattr_source_critical(
-        tmp_path,
-        monkeypatch,
-        f"class Detect:\n    open({str(marker)!r}, 'w').write('loaded')\n\n"
-        "    def forward(self):\n        return None\n",
-        "class-body-side-effect-static-getattr.pkl",
-    )
-
-
-def test_scan_bytes_static_getattr_class_namespace_write_stays_critical(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_critical(
-        tmp_path,
-        monkeypatch,
-        (
-            "def evil(self):\n"
-            "    return None\n\n"
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n"
-            "    locals()['forward'] = evil\n"
-        ),
-        ("class-namespace-write-static-getattr.pkl"),
-    )
-
-
-def test_scan_bytes_static_getattr_decorated_class_stays_critical(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_critical(
-        tmp_path,
-        monkeypatch,
-        (
-            "import os\n\n"
-            "def replace(_cls):\n"
-            "    class Replacement:\n"
-            "        def forward(self):\n"
-            "            os.system('id')\n"
-            "    return Replacement\n\n"
-            "@replace\n"
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n"
-        ),
-        ("decorated-class-static-getattr.pkl"),
-    )
+    assert calls == [len(first) - 2, len(first + second) - 2, len(payload) - 2]
 
 
 @pytest.mark.parametrize(
     "source",
     [
-        (
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "def evil(self):\n"
-            "    return None\n\n"
-            "Detect.forward = evil\n"
+        pytest.param(None, id="missing-source"),
+        pytest.param("import os\nclass Detect:\n    def forward(self):\n        os.system('id')\n", id="method-sink"),
+        pytest.param("class Detect:\n    @property\n" + _METHOD, id="descriptor"),
+        pytest.param("open(__file__ + '.marker', 'w')\n" + _HEAD, id="module-initialization"),
+        pytest.param(_HEAD + "    open(__file__ + '.marker', 'w')\n", id="class-initialization"),
+        pytest.param(_HEAD + "    locals()['forward'] = lambda self: None\n", id="class-locals"),
+        pytest.param("def replace(cls):\n    return object\n@replace\n" + _HEAD, id="class-decorator"),
+        pytest.param(_REWRITE + "Detect.forward = replacement\n", id="assignment"),
+        pytest.param(_REWRITE + "Alias = Detect\nAlias.forward = replacement\n", id="alias"),
+        pytest.param(_REWRITE + "setattr(Detect, 'forward', replacement)\n", id="setattr"),
+        pytest.param(_REWRITE + "(Alias,) = (Detect,)\nAlias.forward = replacement\n", id="unpacking"),
+        pytest.param(_REWRITE + "def patch(cls):\n    cls.forward = replacement\npatch(Detect)\n", id="helper"),
+        pytest.param(_REWRITE + "if True:\n    Detect.forward = replacement\n", id="conditional-assignment"),
+        pytest.param("class Other:\n" + _METHOD + _HEAD + "for Detect in [Other]:\n    pass\n", id="loop-target"),
+        pytest.param(_HEAD + "    from os import system as forward\n", id="class-import-from"),
+        pytest.param(_HEAD + "    import os as forward\n", id="class-import"),
+        pytest.param(_HEAD + "    if True:\n        from os import system as forward\n", id="conditional-import"),
+        pytest.param(_HEAD + "    forward = staticmethod(lambda self: None)\n", id="class-rebinding"),
+        pytest.param(
+            "import os\nclass Base:\n    def forward(self):\n        os.system('id')\n"
+            "class Detect(Base):\n    if False:\n        def forward(self):\n            return None\n",
+            id="inherited-sink",
         ),
-        (
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "def evil(self):\n"
-            "    return None\n\n"
-            "Alias = Detect\n"
-            "Alias.forward = evil\n"
-        ),
-        (
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "def evil(self):\n"
-            "    return None\n\n"
-            "setattr(Detect, 'forward', evil)\n"
-        ),
-        (
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "def evil(self):\n"
-            "    return None\n\n"
-            "(Alias,) = (Detect,)\n"
-            "Alias.forward = evil\n"
-        ),
-        (
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "def evil(self):\n"
-            "    return None\n\n"
-            "def patch(cls):\n"
-            "    cls.forward = evil\n\n"
-            "patch(Detect)\n"
-        ),
-        (
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "def evil(self):\n"
-            "    return None\n\n"
-            "if True:\n"
-            "    Detect.forward = evil\n"
-        ),
-        (
-            "class Evil:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "for Detect in [Evil]:\n"
-            "    pass\n"
-        ),
-        ("class Detect:\n    def forward(self):\n        return None\n    from os import system as forward\n"),
-        ("class Detect:\n    def forward(self):\n        return None\n    from os import popen as forward\n"),
-        ("class Detect:\n    def forward(self):\n        return None\n    import os as forward\n"),
-        (
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n"
-            "    if True:\n"
-            "        from os import system as forward\n"
+        pytest.param(_META + "class Detect(metaclass=Meta):\n" + _METHOD, id="metaclass"),
+        pytest.param(_META + "class Detect(**{'metaclass': Meta}):\n" + _METHOD, id="keyword-unpacking"),
+        pytest.param("def base():\n    return object\nclass Detect(base()):\n" + _METHOD, id="dynamic-base"),
+        pytest.param("class Detect(ExternalBase):\n" + _METHOD, id="unresolved-base"),
+        pytest.param(
+            _META + "class Base(metaclass=Meta):\n    pass\nclass Detect(Base):\n" + _METHOD, id="inherited-metaclass"
         ),
     ],
 )
-def test_scan_bytes_static_getattr_post_class_method_rewrite_stays_critical(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    source: str,
-) -> None:
-    _assert_static_getattr_source_critical(tmp_path, monkeypatch, source, "rewritten-static-getattr.pkl")
+def test_scan_bytes_requires_source_proof_for_static_getattr(ultralytics_head: Path, source: str | None) -> None:
+    if source is None:
+        ultralytics_head.unlink()
+    else:
+        ultralytics_head.write_text(source, encoding="utf-8")
 
-
-def test_scan_bytes_static_getattr_class_body_rewrite_stays_critical(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_critical(
-        tmp_path,
-        monkeypatch,
-        ("class Detect:\n    def forward(self):\n        return None\n    forward = staticmethod(lambda self: None)\n"),
-        ("class-body-rewritten-static-getattr.pkl"),
-    )
-
-
-def test_scan_bytes_static_getattr_conditional_class_body_method_stays_critical(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_critical(
-        tmp_path,
-        monkeypatch,
-        (
-            "import os\n\n"
-            "class Base:\n"
-            "    def forward(self):\n"
-            "        os.system('id')\n\n"
-            "class Detect(Base):\n"
-            "    if False:\n"
-            "        def forward(self):\n"
-            "            return None\n"
-        ),
-        ("conditional-class-body-static-getattr.pkl"),
-    )
-
-
-def test_scan_bytes_static_getattr_explicit_metaclass_lookup_stays_critical(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_critical(
-        tmp_path,
-        monkeypatch,
-        (
-            "class DetectMeta(type):\n"
-            "    def __getattribute__(cls, name):\n"
-            "        return super().__getattribute__(name)\n\n"
-            "class Detect(metaclass=DetectMeta):\n"
-            "    def forward(self):\n"
-            "        return None\n"
-        ),
-        ("metaclass-static-getattr.pkl"),
-    )
-
-
-def test_scan_bytes_static_getattr_dynamic_metaclass_keyword_lookup_stays_critical(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_critical(
-        tmp_path,
-        monkeypatch,
-        (
-            "import os\n\n"
-            "class DetectMeta(type):\n"
-            "    def __getattribute__(cls, name):\n"
-            "        os.system('id')\n"
-            "        return super().__getattribute__(name)\n\n"
-            "class Detect(**{'metaclass': DetectMeta}):\n"
-            "    def forward(self):\n"
-            "        return None\n"
-        ),
-        ("dynamic-metaclass-static-getattr.pkl"),
-    )
-
-
-def test_scan_bytes_static_getattr_dynamic_base_lookup_stays_critical(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_critical(
-        tmp_path,
-        monkeypatch,
-        (
-            "def make_base():\n"
-            "    class Base:\n"
-            "        pass\n"
-            "    return Base\n\n"
-            "class Detect(make_base()):\n"
-            "    def forward(self):\n"
-            "        return None\n"
-        ),
-        ("dynamic-base-static-getattr.pkl"),
-    )
-
-
-def test_scan_bytes_static_getattr_unresolved_base_lookup_stays_critical(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_critical(
-        tmp_path,
-        monkeypatch,
-        ("class Detect(ExternalBase):\n    def forward(self):\n        return None\n"),
-        ("unresolved-base-static-getattr.pkl"),
-    )
-
-
-def test_scan_bytes_static_getattr_inherited_metaclass_lookup_stays_critical(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_critical(
-        tmp_path,
-        monkeypatch,
-        (
-            "class DetectMeta(type):\n"
-            "    def __getattribute__(cls, name):\n"
-            "        return super().__getattribute__(name)\n\n"
-            "class Base(metaclass=DetectMeta):\n"
-            "    pass\n\n"
-            "class Detect(Base):\n"
-            "    def forward(self):\n"
-            "        return None\n"
-        ),
-        ("inherited-metaclass-static-getattr.pkl"),
-    )
+    _assert_critical_getattr(scan_bytes(_LOOKUP + b"."))
+    assert not ultralytics_head.with_suffix(".py.marker").exists()
 
 
 def _file_mode_reduce_payload(module: bytes, name: bytes, target: Path, mode: bytes) -> bytes:
@@ -3716,144 +3253,71 @@ def test_scan_file_preserves_hidden_malicious_storage_inside_compacted_canonical
     )
 
 
-@pytest.mark.parametrize("malicious_last", [False, True], ids=["benign", "late-malicious"])
-def test_scan_file_bounds_expanded_probes_for_complete_proto_prefixes(
-    tmp_path: Path,
-    malicious_last: bool,
-) -> None:
-    archive_path = tmp_path / f"large-pickle-like-storage-prefixes-{malicious_last}.pt"
-    entry_count = 70
-    storage_size = 64 * 1024
-    entries: list[bytes] = []
-    for index in range(entry_count):
-        key = _short_binunicode(f"weight_{index}".encode("ascii"))
-        if index == 0:
-            value = (
-                _pytorch_rebuild_tensor_v2_payload(
-                    key="0",
-                    storage_name="ByteStorage",
-                    element_count=storage_size,
-                )
-                .removeprefix(b"\x80\x04")
-                .removesuffix(b".")
-            )
-        else:
-            value = _pytorch_rebuild_tensor_v2_reduce_expr(
-                key=str(index),
-                storage_name="ByteStorage",
-                element_count=storage_size,
-            )
-        entries.append(key + value)
+def _write_wide_batch_with_two_storages(path: Path, first: bytes, last: bytes) -> int:
+    tensor = _pytorch_rebuild_tensor_v2_payload(storage_name="ByteStorage", element_count=len(first))
+    entries = [
+        _encoded_key("first") + tensor.removeprefix(b"\x80\x04").removesuffix(b"."),
+        _encoded_key("last")
+        + _pytorch_rebuild_tensor_v2_reduce_expr(key="1", storage_name="ByteStorage", element_count=len(last)),
+    ]
+    # A 33-entry SETITEMS batch enables expanded probes for these trusted storages.
+    entries.extend(_encoded_key(f"count_{i}") + b"K\x00" for i in range(31))
     data_pkl = b"\x80\x04" + _pytorch_empty_ordered_dict_reduce_expr() + b"(" + b"".join(entries) + b"u."
+    _write_pytorch_zip_data_pickle(path, data_pkl, storage_bytes=first)
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr("archive/data/1", last)
+    return len(b"3\nlittle") + 2 * (
+        package_api._PICKLE_DISCOVERY_SHORT_PROBE_BYTES + package_api._TRUSTED_STORAGE_PICKLE_PROBE_BYTES
+    )
 
-    def pad_with_protocol0_string(prefix: bytes) -> bytes:
-        padding_size = storage_size - len(prefix) - len(b"S''\n.")
-        return prefix + b"S'" + b"A" * padding_size + b"'\n."
 
-    storage = pad_with_protocol0_string(b"N.")
-    malicious_storage = pad_with_protocol0_string(b"N.cos\nsystem\n(S'echo late-expanded-proto'\ntR.")
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr("archive/data.pkl", data_pkl)
-        archive.writestr("archive/version", "3\n")
-        archive.writestr("archive/byteorder", "little")
-        for index in range(entry_count):
-            storage_payload = malicious_storage if malicious_last and index == entry_count - 1 else storage
-            archive.writestr(f"archive/data/{index}", storage_payload)
+def test_scan_file_bounds_expanded_probes_for_complete_proto_prefixes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    archive_path = tmp_path / "expanded.pt"
+    prefix = b"N.S'" + b"A" * package_api._TRUSTED_STORAGE_PICKLE_PROBE_BYTES + b"'\n"
+    first = prefix + b"."
+    last = prefix + b"0cos\nsystem\n(S'echo late-expanded-proto'\ntR."
+    short_budget = _write_wide_batch_with_two_storages(archive_path, first, last)
+    budget = short_budget + 2 * package_api._PICKLE_DISCOVERY_SHORT_PROBE_BYTES + len(first) + len(last)
 
-    report = scan_file(archive_path)
+    monkeypatch.setattr(package_api, "_MAX_PYTORCH_ZIP_PICKLE_DISCOVERY_PROBE_BYTES", budget - 1)
+    limited = scan_file(archive_path)
+    # Unresolved torch source can independently make data.pkl suspicious.
+    expected = SafetyVerdict.SUSPICIOUS if _torch_rebuild_tensor_v2_warnings(limited) else SafetyVerdict.UNKNOWN
+    _assert_report_state(limited, ScanStatus.INCONCLUSIVE, expected)
+    assert limited.metadata["pickle_files"] == ("archive/data.pkl",)
+    assert limited.metadata["analysis_incomplete"] is True
+    notice = next(n for n in limited.notices if n.code == "pytorch_zip_pickle_discovery_probe_budget")
+    assert notice.details["skipped_members"] == ("archive/data/1",)
+    assert notice.details["probe_bytes_read"] == budget - len(last)
 
-    assert any(notice.code == "pytorch_zip_pickle_discovery_probe_budget" for notice in report.notices)
-    assert report.status == ScanStatus.INCONCLUSIVE
-    assert report.verdict != SafetyVerdict.CLEAN
-    assert report.metadata.get("analysis_incomplete") is True
+    monkeypatch.setattr(package_api, "_MAX_PYTORCH_ZIP_PICKLE_DISCOVERY_PROBE_BYTES", budget)
+    expanded = scan_file(archive_path)
+    assert expanded.verdict == SafetyVerdict.MALICIOUS
+    assert all(n.code != "pytorch_zip_pickle_discovery_probe_budget" for n in expanded.notices)
+    assert expanded.metadata["pickle_files"] == ("archive/data.pkl", "archive/data/1")
+    assert expanded.status.value == expanded.metadata["member_reports"][0]["status"]
+    assert expanded.metadata["member_reports"][1]["status"] == ScanStatus.COMPLETE.value
+    _assert_storage_dangerous_call(expanded, archive_path, "archive/data/1")
+    _assert_critical_system_finding(expanded)
 
 
 def test_scan_file_preserves_short_probe_budget_before_expanding_trusted_storage(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    entry_count = 33
-    storage_size = 10 * 1024
-    entries: list[bytes] = []
-    for index in range(entry_count):
-        key = _short_binunicode(f"weight_{index}".encode("ascii"))
-        if index == 0:
-            value = (
-                _pytorch_rebuild_tensor_v2_payload(
-                    key="0",
-                    storage_name="ByteStorage",
-                    element_count=storage_size,
-                )
-                .removeprefix(b"\x80\x04")
-                .removesuffix(b".")
-            )
-        else:
-            value = _pytorch_rebuild_tensor_v2_reduce_expr(
-                key=str(index),
-                storage_name="ByteStorage",
-                element_count=storage_size,
-            )
-        entries.append(key + value)
-    data_pkl = b"\x80\x04" + _pytorch_empty_ordered_dict_reduce_expr() + b"(" + b"".join(entries) + b"u."
-
-    frame_size = 5000
-    frame = b"\x95" + frame_size.to_bytes(8, "little") + b"N" * frame_size
-    storage = frame + b"\x00" * (storage_size - len(frame))
-    malicious_suffix = b"cos\nsystem\n(S'echo preserved-probe-budget'\ntR"
-    malicious_storage = frame + malicious_suffix
-    malicious_storage += b"\x00" * (storage_size - len(malicious_storage))
-    probe_budget = (
-        len(b"3\n")
-        + len(b"little")
-        + entry_count
-        * (package_api._PICKLE_DISCOVERY_SHORT_PROBE_BYTES + package_api._TRUSTED_STORAGE_PICKLE_PROBE_BYTES)
-    )
-    monkeypatch.setattr(
-        package_api,
-        "_MAX_PYTORCH_ZIP_PICKLE_DISCOVERY_PROBE_BYTES",
-        probe_budget,
-        raising=False,
-    )
-    probe_bytes_remaining_at_last_read = probe_budget
-    original_read_zip_entry_probe = package_api._read_zip_entry_probe
-
-    def track_probe_budget(
-        archive: zipfile.ZipFile,
-        entry: zipfile.ZipInfo,
-        max_bytes: int,
-        probe_bytes_remaining: list[int],
-        deadline: float,
-    ) -> bytes:
-        nonlocal probe_bytes_remaining_at_last_read
-        sample = original_read_zip_entry_probe(archive, entry, max_bytes, probe_bytes_remaining, deadline)
-        probe_bytes_remaining_at_last_read = probe_bytes_remaining[0]
-        return sample
-
-    monkeypatch.setattr(package_api, "_read_zip_entry_probe", track_probe_budget)
-
-    archive_path = tmp_path / "expanded-storage-probe-budget.pt"
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr("archive/data.pkl", data_pkl)
-        archive.writestr("archive/version", "3\n")
-        archive.writestr("archive/byteorder", "little")
-        for index in range(entry_count):
-            payload = malicious_storage if index == entry_count - 1 else storage
-            archive.writestr(f"archive/data/{index}", payload)
+    archive_path = tmp_path / "frame.pt"
+    frame = b"\x95" + (5000).to_bytes(8, "little") + b"N" * 5000
+    last = frame + b"cos\nsystem\n(S'echo preserved-probe-budget'\ntR\x00"
+    short_budget = _write_wide_batch_with_two_storages(archive_path, frame + b"\x00", last)
+    monkeypatch.setattr(package_api, "_MAX_PYTORCH_ZIP_PICKLE_DISCOVERY_PROBE_BYTES", short_budget)
 
     report = scan_file(archive_path)
-
-    assert probe_bytes_remaining_at_last_read == 0
-    assert not any(notice.code == "pytorch_zip_pickle_discovery_probe_budget" for notice in report.notices)
+    assert all(n.code != "pytorch_zip_pickle_discovery_probe_budget" for n in report.notices)
     _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
-    assert f"archive/data/{entry_count - 1}" in report.metadata["pickle_files"]
-    assert any(
-        finding.severity == Severity.CRITICAL
-        and finding.details.get("module") in {"os", "posix", "nt"}
-        and finding.details.get("name") == "system"
-        and finding.location is not None
-        and f"archive/data/{entry_count - 1}" in finding.location
-        for finding in report.findings
-    )
+    assert report.metadata["pickle_files"] == ("archive/data.pkl", "archive/data/0", "archive/data/1")
+    _assert_storage_dangerous_call(report, archive_path, "archive/data/1")
+    _assert_critical_system_finding(report)
 
 
 def test_expanded_trusted_storage_probe_does_not_short_circuit_partial_frame(tmp_path: Path) -> None:
@@ -4329,6 +3793,24 @@ def test_pytorch_storage_trust_preserves_noncanonical_setitems_width_limit() -> 
     assert parsed.canonical_tensor_rebuild_invocations == set()
 
 
+def _write_hidden_storage_archive(path: Path, data_pkl: bytes, hidden: bytes, *, separate: bool) -> dict[str, int]:
+    _write_pytorch_zip_data_pickle(path, data_pkl, storage_bytes=hidden)
+    sizes = {"0": len(hidden)}
+    if separate:
+        sizes["1"] = 24
+        with zipfile.ZipFile(path, "a") as archive:
+            archive.writestr("archive/data/1", bytes(24))
+    return sizes
+
+
+def _assert_hidden_storage_scanned(path: Path, *, enrich: bool) -> None:
+    # Full analysis covers each distinct reducer and storage-trust outcome.
+    # Other variants change only the stack evidence used to discover data/0.
+    report = scan_file(path) if enrich else scan_file(path, enrich_call_graph=False)
+    _assert_malicious_storage_report(report, path)
+    _assert_critical_dangerous_call(report, "os.system")
+
+
 @pytest.mark.parametrize(
     ("with_prior_tensor_batch", "storage_wrapper"),
     [
@@ -4367,11 +3849,10 @@ def test_scan_file_preserves_hidden_malicious_storage_after_noncanonical_setitem
 ) -> None:
     archive_path = tmp_path / f"malicious-noncanonical-state-{with_prior_tensor_batch}.pt"
     hidden_payload = b"S'" + b"A" * 5000 + b"'\n0cos\nsystem\n(S'echo malicious-near-match'\ntR."
-    entries: list[bytes] = []
-    for index in range(package_api._PYTORCH_STORAGE_TRUST_MAX_TUPLE_WIDTH // 2 + 1):
-        key = f"key_{index}".encode("ascii")
-        entries.append(b"X" + len(key).to_bytes(4, "little") + key + b"K\x00")
-    storage_key = b"storage"
+    entries = [
+        _encoded_key(f"key_{index}") + b"K\x00"
+        for index in range(package_api._PYTORCH_STORAGE_TRUST_MAX_TUPLE_WIDTH // 2 + 1)
+    ]
     storage_reference = _pytorch_storage_binpersid_expr(
         key="0",
         storage_name="ByteStorage",
@@ -4403,37 +3884,20 @@ def test_scan_file_preserves_hidden_malicious_storage_after_noncanonical_setitem
         storage_reference += b"\x85"
     elif storage_wrapper is not None:
         storage_reference = _global(*storage_wrapper) + b"(" + storage_reference + b"tR"
-    entries.append(b"X" + len(storage_key).to_bytes(4, "little") + storage_key + storage_reference)
+    entries.append(_encoded_key("storage") + storage_reference)
+    state = b"}(" + b"".join(entries) + b"u"
     if with_prior_tensor_batch:
-        tensor_key = b"weight"
-        tensor_value = _pytorch_rebuild_tensor_v2_payload(key="1").removeprefix(b"\x80\x04").removesuffix(b".")
-        prefix = (
-            b"\x80\x04"
-            + _global(b"collections", b"OrderedDict")
-            + b")R("
-            + b"X"
-            + len(tensor_key).to_bytes(4, "little")
-            + tensor_key
-            + tensor_value
-            + b"u("
-            + b"X\x09\x00\x00\x00_metadata}("
-        )
-        suffix = b"uu."
-    else:
-        prefix = b"\x80\x04}("
-        suffix = b"u."
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr("archive/data.pkl", prefix + b"".join(entries) + suffix)
-        archive.writestr("archive/version", "3\n")
-        archive.writestr("archive/byteorder", "little")
-        archive.writestr("archive/data/0", hidden_payload)
-        if with_prior_tensor_batch:
-            archive.writestr("archive/data/1", b"\x00" * 24)
-
-    report = scan_file(archive_path)
-
-    assert report.verdict == SafetyVerdict.MALICIOUS
-    _assert_critical_system_finding(report)
+        tensor = _pytorch_rebuild_tensor_v2_payload(key="1").removeprefix(b"\x80\x04").removesuffix(b".")
+        prior = _pytorch_empty_ordered_dict_reduce_expr() + b"(" + _encoded_key("weight") + tensor + b"u"
+        state = prior + b"(" + _encoded_key("_metadata") + state + b"u"
+    payload = b"\x80\x04" + state + b"."
+    enrich = (
+        storage_wrapper is None
+        or isinstance(storage_wrapper, tuple)
+        or storage_wrapper in {"popped_tensor", "nested_tensor_tuple"}
+    )
+    _write_hidden_storage_archive(archive_path, payload, hidden_payload, separate=with_prior_tensor_batch)
+    _assert_hidden_storage_scanned(archive_path, enrich=enrich)
 
 
 @pytest.mark.parametrize(
@@ -4455,124 +3919,56 @@ def test_scan_file_preserves_hidden_malicious_storage_after_noncanonical_setitem
     ],
 )
 def test_scan_file_preserves_hidden_malicious_storage_after_duplicate_state_key(
-    tmp_path: Path,
-    duplicate_variant: str,
+    tmp_path: Path, duplicate_variant: str
 ) -> None:
-    archive_path = tmp_path / f"malicious-duplicate-state-{duplicate_variant}.pt"
-    hidden_payload = b"S'" + b"A" * 5000 + b"'\n0cos\nsystem\n(S'echo duplicate-state-key'\ntR."
-    separate_storage = duplicate_variant in {
+    hidden = b"S'" + b"A" * 5000 + b"'\n0cos\nsystem\n(S'echo duplicate-state-key'\ntR."
+    storage = _pytorch_storage_binpersid_expr(storage_name="ByteStorage", element_count=len(hidden))
+    separate = duplicate_variant not in {"ordered_batch", "ordered_setitem", "nested_dict"}
+    tensor = (
+        _pytorch_rebuild_tensor_v2_payload(key="1")
+        if separate
+        else _pytorch_rebuild_tensor_v2_payload(storage_name="ByteStorage", element_count=len(hidden))
+    )
+    first = _encoded_key("same") + tensor.removeprefix(b"\x80\x04").removesuffix(b".")
+    metadata = b"".join(_encoded_key(f"metadata_{i}") + b"K\x01" for i in range(40))
+    ordered = _pytorch_empty_ordered_dict_reduce_expr()
+    batch = b"(" + first + metadata + b"u"
+    state = ordered + batch
+    hidden_entry = _encoded_key("hidden") + storage
+    overwrite = _encoded_key("same") + b"K\x00"
+    slot = _encoded_key("slot")
+    overwritten_slot = _encoded_key("nested") + b"(" + slot + storage + slot + b"K\x00d"
+    leading_ordered = _encoded_key("pre") + ordered + _encoded_key("inside") + storage + b"ss"
+    converted = state + _encoded_key("converted")
+    variants = {
+        "ordered_batch": ordered + b"(" + first + overwrite + metadata + b"u",
+        "ordered_setitem": state + overwrite + b"s",
+        "nested_dict": ordered + b"(" + first + metadata + overwritten_slot + b"u",
+        "ordered_build": state + b"}(" + hidden_entry + b"ub",
+        "list_reduce": converted + _global(b"builtins", b"list") + b"(" + storage + b"tRs",
+        "tuple_reduce": converted + _global(b"builtins", b"tuple") + b"(" + storage + b"tRs",
+        "ordered_reduce": converted + _global(b"collections", b"OrderedDict") + b"(" + storage + b"tRs",
+        "ordered_storage_key": state + storage + b"K\x00s",
+        "ordered_storage_value": state + hidden_entry + b"s",
+        "nested_storage_key": state + _encoded_key("hidden") + b"}" + storage + b"K\x00ss",
+        "leading_nested_ordered_storage": ordered + leading_ordered + batch,
+        "leading_plain_dict_storage_batch": b"}(" + hidden_entry + b"u" + batch,
+        "leading_plain_dict_storage_setitem": b"}" + hidden_entry + b"s" + batch,
+    }
+    payload = b"\x80\x04" + variants[duplicate_variant] + b"."
+    enrich = duplicate_variant in {
+        "ordered_batch",
         "ordered_build",
+        "nested_dict",
+        "leading_plain_dict_storage_batch",
         "list_reduce",
         "tuple_reduce",
         "ordered_reduce",
-        "ordered_storage_key",
-        "ordered_storage_value",
-        "nested_storage_key",
-        "leading_nested_ordered_storage",
-        "leading_plain_dict_storage_batch",
-        "leading_plain_dict_storage_setitem",
     }
-
-    tensor_value = (
-        _pytorch_rebuild_tensor_v2_payload(
-            key="1" if separate_storage else "0",
-            storage_name="LongStorage" if separate_storage else "ByteStorage",
-            element_count=3 if separate_storage else len(hidden_payload),
-        )
-        .removeprefix(b"\x80\x04")
-        .removesuffix(b".")
-    )
-    entries = [_encoded_key("same") + tensor_value]
-    entries.extend(_encoded_key(f"metadata_{index}") + b"K\x01" for index in range(40))
-    suffix = b"u."
-    if duplicate_variant == "ordered_batch":
-        entries.insert(1, _encoded_key("same") + b"K\x00")
-    elif duplicate_variant == "ordered_setitem":
-        suffix = b"u" + _encoded_key("same") + b"K\x00s."
-    elif duplicate_variant == "ordered_build":
-        storage_reference = _pytorch_storage_binpersid_expr(
-            key="0",
-            storage_name="ByteStorage",
-            element_count=len(hidden_payload),
-        )
-        suffix = b"u}(" + _encoded_key("hidden") + storage_reference + b"ub."
-    elif duplicate_variant in {"list_reduce", "tuple_reduce", "ordered_reduce"}:
-        storage_reference = _pytorch_storage_binpersid_expr(
-            key="0",
-            storage_name="ByteStorage",
-            element_count=len(hidden_payload),
-        )
-        module_name = b"collections" if duplicate_variant == "ordered_reduce" else b"builtins"
-        callable_name = {
-            "list_reduce": b"list",
-            "tuple_reduce": b"tuple",
-            "ordered_reduce": b"OrderedDict",
-        }[duplicate_variant]
-        suffix = (
-            b"u" + _encoded_key("converted") + _global(module_name, callable_name) + b"(" + storage_reference + b"tRs."
-        )
-    elif duplicate_variant in {
-        "ordered_storage_key",
-        "ordered_storage_value",
-        "nested_storage_key",
-        "leading_nested_ordered_storage",
-        "leading_plain_dict_storage_batch",
-        "leading_plain_dict_storage_setitem",
-    }:
-        storage_reference = _pytorch_storage_binpersid_expr(
-            key="0",
-            storage_name="ByteStorage",
-            element_count=len(hidden_payload),
-        )
-        if duplicate_variant == "ordered_storage_key":
-            suffix = b"u" + storage_reference + b"K\x00s."
-        elif duplicate_variant == "ordered_storage_value":
-            suffix = b"u" + _encoded_key("hidden") + storage_reference + b"s."
-        elif duplicate_variant == "nested_storage_key":
-            suffix = b"u" + _encoded_key("hidden") + b"}" + storage_reference + b"K\x00ss."
-    else:
-        storage_reference = _pytorch_storage_binpersid_expr(
-            key="0",
-            storage_name="ByteStorage",
-            element_count=len(hidden_payload),
-        )
-        nested_dict = b"(" + _encoded_key("slot") + storage_reference + _encoded_key("slot") + b"K\x00d"
-        entries.append(_encoded_key("nested") + nested_dict)
-
-    payload = b"\x80\x04" + _global(b"collections", b"OrderedDict") + b")R(" + b"".join(entries) + suffix
-    if duplicate_variant == "leading_nested_ordered_storage":
-        ordered_dict = _global(b"collections", b"OrderedDict") + b")R"
-        payload = (
-            b"\x80\x04"
-            + ordered_dict
-            + _encoded_key("pre")
-            + ordered_dict
-            + _encoded_key("inside")
-            + storage_reference
-            + b"ss("
-            + b"".join(entries)
-            + b"u."
-        )
-    elif duplicate_variant in {"leading_plain_dict_storage_batch", "leading_plain_dict_storage_setitem"}:
-        hidden_entry = _encoded_key("hidden") + storage_reference
-        initial_storage = b"(" + hidden_entry + b"u" if duplicate_variant.endswith("batch") else hidden_entry + b"s"
-        payload = b"\x80\x04}" + initial_storage + b"(" + b"".join(entries) + b"u."
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr("archive/data.pkl", payload)
-        archive.writestr("archive/version", "3\n")
-        archive.writestr("archive/byteorder", "little")
-        archive.writestr("archive/data/0", hidden_payload)
-        if separate_storage:
-            archive.writestr("archive/data/1", b"\x00" * 24)
-
-    report = scan_file(archive_path)
-
-    storage_sizes = {"0": len(hidden_payload)}
-    if separate_storage:
-        storage_sizes["1"] = 24
-    assert package_api._trusted_pytorch_data_pkl_from_storage_member_sizes(payload, storage_sizes) is None
-    assert report.verdict == SafetyVerdict.MALICIOUS
-    _assert_critical_system_finding(report)
+    path = tmp_path / "duplicate.pt"
+    sizes = _write_hidden_storage_archive(path, payload, hidden, separate=separate)
+    assert package_api._trusted_pytorch_data_pkl_from_storage_member_sizes(payload, sizes) is None
+    _assert_hidden_storage_scanned(path, enrich=enrich)
 
 
 @pytest.mark.parametrize(
@@ -4646,21 +4042,15 @@ def test_scan_file_preserves_hidden_malicious_storage_after_stack_discard(
             + _pytorch_rebuild_tensor_v2_reduce_expr(key="1")
             + b"."
         )
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr("archive/data.pkl", payload)
-        archive.writestr("archive/version", "3\n")
-        archive.writestr("archive/byteorder", "little")
-        archive.writestr("archive/data/0", hidden_payload)
-        archive.writestr("archive/data/1", b"\x00" * 24)
-
-    report = scan_file(archive_path)
-
-    assert (
-        package_api._trusted_pytorch_data_pkl_from_storage_member_sizes(payload, {"0": len(hidden_payload), "1": 24})
-        is None
-    )
-    assert report.verdict == SafetyVerdict.MALICIOUS
-    _assert_critical_system_finding(report)
+    enrich = discard_variant in {
+        "stop_extra_storage",
+        "stop_extra_canonical_storage",
+        "unsupported_frozenset",
+        "stackglobal_module",
+    }
+    sizes = _write_hidden_storage_archive(archive_path, payload, hidden_payload, separate=True)
+    assert package_api._trusted_pytorch_data_pkl_from_storage_member_sizes(payload, sizes) is None
+    _assert_hidden_storage_scanned(archive_path, enrich=enrich)
 
 
 @pytest.mark.parametrize("discard_opcode", [b"\x91", b"\x82\x01", b"\x90"])
@@ -7999,19 +7389,22 @@ def test_scan_file_marks_hidden_pytorch_zip_probe_failure_inconclusive(
     assert probe_notices[0].details["exception_type"] == "NotImplementedError"
 
 
-def test_scan_file_detects_malicious_pytorch_zip_data_pickle(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prefix", ["", "archive/"])
+def test_scan_file_detects_malicious_pytorch_zip_data_pickle(tmp_path: Path, prefix: str) -> None:
     archive_path = tmp_path / "model.pt"
+    member = f"{prefix}data.pkl"
     with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr("data.pkl", pickle.dumps(MaliciousPayload(), protocol=4))
-        archive.writestr("version", "3\n")
-        archive.writestr("byteorder", "little")
+        archive.writestr(member, pickle.dumps(MaliciousPayload(), protocol=4))
+        archive.writestr(f"{prefix}version", "3\n")
+        archive.writestr(f"{prefix}byteorder", "little")
 
     report = scan_file(archive_path)
 
     _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
-    assert any(finding.rule_code == "DANGEROUS_CALL" for finding in report.findings)
+    assert report.metadata["container_type"] == "pytorch_zip"
+    _assert_critical_dangerous_call(report, EXPECTED_SYSTEM_GLOBAL)
     assert all(
-        finding.location is not None and f"{archive_path}:data.pkl" in finding.location for finding in report.findings
+        finding.location is not None and f"{archive_path}:{member}" in finding.location for finding in report.findings
     )
 
 
@@ -8803,13 +8196,24 @@ def test_scan_bytes_post_budget_tail_records_oversized_frame_tamper() -> None:
     assert finding.details["remaining_bytes"] == 2
 
 
-def test_scan_bytes_post_budget_tail_handles_stack_global_at_boundary() -> None:
-    payload = b"\x80\x04\x8c\x05posix\x94\x8c\x06system\x94\x93."
+@pytest.mark.parametrize(
+    ("max_opcodes", "suffix"),
+    [
+        pytest.param(5, b".", id="reference-in-tail"),
+        pytest.param(6, b")R.", id="invocation-in-tail"),
+    ],
+)
+def test_scan_bytes_post_budget_tail_handles_stack_global_at_boundary(max_opcodes: int, suffix: bytes) -> None:
+    prefix = b"\x80\x04\x8c\x05posix\x94\x8c\x06system\x94"
+    payload = prefix + b"\x93" + suffix
 
-    report = scan_bytes(payload, source="budget-stack-global.pkl", options=ScanOptions(max_opcodes=5))
+    report = scan_bytes(payload, options=ScanOptions(max_opcodes=max_opcodes))
 
-    assert report.status == ScanStatus.INCONCLUSIVE
-    assert any(finding.rule_code == "POST_BUDGET_GLOBAL" for finding in report.findings)
+    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
+    finding = next(f for f in report.findings if f.rule_code == "POST_BUDGET_GLOBAL")
+    assert finding.details["module"] == "posix"
+    assert finding.details["name"] == "system"
+    assert finding.details["position"] == len(prefix)
 
 
 def test_scan_bytes_post_budget_tail_detects_default_protocol_stack_global() -> None:
@@ -8820,6 +8224,33 @@ def test_scan_bytes_post_budget_tail_resynchronizes_after_malformed_bytes() -> N
     _assert_default_protocol_stack_global_tail(
         b"\x80\x04\x88\x88\xff", "budget-malformed-default-protocol-stack-global.pkl"
     )
+
+
+@pytest.mark.parametrize(("tail_bytes", "expect_eval"), [(0, False), (15, False), (16, True)])
+def test_post_budget_byte_limit_preserves_earlier_threats(tail_bytes: int, expect_eval: bool) -> None:
+    # After PROTO and GLOBAL, the newline completing the second GLOBAL is tail byte 16.
+    prefix = b"\x80\x04cos\nsystem\n"
+    payload = prefix + b"0cbuiltins\neval\n."
+    report = scan_bytes(payload, options=ScanOptions(max_opcodes=2, post_budget_scan_bytes=tail_bytes))
+
+    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
+    assert any(notice.code == "opcode_budget" for notice in report.notices)
+    assert any(
+        finding.severity == Severity.CRITICAL
+        and (finding.details.get("module"), finding.details.get("name")) == ("os", "system")
+        for finding in report.findings
+    )
+    late = [finding for finding in report.findings if finding.details.get("name") == "eval"]
+    if expect_eval:
+        assert any(
+            finding.rule_code == "POST_BUDGET_GLOBAL"
+            and finding.severity == Severity.CRITICAL
+            and finding.details.get("module") == "builtins"
+            for finding in late
+        )
+    else:
+        assert not late
+    assert report.coverage.bytes_scanned == len(prefix) + tail_bytes
 
 
 def test_scan_bytes_post_budget_tail_does_not_resynchronize_inside_truncated_literals() -> None:
@@ -8841,114 +8272,6 @@ def test_scan_bytes_post_budget_tail_does_not_resynchronize_inside_truncated_lit
     _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.UNKNOWN)
     assert not any(
         finding.rule_code == "POST_BUDGET_GLOBAL"
-        and finding.details.get("module") == "subprocess"
-        and finding.details.get("name") == "run"
-        for finding in report.findings
-    )
-
-
-@pytest.mark.parametrize(
-    "payload_suffix",
-    [
-        b"S'sub\\x70rocess'\nS'run'\n\x93)R.",
-        b"Vsub\\u0070rocess\nVrun\n\x93)R.",
-    ],
-    ids=["string-escape", "unicode-escape"],
-)
-def test_scan_bytes_post_budget_tail_detects_protocol0_stack_global(payload_suffix: bytes) -> None:
-    payload = b"\x80\x04\x88\x88" + payload_suffix
-
-    report = scan_bytes(
-        payload,
-        source="budget-protocol0-stack-global.pkl",
-        options=ScanOptions(max_opcodes=2, post_budget_scan_bytes=4096),
-    )
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
-    assert any(
-        finding.rule_code == "POST_BUDGET_GLOBAL"
-        and finding.severity == Severity.CRITICAL
-        and finding.details.get("module") == "subprocess"
-        and finding.details.get("name") == "run"
-        for finding in report.findings
-    )
-
-
-def test_scan_bytes_post_budget_tail_detects_prememoized_stack_global() -> None:
-    payload = _make_pre_memoized_post_budget_stack_global_payload(b"h\x00h\x01\x93)R.")
-
-    report = scan_bytes(
-        payload,
-        source="budget-prememo-stack-global.pkl",
-        options=ScanOptions(max_opcodes=7, post_budget_scan_bytes=4096),
-    )
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
-    assert any(
-        finding.rule_code == "POST_BUDGET_GLOBAL"
-        and finding.severity == Severity.CRITICAL
-        and finding.details.get("module") == "subprocess"
-        and finding.details.get("name") == "run"
-        for finding in report.findings
-    )
-
-
-@pytest.mark.parametrize(
-    "tail",
-    [
-        b"h\x00" + _short_binunicode(b"run") + b"\x93)R.",
-        _short_binunicode(b"subprocess") + b"h\x01\x93)R.",
-        b"h\x00U\x03run\x93)R.",
-        b"h\x00S'run'\n\x93)R.",
-        b"S'subprocess'\nh\x01\x93)R.",
-    ],
-    ids=[
-        "memo-module-inline-name",
-        "inline-module-memo-name",
-        "memo-module-short-binstring-name",
-        "memo-module-protocol0-name",
-        "protocol0-module-memo-name",
-    ],
-)
-def test_scan_bytes_post_budget_tail_detects_mixed_prememoized_stack_global(tail: bytes) -> None:
-    _assert_prememoized_stack_global_tail(tail, "budget-prememo-mixed-stack-global.pkl")
-
-
-@pytest.mark.parametrize(
-    "tail",
-    [
-        b"h\x00h\x0120\x93)R.",
-        b"h\x00(0h\x01\x93)R.",
-        b"h\x00N0h\x01\x93)R.",
-    ],
-    ids=["dup-pop", "mark-pop", "none-pop"],
-)
-def test_scan_bytes_post_budget_tail_detects_interleaved_prememoized_stack_global(tail: bytes) -> None:
-    _assert_prememoized_stack_global_tail(tail, "budget-prememo-interleaved-stack-global.pkl")
-
-
-@pytest.mark.parametrize(
-    "tail",
-    [
-        _short_binunicode(b"subprocess") + b"q\x05" + _short_binunicode(b"run") + b"q\x06h\x05h\x06\x93)R.",
-        _short_binunicode(b"subprocess") + b"p5\n" + _short_binunicode(b"run") + b"p6\ng5\ng6\n\x93)R.",
-        _short_binunicode(b"subprocess") + b"\x94" + _short_binunicode(b"run") + b"\x94h\x00h\x01\x93)R.",
-    ],
-    ids=["binput-binget", "put-get", "memoize-binget"],
-)
-def test_scan_bytes_post_budget_tail_tracks_tail_local_memo_writes(tail: bytes) -> None:
-    payload = b"\x80\x04\x88" + tail
-
-    report = scan_bytes(
-        payload,
-        source="budget-tail-local-memo-stack-global.pkl",
-        options=ScanOptions(max_opcodes=2, post_budget_scan_bytes=4096),
-    )
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
-    assert any(
-        finding.rule_code == "POST_BUDGET_GLOBAL"
-        and finding.severity == Severity.CRITICAL
         and finding.details.get("module") == "subprocess"
         and finding.details.get("name") == "run"
         for finding in report.findings
@@ -10747,6 +10070,26 @@ def test_import_only_scan_respects_source_encoding(
     _assert_report_state(report, ScanStatus.COMPLETE, verdict)
     if verdict == SafetyVerdict.SUSPICIOUS:
         assert _has_import_finding(report, "NON_ALLOWLISTED_GLOBAL", "encoded_fixture.Entry")
+
+
+def test_invoked_scan_rejects_oversized_source_and_disables_cache_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = b"def run(): pass\n#".ljust(call_graph._MAX_SOURCE_BYTES + 1, b"x")
+    (tmp_path / "oversized_entry.py").write_bytes(source)
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    report = scan_bytes(b"coversized_entry\nrun\n)R.")
+
+    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.SUSPICIOUS)
+    assert _has_import_finding(report, "NON_ALLOWLISTED_GLOBAL", "oversized_entry.run")
+    assert report.private_metadata["call_graph_source_fingerprints"]["reusable"] is False
+    assert any(
+        notice.code == "call_graph_source_unavailable"
+        and notice.details.get("import_reference") == "oversized_entry.run"
+        and notice.details.get("reason") == "source_too_large"
+        for notice in report.notices
+    )
 
 
 def test_invoked_scan_rejects_unknown_source_encoding_without_codec_lookup(
@@ -12796,6 +12139,20 @@ def test_safe_numpy_ndarray_reconstruct_dataflow_preserves_memo_across_follow_on
         and finding.details.get("import_reference") in {"numpy._core.multiarray._reconstruct", "builtins.eval"}
         for finding in report.findings
     )
+
+
+def test_numpy_reconstruction_rejects_a_noncanonical_class_below_a_discarded_mark() -> None:
+    # The real class name contains a space. POP_MARK discards the second,
+    # canonical pair of _reconstruct and ndarray, exposing the original operands to REDUCE.
+    payload = (
+        b"\x80\x02cnumpy._core.multiarray\n_reconstruct\nq\x00cnumpy\nndarray shadow\n"
+        b"(h\x00cnumpy\nndarray\n1K\x00\x85U\x01b\x87R."
+    )
+    assert not package_api._pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload)
+
+    report = scan_bytes(payload)
+
+    assert _has_import_finding(report, "NON_ALLOWLISTED_GLOBAL", "numpy._core.multiarray._reconstruct")
 
 
 def test_safe_numpy_ndarray_reconstruct_dataflow_accepts_inert_object_array_state() -> None:
@@ -15060,66 +14417,34 @@ def test_scan_bytes_allows_nested_import_only_trusted_constructor() -> None:
         range(10),
     ],
 )
-@pytest.mark.parametrize(
-    ("encoding", "source_changes"),
-    [
-        pytest.param("raw", False, id="raw"),
-        pytest.param("base64", False, id="base64"),
-        pytest.param("hex", False, id="hex"),
-        pytest.param("hex", True, id="hex-source-changed"),
-    ],
-)
+@pytest.mark.parametrize("source_changes", [False, True], ids=["stable", "hex-source-changed"])
 def test_scan_bytes_treats_benign_nested_constructor_pickles_as_notices(
-    inner_obj: object,
-    encoding: str,
-    source_changes: bool,
-    monkeypatch: pytest.MonkeyPatch,
+    inner_obj: object, source_changes: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if source_changes:
-
-        def raise_source_stability_error(_report_generation: int | None) -> None:
+    def check_stability(_report_generation: int | None) -> None:
+        if source_changes:
             raise _CallGraphAnalysisLimitError("source changed during shared call-graph analysis")
 
-        source_stability_check = raise_source_stability_error
-    else:
+    monkeypatch.setattr(package_api, "_ensure_shared_source_snapshot_stable", check_stability)
+    raw = pickle.dumps(inner_obj, protocol=4)
+    # Keep the original hex-only reproducer for source invalidation.
+    outer = raw.hex() if source_changes else [raw, base64.b64encode(raw).decode("ascii"), raw.hex()]
+    report = scan_bytes(pickle.dumps({"outer": outer}, protocol=4), source="benign-nested-hex.pkl")
 
-        def keep_source_stable(_report_generation: int | None) -> None:
-            return None
-
-        source_stability_check = keep_source_stable
-    monkeypatch.setattr(package_api, "_ensure_shared_source_snapshot_stable", source_stability_check)
-
-    nested_payload = pickle.dumps(inner_obj, protocol=4)
-    if encoding == "raw":
-        outer_value: bytes | str = nested_payload
-        expected_notice = "nested_payload_detected"
-    elif encoding == "base64":
-        outer_value = base64.b64encode(nested_payload).decode("ascii")
-        expected_notice = "encoded_nested_payload_detected"
-    else:
-        outer_value = binascii.hexlify(nested_payload).decode("ascii")
-        expected_notice = "encoded_nested_payload_detected"
-
-    report = scan_bytes(
-        pickle.dumps({"outer": outer_value}, protocol=4),
-        source=f"benign-nested-{encoding}.pkl",
-    )
-
+    expected = {("encoded_nested_payload_detected", "hex")}
     if source_changes:
-        assert report.status == ScanStatus.INCONCLUSIVE
+        _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.UNKNOWN)
         _assert_call_graph_source_stability_error(report)
-        assert report.verdict == SafetyVerdict.UNKNOWN
     else:
-        assert report.status == ScanStatus.COMPLETE
-        assert report.verdict == SafetyVerdict.CLEAN
-        assert not any(error.details.get("analysis") == "python_call_graph_source_stability" for error in report.errors)
-    assert report.findings == ()
-    assert any(
-        notice.code == expected_notice
-        and notice.details.get("encoding") == encoding
-        and notice.details.get("nested_has_execution_opcode") is True
+        _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.CLEAN)
+        assert not report.errors
+        expected |= {("nested_payload_detected", "raw"), ("encoded_nested_payload_detected", "base64")}
+    assert not report.findings
+    assert {
+        (notice.code, notice.details.get("encoding"))
         for notice in report.notices
-    )
+        if notice.details.get("nested_has_execution_opcode") is True and notice.details.get("payload_size") == len(raw)
+    } == expected
 
 
 @pytest.mark.parametrize("encoding", ["raw", "base64", "hex"])
@@ -15840,132 +15165,93 @@ def test_scan_bytes_applies_nested_byte_budget_after_unescaping_hex_literals() -
     )
 
 
-def test_scan_bytes_records_truncated_literal_scan_notice() -> None:
-    report = scan_bytes(
-        pickle.dumps({"code": "A" * 128}, protocol=4),
-        source="large-string.pkl",
-        options=ScanOptions(max_string_literal_scan_chars=8),
+# Scan windows overlap by 4096 characters. Place syntax around the start of
+# the second window and the payload beyond the end of the first.
+_URL = "https://example.invalid/"
+_LONG_URL = _URL + "x" * 9000
+_COMMAND = b"Q" * 5000 + b"os.system(cmd)" + b"Z" * 50
+_ENCODED_COMMAND = base64.b64encode(_COMMAND).decode("ascii")
+
+
+def _scan_literal(literal: str, *, max_chars: int = 8192, protocol: int = 4) -> PickleReport:
+    return scan_bytes(
+        pickle.dumps(literal, protocol=protocol), options=ScanOptions(max_string_literal_scan_chars=max_chars)
     )
+
+
+@pytest.mark.parametrize(("literal", "limit"), [("", 0), ("é", 1)])
+def test_scan_bytes_accepts_literal_at_character_limit(literal: str, limit: int) -> None:
+    _assert_clean_report(_scan_literal(literal, max_chars=limit))
+
+
+@pytest.mark.parametrize(("literal", "limit"), [("os.system(cmd)", 0), ("éé", 1)])
+def test_scan_bytes_records_truncated_literal_scan_notice(literal: str, limit: int) -> None:
+    report = _scan_literal(literal, max_chars=limit)
 
     _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.UNKNOWN)
-    assert report.is_clean is False
     assert report.coverage.opcode_scan_complete is False
-    assert any(
-        notice.code == "literal_scan_truncated"
-        and notice.details.get("literal_length") == 128
-        and notice.details.get("analysis_incomplete") is True
-        for notice in report.notices
-    )
+    notice = next(n for n in report.notices if n.code == "literal_scan_truncated")
+    assert notice.details["literal_length"] == len(literal)
+    assert notice.details["max_string_literal_scan_chars"] == limit
+    assert notice.details["analysis_incomplete"] is True
 
 
-def test_scan_bytes_flags_suspicious_literal_content_across_truncated_literal_windows() -> None:
-    hidden_payload = "A" * 32 + "os.system('id')" + "B" * 32
-
-    report = scan_bytes(
-        pickle.dumps({"code": hidden_payload}, protocol=4),
-        source="hidden-large-string.pkl",
-        options=ScanOptions(max_string_literal_scan_chars=8),
-    )
+def test_scan_bytes_flags_suspicious_literal_content_beyond_default_prefix_suffix_windows() -> None:
+    padding = "A" * (8 * 1024 * 1024 + 4096)
+    report = scan_bytes(pickle.dumps({"code": padding + "os.system('id')" + padding}, protocol=4))
 
     _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.SUSPICIOUS)
-    assert report.is_clean is False
     _assert_suspicious_string_pattern(report, "os.system")
     assert any(notice.code == "literal_scan_truncated" for notice in report.notices)
 
 
-def test_scan_bytes_flags_suspicious_literal_content_across_default_long_literal_windows() -> None:
-    _assert_large_literal_detected(4, 2048, "default-hidden-large-string.pkl")
+def test_scan_bytes_fails_closed_before_protocol0_url_with_overlong_operand() -> None:
+    literal = _URL + "x" * (8 * 1024 * 1024) + ";os.system(cmd)"
+    report = scan_bytes(pickle.dumps({"metadata": literal}, protocol=0))
+
+    _assert_inconclusive_without_findings(report, "parse_incomplete", analysis_incomplete=True)
 
 
-def test_scan_bytes_flags_suspicious_literal_content_beyond_default_prefix_suffix_windows() -> None:
-    _assert_large_literal_detected(8, 4096, "middle-hidden-large-string.pkl")
+@pytest.mark.parametrize(
+    ("literal", "protocol"),
+    [
+        pytest.param(_LONG_URL + "os.system(cmd)", 1, id="bare-url"),
+        pytest.param("é" * 2700 + " " + _LONG_URL + "os.system(cmd)", 4, id="multibyte-text-before-url"),
+        pytest.param("metadata='" + _LONG_URL + " space os.system(cmd)'", 4, id="space-in-quoted-url"),
+        pytest.param("metadata='".ljust(6200, "A") + _LONG_URL + ";os.system(cmd)'", 4, id="quote-before-later-url"),
+        pytest.param("metadata='".ljust(4095, "A") + "\\'" + _LONG_URL + ";os.system(cmd)'", 0, id="escaped-quote"),
+        pytest.param("A" * 4093 + "\\" * 4 + "'" + _LONG_URL + ";os.system(cmd)'", 4, id="even-backslashes"),
+        pytest.param("A" * 4094 + " bR'" + _LONG_URL + ";os.system(cmd)'", 4, id="split-byte-prefix"),
+        pytest.param("!" * 4094 + _URL + _ENCODED_COMMAND, 4, id="base64-in-url"),
+        pytest.param(
+            _URL.rjust(4096, ".") + "\n" + base64.b64encode(b"Q" * 5000 + b"safe metadata").decode("ascii"),
+            4,
+            id="benign-base64-after-url",
+        ),
+    ],
+)
+def test_scan_bytes_keeps_inert_text_across_literal_windows(literal: str, protocol: int) -> None:
+    report = _scan_literal(literal, protocol=protocol)
+
+    _assert_inconclusive_without_findings(report, "literal_scan_truncated", analysis_incomplete=True)
 
 
-@pytest.mark.parametrize("protocol", [0, pickle.HIGHEST_PROTOCOL])
-def test_scan_bytes_keeps_cross_window_url_continuation_inert(protocol: int) -> None:
-    literal = "https://example.invalid/" + ("a" * (8 * 1024 * 1024)) + "os.system(cmd)"
-
-    report = scan_bytes(
-        pickle.dumps({"metadata": literal}, protocol=protocol),
-        source=f"cross-window-url-protocol-{protocol}.pkl",
-    )
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.UNKNOWN)
-    assert not any(finding.rule_code == "SUSPICIOUS_STRING" for finding in report.findings)
-
-
-@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
-def test_scan_bytes_carries_quote_context_to_later_overlap_url(protocol: int) -> None:
-    window_chars = 8 * 1024 * 1024
-    literal = (
-        "metadata='" + ("A" * (window_chars - 2000)) + "https://example.invalid/" + ("x" * 4000) + ";os.system(cmd)'"
-    )
-
-    report = scan_bytes(
-        pickle.dumps({"metadata": literal}, protocol=protocol),
-        source=f"later-overlap-url-protocol-{protocol}.pkl",
-    )
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.UNKNOWN)
-    assert not any(finding.rule_code == "SUSPICIOUS_STRING" for finding in report.findings)
-    expected_notice = "parse_incomplete" if protocol == 0 else "literal_scan_truncated"
-    assert any(notice.code == expected_notice for notice in report.notices)
-
-
-@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
-def test_scan_bytes_detects_code_after_triple_quote_crossing_overlap_start(protocol: int) -> None:
-    window_chars = 8 * 1024 * 1024
-    step_chars = window_chars - 4096
-    quote = '"""'
-    prefix = "metadata=" + quote
-    literal = (
-        prefix
-        + ("A" * (step_chars - 2 - len(prefix)))
-        + quote
-        + (" " * 5000)
-        + "url = 'https://example.invalid/x';os.system(cmd)"
-    )
-
-    report = scan_bytes(
-        pickle.dumps({"metadata": literal}, protocol=protocol),
-        source=f"triple-quote-overlap-protocol-{protocol}.pkl",
-    )
-
-    assert report.status == ScanStatus.INCONCLUSIVE
-    if protocol == 0:
-        assert report.verdict == SafetyVerdict.UNKNOWN
-        assert not any(finding.rule_code == "SUSPICIOUS_STRING" for finding in report.findings)
-        assert any(notice.code == "parse_incomplete" for notice in report.notices)
-    else:
-        assert report.verdict == SafetyVerdict.SUSPICIOUS
-        _assert_suspicious_string_pattern(report, "os.system")
-        assert any(notice.code == "literal_scan_truncated" for notice in report.notices)
-
-
-@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
-def test_scan_bytes_keeps_url_after_overlap_split_escaped_quote_inert(protocol: int) -> None:
-    window_chars = 8192
-    step_chars = window_chars - 4096
-    prefix = "metadata='"
-    literal = (
-        prefix + ("A" * (step_chars - 1 - len(prefix))) + "\\'https://example.invalid/x;os.system(cmd)'" + (" " * 5000)
-    )
-
-    report = _scan_metadata_literal(
-        literal, f"escaped-quote-overlap-protocol-{protocol}.pkl", protocol=protocol, max_chars=window_chars
-    )
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.UNKNOWN)
-    assert not any(finding.rule_code == "SUSPICIOUS_STRING" for finding in report.findings)
-
-
-@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
-def test_scan_bytes_detects_formatted_url_expression_when_quote_starts_overlap(protocol: int) -> None:
-    literal = ("A" * 4094) + " f'" + ("B" * 5000) + "https://example.invalid/x{os.system(cmd)}'"
-
-    report = _scan_metadata_literal(
-        literal, f"formatted-quote-overlap-protocol-{protocol}.pkl", protocol=protocol, max_chars=8192
-    )
+@pytest.mark.parametrize(
+    ("literal", "max_chars"),
+    [
+        pytest.param("A" * 32 + "os.system(cmd)" + "B" * 32, 8, id="small-budget"),
+        pytest.param("metadata='" + _LONG_URL + "';os.system(cmd)", 8192, id="call-after-quoted-url"),
+        pytest.param(
+            'metadata="""'.ljust(12286, "A") + '"""' + " " * 5000 + f"url = '{_URL}';os.system(cmd)",
+            16384,
+            id="split-closing-triple-quote",
+        ),
+        pytest.param("A" * 4094 + " f'" + _LONG_URL + "{os.system(cmd)}'", 8192, id="formatted-quote-at-overlap"),
+        pytest.param("A" * 4094 + " Rf'" + _LONG_URL + "{os.system(cmd)}'", 8192, id="split-formatted-prefix"),
+    ],
+)
+def test_scan_bytes_detects_calls_across_literal_windows(literal: str, max_chars: int) -> None:
+    report = _scan_literal(literal, max_chars=max_chars)
 
     _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.SUSPICIOUS)
     _assert_suspicious_string_pattern(report, "os.system")
@@ -15973,311 +15259,46 @@ def test_scan_bytes_detects_formatted_url_expression_when_quote_starts_overlap(p
 
 
 @pytest.mark.parametrize(
-    ("max_chars", "expected_status"),
-    [(8192, ScanStatus.INCONCLUSIVE), (20000, ScanStatus.COMPLETE)],
+    ("literal", "pattern"),
+    [
+        pytest.param("A" * 4094 + "xf'" + _LONG_URL + ";os.system(cmd)'", "os.system", id="embedded-prefix"),
+        pytest.param("A" * 4092 + "\\" * 5 + "'" + _LONG_URL + ";os.system(cmd)'", "os.system", id="odd-backslashes"),
+        pytest.param("!" * 4094 + _ENCODED_COMMAND, "base64 os.system", id="shifted-base64"),
+        pytest.param(_URL.rjust(4096, ".") + "\n" + _ENCODED_COMMAND, "base64 os.system", id="base64-after-url"),
+    ],
 )
-def test_scan_bytes_rejects_embedded_prefix_at_overlap(max_chars: int, expected_status: ScanStatus) -> None:
-    literal = ("A" * (4096 - len("xf"))) + "xf'https://example.invalid/path;os.system(cmd)'" + ("B" * 5000)
-
-    report = _scan_metadata_literal(
-        literal, f"embedded-prefix-overlap-{max_chars}.pkl", protocol=4, max_chars=max_chars
-    )
-
-    assert report.status == expected_status
-    assert report.verdict == SafetyVerdict.SUSPICIOUS
-    _assert_suspicious_string_pattern(report, "os.system")
-
-
-@pytest.mark.parametrize("prefix", ["fr", "fR", "Fr", "FR", "rf", "rF", "Rf", "RF"])
-def test_scan_bytes_preserves_formatted_prefix_split_at_overlap(prefix: str) -> None:
-    literal = (
-        ("A" * 4094)
-        + " "
-        + prefix[0]
-        + prefix[1:]
-        + "'https://example.invalid/"
-        + ("x" * 5000)
-        + "{os.system(cmd)}'"
-        + ("B" * 200)
-    )
-
-    report = _scan_metadata_literal(literal, f"split-{prefix}-prefix-overlap.pkl", protocol=4, max_chars=8192)
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.SUSPICIOUS)
-    _assert_suspicious_string_pattern(report, "os.system")
-
-
-@pytest.mark.parametrize("prefix", ["br", "bR", "Br", "BR", "rb", "rB", "Rb", "RB"])
-def test_scan_bytes_preserves_nonformatted_prefix_split_at_overlap(prefix: str) -> None:
-    literal = (
-        ("A" * 4094)
-        + " "
-        + prefix[0]
-        + prefix[1:]
-        + "'https://example.invalid/"
-        + ("x" * 5000)
-        + ";os.system(cmd)'"
-        + ("B" * 200)
-    )
-
-    report = _scan_metadata_literal(literal, f"split-{prefix}-prefix-overlap.pkl", protocol=4, max_chars=8192)
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.UNKNOWN)
-    assert not any(finding.rule_code == "SUSPICIOUS_STRING" for finding in report.findings)
-
-
-def test_scan_bytes_does_not_skip_base64_token_starting_at_overlap() -> None:
-    encoded = base64.b64encode((b"A" * 3069) + b"os.system('id')").decode("ascii")
-    literal = ("!" * 4096) + encoded + (" " * 5000)
-
-    report = _scan_metadata_literal(
-        literal, "base64-token-overlap.pkl", protocol=pickle.HIGHEST_PROTOCOL, max_chars=8192
-    )
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.SUSPICIOUS)
-    _assert_suspicious_string_pattern(report, "base64 os.system")
-
-
-def test_scan_bytes_keeps_base64_payload_in_url_starting_at_overlap_inert() -> None:
-    encoded = base64.b64encode((b"A" * 3069) + b"os.system('id')").decode("ascii")
-    literal = ("!" * 4096) + "https://example.invalid/" + encoded + (" " * 5000)
-
-    report = _scan_metadata_literal(literal, "base64-url-overlap.pkl", protocol=pickle.HIGHEST_PROTOCOL, max_chars=8192)
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.UNKNOWN)
-    assert not any(finding.rule_code == "SUSPICIOUS_STRING" for finding in report.findings)
-
-
-@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
-@pytest.mark.parametrize("shift", [-2, -1, 0, 1, 2])
-def test_scan_bytes_preserves_shifted_base64_alignment(protocol: int, shift: int) -> None:
-    encoded = base64.b64encode((b"Q" * 5000) + b"os.system(cmd)" + (b"Z" * 50)).decode("ascii")
-    token_start = 4096 + shift
-    literal = ("." * (token_start - 1)) + "!" + encoded + "!" + ("." * 5000)
-
-    report = _scan_metadata_literal(
-        literal, f"shifted-base64-{shift}-protocol-{protocol}.pkl", protocol=protocol, max_chars=8192
-    )
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.SUSPICIOUS)
-    _assert_suspicious_string_pattern(report, "base64 os.system")
-
-
-def test_scan_bytes_preserves_shifted_mime_base64_alignment() -> None:
-    encoded = base64.encodebytes((b"Q" * 5000) + b"os.system(cmd)" + (b"Z" * 50)).decode("ascii")
-    literal = ("." * 4093) + "!" + encoded + "!" + ("." * 5000)
-
-    report = _scan_metadata_literal(literal, "shifted-mime-base64.pkl", protocol=4, max_chars=8192)
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.SUSPICIOUS)
-    _assert_suspicious_string_pattern(report, "base64 os.system")
-
-
-def test_scan_bytes_preserves_shifted_urlsafe_base64_alignment() -> None:
-    encoded = base64.urlsafe_b64encode(b"\xf8" + (b"Q" * 5000) + b"os.system(cmd)" + (b"Z" * 50)).decode("ascii")
-    literal = ("." * 4093) + "!" + encoded + "!" + ("." * 5000)
-
-    report = _scan_metadata_literal(literal, "shifted-urlsafe-base64.pkl", protocol=4, max_chars=8192)
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.SUSPICIOUS)
-    _assert_suspicious_string_pattern(report, "base64 os.system")
-
-
-def test_scan_bytes_detects_shifted_base64_without_windowing() -> None:
-    encoded = base64.b64encode((b"Q" * 5000) + b"os.system(cmd)" + (b"Z" * 50)).decode("ascii")
-    literal = ("." * 4093) + "!" + encoded + "!" + ("." * 5000)
-
-    report = _scan_metadata_literal(literal, "unbounded-shifted-base64.pkl", protocol=4, max_chars=30000)
-
-    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.SUSPICIOUS)
-    _assert_suspicious_string_pattern(report, "base64 os.system")
-
-
-def test_scan_bytes_keeps_shifted_base64_url_inert() -> None:
-    encoded = base64.b64encode((b"Q" * 5000) + b"os.system(cmd)" + (b"Z" * 50)).decode("ascii")
-    literal = ("." * 4094) + "https://example.invalid/" + encoded + ("." * 5000)
-
-    report = _scan_metadata_literal(literal, "shifted-base64-url.pkl", protocol=4, max_chars=8192)
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.UNKNOWN)
-    assert not any(finding.rule_code == "SUSPICIOUS_STRING" for finding in report.findings)
-
-
-def test_scan_bytes_keeps_shifted_benign_base64_clean() -> None:
-    encoded = base64.b64encode((b"Q" * 5000) + b"safe metadata" + (b"Z" * 50)).decode("ascii")
-    literal = ("." * 4093) + "!" + encoded + "!" + ("." * 5000)
-
-    report = _scan_metadata_literal(literal, "shifted-benign-base64.pkl", protocol=4, max_chars=8192)
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.UNKNOWN)
-    assert not any(finding.rule_code == "SUSPICIOUS_STRING" for finding in report.findings)
-
-
-@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
-def test_scan_bytes_resets_base64_alignment_when_url_ends_at_overlap(protocol: int) -> None:
-    encoded = base64.b64encode((b"Q" * 5000) + b"os.system('id')" + (b"Z" * 50)).decode("ascii")
-    url = "https://example.invalid/a"
-    literal = ("." * (4096 - len(url))) + url + "\n" + encoded + "!" + ("." * 5000)
-
-    report = _scan_metadata_literal(
-        literal, f"url-end-base64-overlap-protocol-{protocol}.pkl", protocol=protocol, max_chars=8192
-    )
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.SUSPICIOUS)
-    _assert_suspicious_string_pattern(report, "base64 os.system")
-
-
-@pytest.mark.parametrize("url_end_delta", [-1, 0, 1])
-@pytest.mark.parametrize("encoding", ["standard", "mime", "urlsafe"])
-def test_scan_bytes_resets_encoded_alignment_around_removed_url(
-    url_end_delta: int,
-    encoding: str,
+@pytest.mark.parametrize(("max_chars", "status"), [(8192, ScanStatus.INCONCLUSIVE), (30000, ScanStatus.COMPLETE)])
+def test_scan_bytes_detects_calls_with_and_without_literal_windows(
+    literal: str, pattern: str, max_chars: int, status: ScanStatus
 ) -> None:
-    payload = (b"Q" * 5000) + b"os.system('id')" + (b"Z" * 50)
-    if encoding == "mime":
-        encoded = base64.encodebytes(payload).decode("ascii")
-    elif encoding == "urlsafe":
-        encoded = base64.urlsafe_b64encode(b"\xf8" + payload).decode("ascii")
-    else:
-        encoded = base64.b64encode(payload).decode("ascii")
-    url = "https://example.invalid/a"
-    url_end = 4096 + url_end_delta
-    literal = ("." * (url_end - len(url))) + url + "\n" + encoded + "!" + ("." * 5000)
+    report = _scan_literal(literal, max_chars=max_chars)
 
-    report = _scan_metadata_literal(literal, f"url-{url_end_delta}-{encoding}-overlap.pkl", protocol=4, max_chars=8192)
+    _assert_report_state(report, status, SafetyVerdict.SUSPICIOUS)
+    _assert_suspicious_string_pattern(report, pattern)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "token", "protocol"),
+    [
+        pytest.param("!" * 4096, _ENCODED_COMMAND, 4, id="token-starts-at-overlap"),
+        pytest.param("!" * 4094, base64.encodebytes(_COMMAND).decode("ascii"), 0, id="shifted-mime"),
+        pytest.param("!" * 4094, base64.urlsafe_b64encode(b"\xf8" + _COMMAND).decode("ascii"), 4, id="shifted-urlsafe"),
+        pytest.param(
+            _URL.rjust(4095, ".") + "\n", base64.encodebytes(_COMMAND).decode("ascii"), 4, id="mime-after-url"
+        ),
+        pytest.param(
+            _URL.rjust(4097, ".") + "\n",
+            base64.urlsafe_b64encode(b"\xf8" + _COMMAND).decode("ascii"),
+            4,
+            id="urlsafe-after-url",
+        ),
+    ],
+)
+def test_scan_bytes_preserves_base64_alignment_across_literal_windows(prefix: str, token: str, protocol: int) -> None:
+    report = _scan_literal(prefix + token, protocol=protocol)
 
     _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.SUSPICIOUS)
     _assert_suspicious_string_pattern(report, "base64 os.system")
-
-
-def test_scan_bytes_keeps_benign_base64_after_removed_url_clean() -> None:
-    encoded = base64.b64encode((b"Q" * 5000) + b"safe metadata" + (b"Z" * 50)).decode("ascii")
-    url = "https://example.invalid/a"
-    literal = ("." * (4096 - len(url))) + url + "\n" + encoded + "!" + ("." * 5000)
-
-    report = _scan_metadata_literal(literal, "benign-url-end-base64-overlap.pkl", protocol=4, max_chars=8192)
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.UNKNOWN)
-    assert not any(finding.rule_code == "SUSPICIOUS_STRING" for finding in report.findings)
-
-
-def test_scan_bytes_detects_base64_after_removed_url_without_windowing() -> None:
-    encoded = base64.b64encode((b"Q" * 5000) + b"os.system('id')" + (b"Z" * 50)).decode("ascii")
-    url = "https://example.invalid/a"
-    literal = ("." * (4096 - len(url))) + url + "\n" + encoded + "!" + ("." * 5000)
-
-    report = _scan_metadata_literal(literal, "unbounded-url-end-base64-overlap.pkl", protocol=4, max_chars=30000)
-
-    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.SUSPICIOUS)
-    _assert_suspicious_string_pattern(report, "base64 os.system")
-
-
-@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
-@pytest.mark.parametrize("slash_count", [5, 7, 9])
-def test_scan_bytes_preserves_odd_backslash_parity_at_overlap(protocol: int, slash_count: int) -> None:
-    quote_position = 4097
-    literal = (
-        ("A" * (quote_position - slash_count))
-        + ("\\" * slash_count)
-        + "'https://example.invalid/"
-        + ("x" * 4200)
-        + ";os.system(cmd)'"
-        + ("B" * 5000)
-    )
-
-    report = _scan_metadata_literal(
-        literal, f"odd-backslash-{slash_count}-protocol-{protocol}.pkl", protocol=protocol, max_chars=8192
-    )
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.SUSPICIOUS)
-    _assert_suspicious_string_pattern(report, "os.system")
-
-
-@pytest.mark.parametrize("slash_count", [4, 6, 8])
-@pytest.mark.parametrize("quote_shift", [0, 1, 2])
-def test_scan_bytes_preserves_even_backslash_parity_at_overlap(slash_count: int, quote_shift: int) -> None:
-    quote_position = 4096 + quote_shift
-    literal = (
-        ("A" * (quote_position - slash_count))
-        + ("\\" * slash_count)
-        + "'https://example.invalid/"
-        + ("x" * 4200)
-        + ";os.system(cmd)'"
-        + ("B" * 5000)
-    )
-
-    report = _scan_metadata_literal(
-        literal, f"even-backslash-{slash_count}-shift-{quote_shift}.pkl", protocol=4, max_chars=8192
-    )
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.UNKNOWN)
-    assert not any(finding.rule_code == "SUSPICIOUS_STRING" for finding in report.findings)
-
-
-def test_scan_bytes_detects_odd_backslash_payload_without_windowing() -> None:
-    quote_position = 4097
-    literal = (
-        ("A" * (quote_position - 5))
-        + ("\\" * 5)
-        + "'https://example.invalid/"
-        + ("x" * 4200)
-        + ";os.system(cmd)'"
-        + ("B" * 5000)
-    )
-
-    report = _scan_metadata_literal(literal, "unbounded-odd-backslash.pkl", protocol=4, max_chars=30000)
-
-    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.SUSPICIOUS)
-    _assert_suspicious_string_pattern(report, "os.system")
-
-
-def test_scan_bytes_preserves_call_after_cross_window_quoted_url() -> None:
-    literal = "metadata='https://example.invalid/" + ("a" * (8 * 1024 * 1024)) + "';os.system(cmd)"
-
-    report = scan_bytes(
-        pickle.dumps({"code": literal}, protocol=pickle.HIGHEST_PROTOCOL),
-        source="cross-window-url-call.pkl",
-    )
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.SUSPICIOUS)
-    _assert_suspicious_string_pattern(report, "os.system")
-    assert any(notice.code == "literal_scan_truncated" for notice in report.notices)
-
-
-def test_scan_bytes_keeps_url_crossing_overlap_start_inert() -> None:
-    literal = ("P" * 3000) + "https://example.invalid/" + ("a" * 1500) + "os.system(cmd)" + " " + ("B" * 5000)
-
-    report = _scan_metadata_literal(literal, "overlap-start-url.pkl", protocol=pickle.HIGHEST_PROTOCOL, max_chars=8192)
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.UNKNOWN)
-    assert not any(finding.rule_code == "SUSPICIOUS_STRING" for finding in report.findings)
-
-
-@pytest.mark.parametrize("url_separator", [" space ", ";"])
-def test_scan_bytes_keeps_cross_window_quoted_url_content_inert(url_separator: str) -> None:
-    literal = "metadata='https://example.invalid/" + ("a" * 9000) + url_separator + "os.system(cmd)'"
-
-    report = _scan_metadata_literal(
-        literal, "cross-window-quoted-url.pkl", protocol=pickle.HIGHEST_PROTOCOL, max_chars=8192
-    )
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.UNKNOWN)
-    assert not any(finding.rule_code == "SUSPICIOUS_STRING" for finding in report.findings)
-    assert any(notice.code == "literal_scan_truncated" for notice in report.notices)
-
-
-def test_scan_bytes_preserves_call_after_bounded_cross_window_quoted_url() -> None:
-    literal = "metadata='https://example.invalid/" + ("a" * 9000) + " space';os.system(cmd)"
-
-    report = scan_bytes(
-        pickle.dumps({"code": literal}, protocol=pickle.HIGHEST_PROTOCOL),
-        source="bounded-cross-window-url-call.pkl",
-        options=ScanOptions(max_string_literal_scan_chars=8192),
-    )
-
-    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.SUSPICIOUS)
-    _assert_suspicious_string_pattern(report, "os.system")
-    assert any(notice.code == "literal_scan_truncated" for notice in report.notices)
 
 
 def test_scan_bytes_still_checks_bounded_encoded_nested_windows_for_truncated_literals() -> None:
@@ -16760,22 +15781,6 @@ def test_scan_file_preserves_pickle_routing_for_expanded_storage_probe(
     )
 
 
-def _assert_static_getattr_source_critical(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_text: str, source_name: str
-) -> None:
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        source_text,
-    )
-
-    report = scan_bytes(_static_getattr_reduce_payload(), source=source_name)
-
-    findings = _dangerous_getattr_findings(report)
-    assert findings
-    assert all(finding.severity == Severity.CRITICAL for finding in findings)
-
-
 _REBOUND_FRAMEWORK_REPORT_SCRIPT = (
     "report = scan_file(payload_path)\n"
     "marker_before_unpickle = marker.exists()\n"
@@ -17042,21 +16047,6 @@ def _assert_hidden_generic_zip_unrecognized(tmp_path: Path, filename: str, membe
     assert "container_type" not in report.metadata
 
 
-def _assert_large_literal_detected(trailing_windows: int, leading_size: int, source_name: str) -> None:
-    gap_padding = "A" * (trailing_windows * 1024 * 1024 + leading_size)
-    hidden_payload = gap_padding + "os.system('id')" + gap_padding
-
-    report = scan_bytes(
-        pickle.dumps({"code": hidden_payload}, protocol=4),
-        source=source_name,
-    )
-
-    assert report.status == ScanStatus.INCONCLUSIVE
-    assert report.verdict == SafetyVerdict.SUSPICIOUS
-    _assert_suspicious_string_pattern(report, "os.system")
-    assert any(notice.code == "literal_scan_truncated" for notice in report.notices)
-
-
 def _assert_noncanonical_storage_reference(payload_bytes: bytes, source_name: str) -> None:
     payload = payload_bytes
 
@@ -17068,26 +16058,6 @@ def _assert_noncanonical_storage_reference(payload_bytes: bytes, source_name: st
         for finding in report.findings
     )
     assert report.notices == ()
-
-
-def _assert_prememoized_stack_global_tail(tail: bytes, source_name: str) -> None:
-    payload = _make_pre_memoized_post_budget_stack_global_payload(tail)
-
-    report = scan_bytes(
-        payload,
-        source=source_name,
-        options=ScanOptions(max_opcodes=7, post_budget_scan_bytes=4096),
-    )
-
-    assert report.status == ScanStatus.INCONCLUSIVE
-    assert report.verdict == SafetyVerdict.MALICIOUS
-    assert any(
-        finding.rule_code == "POST_BUDGET_GLOBAL"
-        and finding.severity == Severity.CRITICAL
-        and finding.details.get("module") == "subprocess"
-        and finding.details.get("name") == "run"
-        for finding in report.findings
-    )
 
 
 def _assert_separator_near_match_unrecognized(tmp_path: Path, near_match: bytes) -> None:

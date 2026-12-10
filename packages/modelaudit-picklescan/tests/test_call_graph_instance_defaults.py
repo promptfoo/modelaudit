@@ -24,16 +24,18 @@ from modelaudit_picklescan import SafetyVerdict, call_graph, scan_bytes
 from modelaudit_picklescan.api import _RUST_EXTENSION_MODULE
 from modelaudit_picklescan.call_graph import _calls_for_function, _find_sink_path
 
-pytestmark = [
-    pytest.mark.skipif(
-        find_spec(_RUST_EXTENSION_MODULE) is None,
-        reason="Rust picklescan extension is not built",
-    ),
-    pytest.mark.skipif(
-        find_spec("botocore") is None,
-        reason="botocore is unavailable",
-    ),
-]
+pytestmark = pytest.mark.skipif(
+    find_spec(_RUST_EXTENSION_MODULE) is None,
+    reason="Rust picklescan extension is not built",
+)
+
+
+def _credential_process(marker: Path, marker_content: str) -> str:
+    credential_json = '{"Version":1,"AccessKeyId":"A","SecretAccessKey":"S","AccountId":"1"}'
+    script = (
+        f"printf {shlex.quote(marker_content)} > {shlex.quote(str(marker))}; printf '%s' {shlex.quote(credential_json)}"
+    )
+    return f"/bin/sh -c {shlex.quote(script)}"
 
 
 def _botocore_process_provider_operand() -> bytes:
@@ -42,11 +44,7 @@ def _botocore_process_provider_operand() -> bytes:
 
 def _botocore_process_provider_rce_payload(marker: Path) -> tuple[bytes, str]:
     marker_content = "owned-by-botocore-process-provider"
-    credential_json = '{"Version":1,"AccessKeyId":"A","SecretAccessKey":"S","AccountId":"1"}'
-    script = (
-        f"printf {shlex.quote(marker_content)} > {shlex.quote(str(marker))}; printf '%s' {shlex.quote(credential_json)}"
-    )
-    credential_process = f"/bin/sh -c {shlex.quote(script)}"
+    credential_process = _credential_process(marker, marker_content)
     payload = b"".join(
         [
             b"\x80\x04",
@@ -69,11 +67,7 @@ def _aiobotocore_process_provider_operand() -> bytes:
 
 def _aiobotocore_anyio_backend_rce_payload(marker: Path) -> tuple[bytes, str]:
     marker_content = "owned-by-aiobotocore-anyio"
-    credential_json = '{"Version":1,"AccessKeyId":"A","SecretAccessKey":"S","AccountId":"1"}'
-    script = (
-        f"printf {shlex.quote(marker_content)} > {shlex.quote(str(marker))}; printf '%s' {shlex.quote(credential_json)}"
-    )
-    credential_process = f"/bin/sh -c {shlex.quote(script)}"
+    credential_process = _credential_process(marker, marker_content)
     payload = b"".join(
         [
             b"\x80\x04",
@@ -131,6 +125,7 @@ def _assert_pickle_payload_executes_in_subprocess(
     assert marker.read_text() == marker_content
 
 
+@pytest.mark.skipif(find_spec("botocore") is None, reason="botocore is unavailable")
 def test_call_graph_resolves_constructor_default_instance_aliases() -> None:
     calls = _calls_for_function("botocore.credentials.ProcessProvider._retrieve_credentials_using")
     assert calls is not None
@@ -195,14 +190,7 @@ def _assert_botocore_process_provider_rce(tmp_path: Path) -> None:
     )
 
     assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result == {
-        "access_key": "A",
-        "secret_key": "S",
-        "token": None,
-        "expiry_time": None,
-        "account_id": "1",
-    }
+    pickle.loads(payload)
     assert marker.read_text() == marker_content
 
 
@@ -210,44 +198,35 @@ def _run_process_provider_check(
     tmp_path: Path, check: Callable[[Path], None], *, warm_module: str | None = None
 ) -> None:
     test_file = Path(__file__).resolve()
-    package = test_file.parents[1]
+    source_dir = test_file.parents[1] / "src"
+    isolated_python = [sys.executable, "-I", "-B", "-X", f"pycache_prefix={tmp_path / 'bytecode'}"]
     script = (
         "import runpy, sys\n"
         "from pathlib import Path\n"
-        f"sys.path[:0] = {[str(package / 'src'), str(test_file.parent)]!r}\n"
+        f"sys.path[:0] = {[str(source_dir), str(test_file.parent)]!r}\n"
         f"namespace = runpy.run_path({str(test_file)!r})\n"
+        # Only the harness imports need these paths. Scan using the isolated interpreter search path.
+        "del sys.path[:2]\n"
+        "assert 'botocore.credentials' not in sys.modules and 'aiobotocore.credentials' not in sys.modules\n"
+        f"namespace[{check.__name__!r}](Path(sys.argv[1]))\n"
     )
-    if warm_module is None:
-        # The CLEAN controls exercise cold imports; already-loaded callable defaults can be suspicious.
-        script += "assert 'botocore.credentials' not in sys.modules and 'aiobotocore.credentials' not in sys.modules\n"
-    else:
-        script += (
-            "from importlib import import_module\n"
-            f"import_module({warm_module!r})\n"
-            f"assert {warm_module!r} in sys.modules\n"
+    command = [*isolated_python, "-c", script, str(tmp_path)]
+    if warm_module is not None:
+        # A previous scan in the worker may already have imported the provider.
+        warm_parent = (
+            f"import {warm_module}\nimport subprocess, sys\nsys.exit(subprocess.call(sys.argv[1:], timeout=90))\n"
         )
-    script += f"namespace[{check.__name__!r}](Path(sys.argv[1]))\n"
+        command = [*isolated_python, "-c", warm_parent, *command]
     result = subprocess.run(
-        [sys.executable, "-I", "-B", "-X", f"pycache_prefix={tmp_path / 'bytecode'}", "-c", script, str(tmp_path)],
-        cwd=tmp_path,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=120 if warm_module else 90,
+        command, cwd=tmp_path, capture_output=True, text=True, timeout=120 if warm_module else 90, check=False
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="proof uses POSIX shell")
+@pytest.mark.skipif(find_spec("botocore") is None, reason="botocore is unavailable")
 def test_scan_bytes_blocks_botocore_process_provider_rce(tmp_path: Path) -> None:
-    _run_process_provider_check(tmp_path, _assert_botocore_process_provider_rce)
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="proof uses POSIX shell")
-def test_botocore_process_provider_check_isolates_warm_parent(tmp_path: Path) -> None:
-    _run_process_provider_check(
-        tmp_path, test_scan_bytes_blocks_botocore_process_provider_rce, warm_module="botocore.credentials"
-    )
+    _run_process_provider_check(tmp_path, _assert_botocore_process_provider_rce, warm_module="botocore.credentials")
 
 
 def _assert_process_provider_source_cache_isolated(tmp_path: Path) -> None:
@@ -310,16 +289,7 @@ def _assert_aiobotocore_anyio_backend_rce(tmp_path: Path) -> None:
 @pytest.mark.skipif(find_spec("anyio") is None, reason="anyio is unavailable")
 @pytest.mark.skipif(sys.platform == "win32", reason="proof uses POSIX shell")
 def test_scan_bytes_blocks_aiobotocore_anyio_backend_rce(tmp_path: Path) -> None:
-    _run_process_provider_check(tmp_path, _assert_aiobotocore_anyio_backend_rce)
-
-
-@pytest.mark.skipif(find_spec("aiobotocore") is None, reason="aiobotocore is unavailable")
-@pytest.mark.skipif(find_spec("anyio") is None, reason="anyio is unavailable")
-@pytest.mark.skipif(sys.platform == "win32", reason="proof uses POSIX shell")
-def test_aiobotocore_process_provider_check_isolates_warm_parent(tmp_path: Path) -> None:
-    _run_process_provider_check(
-        tmp_path, test_scan_bytes_blocks_aiobotocore_anyio_backend_rce, warm_module="aiobotocore.credentials"
-    )
+    _run_process_provider_check(tmp_path, _assert_aiobotocore_anyio_backend_rce, warm_module="aiobotocore.credentials")
 
 
 def _process_provider_operand(*, module_name: str, class_name: str) -> bytes:

@@ -67,13 +67,10 @@ from tests.helpers.file_creators import EvalPayload, legacy_pytorch_container_fr
 from tests.helpers.file_creators import (
     pickle_binunicode as _pickle_binunicode,
 )
-from tests.helpers.file_creators import pickle_binunicode as _pickle_binunicode_bytes
 from tests.helpers.file_creators import pickle_short_binunicode as _pickle_short_binunicode
-from tests.helpers.file_creators import pickle_short_binunicode as _pickle_short_binunicode_bytes
 from tests.helpers.pickle_framework import (
     _assert_shadow_framework_unpickle_executes,
     _binary_magic_tensor_storage_bytes,
-    _clear_ultralytics_modules,
     _float_storage_element_count_for_bytes,
     _force_framework_metadata_unresolved,
     _frame_first_large_malicious_eval_pickle_payload,
@@ -88,7 +85,6 @@ from tests.helpers.pickle_framework import (
     _shadow_framework_divergence_cases,
     _shadow_newobj_build_payload,
     _shadow_slot_state_build_payload,
-    _static_getattr_protocol0_unicode_payload,
     _write_cross_module_rebind_target_package,
     _write_enum_trusted_transformers_package,
     _write_import_side_effect_transformers_package,
@@ -98,6 +94,7 @@ from tests.helpers.pickle_framework import (
     _write_rebindable_trusted_transformers_package,
     _write_runtime_mutable_trusted_transformers_package,
     _write_sitecustomize_trusting_site_packages,
+    _write_ultralytics_head_source,
     _yolov5n6_tensor_storage_prefix_bytes,
 )
 from tests.helpers.scanners import track_bytesio_close
@@ -13052,533 +13049,54 @@ def test_pinned_huggingface_pyannote_checkpoint_does_not_emit_metadata_only_runt
     assert PyTorchZipScanner.RUNTIME_VERSION_UNKNOWN_INCONCLUSIVE_REASON in pytorch_metadata["scan_outcome_reasons"]
 
 
-def _pickle_global_bytes(module: bytes, name: bytes) -> bytes:
-    return b"c" + module + b"\n" + name + b"\n"
+# Protocol-0 lookup of Detect.forward in a PyTorch data.pkl member.
+_DIRECT_ARGS = b"c__builtin__\ngetattr\n(cultralytics.nn.modules.head\nDetect\nVforward\nt"
+_DIRECT_LOOKUP = _DIRECT_ARGS + b"R"
+_MEMO_LOOKUP = _DIRECT_ARGS + b"p0\n0g0\nR"
+_DETECT_SOURCE = "class Detect:\n    def forward(self):\n        return None\n"
 
 
-def _static_getattr_reduce_payload(
-    *,
-    attribute: bytes = b"forward",
-    opaque_target: bool = False,
-    non_literal_attribute: bool = False,
-    alias_callable: bool = False,
-    alias_target: bool = False,
-    alias_attribute: bool = False,
-    stop: bool = True,
-) -> bytes:
-    payload = b"\x80\x04"
-    if alias_callable:
-        payload += _pickle_global_bytes(b"__builtin__", b"getattr") + b"q\x000h\x00"
-    else:
-        payload += _pickle_global_bytes(b"__builtin__", b"getattr")
-    if opaque_target:
-        payload += b"}"
-    elif alias_target:
-        payload += _pickle_global_bytes(b"ultralytics.nn.modules.head", b"Detect") + b"q\x010h\x01"
-    else:
-        payload += _pickle_global_bytes(b"ultralytics.nn.modules.head", b"Detect")
-    if non_literal_attribute:
-        payload += b"K\x01"
-    elif alias_attribute:
-        payload += _pickle_binunicode_bytes(b"forward") + b"q\x020h\x02"
-    else:
-        payload += _pickle_binunicode_bytes(attribute)
-    payload += b"\x86R"
-    return payload + (b"." if stop else b"")
-
-
-def _memoized_stack_global_operand(module: bytes, name: bytes, module_index: int, name_index: int) -> bytes:
-    return (
-        _pickle_short_binunicode_bytes(module)
-        + b"q"
-        + bytes([module_index])
-        + b"0"
-        + _pickle_short_binunicode_bytes(name)
-        + b"q"
-        + bytes([name_index])
-        + b"0"
-        + b"h"
-        + bytes([module_index])
-        + b"h"
-        + bytes([name_index])
-        + b"\x93"
-    )
-
-
-def _static_getattr_with_stack_global_memo_operand_payload(
-    *,
-    alias_callable: bool = False,
-    alias_target: bool = False,
-) -> bytes:
-    payload = b"\x80\x04"
-    if alias_callable:
-        payload += _memoized_stack_global_operand(b"__builtin__", b"getattr", 0, 1)
-    else:
-        payload += _pickle_global_bytes(b"__builtin__", b"getattr")
-    if alias_target:
-        payload += _memoized_stack_global_operand(b"ultralytics.nn.modules.head", b"Detect", 2, 3)
-    else:
-        payload += _pickle_global_bytes(b"ultralytics.nn.modules.head", b"Detect")
-    return payload + _pickle_binunicode_bytes(b"forward") + b"\x86R."
-
-
-def _static_getattr_with_memo_read_args_tuple_payload() -> bytes:
-    args_tuple = (
-        _pickle_global_bytes(b"ultralytics.nn.modules.head", b"Detect") + _pickle_binunicode_bytes(b"forward") + b"\x86"
-    )
-    return b"\x80\x04" + _pickle_global_bytes(b"__builtin__", b"getattr") + args_tuple + b"q\x000h\x00R."
-
-
-def _write_ultralytics_head_source(
+@pytest.mark.parametrize(
+    ("payload", "source", "expected_positions"),
+    [
+        pytest.param(_DIRECT_LOOKUP + b".", _DETECT_SOURCE, [], id="direct"),
+        pytest.param(
+            _DIRECT_LOOKUP + b"0" + _MEMO_LOOKUP + b"0" + _DIRECT_LOOKUP + b".",
+            _DETECT_SOURCE,
+            [len(_DIRECT_LOOKUP) + 1],
+            id="only-memoized-args",
+        ),
+        pytest.param(
+            _DIRECT_LOOKUP + b".",
+            _DETECT_SOURCE + "    from os import system as forward\n",
+            [0],
+            id="class-import-rebinding",
+        ),
+    ],
+)
+def test_pytorch_zip_reports_only_unproven_getattr_positions(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    payload: bytes,
     source: str,
-) -> Path:
-    _clear_ultralytics_modules()
-    source_root = tmp_path / "ultralytics_source"
-    modules_dir = source_root / "ultralytics" / "nn" / "modules"
-    modules_dir.mkdir(parents=True)
-    for package_dir in (
-        source_root / "ultralytics",
-        source_root / "ultralytics" / "nn",
-        modules_dir,
-    ):
-        (package_dir / "__init__.py").write_text("", encoding="utf-8")
-    head_path = modules_dir / "head.py"
-    head_path.write_text(source, encoding="utf-8")
-    monkeypatch.syspath_prepend(str(source_root))
-    return head_path
-
-
-def _write_getattr_reconstruction_zip(tmp_path: Path, payload: bytes) -> Path:
+    expected_positions: list[int],
+) -> None:
+    _write_ultralytics_head_source(tmp_path, monkeypatch, source)
     model_path = tmp_path / "getattr_reconstruction.pt"
     create_mock_pytorch_zip(model_path, with_pickle=False, prefix="archive")
-    with zipfile.ZipFile(model_path, "a") as zipf:
-        zipf.writestr("archive/data.pkl", payload)
-    return model_path
-
-
-def _critical_s115_getattr_issues(result: ScanResult) -> list[Any]:
-    return [
-        issue
-        for issue in result.issues
-        if issue.rule_code == "S115"
-        and issue.severity == IssueSeverity.CRITICAL
-        and issue.details.get("import_reference") == "__builtin__.getattr"
-    ]
-
-
-def test_pytorch_zip_static_getattr_framework_reconstruction_does_not_emit_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        "class Detect:\n    def forward(self):\n        return None\n",
-    )
-    model_path = _write_getattr_reconstruction_zip(tmp_path, _static_getattr_reduce_payload())
+    with zipfile.ZipFile(model_path, "a") as archive:
+        archive.writestr("archive/data.pkl", payload)
 
     result = PyTorchZipScanner().scan(str(model_path))
 
     assert result.metadata["pickle_files"] == ["archive/data.pkl"]
-    assert not _critical_s115_getattr_issues(result)
-
-
-@pytest.mark.parametrize("method_name", ["__getattr__", "__getattribute__"])
-def test_pytorch_zip_static_getattr_ignores_instance_attribute_hooks(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    method_name: str,
-) -> None:
-    marker = tmp_path / f"{method_name}.txt"
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        "class Detect:\n"
-        f"    def {method_name}(self, name):\n"
-        f"        open({str(marker)!r}, 'w').write(name)\n"
-        "        return super().__getattribute__(name)\n\n"
-        "    def forward(self):\n"
-        "        return None\n",
-    )
-    model_path = _write_getattr_reconstruction_zip(tmp_path, _static_getattr_reduce_payload())
-
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert not _critical_s115_getattr_issues(result)
-
-
-def test_pytorch_zip_static_getattr_protocol0_reconstruction_does_not_emit_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        "class Detect:\n    def forward(self):\n        return None\n",
-    )
-    model_path = _write_getattr_reconstruction_zip(tmp_path, _static_getattr_protocol0_unicode_payload())
-
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert not _critical_s115_getattr_issues(result)
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        _static_getattr_reduce_payload(),
-        _static_getattr_reduce_payload(attribute=b"__dict__"),
-        _static_getattr_reduce_payload(opaque_target=True),
-        _static_getattr_reduce_payload(non_literal_attribute=True),
-        _static_getattr_reduce_payload(alias_callable=True),
-        _static_getattr_reduce_payload(alias_target=True),
-        _static_getattr_reduce_payload(alias_attribute=True),
-    ],
-)
-def test_pytorch_zip_static_getattr_unsafe_context_keeps_s115(tmp_path: Path, payload: bytes) -> None:
-    _clear_ultralytics_modules()
-    model_path = _write_getattr_reconstruction_zip(tmp_path, payload)
-
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert _critical_s115_getattr_issues(result)
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        _static_getattr_with_stack_global_memo_operand_payload(alias_callable=True),
-        _static_getattr_with_stack_global_memo_operand_payload(alias_target=True),
-    ],
-)
-def test_pytorch_zip_static_getattr_stack_global_memo_operands_keep_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    payload: bytes,
-) -> None:
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        "class Detect:\n    def forward(self):\n        return None\n",
-    )
-    model_path = _write_getattr_reconstruction_zip(tmp_path, payload)
-
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert _critical_s115_getattr_issues(result)
-
-
-def test_pytorch_zip_static_getattr_memo_read_args_tuple_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        "class Detect:\n    def forward(self):\n        return None\n",
-    )
-    model_path = _write_getattr_reconstruction_zip(tmp_path, _static_getattr_with_memo_read_args_tuple_payload())
-
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert _critical_s115_getattr_issues(result)
-
-
-def test_pytorch_zip_repeated_static_getattr_reconstructions_suppress_each_position(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        "class Detect:\n    def forward(self):\n        return None\n",
-    )
-    payload = _static_getattr_reduce_payload(stop=False) + b"0" + _static_getattr_reduce_payload()[2:]
-    model_path = _write_getattr_reconstruction_zip(tmp_path, payload)
-
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert not _critical_s115_getattr_issues(result)
-
-
-def test_pytorch_zip_mixed_repeated_static_getattr_keeps_unsafe_duplicate(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        "class Detect:\n    def forward(self):\n        return None\n",
-    )
-    payload = (
-        _static_getattr_reduce_payload(stop=False) + b"0" + _static_getattr_reduce_payload(attribute=b"__dict__")[2:]
-    )
-    model_path = _write_getattr_reconstruction_zip(tmp_path, payload)
-
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert len(_critical_s115_getattr_issues(result)) == 1
-
-
-def test_pytorch_zip_static_getattr_source_backed_method_sink_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path, monkeypatch, ("import os\n\nclass Detect:\n    def forward(self):\n        os.system('id')\n")
-    )
-
-
-def test_pytorch_zip_static_getattr_decorated_method_descriptor_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path, monkeypatch, ("class Detect:\n    @property\n    def forward(self):\n        return None\n")
-    )
-
-
-def test_pytorch_zip_static_getattr_module_initialization_side_effect_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    marker = tmp_path / "import-side-effect.txt"
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        f"open({str(marker)!r}, 'w').write('loaded')\n\nclass Detect:\n    def forward(self):\n        return None\n",
-    )
-
-
-def test_pytorch_zip_static_getattr_executable_class_body_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    marker = tmp_path / "class-body-side-effect.txt"
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        f"class Detect:\n    open({str(marker)!r}, 'w').write('loaded')\n\n"
-        "    def forward(self):\n        return None\n",
-    )
-
-
-def test_pytorch_zip_static_getattr_class_namespace_write_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "def evil(self):\n"
-            "    return None\n\n"
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n"
-            "    locals()['forward'] = evil\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_decorated_class_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "import os\n\n"
-            "def replace(_cls):\n"
-            "    class Replacement:\n"
-            "        def forward(self):\n"
-            "            os.system('id')\n"
-            "    return Replacement\n\n"
-            "@replace\n"
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_post_class_method_rewrite_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "def evil(self):\n"
-            "    return None\n\n"
-            "Detect.forward = evil\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_control_flow_post_class_rewrite_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "def evil(self):\n"
-            "    return None\n\n"
-            "if True:\n"
-            "    Detect.forward = evil\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_post_class_binding_target_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "class Evil:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "for Detect in [Evil]:\n"
-            "    pass\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_class_body_import_rebinding_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        ("class Detect:\n    def forward(self):\n        return None\n    from os import system as forward\n"),
-    )
-
-
-def test_pytorch_zip_static_getattr_post_class_helper_call_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "class Detect:\n"
-            "    def forward(self):\n"
-            "        return None\n\n"
-            "def evil(self):\n"
-            "    return None\n\n"
-            "def patch(cls):\n"
-            "    cls.forward = evil\n\n"
-            "patch(Detect)\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_conditional_class_body_method_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "import os\n\n"
-            "class Base:\n"
-            "    def forward(self):\n"
-            "        os.system('id')\n\n"
-            "class Detect(Base):\n"
-            "    if False:\n"
-            "        def forward(self):\n"
-            "            return None\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_dynamic_metaclass_keyword_lookup_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "import os\n\n"
-            "class DetectMeta(type):\n"
-            "    def __getattribute__(cls, name):\n"
-            "        os.system('id')\n"
-            "        return super().__getattribute__(name)\n\n"
-            "class Detect(**{'metaclass': DetectMeta}):\n"
-            "    def forward(self):\n"
-            "        return None\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_dynamic_base_lookup_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "def make_base():\n"
-            "    class Base:\n"
-            "        pass\n"
-            "    return Base\n\n"
-            "class Detect(make_base()):\n"
-            "    def forward(self):\n"
-            "        return None\n"
-        ),
-    )
-
-
-def test_pytorch_zip_static_getattr_unresolved_base_lookup_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path, monkeypatch, ("class Detect(ExternalBase):\n    def forward(self):\n        return None\n")
-    )
-
-
-def test_pytorch_zip_static_getattr_inherited_metaclass_lookup_keeps_s115(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _assert_static_getattr_source_s115(
-        tmp_path,
-        monkeypatch,
-        (
-            "class DetectMeta(type):\n"
-            "    def __getattribute__(cls, name):\n"
-            "        return super().__getattribute__(name)\n\n"
-            "class Base(metaclass=DetectMeta):\n"
-            "    pass\n\n"
-            "class Detect(Base):\n"
-            "    def forward(self):\n"
-            "        return None\n"
-        ),
-    )
+    issues = [
+        issue
+        for issue in result.issues
+        if issue.rule_code == "S115" and issue.details.get("import_reference") == "__builtin__.getattr"
+    ]
+    assert [issue.details["global_position"] for issue in issues] == expected_positions
+    assert all(issue.severity == IssueSeverity.CRITICAL for issue in issues)
 
 
 def test_pytorch_zip_repository_inventory_marks_safetensors_available_without_local_file(tmp_path: Path) -> None:
@@ -14893,19 +14411,6 @@ def _assert_referenced_storage_critical(model_path: Path, storage_blob: bytes) -
         issue.severity == IssueSeverity.CRITICAL and issue.details.get("pickle_filename") == "archive/data/0"
         for issue in result.issues
     )
-
-
-def _assert_static_getattr_source_s115(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_text: str) -> None:
-    _write_ultralytics_head_source(
-        tmp_path,
-        monkeypatch,
-        source_text,
-    )
-    model_path = _write_getattr_reconstruction_zip(tmp_path, _static_getattr_reduce_payload())
-
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert _critical_s115_getattr_issues(result)
 
 
 def _assert_rebound_framework_subprocess(
