@@ -1,4 +1,4 @@
-ARG PYTHON_IMAGE=python:3.13-slim@sha256:c33f0bc4364a6881bed1ec0cc2665e6c53c87a43e774aaeab88e6f17af105e4f
+ARG PYTHON_IMAGE=python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 # Keep the major/minor version in sync with packages/modelaudit-picklescan/Cargo.toml rust-version.
 ARG PICKLESCAN_RUST_TOOLCHAIN=1.85.0
 ARG RUSTUP_VERSION=1.29.0
@@ -14,7 +14,10 @@ ARG TARGETARCH
 
 WORKDIR /build
 
-COPY . .
+COPY pyproject.toml README.md ./
+COPY packages/modelaudit-picklescan ./packages/modelaudit-picklescan
+COPY modelaudit ./modelaudit
+COPY docker-install-rust.sh ./
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends --only-upgrade libc-bin libc6 libcap2 libssl3t64 libsystemd0 libudev1 \
@@ -23,7 +26,7 @@ RUN apt-get update \
     && PATH="/root/.cargo/bin:${PATH}" pip wheel --no-cache-dir --wheel-dir /wheels \
         ./packages/modelaudit-picklescan \
         ".[onnx]" \
-    && pip install --no-cache-dir --prefix=/install /wheels/*.whl
+    && pip install --no-cache-dir --prefix=/install --no-index /wheels/*.whl
 
 FROM ${PYTHON_IMAGE} AS runtime
 
@@ -32,24 +35,14 @@ WORKDIR /app
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends --only-upgrade \
         apt bsdutils gzip libapt-pkg7.0 libc-bin libc6 libblkid1 libcap2 liblastlog2-2 libmount1 libpcre2-8-0 libsmartcols1 libsqlite3-0 \
-        libssl3t64 libsystemd0 libudev1 libuuid1 libzstd1 login mount perl-base util-linux zlib1g \
+        libssl3t64 libsystemd0 libudev1 libuuid1 libzstd1 login login.defs mount passwd perl-base util-linux zlib1g \
     && apt-get install --yes --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /install /usr/local
 
 COPY docker-entrypoint.sh /usr/local/bin/
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh
-
-RUN pip install --no-cache-dir \
-    "tensorflow-cpu>=2.13.0,<3.0" \
-    "h5py>=3.1,<4.0" \
-    "scikit-learn>=1.0.0,<2.0"
-
-RUN pip install --no-cache-dir \
-    "torch>=2.13.0,<3.0" --index-url https://download.pytorch.org/whl/cpu
-
-RUN pip install --no-cache-dir "setuptools>=83.0.0,<84"
+RUN chmod 755 /usr/local/bin/docker-entrypoint.sh
 
 ARG UID=10001
 RUN adduser \
@@ -62,6 +55,17 @@ RUN adduser \
     appuser \
     && mkdir -p /data \
     && chown appuser:appuser /data
+
+# Resolve setuptools from PyPI before switching to the CPU-only PyTorch index.
+RUN pip install --no-cache-dir \
+        "tensorflow-cpu>=2.13.0,<3.0" \
+        "h5py>=3.1,<4.0" \
+        "scikit-learn>=1.0.0,<2.0" \
+        "setuptools>=84.2.1,<85" \
+    && pip install --no-cache-dir "torch>=2.13.0,<3.0" --index-url https://download.pytorch.org/whl/cpu \
+    && python -m pip check \
+    && python -m pip uninstall --yes pip \
+    && rm -rf /usr/local/lib/python*/ensurepip
 
 USER appuser
 

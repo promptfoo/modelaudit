@@ -31,7 +31,7 @@ def _dockerfile_lines(path: str) -> list[str]:
     content = (_REPO_ROOT / path).read_text(encoding="utf-8")
     source_command = "    && . ./docker-install-rust.sh \\"
     if source_command in content:
-        copy_command = "COPY . ." if path == "Dockerfile.full" else "COPY docker-install-rust.sh ./"
+        copy_command = "COPY docker-install-rust.sh ./"
         assert content.index(copy_command) < content.index(source_command)
         installer = (_REPO_ROOT / "docker-install-rust.sh").read_text(encoding="utf-8")
         content = content.replace(source_command, installer)
@@ -106,11 +106,50 @@ def test_docker_runtime_images_upgrade_vulnerable_debian_packages(dockerfile: st
         "libuuid1",
         "libzstd1",
         "login",
+        "login.defs",
         "mount",
+        "passwd",
         "perl-base",
         "util-linux",
         "zlib1g",
     } <= upgraded_packages
+
+
+@pytest.mark.parametrize("dockerfile", ("Dockerfile", "Dockerfile.full", "Dockerfile.tensorflow"))
+def test_runtime_checks_dependencies_before_removing_installers(dockerfile: str) -> None:
+    content = (_REPO_ROOT / dockerfile).read_text(encoding="utf-8")
+    assert "COPY . ." not in content
+    if dockerfile != "Dockerfile.tensorflow":
+        assert "--no-index /wheels/*.whl" in content
+    runtime = content.split("FROM ${PYTHON_IMAGE} AS runtime", maxsplit=1)[1]
+    check = runtime.index("python -m pip check")
+    assert runtime.index("COPY --from=builder /install") < check
+    assert runtime.rfind("pip install") < check
+    assert check < runtime.index("python -m pip uninstall --yes pip") < runtime.index("USER appuser")
+    assert "rm -rf /usr/local/lib/python*/ensurepip" in runtime
+
+
+def test_compose_protects_model_inputs_and_limits_privileges() -> None:
+    services = yaml.safe_load((_REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
+    assert set(services) == {"modelaudit-base", "modelaudit-full", "modelaudit-tensorflow"}
+    for service in services.values():
+        assert service["read_only"] is True
+        assert service["volumes"] == ["./models:/models:ro"]
+        assert "/tmp" in service["tmpfs"]
+        assert service["cap_drop"] == ["ALL"]
+        assert "no-new-privileges:true" in service["security_opt"]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="Docker entrypoint requires bash")
+def test_full_entrypoint_passes_python_commands_through(tmp_path: Path) -> None:
+    result = subprocess.run(
+        ["bash", str(_REPO_ROOT / "docker-entrypoint.sh"), "python", "-c", "print('test_numpy.pkl')"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "test_numpy.pkl"
 
 
 def test_release_please_calls_docker_publisher_for_root_releases() -> None:

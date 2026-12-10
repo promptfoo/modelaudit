@@ -176,10 +176,15 @@ pip install "modelaudit[all-ci]"
 pip install "modelaudit[all,tensorflow]"
 
 # Docker
-docker run --rm -v "$(pwd)":/app ghcr.io/promptfoo/modelaudit:latest model.pkl
+docker run --rm --cap-drop=ALL --security-opt=no-new-privileges \
+  -v "$PWD/model.pkl:/models/model.pkl:ro" ghcr.io/promptfoo/modelaudit:latest /models/model.pkl
 ```
 
-The lightweight Docker image runs on Python 3.15 and omits pip and ensurepip.
+All Docker images run as a non-root user (UID 10001 by default) and omit pip and ensurepip.
+Make sure the mounted model is readable by that user. Docker Compose mounts `./models`
+read-only and provides writable temporary storage at `/tmp`.
+
+The lightweight Docker image runs on Python 3.15.
 The full image uses Python 3.13 for stable TensorFlow CPU wheels.
 
 On Python 3.15, `all` and `all-ci` omit h5py. For Keras H5 scanning, install `modelaudit[all,h5]`.

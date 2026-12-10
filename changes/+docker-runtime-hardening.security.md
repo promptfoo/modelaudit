@@ -1,0 +1,1 @@
+Upgrade Debian's login.defs and passwd for CVE-2026-135901 in all Docker images. Remove pip and ensurepip from the full and TensorFlow runtimes. Docker Compose now drops capabilities and mounts the root filesystem and model inputs read-only. The full image no longer replaces Python commands mentioning test_numpy.pkl with a file write.
