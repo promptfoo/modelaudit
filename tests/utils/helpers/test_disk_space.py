@@ -1,72 +1,32 @@
-"""Tests for disk space utilities."""
+"""Disk space display and caller-supplied safety margins."""
 
 from pathlib import Path
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from modelaudit.utils.helpers.disk_space import (
-    check_disk_space,
-    format_bytes,
-    get_free_space_bytes,
-)
+from modelaudit.utils.helpers.disk_space import check_disk_space, format_bytes
 
 
-class TestDiskSpaceUtils:
-    """Test disk space utility functions."""
+def test_format_bytes() -> None:
+    assert format_bytes(0) == "0.0 B"
+    assert format_bytes(1023) == "1023.0 B"
+    assert format_bytes(1024) == "1.0 KB"
+    assert format_bytes(1024**2) == "1.0 MB"
+    assert format_bytes(1024**3) == "1.0 GB"
+    assert format_bytes(1024**4) == "1.0 TB"
+    assert format_bytes(1024**5) == "1.0 PB"
+    assert format_bytes(1536) == "1.5 KB"
+    assert format_bytes(-1024) == "-1.0 KB"
 
-    def test_format_bytes(self):
-        """Test byte formatting."""
-        assert format_bytes(0) == "0.0 B"
-        assert format_bytes(1023) == "1023.0 B"
-        assert format_bytes(1024) == "1.0 KB"
-        assert format_bytes(1024 * 1024) == "1.0 MB"
-        assert format_bytes(1024 * 1024 * 1024) == "1.0 GB"
-        assert format_bytes(1024 * 1024 * 1024 * 1024) == "1.0 TB"
-        assert format_bytes(1536) == "1.5 KB"
-        assert format_bytes(-1024) == "-1.0 KB"
 
-    @patch("modelaudit.utils.helpers.disk_space.shutil.disk_usage")
-    def test_get_free_space_bytes(self, mock_disk_usage: Mock, tmp_path: Path) -> None:
-        """Test getting free space."""
-        mock_disk_usage.return_value = Mock(free=1024 * 1024 * 1024)  # 1 GB
+def test_custom_margin_changes_disk_space_decision(tmp_path: Path) -> None:
+    with patch("shutil.disk_usage", return_value=SimpleNamespace(free=14)):
+        sufficient, available = check_disk_space(tmp_path, 10)
+        enough_reserve, message = check_disk_space(tmp_path, 10, safety_margin=1.5)
 
-        path = tmp_path
-        free_space = get_free_space_bytes(path)
-        assert free_space == 1024 * 1024 * 1024
-        mock_disk_usage.assert_called_once()
-
-    @patch("modelaudit.utils.helpers.disk_space.shutil.disk_usage")
-    def test_check_disk_space_sufficient(self, mock_disk_usage: Mock, tmp_path: Path) -> None:
-        """Test disk space check when space is sufficient."""
-        mock_disk_usage.return_value = Mock(free=2 * 1024 * 1024 * 1024)  # 2 GB
-
-        path = tmp_path
-        # Request 1 GB with 1.2x safety margin = 1.2 GB needed
-        has_space, message = check_disk_space(path, 1024 * 1024 * 1024)
-        assert has_space is True
-        assert "Sufficient disk space available" in message
-        assert "2.0 GB" in message
-
-    @patch("modelaudit.utils.helpers.disk_space.shutil.disk_usage")
-    def test_check_disk_space_insufficient(self, mock_disk_usage: Mock, tmp_path: Path) -> None:
-        """Test disk space check when space is insufficient."""
-        mock_disk_usage.return_value = Mock(free=1024 * 1024 * 1024)  # 1 GB
-
-        path = tmp_path
-        # Request 1 GB with 1.2x safety margin = 1.2 GB needed
-        has_space, message = check_disk_space(path, 1024 * 1024 * 1024)
-        assert has_space is False
-        assert "Insufficient disk space" in message
-        assert "Required: 1.2 GB" in message
-        assert "Available: 1.0 GB" in message
-        assert "safety margin" in message
-
-    @patch("modelaudit.utils.helpers.disk_space.shutil.disk_usage")
-    def test_check_disk_space_custom_margin(self, mock_disk_usage: Mock, tmp_path: Path) -> None:
-        """Test disk space check with custom safety margin."""
-        mock_disk_usage.return_value = Mock(free=1600 * 1024 * 1024)  # 1.6 GB
-
-        path = tmp_path
-        # Request 1 GB with 1.5x safety margin = 1.5 GB needed
-        has_space, message = check_disk_space(path, 1024 * 1024 * 1024, safety_margin=1.5)
-        assert has_space is True  # More than enough space
-        assert "Sufficient disk space available" in message
+    assert sufficient
+    assert "14.0 B" in available
+    assert not enough_reserve
+    assert "Required: 15.0 B" in message
+    assert "50% safety margin" in message
+    assert "Available: 14.0 B" in message

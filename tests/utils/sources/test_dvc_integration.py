@@ -41,6 +41,12 @@ def _write_numbered_dvc_pickle_outputs(directory: Path, count: int, prefix: str)
     return dvc_lines
 
 
+@pytest.fixture
+def two_output_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Outputs 3 and 4 are omitted from direct scans, and output 5 is beyond the verification window.
+    monkeypatch.setattr("modelaudit.utils.sources.dvc.MAX_DVC_OUTPUTS", 2)
+
+
 def _write_incomplete_png_payload(path: Path) -> None:
     png_header = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + (b"\x00" * 32)
     path.write_bytes(png_header + (b"\x00" * (100_000 - len(png_header))))
@@ -1083,38 +1089,25 @@ class TestDvcIntegration:
 class TestDvcSecurity:
     """Test security aspects of DVC integration."""
 
-    def test_path_traversal_prevention(self, tmp_path: Path) -> None:
-        """Test that path traversal attempts are blocked."""
-        # Create a file outside the DVC directory
-        outside_dir = tmp_path / "outside"
-        outside_dir.mkdir()
-        outside_file = outside_dir / "secret.pkl"
-        _write_dvc_pickle(outside_file, lambda: {"secret": "data"})
+    def test_output_paths_must_resolve_inside_the_pointer_directory(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+        local = project / "model.pkl"
+        local.touch()
+        sibling = tmp_path / "project-extra"
+        sibling.mkdir()
+        outside = sibling / "model.pkl"
+        outside.touch()
+        pointer = project / "model.dvc"
+        pointer.write_text(
+            f"outs:\n- path: {local}\n- path: ../project-extra/model.pkl\n- path: {outside}\n",
+            encoding="utf-8",
+        )
 
-        # Create DVC directory
-        dvc_dir = tmp_path / "dvc_project"
-        dvc_dir.mkdir()
-
-        # Create DVC file with path traversal attempt
-        dvc_file = dvc_dir / "malicious.dvc"
-        dvc_file.write_text("outs:\n- path: ../../outside/secret.pkl\n")
-
-        resolved = resolve_dvc_file(str(dvc_file))
-        # Should be empty due to path traversal protection
-        assert resolved == []
-
-    def test_parent_directory_target_prevention(self, tmp_path: Path) -> None:
-        """Test that sibling-directory DVC targets are blocked."""
-        outside_file = tmp_path / "secret.pkl"
-        _write_dvc_pickle(outside_file, lambda: {"secret": "data"})
-
-        dvc_dir = tmp_path / "dvc_project"
-        dvc_dir.mkdir()
-        dvc_file = dvc_dir / "sibling.dvc"
-        dvc_file.write_text("outs:\n- path: ../secret.pkl\n")
-
-        resolved = resolve_dvc_file(str(dvc_file))
-        assert resolved == []
+        resolution = resolve_dvc_file_status(str(pointer))
+        assert resolution.resolved_paths == (str(local),)
+        assert resolution.unresolved_outputs == ("../project-extra/model.pkl", str(outside))
+        assert resolution.incomplete_reason == "dvc_outputs_unresolved"
 
     def test_wdir_routes_to_declared_artifact_instead_of_decoy(self, tmp_path: Path) -> None:
         """DVC output paths must be resolved relative to the declared working directory."""
@@ -1151,68 +1144,21 @@ class TestDvcSecurity:
         assert result.has_errors is True
         assert result.success is False
 
-    def test_absolute_path_prevention(self, tmp_path: Path) -> None:
-        """Test that absolute paths are handled safely."""
-        # Create a target file
-        target = tmp_path / "model.pkl"
-        _write_dvc_pickle(target, lambda: {"data": "test"})
+    def test_symlink_output_escaping_pointer_directory_is_unresolved(
+        self, tmp_path: Path, requires_symlinks: None
+    ) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+        outside = tmp_path / "model.pkl"
+        outside.touch()
+        (project / "link.pkl").symlink_to(outside)
+        pointer = project / "model.dvc"
+        pointer.write_text("outs:\n- path: link.pkl\n", encoding="utf-8")
 
-        dvc_file = tmp_path / "absolute.dvc"
-        # Try to use absolute path
-        dvc_file.write_text(f"outs:\n- path: {target.absolute()}\n")
-
-        resolved = resolve_dvc_file(str(dvc_file))
-        # Should resolve if within safe boundaries
-        # This is allowed since it resolves to the same directory
-        assert str(target) in resolved or resolved == []
-
-    def test_symlink_traversal_prevention(self, tmp_path: Path, requires_symlinks: None) -> None:
-        """Test prevention of symlink-based traversal."""
-        # Create directories
-        safe_dir = tmp_path / "safe"
-        safe_dir.mkdir()
-        unsafe_dir = tmp_path / "unsafe"
-        unsafe_dir.mkdir()
-
-        # Create file in unsafe directory
-        unsafe_file = unsafe_dir / "secret.pkl"
-        _write_dvc_pickle(unsafe_file, lambda: {"secret": True})
-
-        # Create symlink in safe directory pointing to unsafe file
-        symlink = safe_dir / "link.pkl"
-        symlink.symlink_to(unsafe_file)
-
-        # Create DVC file
-        dvc_file = safe_dir / "test.dvc"
-        dvc_file.write_text("outs:\n- path: link.pkl\n")
-
-        resolved = resolve_dvc_file(str(dvc_file))
-        # Should be blocked or handled safely
-        if resolved:
-            # If allowed, should still point to the resolved location
-            assert len(resolved) <= 1
-
-    def test_resource_exhaustion_prevention(self, tmp_path: Path) -> None:
-        """Test prevention of resource exhaustion via too many outputs."""
-        # Create DVC file with excessive outputs
-        dvc_content = "outs:\n"
-        for i in range(150):  # Exceeds MAX_OUTPUTS limit
-            dvc_content += f"- path: model_{i}.pkl\n"
-
-        dvc_file = tmp_path / "excessive.dvc"
-        dvc_file.write_text(dvc_content)
-
-        resolved = resolve_dvc_file(str(dvc_file))
-        # Should be limited to MAX_OUTPUTS (100)
-        assert len(resolved) <= 100
-        resolution = resolve_dvc_file_with_metadata(str(dvc_file))
-        assert resolution.declared_output_count == 150
-        assert resolution.output_limit == 100
-        assert resolution.omitted_output_count == 50
-        assert resolution.analysis_incomplete is True
-        assert resolution.omitted_targets == []
-        assert resolution.unresolved_omitted_output_count == 50
-        assert resolution.unverified_omitted_output_count == 0
+        resolution = resolve_dvc_file_status(str(pointer))
+        assert not resolution.resolved_paths
+        assert resolution.unresolved_outputs == ("link.pkl",)
+        assert resolution.incomplete_reason == "dvc_outputs_unresolved"
 
     def test_over_limit_dvc_scan_fails_closed_for_omitted_late_output(self, tmp_path: Path) -> None:
         """A malicious output past the DVC cap must not look like complete clean coverage."""
@@ -1499,29 +1445,37 @@ class TestDvcSecurity:
         assert determine_exit_code(result) == 2
         assert any(issue.type == "dvc_output_limit_exceeded" for issue in result.issues)
 
-    def test_directory_scan_accepts_over_limit_dvc_when_walk_covers_omitted_outputs(self, tmp_path: Path) -> None:
+    @pytest.mark.usefixtures("two_output_limit")
+    @pytest.mark.parametrize("count", [3, 5], ids=["omitted", "past-verification-window"])
+    def test_directory_scan_accepts_over_limit_dvc_when_walk_covers_omitted_outputs(
+        self, tmp_path: Path, count: int
+    ) -> None:
         """Directory traversal should discharge the cap when it scans the omitted in-tree output."""
-        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 101, "benign")
+        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, count, "benign")
 
         dvc_file = tmp_path / "directory_over_limit.dvc"
         dvc_file.write_text("\n".join(dvc_lines) + "\n")
 
         result = scan_model_directory_or_file(str(tmp_path))
 
-        assert result.files_scanned == 101
+        assert result.files_scanned == count
         assert result.success is True
+        assert determine_exit_code(result) == 0
         assert result.has_errors is False
         assert not any(issue.type == "dvc_output_limit_exceeded" for issue in result.issues)
 
+    @pytest.mark.usefixtures("two_output_limit")
     @pytest.mark.parametrize("record_kind", ["issue", "check"])
+    @pytest.mark.parametrize("member", [None, "nested/member.pkl"], ids=["output", "archive-member"])
     def test_directory_scan_rejects_detail_only_incomplete_dvc_tail_coverage(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         record_kind: str,
+        member: str | None,
     ) -> None:
         """Detail-only incomplete scans must not discharge a DVC output cap."""
-        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 100, "benign")
+        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 2, "benign")
 
         late = tmp_path / "late.pkl"
         _write_dvc_pickle(late, lambda: {"late": True})
@@ -1529,54 +1483,24 @@ class TestDvcSecurity:
 
         dvc_file = tmp_path / "directory_over_limit_detail_only_incomplete.dvc"
         dvc_file.write_text("\n".join(dvc_lines) + "\n")
-        _patch_detail_only_incomplete_scan(monkeypatch, late.name, record_kind=record_kind)
+        _patch_detail_only_incomplete_scan(monkeypatch, late.name, record_kind=record_kind, location_suffix=member)
 
         result = scan_model_directory_or_file(str(tmp_path), cache_enabled=False)
 
-        assert result.files_scanned == 101
+        assert result.files_scanned == 3
         assert result.success is False
         assert result.has_errors is False
         assert determine_exit_code(result) == 2
         assert any(issue.type == "dvc_output_limit_exceeded" for issue in result.issues)
 
-    @pytest.mark.parametrize("record_kind", ["issue", "check"])
-    def test_directory_scan_rejects_archive_member_detail_only_incomplete_dvc_tail_coverage(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        record_kind: str,
-    ) -> None:
-        """Archive-member incomplete diagnostics must not discharge a DVC output cap."""
-        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 100, "benign")
-
-        late = tmp_path / "late_archive_location.pkl"
-        _write_dvc_pickle(late, lambda: {"late": True})
-        dvc_lines.append(f"- path: {late.name}")
-
-        dvc_file = tmp_path / "directory_over_limit_archive_location_incomplete.dvc"
-        dvc_file.write_text("\n".join(dvc_lines) + "\n")
-        _patch_detail_only_incomplete_scan(
-            monkeypatch,
-            late.name,
-            record_kind=record_kind,
-            location_suffix="nested/member.pkl",
-        )
-
-        result = scan_model_directory_or_file(str(tmp_path), cache_enabled=False)
-
-        assert result.files_scanned == 101
-        assert result.success is False
-        assert result.has_errors is False
-        assert determine_exit_code(result) == 2
-        assert any(issue.type == "dvc_output_limit_exceeded" for issue in result.issues)
-
+    @pytest.mark.usefixtures("two_output_limit")
     def test_directory_scan_accepts_clean_detail_dvc_tail_coverage(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Benign issue/check details should not block completed DVC tail coverage."""
-        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 100, "benign")
+        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 2, "benign")
 
         late = tmp_path / "late.pkl"
         _write_dvc_pickle(late, lambda: {"late": True})
@@ -1588,15 +1512,16 @@ class TestDvcSecurity:
 
         result = scan_model_directory_or_file(str(tmp_path), cache_enabled=False)
 
-        assert result.files_scanned == 101
+        assert result.files_scanned == 3
         assert result.success is True
         assert result.has_errors is False
         assert determine_exit_code(result) == 0
         assert not any(issue.type == "dvc_output_limit_exceeded" for issue in result.issues)
 
+    @pytest.mark.usefixtures("two_output_limit")
     def test_directory_scan_detects_malicious_omitted_output(self, tmp_path: Path) -> None:
         """Discharging the DVC cap must still scan and report a malicious omitted output."""
-        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 100, "benign")
+        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 2, "benign")
 
         late_malicious = tmp_path / "late_malicious.pkl"
         _write_dvc_pickle(late_malicious, lambda: SystemCommandPayload("echo c085", lambda: os.system))
@@ -1607,7 +1532,7 @@ class TestDvcSecurity:
 
         result = scan_model_directory_or_file(str(tmp_path))
 
-        assert result.files_scanned == 101
+        assert result.files_scanned == 3
         assert result.success is True
         assert result.has_errors is False
         assert determine_exit_code(result) == 1
@@ -1655,23 +1580,11 @@ class TestDvcSecurity:
         assert incomplete_metadata["analysis_incomplete"] is True
         assert "synthetic_nested_coverage_incomplete" in incomplete_metadata["scan_outcome_reasons"]
 
-    def test_directory_scan_accepts_fully_covered_tail_past_verification_window(self, tmp_path: Path) -> None:
-        """A large in-tree DVC tail is covered by the already completed directory walk."""
-        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 205, "benign")
-
-        dvc_file = tmp_path / "directory_large_covered_tail.dvc"
-        dvc_file.write_text("\n".join(dvc_lines) + "\n")
-
-        result = scan_model_directory_or_file(str(tmp_path))
-
-        assert result.files_scanned == 205
-        assert result.success is True
-        assert determine_exit_code(result) == 0
-        assert not any(issue.type == "dvc_output_limit_exceeded" for issue in result.issues)
-
-    def test_directory_scan_rejects_skipped_tail_past_verification_window(self, tmp_path: Path) -> None:
+    @pytest.mark.usefixtures("two_output_limit")
+    @pytest.mark.parametrize("count", [2, 4], ids=["omitted", "past-verification-window"])
+    def test_directory_scan_rejects_skipped_tail(self, tmp_path: Path, count: int) -> None:
         """Tail verification must not treat a filtered path as directory-walk coverage."""
-        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 200, "benign")
+        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, count, "benign")
         skipped_target = tmp_path / "payload.py"
         skipped_target.write_text("print('not scanned')\n")
         dvc_lines.append(f"- path: {skipped_target.name}")
@@ -1681,31 +1594,15 @@ class TestDvcSecurity:
 
         result = scan_model_directory_or_file(str(tmp_path))
 
-        assert result.success is False
-        assert determine_exit_code(result) == 2
-        assert any(issue.type == "dvc_output_limit_exceeded" for issue in result.issues)
-
-    def test_directory_scan_over_limit_dvc_stays_incomplete_for_skipped_output(self, tmp_path: Path) -> None:
-        """A filtered omitted output is not covered merely because it lives under the walked root."""
-        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 100, "benign")
-
-        skipped_target = tmp_path / "payload.py"
-        skipped_target.write_text("print('not scanned by the ordinary directory walk')\n")
-        dvc_lines.append(f"- path: {skipped_target.name}")
-
-        dvc_file = tmp_path / "directory_over_limit_skipped.dvc"
-        dvc_file.write_text("\n".join(dvc_lines) + "\n")
-
-        result = scan_model_directory_or_file(str(tmp_path))
-
-        assert result.success is False
         assert result.has_errors is False
+        assert result.success is False
         assert determine_exit_code(result) == 2
         assert any(issue.type == "dvc_output_limit_exceeded" for issue in result.issues)
 
+    @pytest.mark.usefixtures("two_output_limit")
     def test_directory_scan_accepts_covered_omitted_directory_output(self, tmp_path: Path) -> None:
         """An omitted directory is covered when the walk scans all model files inside it."""
-        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 100, "benign")
+        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 2, "benign")
 
         model_dir = tmp_path / "model_dir"
         model_dir.mkdir()
@@ -1718,15 +1615,16 @@ class TestDvcSecurity:
 
         result = scan_model_directory_or_file(str(tmp_path))
 
-        assert result.files_scanned == 101
+        assert result.files_scanned == 3
         assert result.success is True
         assert determine_exit_code(result) == 0
         assert str(nested_model) in {asset.path for asset in result.assets}
         assert not any(issue.type == "dvc_output_limit_exceeded" for issue in result.issues)
 
+    @pytest.mark.usefixtures("two_output_limit")
     def test_directory_scan_stays_incomplete_for_unresolved_omitted_output(self, tmp_path: Path) -> None:
         """An unsafe omitted output must not vacuously discharge the DVC cap."""
-        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 100, "benign")
+        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 2, "benign")
 
         dvc_lines.append("- path: ../outside.pkl")
         dvc_file = tmp_path / "directory_over_limit_unsafe.dvc"
@@ -1741,18 +1639,26 @@ class TestDvcSecurity:
         assert len(output_limit_issues) == 1
         assert output_limit_issues[0].details["unresolved_omitted_output_count"] == 1
 
-    def test_over_limit_dvc_coverage_verification_is_bounded(self, tmp_path: Path) -> None:
-        """Directory coverage metadata must not resolve an unbounded omitted tail."""
-        dvc_file = tmp_path / "large_tail.dvc"
-        dvc_file.write_text("outs:\n" + "".join(f"- path: missing_{index:03}.pkl\n" for index in range(250)))
+    @pytest.mark.parametrize(
+        ("declared", "omitted", "unresolved", "unverified"),
+        [(150, 50, 50, 0), (250, 150, 100, 50)],
+    )
+    def test_over_limit_dvc_coverage_verification_is_bounded(
+        self, tmp_path: Path, declared: int, omitted: int, unresolved: int, unverified: int
+    ) -> None:
+        pointer = tmp_path / "large_tail.dvc"
+        pointer.write_text("outs:\n" + "".join(f"- path: missing_{i:03}.pkl\n" for i in range(declared)))
 
-        resolution = resolve_dvc_file_with_metadata(str(dvc_file))
+        resolution = resolve_dvc_file_with_metadata(str(pointer))
 
-        assert resolution.declared_output_count == 250
-        assert resolution.omitted_output_count == 150
+        assert resolution.analysis_incomplete
+        assert not resolution.resolved_paths
+        assert resolution.declared_output_count == declared
+        assert resolution.output_limit == 100
+        assert resolution.omitted_output_count == omitted
         assert resolution.omitted_targets == []
-        assert resolution.unresolved_omitted_output_count == 100
-        assert resolution.unverified_omitted_output_count == 50
+        assert resolution.unresolved_omitted_output_count == unresolved
+        assert resolution.unverified_omitted_output_count == unverified
 
     def test_in_limit_dvc_scan_remains_complete_for_benign_outputs(self, tmp_path: Path) -> None:
         """Normal DVC pointers under the cap still expand and scan cleanly."""
@@ -1777,11 +1683,12 @@ class TestDvcSecurity:
         assert result.has_errors is False
         assert not any(issue.type == "dvc_output_limit_exceeded" for issue in result.issues)
 
+    @pytest.mark.usefixtures("two_output_limit")
     def test_cli_preserves_over_limit_dvc_pointer_for_core_fail_closed(self, tmp_path: Path) -> None:
         """CLI pre-expansion should not discard DVC cap metadata before core sees it."""
         from modelaudit.cli import _resolve_scan_paths
 
-        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 101, "model")
+        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 3, "model")
 
         dvc_file = tmp_path / "cli_over_limit.dvc"
         dvc_file.write_text("\n".join(dvc_lines) + "\n")
@@ -2313,26 +2220,6 @@ class TestDvcSecurity:
 
         assert path_state.dvc_covered_paths == {str(first_shard)}
 
-    def test_cli_orders_capped_pointer_after_sibling_paths(self, tmp_path: Path) -> None:
-        """Concrete sibling inputs should run before a capped pointer verifies their coverage."""
-        from modelaudit.cli import _resolve_scan_paths
-
-        targets = []
-        dvc_lines = ["outs:"]
-        for index in range(101):
-            target = tmp_path / f"model_{index:03}.pkl"
-            with target.open("wb") as f:
-                pickle.dump({"index": index}, f)
-            targets.append(target)
-            dvc_lines.append(f"- path: {target.name}")
-
-        dvc_file = tmp_path / "cli_sibling_coverage.dvc"
-        dvc_file.write_text("\n".join(dvc_lines) + "\n")
-
-        resolved_paths = _resolve_scan_paths(tuple(str(path) for path in [dvc_file, *targets]), 0.0)
-
-        assert resolved_paths == [*(str(path) for path in targets), str(dvc_file)]
-
     def test_cli_orders_uppercase_capped_pointer_after_sibling(self, tmp_path: Path) -> None:
         """DVC pointer ordering should use the same case-insensitive suffix rule as core."""
         from modelaudit.cli import _resolve_scan_paths
@@ -2347,22 +2234,6 @@ class TestDvcSecurity:
         resolved_paths = _resolve_scan_paths((str(dvc_file), str(late_target)), 0.0)
 
         assert resolved_paths == [str(late_target), str(dvc_file)]
-
-    def test_cli_preserves_capped_pointer_with_non_model_sibling(self, tmp_path: Path) -> None:
-        """Coverage decisions occur after runtime filtering rather than during path expansion."""
-        from modelaudit.cli import _resolve_scan_paths
-
-        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 100, "model")
-        skipped_target = tmp_path / "payload.py"
-        skipped_target.write_text("print('filtered')\n")
-        dvc_lines.append(f"- path: {skipped_target.name}")
-
-        dvc_file = tmp_path / "cli_filtered_sibling.dvc"
-        dvc_file.write_text("\n".join(dvc_lines) + "\n")
-
-        resolved_paths = _resolve_scan_paths((str(dvc_file), str(skipped_target)), 0.0)
-
-        assert resolved_paths == [str(skipped_target), str(dvc_file)]
 
     def test_cli_preserves_capped_pointer_for_runtime_coverage(self, tmp_path: Path) -> None:
         """Runtime filtering determines whether a sibling actually covers an omitted output."""
@@ -2566,6 +2437,7 @@ class TestDvcSecurity:
 
         assert resolved_paths == [str(late_target), str(dvc_file)]
 
+    @pytest.mark.usefixtures("two_output_limit")
     def test_over_limit_dvc_recurses_into_resolved_directory_output(self, tmp_path: Path) -> None:
         """Preserving an over-limit pointer must still recurse into directories in the scanned window."""
         model_dir = tmp_path / "model_dir"
@@ -2573,12 +2445,8 @@ class TestDvcSecurity:
         nested_malicious = model_dir / "nested_malicious.pkl"
         _write_dvc_pickle(nested_malicious, lambda: SystemCommandPayload("echo c085", lambda: os.system))
 
-        dvc_lines = ["outs:", f"- path: {model_dir.name}"]
-        for index in range(99):
-            target = tmp_path / f"benign_{index:03}.pkl"
-            with target.open("wb") as f:
-                pickle.dump({"index": index}, f)
-            dvc_lines.append(f"- path: {target.name}")
+        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 1, "benign")
+        dvc_lines.insert(1, f"- path: {model_dir.name}")
         late_target = tmp_path / "late.pkl"
         _write_dvc_pickle(late_target, lambda: {"late": True})
         dvc_lines.append(f"- path: {late_target.name}")
@@ -2588,7 +2456,7 @@ class TestDvcSecurity:
 
         result = scan_model_directory_or_file(str(dvc_file), cache_enabled=False)
 
-        assert result.files_scanned == 100
+        assert result.files_scanned == 2
         assert result.success is False
         assert result.has_errors is False
         assert determine_exit_code(result) == 1
@@ -2598,6 +2466,7 @@ class TestDvcSecurity:
         )
         assert any(issue.type == "dvc_output_limit_exceeded" for issue in result.issues)
 
+    @pytest.mark.usefixtures("two_output_limit")
     def test_over_limit_dvc_directory_output_covers_complete_tail_after_sibling_gap(
         self,
         tmp_path: Path,
@@ -2615,18 +2484,15 @@ class TestDvcSecurity:
         incomplete.write_bytes(pickle.dumps({"incomplete": True}))
         _patch_metadata_only_incomplete_scan(monkeypatch, incomplete.name)
 
-        dvc_lines = ["outs:", f"- path: {model_dir.name}"]
-        for index in range(99):
-            target = tmp_path / f"benign_{index:03}.pkl"
-            target.write_bytes(pickle.dumps({"index": index}))
-            dvc_lines.append(f"- path: {target.name}")
+        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 1, "benign")
+        dvc_lines.insert(1, f"- path: {model_dir.name}")
         dvc_lines.append(f"- path: {model_dir.name}/{covered_subdir.name}")
         dvc_file = tmp_path / "covered_subdir_tail.dvc"
         dvc_file.write_text("\n".join(dvc_lines) + "\n")
 
         result = scan_model_directory_or_file(str(dvc_file), cache_enabled=False)
 
-        assert result.files_scanned == 102
+        assert result.files_scanned == 4
         assert result.success is False
         assert determine_exit_code(result) == 1
         assert any(
@@ -3223,21 +3089,15 @@ class TestDvcSecurity:
 class TestDvcCliIntegration:
     """Test DVC integration through CLI."""
 
+    @pytest.mark.usefixtures("two_output_limit")
     def test_cli_sibling_coverage_avoids_false_inconclusive_exit(self, tmp_path: Path) -> None:
         """A fully covered expanded argument list should complete without a DVC cap error."""
         from click.testing import CliRunner
 
         from modelaudit.cli import cli
 
-        targets = []
-        dvc_lines = ["outs:"]
-        for index in range(101):
-            target = tmp_path / f"model_{index:03}.pkl"
-            with target.open("wb") as f:
-                pickle.dump({"index": index}, f)
-            targets.append(target)
-            dvc_lines.append(f"- path: {target.name}")
-
+        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 3, "model")
+        targets = sorted(tmp_path.glob("*.pkl"))
         dvc_file = tmp_path / "cli_covered.dvc"
         dvc_file.write_text("\n".join(dvc_lines) + "\n")
 
@@ -3249,7 +3109,7 @@ class TestDvcCliIntegration:
 
         assert result.exit_code == 0, result.output
         output_data = json.loads(result.output)
-        assert output_data["files_scanned"] == 101
+        assert output_data["files_scanned"] == 3
         assert not any(issue.get("type") == "dvc_output_limit_exceeded" for issue in output_data["issues"])
 
     def test_cli_directory_sibling_scans_malicious_omitted_output(self, tmp_path: Path) -> None:
@@ -3779,6 +3639,7 @@ class TestDvcCliIntegration:
         assert output_data.get("content_hash") is None
         assert not any(issue.get("type") == DVC_OUTPUT_LIMIT_EXCEEDED_REASON for issue in output_data["issues"])
 
+    @pytest.mark.usefixtures("two_output_limit")
     def test_cli_capped_pointer_uses_explicit_files_for_omitted_directory_coverage(self, tmp_path: Path) -> None:
         """Complete explicit file scans should cover a later omitted DVC directory target."""
         from click.testing import CliRunner
@@ -3791,11 +3652,7 @@ class TestDvcCliIntegration:
         second = models_dir / "second.pkl"
         first.write_bytes(pickle.dumps({"first": True}))
         second.write_bytes(pickle.dumps({"second": True}))
-        dvc_lines = ["outs:"]
-        for index in range(100):
-            filler = tmp_path / f"benign_{index:03}.pkl"
-            filler.write_bytes(pickle.dumps({"index": index}))
-            dvc_lines.append(f"- path: {filler.name}")
+        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 2, "benign")
         dvc_lines.append("- path: models")
         dvc_file = tmp_path / "capped_directory.dvc"
         dvc_file.write_text("\n".join(dvc_lines) + "\n")
@@ -3809,6 +3666,7 @@ class TestDvcCliIntegration:
         output_data = json.loads(result.output)
         assert not any(issue.get("type") == DVC_OUTPUT_LIMIT_EXCEEDED_REASON for issue in output_data["issues"])
 
+    @pytest.mark.usefixtures("two_output_limit")
     def test_cli_capped_pointer_reports_malicious_explicit_file_in_omitted_directory(self, tmp_path: Path) -> None:
         """Explicit-file directory coverage must not hide malicious scanned descendants."""
         from click.testing import CliRunner
@@ -3819,11 +3677,7 @@ class TestDvcCliIntegration:
         models_dir.mkdir()
         malicious = models_dir / "malicious.pkl"
         malicious.write_bytes(pickle.dumps(SystemCommandPayload("echo c085", lambda: os.system)))
-        dvc_lines = ["outs:"]
-        for index in range(100):
-            filler = tmp_path / f"benign_{index:03}.pkl"
-            filler.write_bytes(pickle.dumps({"index": index}))
-            dvc_lines.append(f"- path: {filler.name}")
+        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 2, "benign")
         dvc_lines.append("- path: models")
         dvc_file = tmp_path / "capped_malicious_directory.dvc"
         dvc_file.write_text("\n".join(dvc_lines) + "\n")
@@ -3841,6 +3695,7 @@ class TestDvcCliIntegration:
         )
         assert not any(issue.get("type") == DVC_OUTPUT_LIMIT_EXCEEDED_REASON for issue in output_data["issues"])
 
+    @pytest.mark.usefixtures("two_output_limit")
     def test_cli_capped_pointer_rejects_partially_scanned_omitted_directory(self, tmp_path: Path) -> None:
         """One scanned child file must not blanket-cover a later omitted directory target."""
         from click.testing import CliRunner
@@ -3853,11 +3708,7 @@ class TestDvcCliIntegration:
         hidden = models_dir / "hidden.pkl"
         scanned.write_bytes(pickle.dumps({"scanned": True}))
         hidden.write_bytes(pickle.dumps({"hidden": True}))
-        dvc_lines = ["outs:"]
-        for index in range(100):
-            filler = tmp_path / f"benign_{index:03}.pkl"
-            filler.write_bytes(pickle.dumps({"index": index}))
-            dvc_lines.append(f"- path: {filler.name}")
+        dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 2, "benign")
         dvc_lines.append("- path: models")
         dvc_file = tmp_path / "capped_partial_directory.dvc"
         dvc_file.write_text("\n".join(dvc_lines) + "\n")
