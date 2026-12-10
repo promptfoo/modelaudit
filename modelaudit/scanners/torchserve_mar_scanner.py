@@ -2965,10 +2965,7 @@ class TorchServeMarScanner(BaseScanner):
                         self._restore_state(initial_state)
                         self._record_name_assignment(name, possible_value)
                         possible_states.append(self._snapshot_state())
-                    merged_state = possible_states[0]
-                    for possible_state in possible_states[1:]:
-                        merged_state = self._merge_states(merged_state, possible_state)
-                    self._restore_state(merged_state)
+                    self._restore_state(self._merge_state_list(possible_states))
                     return
 
                 module_names = scanner._dynamic_import_module_names(
@@ -3144,33 +3141,31 @@ class TorchServeMarScanner(BaseScanner):
                         self._invalidate_target(target)
                         return
                     resolved_values = [child_value for child_value in values if child_value is not None]
-                    starred_indexes = [
-                        index for index, child_target in enumerate(target.elts) if isinstance(child_target, ast.Starred)
-                    ]
-                    if not starred_indexes and len(target.elts) == len(resolved_values):
-                        for child_target, child_value in zip(target.elts, resolved_values, strict=True):
-                            self._record_target_assignment(child_target, child_value)
-                        return
-                    if len(starred_indexes) != 1 or len(resolved_values) < len(target.elts) - 1:
+                    indexes = self._unpack_indexes(target.elts, len(resolved_values))
+                    if indexes is None:
                         self._invalidate_target(target)
                         return
+                    leading, star, trailing = indexes
+                    for i in leading:
+                        self._record_target_assignment(target.elts[i], resolved_values[i])
+                    if star is not None:
+                        self._invalidate_target(target.elts[star])
+                    for i in trailing:
+                        self._record_target_assignment(target.elts[i], resolved_values[i])
 
-                    starred_index = starred_indexes[0]
-                    trailing_count = len(target.elts) - starred_index - 1
-                    for child_target, child_value in zip(
-                        target.elts[:starred_index],
-                        resolved_values[:starred_index],
-                        strict=True,
-                    ):
-                        self._record_target_assignment(child_target, child_value)
-                    self._invalidate_target(target.elts[starred_index])
-                    if trailing_count:
-                        for child_target, child_value in zip(
-                            target.elts[-trailing_count:],
-                            resolved_values[-trailing_count:],
-                            strict=True,
-                        ):
-                            self._record_target_assignment(child_target, child_value)
+            @staticmethod
+            def _unpack_indexes(
+                targets: list[ast.expr] | list[ast.pattern], value_count: int
+            ) -> tuple[range, int | None, range] | None:
+                """Align a sequence assignment or match from each end around an optional star."""
+                stars = [i for i, target in enumerate(targets) if isinstance(target, ast.Starred | ast.MatchStar)]
+                if not stars and value_count == len(targets):
+                    return range(value_count), None, range(0)
+                if len(stars) != 1 or value_count < len(targets) - 1:
+                    return None
+                star = stars[0]
+                # Negative indexes align the suffix even when the star consumes zero or many values.
+                return range(star), star, range(star + 1 - len(targets), 0)
 
             def _invalidate_target(self, target: ast.AST) -> None:
                 namespace_binding = self._namespace_subscript_binding(target)
@@ -3307,10 +3302,7 @@ class TorchServeMarScanner(BaseScanner):
                         self._record_target_assignment(target, element)
                     possible_states.append(self._snapshot_state())
 
-                merged_state = possible_states[0]
-                for possible_state in possible_states[1:]:
-                    merged_state = self._merge_states(merged_state, possible_state)
-                self._restore_state(merged_state)
+                self._restore_state(self._merge_state_list(possible_states))
                 return True
 
             def _record_pattern_assignment(self, pattern: ast.pattern, value: ast.AST) -> None:
@@ -3323,46 +3315,19 @@ class TorchServeMarScanner(BaseScanner):
                     if pattern.name is not None:
                         self._invalidate_name(pattern.name)
                 elif isinstance(pattern, ast.MatchSequence):
-                    starred_indexes = [
-                        index
-                        for index, child_pattern in enumerate(pattern.patterns)
-                        if isinstance(child_pattern, ast.MatchStar)
-                    ]
-                    if (
-                        isinstance(value, ast.List | ast.Tuple)
-                        and not starred_indexes
-                        and len(pattern.patterns) == len(value.elts)
-                    ):
-                        for child_pattern, child_value in zip(
-                            pattern.patterns,
-                            value.elts,
-                            strict=True,
-                        ):
-                            self._record_pattern_assignment(child_pattern, child_value)
-                    elif (
-                        isinstance(value, ast.List | ast.Tuple)
-                        and len(starred_indexes) == 1
-                        and len(value.elts) >= len(pattern.patterns) - 1
-                    ):
-                        starred_index = starred_indexes[0]
-                        trailing_count = len(pattern.patterns) - starred_index - 1
-                        for child_pattern, child_value in zip(
-                            pattern.patterns[:starred_index],
-                            value.elts[:starred_index],
-                            strict=True,
-                        ):
-                            self._record_pattern_assignment(child_pattern, child_value)
-                        self._invalidate_pattern(pattern.patterns[starred_index])
-                        if trailing_count:
-                            for child_pattern, child_value in zip(
-                                pattern.patterns[-trailing_count:],
-                                value.elts[-trailing_count:],
-                                strict=True,
-                            ):
-                                self._record_pattern_assignment(child_pattern, child_value)
-                    else:
-                        for child_pattern in pattern.patterns:
-                            self._invalidate_pattern(child_pattern)
+                    if isinstance(value, ast.List | ast.Tuple):
+                        indexes = self._unpack_indexes(pattern.patterns, len(value.elts))
+                        if indexes is not None:
+                            leading, star, trailing = indexes
+                            for i in leading:
+                                self._record_pattern_assignment(pattern.patterns[i], value.elts[i])
+                            if star is not None:
+                                self._invalidate_pattern(pattern.patterns[star])
+                            for i in trailing:
+                                self._record_pattern_assignment(pattern.patterns[i], value.elts[i])
+                            return
+                    for child_pattern in pattern.patterns:
+                        self._invalidate_pattern(child_pattern)
                 elif isinstance(pattern, ast.MatchMapping):
                     matched_keys: set[object] = set()
                     if (
@@ -3370,15 +3335,7 @@ class TorchServeMarScanner(BaseScanner):
                         and len(pattern.keys) == len(pattern.patterns)
                         and all(key is not None for key in value.keys)
                     ):
-                        value_by_key: dict[object, ast.expr] = {}
-                        for key, child_value in zip(value.keys, value.values, strict=True):
-                            assert key is not None
-                            key_is_known, literal_key = self._literal_mapping_key(key)
-                            if key_is_known:
-                                value_by_key[literal_key] = child_value
-                        for key, child_pattern in zip(pattern.keys, pattern.patterns, strict=True):
-                            key_is_known, literal_key = self._literal_mapping_key(key)
-                            matched_value = value_by_key.get(literal_key) if key_is_known else None
+                        for literal_key, child_pattern, matched_value in self._mapping_entries(pattern, value):
                             if matched_value is None:
                                 self._invalidate_pattern(child_pattern)
                             else:
@@ -3406,10 +3363,7 @@ class TorchServeMarScanner(BaseScanner):
                         self._restore_state(initial_state)
                         self._record_pattern_assignment(child_pattern, value)
                         possible_states.append(self._snapshot_state())
-                    merged_state = possible_states[0]
-                    for possible_state in possible_states[1:]:
-                        merged_state = self._merge_states(merged_state, possible_state)
-                    self._restore_state(merged_state)
+                    self._restore_state(self._merge_state_list(possible_states))
 
             @staticmethod
             def _literal_mapping_key(node: ast.AST) -> tuple[bool, object]:
@@ -3420,191 +3374,66 @@ class TorchServeMarScanner(BaseScanner):
                     return False, None
                 return True, value
 
-            @staticmethod
-            def _pattern_definitely_does_not_match(pattern: ast.pattern, value: ast.AST) -> bool:
+            def _mapping_entries(
+                self, pattern: ast.MatchMapping, value: ast.Dict
+            ) -> Iterator[tuple[object, ast.pattern, ast.expr | None]]:
+                value_by_key: dict[object, ast.expr] = {}
+                for key, child_value in zip(value.keys, value.values, strict=True):
+                    assert key is not None
+                    known, literal_key = self._literal_mapping_key(key)
+                    if known:
+                        value_by_key[literal_key] = child_value
+                for key, child_pattern in zip(pattern.keys, pattern.patterns, strict=True):
+                    known, literal_key = self._literal_mapping_key(key)
+                    yield literal_key, child_pattern, value_by_key.get(literal_key) if known else None
+
+            def _pattern_is_definite(self, pattern: ast.pattern, value: ast.AST, *, matches: bool) -> bool:
+                """Check for a definite match or mismatch."""
                 if isinstance(pattern, ast.MatchValue):
                     if isinstance(pattern.value, ast.Constant) and isinstance(value, ast.Constant):
-                        return pattern.value.value != value.value
+                        return (pattern.value.value == value.value) == matches
                     return False
                 if isinstance(pattern, ast.MatchSingleton):
-                    return not isinstance(value, ast.Constant) or pattern.value is not value.value
+                    return (isinstance(value, ast.Constant) and pattern.value is value.value) == matches
                 if isinstance(pattern, ast.MatchAs):
-                    return (
-                        pattern.pattern is not None
-                        and DynamicImportExecutionVisitor._pattern_definitely_does_not_match(
-                            pattern.pattern,
-                            value,
-                        )
-                    )
-                if isinstance(pattern, ast.MatchOr):
-                    return all(
-                        DynamicImportExecutionVisitor._pattern_definitely_does_not_match(
-                            child_pattern,
-                            value,
-                        )
-                        for child_pattern in pattern.patterns
-                    )
-                if isinstance(pattern, ast.MatchSequence) and isinstance(value, ast.List | ast.Tuple):
-                    starred_indexes = [
-                        index
-                        for index, child_pattern in enumerate(pattern.patterns)
-                        if isinstance(child_pattern, ast.MatchStar)
-                    ]
-                    if not starred_indexes:
-                        if len(pattern.patterns) != len(value.elts):
-                            return True
-                        return any(
-                            DynamicImportExecutionVisitor._pattern_definitely_does_not_match(
-                                child_pattern,
-                                child_value,
-                            )
-                            for child_pattern, child_value in zip(
-                                pattern.patterns,
-                                value.elts,
-                                strict=True,
-                            )
-                        )
-                    if len(starred_indexes) != 1 or len(value.elts) < len(pattern.patterns) - 1:
-                        return True
-                    starred_index = starred_indexes[0]
-                    trailing_count = len(pattern.patterns) - starred_index - 1
-                    leading_mismatch = any(
-                        DynamicImportExecutionVisitor._pattern_definitely_does_not_match(
-                            child_pattern,
-                            child_value,
-                        )
-                        for child_pattern, child_value in zip(
-                            pattern.patterns[:starred_index],
-                            value.elts[:starred_index],
-                            strict=True,
-                        )
-                    )
-                    trailing_mismatch = trailing_count > 0 and any(
-                        DynamicImportExecutionVisitor._pattern_definitely_does_not_match(
-                            child_pattern,
-                            child_value,
-                        )
-                        for child_pattern, child_value in zip(
-                            pattern.patterns[-trailing_count:],
-                            value.elts[-trailing_count:],
-                            strict=True,
-                        )
-                    )
-                    return leading_mismatch or trailing_mismatch
-                if (
-                    isinstance(pattern, ast.MatchMapping)
-                    and isinstance(value, ast.Dict)
-                    and all(key is not None for key in value.keys)
-                ):
-                    value_by_key: dict[object, ast.expr] = {}
-                    for key, child_value in zip(value.keys, value.values, strict=True):
-                        assert key is not None
-                        key_is_known, literal_key = DynamicImportExecutionVisitor._literal_mapping_key(key)
-                        if key_is_known:
-                            value_by_key[literal_key] = child_value
-                    for key, child_pattern in zip(pattern.keys, pattern.patterns, strict=True):
-                        key_is_known, literal_key = DynamicImportExecutionVisitor._literal_mapping_key(key)
-                        matched_value = value_by_key.get(literal_key) if key_is_known else None
-                        if matched_value is None or (
-                            DynamicImportExecutionVisitor._pattern_definitely_does_not_match(
-                                child_pattern,
-                                matched_value,
-                            )
-                        ):
-                            return True
-                    return False
-                return False
-
-            @staticmethod
-            def _pattern_definitely_matches(pattern: ast.pattern, value: ast.AST) -> bool:
-                if isinstance(pattern, ast.MatchValue):
-                    return (
-                        isinstance(pattern.value, ast.Constant)
-                        and isinstance(value, ast.Constant)
-                        and pattern.value.value == value.value
-                    )
-                if isinstance(pattern, ast.MatchSingleton):
-                    return isinstance(value, ast.Constant) and pattern.value is value.value
-                if isinstance(pattern, ast.MatchAs):
-                    return pattern.pattern is None or DynamicImportExecutionVisitor._pattern_definitely_matches(
-                        pattern.pattern,
-                        value,
-                    )
+                    if pattern.pattern is None:
+                        return matches
+                    return self._pattern_is_definite(pattern.pattern, value, matches=matches)
                 if isinstance(pattern, ast.MatchStar):
-                    return True
+                    return matches
                 if isinstance(pattern, ast.MatchOr):
-                    return any(
-                        DynamicImportExecutionVisitor._pattern_definitely_matches(
-                            child_pattern,
-                            value,
-                        )
-                        for child_pattern in pattern.patterns
+                    alternatives = any if matches else all
+                    return alternatives(
+                        self._pattern_is_definite(child, value, matches=matches) for child in pattern.patterns
                     )
                 if isinstance(pattern, ast.MatchSequence) and isinstance(value, ast.List | ast.Tuple):
-                    starred_indexes = [
-                        index
-                        for index, child_pattern in enumerate(pattern.patterns)
-                        if isinstance(child_pattern, ast.MatchStar)
-                    ]
-                    if not starred_indexes:
-                        return len(pattern.patterns) == len(value.elts) and all(
-                            DynamicImportExecutionVisitor._pattern_definitely_matches(
-                                child_pattern,
-                                child_value,
-                            )
-                            for child_pattern, child_value in zip(
-                                pattern.patterns,
-                                value.elts,
-                                strict=True,
-                            )
-                        )
-                    if len(starred_indexes) != 1 or len(value.elts) < len(pattern.patterns) - 1:
-                        return False
-                    starred_index = starred_indexes[0]
-                    trailing_count = len(pattern.patterns) - starred_index - 1
-                    leading_matches = all(
-                        DynamicImportExecutionVisitor._pattern_definitely_matches(
-                            child_pattern,
-                            child_value,
-                        )
-                        for child_pattern, child_value in zip(
-                            pattern.patterns[:starred_index],
-                            value.elts[:starred_index],
-                            strict=True,
-                        )
+                    indexes = self._unpack_indexes(pattern.patterns, len(value.elts))
+                    if indexes is None:
+                        return not matches
+                    leading, _, trailing = indexes
+                    # All elements must match, but one mismatch suffices. Check both sides of the star.
+                    elements = all if matches else any
+                    prefix = elements(
+                        self._pattern_is_definite(pattern.patterns[i], value.elts[i], matches=matches) for i in leading
                     )
-                    trailing_matches = trailing_count == 0 or all(
-                        DynamicImportExecutionVisitor._pattern_definitely_matches(
-                            child_pattern,
-                            child_value,
-                        )
-                        for child_pattern, child_value in zip(
-                            pattern.patterns[-trailing_count:],
-                            value.elts[-trailing_count:],
-                            strict=True,
-                        )
+                    suffix = elements(
+                        self._pattern_is_definite(pattern.patterns[i], value.elts[i], matches=matches) for i in trailing
                     )
-                    return leading_matches and trailing_matches
+                    return elements((prefix, suffix))
                 if (
                     isinstance(pattern, ast.MatchMapping)
                     and isinstance(value, ast.Dict)
                     and all(key is not None for key in value.keys)
                 ):
-                    value_by_key: dict[object, ast.expr] = {}
-                    for key, child_value in zip(value.keys, value.values, strict=True):
-                        assert key is not None
-                        key_is_known, literal_key = DynamicImportExecutionVisitor._literal_mapping_key(key)
-                        if key_is_known:
-                            value_by_key[literal_key] = child_value
-                    return all(
-                        (key_data := DynamicImportExecutionVisitor._literal_mapping_key(key))[0]
-                        and (matched_value := value_by_key.get(key_data[1])) is not None
-                        and DynamicImportExecutionVisitor._pattern_definitely_matches(
-                            child_pattern,
-                            matched_value,
-                        )
-                        for key, child_pattern in zip(pattern.keys, pattern.patterns, strict=True)
-                    )
+                    for _, child, matched_value in self._mapping_entries(pattern, value):
+                        if matched_value is None:
+                            return not matches
+                        definite = self._pattern_is_definite(child, matched_value, matches=matches)
+                        if matches and not definite:
+                            return False
+                        if not matches and definite:
+                            return True
+                    return matches
                 return False
 
             def _invalidate_pattern(self, pattern: ast.pattern) -> None:
@@ -4368,10 +4197,7 @@ class TorchServeMarScanner(BaseScanner):
                     if truthiness is None:
                         possible_exit_states.append(value_state)
 
-                merged_state = possible_exit_states[0]
-                for possible_state in possible_exit_states[1:]:
-                    merged_state = self._merge_states(merged_state, possible_state)
-                self._restore_state(merged_state)
+                self._restore_state(self._merge_state_list(possible_exit_states))
 
             def visit_IfExp(self, node: ast.IfExp) -> None:
                 self.visit(node.test)
@@ -4969,10 +4795,7 @@ class TorchServeMarScanner(BaseScanner):
                 if not continuing_states:
                     self._restore_state(initial_state)
                     return
-                merged_state = continuing_states[0]
-                for continuing_state in continuing_states[1:]:
-                    merged_state = self._merge_states(merged_state, continuing_state)
-                self._restore_state(merged_state)
+                self._restore_state(self._merge_state_list(continuing_states))
 
             def visit_While(self, node: ast.While) -> None:
                 self.visit(node.test)
@@ -5037,10 +4860,7 @@ class TorchServeMarScanner(BaseScanner):
                         possible_states.append(handler_state)
 
                 if possible_states:
-                    merged_state = possible_states[0]
-                    for possible_state in possible_states[1:]:
-                        merged_state = self._merge_states(merged_state, possible_state)
-                    self._restore_state(merged_state)
+                    self._restore_state(self._merge_state_list(possible_states))
                 else:
                     self._restore_state(body_state)
 
@@ -5081,12 +4901,9 @@ class TorchServeMarScanner(BaseScanner):
                         break
                     case_initial_state = remaining_state
                     self._restore_state(case_initial_state)
-                    if self._pattern_definitely_does_not_match(case.pattern, node.subject):
+                    if self._pattern_is_definite(case.pattern, node.subject, matches=False):
                         continue
-                    case_definitely_matches = self._pattern_definitely_matches(
-                        case.pattern,
-                        node.subject,
-                    )
+                    case_definitely_matches = self._pattern_is_definite(case.pattern, node.subject, matches=True)
                     self._record_pattern_assignment(case.pattern, node.subject)
                     guard_truthiness: bool | None = True
                     if case.guard is not None:
@@ -5108,18 +4925,13 @@ class TorchServeMarScanner(BaseScanner):
                     if not continuing_states:
                         remaining_state = None
                         break
-                    remaining_state = continuing_states[0]
-                    for continuing_state in continuing_states[1:]:
-                        remaining_state = self._merge_states(remaining_state, continuing_state)
+                    remaining_state = self._merge_state_list(continuing_states)
 
                 if remaining_state is not None:
                     possible_states.append(remaining_state)
                 if not possible_states:
                     return
-                merged_state = possible_states[0]
-                for possible_state in possible_states[1:]:
-                    merged_state = self._merge_states(merged_state, possible_state)
-                self._restore_state(merged_state)
+                self._restore_state(self._merge_state_list(possible_states))
 
             @staticmethod
             def _nullcontext_enter_result(call: ast.Call) -> ast.expr | None:

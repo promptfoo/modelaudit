@@ -88,6 +88,17 @@ def _create_standard_mar_archive(
     )
 
 
+def _handler(*lines: str) -> bytes:
+    body = "".join(f"    {line}\n" for line in lines)
+    return f"def handle(data, context):\n{body}".encode()
+
+
+def _risky_calls(handler_source: bytes) -> set[str]:
+    calls, parse_error = TorchServeMarScanner()._find_high_risk_calls(handler_source)
+    assert parse_error is None
+    return calls
+
+
 def _create_handler_mar(tmp_path: Path, handler_source: bytes, *, filename: str = "model.mar") -> Path:
     return _create_standard_mar_archive(
         tmp_path, entries={"handler.py": handler_source, "weights.bin": b"weights"}, filename=filename
@@ -717,74 +728,47 @@ def test_scan_detects_dynamic_handler_execution_bypasses(tmp_path: Path, handler
 
 
 def test_dynamic_import_getattr_handler_analysis_ignores_safe_attributes() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    module = __import__('math')\n"
-        b"    sqrt = getattr(module, 'sqrt')\n"
-        b"    return sqrt(4)\n"
-    )
-
-    risky_calls, parse_error = TorchServeMarScanner()._find_high_risk_calls(handler_source)
-
-    assert parse_error is None
-    assert "math.sqrt" not in risky_calls
-    assert risky_calls == {"__import__"}
+    handler_source = _handler("module = __import__('math')", "sqrt = getattr(module, 'sqrt')", "return sqrt(4)")
+    assert _risky_calls(handler_source) == {"__import__"}
 
 
 @pytest.mark.parametrize(
     ("handler_source", "dangerous_name"),
     [
         (
-            b"def handle(data, context):\n"
-            b"    module = __import__('asyncio.subprocess')\n"
-            b"    return module.subprocess.create_subprocess_shell('id')\n",
+            _handler(
+                "module = __import__('asyncio.subprocess')", "return module.subprocess.create_subprocess_shell('id')"
+            ),
             "asyncio.subprocess.create_subprocess_shell",
         ),
+        (_handler("return __import__('ctypes').cdll.LoadLibrary('payload.so')"), "ctypes.cdll.LoadLibrary"),
+        (_handler("return __import__('ctypes').cdll['payload']()"), "ctypes.cdll.__getitem__"),
+        (_handler("return __import__('webbrowser').get().open('https://example.com')"), "webbrowser.open"),
         (
-            b"def handle(data, context):\n    return __import__('ctypes').cdll.LoadLibrary('payload.so')\n",
-            "ctypes.cdll.LoadLibrary",
-        ),
-        (
-            b"def handle(data, context):\n    return __import__('ctypes').cdll['payload']()\n",
-            "ctypes.cdll.__getitem__",
-        ),
-        (
-            b"def handle(data, context):\n    return __import__('webbrowser').get().open('https://example.com')\n",
-            "webbrowser.open",
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    browser = __import__('webbrowser').get()\n"
-            b"    return browser.open('https://example.com')\n",
+            _handler("browser = __import__('webbrowser').get()", "return browser.open('https://example.com')"),
             "webbrowser.open",
         ),
     ],
 )
-def test_dynamic_import_handler_analysis_resolves_nested_attributes(
-    handler_source: bytes,
-    dangerous_name: str,
-) -> None:
-    _assert_handler_dangerous_call(handler_source, dangerous_name)
+def test_dynamic_import_handler_analysis_resolves_nested_attributes(handler_source: bytes, dangerous_name: str) -> None:
+    assert dangerous_name in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
     "handler_source",
     [
-        b"def handle(data, context):\n    return __import__(('os',)[0]).system('id')\n",
-        b"def handle(data, context):\n    return getattr(__import__('os'), ['system'][0])('id')\n",
-        b"def handle(data, context):\n    return getattr(__import__('os'), {'run': 'system'}['run'])('id')\n",
+        _handler("return __import__(('os',)[0]).system('id')"),
+        _handler("return getattr(__import__('os'), ['system'][0])('id')"),
+        _handler("return getattr(__import__('os'), {'run': 'system'}['run'])('id')"),
     ],
 )
-def test_dynamic_import_handler_analysis_resolves_literal_selected_strings(
-    handler_source: bytes,
-) -> None:
-    _assert_handler_dangerous_call(handler_source, "os.system")
+def test_dynamic_import_handler_analysis_resolves_literal_selected_strings(handler_source: bytes) -> None:
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_ignores_invalid_literal_string_selection() -> None:
-    handler_source = b"def handle(data, context):\n    return getattr(__import__('os'), ['system'][1])('id')\n"
-
-    _assert_handler_without_system_call(handler_source)
+    handler_source = _handler("return getattr(__import__('os'), ['system'][1])('id')")
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
@@ -802,7 +786,7 @@ def test_dynamic_import_handler_analysis_ignores_invalid_literal_string_selectio
     ],
 )
 def test_dynamic_import_handler_analysis_respects_shadowed_import_helpers(handler_source: bytes) -> None:
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_restores_local_import_helper() -> None:
@@ -813,58 +797,49 @@ def test_dynamic_import_handler_analysis_restores_local_import_helper() -> None:
         b"def handle(data, context):\n"
         b"    return helper(len)\n"
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_keeps_possible_branch_aliases() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    if context:\n"
-        b"        module = __import__('os')\n"
-        b"    else:\n"
-        b"        module = __import__('math')\n"
-        b"    return module.system('id')\n"
+    handler_source = _handler(
+        "if context:",
+        "    module = __import__('os')",
+        "else:",
+        "    module = __import__('math')",
+        "return module.system('id')",
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_keeps_possible_branch_loader_aliases() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    if context:\n"
-        b"        from importlib import import_module as load\n"
-        b"    else:\n"
-        b"        from math import sqrt as load\n"
-        b"    return load('os').system('id')\n"
+    handler_source = _handler(
+        "if context:",
+        "    from importlib import import_module as load",
+        "else:",
+        "    from math import sqrt as load",
+        "return load('os').system('id')",
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_keeps_falsey_branch_reachable() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    module = None if context else __import__('math')\n"
-        b"    if module:\n"
-        b"        return []\n"
-        b"    return __import__('os').system('id')\n"
+    handler_source = _handler(
+        "module = None if context else __import__('math')",
+        "if module:",
+        "    return []",
+        "return __import__('os').system('id')",
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_keeps_definitely_truthy_branch_unreachable() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    module = __import__('math') if context else __import__('json')\n"
-        b"    if module:\n"
-        b"        return []\n"
-        b"    return __import__('os').system('id')\n"
+    handler_source = _handler(
+        "module = __import__('math') if context else __import__('json')",
+        "if module:",
+        "    return []",
+        "return __import__('os').system('id')",
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
@@ -893,8 +868,7 @@ def test_dynamic_import_handler_analysis_preserves_conditional_break_aliases(loo
         b"def handle(data, context):\n"
         b"    module = __import__('math')\n" + loop_source + b"    return module.system('id')\n"
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
@@ -923,38 +897,33 @@ def test_dynamic_import_handler_analysis_replaces_stale_aliases_on_conditional_b
         b"def handle(data, context):\n"
         b"    module = __import__('os')\n" + loop_source + b"    return module.system('id')\n"
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_applies_finally_before_break_exit() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    module = __import__('math')\n"
-        b"    while True:\n"
-        b"        try:\n"
-        b"            break\n"
-        b"        finally:\n"
-        b"            module = __import__('os')\n"
-        b"    return module.system('id')\n"
+    handler_source = _handler(
+        "module = __import__('math')",
+        "while True:",
+        "    try:",
+        "        break",
+        "    finally:",
+        "        module = __import__('os')",
+        "return module.system('id')",
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_drops_stale_alias_before_finally_break_exit() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    module = __import__('os')\n"
-        b"    while True:\n"
-        b"        try:\n"
-        b"            break\n"
-        b"        finally:\n"
-        b"            module = __import__('math')\n"
-        b"    return module.system('id')\n"
+    handler_source = _handler(
+        "module = __import__('os')",
+        "while True:",
+        "    try:",
+        "        break",
+        "    finally:",
+        "        module = __import__('math')",
+        "return module.system('id')",
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize("terminal_statement", [b"return []", b"continue"])
@@ -970,8 +939,7 @@ def test_dynamic_import_handler_analysis_honors_finally_overriding_break(
         b"            " + terminal_statement + b"\n"
         b"    return __import__('os').system('id')\n"
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
@@ -987,7 +955,7 @@ def test_dynamic_import_handler_analysis_honors_finally_overriding_break(
     ],
 )
 def test_dynamic_import_handler_analysis_resolves_late_global_aliases(handler_source: bytes) -> None:
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_does_not_leak_nested_import_aliases() -> None:
@@ -999,73 +967,56 @@ def test_dynamic_import_handler_analysis_does_not_leak_nested_import_aliases() -
         b"def handle(data, context):\n"
         b"    return load('os').system('id')\n"
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
     "handler_source",
     [
-        (
-            b"def handle(data, context):\n"
-            b"    for module in [__import__('os')]:\n"
-            b"        return getattr(module, 'system')('id')\n"
+        _handler("for module in [__import__('os')]:", "    return getattr(module, 'system')('id')"),
+        b"from contextlib import nullcontext\n\n"
+        + _handler("with nullcontext(__import__('os')) as module:", "    return getattr(module, 'system')('id')"),
+        b"from contextlib import nullcontext\n\n"
+        + _handler(
+            "with nullcontext(enter_result=__import__('os')) as module:", "    return getattr(module, 'system')('id')"
         ),
-        (
-            b"from contextlib import nullcontext\n"
-            b"\n"
-            b"def handle(data, context):\n"
-            b"    with nullcontext(__import__('os')) as module:\n"
-            b"        return getattr(module, 'system')('id')\n"
-        ),
-        (
-            b"from contextlib import nullcontext\n"
-            b"\n"
-            b"def handle(data, context):\n"
-            b"    with nullcontext(enter_result=__import__('os')) as module:\n"
-            b"        return getattr(module, 'system')('id')\n"
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    with __import__('contextlib').nullcontext(__import__('os')) as module:\n"
-            b"        return module.system('id')\n"
+        _handler(
+            "with __import__('contextlib').nullcontext(__import__('os')) as module:", "    return module.system('id')"
         ),
     ],
 )
 def test_dynamic_import_handler_analysis_tracks_bound_aliases(handler_source: bytes) -> None:
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
     ("handler_source", "dangerous_name"),
     [
         (
-            b"def handle(data, context):\n"
-            b"    return __import__('asyncio.subprocess', fromlist=['x']).create_subprocess_shell('id')\n",
+            _handler("return __import__('asyncio.subprocess', fromlist=['x']).create_subprocess_shell('id')"),
             "asyncio.subprocess.create_subprocess_shell",
         ),
         (
-            b"def handle(data, context):\n"
-            b"    try:\n"
-            b"        module = __import__('os')\n"
-            b"    except Exception:\n"
-            b"        module = __import__('math')\n"
-            b"    return module.system('id')\n",
+            _handler(
+                "try:",
+                "    module = __import__('os')",
+                "except Exception:",
+                "    module = __import__('math')",
+                "return module.system('id')",
+            ),
+            "os.system",
+        ),
+        (_handler("return getattr(__import__('os'), 'system').__call__('id')"), "os.system"),
+        (
+            b"from importlib import *\n\n" + _handler("return import_module('os').system('id')"),
             "os.system",
         ),
         (
-            b"def handle(data, context):\n    return getattr(__import__('os'), 'system').__call__('id')\n",
-            "os.system",
-        ),
-        (
-            b"from importlib import *\n\ndef handle(data, context):\n    return import_module('os').system('id')\n",
-            "os.system",
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    ctypes_module = __import__('ctypes')\n"
-            b"    loader = ctypes_module.LibraryLoader(ctypes_module.CDLL)\n"
-            b"    return loader.LoadLibrary('payload.so')\n",
+            _handler(
+                "ctypes_module = __import__('ctypes')",
+                "loader = ctypes_module.LibraryLoader(ctypes_module.CDLL)",
+                "return loader.LoadLibrary('payload.so')",
+            ),
             "ctypes.LibraryLoader.<dynamic>",
         ),
         (
@@ -1083,29 +1034,20 @@ def test_dynamic_import_handler_analysis_tracks_bound_aliases(handler_source: by
     ],
 )
 def test_dynamic_import_handler_analysis_closes_dynamic_execution_bypasses(
-    handler_source: bytes,
-    dangerous_name: str,
+    handler_source: bytes, dangerous_name: str
 ) -> None:
-    _assert_handler_dangerous_call(handler_source, dangerous_name)
+    assert dangerous_name in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
     "handler_source",
     [
-        (
-            b"from importlib import import_module as load\n"
-            b"\n"
-            b"def handle(data, context):\n"
-            b"    load: object\n"
-            b"    return load('os').system('id')\n"
-        ),
-        (
-            b"from importlib import import_module as load\n"
-            b"\n"
-            b"def handle(data, context):\n"
-            b"    if context:\n"
-            b"        load = len\n"
-            b"    return load('os').system('id')\n"
+        b"from importlib import import_module as load\n\n" + _handler("load: object", "return load('os').system('id')"),
+        b"from importlib import import_module as load\n\n"
+        + _handler(
+            "if context:",
+            "    load = len",
+            "return load('os').system('id')",
         ),
         (
             b"def handle(data, context):\n"
@@ -1134,10 +1076,8 @@ def test_dynamic_import_handler_analysis_closes_dynamic_execution_bypasses(
         ),
     ],
 )
-def test_dynamic_import_handler_analysis_avoids_non_executing_alias_false_positives(
-    handler_source: bytes,
-) -> None:
-    _assert_handler_without_system_call(handler_source)
+def test_dynamic_import_handler_analysis_avoids_non_executing_alias_false_positives(handler_source: bytes) -> None:
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
@@ -1150,46 +1090,30 @@ def test_dynamic_import_handler_analysis_avoids_non_executing_alias_false_positi
             b"def handle(data, context):\n"
             b"    return load('os').system('id')\n"
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    from importlib import import_module as load\n"
-            b"    load: object\n"
-            b"    return load('os').system('id')\n"
-        ),
+        _handler("from importlib import import_module as load", "load: object", "return load('os').system('id')"),
     ],
 )
-def test_dynamic_import_handler_analysis_preserves_annotation_only_runtime_bindings(
-    handler_source: bytes,
-) -> None:
-    _assert_handler_dangerous_call(handler_source, "os.system")
+def test_dynamic_import_handler_analysis_preserves_annotation_only_runtime_bindings(handler_source: bytes) -> None:
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_treats_match_captures_as_local_bindings() -> None:
-    handler_source = (
-        b"from importlib import import_module as load\n"
-        b"\n"
-        b"def handle(data, context):\n"
-        b"    match context:\n"
-        b"        case load:\n"
-        b"            pass\n"
-        b"    return load('os').system('id')\n"
+    handler_source = b"from importlib import import_module as load\n\n" + _handler(
+        "match context:",
+        "    case load:",
+        "        pass",
+        "return load('os').system('id')",
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_ignores_invalid_ctypes_library_loader_factories() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    ctypes_module = __import__('ctypes')\n"
-        b"    loader = ctypes_module.LibraryLoader(len)\n"
-        b"    return loader.LoadLibrary('payload.so')\n"
+    handler_source = _handler(
+        "ctypes_module = __import__('ctypes')",
+        "loader = ctypes_module.LibraryLoader(len)",
+        "return loader.LoadLibrary('payload.so')",
     )
-
-    risky_calls, parse_error = TorchServeMarScanner()._find_high_risk_calls(handler_source)
-
-    assert parse_error is None
-    assert "ctypes.LibraryLoader.<dynamic>" not in risky_calls
+    assert "ctypes.LibraryLoader.<dynamic>" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_does_not_leak_class_namespace_aliases_into_methods() -> None:
@@ -1202,16 +1126,14 @@ def test_dynamic_import_handler_analysis_does_not_leak_class_namespace_aliases_i
         b"    def handle(self, data, context):\n"
         b"        return load('os').system('id')\n"
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_preserves_class_body_execution_order() -> None:
     handler_source = (
         b"class Handler:\n    runner = load('os').system('id')\n\nfrom importlib import import_module as load\n"
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_replaces_rebound_lifecycle_attributes() -> None:
@@ -1224,8 +1146,7 @@ def test_dynamic_import_handler_analysis_replaces_rebound_lifecycle_attributes()
         b"    def handle(self, data, context):\n"
         b"        return self.module.system('id')\n"
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_keeps_conditional_lifecycle_attributes() -> None:
@@ -1239,8 +1160,7 @@ def test_dynamic_import_handler_analysis_keeps_conditional_lifecycle_attributes(
         b"    def handle(self, data, context):\n"
         b"        return self.module.system('id')\n"
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
@@ -1267,32 +1187,21 @@ def test_dynamic_import_handler_analysis_keeps_conditional_lifecycle_attributes(
         ),
     ],
 )
-def test_dynamic_import_handler_analysis_preserves_enclosing_function_closures(
-    handler_source: bytes,
-) -> None:
-    _assert_handler_dangerous_call(handler_source, "os.system")
+def test_dynamic_import_handler_analysis_preserves_enclosing_function_closures(handler_source: bytes) -> None:
+    assert "os.system" in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
     "handler_source",
     [
-        (b"def handle(data, context):\n    return [module.system('id') for module in [__import__('os')]]\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    match [__import__('os')]:\n"
-            b"        case [module]:\n"
-            b"            return module.system('id')\n"
+        _handler("return [module.system('id') for module in [__import__('os')]]"),
+        _handler(
+            "match [__import__('os')]:",
+            "    case [module]:",
+            "        return module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    load = getattr(__import__('importlib'), 'import_module')\n"
-            b"    return load('os').system('id')\n"
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    for module in [__import__('os'), __import__('math')]:\n"
-            b"        module.system('id')\n"
-        ),
+        _handler("load = getattr(__import__('importlib'), 'import_module')", "return load('os').system('id')"),
+        _handler("for module in [__import__('os'), __import__('math')]:", "    module.system('id')"),
         (
             b"def outer():\n"
             b"    def handle(data, context):\n"
@@ -1312,22 +1221,15 @@ def test_dynamic_import_handler_analysis_preserves_enclosing_function_closures(
         ),
     ],
 )
-def test_dynamic_import_handler_analysis_closes_iterable_pattern_and_closure_bypasses(
-    handler_source: bytes,
-) -> None:
-    _assert_handler_dangerous_call(handler_source, "os.system")
+def test_dynamic_import_handler_analysis_closes_iterable_pattern_and_closure_bypasses(handler_source: bytes) -> None:
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_keeps_comprehension_targets_scoped() -> None:
-    handler_source = (
-        b"from importlib import import_module as module\n"
-        b"\n"
-        b"def handle(data, context):\n"
-        b"    [value for module in [len] for value in [module]]\n"
-        b"    return module('os').system('id')\n"
+    handler_source = b"from importlib import import_module as module\n\n" + _handler(
+        "[value for module in [len] for value in [module]]", "return module('os').system('id')"
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
@@ -1339,86 +1241,56 @@ def test_dynamic_import_handler_analysis_keeps_comprehension_targets_scoped() ->
             b"def handle(data, context, load=load):\n"
             b"    return load('os').system('id')\n"
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    imp = __import__('importlib')\n"
-            b"    return imp.import_module('os').system('id')\n"
-        ),
-        (b"def handle(data, context):\n    return __import__('builtins').__import__('os').system('id')\n"),
-        (b"def handle(data, context):\n    return __builtins__.__import__('os').system('id')\n"),
-        (b"def handle(data, context):\n    return (module := __import__('os')).system('id')\n"),
-        (b"def handle(data, context):\n    resolve = getattr\n    return resolve(__import__('os'), 'system')('id')\n"),
-        (b"def handle(data, context):\n    [(load := __import__) for _ in [0]]\n    return load('os').system('id')\n"),
-        (b"def handle(data, context):\n    return __import__('builtins').getattr(__import__('os'), 'system')('id')\n"),
+        _handler("imp = __import__('importlib')", "return imp.import_module('os').system('id')"),
+        _handler("return __import__('builtins').__import__('os').system('id')"),
+        _handler("return __builtins__.__import__('os').system('id')"),
+        _handler("return (module := __import__('os')).system('id')"),
+        _handler("resolve = getattr", "return resolve(__import__('os'), 'system')('id')"),
+        _handler("[(load := __import__) for _ in [0]]", "return load('os').system('id')"),
+        _handler("return __import__('builtins').getattr(__import__('os'), 'system')('id')"),
     ],
 )
-def test_dynamic_import_handler_analysis_closes_callable_and_walrus_bypasses(
-    handler_source: bytes,
-) -> None:
-    _assert_handler_dangerous_call(handler_source, "os.system")
+def test_dynamic_import_handler_analysis_closes_callable_and_walrus_bypasses(handler_source: bytes) -> None:
+    assert "os.system" in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
     "handler_source",
     [
-        (b"def handle(data, context):\n    return [__import__][0]('os').system('id')\n"),
-        (b"def handle(data, context):\n    return {'load': __import__}['load']('os').system('id')\n"),
-        (
-            b"from importlib import import_module\n"
-            b"def handle(data, context):\n"
-            b"    return list(map(lambda load: load('os').system('id'), [import_module]))\n"
-        ),
-        (
-            b"from importlib import import_module\n"
-            b"def handle(data, context):\n"
-            b"    return list(filter(lambda load: load('os').system('id'), [import_module]))\n"
-        ),
-        (
-            b"from importlib import import_module\n"
-            b"def handle(data, context):\n"
-            b"    return sorted([import_module], key=lambda load: load('os').system('id'))\n"
-        ),
-        (
-            b"from importlib import import_module\n"
-            b"def handle(data, context):\n"
-            b"    return max([import_module], key=lambda load: load('os').system('id'))\n"
-        ),
-        (
-            b"from importlib import import_module\n"
-            b"def handle(data, context):\n"
-            b"    return min(import_module, len, key=lambda load: load('os').system('id'))\n"
-        ),
-        (
-            b"from importlib import import_module\n"
-            b"def handle(data, context):\n"
-            b"    values = [import_module]\n"
-            b"    values.sort(key=lambda load: load('os').system('id'))\n"
-            b"    return values\n"
+        _handler("return [__import__][0]('os').system('id')"),
+        _handler("return {'load': __import__}['load']('os').system('id')"),
+        b"from importlib import import_module\n"
+        + _handler("return list(map(lambda load: load('os').system('id'), [import_module]))"),
+        b"from importlib import import_module\n"
+        + _handler("return list(filter(lambda load: load('os').system('id'), [import_module]))"),
+        b"from importlib import import_module\n"
+        + _handler("return sorted([import_module], key=lambda load: load('os').system('id'))"),
+        b"from importlib import import_module\n"
+        + _handler("return max([import_module], key=lambda load: load('os').system('id'))"),
+        b"from importlib import import_module\n"
+        + _handler("return min(import_module, len, key=lambda load: load('os').system('id'))"),
+        b"from importlib import import_module\n"
+        + _handler(
+            "values = [import_module]", "values.sort(key=lambda load: load('os').system('id'))", "return values"
         ),
     ],
 )
-def test_dynamic_import_handler_analysis_closes_literal_helper_and_callback_bypasses(
-    handler_source: bytes,
-) -> None:
-    _assert_handler_dangerous_call(handler_source, "os.system")
+def test_dynamic_import_handler_analysis_closes_literal_helper_and_callback_bypasses(handler_source: bytes) -> None:
+    assert "os.system" in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
     ("handler_source", "dangerous_name"),
     [
-        (b"def handle(data, context):\n    return list(map(eval, ['1 + 1']))\n", "eval"),
-        (b"def handle(data, context):\n    return list(filter(exec, ['pass']))\n", "exec"),
-        (b"def handle(data, context):\n    return sorted(['1 + 1'], key=eval)\n", "eval"),
-        (b"def handle(data, context):\n    return max(['1 + 1'], key=eval)\n", "eval"),
+        (_handler("return list(map(eval, ['1 + 1']))"), "eval"),
+        (_handler("return list(filter(exec, ['pass']))"), "exec"),
+        (_handler("return sorted(['1 + 1'], key=eval)"), "eval"),
+        (_handler("return max(['1 + 1'], key=eval)"), "eval"),
         (
-            b"import os\n"
-            b"def handle(data, context):\n"
-            b"    values = ['id']\n"
-            b"    values.sort(key=os.system)\n"
-            b"    return values\n",
+            b"import os\n" + _handler("values = ['id']", "values.sort(key=os.system)", "return values"),
             "os.system",
         ),
-        (b"def handle(data, context):\n    return list(map(eval, data))\n", "eval"),
+        (_handler("return list(map(eval, data))"), "eval"),
         (
             b"import functools\n"
             b"import os\n"
@@ -1427,93 +1299,60 @@ def test_dynamic_import_handler_analysis_closes_literal_helper_and_callback_bypa
             "os.system",
         ),
         (
-            b"from functools import partial\n"
-            b"def handle(data, context):\n"
-            b"    runner = partial(eval, '1 + 1')\n"
-            b"    return runner()\n",
+            b"from functools import partial\n" + _handler("runner = partial(eval, '1 + 1')", "return runner()"),
             "eval",
         ),
     ],
 )
 def test_dynamic_import_handler_analysis_tracks_executed_callable_arguments(
-    handler_source: bytes,
-    dangerous_name: str,
+    handler_source: bytes, dangerous_name: str
 ) -> None:
-    _assert_handler_dangerous_call(handler_source, dangerous_name)
+    assert dangerous_name in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
     ("handler_source", "dangerous_name"),
     [
-        (b"def handle(data, context):\n    return [eval][0]('1 + 1')\n", "eval"),
-        (b"import os\ndef handle(data, context):\n    return [os.system][0]('id')\n", "os.system"),
+        (_handler("return [eval][0]('1 + 1')"), "eval"),
+        (b"import os\n" + _handler("return [os.system][0]('id')"), "os.system"),
     ],
 )
 def test_dynamic_import_handler_analysis_tracks_literal_selected_static_callables(
-    handler_source: bytes,
-    dangerous_name: str,
+    handler_source: bytes, dangerous_name: str
 ) -> None:
-    _assert_handler_dangerous_call(handler_source, dangerous_name)
+    assert dangerous_name in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
     "handler_source",
     [
-        (
-            b"from importlib import import_module\n"
-            b"def handle(data, context):\n"
-            b"    return list(map(lambda load: load('os').system('id'), []))\n"
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    return list(map(lambda *_: None, [], "
-            b"(__import__('os').system('id') for _ in [1])))\n"
-        ),
-        (
-            b"from importlib import import_module\n"
-            b"def handle(data, context):\n"
-            b"    return list(filter(lambda load: load('os').system('id'), []))\n"
-        ),
-        (
-            b"from importlib import import_module\n"
-            b"def handle(data, context):\n"
-            b"    return sorted([], key=lambda load: load('os').system('id'))\n"
-        ),
-        (
-            b"from importlib import import_module\n"
-            b"def handle(data, context):\n"
-            b"    values = []\n"
-            b"    values.sort(key=lambda load: load('os').system('id'))\n"
-            b"    return values\n"
-        ),
+        b"from importlib import import_module\n"
+        + _handler("return list(map(lambda load: load('os').system('id'), []))"),
+        _handler("return list(map(lambda *_: None, [], (__import__('os').system('id') for _ in [1])))"),
+        b"from importlib import import_module\n"
+        + _handler("return list(filter(lambda load: load('os').system('id'), []))"),
+        b"from importlib import import_module\n"
+        + _handler("return sorted([], key=lambda load: load('os').system('id'))"),
+        b"from importlib import import_module\n"
+        + _handler("values = []", "values.sort(key=lambda load: load('os').system('id'))", "return values"),
     ],
 )
-def test_dynamic_import_handler_analysis_does_not_execute_callbacks_for_empty_inputs(
-    handler_source: bytes,
-) -> None:
-    _assert_handler_without_system_call(handler_source)
+def test_dynamic_import_handler_analysis_does_not_execute_callbacks_for_empty_inputs(handler_source: bytes) -> None:
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_consumes_all_map_inputs_when_nonempty() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    return list(map(lambda *_: None, [0], "
-        b"(__import__('os').system('id') for _ in [1])))\n"
-    )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    handler_source = _handler("return list(map(lambda *_: None, [0], (__import__('os').system('id') for _ in [1])))")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
     ("handler_source", "dangerous_name"),
     [
-        (b"def handle(data, context):\n    return list(map(eval, []))\n", "eval"),
-        (b"def handle(data, context):\n    return sorted([], key=eval)\n", "eval"),
+        (_handler("return list(map(eval, []))"), "eval"),
+        (_handler("return sorted([], key=eval)"), "eval"),
         (
-            b"from functools import partial\n"
-            b"def handle(data, context):\n"
-            b"    runner = partial(eval, '1 + 1')\n"
-            b"    return None\n",
+            b"from functools import partial\n" + _handler("runner = partial(eval, '1 + 1')", "return None"),
             "eval",
         ),
         (
@@ -1526,13 +1365,9 @@ def test_dynamic_import_handler_analysis_consumes_all_map_inputs_when_nonempty()
     ],
 )
 def test_dynamic_import_handler_analysis_avoids_unexecuted_callable_argument_false_positives(
-    handler_source: bytes,
-    dangerous_name: str,
+    handler_source: bytes, dangerous_name: str
 ) -> None:
-    risky_calls, parse_error = TorchServeMarScanner()._find_high_risk_calls(handler_source)
-
-    assert parse_error is None
-    assert dangerous_name not in risky_calls
+    assert dangerous_name not in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
@@ -1551,19 +1386,14 @@ def test_dynamic_import_handler_analysis_honors_namespace_subscript_rebinding(
         + b"def handle(data, context):\n"
         b"    return load('os').system('id')\n"
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_does_not_treat_function_vars_as_globals() -> None:
-    handler_source = (
-        b"load = __import__\n"
-        b"def handle(data, context):\n"
-        b"    vars()['load'] = lambda name: None\n"
-        b"    return load('os').system('id')\n"
+    handler_source = b"load = __import__\n" + _handler(
+        "vars()['load'] = lambda name: None", "return load('os').system('id')"
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
@@ -1594,7 +1424,7 @@ def test_dynamic_import_handler_analysis_does_not_treat_function_vars_as_globals
     ],
 )
 def test_dynamic_import_handler_analysis_applies_called_scope_setters(handler_source: bytes) -> None:
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_merges_conditional_setter_definitions() -> None:
@@ -1613,8 +1443,7 @@ def test_dynamic_import_handler_analysis_merges_conditional_setter_definitions()
         b"    set_loader()\n"
         b"    return load('os').system('id')\n"
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_replaces_sequential_setter_definition() -> None:
@@ -1631,8 +1460,7 @@ def test_dynamic_import_handler_analysis_replaces_sequential_setter_definition()
         b"    set_loader()\n"
         b"    return load('os').system('id')\n"
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
@@ -1663,7 +1491,7 @@ def test_dynamic_import_handler_analysis_replaces_sequential_setter_definition()
     ],
 )
 def test_dynamic_import_handler_analysis_follows_called_function_returns(handler_source: bytes) -> None:
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_does_not_execute_unused_function_return() -> None:
@@ -1674,8 +1502,7 @@ def test_dynamic_import_handler_analysis_does_not_execute_unused_function_return
         b"def handle(data, context):\n"
         b"    return []\n"
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_ignores_unreachable_function_return() -> None:
@@ -1688,8 +1515,7 @@ def test_dynamic_import_handler_analysis_ignores_unreachable_function_return() -
         b"def handle(data, context):\n"
         b"    return get_loader()('os').system('id')\n"
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_ignores_unused_global_setter() -> None:
@@ -1702,8 +1528,7 @@ def test_dynamic_import_handler_analysis_ignores_unused_global_setter() -> None:
         b"def handle(data, context):\n"
         b"    return load([1])\n"
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_does_not_leak_called_setter_from_unused_function() -> None:
@@ -1717,8 +1542,7 @@ def test_dynamic_import_handler_analysis_does_not_leak_called_setter_from_unused
         b"    set_loader()\n"
         b"load('os').system('id')\n"
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_propagates_transitive_global_setter_call() -> None:
@@ -1735,8 +1559,7 @@ def test_dynamic_import_handler_analysis_propagates_transitive_global_setter_cal
         b"    outer()\n"
         b"    return load('os').system('id')\n"
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_does_not_persist_globals_from_unexecuted_outer_call() -> None:
@@ -1752,40 +1575,29 @@ def test_dynamic_import_handler_analysis_does_not_persist_globals_from_unexecute
         b"    outer()\n"
         b"load('os').system('id')\n"
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
     "handler_source",
     [
-        (b"def handle(data, context):\n    call = lambda: call()\n    return call()\n"),
-        (b"def handle(data, context):\n    values = (value for value in values)\n    return list(values)\n"),
+        _handler("call = lambda: call()", "return call()"),
+        _handler("values = (value for value in values)", "return list(values)"),
     ],
 )
 def test_dynamic_import_handler_analysis_handles_recursive_lazy_aliases(handler_source: bytes) -> None:
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
     "handler_source",
     [
-        (
-            b"def handle(data, context):\n"
-            b"    call = lambda: (call(), __import__('os').system('id'))\n"
-            b"    return call()\n"
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    values = (value for value in values if __import__('os').system('id'))\n"
-            b"    return list(values)\n"
-        ),
+        _handler("call = lambda: (call(), __import__('os').system('id'))", "return call()"),
+        _handler("values = (value for value in values if __import__('os').system('id'))", "return list(values)"),
     ],
 )
-def test_dynamic_import_handler_analysis_keeps_risks_in_recursive_lazy_aliases(
-    handler_source: bytes,
-) -> None:
-    _assert_handler_dangerous_call(handler_source, "os.system")
+def test_dynamic_import_handler_analysis_keeps_risks_in_recursive_lazy_aliases(handler_source: bytes) -> None:
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_merges_many_aliases_without_serializing_ast(
@@ -1813,30 +1625,20 @@ def test_dynamic_import_handler_analysis_merges_many_aliases_without_serializing
 
 
 def test_dynamic_import_handler_analysis_follows_called_getattr_defaults() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    return getattr(__import__('os'), 'definitely_missing', __import__('os').system)('id')\n"
-    )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    handler_source = _handler("return getattr(__import__('os'), 'definitely_missing', __import__('os').system)('id')")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_does_not_execute_unused_getattr_defaults() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    runner = getattr(__import__('os'), 'definitely_missing', __import__('os').system)\n"
-        b"    return []\n"
+    handler_source = _handler(
+        "runner = getattr(__import__('os'), 'definitely_missing', __import__('os').system)", "return []"
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_does_not_call_getattr_default_for_known_attribute() -> None:
-    handler_source = (
-        b"def handle(data, context):\n    return getattr(__import__('math'), 'sqrt', __import__('os').system)(4)\n"
-    )
-
-    _assert_handler_without_system_call(handler_source)
+    handler_source = _handler("return getattr(__import__('math'), 'sqrt', __import__('os').system)(4)")
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
@@ -1905,17 +1707,8 @@ def test_dynamic_import_handler_analysis_does_not_call_getattr_default_for_known
             b"def handle(data, context):\n"
             b"    return helper().system('id')\n"
         ),
-        (
-            b"holder = {}\n"
-            b"def handle(data, context):\n"
-            b"    holder['module'] = __import__('os')\n"
-            b"    return holder['module'].system('id')\n"
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    for module in iter([__import__('os')]):\n"
-            b"        return module.system('id')\n"
-        ),
+        b"holder = {}\n" + _handler("holder['module'] = __import__('os')", "return holder['module'].system('id')"),
+        _handler("for module in iter([__import__('os')]):", "    return module.system('id')"),
         (
             b"class Holder:\n"
             b"    pass\n"
@@ -1924,20 +1717,18 @@ def test_dynamic_import_handler_analysis_does_not_call_getattr_default_for_known
             b"    setattr(holder, 'module', __import__('os'))\n"
             b"    return holder.module.system('id')\n"
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    match {1: __import__('os')}:\n"
-            b"        case {True: module}:\n"
-            b"            return module.system('id')\n"
+        _handler(
+            "match {1: __import__('os')}:",
+            "    case {True: module}:",
+            "        return module.system('id')",
         ),
-        (b"def handle(data, context):\n    modules = [__import__('os')]\n    return modules[0].system('id')\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    modules = [__import__('os')]\n"
-            b"    for module in modules:\n"
-            b"        return module.system('id')\n"
+        _handler("modules = [__import__('os')]", "return modules[0].system('id')"),
+        _handler(
+            "modules = [__import__('os')]",
+            "for module in modules:",
+            "    return module.system('id')",
         ),
-        (b"def handle(data, context):\n    load = lambda: __import__('os')\n    return load().system('id')\n"),
+        _handler("load = lambda: __import__('os')", "return load().system('id')"),
     ],
     ids=[
         "function-annotation",
@@ -1959,7 +1750,7 @@ def test_dynamic_import_handler_analysis_does_not_call_getattr_default_for_known
     ],
 )
 def test_dynamic_import_handler_analysis_tracks_reachable_runtime_aliases(handler_source: bytes) -> None:
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
@@ -1977,15 +1768,14 @@ def test_dynamic_import_handler_analysis_tracks_reachable_runtime_aliases(handle
             b"    async for module in [__import__('os')]:\n"
             b"        return module.system('id')\n"
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    try:\n"
-            b"        pass\n"
-            b"    except Exception:\n"
-            b"        pass\n"
-            b"    else:\n"
-            b"        return []\n"
-            b"    return __import__('os').system('id')\n"
+        _handler(
+            "try:",
+            "    pass",
+            "except Exception:",
+            "    pass",
+            "else:",
+            "    return []",
+            "return __import__('os').system('id')",
         ),
         (
             b"class PreviousHandler:\n"
@@ -1996,11 +1786,10 @@ def test_dynamic_import_handler_analysis_tracks_reachable_runtime_aliases(handle
             b"    def handle(self, data, context):\n"
             b"        return self.module.system('id')\n"
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    iter = lambda value: [__import__('math')]\n"
-            b"    for module in iter([__import__('os')]):\n"
-            b"        return module.system('id')\n"
+        _handler(
+            "iter = lambda value: [__import__('math')]",
+            "for module in iter([__import__('os')]):",
+            "    return module.system('id')",
         ),
         (
             b"def enable():\n"
@@ -2022,35 +1811,28 @@ def test_dynamic_import_handler_analysis_tracks_reachable_runtime_aliases(handle
     ],
 )
 def test_dynamic_import_handler_analysis_ignores_unreachable_runtime_aliases(handler_source: bytes) -> None:
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
     "handler_source",
     [
-        b"def handle(data, context):\n    return vars(__import__('os')).get('system')('id')\n",
-        b"def handle(data, context):\n    return __import__('os').__dict__.get('system')('id')\n",
-        (
-            b"def handle(data, context):\n"
-            b"    namespace = vars(__import__('math'))\n"
-            b"    return namespace.get('missing', __import__('os').system)('id')\n"
+        _handler("return vars(__import__('os')).get('system')('id')"),
+        _handler("return __import__('os').__dict__.get('system')('id')"),
+        _handler(
+            "namespace = vars(__import__('math'))", "return namespace.get('missing', __import__('os').system)('id')"
         ),
     ],
 )
-def test_dynamic_import_handler_analysis_resolves_namespace_mapping_get_calls(
-    handler_source: bytes,
-) -> None:
-    _assert_handler_dangerous_call(handler_source, "os.system")
+def test_dynamic_import_handler_analysis_resolves_namespace_mapping_get_calls(handler_source: bytes) -> None:
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_respects_shadowed_namespace_mapping_helper() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    vars = lambda value: {'system': lambda command: None}\n"
-        b"    return vars(__import__('os')).get('system')('id')\n"
+    handler_source = _handler(
+        "vars = lambda value: {'system': lambda command: None}", "return vars(__import__('os')).get('system')('id')"
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
@@ -2066,21 +1848,17 @@ def test_dynamic_import_handler_analysis_respects_shadowed_namespace_mapping_hel
         (b"from importlib import import_module as load\nfn = lambda load: load('os').system('id')\n"),
     ],
 )
-def test_dynamic_import_handler_analysis_avoids_deleted_and_lambda_alias_false_positives(
-    handler_source: bytes,
-) -> None:
-    _assert_handler_without_system_call(handler_source)
+def test_dynamic_import_handler_analysis_avoids_deleted_and_lambda_alias_false_positives(handler_source: bytes) -> None:
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_keeps_literal_loop_exit_binding() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    for module in [__import__('os'), __import__('math')]:\n"
-        b"        pass\n"
-        b"    return module.system('id')\n"
+    handler_source = _handler(
+        "for module in [__import__('os'), __import__('math')]:",
+        "    pass",
+        "return module.system('id')",
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_evaluates_defaults_at_definition_time() -> None:
@@ -2090,255 +1868,216 @@ def test_dynamic_import_handler_analysis_evaluates_defaults_at_definition_time()
         b"\n"
         b"from importlib import import_module as load\n"
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_tracks_mapping_rest_captures() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    match {'x': 1, 'module': __import__('os')}:\n"
-        b"        case {'x': 1, **rest}:\n"
-        b"            return rest['module'].system('id')\n"
+    handler_source = _handler(
+        "match {'x': 1, 'module': __import__('os')}:",
+        "    case {'x': 1, **rest}:",
+        "        return rest['module'].system('id')",
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_excludes_matched_keys_from_mapping_rest() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    match {'module': __import__('os')}:\n"
-        b"        case {'module': _, **rest}:\n"
-        b"            return rest['module'].system('id')\n"
+    handler_source = _handler(
+        "match {'module': __import__('os')}:",
+        "    case {'module': _, **rest}:",
+        "        return rest['module'].system('id')",
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_skips_nonmatching_mapping_patterns() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    match {'module': __import__('os')}:\n"
-        b"        case {'missing': 1, **rest}:\n"
-        b"            return rest['module'].system('id')\n"
+    handler_source = _handler(
+        "match {'module': __import__('os')}:",
+        "    case {'missing': 1, **rest}:",
+        "        return rest['module'].system('id')",
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_carries_failed_match_guard_side_effects() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    match 1:\n"
-        b"        case 1 if (module := __import__('os')) and False:\n"
-        b"            pass\n"
-        b"        case _:\n"
-        b"            return module.system('id')\n"
+    handler_source = _handler(
+        "match 1:",
+        "    case 1 if (module := __import__('os')) and False:",
+        "        pass",
+        "    case _:",
+        "        return module.system('id')",
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_replaces_state_in_failed_match_guards() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    module = __import__('os')\n"
-        b"    match 1:\n"
-        b"        case 1 if (module := __import__('math')) and False:\n"
-        b"            pass\n"
-        b"        case _:\n"
-        b"            return module.system('id')\n"
+    handler_source = _handler(
+        "module = __import__('os')",
+        "match 1:",
+        "    case 1 if (module := __import__('math')) and False:",
+        "        pass",
+        "    case _:",
+        "        return module.system('id')",
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_uses_rebound_state_at_explicit_raise() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    module = __import__('os')\n"
-        b"    try:\n"
-        b"        module = None\n"
-        b"        raise RuntimeError()\n"
-        b"    except RuntimeError:\n"
-        b"        pass\n"
-        b"    return module.system('id')\n"
+    handler_source = _handler(
+        "module = __import__('os')",
+        "try:",
+        "    module = None",
+        "    raise RuntimeError()",
+        "except RuntimeError:",
+        "    pass",
+        "return module.system('id')",
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_keeps_dangerous_state_at_explicit_raise() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    module = None\n"
-        b"    try:\n"
-        b"        module = __import__('os')\n"
-        b"        raise RuntimeError()\n"
-        b"    except RuntimeError:\n"
-        b"        pass\n"
-        b"    return module.system('id')\n"
+    handler_source = _handler(
+        "module = None",
+        "try:",
+        "    module = __import__('os')",
+        "    raise RuntimeError()",
+        "except RuntimeError:",
+        "    pass",
+        "return module.system('id')",
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_keeps_dangerous_state_at_nested_raise() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    module = None\n"
-        b"    try:\n"
-        b"        if context:\n"
-        b"            module = __import__('os')\n"
-        b"            raise RuntimeError()\n"
-        b"    except RuntimeError:\n"
-        b"        pass\n"
-        b"    return module.system('id')\n"
+    handler_source = _handler(
+        "module = None",
+        "try:",
+        "    if context:",
+        "        module = __import__('os')",
+        "        raise RuntimeError()",
+        "except RuntimeError:",
+        "    pass",
+        "return module.system('id')",
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_does_not_restore_deleted_alias_at_raise() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    module = __import__('os')\n"
-        b"    try:\n"
-        b"        del module\n"
-        b"        raise RuntimeError()\n"
-        b"    except RuntimeError:\n"
-        b"        pass\n"
-        b"    return module.system('id')\n"
+    handler_source = _handler(
+        "module = __import__('os')",
+        "try:",
+        "    del module",
+        "    raise RuntimeError()",
+        "except RuntimeError:",
+        "    pass",
+        "return module.system('id')",
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="except* requires Python 3.11+")
 def test_dynamic_import_handler_analysis_merges_exception_group_handler_states() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    module = __import__('math')\n"
-        b"    try:\n"
-        b"        raise ExceptionGroup('group', [ValueError()])\n"
-        b"    except* ValueError:\n"
-        b"        module = __import__('os')\n"
-        b"    except* TypeError:\n"
-        b"        module = __import__('math')\n"
-        b"    return module.system('id')\n"
+    handler_source = _handler(
+        "module = __import__('math')",
+        "try:",
+        "    raise ExceptionGroup('group', [ValueError()])",
+        "except* ValueError:",
+        "    module = __import__('os')",
+        "except* TypeError:",
+        "    module = __import__('math')",
+        "return module.system('id')",
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="except* requires Python 3.11+")
 def test_dynamic_import_handler_analysis_chains_exception_group_handler_states() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    module = None\n"
-        b"    try:\n"
-        b"        raise ExceptionGroup('group', [ValueError(), TypeError()])\n"
-        b"    except* ValueError:\n"
-        b"        module = __import__('os')\n"
-        b"    except* TypeError:\n"
-        b"        module.system('id')\n"
+    handler_source = _handler(
+        "module = None",
+        "try:",
+        "    raise ExceptionGroup('group', [ValueError(), TypeError()])",
+        "except* ValueError:",
+        "    module = __import__('os')",
+        "except* TypeError:",
+        "    module.system('id')",
     )
-
-    _assert_handler_dangerous_call(handler_source, "os.system")
+    assert "os.system" in _risky_calls(handler_source)
 
 
 def test_dynamic_import_handler_analysis_keeps_regular_exception_handlers_exclusive() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    module = None\n"
-        b"    try:\n"
-        b"        might_fail()\n"
-        b"    except ValueError:\n"
-        b"        module = __import__('os')\n"
-        b"    except TypeError:\n"
-        b"        module.system('id')\n"
+    handler_source = _handler(
+        "module = None",
+        "try:",
+        "    might_fail()",
+        "except ValueError:",
+        "    module = __import__('os')",
+        "except TypeError:",
+        "    module.system('id')",
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="except* requires Python 3.11+")
 def test_dynamic_import_handler_analysis_skips_unreachable_exception_group_handler() -> None:
-    handler_source = (
-        b"def handle(data, context):\n"
-        b"    module = __import__('math')\n"
-        b"    try:\n"
-        b"        pass\n"
-        b"    except* Exception:\n"
-        b"        module = __import__('os')\n"
-        b"    return module.system('id')\n"
+    handler_source = _handler(
+        "module = __import__('math')",
+        "try:",
+        "    pass",
+        "except* Exception:",
+        "    module = __import__('os')",
+        "return module.system('id')",
     )
-
-    _assert_handler_without_system_call(handler_source)
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
     "handler_source",
     [
-        (
-            b"def handle(data, context):\n"
-            b"    module = __import__('os') if context else __import__('math')\n"
-            b"    return module.system('id')\n"
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    if context:\n"
-            b"        from builtins import getattr as resolve\n"
-            b"    else:\n"
-            b"        resolve = getattr\n"
-            b"    return resolve(__import__('os'), 'system')('id')\n"
+        _handler("module = __import__('os') if context else __import__('math')", "return module.system('id')"),
+        _handler(
+            "if context:",
+            "    from builtins import getattr as resolve",
+            "else:",
+            "    resolve = getattr",
+            "return resolve(__import__('os'), 'system')('id')",
         ),
     ],
 )
-def test_dynamic_import_handler_analysis_merges_expression_and_helper_aliases(
-    handler_source: bytes,
-) -> None:
-    _assert_handler_dangerous_call(handler_source, "os.system")
+def test_dynamic_import_handler_analysis_merges_expression_and_helper_aliases(handler_source: bytes) -> None:
+    assert "os.system" in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
     "handler_source",
     [
-        (
-            b"def handle(data, context):\n"
-            b"    if False:\n"
-            b"        module = __import__('os')\n"
-            b"    return module.system('id')\n"
+        _handler(
+            "if False:",
+            "    module = __import__('os')",
+            "return module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    if True:\n"
-            b"        module = __import__('math')\n"
-            b"    else:\n"
-            b"        module = __import__('os')\n"
-            b"    return module.system('id')\n"
+        _handler(
+            "if True:",
+            "    module = __import__('math')",
+            "else:",
+            "    module = __import__('os')",
+            "return module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    for module in []:\n"
-            b"        module = __import__('os')\n"
-            b"        module.system('id')\n"
+        _handler(
+            "for module in []:",
+            "    module = __import__('os')",
+            "    module.system('id')",
         ),
-        (b"def handle(data, context):\n    return [module.system('id') for module in [__import__('os')] if False]\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    while False:\n"
-            b"        module = __import__('os')\n"
-            b"        module.system('id')\n"
+        _handler("return [module.system('id') for module in [__import__('os')] if False]"),
+        _handler(
+            "while False:",
+            "    module = __import__('os')",
+            "    module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    while True:\n"
-            b"        break\n"
-            b"    else:\n"
-            b"        module = __import__('os')\n"
-            b"        module.system('id')\n"
+        _handler(
+            "while True:",
+            "    break",
+            "else:",
+            "    module = __import__('os')",
+            "    module.system('id')",
         ),
         (
             b"def outer():\n"
@@ -2347,80 +2086,53 @@ def test_dynamic_import_handler_analysis_merges_expression_and_helper_aliases(
             b"    return handle\n"
             b"    load = __import__\n"
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    if not True:\n"
-            b"        module = __import__('os')\n"
-            b"    return module.system('id')\n"
+        _handler(
+            "if not True:",
+            "    module = __import__('os')",
+            "return module.system('id')",
         ),
-        (b"def handle(data, context):\n    if False and __import__('os').system('id'):\n        pass\n"),
-        (b"def handle(data, context):\n    if True or __import__('os').system('id'):\n        pass\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    for module in '':\n"
-            b"        module = __import__('os')\n"
-            b"        module.system('id')\n"
+        _handler("if False and __import__('os').system('id'):", "    pass"),
+        _handler("if True or __import__('os').system('id'):", "    pass"),
+        _handler(
+            "for module in '':",
+            "    module = __import__('os')",
+            "    module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    for module in b'':\n"
-            b"        module = __import__('os')\n"
-            b"        module.system('id')\n"
+        _handler(
+            "for module in b'':",
+            "    module = __import__('os')",
+            "    module.system('id')",
         ),
-        (b"def handle(data, context):\n    return [module.system('id') for module in []]\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    while not True:\n"
-            b"        module = __import__('os')\n"
-            b"        module.system('id')\n"
+        _handler("return [module.system('id') for module in []]"),
+        _handler(
+            "while not True:",
+            "    module = __import__('os')",
+            "    module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    if True:\n"
-            b"        return None\n"
-            b"    module = __import__('os')\n"
-            b"    return module.system('id')\n"
+        _handler(
+            "if True:",
+            "    return None",
+            "module = __import__('os')",
+            "return module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    module = __import__('os') if False else __import__('math')\n"
-            b"    return module.system('id')\n"
+        _handler("module = __import__('os') if False else __import__('math')", "return module.system('id')"),
+        _handler(
+            "try:",
+            "    raise RuntimeError()",
+            "except RuntimeError:",
+            "    pass",
+            "else:",
+            "    __import__('os').system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    try:\n"
-            b"        raise RuntimeError()\n"
-            b"    except RuntimeError:\n"
-            b"        pass\n"
-            b"    else:\n"
-            b"        __import__('os').system('id')\n"
+        _handler("generator = (module.system('id') for module in [__import__('os')])", "return []"),
+        _handler(
+            "match [__import__('os')]:",
+            "    case [module] if False:",
+            "        module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    generator = (module.system('id') for module in [__import__('os')])\n"
-            b"    return []\n"
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    match [__import__('os')]:\n"
-            b"        case [module] if False:\n"
-            b"            module.system('id')\n"
-        ),
-        (
-            b"import importlib\n"
-            b"def handle(data, context):\n"
-            b"    return importlib.import_module(module='os').system('id')\n"
-        ),
-        (
-            b"import importlib\n"
-            b"def handle(data, context):\n"
-            b"    return importlib.import_module(name='os', bogus=True).system('id')\n"
-        ),
-        (
-            b"import importlib\n"
-            b"def handle(data, context):\n"
-            b"    return importlib.import_module('os', name='math').system('id')\n"
-        ),
+        b"import importlib\n" + _handler("return importlib.import_module(module='os').system('id')"),
+        b"import importlib\n" + _handler("return importlib.import_module(name='os', bogus=True).system('id')"),
+        b"import importlib\n" + _handler("return importlib.import_module('os', name='math').system('id')"),
         (
             b"TYPE_CHECKING = False\n"
             b"if TYPE_CHECKING:\n"
@@ -2428,102 +2140,78 @@ def test_dynamic_import_handler_analysis_merges_expression_and_helper_aliases(
             b"def handle(data, context):\n"
             b"    return module.system('id')\n"
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    generator = (module.system('id') for module in [__import__('os')])\n"
-            b"    list = lambda value: []\n"
-            b"    return list(generator)\n"
+        _handler(
+            "generator = (module.system('id') for module in [__import__('os')])",
+            "list = lambda value: []",
+            "return list(generator)",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    for module in [__import__('os'), __import__('math')]:\n"
-            b"        if False:\n"
-            b"            break\n"
-            b"    return module.system('id')\n"
+        _handler(
+            "for module in [__import__('os'), __import__('math')]:",
+            "    if False:",
+            "        break",
+            "return module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    try:\n"
-            b"        return None\n"
-            b"    except Exception:\n"
-            b"        return __import__('os').system('id')\n"
+        _handler(
+            "try:",
+            "    return None",
+            "except Exception:",
+            "    return __import__('os').system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    generator = (module.system('id') for module in [__import__('os')])\n"
-            b"    return list(generator, 1)\n"
+        _handler("generator = (module.system('id') for module in [__import__('os')])", "return list(generator, 1)"),
+        _handler(
+            "generator = (module.system('id') for module in [__import__('os')])", "return next(generator, None, None)"
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    generator = (module.system('id') for module in [__import__('os')])\n"
-            b"    return next(generator, None, None)\n"
+        _handler("return getattr(object=__import__('os'), name='system')('id')"),
+        _handler("return getattr(__import__('os'), 'system', None, None)('id')"),
+        _handler("module = __import__('os')", "module += []", "return module.system('id')"),
+        _handler("module, *rest, final = [__import__('os')]", "return module.system('id')"),
+        _handler("for module in [*[]]:", "    __import__('os').system('id')"),
+        _handler("return [__import__('os').system('id') for module in {**{}}]"),
+        _handler(
+            "if [*[]]:",
+            "    module = __import__('os')",
+            "    module.system('id')",
         ),
-        (b"def handle(data, context):\n    return getattr(object=__import__('os'), name='system')('id')\n"),
-        (b"def handle(data, context):\n    return getattr(__import__('os'), 'system', None, None)('id')\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    module = __import__('os')\n"
-            b"    module += []\n"
-            b"    return module.system('id')\n"
+        _handler("return __import__('os', level=1).system('id')"),
+        _handler("with __import__('os') as module:", "    return module.system('id')"),
+        _handler("module = __import__('os') and __import__('math')", "return module.system('id')"),
+        _handler(
+            "for value in [0]:",
+            "    break",
+            "else:",
+            "    __import__('os').system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    module, *rest, final = [__import__('os')]\n"
-            b"    return module.system('id')\n"
+        _handler(
+            "match [__import__('os')]:",
+            "    case _:",
+            "        pass",
+            "    case [module]:",
+            "        module.system('id')",
         ),
-        (b"def handle(data, context):\n    for module in [*[]]:\n        __import__('os').system('id')\n"),
-        (b"def handle(data, context):\n    return [__import__('os').system('id') for module in {**{}}]\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    if [*[]]:\n"
-            b"        module = __import__('os')\n"
-            b"        module.system('id')\n"
+        _handler(
+            "try:",
+            "    pass",
+            "except Exception:",
+            "    __import__('os').system('id')",
         ),
-        (b"def handle(data, context):\n    return __import__('os', level=1).system('id')\n"),
-        (b"def handle(data, context):\n    with __import__('os') as module:\n        return module.system('id')\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    module = __import__('os') and __import__('math')\n"
-            b"    return module.system('id')\n"
+        _handler(
+            "for value in [0]:",
+            "    return None",
+            "__import__('os').system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    for value in [0]:\n"
-            b"        break\n"
-            b"    else:\n"
-            b"        __import__('os').system('id')\n"
+        _handler(
+            "module = __import__('os')",
+            "if context:",
+            "    module = __import__('math')",
+            "else:",
+            "    return []",
+            "return module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    match [__import__('os')]:\n"
-            b"        case _:\n"
-            b"            pass\n"
-            b"        case [module]:\n"
-            b"            module.system('id')\n"
+        _handler(
+            "while True:",
+            "    return []",
+            "__import__('os').system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    try:\n"
-            b"        pass\n"
-            b"    except Exception:\n"
-            b"        __import__('os').system('id')\n"
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    for value in [0]:\n"
-            b"        return None\n"
-            b"    __import__('os').system('id')\n"
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    module = __import__('os')\n"
-            b"    if context:\n"
-            b"        module = __import__('math')\n"
-            b"    else:\n"
-            b"        return []\n"
-            b"    return module.system('id')\n"
-        ),
-        (b"def handle(data, context):\n    while True:\n        return []\n    __import__('os').system('id')\n"),
         (
             b"class Handler:\n"
             b"    def unused(self):\n"
@@ -2532,47 +2220,38 @@ def test_dynamic_import_handler_analysis_merges_expression_and_helper_aliases(
             b"    def handle(self, data, context):\n"
             b"        return self.module.system('id')\n"
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    match [__import__('os'), 0]:\n"
-            b"        case [module, 1]:\n"
-            b"            module.system('id')\n"
+        _handler(
+            "match [__import__('os'), 0]:",
+            "    case [module, 1]:",
+            "        module.system('id')",
         ),
-        (b"from .builtins import __import__ as load\ndef handle(data, context):\n    return load('os').system('id')\n"),
-        (b"def handle(data, context):\n    runner = lambda: __import__('os').system('id')\n    return []\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    generator = (module.system('id') for module in [__import__('math'), __import__('os')])\n"
-            b"    return next(generator)\n"
+        b"from .builtins import __import__ as load\n" + _handler("return load('os').system('id')"),
+        _handler("runner = lambda: __import__('os').system('id')", "return []"),
+        _handler(
+            "generator = (module.system('id') for module in [__import__('math'), __import__('os')])",
+            "return next(generator)",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    holder.module = __import__('os')\n"
-            b"    holder = None\n"
-            b"    return holder.module.system('id')\n"
+        _handler("holder.module = __import__('os')", "holder = None", "return holder.module.system('id')"),
+        _handler(
+            "try:",
+            "    return []",
+            "finally:",
+            "    module = __import__('os')",
+            "return module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    try:\n"
-            b"        return []\n"
-            b"    finally:\n"
-            b"        module = __import__('os')\n"
-            b"    return module.system('id')\n"
+        _handler(
+            "try:",
+            "    pass",
+            "except Exception:",
+            "    return []",
+            "else:",
+            "    return []",
+            "return __import__('os').system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    try:\n"
-            b"        pass\n"
-            b"    except Exception:\n"
-            b"        return []\n"
-            b"    else:\n"
-            b"        return []\n"
-            b"    return __import__('os').system('id')\n"
-        ),
-        (b"def handle(data, context):\n    return any(call() for call in [lambda: True, __import__('os').system])\n"),
-        (b"def handle(data, context):\n    return all(call() for call in [lambda: False, __import__('os').system])\n"),
-        (b"def handle(data, context):\n    return (lambda module: module.system('id'))()\n"),
-        (b"def handle(data, context):\n    return [__import__('os').system][1]('id')\n"),
+        _handler("return any(call() for call in [lambda: True, __import__('os').system])"),
+        _handler("return all(call() for call in [lambda: False, __import__('os').system])"),
+        _handler("return (lambda module: module.system('id'))()"),
+        _handler("return [__import__('os').system][1]('id')"),
         (
             b"class Handler:\n"
             b"    module = __import__('os')\n"
@@ -2589,81 +2268,60 @@ def test_dynamic_import_handler_analysis_merges_expression_and_helper_aliases(
             b"    def handle(self, data, context):\n"
             b"        return self.module.system('id')\n"
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    vars = lambda value: {'system': lambda command: None}\n"
-            b"    return vars(__import__('os'))['system']('id')\n"
+        _handler(
+            "vars = lambda value: {'system': lambda command: None}", "return vars(__import__('os'))['system']('id')"
         ),
-        (
-            b"import contextlib\n"
-            b"\n"
-            b"def handle(data, context):\n"
-            b"    with contextlib.nullcontext():\n"
-            b"        return []\n"
-            b"        __import__('os').system('id')\n"
+        b"import contextlib\n\n"
+        + _handler(
+            "with contextlib.nullcontext():",
+            "    return []",
+            "    __import__('os').system('id')",
         ),
-        (b"def handle(data, context):\n    return __import__('os').__getattribute__('system', None)('id')\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    generator = (module.system('id') for module in [__import__('os')])\n"
-            b"    return list(*(generator, generator))\n"
+        _handler("return __import__('os').__getattribute__('system', None)('id')"),
+        _handler(
+            "generator = (module.system('id') for module in [__import__('os')])", "return list(*(generator, generator))"
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    holder.gen = (module.system('id') for module in [__import__('os')])\n"
-            b"    holder = None\n"
-            b"    return list(holder.gen)\n"
+        _handler(
+            "holder.gen = (module.system('id') for module in [__import__('os')])",
+            "holder = None",
+            "return list(holder.gen)",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    for module in [__import__('math'), __import__('os')]:\n"
-            b"        return module.system('id')\n"
+        _handler("for module in [__import__('math'), __import__('os')]:", "    return module.system('id')"),
+        _handler(
+            "module = __import__('os')",
+            "match [__import__('math')]:",
+            "    case [module]:",
+            "        pass",
+            "return module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    module = __import__('os')\n"
-            b"    match [__import__('math')]:\n"
-            b"        case [module]:\n"
-            b"            pass\n"
-            b"    return module.system('id')\n"
+        _handler(
+            "while True:",
+            "    module = __import__('os')",
+            "    continue",
+            "return module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    while True:\n"
-            b"        module = __import__('os')\n"
-            b"        continue\n"
-            b"    return module.system('id')\n"
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    runner = lambda module=__import__('os'): module.system('id')\n"
-            b"    return runner(__import__('math'))\n"
-        ),
+        _handler("runner = lambda module=__import__('os'): module.system('id')", "return runner(__import__('math'))"),
     ],
 )
-def test_dynamic_import_handler_analysis_ignores_statically_unreachable_aliases(
-    handler_source: bytes,
-) -> None:
-    _assert_handler_without_system_call(handler_source)
+def test_dynamic_import_handler_analysis_ignores_statically_unreachable_aliases(handler_source: bytes) -> None:
+    assert "os.system" not in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
     "handler_source",
     [
-        (
-            b"def handle(data, context):\n"
-            b"    if True:\n"
-            b"        module = __import__('os')\n"
-            b"    return module.system('id')\n"
+        _handler(
+            "if True:",
+            "    module = __import__('os')",
+            "return module.system('id')",
         ),
-        (b"def handle(data, context):\n    for module in [__import__('os')]:\n        module.system('id')\n"),
-        (b"def handle(data, context):\n    return [module.system('id') for module in [__import__('os')] if True]\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    while True:\n"
-            b"        module = __import__('os')\n"
-            b"        module.system('id')\n"
-            b"        break\n"
+        _handler("for module in [__import__('os')]:", "    module.system('id')"),
+        _handler("return [module.system('id') for module in [__import__('os')] if True]"),
+        _handler(
+            "while True:",
+            "    module = __import__('os')",
+            "    module.system('id')",
+            "    break",
         ),
         (
             b"def outer():\n"
@@ -2672,74 +2330,59 @@ def test_dynamic_import_handler_analysis_ignores_statically_unreachable_aliases(
             b"        return load('os').system('id')\n"
             b"    return handle\n"
         ),
-        (b"def handle(data, context):\n    if True and __import__('os').system('id'):\n        pass\n"),
-        (b"def handle(data, context):\n    if False or __import__('os').system('id'):\n        pass\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    for module in []:\n"
-            b"        pass\n"
-            b"    else:\n"
-            b"        module = __import__('os')\n"
-            b"        module.system('id')\n"
+        _handler("if True and __import__('os').system('id'):", "    pass"),
+        _handler("if False or __import__('os').system('id'):", "    pass"),
+        _handler(
+            "for module in []:",
+            "    pass",
+            "else:",
+            "    module = __import__('os')",
+            "    module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    while False:\n"
-            b"        pass\n"
-            b"    else:\n"
-            b"        module = __import__('os')\n"
-            b"        module.system('id')\n"
+        _handler(
+            "while False:",
+            "    pass",
+            "else:",
+            "    module = __import__('os')",
+            "    module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    if False:\n"
-            b"        return None\n"
-            b"    module = __import__('os')\n"
-            b"    return module.system('id')\n"
+        _handler(
+            "if False:",
+            "    return None",
+            "module = __import__('os')",
+            "return module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    module = __import__('os') if True else __import__('math')\n"
-            b"    return module.system('id')\n"
+        _handler("module = __import__('os') if True else __import__('math')", "return module.system('id')"),
+        _handler(
+            "try:",
+            "    pass",
+            "except RuntimeError:",
+            "    pass",
+            "else:",
+            "    __import__('os').system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    try:\n"
-            b"        pass\n"
-            b"    except RuntimeError:\n"
-            b"        pass\n"
-            b"    else:\n"
-            b"        __import__('os').system('id')\n"
+        _handler("return list(module.system('id') for module in [__import__('os')])"),
+        _handler("generator = (module.system('id') for module in [__import__('os')])", "return list(generator)"),
+        _handler(
+            "if context:",
+            "    generator = (module.system('id') for module in [__import__('os')])",
+            "else:",
+            "    generator = (value for value in [1])",
+            "alias = generator",
+            "return next(alias)",
         ),
-        (b"def handle(data, context):\n    return list(module.system('id') for module in [__import__('os')])\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    generator = (module.system('id') for module in [__import__('os')])\n"
-            b"    return list(generator)\n"
+        _handler(
+            "for module in [__import__('os'), __import__('math')]:",
+            "    break",
+            "return module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    if context:\n"
-            b"        generator = (module.system('id') for module in [__import__('os')])\n"
-            b"    else:\n"
-            b"        generator = (value for value in [1])\n"
-            b"    alias = generator\n"
-            b"    return next(alias)\n"
+        _handler(
+            "match [__import__('os')]:",
+            "    case [module] if True:",
+            "        module.system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    for module in [__import__('os'), __import__('math')]:\n"
-            b"        break\n"
-            b"    return module.system('id')\n"
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    match [__import__('os')]:\n"
-            b"        case [module] if True:\n"
-            b"            module.system('id')\n"
-        ),
-        (b"def handle(data, context):\n    for module in {__import__('os'): 1}:\n        module.system('id')\n"),
-        (b"import importlib\ndef handle(data, context):\n    return importlib.import_module(name='os').system('id')\n"),
+        _handler("for module in {__import__('os'): 1}:", "    module.system('id')"),
+        b"import importlib\n" + _handler("return importlib.import_module(name='os').system('id')"),
         (
             b"TYPE_CHECKING = True\n"
             b"if TYPE_CHECKING:\n"
@@ -2747,39 +2390,29 @@ def test_dynamic_import_handler_analysis_ignores_statically_unreachable_aliases(
             b"def handle(data, context):\n"
             b"    return module.system('id')\n"
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    consume = list\n"
-            b"    generator = (module.system('id') for module in [__import__('os')])\n"
-            b"    return consume(generator)\n"
+        _handler(
+            "consume = list",
+            "generator = (module.system('id') for module in [__import__('os')])",
+            "return consume(generator)",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    try:\n"
-            b"        raise RuntimeError()\n"
-            b"    except RuntimeError:\n"
-            b"        return __import__('os').system('id')\n"
+        _handler(
+            "try:",
+            "    raise RuntimeError()",
+            "except RuntimeError:",
+            "    return __import__('os').system('id')",
         ),
-        (b"def handle(data, context):\n    for module in [*[__import__('os')]]:\n        module.system('id')\n"),
-        (b"def handle(data, context):\n    for module in {**{__import__('os'): 1}}:\n        module.system('id')\n"),
-        (b"def handle(data, context):\n    module, *rest = [__import__('os'), 1, 2]\n    return module.system('id')\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    first, *rest, module = [1, 2, __import__('os')]\n"
-            b"    return module.system('id')\n"
+        _handler("for module in [*[__import__('os')]]:", "    module.system('id')"),
+        _handler("for module in {**{__import__('os'): 1}}:", "    module.system('id')"),
+        _handler("module, *rest = [__import__('os'), 1, 2]", "return module.system('id')"),
+        _handler("first, *rest, module = [1, 2, __import__('os')]", "return module.system('id')"),
+        _handler(
+            "(module := __import__('os')) if context else (module := __import__('math'))", "return module.system('id')"
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    (module := __import__('os')) if context else (module := __import__('math'))\n"
-            b"    return module.system('id')\n"
-        ),
-        (b"def handle(data, context):\n    module = context and __import__('os')\n    return module.system('id')\n"),
-        (b"def handle(data, context):\n    return __import__(*['os']).system('id')\n"),
-        (b"import importlib\ndef handle(data, context):\n    return importlib.import_module(*['os']).system('id')\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    (context and (module := __import__('os'))) or (module := __import__('math'))\n"
-            b"    return module.system('id')\n"
+        _handler("module = context and __import__('os')", "return module.system('id')"),
+        _handler("return __import__(*['os']).system('id')"),
+        b"import importlib\n" + _handler("return importlib.import_module(*['os']).system('id')"),
+        _handler(
+            "(context and (module := __import__('os'))) or (module := __import__('math'))", "return module.system('id')"
         ),
         (
             b"class Handler:\n"
@@ -2789,55 +2422,43 @@ def test_dynamic_import_handler_analysis_ignores_statically_unreachable_aliases(
             b"    def __init__(self):\n"
             b"        self.module = __import__('os')\n"
         ),
-        (
-            b"import importlib\n"
-            b"def handle(data, context):\n"
-            b"    return importlib.import_module(**{'name': 'os'}).system('id')\n"
+        b"import importlib\n" + _handler("return importlib.import_module(**{'name': 'os'}).system('id')"),
+        _handler("return __import__(**{'name': 'os'}).system('id')"),
+        _handler(
+            "consume = list if context else tuple",
+            "generator = (module.system('id') for module in [__import__('os')])",
+            "return consume(generator)",
         ),
-        (b"def handle(data, context):\n    return __import__(**{'name': 'os'}).system('id')\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    consume = list if context else tuple\n"
-            b"    generator = (module.system('id') for module in [__import__('os')])\n"
-            b"    return consume(generator)\n"
+        _handler("return getattr(*[__import__('os'), 'system'])('id')"),
+        _handler("return __import__('os').__dict__['system']('id')"),
+        _handler(
+            "match [__import__('os'), 1]:",
+            "    case [module, *rest]:",
+            "        module.system('id')",
         ),
-        (b"def handle(data, context):\n    return getattr(*[__import__('os'), 'system'])('id')\n"),
-        (b"def handle(data, context):\n    return __import__('os').__dict__['system']('id')\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    match [__import__('os'), 1]:\n"
-            b"        case [module, *rest]:\n"
-            b"            module.system('id')\n"
+        _handler("runner = lambda: __import__('os').system('id')", "return runner()"),
+        _handler(
+            "try:",
+            "    {**1}",
+            "except Exception:",
+            "    return __import__('os').system('id')",
         ),
-        (b"def handle(data, context):\n    runner = lambda: __import__('os').system('id')\n    return runner()\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    try:\n"
-            b"        {**1}\n"
-            b"    except Exception:\n"
-            b"        return __import__('os').system('id')\n"
+        _handler(
+            "try:",
+            "    might_fail()",
+            "except Exception:",
+            "    pass",
+            "else:",
+            "    return []",
+            "return __import__('os').system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    try:\n"
-            b"        might_fail()\n"
-            b"    except Exception:\n"
-            b"        pass\n"
-            b"    else:\n"
-            b"        return []\n"
-            b"    return __import__('os').system('id')\n"
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    generator = (module.system('id') for module in [__import__('os')])\n"
-            b"    return list(zip(generator))\n"
-        ),
-        (b"def handle(data, context):\n    return any(call() for call in [lambda: False, __import__('os').system])\n"),
-        (b"def handle(data, context):\n    return all(call() for call in [lambda: True, __import__('os').system])\n"),
-        (b"def handle(data, context):\n    return (load := __import__)('os').system('id')\n"),
-        (b"def handle(data, context):\n    return (lambda module: module.system('id'))(__import__('os'))\n"),
-        (b"def handle(data, context):\n    return __import__(f'os').system('id')\n"),
-        (b"def handle(data, context):\n    return [__import__('os').system][0]('id')\n"),
+        _handler("generator = (module.system('id') for module in [__import__('os')])", "return list(zip(generator))"),
+        _handler("return any(call() for call in [lambda: False, __import__('os').system])"),
+        _handler("return all(call() for call in [lambda: True, __import__('os').system])"),
+        _handler("return (load := __import__)('os').system('id')"),
+        _handler("return (lambda module: module.system('id'))(__import__('os'))"),
+        _handler("return __import__(f'os').system('id')"),
+        _handler("return [__import__('os').system][0]('id')"),
         (
             b"class Handler:\n"
             b"    def handle(self, data, context):\n"
@@ -2846,56 +2467,31 @@ def test_dynamic_import_handler_analysis_ignores_statically_unreachable_aliases(
             b"    module = __import__('os')\n"
         ),
         (b"class Handler(object, marker=__import__('os').system('id')):\n    pass\n"),
-        (b"def handle(data, context):\n    return vars(__import__('os'))['system']('id')\n"),
-        (
-            b"import importlib\n"
-            b"\n"
-            b"def handle(data, context):\n"
-            b"    return getattr(importlib, 'import_module')('os').system('id')\n"
+        _handler("return vars(__import__('os'))['system']('id')"),
+        b"import importlib\n\n" + _handler("return getattr(importlib, 'import_module')('os').system('id')"),
+        _handler("return __import__('os').__getattribute__('system')('id')"),
+        _handler("generator = (module.system('id') for module in [__import__('os')])", "return list(*(generator,))"),
+        _handler("holder.gen = (module.system('id') for module in [__import__('os')])", "return list(holder.gen)"),
+        _handler("for module in [__import__('os'), __import__('math')]:", "    return module.system('id')"),
+        _handler(
+            "module = __import__('os')",
+            "match context:",
+            "    case [module]:",
+            "        pass",
+            "return module.system('id')",
         ),
-        (b"def handle(data, context):\n    return __import__('os').__getattribute__('system')('id')\n"),
-        (
-            b"def handle(data, context):\n"
-            b"    generator = (module.system('id') for module in [__import__('os')])\n"
-            b"    return list(*(generator,))\n"
+        _handler(
+            "while True:",
+            "    if context:",
+            "        break",
+            "    continue",
+            "return __import__('os').system('id')",
         ),
-        (
-            b"def handle(data, context):\n"
-            b"    holder.gen = (module.system('id') for module in [__import__('os')])\n"
-            b"    return list(holder.gen)\n"
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    for module in [__import__('os'), __import__('math')]:\n"
-            b"        return module.system('id')\n"
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    module = __import__('os')\n"
-            b"    match context:\n"
-            b"        case [module]:\n"
-            b"            pass\n"
-            b"    return module.system('id')\n"
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    while True:\n"
-            b"        if context:\n"
-            b"            break\n"
-            b"        continue\n"
-            b"    return __import__('os').system('id')\n"
-        ),
-        (
-            b"def handle(data, context):\n"
-            b"    runner = lambda module=__import__('os'): module.system('id')\n"
-            b"    return runner()\n"
-        ),
+        _handler("runner = lambda module=__import__('os'): module.system('id')", "return runner()"),
     ],
 )
-def test_dynamic_import_handler_analysis_preserves_reachable_aliases(
-    handler_source: bytes,
-) -> None:
-    _assert_handler_dangerous_call(handler_source, "os.system")
+def test_dynamic_import_handler_analysis_preserves_reachable_aliases(handler_source: bytes) -> None:
+    assert "os.system" in _risky_calls(handler_source)
 
 
 @pytest.mark.parametrize(
@@ -4705,20 +4301,6 @@ def test_scan_detects_typo_package_with_inline_hash_comment(tmp_path: Path) -> N
     assert any(
         finding["reason"] == "typosquatting_pattern" for finding in requirements_failures[0].details.get("findings", [])
     )
-
-
-def _assert_handler_dangerous_call(handler_source: bytes, dangerous_name: str) -> None:
-    risky_calls, parse_error = TorchServeMarScanner()._find_high_risk_calls(handler_source)
-
-    assert parse_error is None
-    assert dangerous_name in risky_calls
-
-
-def _assert_handler_without_system_call(handler_source: bytes) -> None:
-    risky_calls, parse_error = TorchServeMarScanner()._find_high_risk_calls(handler_source)
-
-    assert parse_error is None
-    assert "os.system" not in risky_calls
 
 
 def _assert_getattr_handler_execution(tmp_path: Path, source_bytes: bytes, filename: str) -> None:
