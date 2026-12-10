@@ -8,26 +8,8 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-import yaml
 
-from tests.helpers.workflows import _jobs, _step_by_name, _workflow_triggers
-
-
-def _load_workflow(filename: str) -> dict[str, Any]:
-    current_path = Path(__file__).resolve()
-    workflow_path = next(
-        (
-            candidate_root / ".github" / "workflows" / filename
-            for candidate_root in [current_path.parent, *current_path.parents]
-            if (candidate_root / ".github" / "workflows" / filename).is_file()
-        ),
-        None,
-    )
-    if workflow_path is None:
-        raise AssertionError(f"Could not locate .github/workflows/{filename} from test file path")
-    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
-    assert isinstance(workflow, dict)
-    return workflow
+from tests.helpers.workflows import _jobs, _load_workflow, _step_by_name, _workflow_triggers
 
 
 def _load_perf_workflow() -> dict[str, Any]:

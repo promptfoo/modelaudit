@@ -5860,8 +5860,10 @@ def test_pickle_scanner_fails_closed_when_jax_payload_is_after_delegated_scan_wi
 
 
 def test_policy_compatibility_exports_cover_required_dangerous_symbols() -> None:
-    assert {"os.system", "subprocess.Popen", "eval", "exec", "__import__"} <= ALWAYS_DANGEROUS_FUNCTIONS
-    assert {"os", "subprocess", "posix", "nt"} <= ALWAYS_DANGEROUS_MODULES
+    assert {"os.system", "subprocess.call", "subprocess.Popen", "eval", "exec", "compile", "__import__"} <= (
+        ALWAYS_DANGEROUS_FUNCTIONS
+    )
+    assert {"os", "subprocess", "posix", "nt", "sys"} <= ALWAYS_DANGEROUS_MODULES
     assert is_suspicious_global("builtins", "eval") is True
     assert is_suspicious_global("builtins", "len") is False
     assert is_suspicious_global("os", "system") is True

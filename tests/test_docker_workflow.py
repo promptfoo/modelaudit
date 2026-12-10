@@ -12,24 +12,10 @@ from typing import Any
 import pytest
 import yaml
 
-from tests.helpers.workflows import _jobs, _step_by_name, _workflow_triggers
+from tests.helpers.workflows import _jobs, _load_workflow, _step_by_name, _workflow_triggers
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-
-
-def _load_docker_workflow() -> dict[str, Any]:
-    workflow_path = _REPO_ROOT / ".github" / "workflows" / "docker-image-test.yml"
-    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
-    assert isinstance(workflow, dict)
-    return workflow
-
-
-def _load_docker_publish_workflow() -> dict[str, Any]:
-    workflow_path = _REPO_ROOT / ".github" / "workflows" / "docker-publish.yml"
-    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
-    assert isinstance(workflow, dict)
-    return workflow
 
 
 def _run_tag_validator(tag: str) -> subprocess.CompletedProcess[str]:
@@ -71,7 +57,7 @@ def _job_steps(workflow: dict[str, Any], job_name: str) -> list[dict[str, Any]]:
 
 @pytest.mark.parametrize("image", ("lightweight", "full", "tensorflow"))
 def test_image_scans_use_the_verified_trivy_binary(image: str) -> None:
-    steps = _job_steps(_load_docker_workflow(), f"build-test-{image}")
+    steps = _job_steps(_load_workflow("docker-image-test.yml"), f"build-test-{image}")
     installer = _step_by_name(steps, "Install verified Trivy")
     scan = next(step for step in steps if step.get("uses", "").startswith("aquasecurity/trivy-action@"))
     assert steps.index(installer) < steps.index(scan)
@@ -140,7 +126,7 @@ def test_release_please_calls_docker_publisher_for_root_releases() -> None:
 
 
 def test_docker_publish_manual_dispatch_is_guarded_before_push() -> None:
-    workflow = _load_docker_publish_workflow()
+    workflow = _load_workflow("docker-publish.yml")
 
     dispatch_inputs = _workflow_triggers(workflow)["workflow_dispatch"]["inputs"]
     assert dispatch_inputs["tag"]["required"]
@@ -191,7 +177,7 @@ def test_docker_publish_aliases_follow_newest_stable_root_versions(tmp_path: Pat
         {"tag_name": tag, "target_commitish": sha, "draft": tag == "v0.10.2", "prerelease": tag == "v0.10.3"}
         for tag in tags
     ]
-    steps = _job_steps(_load_docker_publish_workflow(), "publish")
+    steps = _job_steps(_load_workflow("docker-publish.yml"), "publish")
     script = 'gh() { echo "$RELEASES"; }; git() { echo "$HEAD_SHA"; }\n'
     script += _step_by_name(steps, "Select release aliases")["run"]
     latest = {"latest=true", "minor=0.10"}
@@ -333,7 +319,7 @@ def test_tensorflow_dockerfile_builds_coordinated_picklescan_wheel() -> None:
 
 
 def test_docker_success_job_waits_for_all_image_results() -> None:
-    workflow = _load_docker_workflow()
+    workflow = _load_workflow("docker-image-test.yml")
 
     success_job = _jobs(workflow)["docker-ci-success"]
     assert isinstance(success_job, dict)
@@ -354,7 +340,7 @@ def test_docker_success_job_waits_for_all_image_results() -> None:
 
 
 def test_full_image_ml_dependency_probe_fails_hard() -> None:
-    workflow = _load_docker_workflow()
+    workflow = _load_workflow("docker-image-test.yml")
 
     full_job = _jobs(workflow)["build-test-full"]
     assert isinstance(full_job, dict)
@@ -373,7 +359,7 @@ def test_full_image_ml_dependency_probe_fails_hard() -> None:
 
 
 def test_docker_image_filters_ignore_standalone_release_fragments() -> None:
-    steps = _job_steps(_load_docker_workflow(), "changes")
+    steps = _job_steps(_load_workflow("docker-image-test.yml"), "changes")
     filter_step = next(step for step in steps if step.get("id") == "filter")
     filters = yaml.safe_load(filter_step["with"]["filters"])
     for image in ("docker", "full-image", "tensorflow-image"):
@@ -382,7 +368,7 @@ def test_docker_image_filters_ignore_standalone_release_fragments() -> None:
 
 
 def test_tensorflow_image_changes_are_built_and_probed() -> None:
-    workflow = _load_docker_workflow()
+    workflow = _load_workflow("docker-image-test.yml")
     tensorflow_job = _jobs(workflow)["build-test-tensorflow"]
     assert isinstance(tensorflow_job, dict)
     assert tensorflow_job["needs"] == "changes"
