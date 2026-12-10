@@ -46,29 +46,27 @@ def _proto4_short_unicode(value: str) -> bytes:
     return b"\x8c" + bytes([len(encoded)]) + encoded
 
 
-def test_orbax_metadata_regex_patterns_are_detected(tmp_path: Path) -> None:
+def test_orbax_directory_reports_both_metadata_and_pickle_threats(tmp_path: Path) -> None:
     checkpoint_dir = tmp_path / "orbax_checkpoint"
     _write_orbax_metadata(
         checkpoint_dir,
         {
-            "version": "0.1.0",
             "type": "orbax_checkpoint",
-            "jax_config": {
-                "runtime_hook": "jax.experimental.host_callback.call(os.system, 'id')",
-            },
+            "restore_fn": "eval",
+            "jax_config": {"runtime_hook": "jax.experimental.host_callback.call(os.system, 'id')"},
         },
+    )
+    (checkpoint_dir / "checkpoint").write_bytes(
+        b"\x80\x03cos\nsystem\nq\x00X\x06\x00\x00\x00whoamiq\x01\x85q\x02Rq\x03."
     )
 
     result = JaxCheckpointScanner().scan(str(checkpoint_dir))
 
     assert result.success
-    failed_checks = [check for check in result.checks if check.status == CheckStatus.FAILED]
-    assert any(
-        check.name == "Orbax Pattern Security Check"
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details["pattern"] == r"jax\.experimental\.host_callback\.call"
-        for check in failed_checks
-    )
+    critical = [issue.details for issue in result.issues if issue.severity == IssueSeverity.CRITICAL]
+    assert any(details.get("restore_fn") == "eval" for details in critical)
+    assert any(details.get("context") == "orbax_metadata.jax_config.runtime_hook" for details in critical)
+    assert any(details.get("global") == "os.system" for details in critical)
 
 
 def test_orbax_dangerous_restore_fn_is_flagged_as_critical(tmp_path: Path) -> None:
@@ -474,7 +472,7 @@ def test_oversized_orbax_doc_like_metadata_prefix_remains_benign(tmp_path: Path)
 
 def test_orbax_directory_accounting_uses_inspected_files_only(tmp_path: Path) -> None:
     checkpoint_dir = tmp_path / "orbax_with_unrelated_descendant"
-    _write_orbax_metadata(checkpoint_dir, {"type": "orbax_checkpoint", "framework": "jax"})
+    _write_orbax_metadata(checkpoint_dir, {"type": "orbax_checkpoint", "version": "0.1.0", "format": "flax"})
     nested_dir = checkpoint_dir / "nested"
     nested_dir.mkdir()
     unrelated_payload = nested_dir / "unrelated.bin"
@@ -484,6 +482,10 @@ def test_orbax_directory_accounting_uses_inspected_files_only(tmp_path: Path) ->
     metadata_size = (checkpoint_dir / "metadata.json").stat().st_size
 
     assert result.success is True
+    assert not any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    assert result.metadata["checkpoint_type"] == "orbax_checkpoint"
+    assert result.metadata["orbax_version"] == "0.1.0"
+    assert result.metadata["save_format"] == "flax"
     assert result.bytes_scanned == metadata_size
     assert result.metadata["total_size"] == metadata_size
     assert result.metadata["orbax_files_inspected"] == 1

@@ -1156,14 +1156,13 @@ class TestSecretsDetector:
 
         assert _basic_auth_findings(findings) == []
 
-    def test_basic_auth_custom_pattern_without_capture_group_does_not_crash(self) -> None:
+    def test_basic_auth_custom_pattern_without_capture_group_reports_the_full_match(self) -> None:
         detector = SecretsDetector(
             config={"patterns": [(r"Basic +[A-Za-z]+", "Basic Auth Credentials")], "require_high_confidence": False}
         )
-
-        findings = detector.scan_text("Authorization: Basic prose", context="auth-config")
-
-        assert isinstance(findings, list)
+        (finding,) = detector.scan_text("Authorization: Basic prose", context="auth-config")
+        assert finding["secret_type"] == "Basic Auth Credentials"
+        assert (finding["position"], finding["length"]) == (len("Authorization: "), len("Basic prose"))
 
     def test_basic_auth_valid_token_without_header_key_is_ignored_in_structured_data(self) -> None:
         detector = SecretsDetector()
@@ -1221,23 +1220,14 @@ class TestSecretsDetector:
         # Test RSA private key header
         _assert_secret_type_detection(("-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA..."), ("Private Key"))
 
-    def test_high_entropy_detection(self):
-        """Test detection of high-entropy regions."""
-        detector = SecretsDetector()
+    @pytest.mark.parametrize(("size", "positions"), [(1_048_575, [0]), (1_048_576, [])])
+    def test_entropy_scan_size_limit_does_not_hide_explicit_credentials(self, size: int, positions: list[int]) -> None:
+        encoded = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        sample = encoded + b"\npassword=super_secret_password_123\n"
+        findings = SecretsDetector().scan_bytes(sample.ljust(size, b"\xff"))
 
-        # Create high-entropy binary data (random-like)
-        import secrets
-
-        # Create data that will trigger entropy detection
-        # It needs to be small enough to be scanned (< 1MB) but have very high entropy
-        high_entropy_data = secrets.token_bytes(128)
-
-        findings = detector.scan_bytes(high_entropy_data)
-        # Since our entropy detection is conservative (to avoid false positives),
-        # we may not always detect small random chunks as secrets
-        # This is by design to reduce false positives
-        # Let's test that we can at least scan without errors
-        assert isinstance(findings, list)
+        assert [f["position"] for f in findings if f["type"] == "high_entropy_region"] == positions
+        assert any(f.get("secret_type") == "Hardcoded Password" and f["severity"] == "CRITICAL" for f in findings)
 
     def test_detect_password_in_text_backed_bytes(self) -> None:
         """Structured credentials inside bytes should not be dropped wholesale."""
