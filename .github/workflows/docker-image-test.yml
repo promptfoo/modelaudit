@@ -16,6 +16,9 @@ on:
       - ".github/workflows/docker-image-test.yml"
       - "LICENSE"
       - ".github/scripts/fetch-verified-release.sh"
+      - "docker-entrypoint.py"
+      - "docker-runtime.sh"
+      - "tests/docker_runtime.py"
   push:
     branches:
       - main
@@ -52,6 +55,9 @@ jobs:
               - '.github/workflows/docker-image-test.yml'
               - 'LICENSE'
               - '.github/scripts/fetch-verified-release.sh'
+              - 'docker-entrypoint.py'
+              - 'docker-runtime.sh'
+              - 'tests/docker_runtime.py'
             full-image:
               - 'Dockerfile.full'
               - 'docker-install-rust.sh'
@@ -60,6 +66,9 @@ jobs:
               - '.github/workflows/docker-image-test.yml'
               - 'LICENSE'
               - '.github/scripts/fetch-verified-release.sh'
+              - 'docker-entrypoint.py'
+              - 'docker-runtime.sh'
+              - 'tests/docker_runtime.py'
             tensorflow-image:
               - 'Dockerfile.tensorflow'
               - 'docker-install-rust.sh'
@@ -70,6 +79,8 @@ jobs:
               - '.github/workflows/docker-image-test.yml'
               - 'LICENSE'
               - '.github/scripts/fetch-verified-release.sh'
+              - 'docker-runtime.sh'
+              - 'tests/docker_runtime.py'
 
   build-test-lightweight:
     name: Build and Test Lightweight Docker Image
@@ -96,6 +107,13 @@ jobs:
           cache-to: type=gha,mode=max,scope=lightweight
           build-args: &inline-cache-build-args |
             BUILDKIT_INLINE_CACHE=1
+
+      - name: Check minimal runtime
+        env:
+          VARIANT: lightweight
+        run: &check-runtime |
+          docker run --rm -i --network none --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges --entrypoint python "modelaudit:$VARIANT" -I - "$VARIANT" < tests/docker_runtime.py
 
       - name: Test lightweight container help command
         run: |
@@ -179,6 +197,11 @@ jobs:
           build-args: *inline-cache-build-args
         timeout-minutes: 60 # Increased timeout for ML dependency build
 
+      - name: Check minimal runtime
+        env:
+          VARIANT: full
+        run: *check-runtime
+
       - name: Test full container help command
         run: |
           docker run --rm modelaudit:full --help
@@ -244,6 +267,11 @@ jobs:
           load: true
           cache-from: type=gha,scope=tensorflow
           cache-to: type=gha,mode=max,scope=tensorflow
+
+      - name: Check minimal runtime
+        env:
+          VARIANT: tensorflow
+        run: *check-runtime
 
       - name: Test TensorFlow container help command
         run: |
