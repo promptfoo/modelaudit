@@ -1065,8 +1065,13 @@ def _trusted_executable_value_snapshot(value: object) -> _TrustedExecutableValue
         builtins_namespace = object.__getattribute__(function, "__builtins__")
         if type(globals_namespace) is not dict or type(builtins_namespace) is not dict:
             return _runtime_value_snapshot(value), tuple(referenced_globals), False
-        referenced_names = _code_referenced_names(function.__code__)
-        attribute_paths = _code_global_attribute_paths(function.__code__)
+        code = function.__code__
+        referenced_names = _code_referenced_names(code)
+        attribute_paths = (
+            _zip_reader_paths()
+            if code is _ZIP_READER_CODE and _zip_reader_paths is not None
+            else _code_global_attribute_paths(code)
+        )
         global_names = tuple(name for name in sorted(referenced_names) if name in globals_namespace)
         builtin_names = tuple(
             name for name in sorted(referenced_names) if name not in globals_namespace and name in builtins_namespace
@@ -1232,6 +1237,13 @@ def _trusted_executable_value_matches_snapshot(
     return True
 
 
+# Reuse only immutable bytecode paths, after the usual namespace checks. Never hash untrusted code.
+_ZIP_READER_CODE = _ZIP_READ_DIRECTORY.__code__ if _is_exact_function(_ZIP_READ_DIRECTORY) else None
+_zip_reader_paths = (
+    lru_cache(maxsize=1)(partial(_code_global_attribute_paths, _ZIP_READER_CODE))
+    if _ZIP_READER_CODE is not None
+    else None
+)
 _ZIP_READ_DIRECTORY_SNAPSHOT = _trusted_executable_value_snapshot(_ZIP_READ_DIRECTORY)
 
 
