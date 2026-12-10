@@ -67,6 +67,89 @@ def test_tokenizer_privacy_preserves_template_checks_and_scanner_selection(tmp_p
         assert not any(issue.details.get("indicator") == "email" for issue in selected.issues)
 
 
+@pytest.mark.parametrize("bundle", ["zip", "gztar", "double-gzip", "double-gzip-mxnet"])
+@pytest.mark.parametrize("malicious", [True, False], ids=["malicious", "benign"])
+def test_compressed_tokenizer_keeps_its_name_across_archive_members(
+    tmp_path: Path, bundle: str, malicious: bool
+) -> None:
+    token = _EMAIL if malicious else "sample.person.example.org"
+    template = "{{ ''.__class__.__mro__[1].__subclasses__() }}" if malicious else "{{ messages }}"
+    # Put the target token and template past the 64 KiB probe for nested gzip.
+    vocab = {f"word{i}": i for i in range(4500)} if bundle == "double-gzip" else {}
+    vocab[token] = len(vocab)
+    fields: dict[str, object] = {"model": {"type": "BPE", "vocab": vocab}, "chat_template": template}
+    mxnet = bundle == "double-gzip-mxnet"
+    if mxnet:
+        fields.update(nodes=[{"op": "null", "name": "x", "inputs": []}], arg_nodes=[0], heads=[[0, 0, 0]])
+    tokenizer = write_hf_tokenizer_json(tmp_path / "tokenizer.json", fields)
+    folder = tmp_path / "release"
+    folder.mkdir()
+    member = folder / "tokenizer.json.gz"
+    member.write_bytes(gzip.compress(tokenizer.read_bytes(), mtime=0))
+    archive = (
+        Path(shutil.make_archive(str(tmp_path / "bundle"), bundle, folder)) if bundle in {"zip", "gztar"} else member
+    )
+    wrapped = tmp_path / f"{archive.name}.gz"
+    wrapped.write_bytes(gzip.compress(archive.read_bytes(), mtime=0))
+
+    result = scan_model_directory_or_file(str(wrapped), cache_enabled=False)
+    assert result.success
+    assert determine_exit_code(result) == int(malicious)
+    assert sum(issue.details.get("indicator") == "email" for issue in result.issues) == int(malicious)
+
+    assert sum(check.name == "MXNet Companion Artifact Check" for check in result.checks) == int(mxnet)
+    expected = CheckStatus.FAILED if malicious else CheckStatus.PASSED
+    template_check = "Jinja2 Template Injection Detection" if malicious else "Jinja2 SSTI Analysis"
+    for prefix in ("Tokenizer Privacy", template_check):
+        matches = [check for check in result.checks if check.name.startswith(prefix)]
+        assert [check.status for check in matches] == [expected]
+        location = matches[0].location or ""
+        assert location.startswith(str(wrapped))
+        assert member.name in location.removeprefix(str(wrapped))
+
+
+@pytest.mark.parametrize("name", ["tokenizer.json", "spiece.vocab", "tokenizer.model"])
+@pytest.mark.parametrize("malicious", [True, False], ids=["malicious", "benign"])
+def test_nested_vocabulary_keeps_privacy_and_binary_checks(tmp_path: Path, name: str, malicious: bool) -> None:
+    address = _EMAIL if malicious else "example.org"
+    token = "__import__('os').system('id')" if malicious else "import"
+    if name == "tokenizer.json":
+        payload = write_hf_tokenizer_json(
+            tmp_path / name, {"model": {"type": "BPE", "vocab": {address: 0, token: 1}}}
+        ).read_bytes()
+    elif name == "tokenizer.model":
+        payload = (
+            Path(__file__).parent / "assets/samples/sentencepiece/custom_unknown_disabled_specials.model"
+        ).read_bytes()
+        if malicious:
+            # Keep both ModelProto fields the same length.
+            payload = payload.replace("▁token".encode(), b"a@b.test").replace(b"corpus.txt", b"__import__")
+    else:
+        payload = f"<unk>\t0\n▁{address}\t-1\n{token}\t-2\n".encode()
+    wrapper = tmp_path / f"{name}.gz.gz"
+    wrapper.write_bytes(gzip.compress(gzip.compress(payload, mtime=0), mtime=0))
+
+    result = scan_model_directory_or_file(str(wrapper), cache_enabled=False)
+    assert result.success
+    assert determine_exit_code(result) == int(malicious)
+    assert sum(check.name.startswith("Tokenizer Privacy") for check in result.checks) == 1
+    assert any(issue.details.get("indicator") == "email" for issue in result.issues) == malicious
+    assert any(issue.rule_code == "S902" and "__import__" in issue.message for issue in result.issues) == malicious
+
+
+@pytest.mark.parametrize("name", ["tokenizer.json", "spiece.vocab"])
+def test_nested_tokenizer_name_cannot_hide_protocol_zero_pickle(tmp_path: Path, name: str) -> None:
+    # The hexadecimal INT is valid protocol 0 but evades the text-file pickle probe.
+    payload = b"cos\nsystem\n(S'echo fixture'\ntR0I0x1\n."
+    wrapper = tmp_path / f"{name}.gz.gz"
+    wrapper.write_bytes(gzip.compress(gzip.compress(payload, mtime=0), mtime=0))
+    result = scan_model_directory_or_file(str(wrapper), cache_enabled=False)
+    assert determine_exit_code(result) == 1
+    assert any(
+        issue.rule_code == "S201" and issue.details.get("associated_global") == "os.system" for issue in result.issues
+    )
+
+
 @pytest.mark.parametrize(
     ("payload", "owner"),
     [

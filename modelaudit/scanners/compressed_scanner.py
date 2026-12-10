@@ -16,7 +16,7 @@ from typing import Any, ClassVar, Literal
 
 from .. import core
 from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, mark_inconclusive_scan_result
-from ..utils.file._compression import is_zlib_header
+from ..utils.file._compression import COMPRESSED_WRAPPER_NAME_CONFIG_KEY, compressed_wrapper_name, is_zlib_header
 from ..utils.file.detection import (
     _is_malformed_sentencepiece_model_proto_candidate_file,
     is_sentencepiece_model_proto_file,
@@ -25,6 +25,7 @@ from ..utils.tokenizer_audit import tokenizer_audit_scope
 from ._archive_config import get_archive_depth
 from ._archive_locations import rewrite_extracted_member_location
 from ._archive_outcomes import member_scan_incomplete
+from .archive_dispatch import _merge_composed_scan_result
 from .archive_member_security import scan_archive_member_for_known_risks
 from .base import BaseScanner, Check, Issue, IssueSeverity, ScanResult
 
@@ -171,7 +172,6 @@ class CompressedScanner(BaseScanner):
     _STREAM_DECODE_INCONCLUSIVE_REASON: ClassVar[str] = "compressed_stream_decode_failed"
     _PYTHON_PAYLOAD_INCONCLUSIVE_REASON: ClassVar[str] = "compressed_python_payload_analysis_incomplete"
     _EXECUTABLE_PAYLOAD_INCONCLUSIVE_REASON: ClassVar[str] = "compressed_executable_payload_analysis_incomplete"
-    _LOGICAL_WRAPPER_NAME_CONFIG: ClassVar[str] = "_compressed_logical_wrapper_name"
 
     def __init__(self, config: dict[str, Any] | None = None):
         super().__init__(config)
@@ -1005,20 +1005,54 @@ class CompressedScanner(BaseScanner):
                 return
 
     @classmethod
-    def _scan_decompressed_file(cls, path: str, config: dict[str, Any]) -> ScanResult:
-        if config[cls._LOGICAL_WRAPPER_NAME_CONFIG].lower() != "tokenizer.json":
-            return core.scan_file(path, config)
+    def _tokenizer_filename(cls, path: str, name: str, binary_format: str | None) -> str | None:
+        if name == "tokenizer.json":
+            if binary_format is not None:
+                # A protocol-0 pickle can look like plain text. Reserve canonical
+                # JSON routing (including mixed model formats) for object candidates.
+                with open(path, "rb") as source:
+                    prefix = source.read(1024).removeprefix(b"\xef\xbb\xbf").lstrip()
+                if prefix and not prefix.startswith(b"{"):
+                    return None
+            return "tokenizer.json"
+        if name.endswith(".vocab") and binary_format in {"unknown", "pytorch_binary"}:
+            return "spiece.vocab"
+        if (
+            name.endswith((".model", ".proto")) or name in {"tokenizer", "sentencepiece", "spiece"}
+        ) and cls._is_sentencepiece_candidate(path):
+            return "tokenizer" + Path(name).suffix
+        return None
 
-        # Give all scanners the canonical name while routing the extracted bytes.
+    @classmethod
+    def _scan_decompressed_file(cls, path: str, name: str, config: dict[str, Any]) -> ScanResult:
+        binary = path.endswith(".bin")
+        if not binary and name.lower() != "tokenizer.json":
+            return core.scan_file(path, {**config, COMPRESSED_WRAPPER_NAME_CONFIG_KEY: {path: name}})
+
+        # Keep companion lookup private and avoid a predictable self-reference.
         with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as directory:
-            named_path = os.path.join(directory, "tokenizer.json")
-            os.replace(path, named_path)
+            local = os.path.join(directory, os.path.basename(path))
+            os.replace(path, local)
             try:
-                inner = core.scan_file(named_path, config)
-                cls._rewrite_inner_locations(inner, named_path, path)
-                return inner
+                binary_format = core.detect_file_format(local) if binary else None
+                filename = cls._tokenizer_filename(local, name.lower(), binary_format)
+                primary = None
+                if filename is None or binary_format == "pytorch_binary":
+                    primary = core.scan_file(local, {**config, COMPRESSED_WRAPPER_NAME_CONFIG_KEY: {local: name}})
+                    cls._rewrite_inner_locations(primary, local, path)
+                    if filename is None:
+                        return primary
+
+                named_path = os.path.join(directory, filename)
+                os.replace(local, named_path)
+                local = named_path
+                result = core.scan_file(local, config)
+                cls._rewrite_inner_locations(result, local, path)
+                if primary is not None:
+                    _merge_composed_scan_result(result, primary)
+                return result
             finally:
-                os.replace(named_path, path)
+                os.replace(local, path)
 
     def _merge_decompressed_payload_results(
         self,
@@ -1032,6 +1066,7 @@ class CompressedScanner(BaseScanner):
     ) -> None:
         """Route bounded decompressed output and merge every reachable finding."""
         nested_config = dict(self.config)
+        nested_config.pop(COMPRESSED_WRAPPER_NAME_CONFIG_KEY, None)
         nested_config.pop(ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY, None)
         nested_config.pop(ALLOW_ZERO_PADDING_TRAILING_CONFIG_KEY, None)
         nested_config.pop(COMPRESSED_SOURCE_SIZE_LIMIT_CONFIG_KEY, None)
@@ -1041,14 +1076,11 @@ class CompressedScanner(BaseScanner):
         nested_config["_archive_depth"] = depth + 1
         # Extracted temp paths are removed after this scan and cannot yield reusable cache entries.
         nested_config["cache_enabled"] = False
-        logical_wrapper_name = self.config.get(self._LOGICAL_WRAPPER_NAME_CONFIG, path)
-        if not isinstance(logical_wrapper_name, str) or not logical_wrapper_name:
-            logical_wrapper_name = path
-        security_name = self._derive_inner_security_name(logical_wrapper_name)
-        nested_config[self._LOGICAL_WRAPPER_NAME_CONFIG] = security_name
-        inner_result = self._scan_decompressed_file(temp_path, nested_config)
+        wrapper_name = compressed_wrapper_name(path, self.config)
+        security_name = self._derive_inner_security_name(wrapper_name)
+        inner_result = self._scan_decompressed_file(temp_path, security_name, nested_config)
 
-        inner_display = self._derive_inner_display_name(path)
+        inner_display = self._derive_inner_display_name(wrapper_name)
         provenance = f"{path} -> {inner_display}"
         self._rewrite_inner_locations(inner_result, temp_path, provenance)
         self._scan_decompressed_payload_security(
@@ -1076,7 +1108,7 @@ class CompressedScanner(BaseScanner):
         result.merge_member_result(inner_result, inner_display)
         if len(member_temp_paths) > 1:
             for member_index, member_temp_path in enumerate(member_temp_paths, start=1):
-                member_result = self._scan_decompressed_file(member_temp_path, nested_config)
+                member_result = self._scan_decompressed_file(member_temp_path, security_name, nested_config)
                 if self._is_transport_fragment_member(inner_result, member_result):
                     continue
                 member_provenance = f"{provenance}#member-{member_index}"
