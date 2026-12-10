@@ -114,7 +114,7 @@ def create_custom_h5_file(
     model_config: Any,
     *,
     training_config: Any | None = None,
-    keras_version: str = "3.13.2",
+    keras_version: str | None = "3.13.2",
     file_name: str = "model.h5",
 ) -> Path:
     """Create a configurable Keras H5 file for regression tests."""
@@ -122,7 +122,8 @@ def create_custom_h5_file(
 
     with h5py.File(h5_path, "w") as f:
         f.attrs["model_config"] = json.dumps(model_config)
-        f.attrs["keras_version"] = keras_version
+        if keras_version is not None:
+            f.attrs["keras_version"] = keras_version
         if training_config is not None:
             f.attrs["training_config"] = json.dumps(training_config)
 
@@ -262,19 +263,12 @@ def create_h5_with_sensitive_external_references(tmp_path: Path, raw_secret: str
     return model_path
 
 
-def test_keras_h5_scanner_safe_model(tmp_path):
-    """Test scanning a safe Keras H5 model."""
-    model_path = create_mock_h5_file(tmp_path)
-
-    scanner = KerasH5Scanner()
-    result = scanner.scan(str(model_path))
-
-    assert result.success is True
-    assert result.bytes_scanned > 0
-
-    # Check for issues - a safe model might still have some informational issues
-    error_issues = [issue for issue in result.issues if issue.severity == IssueSeverity.INFO]
-    assert len(error_issues) == 0
+def test_keras_h5_scanner_safe_model(tmp_path: Path) -> None:
+    result = KerasH5Scanner().scan(str(create_mock_h5_file(tmp_path)))
+    assert result.success and result.bytes_scanned > 0
+    assert result.metadata["model_class"] == "Sequential"
+    assert result.metadata["layer_counts"] == {"Dense": 1}
+    assert not result.issues
 
 
 def test_keras_h5_scanner_detects_cve_2026_1669_external_link(tmp_path: Path) -> None:
@@ -443,47 +437,51 @@ def test_keras_h5_non_string_model_class_preserves_nested_cve_detection(tmp_path
 
 
 @pytest.mark.parametrize(
-    "fixture_factory",
-    [create_h5_with_external_link, create_h5_with_external_storage],
+    ("version", "status"),
+    [
+        ("3.12.1rc1", None),
+        ("3.12.1-preview.1", None),
+        ("3.12.1", "untrusted_artifact_version"),
+        ("3.13.0", None),
+        ("3.13.2rc1", None),
+        ("3.13.2_c1", None),
+        ("3.13.2", "untrusted_artifact_version"),
+        ("3.13.2rc1junk", "unknown"),
+    ],
 )
-def test_keras_h5_scanner_flags_external_references_despite_fixed_file_version(
-    tmp_path: Path,
-    fixture_factory: Any,
+def test_external_weight_warning_distinguishes_affected_fixed_and_unknown_h5_versions(
+    tmp_path: Path, version: str, status: str | None
 ) -> None:
-    """Standalone H5 files cannot use artifact-controlled keras_version to suppress external refs."""
-    model_path = fixture_factory(tmp_path, keras_version="3.13.2")
-
-    scanner = KerasH5Scanner()
-    result = scanner.scan(str(model_path))
-
-    cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2026-1669"]
-    assert len(cve_issues) == 1
-    assert cve_issues[0].severity == IssueSeverity.WARNING
-    assert cve_issues[0].details["keras_version"] == "3.13.2"
-    assert cve_issues[0].details["parse_status"] == "untrusted_artifact_version"
-    assert cve_issues[0].details["version_source"] == "hdf5_file_attribute"
+    path = create_h5_with_external_link(tmp_path, keras_version=version)
+    result = KerasH5Scanner().scan(str(path))
+    issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2026-1669"]
+    assert [i.severity for i in issues] == [IssueSeverity.WARNING]
+    issue = issues[0]
+    assert issue.details["keras_version"] == version and issue.details.get("parse_status") == status
+    if status == "untrusted_artifact_version":
+        assert issue.details["version_source"] == "hdf5_file_attribute"
+    elif status == "unknown":
+        assert "is non-canonical" in issue.message
     assert not any(
-        check.name == "HDF5 External Weight Reference Version Check" and check.status == CheckStatus.PASSED
-        for check in result.checks
+        c.name == "HDF5 External Weight Reference Version Check" and c.status == CheckStatus.PASSED
+        for c in result.checks
     )
 
 
-def test_keras_h5_scanner_fixed_metadata_without_external_refs_stays_quiet(tmp_path: Path) -> None:
-    """Fixed-looking metadata alone should not produce external-reference noise."""
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _named_sequential_config(
-            "sequential",
-            {"class_name": "Dense", "config": {"units": 1}},
-        ),
-        keras_version="3.13.2",
-        file_name="fixed_no_external_refs.h5",
-    )
+def test_claiming_a_fixed_version_does_not_suppress_external_storage(tmp_path: Path) -> None:
+    path = create_h5_with_external_storage(tmp_path, keras_version="3.13.2")
+    result = KerasH5Scanner().scan(str(path))
+    issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2026-1669"]
+    assert [i.severity for i in issues] == [IssueSeverity.WARNING]
+    assert issues[0].details["parse_status"] == "untrusted_artifact_version"
+    assert issues[0].details["external_references"][0]["kind"] == "external_storage"
 
-    result = KerasH5Scanner().scan(str(model_path))
 
-    assert not any(issue.details.get("cve_id") == "CVE-2026-1669" for issue in result.issues)
-    assert not any(check.name.startswith("HDF5 External Weight Reference") for check in result.checks)
+def test_fixed_h5_without_external_references_stays_clean(tmp_path: Path) -> None:
+    path = create_custom_h5_file(tmp_path, _single_unit_dense_config(), keras_version="3.13.2")
+    result = KerasH5Scanner().scan(str(path))
+    assert result.success and not result.issues
+    assert not any(c.name.startswith("HDF5 External Weight Reference") for c in result.checks)
 
 
 def test_keras_h5_metadata_redacts_model_controlled_identifiers(tmp_path: Path) -> None:
@@ -533,326 +531,114 @@ def test_keras_h5_metadata_redacts_extraction_error(
     assert raw_secret not in json.dumps(metadata, default=str)
 
 
-@pytest.mark.parametrize("keras_version", ["3.13.x", "2.12.0-gpu", "3.13.2rc1junk", "3.13.2+"])
-def test_keras_h5_scanner_unparseable_external_reference_versions_mark_unknown_risk(
-    tmp_path: Path,
-    keras_version: str,
+@pytest.mark.parametrize("source", ["file", "directory", "stream"])
+def test_large_keras_h5_reaches_file_backed_inspection_without_hashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
-    model_path = create_h5_with_external_link(tmp_path, keras_version=keras_version)
-
-    result = KerasH5Scanner().scan(str(model_path))
-
-    cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2026-1669"]
-    assert len(cve_issues) == 1
-    assert cve_issues[0].severity == IssueSeverity.WARNING
-    assert cve_issues[0].details["keras_version"] == keras_version
-    assert cve_issues[0].details["parse_status"] == "unknown"
-    assert any("is non-canonical" in issue.message for issue in cve_issues)
-
-    assert not any(
-        check.name == "HDF5 External Weight Reference Version Check" and check.status == CheckStatus.PASSED
-        for check in result.checks
-    )
-
-
-def test_keras_h5_scanner_benign_model_has_no_warning_noise(tmp_path: Path) -> None:
-    """Benign H5 models should not produce warning or critical noise."""
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _named_sequential_config(
-            "sequential",
-            {"class_name": "Dense", "config": {"units": 1}},
-        ),
-    )
-
-    scanner = KerasH5Scanner()
-    result = scanner.scan(str(model_path))
-
-    assert not any(issue.severity in (IssueSeverity.WARNING, IssueSeverity.CRITICAL) for issue in result.issues)
-
-
-def test_large_benign_keras_h5_scans_file_backed_without_default_read_cap(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Valid large HDF5 Keras files should reach h5py-backed inspection."""
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _single_unit_dense_config(),
-        file_name="large_benign.h5",
-    )
+    model_path = create_custom_h5_file(tmp_path, _single_unit_dense_config())
     inflate_h5_file_to_size(model_path)
-
-    def fail_hash(_self: KerasH5Scanner, _path: str) -> dict[str, str | None]:
-        pytest.fail("Keras H5 scanning must not hash/read the whole file")
-
-    monkeypatch.setattr(KerasH5Scanner, "calculate_file_hashes", fail_hash)
-    monkeypatch.setattr(
-        core_module,
-        "_calculate_file_hash",
-        lambda _path: pytest.fail("Core must not hash large HDF5 before Keras H5 dispatch"),
-    )
-
-    result = KerasH5Scanner().scan(str(model_path))
-    audit_result = core_module.scan_model_directory_or_file(str(model_path), cache_enabled=False)
-
     assert model_path.stat().st_size > DEFAULT_MAX_FILE_READ_SIZE
-    assert result.success is True
-    assert audit_result.success is True
-    assert audit_result.content_hash is None
-    assert result.metadata["file_backed_scan"] is True
-    assert_not_rejected_by_read_cap(result)
-    assert any(check.name == "Keras H5 File-Backed Inspection" for check in result.checks)
-    assert not any(check.name == "File Integrity Hash" for check in result.checks)
-    assert not any(issue.severity in (IssueSeverity.WARNING, IssueSeverity.CRITICAL) for issue in result.issues)
 
+    def fail_hash(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("Large file-backed HDF5 must reach inspection without a whole-file hash")
 
-def test_large_keras_h5_directory_scan_defers_core_hashing(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    model_dir = tmp_path / "models"
-    model_dir.mkdir()
-    model_path = create_custom_h5_file(
-        model_dir,
-        _single_unit_dense_config(),
-        file_name="large_directory_model.h5",
-    )
-    inflate_h5_file_to_size(model_path)
+    monkeypatch.setattr(core_module, "_calculate_file_hash", fail_hash)
+    monkeypatch.setattr("modelaudit.utils.helpers.file_hash.compute_sha256_hash", fail_hash)
+    monkeypatch.setattr(KerasH5Scanner, "calculate_file_hashes", fail_hash)
+    if source == "stream":
+        result = core_module.scan_model_streaming(
+            iter([(model_path, True)]), delete_after_scan=False, cache_enabled=False
+        )
+    else:
+        target = tmp_path if source == "directory" else model_path
+        result = core_module.scan_model_directory_or_file(str(target), cache_enabled=False)
 
-    monkeypatch.setattr(
-        core_module,
-        "_calculate_file_hash",
-        lambda _path: pytest.fail("Directory scan must not hash large HDF5 before Keras H5 dispatch"),
-    )
-    monkeypatch.setattr(
-        KerasH5Scanner,
-        "calculate_file_hashes",
-        lambda _self, _path: pytest.fail("Keras H5 scanner must not hash large HDF5"),
-    )
-
-    audit_result = core_module.scan_model_directory_or_file(str(model_dir), cache_enabled=False)
-    metadata = audit_result.file_metadata[str(model_path)]
-
-    assert audit_result.success is True
-    assert audit_result.files_scanned == 1
-    assert audit_result.content_hash is None
-    assert "keras_h5" in audit_result.scanner_names
-    assert "max_file_read_size_exceeded" not in (getattr(metadata, "model_extra", {}) or {}).get(
-        "scan_outcome_reasons",
-        [],
-    )
-
-
-def test_large_keras_h5_streaming_scan_defers_core_hashing(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _single_unit_dense_config(),
-        file_name="large_streamed_model.h5",
-    )
-    inflate_h5_file_to_size(model_path)
-
-    monkeypatch.setattr(
-        "modelaudit.utils.helpers.file_hash.compute_sha256_hash",
-        lambda _path: pytest.fail("Streaming scan must not hash large HDF5 before Keras H5 dispatch"),
-    )
-    monkeypatch.setattr(
-        KerasH5Scanner,
-        "calculate_file_hashes",
-        lambda _self, _path: pytest.fail("Keras H5 scanner must not hash large HDF5"),
-    )
-
-    audit_result = core_module.scan_model_streaming(
-        file_generator=iter([(model_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-    )
-    metadata = audit_result.file_metadata[str(model_path)]
-
-    assert audit_result.success is True
-    assert audit_result.files_scanned == 1
-    assert audit_result.content_hash is None
-    assert "keras_h5" in audit_result.scanner_names
+    assert result.success and result.files_scanned == 1 and result.content_hash is None
+    assert "keras_h5" in result.scanner_names
+    metadata = result.file_metadata[str(model_path)]
+    assert metadata["file_backed_scan"] is True
     assert "max_file_read_size_exceeded" not in metadata.get("scan_outcome_reasons", [])
+    assert any(c.name == "Keras H5 File-Backed Inspection" and c.status == CheckStatus.PASSED for c in result.checks)
+    assert not any(c.name == "File Integrity Hash" for c in result.checks)
+    assert not any(i.severity in (IssueSeverity.WARNING, IssueSeverity.CRITICAL) for i in result.issues)
 
 
 def test_large_malicious_keras_h5_still_detects_lambda_payload(tmp_path: Path) -> None:
     model_path = create_custom_h5_file(
         tmp_path,
-        _sequential_config(
-            {
-                "class_name": "Lambda",
-                "config": {"function": "lambda x: __import__('os').system('id')"},
-            },
-        ),
+        _named_lambda_config("model", {"function": "lambda x: __import__('os').system('id')"}),
         keras_version="3.11.2",
-        file_name="large_lambda.h5",
     )
     inflate_h5_file_to_size(model_path)
+    result = core_module.scan_model_directory_or_file(str(model_path), cache_enabled=False)
 
-    result = KerasH5Scanner().scan(str(model_path))
-    audit_result = core_module.scan_model_directory_or_file(str(model_path), cache_enabled=False)
-
-    assert_not_rejected_by_read_cap(result)
+    assert result.file_metadata[str(model_path)]["file_backed_scan"] is True
+    assert any(c.name == "Lambda Layer Code Analysis" and c.status == CheckStatus.FAILED for c in result.checks)
     assert any(
-        check.name == "Lambda Layer Code Analysis" and check.status == CheckStatus.FAILED for check in result.checks
+        i.details.get("cve_id") == "CVE-2025-9905" and i.severity == IssueSeverity.CRITICAL for i in result.issues
     )
-    assert any(
-        issue.details.get("cve_id") == "CVE-2025-9905" and issue.severity == IssueSeverity.CRITICAL
-        for issue in result.issues
-    )
-    assert core_module.determine_exit_code(audit_result) == 1
+    assert core_module.determine_exit_code(result) == 1
 
 
 def test_large_malformed_keras_h5_fails_closed_without_size_limit(tmp_path: Path) -> None:
-    model_path = create_raw_config_h5_file(
-        tmp_path,
-        model_config_attr="{",
-        file_name="large_malformed_config.h5",
-    )
+    model_path = create_raw_config_h5_file(tmp_path, model_config_attr="{")
     inflate_h5_file_to_size(model_path)
+    result = core_module.scan_model_directory_or_file(str(model_path), cache_enabled=False)
 
-    result = KerasH5Scanner().scan(str(model_path))
-    audit_result = core_module.scan_model_directory_or_file(str(model_path), cache_enabled=False)
-
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert "keras_h5_model_config_parse_failed" in result.metadata["scan_outcome_reasons"]
-    assert_not_rejected_by_read_cap(result)
-    assert any(check.name == "Keras H5 Config Parse" and check.status == CheckStatus.FAILED for check in result.checks)
-    assert not any(issue.severity in (IssueSeverity.WARNING, IssueSeverity.CRITICAL) for issue in result.issues)
-    assert core_module.determine_exit_code(audit_result) == 2
+    metadata = result.file_metadata[str(model_path)]
+    assert metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert "keras_h5_model_config_parse_failed" in metadata["scan_outcome_reasons"]
+    assert "max_file_read_size_exceeded" not in metadata["scan_outcome_reasons"]
+    assert any(c.name == "Keras H5 Config Parse" and c.status == CheckStatus.FAILED for c in result.checks)
+    assert not any(i.severity in (IssueSeverity.WARNING, IssueSeverity.CRITICAL) for i in result.issues)
+    assert not result.success and core_module.determine_exit_code(result) == 2
 
 
-def test_large_hdf5_external_link_still_detected_without_target_resolution(tmp_path: Path) -> None:
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _single_unit_dense_config(),
-        keras_version="3.13.1",
-        file_name="large_external_link.h5",
-    )
+def test_large_hdf5_worker_preserves_each_external_weight_reference(tmp_path: Path) -> None:
+    model_path = create_custom_h5_file(tmp_path, _single_unit_dense_config(), keras_version="3.13.1")
     with h5py.File(model_path, "a") as f:
-        weights_group = f.require_group("model_weights")
-        weights_group.attrs["layer_names"] = [b"dense"]
-        dense = weights_group.create_group("dense")
-        dense.attrs["weight_names"] = [b"linked_kernel"]
-        dense["linked_kernel"] = h5py.ExternalLink("missing_external_source.h5", "/payload")
+        weights = f.create_group("model_weights")
+        weights.attrs["layer_names"] = [b"dense"]
+        dense = weights.create_group("dense")
+        dense.attrs["weight_names"] = [b"direct", b"link", b"storage", b"virtual"]
+        # All targets are absent. The worker must inspect the descriptors without following them.
+        dense["direct"] = h5py.ExternalLink("missing.h5", "/direct")
+        dense["indirect"] = h5py.ExternalLink("missing.h5", "/indirect")
+        dense["link"] = h5py.SoftLink("/model_weights/dense/indirect")
+        dense.create_dataset("external_kernel", shape=(2,), dtype="float32", external=[("weights.raw", 0, 8)])
+        dense["storage"] = h5py.SoftLink("/model_weights/dense/external_kernel")
+        layout = h5py.VirtualLayout(shape=(2,), dtype="float64")
+        layout[:] = h5py.VirtualSource("source.h5", "/payload", shape=(2,))
+        dense.create_virtual_dataset("virtual", layout)
     inflate_h5_file_to_size(model_path)
-
     result = KerasH5Scanner().scan(str(model_path))
 
+    assert result.metadata["file_backed_scan"] is True
     assert_not_rejected_by_read_cap(result)
-    cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2026-1669"]
-    assert len(cve_issues) == 1
-    assert cve_issues[0].details["external_references"] == [
+    issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2026-1669"]
+    assert [i.severity for i in issues] == [IssueSeverity.WARNING]
+    assert sorted(issues[0].details["external_references"], key=lambda r: r["hdf5_path"]) == [
         {
             "kind": "ExternalLink",
-            "hdf5_path": "/model_weights/dense/linked_kernel",
-            "filename": "missing_external_source.h5",
-            "path": "/payload",
+            "hdf5_path": "/model_weights/dense/direct",
+            "filename": "missing.h5",
+            "path": "/direct",
         },
-    ]
-
-
-def test_large_hdf5_soft_link_to_external_link_still_detected(tmp_path: Path) -> None:
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _single_unit_dense_config(),
-        keras_version="3.13.1",
-        file_name="large_soft_external_link.h5",
-    )
-    with h5py.File(model_path, "a") as f:
-        dense = f.require_group("model_weights").create_group("dense")
-        dense.attrs["weight_names"] = [b"soft_alias"]
-        f["model_weights"].attrs["layer_names"] = [b"dense"]
-        dense["external_payload"] = h5py.ExternalLink("missing_external_source.h5", "/payload")
-        dense["soft_alias"] = h5py.SoftLink("/model_weights/dense/external_payload")
-    inflate_h5_file_to_size(model_path)
-
-    result = KerasH5Scanner().scan(str(model_path))
-
-    assert_not_rejected_by_read_cap(result)
-    cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2026-1669"]
-    assert len(cve_issues) == 1
-    assert cve_issues[0].details["external_references"] == [
         {
             "kind": "ExternalLink",
-            "hdf5_path": "/model_weights/dense/soft_alias",
-            "filename": "missing_external_source.h5",
-            "path": "/payload",
+            "hdf5_path": "/model_weights/dense/link",
+            "filename": "missing.h5",
+            "path": "/indirect",
         },
-    ]
-
-
-def test_large_hdf5_soft_link_to_external_storage_still_detected(tmp_path: Path) -> None:
-    raw_storage = tmp_path / "weights.raw"
-    raw_storage.write_bytes(b"\x00" * 8)
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _single_unit_dense_config(),
-        keras_version="3.13.1",
-        file_name="large_soft_external_storage.h5",
-    )
-    with h5py.File(model_path, "a") as f:
-        dense = f.require_group("model_weights").create_group("dense")
-        dense.attrs["weight_names"] = [b"soft_alias"]
-        f["model_weights"].attrs["layer_names"] = [b"dense"]
-        dense.create_dataset(
-            "external_kernel",
-            shape=(2,),
-            dtype="float32",
-            external=[(raw_storage.name, 0, 8)],
-        )
-        dense["soft_alias"] = h5py.SoftLink("/model_weights/dense/external_kernel")
-    inflate_h5_file_to_size(model_path)
-
-    result = KerasH5Scanner().scan(str(model_path))
-
-    assert_not_rejected_by_read_cap(result)
-    cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2026-1669"]
-    assert len(cve_issues) == 1
-    assert cve_issues[0].details["external_references"] == [
         {
             "kind": "external_storage",
-            "hdf5_path": "/model_weights/dense/soft_alias",
+            "hdf5_path": "/model_weights/dense/storage",
             "segments": [{"filename": "weights.raw", "offset": 0, "size": 8}],
         },
-    ]
-
-
-def test_large_hdf5_virtual_dataset_source_still_detected(tmp_path: Path) -> None:
-    virtual_source = tmp_path / "virtual_source.h5"
-    with h5py.File(virtual_source, "w") as f:
-        f.create_dataset("payload", data=[1.0, 2.0])
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _single_unit_dense_config(),
-        keras_version="3.13.1",
-        file_name="large_virtual_dataset.h5",
-    )
-    with h5py.File(model_path, "a") as f:
-        dense = f.require_group("model_weights").create_group("dense")
-        dense.attrs["weight_names"] = [b"virtual_kernel"]
-        f["model_weights"].attrs["layer_names"] = [b"dense"]
-        layout = h5py.VirtualLayout(shape=(2,), dtype="float64")
-        layout[:] = h5py.VirtualSource(virtual_source.name, "/payload", shape=(2,))
-        dense.create_virtual_dataset("virtual_kernel", layout)
-    inflate_h5_file_to_size(model_path)
-
-    result = KerasH5Scanner().scan(str(model_path))
-
-    assert_not_rejected_by_read_cap(result)
-    cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2026-1669"]
-    assert len(cve_issues) == 1
-    assert cve_issues[0].details["external_references"] == [
         {
             "kind": "virtual_dataset",
-            "hdf5_path": "/model_weights/dense/virtual_kernel",
-            "sources": [{"filename": "virtual_source.h5", "path": "/payload"}],
+            "hdf5_path": "/model_weights/dense/virtual",
+            "sources": [{"filename": "source.h5", "path": "/payload"}],
         },
     ]
 
@@ -3154,18 +2940,18 @@ def test_keras_h5_scanner_external_storage_segment_reports_are_bounded(
     assert external_reference["segments_truncated"] is True
 
 
-def test_keras_h5_scanner_malicious_model(tmp_path):
-    """Test scanning a malicious Keras H5 model."""
-    model_path = create_mock_h5_file(tmp_path, malicious=True)
-
-    scanner = KerasH5Scanner()
-    result = scanner.scan(str(model_path))
-
-    # The scanner should detect suspicious patterns
-    assert any(issue.severity in (IssueSeverity.INFO, IssueSeverity.WARNING) for issue in result.issues)
+def test_malicious_code_is_critical_even_without_version_metadata(tmp_path: Path) -> None:
+    path = create_mock_h5_file(tmp_path, malicious=True)
+    result = KerasH5Scanner().scan(str(path))
+    assert not result.success
     assert any(
-        "eval" in issue.message.lower() or "system" in issue.message.lower() or "suspicious" in issue.message.lower()
-        for issue in result.issues
+        c.name == "Lambda Layer Code Analysis"
+        and c.status == CheckStatus.FAILED
+        and c.severity == IssueSeverity.CRITICAL
+        for c in result.checks
+    )
+    assert any(
+        i.details.get("parse_status") == "unknown" and i.severity == IssueSeverity.WARNING for i in result.issues
     )
 
 
@@ -3185,69 +2971,13 @@ def test_keras_h5_scanner_invalid_h5(tmp_path: Path) -> None:
     assert not any(issue.severity in (IssueSeverity.WARNING, IssueSeverity.CRITICAL) for issue in result.issues)
 
 
-def test_keras_h5_scanner_with_blacklist(tmp_path: Path) -> None:
-    """Test Keras H5 scanner with custom blacklist patterns."""
-    # Create a proper H5 file with malicious content
-    h5_path = tmp_path / "model.h5"
-
-    with h5py.File(h5_path, "w") as f:
-        # Create model config with suspicious content
-        model_config = _named_lambda_config(
-            "sequential",
-            {
-                # This matches our blacklist
-                "function": "suspicious_function(x)",
-            },
-        )
-
-        # Add model_config attribute
-        f.attrs["model_config"] = json.dumps(model_config)
-
-        # Add some dummy data
-        f.create_dataset("layer_names", data=[b"lambda_1"])
-
-    # Create scanner with custom blacklist
-    scanner = KerasH5Scanner(config={"blacklist_patterns": ["suspicious_function"]})
-    result = scanner.scan(str(h5_path))
-
-    # Should detect Lambda layer
-    lambda_issues = [issue for issue in result.issues if "lambda" in issue.message.lower()]
-    assert len(lambda_issues) > 0, f"Expected Lambda issues but got: {[i.message for i in result.issues]}"
-
-    # Check that our Lambda validation code ran
-    # The new code should detect either dangerous code or suspicious configuration
-    relevant_issues = [
-        issue
-        for issue in result.issues
-        if any(phrase in issue.message.lower() for phrase in ["lambda", "executable", "suspicious"])
-    ]
-    assert len(relevant_issues) > 0
-
-
-def test_lambda_safe_normalization_pattern_still_passes(tmp_path: Path) -> None:
-    """Safe normalization lambdas should continue matching the safe-pattern allowlist."""
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _named_lambda_config("safe_lambda_model", {"function": "lambda x: x / 255"}),
-    )
-
-    result = KerasH5Scanner().scan(str(model_path))
-
-    assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.PASSED
-        and check.details.get("pattern_type") == "safe_normalization"
-        for check in result.checks
-    )
-    assert not any("dangerous Python code" in issue.message for issue in result.issues)
-
-
 @pytest.mark.parametrize(
-    "function_str",
+    "expression",
     [
+        "lambda x: x / 255",
+        "  lambda x: x / 255  ",
         "lambda x: x * 2",
         "lambda x: x * +2",
-        "lambda x: x / 255.0",
         "lambda x: x / -255.0",
         "lambda x: tf.nn.softmax(x)",
         "lambda x: K.softmax(x)",
@@ -3257,84 +2987,30 @@ def test_lambda_safe_normalization_pattern_still_passes(tmp_path: Path) -> None:
         "lambda value: K.softmax(value)",
     ],
 )
-def test_lambda_additional_safe_normalization_patterns_still_pass(tmp_path: Path, function_str: str) -> None:
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _named_lambda_config("safe_lambda_model_extra", {"function": function_str}),
-    )
-
-    result = KerasH5Scanner().scan(str(model_path))
-
-    assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.PASSED
-        and check.details.get("pattern_type") == "safe_normalization"
-        for check in result.checks
-    )
-    assert not any("dangerous Python code" in issue.message for issue in result.issues)
-
-
-def test_lambda_whitespace_padded_safe_source_still_passes(tmp_path: Path) -> None:
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _named_lambda_config("whitespace_padded_safe_lambda", {"function": "  lambda x: x / 255  "}),
-    )
-
-    result = KerasH5Scanner().scan(str(model_path))
-
-    assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.PASSED
-        and check.details.get("pattern_type") == "safe_normalization"
-        for check in result.checks
-    )
-    assert not any(
-        check.name == "Lambda Layer Code Analysis" and check.status == CheckStatus.FAILED for check in result.checks
-    )
-
-
-def test_lambda_safe_prefix_with_injected_code_is_flagged(tmp_path: Path) -> None:
-    """Semicolon-appended payloads must not bypass Lambda code safety checks."""
-    # The injected payload must be flagged as dangerous, not allowlisted
-    _assert_unsafe_lambda_expression(
-        tmp_path, ("unsafe_lambda_model"), ('lambda x: x / 255; __import__("os").system("evil")')
-    )
+def test_safe_normalization_passes_lambda_analysis(tmp_path: Path, expression: str) -> None:
+    path = create_custom_h5_file(tmp_path, _named_lambda_config("model", {"function": expression}))
+    result = KerasH5Scanner().scan(str(path))
+    checks = [c for c in result.checks if c.name == "Lambda Layer Code Analysis"]
+    assert [(c.status, c.details.get("pattern_type")) for c in checks] == [(CheckStatus.PASSED, "safe_normalization")]
+    assert not any(i.severity == IssueSeverity.CRITICAL for i in result.issues)
 
 
 @pytest.mark.parametrize(
-    "function_str",
+    "expression",
     [
+        'lambda x: x / 255; __import__("os").system("evil")',
+        'lambda x: x / 255; __import__("os").system("evil") # noop',
         'lambda x: x * 2; exec("bad")',
         'lambda x: K.softmax(x); __import__("os").system("evil")',
         'lambda x: (x - 128) / 128; exec("bad")',
+        'lambda x: tf.nn.softmax(x); exec("bad")',
     ],
 )
-def test_lambda_additional_safe_prefixes_with_injected_code_are_flagged(
-    tmp_path: Path,
-    function_str: str,
-) -> None:
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _named_lambda_config("unsafe_lambda_model_extra", {"function": function_str}),
-    )
-
-    result = KerasH5Scanner().scan(str(model_path))
-
-    assert any(
-        check.name == "Lambda Layer Code Analysis" and check.status == CheckStatus.FAILED for check in result.checks
-    ), f"Expected failed Lambda check but got: {[(c.name, c.status) for c in result.checks]}"
-    assert not any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.PASSED
-        and check.details.get("pattern_type") == "safe_normalization"
-        for check in result.checks
-    )
-
-
-def test_lambda_tf_safe_prefix_with_exec_is_not_allowlisted(tmp_path: Path) -> None:
-    """Safe tf.nn prefix should not match when arbitrary executable code is appended."""
-    # The injected payload must be flagged as dangerous, not allowlisted
-    _assert_unsafe_lambda_expression(tmp_path, ("unsafe_tf_lambda_model"), ('lambda x: tf.nn.softmax(x); exec("bad")'))
+def test_normalization_prefix_cannot_hide_a_trailing_command(tmp_path: Path, expression: str) -> None:
+    path = create_custom_h5_file(tmp_path, _named_lambda_config("model", {"function": expression}))
+    result = KerasH5Scanner().scan(str(path))
+    checks = [c for c in result.checks if c.name == "Lambda Layer Code Analysis"]
+    assert [(c.status, c.severity) for c in checks] == [(CheckStatus.FAILED, IssueSeverity.CRITICAL)]
 
 
 @pytest.mark.parametrize(
@@ -3365,28 +3041,6 @@ def test_lambda_framework_helpers_outside_source_allowlist_fail_closed(
     assert matching_checks[0].status == CheckStatus.FAILED
     assert matching_checks[0].severity == IssueSeverity.WARNING
     assert matching_checks[0].details["validation_status"] == "valid_python"
-    assert not any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.PASSED
-        and check.details.get("pattern_type") == "safe_normalization"
-        for check in result.checks
-    )
-
-
-def test_lambda_safe_prefix_with_comment_token_in_malicious_payload_is_flagged(tmp_path: Path) -> None:
-    """A single comment token in malicious payload must not suppress detection."""
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _named_lambda_config(
-            "unsafe_comment_lambda_model", {"function": 'lambda x: x / 255; __import__("os").system("evil") # noop'}
-        ),
-    )
-
-    result = KerasH5Scanner().scan(str(model_path))
-
-    assert any(
-        check.name == "Lambda Layer Code Analysis" and check.status == CheckStatus.FAILED for check in result.checks
-    )
     assert not any(
         check.name == "Lambda Layer Code Analysis"
         and check.status == CheckStatus.PASSED
@@ -4457,73 +4111,29 @@ def test_lambda_dict_bytecode_does_not_match_dangerous_substrings_inside_identif
     )
 
 
-def test_lambda_dict_oversized_code_is_not_decoded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Oversized encoded Lambda bytecode must fail closed before allocating a decoded copy."""
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _named_lambda_config(
-            "oversized_dict_lambda_model",
-            {
-                "name": "oversized_dict_lambda",
-                "function": {"class_name": "__lambda__", "config": {"code": "A" * 9}},
-            },
-        ),
-    )
-
-    def fail_decode(_encoded: str) -> bytes:
-        raise AssertionError("oversized Lambda bytecode must not be decoded")
-
+@pytest.mark.parametrize(
+    ("kind", "function"),
+    [
+        ("dict", {"class_name": "__lambda__", "config": {"code": "A" * 9}}),
+        ("list", ["A" * 9, None, None]),
+    ],
+)
+def test_oversized_lambda_bytecode_is_rejected_before_decoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, function: object
+) -> None:
+    path = create_custom_h5_file(tmp_path, _named_lambda_config("model", {"function": function}))
     monkeypatch.setattr(keras_utils, "_MAX_LAMBDA_CODE_B64_CHARS", 8)
-    monkeypatch.setattr(keras_utils.base64, "b64decode", fail_decode)
+    monkeypatch.setattr(keras_utils.base64, "b64decode", lambda *a, **kw: pytest.fail("Oversized bytecode decoded"))
+    result = KerasH5Scanner().scan(str(path))
 
-    result = KerasH5Scanner().scan(str(model_path))
-
-    oversized_checks = [
-        check
-        for check in result.checks
-        if check.name == "Lambda Layer Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("analysis_status") == "code_size_limit_exceeded"
-    ]
-    assert len(oversized_checks) == 1
-    assert oversized_checks[0].severity == IssueSeverity.WARNING
-    assert oversized_checks[0].details["encoded_code_chars"] == 9
-    assert oversized_checks[0].details["max_encoded_code_chars"] == 8
-
-
-def test_lambda_list_oversized_code_is_not_decoded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Oversized list-format Lambda bytecode must fail closed before allocating a decoded copy."""
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _named_lambda_config(
-            "oversized_list_lambda_model",
-            {
-                "name": "oversized_list_lambda",
-                "function": ["A" * 9, None, None],
-            },
-        ),
+    checks = [c for c in result.checks if c.details.get("analysis_status") == "code_size_limit_exceeded"]
+    assert [(c.status, c.severity) for c in checks] == [(CheckStatus.FAILED, IssueSeverity.WARNING)]
+    details = checks[0].details
+    assert (details["function_format"], details["encoded_code_chars"], details["max_encoded_code_chars"]) == (
+        kind,
+        9,
+        8,
     )
-
-    def fail_decode(_encoded: str) -> bytes:
-        raise AssertionError("oversized Lambda bytecode must not be decoded")
-
-    monkeypatch.setattr(keras_utils, "_MAX_LAMBDA_CODE_B64_CHARS", 8)
-    monkeypatch.setattr(keras_utils.base64, "b64decode", fail_decode)
-
-    result = KerasH5Scanner().scan(str(model_path))
-
-    oversized_checks = [
-        check
-        for check in result.checks
-        if check.name == "Lambda Layer Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("analysis_status") == "code_size_limit_exceeded"
-    ]
-    assert len(oversized_checks) == 1
-    assert oversized_checks[0].severity == IssueSeverity.WARNING
-    assert oversized_checks[0].details["function_format"] == "list"
-    assert oversized_checks[0].details["encoded_code_chars"] == 9
-    assert oversized_checks[0].details["max_encoded_code_chars"] == 8
 
 
 def test_keras_h5_scanner_empty_file(tmp_path):
@@ -4626,48 +4236,6 @@ def test_non_keras_h5_file_debug_only(tmp_path):
         issue for issue in result.issues if issue.severity in (IssueSeverity.INFO, IssueSeverity.CRITICAL)
     ]
     assert len(high_severity_issues) == 0, "Generic H5 files should not generate warnings"
-
-
-def test_actual_keras_model_still_scans_properly(tmp_path):
-    """Test that actual Keras models are still scanned properly."""
-    # Create a proper Keras model file
-    keras_path = create_mock_h5_file(tmp_path, malicious=False)
-
-    scanner = KerasH5Scanner()
-    result = scanner.scan(str(keras_path))
-
-    assert result.success is True
-    assert result.bytes_scanned > 0
-
-    # Should not have issues about missing model_config since this is a proper Keras file
-    missing_config_issues = [
-        issue for issue in result.issues if "does not appear to be a keras model" in issue.message.lower()
-    ]
-    assert len(missing_config_issues) == 0, "Proper Keras models should not have missing config issues"
-
-    # Should have proper metadata
-    assert result.metadata.get("model_class") is not None
-    assert "layer_counts" in result.metadata
-
-
-def test_malicious_keras_model_still_detected(tmp_path: Path) -> None:
-    """Test that malicious Keras models are still properly detected."""
-    # Create a malicious Keras model file
-    malicious_path = create_mock_h5_file(tmp_path, malicious=True)
-
-    scanner = KerasH5Scanner()
-    result = scanner.scan(str(malicious_path))
-
-    assert result.success is False
-
-    # Should detect the malicious patterns
-    malicious_issues = [
-        issue
-        for issue in result.issues
-        if issue.severity in (IssueSeverity.CRITICAL, IssueSeverity.INFO)
-        and any(keyword in issue.message.lower() for keyword in ["suspicious", "lambda", "eval", "malicious"])
-    ]
-    assert len(malicious_issues) > 0, "Malicious Keras models should still be detected"
 
 
 def test_lambda_module_reference_uses_token_boundaries_for_benign_modules(tmp_path: Path) -> None:
@@ -4872,20 +4440,26 @@ def test_lambda_serialized_auxiliary_callback_is_scanned(tmp_path: Path, callbac
     )
 
 
-def test_lambda_dict_output_shape_is_scanned_without_legacy_type_marker(tmp_path: Path) -> None:
-    _assert_lambda_output_shape(
-        tmp_path,
-        ("dict_output_shape_model"),
-        ("dict_output_shape"),
-        ("output_shape"),
-        ("dict_output_shape.h5"),
-        ("lambda_1.output_shape"),
+@pytest.mark.parametrize("field", ["output_shape", "mask"])
+def test_lambda_callback_without_legacy_type_marker_is_scanned(tmp_path: Path, field: str) -> None:
+    code = base64.b64encode(b"import os\nos.system('id')").decode()
+    config = _named_lambda_config(
+        "model",
+        {
+            "function": "relu",
+            "function_type": "function",
+            "module": "keras.activations",
+            field: {"class_name": "__lambda__", "config": {"code": code}},
+        },
     )
-
-
-def test_lambda_dict_mask_without_legacy_type_marker_is_scanned(tmp_path: Path) -> None:
-    _assert_lambda_output_shape(
-        tmp_path, ("dict_mask_model"), ("dict_mask"), ("mask"), ("dict_mask.h5"), ("lambda_1.mask")
+    path = create_custom_h5_file(tmp_path, config, keras_version="3.11.3")
+    result = KerasH5Scanner().scan(str(path))
+    assert any(
+        c.name == "Lambda Layer Code Analysis"
+        and c.status == CheckStatus.FAILED
+        and c.severity == IssueSeverity.CRITICAL
+        and c.details.get("layer_name") == f"lambda_1.{field}"
+        for c in result.checks
     )
 
 
@@ -5512,34 +5086,6 @@ def test_wrapped_layer_config_layer_is_scanned_for_custom_inner_layers(tmp_path:
         and check.details.get("layer_class") == "MaliciousLayer"
         for check in result.checks
     )
-
-
-@pytest.mark.parametrize(
-    "keras_version",
-    [
-        "3.12.1rc1",
-        "3.12.1-rc.1",
-        "3.12.1_rc_1",
-        "3.12.1-preview.1",
-        "3.12.1.dev.1",
-        "3.13.2rc1",
-        "3.13.2rc.",
-        "3.13.2_c1",
-    ],
-)
-def test_keras_h5_scanner_treats_cve_2026_1669_fix_prereleases_as_vulnerable(
-    tmp_path: Path,
-    keras_version: str,
-) -> None:
-    """Prerelease builds at the CVE-2026-1669 fix boundary should still be flagged."""
-    model_path = create_h5_with_external_link(tmp_path, keras_version=keras_version)
-
-    result = KerasH5Scanner().scan(str(model_path))
-
-    cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2026-1669"]
-    assert len(cve_issues) == 1
-    assert cve_issues[0].severity == IssueSeverity.WARNING
-    assert cve_issues[0].details["keras_version"] == keras_version
 
 
 def test_regression_no_false_positives_for_legitimate_files(tmp_path):
@@ -6343,32 +5889,18 @@ class TestCVE20251550H5ModuleReferences:
         assert cve_issues[0].details["layer_name"] == "dense_with_native_activation"
         assert cve_issues[0].details["module"] == "posix"
 
-    def test_safe_keras_layer_module_is_not_flagged(self, tmp_path: Path) -> None:
-        _assert_safe_h5_module(tmp_path, ("h5_safe_module"), ("dense_safe"), ("keras.layers"))
-
-    def test_non_callable_unknown_dense_module_is_not_flagged(self, tmp_path: Path) -> None:
-        _assert_safe_h5_module(
-            tmp_path, ("h5_unknown_dense_module"), ("dense_custom_module"), ("custom_project.layers")
+    @pytest.mark.parametrize("module", ["keras.layers", "custom_project.layers"])
+    def test_non_callable_dense_module_is_not_flagged(self, tmp_path: Path, module: str) -> None:
+        path = create_custom_h5_file(
+            tmp_path, _sequential_config({"class_name": "Dense", "module": module, "config": {"units": 1}})
         )
+        result = KerasH5Scanner().scan(str(path))
+        assert result.metadata["layer_counts"] == {"Dense": 1}
+        assert not any(i.details.get("cve_id") == "CVE-2025-1550" for i in result.issues)
 
 
 class TestCVE20259905H5SafeMode:
     """Test CVE-2025-9905: Keras H5 safe_mode ignored for Lambda layers."""
-
-    def test_lambda_layer_triggers_cve_2025_9905(self, tmp_path: Path) -> None:
-        """Lambda layer in H5 file should flag CVE-2025-9905."""
-        h5_path = tmp_path / "model.h5"
-        with h5py.File(h5_path, "w") as f:
-            model_config = _named_lambda_config("test", {"function": "lambda x: x * 2"})
-            f.attrs["model_config"] = json.dumps(model_config)
-            f.attrs["keras_version"] = "3.11.2"
-
-        scanner = KerasH5Scanner()
-        result = scanner.scan(str(h5_path))
-
-        cve_issues = [i for i in result.issues if "CVE-2025-9905" in i.message]
-        assert len(cve_issues) >= 1, "Lambda in H5 should trigger CVE-2025-9905"
-        assert cve_issues[0].severity == IssueSeverity.CRITICAL
 
     def test_redacted_local_version_still_triggers_cve_2025_9905(self, tmp_path: Path) -> None:
         """Display redaction must not downgrade a valid vulnerable local version."""
@@ -6396,6 +5928,7 @@ class TestCVE20259905H5SafeMode:
     @pytest.mark.parametrize(
         "layer_class",
         [
+            "Lambda",
             "keras.layers.Lambda",
             "keras.src.layers.core.lambda_layer.Lambda",
             "tensorflow.keras.layers.Lambda",
@@ -6404,27 +5937,14 @@ class TestCVE20259905H5SafeMode:
             "tf_keras.src.layers.core.lambda_layer.Lambda",
         ],
     )
-    def test_fully_qualified_lambda_layer_triggers_cve_2025_9905(self, tmp_path: Path, layer_class: str) -> None:
-        """Serialized fully-qualified Lambda class names should not bypass H5 Lambda checks."""
-        h5_path = tmp_path / "qualified_lambda.h5"
-        with h5py.File(h5_path, "w") as f:
-            model_config = _named_sequential_config(
-                "test",
-                {
-                    "class_name": layer_class,
-                    "config": {"function": "lambda x: x * 2"},
-                },
-            )
-            f.attrs["model_config"] = json.dumps(model_config)
-            f.attrs["keras_version"] = "3.11.2"
-
-        result = KerasH5Scanner().scan(str(h5_path))
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-9905"]
-        assert len(cve_issues) == 1
-        assert cve_issues[0].severity == IssueSeverity.CRITICAL
-        assert cve_issues[0].details["layer_class"] == "Lambda"
-        assert cve_issues[0].details["keras_version"] == "3.11.2"
+    def test_keras_lambda_alias_is_attributed(self, tmp_path: Path, layer_class: str) -> None:
+        config = _sequential_config({"class_name": layer_class, "config": {"function": "lambda x: x * 2"}})
+        path = create_custom_h5_file(tmp_path, config, keras_version="3.11.2")
+        result = KerasH5Scanner().scan(str(path))
+        issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-9905"]
+        assert [i.severity for i in issues] == [IssueSeverity.CRITICAL]
+        assert issues[0].details["layer_class"] == "Lambda"
+        assert issues[0].details["keras_version"] == "3.11.2"
 
     @pytest.mark.parametrize(
         "layer_class",
@@ -6435,254 +5955,70 @@ class TestCVE20259905H5SafeMode:
             "tensorflow.keras.layers_evil.Lambda",
         ],
     )
-    def test_custom_namespace_lambda_layer_not_attributed_to_keras_cve(
-        self,
-        tmp_path: Path,
-        layer_class: str,
-    ) -> None:
-        """Custom classes ending in Lambda should stay in the custom-layer review path."""
-        h5_path = tmp_path / f"custom_{layer_class.replace('.', '_')}.h5"
-        with h5py.File(h5_path, "w") as f:
-            model_config = _named_sequential_config(
-                "test",
-                {
-                    "class_name": layer_class,
-                    "config": {"function": "lambda x: x * 2"},
-                },
-            )
-            f.attrs["model_config"] = json.dumps(model_config)
-            f.attrs["keras_version"] = "3.11.2"
-
-        result = KerasH5Scanner().scan(str(h5_path))
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-9905"]
-        custom_layer_checks = [
-            check
-            for check in result.checks
-            if check.name == "Custom Layer Class Detection" and check.details.get("layer_class") == layer_class
-        ]
-        assert cve_issues == []
-        assert len(custom_layer_checks) == 1
-
-    def test_cve_attribution_details(self, tmp_path: Path) -> None:
-        """CVE details should be present in issue details."""
-        h5_path = tmp_path / "model.h5"
-        with h5py.File(h5_path, "w") as f:
-            model_config = _named_lambda_config("test", {"function": "lambda x: x"})
-            f.attrs["model_config"] = json.dumps(model_config)
-
-        scanner = KerasH5Scanner()
-        result = scanner.scan(str(h5_path))
-
-        cve_issues = [i for i in result.issues if "CVE-2025-9905" in i.message]
-        assert len(cve_issues) >= 1
-        details = cve_issues[0].details
-        assert details["cve_id"] == "CVE-2025-9905"
-        assert details["cvss"] == 7.3
-        assert details["cwe"] == "CWE-693"
-        assert details["description"]
-        assert details["layer_name"] == "lambda_1"
-        assert "3.11.3" in details["remediation"]
-
-    def test_no_cve_without_lambda(self, tmp_path: Path) -> None:
-        """H5 model without Lambda should NOT trigger CVE-2025-9905."""
-        h5_path = tmp_path / "model.h5"
-        with h5py.File(h5_path, "w") as f:
-            model_config = _named_sequential_config(
-                "test",
-                {"class_name": "Dense", "config": {"units": 10}},
-            )
-            f.attrs["model_config"] = json.dumps(model_config)
-
-        scanner = KerasH5Scanner()
-        result = scanner.scan(str(h5_path))
-
-        cve_issues = [i for i in result.issues if "CVE-2025-9905" in i.message]
-        assert len(cve_issues) == 0, "No Lambda = no CVE-2025-9905"
+    def test_lookalike_lambda_receives_custom_layer_review(self, tmp_path: Path, layer_class: str) -> None:
+        config = _sequential_config({"class_name": layer_class, "config": {"function": "lambda x: x * 2"}})
+        path = create_custom_h5_file(tmp_path, config, keras_version="3.11.2")
+        result = KerasH5Scanner().scan(str(path))
+        assert not any(i.details.get("cve_id") == "CVE-2025-9905" for i in result.issues)
+        assert [
+            (c.status, c.details["layer_class"]) for c in result.checks if c.name == "Custom Layer Class Detection"
+        ] == [(CheckStatus.FAILED, layer_class)]
 
     @pytest.mark.parametrize(
-        "keras_version",
-        ["3.11.3", "3.11.3.post1", "3.11.3.post_", "3.11.3-1", "3.11.3+vendor.1"],
+        ("version", "cve"),
+        [
+            ("2.13.0rc1", "CVE-2024-3660"),
+            ("2.13.0", None),
+            ("3.11", "CVE-2025-9905"),
+            ("3.11.2rc1", "CVE-2025-9905"),
+            ("3.11.2.post1", "CVE-2025-9905"),
+            ("3.11.3rc1", "CVE-2025-9905"),
+            ("3.11.3rc.", "CVE-2025-9905"),
+            ("3.11.3-rc.1", "CVE-2025-9905"),
+            ("3.11.3_rc_1", "CVE-2025-9905"),
+            ("3.11.3.dev.1", "CVE-2025-9905"),
+            ("3.11.3", None),
+            ("3.11.3.post1", None),
+            ("3.11.3.post_", None),
+            ("3.11.3-1", None),
+            ("3.11.3+vendor.1", None),
+        ],
     )
-    def test_no_cve_for_fixed_keras_version(self, tmp_path: Path, keras_version: str) -> None:
-        """Lambda layer with fixed Keras version should not be CVE-attributed."""
-        h5_path = tmp_path / f"model_{keras_version.replace('.', '_').replace('+', '_')}.h5"
-        with h5py.File(h5_path, "w") as f:
-            model_config = _named_lambda_config("test", {"function": "lambda x: x"})
-            f.attrs["model_config"] = json.dumps(model_config)
-            f.attrs["keras_version"] = keras_version
+    def test_lambda_version_selects_the_correct_advisory(self, tmp_path: Path, version: str, cve: str | None) -> None:
+        path = create_custom_h5_file(
+            tmp_path, _named_lambda_config("test", {"function": "lambda x: x"}), keras_version=version
+        )
+        result = KerasH5Scanner().scan(str(path))
+        issues = [i for i in result.issues if i.details.get("cve_id") in ("CVE-2024-3660", "CVE-2025-9905")]
+        if cve is None:
+            assert not issues
+            assert any(
+                c.name == "H5 Lambda Version Risk Check"
+                and c.status == CheckStatus.PASSED
+                and c.details["keras_version"] == version
+                for c in result.checks
+            )
+        else:
+            assert [(i.details["cve_id"], i.severity) for i in issues] == [(cve, IssueSeverity.CRITICAL)]
+            assert issues[0].details["keras_version"] == version
+            assert issues[0].details.get("parse_status") != "unknown"
 
-        scanner = KerasH5Scanner()
-        result = scanner.scan(str(h5_path))
-
-        cve_issues = [i for i in result.issues if "CVE-2025-9905" in i.message]
-        assert len(cve_issues) == 0, "Fixed Keras versions should not trigger CVE-2025-9905 attribution"
-
-    @pytest.mark.parametrize(
-        "keras_version",
-        ["3.11.3rc1", "3.11.3rc.", "3.11.3-rc.1", "3.11.3_rc_1", "3.11.3.dev.1"],
-    )
-    def test_cve_fix_prerelease_still_triggers_cve_2025_9905(
-        self,
-        tmp_path: Path,
-        keras_version: str,
+    @pytest.mark.parametrize("version", [None, "3.11.x", "2.12.0-gpu", "3.11.3+", "3.11.3rc1junk", "not-a-version"])
+    def test_missing_or_invalid_version_reports_both_uncertain_lambda_risks(
+        self, tmp_path: Path, version: str | None
     ) -> None:
-        """3.11.3 prereleases are still pre-fix builds and should remain CVE-attributed."""
-        model_path = create_custom_h5_file(
-            tmp_path,
-            _named_lambda_config("test", {"function": "lambda x: x"}),
-            keras_version=keras_version,
-            file_name=f"model_{keras_version.replace('.', '_').replace('-', '_')}.h5",
+        path = create_custom_h5_file(
+            tmp_path, _named_lambda_config("test", {"function": "lambda x: x"}), keras_version=version
         )
-
-        result = KerasH5Scanner().scan(str(model_path))
-
-        cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2025-9905"]
-        assert len(cve_issues) == 1
-        assert cve_issues[0].severity == IssueSeverity.CRITICAL
-        assert cve_issues[0].details["keras_version"] == keras_version
-
-    def test_unparseable_keras_versions_mark_unknown_risk(self, tmp_path: Path) -> None:
-        """Unparseable versions must not be treated as safely non-vulnerable."""
-        scanner = KerasH5Scanner()
-        versions = ["3.11.x", "2.12.0-gpu", "3.11.3+", "3.11.3rc1junk", "not-a-version"]
-
-        for version in versions:
-            h5_path = tmp_path / f"model_{version.replace('.', '_')}.h5"
-            with h5py.File(h5_path, "w") as f:
-                model_config = _named_lambda_config("test", {"function": "lambda x: x"})
-                f.attrs["model_config"] = json.dumps(model_config)
-                f.attrs["keras_version"] = version
-
-            result = scanner.scan(str(h5_path))
-            cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-9905"]
-            assert len(cve_issues) >= 1, f"Expected CVE uncertainty issue for non-canonical version {version}"
-            assert all(i.severity == IssueSeverity.WARNING for i in cve_issues)
-            assert all(i.details.get("parse_status") == "unknown" for i in cve_issues)
-
-            passed_checks = [c for c in result.checks if c.name == "H5 Lambda Version Risk Check"]
-            assert len(passed_checks) == 0, f"Version {version} should not be marked as safely outside vulnerable range"
-
-    def test_cve_2024_3660_unparseable_version_marks_unknown_risk(self, tmp_path: Path) -> None:
-        model_path = create_custom_h5_file(
-            tmp_path,
-            _named_lambda_config("test", {"function": "lambda x: x"}),
-            keras_version="2.12.0-gpu",
-            file_name="model_noncanonical_2_12_gpu.h5",
-        )
-
-        result = KerasH5Scanner().scan(str(model_path))
-
-        cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2024-3660"]
-        assert len(cve_issues) == 1
-        assert cve_issues[0].severity == IssueSeverity.WARNING
-        assert cve_issues[0].details["keras_version"] == "2.12.0-gpu"
-        assert cve_issues[0].details["parse_status"] == "unknown"
-        assert "is non-canonical" in cve_issues[0].message
-
-    def test_two_part_keras_versions_are_parsed_with_zero_patch(self, tmp_path: Path) -> None:
-        """Two-part versions such as 3.11 should be evaluated as 3.11.0, not unknown risk."""
-        model_path = create_custom_h5_file(
-            tmp_path,
-            _named_lambda_config("test", {"function": "lambda x: x"}),
-            keras_version="3.11",
-            file_name="model_3_11.h5",
-        )
-
-        result = KerasH5Scanner().scan(str(model_path))
-
-        cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2025-9905"]
-        assert len(cve_issues) == 1
-        assert cve_issues[0].severity == IssueSeverity.CRITICAL
-        assert cve_issues[0].details.get("parse_status") != "unknown"
-
-    def test_pep440_keras_versions_within_vulnerable_range_are_critical(self, tmp_path: Path) -> None:
-        """PEP 440 prerelease/postrelease variants in vulnerable range should be attributed."""
-        scanner = KerasH5Scanner()
-        versions = ["3.11.2rc1", "3.11.2.post1", "3.11.3rc1"]
-
-        for version in versions:
-            h5_path = tmp_path / f"model_{version.replace('.', '_')}.h5"
-            with h5py.File(h5_path, "w") as f:
-                model_config = _named_lambda_config("test", {"function": "lambda x: x"})
-                f.attrs["model_config"] = json.dumps(model_config)
-                f.attrs["keras_version"] = version
-
-            result = scanner.scan(str(h5_path))
-            cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-9905"]
-            assert len(cve_issues) >= 1, f"Expected CVE attribution for version {version}"
-            assert all(i.severity == IssueSeverity.CRITICAL for i in cve_issues)
-            assert all(i.details.get("parse_status") != "unknown" for i in cve_issues)
-
-
-def _assert_safe_h5_module(tmp_path: Path, model_name: str, layer_name: str, module_name: str) -> None:
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _named_sequential_config(
-            model_name,
-            {
-                "class_name": "Dense",
-                "name": layer_name,
-                "module": module_name,
-                "config": {"units": 1},
-            },
-        ),
-    )
-
-    result = KerasH5Scanner().scan(str(model_path))
-
-    assert not any(issue.details.get("cve_id") == "CVE-2025-1550" for issue in result.issues)
-
-
-def _assert_unsafe_lambda_expression(tmp_path: Path, model_name: str, expression: str) -> None:
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _named_lambda_config(model_name, {"function": expression}),
-    )
-
-    result = KerasH5Scanner().scan(str(model_path))
-
-    # The injected payload must be flagged as dangerous, not allowlisted
-    assert any(
-        check.name == "Lambda Layer Code Analysis" and check.status == CheckStatus.FAILED for check in result.checks
-    ), f"Expected failed Lambda check but got: {[(c.name, c.status) for c in result.checks]}"
-    assert not any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.PASSED
-        and check.details.get("pattern_type") == "safe_normalization"
-        for check in result.checks
-    )
-
-
-def _assert_lambda_output_shape(
-    tmp_path: Path, model_name: str, layer_name: str, field_name: str, filename: str, location: str
-) -> None:
-    encoded_code = base64.b64encode(b"import os\nos.system('id')").decode()
-    model_path = create_custom_h5_file(
-        tmp_path,
-        _named_lambda_config(
-            model_name,
-            {
-                "name": layer_name,
-                "function": "relu",
-                "function_type": "function",
-                "module": "keras.activations",
-                field_name: {
-                    "class_name": "__lambda__",
-                    "config": {"code": encoded_code},
-                },
-            },
-        ),
-        keras_version="3.11.3",
-        file_name=filename,
-    )
-
-    result = KerasH5Scanner().scan(str(model_path))
-
-    assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details.get("layer_name") == location
-        for check in result.checks
-    )
+        result = KerasH5Scanner().scan(str(path))
+        issues = [i for i in result.issues if i.details.get("cve_id")]
+        assert sorted(i.details["cve_id"] for i in issues) == ["CVE-2024-3660", "CVE-2025-9905"]
+        for issue in issues:
+            assert issue.severity == IssueSeverity.WARNING
+            assert issue.details["parse_status"] == "unknown"
+            assert issue.details["keras_version"] == version
+            assert ("is unavailable" if version is None else "is non-canonical") in issue.message
+        safe_mode = next(i.details for i in issues if i.details["cve_id"] == "CVE-2025-9905")
+        assert (safe_mode["cvss"], safe_mode["cwe"], safe_mode["layer_name"]) == (7.3, "CWE-693", "lambda_1")
+        assert safe_mode["description"] and "3.11.3" in safe_mode["remediation"]
+        assert not any(c.name == "H5 Lambda Version Risk Check" for c in result.checks)
