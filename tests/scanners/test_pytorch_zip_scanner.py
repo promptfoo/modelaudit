@@ -10939,10 +10939,15 @@ def test_pytorch_zip_embedded_context_falls_back_with_older_picklescan_scan_stre
 
     cast(Any, scanner.pickle_scanner)._standalone_pickle_scanner = OldStandalonePickleScanner()
 
-    result = scanner.scan(str(model_path))
+    # Other workers may write to checkout directories while the scanner verifies its import context.
+    torch_site = str(importlib_metadata.distribution("torch").locate_file(""))
+    runtime_paths = [entry for entry in sys.path if entry == torch_site or Path(entry).is_relative_to(sys.base_prefix)]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "path", runtime_paths)
+        result = scanner.scan(str(model_path))
     report = result.to_dict()
 
-    assert result.success is True
+    assert result.success is True, report["issues"]
     assert result.has_errors is False
     assert result.has_warnings is True
     assert result.metadata.get("pickle_verdict") == "suspicious"
