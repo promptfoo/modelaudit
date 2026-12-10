@@ -59,6 +59,7 @@ from tests.helpers.file_creators import (
 from tests.helpers.file_creators import legacy_pytorch_storage_pid_tuple as _legacy_pytorch_storage_pid_tuple
 from tests.helpers.file_creators import pickle_binunicode as _binunicode
 from tests.helpers.file_creators import pickle_short_binunicode as _short_binunicode
+from tests.helpers.file_creators import trust_joblib_array_references as _trust_joblib_test_references
 from tests.helpers.pickle_framework import (
     _make_dup_heavy_pickle,
     _make_memo_expansion_pickle,
@@ -142,70 +143,6 @@ class BrokenNonSeekableReadStream(NonSeekableBytesIO):
 class BrokenNativeReadStream(AlwaysSeekableBytesIO):
     def read(self, size: int | None = -1) -> bytes:
         raise OSError("native read failed")
-
-
-_JOBLIB_TEST_TRUSTED_REFERENCES = frozenset(
-    {
-        ("joblib.numpy_pickle", "NumpyArrayWrapper"),
-        ("numpy", "ndarray"),
-        ("numpy", "dtype"),
-    }
-)
-
-
-def _joblib_test_reference_is_trusted(
-    module: str,
-    name: str,
-    *,
-    pickle_entrypoint_methods: tuple[str, ...] | None = None,
-    pickle_invokes_metaclass_call: bool | None = None,
-) -> bool:
-    del pickle_entrypoint_methods, pickle_invokes_metaclass_call
-    return (module, name) in _JOBLIB_TEST_TRUSTED_REFERENCES
-
-
-def _joblib_test_invocation_is_trusted(module: str, name: str, reference: dict[str, object]) -> bool:
-    del reference
-    return _joblib_test_reference_is_trusted(module, name)
-
-
-def _joblib_test_requires_origin_review(module: str, name: str) -> bool:
-    return not _joblib_test_reference_is_trusted(module, name)
-
-
-def _trust_joblib_test_references(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "modelaudit.scanners.pickle_scanner.import_only_reference_is_proven_trusted",
-        _joblib_test_reference_is_trusted,
-    )
-    monkeypatch.setattr(
-        "modelaudit.scanners.joblib_scanner.import_only_reference_is_proven_trusted",
-        _joblib_test_reference_is_trusted,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.api.import_only_reference_is_proven_trusted",
-        _joblib_test_reference_is_trusted,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.call_graph.import_only_reference_is_proven_trusted",
-        _joblib_test_reference_is_trusted,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.api.import_only_reference_is_proven_trusted_for_pickle_invocation",
-        _joblib_test_invocation_is_trusted,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.call_graph.import_only_reference_is_proven_trusted_for_pickle_invocation",
-        _joblib_test_invocation_is_trusted,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.api.import_only_module_requires_origin_review",
-        _joblib_test_requires_origin_review,
-    )
-    monkeypatch.setattr(
-        "modelaudit_picklescan.call_graph.import_only_module_requires_origin_review",
-        _joblib_test_requires_origin_review,
-    )
 
 
 def _binary_opcode_os_system_reduce_payload() -> bytes:

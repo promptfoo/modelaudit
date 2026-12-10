@@ -16,386 +16,180 @@ Test categories:
 """
 
 import pickle
+import zlib
 from pathlib import Path
 
 import pytest
 
 from modelaudit.core import scan_file
 from modelaudit.detectors.cve_patterns import analyze_cve_patterns
-from modelaudit.scanners.base import IssueSeverity
+from modelaudit.scanner_results import IssueSeverity, ScanResult
 from modelaudit.scanners.joblib_scanner import JoblibScanner
 from modelaudit.scanners.pickle_scanner import PickleScanner
 
+_SKLEARN_CVE = "CVE-2020-13092"
+_WRAPPER_CVE = "CVE-2024-34997"
 
-class TestCVE202013092Detection:
-    """Test detection of CVE-2020-13092 (scikit-learn joblib.load vulnerability)."""
 
-    def test_detect_cve_2020_13092_basic_pattern(self, tmp_path):
-        """Test basic detection of CVE-2020-13092 patterns."""
-        # Create a malicious pickle that simulates sklearn model with os.system
-        malicious_content = b"""
-        joblib.load
-        sklearn.ensemble.RandomForestClassifier
-        __reduce__
-        os.system
-        """
+def _indicators(*lines: str) -> bytes:
+    """Reproduce the original newline-delimited inputs, including their indentation."""
+    return "\n        ".join(("", *lines, "")).encode()
 
-        test_file = tmp_path / "malicious_sklearn.pkl"
-        test_file.write_bytes(malicious_content)
 
-        result = scan_file(str(test_file))
+def _critical_cves(result: ScanResult) -> set[tuple[str, str | None]]:
+    attributed = [issue for issue in result.issues if "cve_id" in issue.details]
+    evidence = {"S101": "os.system", "S103": "subprocess", "S115": "read_array", "S209": "SETITEM"}
+    for issue in attributed:
+        assert issue.severity == IssueSeverity.CRITICAL
+        assert issue.rule_code is not None and issue.rule_code in evidence
+        assert evidence[issue.rule_code] in issue.details["patterns_matched"]
+    return {(issue.details["cve_id"], issue.rule_code) for issue in attributed}
 
-        # Should detect CVE-2020-13092 patterns
-        cve_detections = [
-            issue
-            for issue in result.issues
-            if "CVE-2020-13092" in issue.message or "CVE-2020-13092" in str(issue.details)
-        ]
 
-        assert len(cve_detections) > 0, (
-            f"Should detect CVE-2020-13092. Issues found: {[i.message for i in result.issues]}"
+@pytest.mark.parametrize(
+    ("name", "payload", "expected"),
+    [
+        (
+            "malicious_sklearn",
+            _indicators("joblib.load", "sklearn.ensemble.RandomForestClassifier", "__reduce__", "os.system"),
+            {(_SKLEARN_CVE, "S101")},
+        ),
+        (
+            "joblib_system",
+            pickle.dumps(
+                {
+                    "code": _indicators(
+                        "import joblib", "import os", "model = joblib.load('model.pkl')", "os.system('echo pwned')"
+                    ).decode()
+                }
+            ),
+            {(_SKLEARN_CVE, "S101")},
+        ),
+        (
+            "malicious_pipeline",
+            _indicators("sklearn.pipeline.Pipeline", "__reduce__", "os.system", "subprocess.call"),
+            {(_SKLEARN_CVE, "S103")},
+        ),
+        (
+            "numpy_wrapper_attack",
+            _indicators("NumpyArrayWrapper", "read_array", "pickle.load", "numpy_pickle"),
+            {(_WRAPPER_CVE, "S115")},
+        ),
+        (
+            "cache_exploit",
+            _indicators("joblib.cache", "NumpyArrayWrapper", "read_array", "pickle.load", "os.system"),
+            {(_SKLEARN_CVE, "S101"), (_WRAPPER_CVE, "S101")},
+        ),
+        (
+            "numpy_pickle_exploit",
+            _indicators("numpy_pickle.read_array", "pickle.load", "__reduce__", "subprocess.Popen"),
+            {(_WRAPPER_CVE, "S115")},
+        ),
+        (
+            "multi_cve",
+            _indicators(
+                "sklearn.ensemble.RandomForestClassifier",
+                "joblib.load",
+                "NumpyArrayWrapper",
+                "read_array",
+                "__reduce__",
+                "os.system",
+                "pickle.load",
+            ),
+            {(_SKLEARN_CVE, "S101"), (_WRAPPER_CVE, "S101")},
+        ),
+        (
+            "legitimate_model",
+            _indicators(
+                "sklearn.ensemble.RandomForestClassifier",
+                "sklearn.metrics.accuracy_score",
+                "numpy.ndarray",
+                "fit",
+                "predict",
+                "score",
+            ),
+            set(),
+        ),
+        (
+            "legitimate_joblib",
+            _indicators("joblib.dump", "joblib.load", "sklearn.linear_model.LogisticRegression", "numpy.ndarray"),
+            set(),
+        ),
+    ],
+)
+def test_pickle_cve_attribution(tmp_path: Path, name: str, payload: bytes, expected: set[tuple[str, str]]) -> None:
+    path = tmp_path / f"{name}.pkl"
+    path.write_bytes(payload)
+    assert _critical_cves(scan_file(str(path))) == expected
+
+
+def test_pickle_scanner_reports_distinct_rules_for_coexisting_cves(tmp_path: Path) -> None:
+    path = tmp_path / "malicious.pkl"
+    path.write_bytes(
+        _indicators(
+            "sklearn RandomForestClassifier",
+            "__reduce__ os.system",
+            "joblib.load subprocess",
+            "NumpyArrayWrapper pickle.load",
         )
-
-        # Verify CVE details are present
-        cve_issue = cve_detections[0]
-        assert cve_issue.severity in [IssueSeverity.CRITICAL, IssueSeverity.WARNING]
-        assert "sklearn" in cve_issue.message.lower() or "sklearn" in str(cve_issue.details).lower()
-
-    def test_detect_cve_2020_13092_joblib_with_system_call(self, tmp_path):
-        """Test detection of joblib.load combined with system calls."""
-        # Create a pickle that contains joblib.load and os.system patterns
-        malicious_code = """
-        import joblib
-        import os
-        model = joblib.load('model.pkl')
-        os.system('echo pwned')
-        """
-
-        pickle_data = pickle.dumps({"code": malicious_code})
-
-        test_file = tmp_path / "joblib_system.pkl"
-        test_file.write_bytes(pickle_data)
-
-        result = scan_file(str(test_file))
-
-        # Should detect both joblib.load and os.system patterns
-        assert any(
-            "joblib" in issue.message.lower() or "joblib" in str(issue.details).lower() for issue in result.issues
-        ), "Should detect joblib patterns"
-
-        assert any(
-            "os.system" in issue.message.lower() or "system" in issue.message.lower() for issue in result.issues
-        ), "Should detect system call patterns"
-
-    def test_detect_cve_2020_13092_sklearn_pipeline_attack(self, tmp_path):
-        """Test detection of malicious sklearn Pipeline with __reduce__ method."""
-        # Simulate a malicious sklearn Pipeline with __reduce__ calling os.system
-        malicious_content = b"""
-        sklearn.pipeline.Pipeline
-        __reduce__
-        os.system
-        subprocess.call
-        """
-
-        test_file = tmp_path / "malicious_pipeline.pkl"
-        test_file.write_bytes(malicious_content)
-
-        result = scan_file(str(test_file))
-
-        # Should detect dangerous patterns
-        critical_issues = [i for i in result.issues if i.severity == IssueSeverity.CRITICAL]
-        assert len(critical_issues) > 0, "Should detect critical security issues"
-
-        # Should mention sklearn or Pipeline
-        sklearn_detections = [
-            issue
-            for issue in result.issues
-            if "sklearn" in issue.message.lower()
-            or "pipeline" in issue.message.lower()
-            or "sklearn" in str(issue.details).lower()
-            or "pipeline" in str(issue.details).lower()
-        ]
-        assert len(sklearn_detections) > 0, "Should detect sklearn-related patterns"
+    )
+    result = PickleScanner().scan(str(path))
+    assert _critical_cves(result) == {(_SKLEARN_CVE, "S103"), (_WRAPPER_CVE, "S101")}
 
 
-class TestCVE202434997Detection:
-    """Test detection of CVE-2024-34997 (joblib NumpyArrayWrapper vulnerability)."""
-
-    def test_detect_cve_2024_34997_basic_pattern(self, tmp_path):
-        """Test basic detection of CVE-2024-34997 patterns."""
-        # Create content with NumpyArrayWrapper and pickle.load
-        malicious_content = b"""
-        NumpyArrayWrapper
-        read_array
-        pickle.load
-        numpy_pickle
-        """
-
-        test_file = tmp_path / "numpy_wrapper_attack.pkl"
-        test_file.write_bytes(malicious_content)
-
-        # Should detect CVE-2024-34997 patterns
-        _assert_cve_file(test_file, "CVE-2024-34997", "Should detect CVE-2024-34997. Issues found: ")
-
-    def test_detect_cve_2024_34997_cache_exploitation(self, tmp_path):
-        """Test detection of NumpyArrayWrapper cache exploitation."""
-        malicious_content = b"""
-        joblib.cache
-        NumpyArrayWrapper
-        read_array
-        pickle.load
-        os.system
-        """
-
-        test_file = tmp_path / "cache_exploit.pkl"
-        test_file.write_bytes(malicious_content)
-
-        result = scan_file(str(test_file))
-
-        # Should detect both cache and system patterns
-        assert any("cache" in issue.message.lower() or "numpy" in issue.message.lower() for issue in result.issues), (
-            "Should detect cache/numpy patterns"
+def test_joblib_reports_cves_and_embedded_pickle_rules(tmp_path: Path) -> None:
+    path = tmp_path / "malicious.joblib"
+    # The original raw text reaches only the decompression error path.
+    path.write_bytes(
+        _indicators(
+            "sklearn.ensemble.RandomForestClassifier",
+            "joblib.load os.system",
+            "__reduce__ subprocess",
+            "NumpyArrayWrapper pickle.load",
         )
+    )
+    invalid = JoblibScanner().scan(str(path))
+    assert not invalid.success
+    assert any(issue.rule_code == "S902" for issue in invalid.issues)
 
-        assert any(
-            issue.severity == IssueSeverity.CRITICAL or issue.severity == IssueSeverity.WARNING
-            for issue in result.issues
-        ), "Should flag as high severity"
-
-    def test_detect_cve_2024_34997_numpy_pickle_exploitation(self, tmp_path):
-        """Test detection of numpy_pickle module exploitation."""
-        # Create a pickle with numpy_pickle and dangerous operations
-        malicious_content = b"""
-        numpy_pickle.read_array
-        pickle.load
-        __reduce__
-        subprocess.Popen
-        """
-
-        test_file = tmp_path / "numpy_pickle_exploit.pkl"
-        test_file.write_bytes(malicious_content)
-
-        result = scan_file(str(test_file))
-
-        # Should detect numpy_pickle patterns
-        numpy_detections = [
-            issue
-            for issue in result.issues
-            if "numpy" in issue.message.lower() or "numpy" in str(issue.details).lower()
-        ]
-
-        assert len(numpy_detections) > 0, "Should detect numpy_pickle patterns"
+    code = (
+        b"import joblib, os, pickle, sklearn.pipeline\n"
+        b"from joblib.numpy_pickle import NumpyArrayWrapper\n"
+        b"os.system('id')\njoblib.load('model.pkl')\npickle.load(fp)"
+    )
+    payload = b"\x80\x02cbuiltins\nexec\nX" + len(code).to_bytes(4, "little") + code + b"\x85R."
+    path.write_bytes(zlib.compress(payload))
+    result = JoblibScanner().scan(str(path))
+    assert result.metadata.get("cve_count") == 2
+    assert result.metadata["primary_cve"] == _SKLEARN_CVE
+    assert {a["cve_id"] for a in result.metadata["cve_attributions"]} == {_SKLEARN_CVE, _WRAPPER_CVE}
+    detected = {c.details["cve_id"]: c.severity for c in result.checks if c.name.startswith("CVE Detection:")}
+    assert detected == {_SKLEARN_CVE: IssueSeverity.CRITICAL, _WRAPPER_CVE: IssueSeverity.WARNING}
+    assert {
+        i.details.get("cve_id") for i in result.issues if i.rule_code == "S101" and i.severity == IssueSeverity.CRITICAL
+    } >= {_SKLEARN_CVE, _WRAPPER_CVE}
 
 
-class TestCVEFalsePositivePrevention:
-    """Test that legitimate sklearn models don't trigger false positives."""
-
-    def test_legitimate_sklearn_model_no_false_positive(self, tmp_path):
-        """Test that a normal sklearn model doesn't trigger CVE alerts."""
-        # Create a benign sklearn-like pickle content (simulated)
-        benign_content = b"""
-        sklearn.ensemble.RandomForestClassifier
-        sklearn.metrics.accuracy_score
-        numpy.ndarray
-        fit
-        predict
-        score
-        """
-
-        test_file = tmp_path / "legitimate_model.pkl"
-        test_file.write_bytes(benign_content)
-
-        result = scan_file(str(test_file))
-
-        # Should not have CVE-2020-13092 detections for benign content
-        cve_2020_detections = [
-            issue
-            for issue in result.issues
-            if "CVE-2020-13092" in issue.message or "CVE-2020-13092" in str(issue.details)
-        ]
-
-        # Allow some warnings but no critical CVE detections for benign content
-        critical_cve_detections = [issue for issue in cve_2020_detections if issue.severity == IssueSeverity.CRITICAL]
-
-        assert len(critical_cve_detections) == 0, (
-            f"Legitimate sklearn model should not trigger critical CVE alerts. "
-            f"Found: {[i.message for i in critical_cve_detections]}"
-        )
-
-    def test_legitimate_joblib_usage_no_false_positive(self, tmp_path):
-        """Test that normal joblib usage doesn't trigger false positives."""
-        # Create benign joblib content
-        benign_content = b"""
-        joblib.dump
-        joblib.load
-        sklearn.linear_model.LogisticRegression
-        numpy.ndarray
-        """
-
-        test_file = tmp_path / "legitimate_joblib.pkl"
-        test_file.write_bytes(benign_content)
-
-        result = scan_file(str(test_file))
-
-        # Should not have critical CVE detections for normal usage
-        critical_issues = [i for i in result.issues if i.severity == IssueSeverity.CRITICAL]
-
-        # Filter out non-CVE critical issues (like general dangerous patterns)
-        cve_critical_issues = [
-            issue for issue in critical_issues if "CVE-" in issue.message or "CVE-" in str(issue.details)
-        ]
-
-        assert len(cve_critical_issues) == 0, (
-            f"Normal joblib usage should not trigger critical CVE alerts. "
-            f"Found: {[i.message for i in cve_critical_issues]}"
-        )
+@pytest.mark.parametrize(
+    ("content", "cve_id", "severity", "cvss", "description", "evidence"),
+    [
+        ("joblib.load sklearn __reduce__ os.system", _SKLEARN_CVE, "CRITICAL", 9.8, "scikit-learn", "os.system"),
+        ("NumpyArrayWrapper read_array pickle.load", _WRAPPER_CVE, "HIGH", 8.1, "joblib", "read_array"),
+    ],
+)
+def test_cve_pattern_evidence(
+    content: str, cve_id: str, severity: str, cvss: float, description: str, evidence: str
+) -> None:
+    [attribution] = analyze_cve_patterns(content, content.encode())
+    assert (attribution.cve_id, attribution.severity, attribution.cvss) == (cve_id, severity, cvss)
+    assert description in attribution.description.lower()
+    assert evidence in attribution.patterns_matched
 
 
-class TestCVEPatternAnalysis:
-    """Test the CVE pattern analysis module directly."""
-
-    def test_cve_pattern_analysis_cve_2020_13092(self):
-        """Test CVE pattern analysis for CVE-2020-13092."""
-        content = "joblib.load sklearn __reduce__ os.system"
-        binary_content = b"joblib.load sklearn __reduce__ os.system"
-
-        attributions = analyze_cve_patterns(content, binary_content)
-
-        # Should detect CVE-2020-13092
-        cve_2020_attrs = [attr for attr in attributions if attr.cve_id == "CVE-2020-13092"]
-        assert len(cve_2020_attrs) > 0, "Should detect CVE-2020-13092 patterns"
-
-        attr = cve_2020_attrs[0]
-        assert attr.severity == "CRITICAL"
-        assert attr.cvss == 9.8
-        assert "scikit-learn" in attr.description.lower()
-        assert len(attr.patterns_matched) > 0
-
-    def test_cve_pattern_analysis_cve_2024_34997(self):
-        """Test CVE pattern analysis for CVE-2024-34997."""
-        content = "NumpyArrayWrapper read_array pickle.load"
-        binary_content = b"NumpyArrayWrapper read_array pickle.load"
-
-        attributions = analyze_cve_patterns(content, binary_content)
-
-        # Should detect CVE-2024-34997
-        cve_2024_attrs = [attr for attr in attributions if attr.cve_id == "CVE-2024-34997"]
-        assert len(cve_2024_attrs) > 0, "Should detect CVE-2024-34997 patterns"
-
-        attr = cve_2024_attrs[0]
-        assert attr.severity == "HIGH"
-        assert attr.cvss == 8.1
-        assert "joblib" in attr.description.lower()
-        assert len(attr.patterns_matched) > 0
-
-    def test_no_cve_patterns_in_benign_content(self):
-        """Test that benign content doesn't trigger CVE detection."""
-        content = "import numpy as np\nfrom sklearn import datasets\ndata = datasets.load_iris()"
-        binary_content = b"import numpy from sklearn datasets load_iris"
-
-        attributions = analyze_cve_patterns(content, binary_content)
-
-        # Should not detect any CVEs
-        assert len(attributions) == 0, (
-            f"Benign content should not trigger CVE detection. Found: {[a.cve_id for a in attributions]}"
-        )
-
-
-class TestCVEIntegration:
-    """Integration tests for end-to-end CVE detection."""
-
-    def test_joblib_scanner_cve_detection(self, tmp_path):
-        """Test that JoblibScanner properly detects CVE patterns."""
-        # Create a malicious joblib file content with multiple CVE indicators
-        malicious_content = b"""
-        sklearn.ensemble.RandomForestClassifier
-        joblib.load os.system
-        __reduce__ subprocess
-        NumpyArrayWrapper pickle.load
-        """
-
-        test_file = tmp_path / "malicious.joblib"
-        test_file.write_bytes(malicious_content)
-
-        scanner = JoblibScanner()
-        result = scanner.scan(str(test_file))
-
-        # Should detect dangerous patterns (including CVE patterns)
-        assert result.success is not None  # Scan completed
-
-        # Look for dangerous pattern detections (CVE or general dangerous patterns)
-        dangerous_checks = [
-            check
-            for check in result.checks
-            if (
-                "CVE" in check.name
-                or "CVE" in check.message
-                or "Dangerous" in check.name
-                or check.status.value == "failed"
-            )
-        ]
-
-        assert len(dangerous_checks) > 0, (
-            f"JoblibScanner should detect dangerous patterns. Found checks: {[c.name for c in result.checks]}"
-        )
-
-    def test_pickle_scanner_cve_detection(self, tmp_path):
-        """Test that PickleScanner properly detects CVE patterns."""
-        # Create raw malicious content (not valid pickle, but with CVE indicators)
-        malicious_content = b"""
-        sklearn RandomForestClassifier
-        __reduce__ os.system
-        joblib.load subprocess
-        NumpyArrayWrapper pickle.load
-        """
-
-        test_file = tmp_path / "malicious.pkl"
-        test_file.write_bytes(malicious_content)
-
-        scanner = PickleScanner()
-        result = scanner.scan(str(test_file))
-
-        # Should detect dangerous patterns
-        dangerous_checks = [
-            check
-            for check in result.checks
-            if (check.status.value == "failed" and check.severity in [IssueSeverity.CRITICAL, IssueSeverity.WARNING])
-        ]
-
-        assert len(dangerous_checks) > 0, (
-            f"PickleScanner should detect dangerous patterns. Found checks: {[c.name for c in result.checks]}"
-        )
-
-    def test_end_to_end_cve_reporting(self, tmp_path):
-        """Test end-to-end CVE detection and reporting."""
-        # Create a file with multiple CVE indicators
-        malicious_content = b"""
-        sklearn.ensemble.RandomForestClassifier
-        joblib.load
-        NumpyArrayWrapper
-        read_array
-        __reduce__
-        os.system
-        pickle.load
-        """
-
-        test_file = tmp_path / "multi_cve.pkl"
-        test_file.write_bytes(malicious_content)
-
-        result = scan_file(str(test_file))
-
-        # Should detect multiple security issues
-        security_issues = [
-            issue for issue in result.issues if issue.severity in [IssueSeverity.CRITICAL, IssueSeverity.WARNING]
-        ]
-
-        assert len(security_issues) > 0, "Should detect multiple security issues"
-
-        # Check for CVE-specific metadata if present
-        if hasattr(result, "metadata") and result.metadata:
-            cve_info = result.metadata.get("cve_attributions", [])
-            if cve_info:
-                assert len(cve_info) > 0, "Should have CVE attribution information"
+def test_no_cve_patterns_in_benign_content() -> None:
+    content = "import numpy as np\nfrom sklearn import datasets\ndata = datasets.load_iris()"
+    assert analyze_cve_patterns(content, b"import numpy from sklearn datasets load_iris") == []
+    assert analyze_cve_patterns("joblib.load sklearn.pipeline.Pipeline __reduce__", b"__reduce__") == []
 
 
 class TestCVEPatternValidation:
@@ -470,7 +264,7 @@ class TestCVE202624747Detection:
         test_file.write_bytes(malicious_content)
 
         # Should detect CVE-2026-24747 patterns via CVE attribution system
-        _assert_cve_file(test_file, "CVE-2026-24747", "Should detect CVE-2026-24747. Issues found: ")
+        assert _critical_cves(scan_file(str(test_file))) == {("CVE-2026-24747", "S209")}
 
     def test_detect_cve_2026_24747_setitem_after_rebuild(self, tmp_path: Path) -> None:
         """Test detection of SETITEMS applied after tensor reconstruction."""
@@ -897,29 +691,3 @@ class TestCVE202624747PickleScanner:
 
 
 # Integration with existing test infrastructure
-@pytest.mark.integration
-def test_cve_detection_with_existing_scanners():
-    """Test that CVE detection works with the existing scanner infrastructure."""
-    from modelaudit.scanners.joblib_scanner import JoblibScanner
-    from modelaudit.scanners.pickle_scanner import PickleScanner
-
-    # Test scanner instantiation
-    joblib_scanner = JoblibScanner()
-    pickle_scanner = PickleScanner()
-
-    # Check for CVE detection methods
-    assert hasattr(joblib_scanner, "_detect_cve_patterns"), "JoblibScanner should have CVE detection"
-    assert hasattr(joblib_scanner, "_scan_for_joblib_specific_threats"), (
-        "JoblibScanner should have specific threat detection"
-    )
-    assert hasattr(pickle_scanner, "_analyze_cve_patterns"), "PickleScanner should have CVE analysis"
-
-
-def _assert_cve_file(test_file: Path, cve_id: str, failure_prefix: str) -> None:
-    result = scan_file(str(test_file))
-    cve_detections = [issue for issue in result.issues if cve_id in issue.message or cve_id in str(issue.details)]
-    assert len(cve_detections) > 0, f"{failure_prefix}{[i.message for i in result.issues]}"
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
