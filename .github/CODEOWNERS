@@ -1,27 +1,27 @@
 # Default ownership for all repository files.
-* @mdangelo
+* @mldangelo-oai
 
 # Scanner engine and detection logic
-/modelaudit/scanners/ @mdangelo
-/modelaudit/detectors/ @mdangelo
-/modelaudit/analysis/ @mdangelo
+/modelaudit/scanners/ @mldangelo-oai
+/modelaudit/detectors/ @mldangelo-oai
+/modelaudit/analysis/ @mldangelo-oai
 
 # CLI, core orchestration, and package metadata
-/modelaudit/cli.py @mdangelo
-/modelaudit/core.py @mdangelo
-/pyproject.toml @mdangelo
-/uv.lock @mdangelo
+/modelaudit/cli.py @mldangelo-oai
+/modelaudit/core.py @mldangelo-oai
+/pyproject.toml @mldangelo-oai
+/uv.lock @mldangelo-oai
 
 # CI/CD, release automation, and repo governance
-/.github/workflows/ @mdangelo
-/.github/CODEOWNERS @mdangelo
-/.github/PULL_REQUEST_TEMPLATE.md @mdangelo
-/.github/ISSUE_TEMPLATE/ @mdangelo
+/.github/workflows/ @mldangelo-oai
+/.github/CODEOWNERS @mldangelo-oai
+/.github/PULL_REQUEST_TEMPLATE.md @mldangelo-oai
+/.github/ISSUE_TEMPLATE/ @mldangelo-oai
 
 # Documentation and contributor guidance
-/README.md @mdangelo
-/CONTRIBUTING.md @mdangelo
-/SECURITY.md @mdangelo
-/SUPPORT.md @mdangelo
-/MAINTAINERS.md @mdangelo
-/docs/ @mdangelo
+/README.md @mldangelo-oai
+/CONTRIBUTING.md @mldangelo-oai
+/SECURITY.md @mldangelo-oai
+/SUPPORT.md @mldangelo-oai
+/MAINTAINERS.md @mldangelo-oai
+/docs/ @mldangelo-oai

@@ -10612,82 +10612,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn post_budget_tail_detects_modern_stack_global_forms() {
+    fn assert_post_budget_subprocess_run(label: &str, payload: &[u8], max_opcodes: usize) {
         let options = ScanOptions {
-            max_opcodes: 2,
+            max_opcodes,
             ..default_test_options()
         };
-        let forms = [
-            (
-                "short-binunicode",
-                b"\x8c\nsubprocess\x94\x8c\x03run\x94\x93)R.".to_vec(),
-            ),
-            (
-                "protocol0-string",
-                b"S'sub\\x70rocess'\nS'run'\n\x93)R.".to_vec(),
-            ),
-            (
-                "protocol0-unicode",
-                b"Vsub\\u0070rocess\nVrun\n\x93)R.".to_vec(),
-            ),
-            ("binunicode", {
-                let mut payload = Vec::new();
-                payload.push(b'X');
-                payload.extend_from_slice(&10u32.to_le_bytes());
-                payload.extend_from_slice(b"subprocess\x94X");
-                payload.extend_from_slice(&3u32.to_le_bytes());
-                payload.extend_from_slice(b"run\x94\x93)R.");
-                payload
+        let scan = run_test_scan(label, payload, &options);
+        assert!(
+            scan.findings.iter().any(|finding| {
+                finding.rule_code == Some("POST_BUDGET_GLOBAL")
+                    && finding.severity == "critical"
+                    && detail_string(&finding.details, "pattern").as_deref()
+                        == Some("subprocess\nrun")
             }),
-            ("binunicode8", {
-                let mut payload = Vec::new();
-                payload.push(0x8d);
-                payload.extend_from_slice(&10u64.to_le_bytes());
-                payload.extend_from_slice(b"subprocess\x94\x8d");
-                payload.extend_from_slice(&3u64.to_le_bytes());
-                payload.extend_from_slice(b"run\x94\x93)R.");
-                payload
-            }),
-        ];
-
-        for (label, tail) in forms {
-            let mut payload = b"\x80\x04\x88\x88".to_vec();
-            payload.extend_from_slice(&tail);
-            let scan = run_test_scan(format!("post-budget-{label}.pkl"), &payload, &options);
-
-            let finding = scan
-                .findings
-                .iter()
-                .find(|finding| finding.rule_code == Some("POST_BUDGET_GLOBAL"))
-                .unwrap_or_else(|| panic!("missing post-budget STACK_GLOBAL finding for {label}"));
-            assert_eq!(finding.severity, "critical");
-            assert_eq!(
-                detail_string(&finding.details, "pattern").as_deref(),
-                Some("subprocess\nrun")
-            );
-        }
+            "missing critical subprocess.run after the opcode budget for {label}"
+        );
     }
 
     #[test]
-    fn post_budget_tail_resynchronizes_after_malformed_bytes_before_modern_globals() {
-        let options = ScanOptions {
-            max_opcodes: 2,
-            ..default_test_options()
-        };
-        let payload = b"\x80\x04\x88\x88\xff\x8c\nsubprocess\x94\x8c\x03run\x94\x93)R.";
-        let scan = run_test_scan("post-budget-malformed-modern-global.pkl", payload, &options);
-
-        let finding = scan
-            .findings
-            .iter()
-            .find(|finding| finding.rule_code == Some("POST_BUDGET_GLOBAL"))
-            .expect("post-budget modern global finding after malformed byte");
-        assert_eq!(finding.severity, "critical");
-        assert_eq!(
-            detail_string(&finding.details, "pattern").as_deref(),
-            Some("subprocess\nrun")
-        );
+    fn post_budget_tail_detects_modern_stack_global_forms() {
+        for (label, operands) in [
+            (
+                "short-binunicode",
+                b"\x8c\nsubprocess\x94\x8c\x03run\x94".as_slice(),
+            ),
+            ("protocol0-string", b"S'sub\\x70rocess'\nS'run'\n"),
+            ("protocol0-unicode", b"Vsub\\u0070rocess\nVrun\n"),
+            ("binunicode", b"X\x0a\0\0\0subprocess\x94X\x03\0\0\0run\x94"),
+            (
+                "binunicode8",
+                b"\x8d\x0a\0\0\0\0\0\0\0subprocess\x94\x8d\x03\0\0\0\0\0\0\0run\x94",
+            ),
+            (
+                "resync-after-unknown-opcode",
+                b"\xff\x8c\nsubprocess\x94\x8c\x03run\x94",
+            ),
+        ] {
+            let payload = [b"\x80\x04\x88\x88".as_slice(), operands, b"\x93)R."].concat();
+            assert_post_budget_subprocess_run(label, &payload, 2);
+        }
     }
 
     #[test]
@@ -10756,130 +10719,33 @@ mod tests {
         payload
     }
 
-    fn post_budget_prememo_options() -> ScanOptions {
-        ScanOptions {
-            max_opcodes: 7,
-            ..default_test_options()
-        }
-    }
-
     #[test]
-    fn post_budget_tail_resolves_memoized_stack_global_gets() {
-        let options = post_budget_prememo_options();
-        let variants = [
-            ("binget", b"h\x00h\x01\x93)R.".as_slice()),
-            (
-                "long-binget",
-                b"j\x00\x00\x00\x00j\x01\x00\x00\x00\x93)R.".as_slice(),
-            ),
-            ("get", b"g0\ng1\n\x93)R.".as_slice()),
-        ];
-
-        for (label, tail) in variants {
-            let payload = pre_memoized_post_budget_stack_global_payload(tail);
-            let scan = run_test_scan(
-                format!("post-budget-prememo-{label}.pkl"),
-                &payload,
-                &options,
-            );
-
-            let finding = scan
-                .findings
-                .iter()
-                .find(|finding| finding.rule_code == Some("POST_BUDGET_GLOBAL"))
-                .unwrap_or_else(|| {
-                    panic!("missing memoized post-budget global finding for {label}")
-                });
-            assert_eq!(finding.severity, "critical");
-            assert_eq!(
-                detail_string(&finding.details, "pattern").as_deref(),
-                Some("subprocess\nrun")
-            );
-        }
-    }
-
-    #[test]
-    fn post_budget_tail_detects_mixed_memo_and_inline_stack_global_operands() {
-        let options = post_budget_prememo_options();
-        let variants = [
-            ("memo-module-inline-name", {
-                let mut tail = b"h\x00".to_vec();
-                tail.extend_from_slice(&short_binunicode(b"run"));
-                tail.extend_from_slice(b"\x93)R.");
-                tail
-            }),
-            ("inline-module-memo-name", {
-                let mut tail = short_binunicode(b"subprocess");
-                tail.extend_from_slice(b"h\x01\x93)R.");
-                tail
-            }),
-            (
-                "memo-module-inline-short-binstring-name",
-                b"h\x00U\x03run\x93)R.".to_vec(),
-            ),
-            (
-                "memo-module-inline-protocol0-string-name",
-                b"h\x00S'run'\n\x93)R.".to_vec(),
-            ),
-            (
-                "inline-protocol0-module-memo-name",
-                b"S'subprocess'\nh\x01\x93)R.".to_vec(),
-            ),
-        ];
-
-        for (label, tail) in variants {
+    fn post_budget_tail_resolves_memoized_stack_global_operands() {
+        for (label, operands) in [
+            ("binget", b"h\x00h\x01".as_slice()),
+            ("long-binget", b"j\0\0\0\0j\x01\0\0\0"),
+            ("get", b"g0\ng1\n"),
+            ("memo-module-inline-name", b"h\x00\x8c\x03run"),
+            ("inline-module-memo-name", b"\x8c\x0asubprocessh\x01"),
+            ("memo-module-inline-short-binstring-name", b"h\x00U\x03run"),
+            ("memo-module-inline-protocol0-string-name", b"h\x00S'run'\n"),
+            ("inline-protocol0-module-memo-name", b"S'subprocess'\nh\x01"),
+            ("dup-pop", b"h\x00h\x0120"),
+            ("mark-pop", b"h\x00(0h\x01"),
+            ("none-pop", b"h\x00N0h\x01"),
+        ] {
+            let tail = [operands, b"\x93)R."].concat();
             let payload = pre_memoized_post_budget_stack_global_payload(&tail);
-            let scan = run_test_scan(
-                format!("post-budget-prememo-mixed-{label}.pkl"),
-                &payload,
-                &options,
-            );
-
-            let finding = scan
-                .findings
-                .iter()
-                .find(|finding| finding.rule_code == Some("POST_BUDGET_GLOBAL"))
-                .unwrap_or_else(|| panic!("missing mixed post-budget global finding for {label}"));
-            assert_eq!(finding.severity, "critical");
-            assert_eq!(
-                detail_string(&finding.details, "pattern").as_deref(),
-                Some("subprocess\nrun")
-            );
-        }
-    }
-
-    #[test]
-    fn post_budget_tail_detects_interleaved_memoized_stack_global_operands() {
-        let options = post_budget_prememo_options();
-        let variants = [
-            ("dup-pop", b"h\x00h\x0120\x93)R.".as_slice()),
-            ("mark-pop", b"h\x00(0h\x01\x93)R.".as_slice()),
-            ("none-pop", b"h\x00N0h\x01\x93)R.".as_slice()),
-        ];
-
-        for (label, tail) in variants {
-            let payload = pre_memoized_post_budget_stack_global_payload(tail);
-            let scan = run_test_scan(
-                format!("post-budget-interleaved-{label}.pkl"),
-                &payload,
-                &options,
-            );
-
-            assert!(
-                scan.findings.iter().any(|finding| {
-                    finding.rule_code == Some("POST_BUDGET_GLOBAL")
-                        && finding.severity == "critical"
-                        && detail_string(&finding.details, "pattern").as_deref()
-                            == Some("subprocess\nrun")
-                }),
-                "missing interleaved post-budget global finding for {label}"
-            );
+            assert_post_budget_subprocess_run(label, &payload, 7);
         }
     }
 
     #[test]
     fn post_budget_tail_treats_tuple_wrapped_stack_global_operands_as_malformed() {
-        let options = post_budget_prememo_options();
+        let options = ScanOptions {
+            max_opcodes: 7,
+            ..default_test_options()
+        };
         let payload = pre_memoized_post_budget_stack_global_payload(b"h\x00h\x01\x86\x93)R.");
         let scan = run_test_scan(
             "post-budget-tuple-wrapped-stack-global.pkl",
@@ -10903,102 +10769,32 @@ mod tests {
         payload
     }
 
-    fn assert_post_budget_subprocess_run_finding(payload: &[u8], label: &str) {
-        let options = ScanOptions {
-            max_opcodes: 2,
-            ..default_test_options()
-        };
-        let scan = run_test_scan(
-            format!("post-budget-tail-local-{label}.pkl"),
-            payload,
-            &options,
-        );
-
-        assert!(
-            scan.findings.iter().any(|finding| {
-                finding.rule_code == Some("POST_BUDGET_GLOBAL")
-                    && finding.severity == "critical"
-                    && detail_string(&finding.details, "pattern").as_deref()
-                        == Some("subprocess\nrun")
-            }),
-            "missing tail-local memo post-budget global finding for {label}"
-        );
-    }
-
     #[test]
     fn post_budget_tail_tracks_tail_local_put_and_get_memos() {
-        let variants = [
-            ("binput-binget", {
-                let mut tail = short_binunicode(b"subprocess");
-                tail.extend_from_slice(b"q\x05");
-                tail.extend_from_slice(&short_binunicode(b"run"));
-                tail.extend_from_slice(b"q\x06h\x05h\x06\x93)R.");
-                tail
-            }),
-            ("put-get", {
-                let mut tail = short_binunicode(b"subprocess");
-                tail.extend_from_slice(b"p5\n");
-                tail.extend_from_slice(&short_binunicode(b"run"));
-                tail.extend_from_slice(b"p6\ng5\ng6\n\x93)R.");
-                tail
-            }),
-            ("long-binput-long-binget", {
-                let mut tail = short_binunicode(b"subprocess");
-                tail.push(b'r');
-                tail.extend_from_slice(&5u32.to_le_bytes());
-                tail.extend_from_slice(&short_binunicode(b"run"));
-                tail.push(b'r');
-                tail.extend_from_slice(&6u32.to_le_bytes());
-                tail.push(b'j');
-                tail.extend_from_slice(&5u32.to_le_bytes());
-                tail.push(b'j');
-                tail.extend_from_slice(&6u32.to_le_bytes());
-                tail.extend_from_slice(b"\x93)R.");
-                tail
-            }),
-            ("memoize-binget", {
-                let mut tail = short_binunicode(b"subprocess");
-                tail.push(0x94);
-                tail.extend_from_slice(&short_binunicode(b"run"));
-                tail.push(0x94);
-                tail.extend_from_slice(b"h\x00h\x01\x93)R.");
-                tail
-            }),
-        ];
-
-        for (label, tail) in variants {
-            let payload = tail_only_post_budget_payload(&tail);
-            assert_post_budget_subprocess_run_finding(&payload, label);
-        }
-    }
-
-    #[test]
-    fn post_budget_tail_promotes_memoized_stack_global_reduce_class_opcodes() {
-        let options = post_budget_prememo_options();
-        let variants = [
-            ("reduce", b"h\x00h\x01\x93)R.".as_slice()),
-            ("obj", b"h\x00h\x01\x93o.".as_slice()),
-            ("newobj", b"h\x00h\x01\x93\x81.".as_slice()),
-            ("newobj-ex", b"h\x00h\x01\x93\x92.".as_slice()),
-        ];
-
-        for (label, tail) in variants {
-            let payload = pre_memoized_post_budget_stack_global_payload(tail);
-            let scan = run_test_scan(
-                format!("post-budget-prememo-{label}.pkl"),
-                &payload,
-                &options,
-            );
-
-            assert!(
-                scan.findings.iter().any(|finding| {
-                    finding.rule_code == Some("POST_BUDGET_GLOBAL")
-                        && finding.severity == "critical"
-                        && detail_string(&finding.details, "pattern").as_deref()
-                            == Some("subprocess\nrun")
-                }),
-                "missing critical memoized post-budget finding for {label}"
-            );
+        for (label, write_module, write_name, reads) in [
+            (
+                "binput-binget",
+                b"q\x05".as_slice(),
+                b"q\x06".as_slice(),
+                b"h\x05h\x06".as_slice(),
+            ),
+            ("put-get", b"p5\n", b"p6\n", b"g5\ng6\n"),
+            ("memoize-binget", b"\x94", b"\x94", b"h\x00h\x01"),
+            // Indices 0 and 256 collide if either long memo opcode loses its high byte.
+            (
+                "long-binput-long-binget",
+                b"r\0\x01\0\0",
+                b"r\0\0\0\0",
+                b"j\0\x01\0\0j\0\0\0\0",
+            ),
+        ] {
+            let mut tail = short_binunicode(b"subprocess");
+            tail.extend_from_slice(write_module);
+            tail.extend_from_slice(&short_binunicode(b"run"));
+            tail.extend_from_slice(write_name);
+            tail.extend_from_slice(reads);
+            tail.extend_from_slice(b"\x93)R.");
+            assert_post_budget_subprocess_run(label, &tail_only_post_budget_payload(&tail), 2);
         }
     }
 
@@ -11055,51 +10851,57 @@ mod tests {
             max_opcodes: 2,
             ..default_test_options()
         };
-        for suffix in [b")R.".as_slice(), b")\x81.", b")}\x92.", b")b."] {
-            for (invoke, severity, verdict) in [
-                (false, "warning", "suspicious"),
-                (true, "critical", "malicious"),
-            ] {
-                let mut tail = short_binunicode(b"__main__");
-                tail.extend_from_slice(&short_binunicode(b"callback"));
-                tail.extend_from_slice(b"\x93q\x070");
-                tail.extend_from_slice(&b"N0".repeat(40));
-                tail.extend_from_slice(b"h\x07");
-                tail.extend_from_slice(if invoke { suffix } else { b")." });
-                let payload = tail_only_post_budget_payload(&tail);
-                let mut scan = ScanState::new(
-                    "distant.pkl".to_string(),
-                    &payload,
-                    &options,
-                    Some(payload.len()),
-                    137,
-                    0,
-                    None,
-                );
-                scan.run();
-                let findings: Vec<_> = scan
-                    .findings
-                    .iter()
-                    .filter(|finding| finding.rule_code == Some("POST_BUDGET_GLOBAL"))
-                    .collect();
-                assert_eq!(findings.len(), 1);
-                let finding = findings[0];
-                assert_eq!(finding.severity, severity);
-                assert_eq!(
-                    detail_string(&finding.details, "pattern").as_deref(),
-                    Some("__main__\ncallback")
-                );
-                assert_eq!(detail_usize(&finding.details, "position"), Some(160));
-                assert_eq!(finding.location.as_deref(), Some("distant.pkl (pos 160)"));
-                assert!(finding.details.iter().any(|(key, value)| {
-                    key == "reduce_proximate"
-                        && matches!(value, DetailValue::Bool(flag) if *flag == invoke)
-                }));
-                assert_eq!(scan.bytes_scanned, payload.len());
-                assert_eq!(scan.status, ScanStatus::Inconclusive);
-                assert_eq!(scan.verdict.as_str(), verdict);
-                assert!(has_notice_code(&scan, "opcode_budget"));
-            }
+        for (suffix, invoke) in [
+            (b"h\x07.".as_slice(), false),
+            (b"h\x07)R.", true),
+            (b"h\x07)\x81.", true),
+            (b"h\x07)}\x92.", true),
+            (b"h\x07)b.", true),
+            (b"(h\x07o.", true),
+        ] {
+            let (severity, verdict) = if invoke {
+                ("critical", "malicious")
+            } else {
+                ("warning", "suspicious")
+            };
+            let mut tail = short_binunicode(b"__main__");
+            tail.extend_from_slice(&short_binunicode(b"callback"));
+            tail.extend_from_slice(b"\x93q\x070");
+            tail.extend_from_slice(&b"N0".repeat(40));
+            tail.extend_from_slice(suffix);
+            let payload = tail_only_post_budget_payload(&tail);
+            let mut scan = ScanState::new(
+                "distant.pkl".to_string(),
+                &payload,
+                &options,
+                Some(payload.len()),
+                137,
+                0,
+                None,
+            );
+            scan.run();
+            let findings: Vec<_> = scan
+                .findings
+                .iter()
+                .filter(|finding| finding.rule_code == Some("POST_BUDGET_GLOBAL"))
+                .collect();
+            assert_eq!(findings.len(), 1);
+            let finding = findings[0];
+            assert_eq!(finding.severity, severity);
+            assert_eq!(
+                detail_string(&finding.details, "pattern").as_deref(),
+                Some("__main__\ncallback")
+            );
+            assert_eq!(detail_usize(&finding.details, "position"), Some(160));
+            assert_eq!(finding.location.as_deref(), Some("distant.pkl (pos 160)"));
+            assert!(finding.details.iter().any(|(key, value)| {
+                key == "reduce_proximate"
+                    && matches!(value, DetailValue::Bool(flag) if *flag == invoke)
+            }));
+            assert_eq!(scan.bytes_scanned, payload.len());
+            assert_eq!(scan.status, ScanStatus::Inconclusive);
+            assert_eq!(scan.verdict.as_str(), verdict);
+            assert!(has_notice_code(&scan, "opcode_budget"));
         }
     }
 

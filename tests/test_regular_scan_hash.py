@@ -218,22 +218,11 @@ def _track_binary_reads_for_path(monkeypatch: pytest.MonkeyPatch, path: Path) ->
 class TestRegularScanContentHash:
     """Test content hash generation for regular (non-streaming) scans."""
 
-    def test_single_file_generates_hash(self, tmp_path):
-        """Test that scanning a single file generates a content hash."""
-        # Create a simple pickle file
-        test_file = tmp_path / "model.pkl"
-        data = {"key": "value", "number": 42}
-        with open(test_file, "wb") as f:
-            pickle.dump(data, f)
-
-        # Scan the file
-        result = scan_model_directory_or_file(str(test_file))
-
-        # Verify content_hash is present and valid
-        assert hasattr(result, "content_hash")
-        assert result.content_hash is not None
-        assert isinstance(result.content_hash, str)
-        assert len(result.content_hash) == 64  # SHA-256 hex digest length
+    def test_single_file_aggregates_its_sha256_hex_digest(self, tmp_path: Path) -> None:
+        path = tmp_path / "model.pkl"
+        path.write_bytes(b"\x80\x04N.")
+        result = scan_model_directory_or_file(str(path))
+        assert result.content_hash == "f8cf8e63862d53f82e786158bdfdb8d3a9c3f11a2ac20f7f7074d5a34935b702"
 
     def test_single_archive_hash_uses_outer_file_bytes(self, tmp_path: Path) -> None:
         """Archive scans must hash the scanned archive, not merged nested metadata."""
@@ -465,202 +454,34 @@ class TestRegularScanContentHash:
         assert metadata["file_hashes"]["sha256"] == expected_parent_sha
         assert _single_member_record(metadata, [member_name])["file_hashes"]["sha256"] == expected_member_sha
 
-    def test_directory_generates_hash(self, tmp_path):
-        """Test that scanning a directory generates an aggregate content hash."""
-        # Create multiple pickle files
-        for i in range(3):
-            test_file = tmp_path / f"model_{i}.pkl"
-            data = {"id": i, "value": f"test_{i}"}
-            with open(test_file, "wb") as f:
-                pickle.dump(data, f)
+    def test_directory_hash_includes_distinct_nested_and_metadata_bytes_once(self, tmp_path: Path) -> None:
+        nested = tmp_path / "subdir"
+        nested.mkdir()
+        (tmp_path / "model.pkl").write_bytes(b"\x80\x04N.")
+        (nested / "copy.pkl").write_bytes(b"\x80\x04N.")
+        (nested / "other.pkl").write_bytes(b"\x80\x04K\x01.")
+        (tmp_path / "readme.txt").write_bytes(b"This is a readme")
 
-        # Scan the directory
         result = scan_model_directory_or_file(str(tmp_path))
 
-        # Verify content_hash is present and valid
-        assert hasattr(result, "content_hash")
-        assert result.content_hash is not None
-        assert isinstance(result.content_hash, str)
-        assert len(result.content_hash) == 64
+        # SHA-256 of the sorted hex digests of the three distinct byte strings.
+        assert result.content_hash == "797077b0ca5c1ed4fc76cb41e7a8746d17ab0cf9d5f36e903cb64c42fffff99d"
+        assert result.files_scanned == 4
 
-    def test_hash_is_deterministic(self, tmp_path):
-        """Test that scanning the same content produces the same hash."""
-        # Create a test file
-        test_file = tmp_path / "model.pkl"
-        data = {"deterministic": "test"}
-        with open(test_file, "wb") as f:
-            pickle.dump(data, f)
-
-        # Scan twice
-        result1 = scan_model_directory_or_file(str(test_file))
-        result2 = scan_model_directory_or_file(str(test_file))
-
-        # Hashes should be identical
-        assert result1.content_hash == result2.content_hash
-
-    def test_directory_hash_is_deterministic(self, tmp_path):
-        """Test that scanning the same directory produces the same hash."""
-        # Create multiple files
-        for i in range(3):
-            test_file = tmp_path / f"model_{i}.pkl"
-            data = {"id": i}
-            with open(test_file, "wb") as f:
-                pickle.dump(data, f)
-
-        # Scan twice
-        result1 = scan_model_directory_or_file(str(tmp_path))
-        result2 = scan_model_directory_or_file(str(tmp_path))
-
-        # Hashes should be identical
-        assert result1.content_hash == result2.content_hash
-
-    def test_different_content_different_hash(self, tmp_path):
-        """Test that different content produces different hashes."""
-        # Create first file
-        file1 = tmp_path / "model1.pkl"
-        with open(file1, "wb") as f:
-            pickle.dump({"data": "first"}, f)
-
-        # Create second file with different content
-        file2 = tmp_path / "model2.pkl"
-        with open(file2, "wb") as f:
-            pickle.dump({"data": "second"}, f)
-
-        # Scan both files
-        result1 = scan_model_directory_or_file(str(file1))
-        result2 = scan_model_directory_or_file(str(file2))
-
-        # Hashes should be different
-        assert result1.content_hash != result2.content_hash
-
-    def test_hash_order_independence(self, tmp_path):
-        """Test that file processing order doesn't affect the aggregate hash."""
-        # Create files with different names to ensure different traversal order
-        files = []
-        for name in ["aaa.pkl", "zzz.pkl", "mmm.pkl"]:
-            file_path = tmp_path / name
-            with open(file_path, "wb") as f:
-                pickle.dump({"name": name}, f)
-            files.append(file_path)
-
-        # Scan the directory multiple times to verify consistent hash
-        # (os.walk might process in different order)
-        result1 = scan_model_directory_or_file(str(tmp_path))
-        result2 = scan_model_directory_or_file(str(tmp_path))
-
-        # Hashes should be identical across scans (order-independent)
-        # This is guaranteed by compute_aggregate_hash sorting the hashes
-        assert result1.content_hash is not None
-        assert result1.content_hash == result2.content_hash
-
-    def test_duplicate_files_single_hash(self, tmp_path):
-        """Test that duplicate files are deduplicated and contribute once to hash."""
-        # Create identical files
-        data = {"duplicate": "content"}
-        for i in range(3):
-            test_file = tmp_path / f"dup_{i}.pkl"
-            with open(test_file, "wb") as f:
-                pickle.dump(data, f)
-
-        # Scan directory with duplicates
+    def test_numbered_checkpoint_files_contribute_once_each(self, tmp_path: Path) -> None:
+        # The numbered names also trigger logical JAX directory scanning.
+        (tmp_path / "model_0.pkl").write_bytes(pickle.dumps({"id": 0, "value": "test_0"}, protocol=4))
+        (tmp_path / "model_1.pkl").write_bytes(pickle.dumps({"id": 1}, protocol=4))
         result = scan_model_directory_or_file(str(tmp_path))
+        assert result.content_hash == "a9006541c53e56965b2678c8461daddebbd76b7dcea14825eabe34215d3eefca"
 
-        # Should have a hash (deduplication means only one hash contributed)
-        assert result.content_hash is not None
-
-    def test_empty_directory_no_hash(self, tmp_path):
-        """Test that an empty directory doesn't generate a content hash."""
-        # Scan empty directory
-        result = scan_model_directory_or_file(str(tmp_path))
-
-        # content_hash should not be set (remains None) when no files are hashed
-        assert result.content_hash is None
-
-    def test_hash_consistency_with_streaming(self, tmp_path):
-        """Test that regular and streaming modes produce compatible hashes."""
-        # Create test files
-        file_hashes = []
-        for i in range(2):
-            test_file = tmp_path / f"model_{i}.pkl"
-            data = {"id": i}
-            with open(test_file, "wb") as f:
-                pickle.dump(data, f)
-
-            # Compute individual file hash
-            import hashlib
-
-            hash_sha256 = hashlib.sha256()
-            with open(test_file, "rb") as f:
-                for chunk in iter(lambda: f.read(8192), b""):
-                    hash_sha256.update(chunk)
-            file_hashes.append(hash_sha256.hexdigest())
-
-        # Compute expected aggregate hash
-        expected_hash = compute_aggregate_hash(file_hashes)
-
-        # Scan directory with regular mode
-        result = scan_model_directory_or_file(str(tmp_path))
-
-        # Should match the expected aggregate
-        assert result.content_hash == expected_hash
-
-    def test_mixed_files_generates_hash(self, tmp_path):
-        """Test that scanning a directory with mixed file types generates a hash."""
-        # Create a model file
-        model_file = tmp_path / "model.pkl"
-        with open(model_file, "wb") as f:
-            pickle.dump({"data": "model"}, f)
-
-        # Create a text file (scanned for metadata but not with model scanners)
-        text_file = tmp_path / "readme.txt"
-        text_file.write_text("This is a readme")
-
-        # Scan directory
-        result = scan_model_directory_or_file(str(tmp_path))
-
-        # Should have a content hash
-        assert result.content_hash is not None
-        # Both files are processed (readme.txt for metadata)
-        assert result.files_scanned == 2
+    def test_empty_directory_no_hash(self, tmp_path: Path) -> None:
+        assert scan_model_directory_or_file(str(tmp_path)).content_hash is None
 
 
 @pytest.mark.unit
 class TestHashGenerationEdgeCases:
     """Test edge cases in hash generation."""
-
-    def test_hash_with_nested_directories(self, tmp_path):
-        """Test hash generation with nested directory structure."""
-        # Create nested structure
-        subdir = tmp_path / "subdir"
-        subdir.mkdir()
-
-        file1 = tmp_path / "model.pkl"
-        with open(file1, "wb") as f:
-            pickle.dump({"level": 1}, f)
-
-        file2 = subdir / "nested.pkl"
-        with open(file2, "wb") as f:
-            pickle.dump({"level": 2}, f)
-
-        # Scan root directory
-        result = scan_model_directory_or_file(str(tmp_path))
-
-        # Should generate hash for all files
-        assert result.content_hash is not None
-        assert result.files_scanned == 2
-
-    def test_hash_with_regular_files(self, tmp_path):
-        """Test that regular files generate hash correctly."""
-        # Create a regular file
-        regular_file = tmp_path / "model.pkl"
-        with open(regular_file, "wb") as f:
-            pickle.dump({"type": "regular"}, f)
-
-        # Scan directory
-        result = scan_model_directory_or_file(str(tmp_path))
-
-        assert result.content_hash is not None
-        assert result.files_scanned == 1
 
     def test_hash_files_by_path_reuses_hash_for_hardlinks(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1420,36 +1241,22 @@ class TestHashGenerationEdgeCases:
         assert result.has_errors is True
         assert result.content_hash is None
 
-    def test_unhashable_files_excluded_from_hash(self, tmp_path, monkeypatch):
-        """Test that files failing to hash are excluded from aggregate hash."""
-        # Create a valid file
-        valid_file = tmp_path / "valid.pkl"
-        with open(valid_file, "wb") as f:
-            pickle.dump({"data": "valid"}, f)
-
-        # Create a file that will fail to hash
-        bad_file = tmp_path / "bad.pkl"
-        with open(bad_file, "wb") as f:
-            pickle.dump({"data": "bad"}, f)
-
-        # Mock _calculate_file_hash to fail for bad.pkl
+    def test_unhashable_files_excluded_from_hash(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         from modelaudit import core
 
-        original_hash = core._calculate_file_hash
+        (tmp_path / "valid.pkl").write_bytes(b"\x80\x04N.")
+        (tmp_path / "bad.pkl").write_bytes(b"\x80\x04K\x01.")
+        original = core._calculate_file_hash
 
-        def mock_hash(path: str, *, deadline: float | None = None) -> str:
-            if "bad.pkl" in str(path):
-                raise OSError("Simulated hash failure")
-            return original_hash(path, deadline=deadline)
+        def hash_file(path: str, *, deadline: float | None = None) -> str:
+            if Path(path).name == "bad.pkl":
+                raise OSError("Simulated read failure")
+            return original(path, deadline=deadline)
 
-        monkeypatch.setattr(core, "_calculate_file_hash", mock_hash)
-
-        # Scan directory
+        monkeypatch.setattr(core, "_calculate_file_hash", hash_file)
         result = scan_model_directory_or_file(str(tmp_path))
 
-        # Should have a hash based only on the valid file
-        assert result.content_hash is not None
-        # files_scanned should include both files
+        assert result.content_hash == "f8cf8e63862d53f82e786158bdfdb8d3a9c3f11a2ac20f7f7074d5a34935b702"
         assert result.files_scanned == 2
 
     @pytest.mark.performance

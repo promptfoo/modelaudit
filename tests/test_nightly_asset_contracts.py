@@ -222,14 +222,11 @@ def _mutate_changed_source_result(result: ModelAuditResultModel, case: str, tmp_
 @pytest.mark.parametrize("source_changes", [False, True], ids=["stable-source", "changed-source"])
 def test_organized_asset_scans_preserve_fail_closed_source_stability(
     source_changes: bool,
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     result = _scan_agpl(AGPL_ASSET, source_changes, monkeypatch)
     assert determine_exit_code(result) == (2 if source_changes else 1)
-    monkeypatch.setattr(test_security_asset_integration, "scan_model_directory_or_file", lambda *_a, **_kw: result)
-    test_security_asset_integration.TestSecurityAssetIntegration().test_asset_discovery_completeness(tmp_path)
-    test_security_asset_integration.TestSecurityAssetIntegration().test_performance_with_organized_structure(tmp_path)
+    test_security_asset_integration.assert_no_unexpected_asset_scan_errors(result, "AGPL scan")
 
 
 def test_organized_asset_scans_reject_noncanonical_or_malformed_source_stability(

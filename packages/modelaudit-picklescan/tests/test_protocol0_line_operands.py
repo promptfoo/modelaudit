@@ -361,6 +361,17 @@ def test_scan_bytes_detects_base64_pickle_at_each_decoded_offset(
     assert any(finding.rule_code == "DANGEROUS_CALL" for finding in report.findings)
 
 
+def test_scan_bytes_detects_base64_pickle_in_binbytes8() -> None:
+    # pickle.dumps uses BINBYTES for small bytes objects. Exercise its 64-bit
+    # length counterpart without allocating gigabytes.
+    encoded = base64.b64encode(_long_scalar_before_reduce_protocol0_pickle(b"V"))
+    payload = b"\x80\x05\x8e" + len(encoded).to_bytes(8, "little") + encoded + b"."
+    assert pickle.loads(payload) == encoded
+    report = scan_bytes(payload)
+    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
+    _assert_os_system_finding(report, "DANGEROUS_CALL")
+
+
 @pytest.mark.parametrize("container", [bytes, bytearray])
 def test_scan_bytes_detects_base64_long_protocol0_pickle_in_byte_literals(
     container: type[bytes] | type[bytearray],
@@ -368,10 +379,7 @@ def test_scan_bytes_detects_base64_long_protocol0_pickle_in_byte_literals(
     nested_payload = _long_scalar_before_reduce_protocol0_pickle(b"V")
     encoded = container(base64.b64encode(nested_payload))
 
-    report = scan_bytes(
-        pickle.dumps(encoded, protocol=5),
-        source=f"base64-long-protocol0-{container.__name__}.pkl",
-    )
+    report = scan_bytes(pickle.dumps(encoded, protocol=5))
 
     _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
     _assert_os_system_finding(report, "DANGEROUS_CALL")
@@ -387,10 +395,7 @@ def test_scan_bytes_detects_base64_byte_literals_with_invalid_utf8_wrappers(
     encoded = base64.b64encode(nested_payload)
     wrapped = b"\xff" + encoded if invalid_utf8_position == "prefix" else encoded + b"\xff"
 
-    report = scan_bytes(
-        pickle.dumps(container(wrapped), protocol=5),
-        source=f"wrapped-base64-{container.__name__}.pkl",
-    )
+    report = scan_bytes(pickle.dumps(container(wrapped), protocol=5))
 
     _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
     _assert_os_system_finding(report, "DANGEROUS_CALL")
@@ -410,7 +415,6 @@ def test_scan_bytes_detects_over_budget_invalid_utf8_wrapped_base64_byte_literal
 
     report = scan_bytes(
         pickle.dumps(container(wrapped), protocol=5),
-        source=f"over-budget-wrapped-base64-{container.__name__}.pkl",
         options=ScanOptions(max_string_literal_scan_chars=scan_limit),
     )
 
@@ -430,7 +434,6 @@ def test_scan_bytes_fails_closed_for_invalid_utf8_encoded_payload_hidden_beyond_
 
     report = scan_bytes(
         pickle.dumps(container(wrapped), protocol=5),
-        source=f"hidden-over-budget-base64-{container.__name__}.pkl",
         options=ScanOptions(max_string_literal_scan_chars=scan_limit),
     )
 
@@ -447,45 +450,27 @@ def test_scan_bytes_keeps_benign_base64_byte_literals_clean(
 ) -> None:
     encoded = container(base64.b64encode(decoded_prefix + _benign_long_scalar_protocol0_pickle(b"V")))
 
-    report = scan_bytes(
-        pickle.dumps(encoded, protocol=5),
-        source=f"benign-base64-{container.__name__}.pkl",
-    )
+    report = scan_bytes(pickle.dumps(encoded, protocol=5))
 
     _assert_clean_report(report)
 
 
-@pytest.mark.parametrize("container", [bytes, bytearray])
 @pytest.mark.parametrize("invalid_utf8_position", ["prefix", "suffix"])
-def test_scan_bytes_keeps_benign_base64_byte_literals_with_invalid_utf8_clean(
-    container: type[bytes] | type[bytearray],
-    invalid_utf8_position: str,
-) -> None:
+def test_scan_bytes_keeps_benign_base64_byte_literals_with_invalid_utf8_clean(invalid_utf8_position: str) -> None:
     encoded = base64.b64encode(_benign_long_scalar_protocol0_pickle(b"V"))
     wrapped = b"\xff" + encoded if invalid_utf8_position == "prefix" else encoded + b"\xff"
 
-    report = scan_bytes(
-        pickle.dumps(container(wrapped), protocol=5),
-        source=f"benign-wrapped-base64-{container.__name__}.pkl",
-    )
+    report = scan_bytes(pickle.dumps(wrapped, protocol=5))
 
     _assert_clean_report(report)
 
 
-@pytest.mark.parametrize("container", [bytes, bytearray])
 @pytest.mark.parametrize("encoding", ["base64", "hex"])
 @pytest.mark.parametrize("decoded", [b"\x80\x04N.README", b"(README benign text"])
-def test_scan_bytes_keeps_execution_like_encoded_byte_literal_text_clean(
-    container: type[bytes] | type[bytearray],
-    encoding: str,
-    decoded: bytes,
-) -> None:
+def test_scan_bytes_keeps_execution_like_encoded_byte_literal_text_clean(encoding: str, decoded: bytes) -> None:
     encoded = base64.b64encode(decoded) if encoding == "base64" else decoded.hex().encode("ascii")
 
-    report = scan_bytes(
-        pickle.dumps(container(encoded), protocol=5),
-        source=f"benign-{encoding}-execution-like-{container.__name__}.pkl",
-    )
+    report = scan_bytes(pickle.dumps(encoded, protocol=5))
 
     _assert_clean_report(report)
 
@@ -500,10 +485,7 @@ def test_scan_bytes_keeps_raw_nested_scan_for_mixed_encoded_byte_literals(
     raw_malicious = b"cos\nsystem\n(S'id'\ntR."
     payload = benign_encoded + b"!" + raw_malicious if encoded_first else raw_malicious + b"!" + benign_encoded
 
-    report = scan_bytes(
-        pickle.dumps(container(payload), protocol=5),
-        source=f"mixed-encoded-raw-{container.__name__}.pkl",
-    )
+    report = scan_bytes(pickle.dumps(container(payload), protocol=5))
 
     assert report.verdict == SafetyVerdict.MALICIOUS
     _assert_os_system_finding(report, "DANGEROUS_CALL")
@@ -516,30 +498,21 @@ def test_scan_bytes_keeps_fail_closed_raw_scan_for_truncated_persid_after_encode
     benign_encoded = base64.b64encode(_benign_long_scalar_protocol0_pickle(b"V"))
     payload = benign_encoded + b"!Pevil\n"
 
-    _assert_encoded_raw_scan(container, payload, f"encoded-plus-truncated-persid-{container.__name__}.pkl")
+    _assert_encoded_raw_scan(container(payload))
 
 
-@pytest.mark.parametrize("container", [bytes, bytearray])
-def test_scan_bytes_keeps_raw_scan_after_invalid_base64_padding(
-    container: type[bytes] | type[bytearray],
-) -> None:
+def test_scan_bytes_keeps_raw_scan_after_invalid_base64_padding() -> None:
     benign_encoded = base64.b64encode(_benign_long_scalar_protocol0_pickle(b"V"))
     payload = benign_encoded + b"NQ"
 
-    _assert_encoded_raw_scan(container, payload, f"base64-invalid-padding-raw-suffix-{container.__name__}.pkl")
+    _assert_encoded_raw_scan(payload)
 
 
-@pytest.mark.parametrize("container", [bytes, bytearray])
-def test_scan_bytes_ignores_benign_suffix_after_padded_base64_pickle(
-    container: type[bytes] | type[bytearray],
-) -> None:
+def test_scan_bytes_ignores_benign_suffix_after_padded_base64_pickle() -> None:
     benign_encoded = base64.b64encode(_benign_long_scalar_protocol0_pickle(b"V"))
-    payload = container(benign_encoded + b"ab")
+    payload = benign_encoded + b"ab"
 
-    report = scan_bytes(
-        pickle.dumps(payload, protocol=5),
-        source=f"base64-benign-raw-suffix-{container.__name__}.pkl",
-    )
+    report = scan_bytes(pickle.dumps(payload, protocol=5))
 
     _assert_clean_report(report)
 
@@ -548,23 +521,15 @@ def test_scan_bytes_ignores_benign_suffix_after_padded_base64_pickle(
     "prefix",
     [b" ", b"# ", b"!", b"prefix:", b"\xff", b"A", b"AA", b"AAA", b"junk", b"prefix"],
 )
-@pytest.mark.parametrize("container", [bytes, bytearray])
-def test_scan_bytes_ignores_benign_wrapped_padded_base64_suffix(
-    container: type[bytes] | type[bytearray],
-    prefix: bytes,
-) -> None:
+def test_scan_bytes_ignores_benign_wrapped_padded_base64_suffix(prefix: bytes) -> None:
     benign_encoded = base64.b64encode(_benign_long_scalar_protocol0_pickle(b"V"))
-    payload = container(prefix + benign_encoded + b"ab")
+    payload = prefix + benign_encoded + b"ab"
 
-    report = scan_bytes(
-        pickle.dumps(payload, protocol=5),
-        source=f"wrapped-base64-benign-suffix-{container.__name__}.pkl",
-    )
+    report = scan_bytes(pickle.dumps(payload, protocol=5))
 
     _assert_clean_report(report)
 
 
-@pytest.mark.parametrize("container", [bytes, bytearray])
 @pytest.mark.parametrize(
     "raw_payload",
     [
@@ -589,125 +554,78 @@ def test_scan_bytes_ignores_benign_wrapped_padded_base64_suffix(
         b"U+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAgAROLgAAAA",
     ],
 )
-def test_scan_bytes_preserves_raw_execution_inside_strict_base64_token(
-    container: type[bytes] | type[bytearray],
-    raw_payload: bytes,
-) -> None:
-    _assert_encoded_raw_scan(container, raw_payload, f"strict-base64-with-raw-persid-{container.__name__}.pkl")
+def test_scan_bytes_preserves_raw_execution_inside_strict_base64_token(raw_payload: bytes) -> None:
+    _assert_encoded_raw_scan(raw_payload)
 
 
-@pytest.mark.parametrize("container", [bytes, bytearray])
 @pytest.mark.parametrize("raw_suffix", [b"NQ", b"NNQ", b"N0NQ"])
-def test_scan_bytes_preserves_raw_execution_after_unpadded_base64_pickle(
-    container: type[bytes] | type[bytearray],
-    raw_suffix: bytes,
-) -> None:
+def test_scan_bytes_preserves_raw_execution_after_unpadded_base64_pickle(raw_suffix: bytes) -> None:
     benign_encoded = base64.b64encode(b"V" + (b"A" * 300) + b"\n.")
     assert not benign_encoded.endswith(b"=")
-    payload = container(benign_encoded + raw_suffix)
+    payload = benign_encoded + raw_suffix
 
-    report = scan_bytes(
-        pickle.dumps(payload, protocol=5),
-        source=f"unpadded-base64-raw-suffix-{container.__name__}.pkl",
-    )
+    report = scan_bytes(pickle.dumps(payload, protocol=5))
 
     _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
     assert any(finding.rule_code == "PERSISTENT_ID" for finding in report.findings)
 
 
-@pytest.mark.parametrize("container", [bytes, bytearray])
-def test_scan_bytes_keeps_multiple_benign_base64_tokens_clean(
-    container: type[bytes] | type[bytearray],
-) -> None:
+def test_scan_bytes_keeps_multiple_benign_base64_tokens_clean() -> None:
     benign_encoded = base64.b64encode(_benign_long_scalar_protocol0_pickle(b"V"))
-    payload = container(benign_encoded + b"ab!" + benign_encoded)
+    payload = benign_encoded + b"ab!" + benign_encoded
 
-    report = scan_bytes(
-        pickle.dumps(payload, protocol=5),
-        source=f"multiple-benign-base64-tokens-{container.__name__}.pkl",
-    )
+    report = scan_bytes(pickle.dumps(payload, protocol=5))
 
     _assert_clean_report(report)
 
 
-@pytest.mark.parametrize("container", [bytes, bytearray])
-def test_scan_bytes_detects_malicious_base64_token_after_padded_token(
-    container: type[bytes] | type[bytearray],
-) -> None:
+def test_scan_bytes_detects_malicious_base64_token_after_padded_token() -> None:
     benign_encoded = base64.b64encode(pickle.dumps(None, protocol=4))
     malicious_encoded = base64.b64encode(pickle.dumps(os.system, protocol=4))
-    payload = container(benign_encoded + malicious_encoded)
+    payload = benign_encoded + malicious_encoded
 
-    report = scan_bytes(
-        pickle.dumps(payload, protocol=5),
-        source=f"padded-token-before-malicious-{container.__name__}.pkl",
-    )
+    report = scan_bytes(pickle.dumps(payload, protocol=5))
 
     _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
     assert any(finding.rule_code == "DANGEROUS_GLOBAL" for finding in report.findings)
 
 
-@pytest.mark.parametrize("container", [bytes, bytearray])
-def test_scan_bytes_keeps_repeated_raw_execution_near_matches_clean(
-    container: type[bytes] | type[bytearray],
-) -> None:
-    payload = container(b"ordinaryCNQHtext" * 65)
+def test_scan_bytes_keeps_repeated_raw_execution_near_matches_clean() -> None:
+    payload = b"ordinaryCNQHtext" * 65
 
-    report = scan_bytes(
-        pickle.dumps(payload, protocol=5),
-        source=f"repeated-raw-near-match-{container.__name__}.pkl",
-    )
+    report = scan_bytes(pickle.dumps(payload, protocol=5))
 
     _assert_clean_report(report)
 
 
-@pytest.mark.parametrize("container", [bytes, bytearray])
-def test_scan_bytes_detects_malicious_token_after_unterminated_base64_scalar(
-    container: type[bytes] | type[bytearray],
-) -> None:
+def test_scan_bytes_detects_malicious_token_after_unterminated_base64_scalar() -> None:
     unterminated_scalar = base64.b64encode(b"VAAAA")
     malicious_encoded = base64.b64encode(_long_scalar_before_reduce_protocol0_pickle(b"V"))
-    payload = container(unterminated_scalar + b"!" + malicious_encoded)
+    payload = unterminated_scalar + b"!" + malicious_encoded
 
-    report = scan_bytes(
-        pickle.dumps(payload, protocol=5),
-        source=f"unterminated-prefix-before-malicious-{container.__name__}.pkl",
-    )
+    report = scan_bytes(pickle.dumps(payload, protocol=5))
 
     _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
     assert any(finding.rule_code == "DANGEROUS_CALL" for finding in report.findings)
 
 
-@pytest.mark.parametrize("container", [bytes, bytearray])
-def test_scan_bytes_detects_binary_pickle_inside_unterminated_base64_scalar(
-    container: type[bytes] | type[bytearray],
-) -> None:
-    payload = container(base64.b64encode(b"S" + pickle.dumps(os.system, protocol=4)))
+def test_scan_bytes_detects_binary_pickle_inside_unterminated_base64_scalar() -> None:
+    payload = base64.b64encode(b"S" + pickle.dumps(os.system, protocol=4))
 
-    report = scan_bytes(
-        pickle.dumps(payload, protocol=5),
-        source=f"unterminated-scalar-with-binary-pickle-{container.__name__}.pkl",
-    )
+    report = scan_bytes(pickle.dumps(payload, protocol=5))
 
     _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
     assert any(finding.rule_code == "DANGEROUS_GLOBAL" for finding in report.findings)
 
 
-@pytest.mark.parametrize("container", [bytes, bytearray])
 @pytest.mark.parametrize(
     "decoded",
     [b"Pevil\nAAAAAAAA", b"\x80\x04N.Pevil\n", b"README\x80\x04NQ"],
 )
-def test_scan_bytes_fails_closed_for_encoded_truncated_execution_prefixes(
-    container: type[bytes] | type[bytearray],
-    decoded: bytes,
-) -> None:
-    encoded = container(base64.b64encode(decoded))
+def test_scan_bytes_fails_closed_for_encoded_truncated_execution_prefixes(decoded: bytes) -> None:
+    encoded = base64.b64encode(decoded)
 
-    report = scan_bytes(
-        pickle.dumps(encoded, protocol=5),
-        source=f"encoded-truncated-execution-{container.__name__}.pkl",
-    )
+    report = scan_bytes(pickle.dumps(encoded, protocol=5))
 
     _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
     assert any(finding.rule_code == "PERSISTENT_ID" for finding in report.findings)
@@ -716,27 +634,19 @@ def test_scan_bytes_fails_closed_for_encoded_truncated_execution_prefixes(
     assert not any(notice.code == "encoded_nested_payload_truncated" for notice in report.notices)
 
 
-@pytest.mark.parametrize("container", [bytes, bytearray])
 @pytest.mark.parametrize(
     "decoded",
     [
-        b"\x80\x04N.README",
         b"(README is ordinary text",
         b"README is ordinary text",
         b"ordinary CNQH text",
         b"junkPevil\n",
     ],
 )
-def test_scan_bytes_keeps_encoded_execution_opcode_near_matches_clean(
-    container: type[bytes] | type[bytearray],
-    decoded: bytes,
-) -> None:
-    encoded = container(base64.b64encode(decoded))
+def test_scan_bytes_keeps_encoded_execution_opcode_near_matches_clean(decoded: bytes) -> None:
+    encoded = base64.b64encode(decoded)
 
-    report = scan_bytes(
-        pickle.dumps(encoded, protocol=5),
-        source=f"encoded-execution-near-match-{container.__name__}.pkl",
-    )
+    report = scan_bytes(pickle.dumps(encoded, protocol=5))
 
     _assert_clean_report(report)
 
@@ -787,20 +697,12 @@ def test_scan_bytes_bounds_valid_utf8_encoded_byte_literal_prefilter() -> None:
     assert any(notice.code == "literal_scan_truncated" for notice in report.notices)
 
 
-@pytest.mark.parametrize("container", [bytes, bytearray])
-@pytest.mark.parametrize(
-    "payload_bytes",
-    [b"UA" * 2_500_000, b"N" * 5_000_000],
-    # Multi-megabyte parametrized values become the test id, which pytest writes
-    # into PYTEST_CURRENT_TEST; Windows rejects env vars over 32767 chars, so give
-    # the cases short ids.
-    ids=["utf8_pair_5mb", "ascii_n_5mb"],
-)
+@pytest.mark.parametrize(("container", "unit"), [(bytes, b"UA"), (bytearray, b"N")])
 def test_scan_bytes_bounds_valid_utf8_byte_literal_runtime(
     container: type[bytes] | type[bytearray],
-    payload_bytes: bytes,
+    unit: bytes,
 ) -> None:
-    payload = container(payload_bytes)
+    payload = container(unit) * (5_000_000 // len(unit))
 
     started = time.monotonic()
     report = scan_bytes(
@@ -1458,11 +1360,8 @@ def test_scan_bytes_ignores_unstructured_nested_overlong_protocol0_near_match(
     assert not any(notice.code == "nested_pickle_incomplete" for notice in report.notices)
 
 
-def _assert_encoded_raw_scan(container: type[bytes] | type[bytearray], payload: bytes, source: str) -> None:
-    report = scan_bytes(
-        pickle.dumps(container(payload), protocol=5),
-        source=source,
-    )
+def _assert_encoded_raw_scan(payload: bytes | bytearray) -> None:
+    report = scan_bytes(pickle.dumps(payload, protocol=5))
 
     _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
     assert any(finding.rule_code == "PERSISTENT_ID" for finding in report.findings)

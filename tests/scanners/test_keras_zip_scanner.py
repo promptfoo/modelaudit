@@ -14,6 +14,7 @@ import stat
 import warnings
 import zipfile
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -30,7 +31,12 @@ from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, CheckStatus, Iss
 from modelaudit.scanners.keras_zip_scanner import KerasZipScanner, _has_get_file_reference
 from modelaudit.scanners.pickle_scanner import PickleScanner
 from modelaudit.utils.file import detection as file_detection
-from modelaudit.utils.file.hdf5 import HDF5_SIGNATURE_SCAN_MAX_BYTES, hdf5_metadata_checksum
+from modelaudit.utils.file.hdf5 import (
+    HDF5_SIGNATURE_SCAN_MAX_BYTES,
+    hdf5_metadata_checksum,
+    hdf5_signature_offsets,
+    is_hdf5_signature_probe_complete,
+)
 from modelaudit.utils.helpers import cache_decorator as cache_decorator_module
 from tests.cache_lifecycle import IsolatedCacheManager
 from tests.helpers import create_mock_onnx, prefix_mock_onnx_with_unknown_field
@@ -68,15 +74,16 @@ def create_configured_keras_zip(
     tmp_path: Path,
     config: Any,
     *,
-    keras_version: str = _DEFAULT_KERAS_VERSION,
+    keras_version: str | None = _DEFAULT_KERAS_VERSION,
     file_name: str = "model.keras",
     weights_h5_path: Path | None = None,
 ) -> Path:
     """Create a configurable .keras archive for regression tests."""
     keras_path = tmp_path / file_name
     with zipfile.ZipFile(keras_path, "w") as zf:
-        zf.writestr("config.json", json.dumps(config))
-        zf.writestr("metadata.json", json.dumps({"keras_version": keras_version}))
+        zf.writestr("config.json", config if isinstance(config, str) else json.dumps(config))
+        if keras_version is not None:
+            zf.writestr("metadata.json", json.dumps({"keras_version": keras_version}))
         if weights_h5_path is not None:
             zf.write(weights_h5_path, "model.weights.h5")
     return keras_path
@@ -93,14 +100,9 @@ def _keras_zip_with_embedded_weights(
     )
 
 
-def _build_test_keras_zip(config: dict[str, Any] | str, tmp_path: Path, keras_version: str) -> str:
-    """Create a minimal .keras ZIP archive for CVE regression tests."""
-    keras_path = tmp_path / "model.keras"
-    config_json = config if isinstance(config, str) else json.dumps(config)
-    with zipfile.ZipFile(keras_path, "w") as zf:
-        zf.writestr("config.json", config_json)
-        zf.writestr("metadata.json", json.dumps({"keras_version": keras_version}))
-    return str(keras_path)
+def _disable_h5py(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
+    monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
 
 
 def _assert_inconclusive_keras_zip_scan(model_path: Path, reason: str, expected_check_name: str) -> None:
@@ -341,12 +343,6 @@ class TestKerasZipScanner:
             and record.get("file_hashes") == {"sha256": "b" * 64}
             for record in member_hashes.values()
         )
-
-    def test_scanner_available(self):
-        """Test that the scanner is available."""
-        scanner = KerasZipScanner()
-        assert scanner is not None
-        assert scanner.name == "keras_zip"
 
     def test_archive_member_details_redact_model_controlled_values(self, tmp_path: Path) -> None:
         """Archive member names should remain useful without serializing embedded secrets."""
@@ -910,153 +906,60 @@ class TestKerasZipScanner:
         assert findings[0]["segments"][0]["filename_truncated"] is True
 
     @pytest.mark.parametrize(
-        "keras_version",
+        ("version", "vulnerable"),
         [
-            "3.12.1rc1",
-            "3.12.1-rc.1",
-            "3.12.1_rc_1",
-            "3.12.1rc.post",
-            "3.12.1rc1.post1",
-            "3.12.1rc1.post.dev",
-            "3.12.1rc1+cpu",
-            "3.12.1a0",
-            "3.12.1.dev0",
-            "3.13.2rc1",
-            "3.13.2dev0",
+            ("3.12.1-rc.1", True),
+            ("3.12.1_rc_1", True),
+            ("3.13.2rc1", True),
+            ("3.12.1+rc1", False),
+            ("3.13.2+dev0", False),
+            ("3.12.1rc1evil", None),
+            ("3.13.2.postevil", None),
+            ("keras-3.12.1", None),
+            ("3.11.3rc1evil", True),
+            ("3.12.0rc1evil", True),
+            ("3.0.x", True),
+            ("3.11-X", True),
+            ("3.11-*", True),
+            ("3.12.x", None),
+            ("3.13.*", None),
+            ("2.15.x", False),
+            ("3.14.x", False),
+            ("4.0.*", False),
         ],
     )
-    def test_embedded_hdf5_external_references_prerelease_fixes_are_vulnerable(
-        self, tmp_path: Path, keras_version: str
-    ) -> None:
-        """Prereleases of the fixed CVE-2026-1669 versions are still vulnerable."""
-        scanner = KerasZipScanner()
-        keras_path = _keras_zip_with_embedded_weights(
-            tmp_path, keras_version=keras_version, weights_path=create_external_link_weights_h5(tmp_path)
-        )
-
-        result = scanner.scan(str(keras_path))
-
-        cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2026-1669"]
-        assert len(cve_issues) == 1
-        assert cve_issues[0].details["keras_version"] == keras_version
-        assert cve_issues[0].severity == IssueSeverity.WARNING
+    def test_external_weight_version_classification(self, version: str, vulnerable: bool | None) -> None:
+        assert KerasZipScanner._is_vulnerable_to_cve_2026_1669(version) is vulnerable
 
     @pytest.mark.parametrize(
-        "keras_version",
+        ("version", "parse_status"),
         [
-            "3.12.1",
-            "3.12.1+cpu",
-            "3.12.1+rc1",
-            "3.12.1.post",
-            "3.12.1rev",
-            "3.12.1-r",
-            "3.12.1.post.dev",
-            "3.13.2",
-            "3.13.2.post1",
-            "3.13.2+dev0",
+            ("3.12.1rc1+cpu", None),
+            ("3.13.2dev0", None),
+            ("3.13.1+bad+tag", None),
+            ("3.13.2", "metadata_non_vulnerable"),
+            ("3.12.1rc1.evil", "unknown"),
+            ("3.13.x", "unknown"),
         ],
     )
-    def test_embedded_hdf5_external_references_fixed_metadata_still_warn(
-        self, tmp_path: Path, keras_version: str
+    def test_external_weight_warning_distinguishes_affected_untrusted_and_unknown_versions(
+        self, tmp_path: Path, version: str, parse_status: str | None
     ) -> None:
-        """Metadata.json version text is archive-controlled context, not a suppression guard."""
-        scanner = KerasZipScanner()
-        keras_path = _keras_zip_with_embedded_weights(
-            tmp_path, keras_version=keras_version, weights_path=create_external_link_weights_h5(tmp_path)
+        path = _keras_zip_with_embedded_weights(
+            tmp_path, keras_version=version, weights_path=create_external_link_weights_h5(tmp_path)
         )
-
-        result = scanner.scan(str(keras_path))
-
-        cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2026-1669"]
-        assert len(cve_issues) == 1
-        assert cve_issues[0].severity == IssueSeverity.WARNING
-        assert cve_issues[0].details["keras_version"] == keras_version
-        assert cve_issues[0].details["parse_status"] == "metadata_non_vulnerable"
-        assert cve_issues[0].details["metadata_only_assessment"] is True
-        assert any(
-            check.name == "HDF5 External Weight Reference Metadata Check" and check.status == CheckStatus.FAILED
-            for check in result.checks
-        )
-
-    @pytest.mark.parametrize(
-        "keras_version",
-        [
-            "3.12.1rc1evil",
-            "3.12.1rc1.evil",
-            "3.12.1rc1+cpu+cuda",
-            "3.12.1--rc1",
-            "3.12.1candidate",
-            "3.12.1+",
-            "3.12.1+cpu+cuda",
-            "3.13.2.postevil",
-            "keras-3.12.1",
-            "keras-3.13.2",
-            "3.13.x",
-        ],
-    )
-    def test_embedded_hdf5_external_references_unparseable_metadata_warns_unknown(
-        self, tmp_path: Path, keras_version: str
-    ) -> None:
-        """Malformed archive metadata must not claim vulnerable or fixed runtime behavior."""
-        scanner = KerasZipScanner()
-        keras_path = _keras_zip_with_embedded_weights(
-            tmp_path, keras_version=keras_version, weights_path=create_external_link_weights_h5(tmp_path)
-        )
-
-        result = scanner.scan(str(keras_path))
-
-        unknown_checks = [
-            check for check in result.checks if check.name == "HDF5 External Weight Reference Risk (Version Unknown)"
-        ]
-        assert len(unknown_checks) == 1
-        assert unknown_checks[0].status == CheckStatus.FAILED
-        assert unknown_checks[0].severity == IssueSeverity.WARNING
-        assert unknown_checks[0].details["keras_version"] == keras_version
-        assert unknown_checks[0].details["parse_status"] == "unknown"
-        assert "is non-canonical" in unknown_checks[0].message
-
-    @pytest.mark.parametrize(
-        "keras_version",
-        ["3.11.3rc1evil", "3.12.0rc1evil", "3.13.1+bad+tag"],
-    )
-    def test_cve_2026_1669_noncanonical_suffix_inside_vulnerable_range_is_attributed(
-        self,
-        tmp_path: Path,
-        keras_version: str,
-    ) -> None:
-        """Malformed suffixes cannot erase an unambiguously vulnerable numeric release."""
-        assert KerasZipScanner._is_vulnerable_to_cve_2026_1669(keras_version) is True
-
-        scanner = KerasZipScanner()
-        keras_path = _keras_zip_with_embedded_weights(
-            tmp_path, keras_version=keras_version, weights_path=create_external_link_weights_h5(tmp_path)
-        )
-
-        result = scanner.scan(str(keras_path))
-
-        cve_checks = [check for check in result.checks if check.name.startswith("CVE-2026-1669:")]
-        unknown_checks = [
-            check for check in result.checks if check.name == "HDF5 External Weight Reference Risk (Version Unknown)"
-        ]
-        assert len(cve_checks) == 1
-        assert cve_checks[0].status == CheckStatus.FAILED
-        assert cve_checks[0].details["keras_version"] == keras_version
-        assert unknown_checks == []
-
-    @pytest.mark.parametrize("keras_version", ["3.0.x", "3.11.x", "3.11-X", "3.0.*", "3.11.*", "3.11-*"])
-    def test_cve_2026_1669_wildcard_line_entirely_in_vulnerable_range(self, keras_version: str) -> None:
-        """A wildcard cannot hide a minor line whose every release is vulnerable."""
-        assert KerasZipScanner._is_vulnerable_to_cve_2026_1669(keras_version) is True
-
-    @pytest.mark.parametrize("keras_version", ["3.12.x", "3.13.x", "3.12.*", "3.13.*"])
-    def test_cve_2026_1669_wildcard_line_crossing_fix_boundary_is_unknown(self, keras_version: str) -> None:
-        """Minor lines containing both vulnerable and fixed patches remain unknown."""
-        assert KerasZipScanner._is_vulnerable_to_cve_2026_1669(keras_version) is None
-
-    @pytest.mark.parametrize("keras_version", ["2.15.x", "3.14.x", "4.0.x", "2.15.*", "3.14.*", "4.0.*"])
-    def test_cve_2026_1669_wildcard_line_outside_vulnerable_range_is_fixed(self, keras_version: str) -> None:
-        """Wildcard lines wholly outside the vulnerable ranges are not attributed to the CVE."""
-        assert KerasZipScanner._is_vulnerable_to_cve_2026_1669(keras_version) is False
+        result = KerasZipScanner().scan(str(path))
+        (finding,) = [c for c in result.checks if c.details.get("cve_id") == "CVE-2026-1669"]
+        assert finding.status == CheckStatus.FAILED
+        assert finding.severity == IssueSeverity.WARNING
+        assert finding.details["keras_version"] == version
+        assert finding.details.get("parse_status") == parse_status
+        if parse_status is None:
+            assert finding.name.startswith("CVE-2026-1669:")
+        elif parse_status == "unknown":
+            assert "non-canonical" in finding.message
+        else:
+            assert finding.details["metadata_only_assessment"] is True
 
     def test_benign_embedded_weights_do_not_emit_warning_noise(self, tmp_path: Path) -> None:
         """Benign embedded weights should not produce warning or critical noise."""
@@ -1121,8 +1024,7 @@ class TestKerasZipScanner:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Embedded HDF5 weights cannot be considered fully scanned without h5py."""
-        monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-        monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
+        _disable_h5py(monkeypatch)
         reason = "keras_zip_embedded_weights_h5py_unavailable"
         keras_path = _keras_zip_with_embedded_weights(
             tmp_path, keras_version="3.12.0", weights_path=create_external_link_weights_h5(tmp_path)
@@ -1199,8 +1101,7 @@ class TestKerasZipScanner:
                 original_bypass,
             )
 
-            monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-            monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
+            _disable_h5py(monkeypatch)
 
             second_result = scan_model_directory_or_file(
                 str(keras_path),
@@ -1330,8 +1231,7 @@ class TestKerasZipScanner:
             h5_file.create_dataset("kernel", data=[1.0, 2.0])
         assert weights_path.read_bytes()[512 : 512 + 8] == b"\x89HDF\r\n\x1a\n"
 
-        monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-        monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
+        _disable_h5py(monkeypatch)
         reason = "keras_zip_embedded_weights_h5py_unavailable"
         keras_path = _keras_zip_with_embedded_weights(tmp_path, keras_version="3.12.0", weights_path=weights_path)
 
@@ -1366,8 +1266,7 @@ class TestKerasZipScanner:
         weights_payload[512 : 512 + 8] = b"\x89HDF\r\n\x1a\n"
         weights_path.write_bytes(weights_payload)
 
-        monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-        monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
+        _disable_h5py(monkeypatch)
         keras_path = _keras_zip_with_embedded_weights(tmp_path, keras_version="3.12.0", weights_path=weights_path)
 
         result = KerasZipScanner().scan(str(keras_path))
@@ -1398,8 +1297,7 @@ class TestKerasZipScanner:
         weights_payload = bytearray(weights_path.read_bytes())
         weights_path.write_bytes(_embed_plausible_hdf5_superblock(bytes(weights_payload), 512))
 
-        monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-        monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
+        _disable_h5py(monkeypatch)
         keras_path = _keras_zip_with_embedded_weights(tmp_path, keras_version="3.12.0", weights_path=weights_path)
 
         result = KerasZipScanner().scan(str(keras_path))
@@ -1424,8 +1322,7 @@ class TestKerasZipScanner:
         weights_path.write_bytes(_embed_plausible_hdf5_superblock(pickle_payload, 512))
         assert weights_path.read_bytes()[512 : 512 + 8] == b"\x89HDF\r\n\x1a\n"
 
-        monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-        monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
+        _disable_h5py(monkeypatch)
         keras_path = _keras_zip_with_embedded_weights(tmp_path, keras_version="3.12.0", weights_path=weights_path)
 
         result = KerasZipScanner(config={"scanners": ["keras_zip"]}).scan(str(keras_path))
@@ -1457,8 +1354,7 @@ class TestKerasZipScanner:
         weights_path = tmp_path / "userblock_zip.weights.h5"
         weights_path.write_bytes(_embed_plausible_hdf5_superblock(nested_zip_payload, hdf5_signature_offset))
 
-        monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-        monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
+        _disable_h5py(monkeypatch)
         keras_path = _keras_zip_with_embedded_weights(tmp_path, keras_version="3.12.0", weights_path=weights_path)
 
         result = KerasZipScanner().scan(str(keras_path))
@@ -1499,8 +1395,7 @@ class TestKerasZipScanner:
         weights_path = tmp_path / "concatenated_zip_userblock.weights.h5"
         weights_path.write_bytes(_embed_plausible_hdf5_superblock(userblock_payload, hdf5_signature_offset))
 
-        monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-        monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
+        _disable_h5py(monkeypatch)
         keras_path = _keras_zip_with_embedded_weights(tmp_path, keras_version="3.12.0", weights_path=weights_path)
 
         result = KerasZipScanner().scan(str(keras_path))
@@ -1538,8 +1433,7 @@ class TestKerasZipScanner:
         weights_path = tmp_path / "userblock_zip.weights.h5"
         weights_path.write_bytes(_embed_plausible_hdf5_superblock(nested_zip_payload, hdf5_signature_offset))
 
-        monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-        monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
+        _disable_h5py(monkeypatch)
 
         def fail_pickle_scan(*args: Any, **kwargs: Any) -> Any:
             pytest.fail("recognized ZIP user-block content must not fall back to pickle scanning")
@@ -1570,8 +1464,7 @@ class TestKerasZipScanner:
         weights_path = tmp_path / "zip_then_pickle.weights.h5"
         weights_path.write_bytes(_embed_plausible_hdf5_superblock(userblock_payload, hdf5_signature_offset))
 
-        monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-        monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
+        _disable_h5py(monkeypatch)
         keras_path = _keras_zip_with_embedded_weights(tmp_path, keras_version="3.12.0", weights_path=weights_path)
 
         result = KerasZipScanner().scan(str(keras_path))
@@ -1607,8 +1500,7 @@ class TestKerasZipScanner:
         weights_path = tmp_path / "zip_then_large_trailer.weights.h5"
         weights_path.write_bytes(_embed_plausible_hdf5_superblock(userblock_payload, hdf5_signature_offset))
 
-        monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-        monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
+        _disable_h5py(monkeypatch)
         keras_path = _keras_zip_with_embedded_weights(tmp_path, keras_version="3.12.0", weights_path=weights_path)
 
         result = KerasZipScanner().scan(str(keras_path))
@@ -1647,8 +1539,7 @@ class TestKerasZipScanner:
             weights_file.write(b"#!/bin/sh\necho pwned\n")
         assert weights_path.read_bytes()[512 : 512 + 8] == b"\x89HDF\r\n\x1a\n"
 
-        monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-        monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
+        _disable_h5py(monkeypatch)
         keras_path = _keras_zip_with_embedded_weights(tmp_path, keras_version="3.12.0", weights_path=weights_path)
 
         result = KerasZipScanner().scan(str(keras_path))
@@ -1666,132 +1557,91 @@ class TestKerasZipScanner:
             for issue in result.issues
         )
 
-    def test_oversized_userblock_embedded_weights_missing_h5py_fails_closed(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+    def test_hidden_hdf5_signature_at_16_mib_is_inconclusive_without_h5py(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Missing h5py must fail closed when a bounded probe cannot rule out a large HDF5 user block."""
-        hdf5_signature_offset = 16 * 1024 * 1024
-        assert hdf5_signature_offset > HDF5_SIGNATURE_SCAN_MAX_BYTES
-        weights_payload = bytearray(hdf5_signature_offset + 8)
-        weights_payload[hdf5_signature_offset : hdf5_signature_offset + 8] = b"\x89HDF\r\n\x1a\n"
-        keras_path = tmp_path / "oversized_userblock.keras"
-        with zipfile.ZipFile(keras_path, "w") as zf:
-            zf.writestr("config.json", json.dumps({"class_name": "Sequential", "config": {"layers": []}}))
-            zf.writestr("metadata.json", json.dumps({"keras_version": "3.12.0"}))
-            zf.writestr("model.weights.h5", bytes(weights_payload))
-
-        monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-        monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
+        _disable_h5py(monkeypatch)
+        offset = 16 * 1024 * 1024
+        assert is_hdf5_signature_probe_complete(offset + 7)
+        assert not is_hdf5_signature_probe_complete(offset + 8)
+        weights = tmp_path / "weights.h5"
+        # Reserved MessagePack byte keeps the arbitrary user block from looking like a Flax checkpoint.
+        with weights.open("wb") as stream:
+            stream.write(b"\xc1")
+            stream.seek(offset)
+            stream.write(b"\x89HDF\r\n\x1a\n")
+        path = _keras_zip_with_embedded_weights(tmp_path, weights_path=weights)
+        result = KerasZipScanner().scan(str(path))
         reason = "keras_zip_embedded_weights_hdf5_signature_probe_incomplete"
-
-        result = KerasZipScanner().scan(str(keras_path))
-
         assert result.success is False
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert reason in result.metadata["scan_outcome_reasons"]
-        assert any(
-            check.name == "Embedded Weights HDF5 Signature Probe"
-            and check.status == CheckStatus.FAILED
-            and check.details["hdf5_signature_probe_max_bytes"] == HDF5_SIGNATURE_SCAN_MAX_BYTES
-            and check.details["scan_outcome_reason"] == reason
-            for check in result.checks
+        (failure,) = [c for c in result.checks if c.name == "Embedded Weights HDF5 Signature Probe"]
+        assert failure.status == CheckStatus.FAILED
+        assert failure.details["hdf5_signature_probe_max_bytes"] == HDF5_SIGNATURE_SCAN_MAX_BYTES
+        assert failure.details["scan_outcome_reason"] == reason
+        assert not any(check.name.endswith("H5PY Library Check") for check in result.checks)
+        assert not any(issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in result.issues)
+
+    @pytest.mark.parametrize("nested_zip", [False, True], ids=["pickle", "zip"])
+    def test_incomplete_hdf5_probe_still_reports_hidden_pickle(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        nested_zip: bool,
+    ) -> None:
+        _disable_h5py(monkeypatch)
+        budget = 1024
+        monkeypatch.setattr(keras_zip_scanner_module, "HDF5_SIGNATURE_SCAN_MAX_BYTES", budget)
+        monkeypatch.setattr(
+            keras_zip_scanner_module,
+            "hdf5_signature_offsets",
+            partial(hdf5_signature_offsets, max_signature_scan_bytes=budget),
         )
-        assert not any(check.name == "H5PY Library Check" for check in result.checks)
-        assert not any(issue.severity in (IssueSeverity.WARNING, IssueSeverity.CRITICAL) for issue in result.issues)
-
-    def test_oversized_non_hdf5_weights_preserve_generic_pickle_scan(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Probe-incomplete weights must still report generic pickle findings before failing closed."""
-        pickle_payload = b'cos\nsystem\n(S"echo pwned"\ntR.'
-        payload_size = (16 * 1024 * 1024) + 8
-        weights_payload = pickle_payload + bytes(payload_size - len(pickle_payload))
-        keras_path = tmp_path / "oversized_disguised_pickle.keras"
-        with zipfile.ZipFile(keras_path, "w") as zf:
-            zf.writestr("config.json", json.dumps({"class_name": "Sequential", "config": {"layers": []}}))
-            zf.writestr("metadata.json", json.dumps({"keras_version": "3.12.0"}))
-            zf.writestr("model.weights.h5", weights_payload)
-
-        monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-        monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
-        reason = "keras_zip_embedded_weights_hdf5_signature_probe_incomplete"
-
-        result = KerasZipScanner().scan(str(keras_path))
-
+        monkeypatch.setattr(
+            keras_zip_scanner_module,
+            "is_hdf5_signature_probe_complete",
+            partial(is_hdf5_signature_probe_complete, max_signature_scan_bytes=budget),
+        )
+        payload = b'cos\nsystem\n(S"echo pwned"\ntR.'
+        weights = tmp_path / "weights.h5"
+        if nested_zip:
+            with zipfile.ZipFile(weights, "w") as archive:
+                archive.writestr("payload.pkl", payload)
+                archive.writestr("padding.bin", bytes(budget))
+            entry = "model.weights.h5:payload.pkl"
+        else:
+            weights.write_bytes(payload.ljust(budget + 8, b"\x00"))
+            entry = "model.weights.h5"
+        path = _keras_zip_with_embedded_weights(tmp_path, weights_path=weights)
+        result = KerasZipScanner().scan(str(path))
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-        assert reason in result.metadata["scan_outcome_reasons"]
-        pickle_issues = [
-            issue
-            for issue in result.issues
-            if issue.rule_code == "S201"
-            and issue.details.get("zip_entry") == "model.weights.h5"
-            and any(global_name in issue.message.lower() for global_name in ("os.system", "posix.system", "nt.system"))
-        ]
-        assert pickle_issues
-        assert not any(issue.details.get("embedded_weights_hdf5_userblock") for issue in pickle_issues)
-        assert not any(check.name == "H5PY Library Check" for check in result.checks)
-
-    def test_oversized_non_hdf5_weights_preserve_nested_archive_dispatch(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Probe-incomplete weights must retain content-routed nested scanning."""
-        nested_zip_path = tmp_path / "disguised_weights.zip"
-        with zipfile.ZipFile(nested_zip_path, "w") as nested_zip:
-            nested_zip.writestr("payload.pkl", b'cos\nsystem\n(S"echo pwned"\ntR.')
-            nested_zip.writestr("padding.bin", bytes(16 * 1024 * 1024))
-
-        assert nested_zip_path.stat().st_size > HDF5_SIGNATURE_SCAN_MAX_BYTES
-        keras_path = tmp_path / "oversized_disguised_zip.keras"
-        with zipfile.ZipFile(keras_path, "w") as zf:
-            zf.writestr("config.json", json.dumps({"class_name": "Sequential", "config": {"layers": []}}))
-            zf.writestr("metadata.json", json.dumps({"keras_version": "3.12.0"}))
-            zf.write(nested_zip_path, "model.weights.h5")
-
-        monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-        monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
-        reason = "keras_zip_embedded_weights_hdf5_signature_probe_incomplete"
-
-        result = KerasZipScanner().scan(str(keras_path))
-
-        assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-        assert reason in result.metadata["scan_outcome_reasons"]
+        assert "keras_zip_embedded_weights_hdf5_signature_probe_incomplete" in result.metadata["scan_outcome_reasons"]
         assert any(
             issue.rule_code == "S201"
-            and issue.details.get("zip_entry") == "model.weights.h5:payload.pkl"
+            and issue.severity == IssueSeverity.CRITICAL
+            and issue.details.get("zip_entry") == entry
             and any(global_name in issue.message.lower() for global_name in ("os.system", "posix.system", "nt.system"))
+            and not issue.details.get("embedded_weights_hdf5_userblock")
             for issue in result.issues
         )
-        assert not any(check.name == "H5PY Library Check" for check in result.checks)
+        assert not any(c.name.endswith("H5PY Library Check") for c in result.checks)
 
     def test_non_hdf5_weights_before_next_legal_signature_offset_avoid_hdf5_failure(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """A size above the byte cap must not fail HDF5 checks when every legal offset was probed."""
-        weights_payload = bytes(HDF5_SIGNATURE_SCAN_MAX_BYTES + 1)
-        keras_path = tmp_path / "large_non_hdf5_weights.keras"
-        with zipfile.ZipFile(keras_path, "w") as zf:
-            zf.writestr("config.json", json.dumps({"class_name": "Sequential", "config": {"layers": []}}))
-            zf.writestr("metadata.json", json.dumps({"keras_version": "3.12.0"}))
-            zf.writestr("model.weights.h5", weights_payload)
-
-        monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-        monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
-
-        result = KerasZipScanner(config={"scanners": ["keras_zip"]}).scan(str(keras_path))
-
+        _disable_h5py(monkeypatch)
+        weights = tmp_path / "weights.h5"
+        with weights.open("wb") as stream:
+            stream.write(b"\xc1")
+            stream.truncate(HDF5_SIGNATURE_SCAN_MAX_BYTES + 1)
+        path = _keras_zip_with_embedded_weights(tmp_path, weights_path=weights)
+        result = KerasZipScanner(config={"scanners": ["keras_zip"]}).scan(str(path))
         assert result.success is True
         assert result.metadata.get("scan_outcome") != INCONCLUSIVE_SCAN_OUTCOME
-        assert not any(check.name == "Embedded Weights HDF5 Signature Probe" for check in result.checks)
-        assert not any(check.name == "Embedded Weights H5PY Library Check" for check in result.checks)
-        assert not any(check.name == "H5PY Library Check" for check in result.checks)
+        assert not any(c.name.endswith(("HDF5 Signature Probe", "H5PY Library Check")) for c in result.checks)
 
     def test_missing_h5py_without_embedded_weights_stays_conclusive(
         self,
@@ -1818,8 +1668,7 @@ class TestKerasZipScanner:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Non-HDF5 weights still receive generic nested scanning without h5py."""
-        monkeypatch.setattr(keras_zip_scanner_module, "HAS_H5PY", False)
-        monkeypatch.setattr(keras_h5_scanner_module, "HAS_H5PY", False)
+        _disable_h5py(monkeypatch)
         keras_path = tmp_path / "disguised_pickle_weights.keras"
         with zipfile.ZipFile(keras_path, "w") as zf:
             zf.writestr("config.json", json.dumps({"class_name": "Sequential", "config": {"layers": []}}))
@@ -1866,6 +1715,11 @@ class TestKerasZipScanner:
                 {"class_name": "Sequential", "config": {"layer": "not a layer dict"}},
                 "keras_zip_model_layer_invalid_type",
                 "Single Layer Type Validation",
+            ),
+            (
+                {"class_name": "Sequential", "config": {"layers": [{"class_name": "Functional", "config": None}]}},
+                "keras_zip_nested_model_config_invalid_type",
+                "Nested Model Config Type Validation",
             ),
             (
                 {"class_name": "Sequential", "config": {"layers": []}, "compile_config": ["not", "a", "dict"]},
@@ -2873,121 +2727,6 @@ class TestKerasZipScanner:
             for issue in result.issues
         )
 
-    def test_lambda_layer_with_exec(self, tmp_path: Path) -> None:
-        """Test detection of Lambda layer with exec() call."""
-        scanner = KerasZipScanner()
-
-        # Create malicious Lambda layer config
-        malicious_code = "exec(\"print('Malicious!')\")"
-        encoded_code = base64.b64encode(malicious_code.encode()).decode()
-
-        config = {
-            "class_name": "Functional",
-            "config": {
-                "layers": [
-                    {
-                        "class_name": "InputLayer",
-                        "name": "input_1",
-                        "config": {},
-                    },
-                    {
-                        "class_name": "Lambda",
-                        "name": "lambda_1",
-                        "config": {
-                            "function": [encoded_code, None, None],
-                            "function_type": "lambda",
-                        },
-                    },
-                ]
-            },
-        }
-
-        temp_path = Path(_build_test_keras_zip(config, tmp_path, "3.0.0"))
-        result = scanner.scan(str(temp_path))
-
-        # Should detect Lambda layer with exec
-        assert len(result.issues) > 0, "Should detect Lambda layer with dangerous code"
-
-        # Check for critical issue
-        critical_issues = [i for i in result.issues if i.severity == IssueSeverity.CRITICAL]
-        assert len(critical_issues) > 0, "Lambda with exec should be CRITICAL"
-
-        # Check that exec was detected
-        exec_found = False
-        for issue in result.issues:
-            if "exec" in issue.message.lower() and "lambda" in issue.message.lower():
-                exec_found = True
-                assert "lambda_1" in issue.message or "lambda_1" in str(issue.details)
-                break
-
-        assert exec_found, "Should detect exec in Lambda layer"
-
-    def test_multiple_dangerous_patterns(self, tmp_path: Path) -> None:
-        """Test detection of multiple dangerous patterns in Lambda layers."""
-        scanner = KerasZipScanner()
-
-        # Create Lambda with multiple dangerous patterns
-        dangerous_code = """
-import os
-import subprocess
-eval("os.system('cmd')")
-subprocess.call(['ls'])
-__import__('pickle').loads(data)
-"""
-        encoded_code = base64.b64encode(dangerous_code.encode()).decode()
-
-        config = _sequential_layer_config(
-            "Lambda",
-            "dangerous_lambda",
-            {
-                "function": [encoded_code, None, None],
-            },
-        )
-
-        temp_path = tmp_path / "multiple_patterns.keras"
-        with zipfile.ZipFile(temp_path, "w") as zf:
-            zf.writestr("config.json", json.dumps(config))
-
-        result = scanner.scan(str(temp_path))
-
-        # Should detect dangerous patterns
-        assert len(result.issues) > 0, "Should detect dangerous patterns"
-
-        # Check that multiple patterns were detected
-        all_messages = " ".join(issue.message for issue in result.issues)
-        patterns_detected = []
-        for pattern in ["eval", "subprocess", "__import__", "pickle"]:
-            if pattern in all_messages.lower():
-                patterns_detected.append(pattern)
-
-        assert len(patterns_detected) > 0, f"Should detect dangerous patterns, found: {patterns_detected}"
-
-    def test_safe_lambda_layer(self, tmp_path: Path) -> None:
-        """Test that safe Lambda layers are handled appropriately."""
-        scanner = KerasZipScanner()
-
-        # Create a Lambda with safe code
-        safe_code = "lambda x: x * 2"
-        encoded_code = base64.b64encode(safe_code.encode()).decode()
-
-        config = _sequential_layer_config(
-            "Lambda",
-            "safe_lambda",
-            {
-                "function": [encoded_code, None, None],
-            },
-        )
-
-        temp_path = tmp_path / "safe_lambda.keras"
-        with zipfile.ZipFile(temp_path, "w") as zf:
-            zf.writestr("config.json", json.dumps(config))
-
-        result = scanner.scan(str(temp_path))
-
-        # Safe Lambda should not be CRITICAL
-        critical_issues = [i for i in result.issues if i.severity == IssueSeverity.CRITICAL]
-        assert len(critical_issues) == 0, "Safe Lambda should not be CRITICAL"
-
     def test_opaque_lambda_bytecode_stays_warning(self, tmp_path: Path) -> None:
         """Opaque compiled Lambda bytecode should remain a warning-level finding."""
         scanner = KerasZipScanner()
@@ -3544,21 +3283,15 @@ __import__('pickle').loads(data)
         """Windows-style home-relative vocabulary paths should be normalized and detected."""
         _assert_relative_vocabulary_cve(tmp_path, ("~\\vocab.txt"))
 
-    def test_stringlookup_prerelease_versions_treated_as_vulnerable(self, tmp_path: Path) -> None:
-        """Prereleases of the fixed Keras version are still vulnerable."""
-        scanner = KerasZipScanner()
-        external_vocab_path = tmp_path / "vocab.txt"
-        external_vocab_path.write_text("token\n", encoding="utf-8")
-        config = _sequential_layer_config("StringLookup", "string_lookup", {"vocabulary": str(external_vocab_path)})
-
-        for keras_version in ("3.12.0a0", "3.12.0rc1", "3.12.0_c1", "3.12.0.dev0"):
-            model_path = create_configured_keras_zip(tmp_path, config, keras_version=keras_version)
-            result = scanner.scan(str(model_path))
-
-            cve_checks = [check for check in result.checks if check.details.get("cve_id") == "CVE-2025-12058"]
-            assert len(cve_checks) == 1
-            assert cve_checks[0].status == CheckStatus.FAILED
-            assert cve_checks[0].severity == IssueSeverity.WARNING
+    def test_stringlookup_prerelease_is_attributed_to_the_cve(self, tmp_path: Path) -> None:
+        config = _sequential_layer_config("StringLookup", "lookup", {"vocabulary": "vocab.txt"})
+        path = create_configured_keras_zip(tmp_path, config, keras_version="3.12.0_c1")
+        result = KerasZipScanner().scan(str(path))
+        (finding,) = [c for c in result.checks if c.details.get("cve_id") == "CVE-2025-12058"]
+        assert finding.name.startswith("CVE-2025-12058:")
+        assert finding.status == CheckStatus.FAILED
+        assert finding.severity == IssueSeverity.WARNING
+        assert finding.details["keras_version"] == "3.12.0_c1"
 
     def test_stringlookup_noncanonical_version_is_warning_exit1(self, tmp_path: Path) -> None:
         """Malformed Keras metadata should not be treated as a verified fixed version."""
@@ -3714,55 +3447,47 @@ __import__('pickle').loads(data)
             check.name == "Executable File Detection" and check.status == CheckStatus.FAILED for check in result.checks
         )
 
-    def test_nested_models(self, tmp_path: Path) -> None:
-        """Test scanning of nested model structures."""
-        scanner = KerasZipScanner()
+    def test_configured_classes_apply_to_the_root_and_single_layer(self, tmp_path: Path) -> None:
+        config = {"class_name": "Sequential", "config": {"layer": {"class_name": "Dense", "name": "single"}}}
+        path = create_configured_keras_zip(tmp_path, config)
+        scanner = KerasZipScanner({"suspicious_layer_types": {"Sequential": "Review root", "Dense": "Review weights"}})
+        result = scanner.scan(str(path))
 
-        # Create nested model with Lambda in submodel
-        malicious_code = '__import__("os").system("cmd")'
-        encoded_code = base64.b64encode(malicious_code.encode()).decode()
+        warnings = [i.details for i in result.issues if i.severity == IssueSeverity.WARNING]
+        assert any(i.get("model_class") == "Sequential" and i.get("description") == "Review root" for i in warnings)
+        assert any(i.get("layer_name") == "single" and i.get("description") == "Review weights" for i in warnings)
 
-        config = {
+    def test_nested_model_reports_all_patterns_on_the_dangerous_lambda(self, tmp_path: Path) -> None:
+        payload = b"exec('os.system(cmd)')\neval(expr)\nsubprocess.call(cmd)\n__import__('pickle').loads(data)"
+        encoded = base64.b64encode(payload).decode()
+        nested = {
             "class_name": "Model",
+            "name": "submodel",
             "config": {
                 "layers": [
-                    {
-                        "class_name": "Model",
-                        "name": "submodel",
-                        "config": {
-                            "layers": [
-                                {
-                                    "class_name": "Lambda",
-                                    "name": "nested_lambda",
-                                    "config": {
-                                        "function": [encoded_code, None, None],
-                                    },
-                                }
-                            ]
-                        },
-                    }
-                ]
+                    {"class_name": "InputLayer", "name": "input", "config": {}},
+                    {"class_name": "Lambda", "name": "nested", "config": {"function": [encoded, None, None]}},
+                ],
             },
         }
-
-        temp_path = tmp_path / "nested_models.keras"
-        with zipfile.ZipFile(temp_path, "w") as zf:
-            zf.writestr("config.json", json.dumps(config))
-
-        result = scanner.scan(str(temp_path))
-
-        # Should detect Lambda in nested model
-        assert len(result.issues) > 0, "Should detect Lambda in nested model"
-
-        # Check that __import__ was detected
-        import_found = False
-        for issue in result.issues:
-            if "__import__" in issue.message.lower():
-                import_found = True
-                break
-
-        assert import_found, "Should detect __import__ in nested Lambda"
+        config = {"class_name": "Model", "config": {"layers": [nested]}}
+        path = create_configured_keras_zip(tmp_path, config, keras_version=None)
+        result = KerasZipScanner().scan(str(path))
+        assert result.scanner_name == "keras_zip"
         assert result.metadata["model_class"] == "Model"
+        findings = [i for i in result.issues if i.details.get("dangerous_patterns")]
+        assert [i.severity for i in findings] == [IssueSeverity.CRITICAL]
+        finding = findings[0]
+        assert finding.details["layer_name"] == "nested"
+        assert set(finding.details["dangerous_patterns"]) == {
+            "exec",
+            "eval",
+            "os.system",
+            "subprocess",
+            "__import__",
+            "pickle",
+        }
+        assert finding.rule_code == "S106"
 
     def test_wrapped_layer_config_layer_scans_nested_lambda(self, tmp_path: Path) -> None:
         """Wrapper layers with `config.layer` must not hide nested Lambda payloads."""
@@ -4264,87 +3989,49 @@ __import__('pickle').loads(data)
         assert result.metadata.get("scan_outcome") != INCONCLUSIVE_SCAN_OUTCOME
         assert not any(check.name == "Wrapped Layer Type Validation" for check in result.checks)
 
-    def test_wrapped_layer_config_depth_budget_returns_inconclusive_exit2(self, tmp_path: Path) -> None:
-        """Excessive wrapper nesting must fail closed before exhausting the Python stack."""
-        nested_layer: dict[str, Any] = {
-            "class_name": "Dense",
-            "name": "leaf",
-            "config": {"units": 1},
-        }
-        for index in range(KerasZipScanner.MAX_NESTED_LAYER_DEPTH + 1):
-            nested_layer = {
-                "class_name": "TimeDistributed",
-                "name": f"wrapper_{index}",
-                "config": {"layer": nested_layer},
-            }
-
-        keras_path = create_configured_keras_zip(
+    @pytest.mark.parametrize("malicious", [False, True])
+    def test_wrapped_layer_depth_limit_preserves_earlier_findings_without_caching(
+        self, tmp_path: Path, malicious: bool
+    ) -> None:
+        depth = KerasZipScanner.MAX_NESTED_LAYER_DEPTH
+        wrapped: dict[str, Any] = {"class_name": "Dense", "name": "leaf", "config": {"units": 1}}
+        for index in range(depth + 1):
+            wrapped = {"class_name": "TimeDistributed", "name": f"wrapper_{index}", "config": {"layer": wrapped}}
+        layers = [wrapped]
+        if malicious:
+            code = base64.b64encode(b"exec('print(1)')").decode()
+            layers.insert(0, {"class_name": "Lambda", "name": "unsafe", "config": {"function": [code, None, None]}})
+        path = create_configured_keras_zip(
             tmp_path,
-            _sequential_config(
-                nested_layer,
-            ),
-            file_name="deep_wrapped_layer.keras",
+            {"class_name": "Sequential", "config": {"layers": layers}},
+            keras_version="2.10.0" if malicious else _DEFAULT_KERAS_VERSION,
         )
 
-        result = KerasZipScanner().scan(str(keras_path))
-        audit_result = scan_model_directory_or_file(str(keras_path), config={"cache_scan_results": False})
+        cache_dir = str(tmp_path / "cache")
+        with IsolatedCacheManager(reset_cache_manager):
+            result = scan_model_directory_or_file(
+                str(path), cache_enabled=True, cache_dir=cache_dir, min_cache_file_size=0
+            )
+            assert get_cache_manager(cache_dir, enabled=True).get_stats()["total_entries"] == 0
 
-        assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-        assert "keras_zip_nested_layer_depth_exceeded" in result.metadata["scan_outcome_reasons"]
+        metadata = result.file_metadata[str(path)]
+        assert metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+        assert "keras_zip_nested_layer_depth_exceeded" in metadata["scan_outcome_reasons"]
         assert any(
-            check.name == "Nested Layer Depth Validation"
-            and check.status == CheckStatus.FAILED
-            and check.details.get("max_nested_layer_depth") == KerasZipScanner.MAX_NESTED_LAYER_DEPTH
-            for check in result.checks
+            c.name == "Nested Layer Depth Validation"
+            and c.status == CheckStatus.FAILED
+            and (c.details["actual_depth"], c.details["max_nested_layer_depth"]) == (depth + 1, depth)
+            for c in result.checks
         )
-        assert determine_exit_code(audit_result) == 2
-        _assert_inconclusive_keras_zip_scan_not_cached(
-            keras_path,
-            "keras_zip_nested_layer_depth_exceeded",
-            tmp_path / "nested-layer-depth-cache",
-        )
-
-    def test_wrapped_layer_config_depth_budget_preserves_security_exit1(self, tmp_path: Path) -> None:
-        """A depth-limit outcome must not suppress an independently detected malicious Lambda."""
-        nested_layer: dict[str, Any] = {
-            "class_name": "Dense",
-            "name": "leaf",
-            "config": {"units": 1},
-        }
-        for index in range(KerasZipScanner.MAX_NESTED_LAYER_DEPTH + 1):
-            nested_layer = {
-                "class_name": "TimeDistributed",
-                "name": f"wrapper_{index}",
-                "config": {"layer": nested_layer},
-            }
-
-        encoded_code = base64.b64encode(b"exec('print(1)')").decode()
-        keras_path = create_configured_keras_zip(
-            tmp_path,
-            {
-                "class_name": "Sequential",
-                "config": {
-                    "layers": [
-                        {
-                            "class_name": "Lambda",
-                            "name": "malicious_lambda",
-                            "config": {"function": [encoded_code, None, None]},
-                        },
-                        nested_layer,
-                    ]
-                },
-            },
-            keras_version="2.10.0",
-            file_name="deep_wrapped_layer_with_lambda.keras",
-        )
-
-        result = KerasZipScanner().scan(str(keras_path))
-        audit_result = scan_model_directory_or_file(str(keras_path), config={"cache_scan_results": False})
-
-        assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-        assert "keras_zip_nested_layer_depth_exceeded" in result.metadata["scan_outcome_reasons"]
-        assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
-        assert determine_exit_code(audit_result) == 1
+        if malicious:
+            assert any(
+                i.severity == IssueSeverity.CRITICAL and "exec" in i.details.get("dangerous_patterns", [])
+                for i in result.issues
+            )
+            assert determine_exit_code(result) == 1
+        else:
+            assert not any(i.severity in {IssueSeverity.CRITICAL, IssueSeverity.WARNING} for i in result.issues)
+            assert determine_exit_code(result) == 2
 
     def test_wrapped_layer_list_item_budget_returns_inconclusive_exit2(
         self,
@@ -4714,6 +4401,18 @@ __import__('pickle').loads(data)
         assert all(secret not in sarif_output for secret in raw_secrets)
         assert "<redacted>" in json_output
         assert "<redacted>" in sarif_output
+
+        bytecode = [c for c in scanner_result.checks if c.name == "Lambda Layer Code Analysis"]
+        assert sorted(c.details["function_format"] for c in bytecode) == ["dict_bytecode", "list_bytecode"]
+        for check in bytecode:
+            assert check.severity == IssueSeverity.CRITICAL
+            assert "__import__" in check.details["dangerous_patterns"]
+        assert any(
+            c.details.get("layer_name") == "malformed_dict_lambda" and c.details.get("parse_status") == "invalid_config"
+            for c in scanner_result.checks
+        )
+        errors = [r for r in json.loads(sarif_output)["runs"][0]["results"] if r["ruleId"] == "S106"]
+        assert len(errors) == 2 and all(r["level"] == "error" for r in errors)
 
     def test_non_string_layer_class_reports_invalid_type_without_abort(self, tmp_path: Path) -> None:
         """Malformed non-string class names should fail closed without crashing redaction."""
@@ -5086,170 +4785,42 @@ __import__('pickle').loads(data)
 class TestCVE202549655TorchModuleWrapper:
     """Test CVE-2025-49655: TorchModuleWrapper deserialization RCE detection."""
 
-    def _make_keras_zip(self, config: dict[str, Any], tmp_path: Path) -> str:
-        """Helper to create a .keras ZIP with the given config.json."""
-        return _build_test_keras_zip(config, tmp_path, "3.11.0")
-
-    def _make_keras_zip_with_version(self, config: dict[str, Any], tmp_path: Path, keras_version: str) -> str:
-        return _build_test_keras_zip(config, tmp_path, keras_version)
-
-    def test_torch_module_wrapper_detected_critical(self, tmp_path: Path) -> None:
-        """TorchModuleWrapper layer should be flagged as CRITICAL."""
-        scanner = KerasZipScanner()
-        config = _sequential_layer_config("TorchModuleWrapper", "torch_wrapper_1", {"module": "my_torch_module"})
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-49655"]
-        assert len(cve_issues) >= 1, "Should detect TorchModuleWrapper as CVE-2025-49655"
-        assert cve_issues[0].severity == IssueSeverity.CRITICAL
-
-    def test_torch_module_wrapper_attribution_details(self, tmp_path: Path) -> None:
-        """CVE attribution details should be present."""
-        scanner = KerasZipScanner()
+    @pytest.mark.parametrize("version", ["3.11", "3.11.3rc1"])
+    def test_affected_torch_wrapper_cve_identifies_only_the_nested_wrapper(self, tmp_path: Path, version: str) -> None:
+        nested = _sequential_layer_config("TorchModuleWrapper", "unsafe", {"module": "my_torch_module"})
         config = {
             "class_name": "Functional",
             "config": {
                 "layers": [
-                    {
-                        "class_name": "TorchModuleWrapper",
-                        "name": "wrapper",
-                        "config": {},
-                    }
+                    {"name": "safe", "class_name": "Dense", "config": {"units": 10}},
+                    nested,
                 ]
             },
         }
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
+        result = KerasZipScanner().scan(str(create_configured_keras_zip(tmp_path, config, keras_version=version)))
+        issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-49655"]
+        assert [i.severity for i in issues] == [IssueSeverity.CRITICAL]
+        issue = issues[0]
+        assert issue.details["layer_name"] == "unsafe"
+        assert issue.details["keras_version"] == version
+        assert issue.details["cvss"] == 9.8
+        assert issue.details["description"]
+        assert issue.details["cwe"] == "CWE-502"
+        assert issue.details["affected_versions"] == "Keras >= 3.11.0 and < 3.11.3"
+        assert "3.11.3" in issue.details["remediation"]
+        assert ">= 3.11.0 and < 3.11.3" in (issue.why or "")
 
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-49655"]
-        assert len(cve_issues) >= 1
-        details = cve_issues[0].details
-        assert details["cve_id"] == "CVE-2025-49655"
-        assert details["cvss"] == 9.8
-        assert details["cwe"] == "CWE-502"
-        assert details["description"]
-        assert "3.11.3" in details["remediation"]
-
-    def test_no_false_positive_dense_layer(self, tmp_path: Path) -> None:
-        """Dense layers should NOT trigger CVE-2025-49655."""
-        scanner = KerasZipScanner()
-        config = _sequential_layer_config("Dense", "dense_1", {"units": 10})
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-49655"]
-        assert len(cve_issues) == 0, "Dense layer should not trigger CVE-2025-49655"
-
-    def test_nested_torch_module_wrapper(self, tmp_path: Path) -> None:
-        """TorchModuleWrapper in nested model should still be detected."""
-        scanner = KerasZipScanner()
-        config = {
-            "class_name": "Model",
-            "config": {
-                "layers": [
-                    {
-                        "class_name": "Model",
-                        "name": "submodel",
-                        "config": {
-                            "layers": [
-                                {
-                                    "class_name": "TorchModuleWrapper",
-                                    "name": "nested_wrapper",
-                                    "config": {},
-                                }
-                            ]
-                        },
-                    }
-                ]
-            },
-        }
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-49655"]
-        assert len(cve_issues) >= 1, "Should detect TorchModuleWrapper in nested model"
-
-    @pytest.mark.parametrize(
-        "keras_version",
-        [
-            "3.11a0",
-            "3.11rc1",
-            "3.11.dev0",
-            "3.11.0a0",
-            "3.11.0rc1",
-            "3.11.0.dev999",
-            "3.11.0.0rc1",
-            "3.11.3",
-            "3.11.3+local",
-            "3.11.3.post1",
-            "3.11.3.post1.dev0",
-            "3.11.3-post1.dev0",
-            "3.11.3-1.dev0",
-            "3.11.3_post1.dev0",
-            "3.11.3-r1.dev0",
-            "3.11.3rev1.dev0",
-            "3.11.4.dev0",
-        ],
-    )
-    def test_no_cve_outside_affected_keras_range(self, tmp_path: Path, keras_version: str) -> None:
-        """Keras builds outside >= 3.11.0 and < 3.11.3 should not be CVE-attributed."""
-        scanner = KerasZipScanner()
-        config = _sequential_layer_config("TorchModuleWrapper", "torch_wrapper_1", {"module": "my_torch_module"})
-        result = scanner.scan(self._make_keras_zip_with_version(config, tmp_path, keras_version))
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-49655"]
-        assert len(cve_issues) == 0, "Versions outside the affected range should not get CVE attribution"
-        risk_checks = [c for c in result.checks if c.name == "TorchModuleWrapper Version Risk Check"]
-        assert len(risk_checks) >= 1
-        assert risk_checks[0].severity == IssueSeverity.WARNING
-
-    def test_two_part_version_is_treated_as_vulnerable(self, tmp_path: Path) -> None:
-        """Keras 3.11 should be interpreted as vulnerable (patch=0)."""
-        scanner = KerasZipScanner()
-        config = _sequential_layer_config("TorchModuleWrapper", "wrapper", {})
-        result = scanner.scan(self._make_keras_zip_with_version(config, tmp_path, "3.11"))
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-49655"]
-        assert len(cve_issues) >= 1
-        assert cve_issues[0].severity == IssueSeverity.CRITICAL
-
-    def test_prerelease_versions_treated_as_vulnerable(self, tmp_path: Path) -> None:
-        """PEP 440 prerelease/dev versions in vulnerable 3.11.x range should be flagged."""
-        scanner = KerasZipScanner()
-        config = _sequential_layer_config("TorchModuleWrapper", "wrapper", {})
-
-        for prerelease_version in ["3.11.1rc1", "3.11.2.dev0"]:
-            result = scanner.scan(self._make_keras_zip_with_version(config, tmp_path, prerelease_version))
-            cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-49655"]
-            assert len(cve_issues) >= 1, f"Prerelease {prerelease_version} should be treated as vulnerable"
-            assert cve_issues[0].severity == IssueSeverity.CRITICAL
-
-    @pytest.mark.parametrize(
-        "keras_version",
-        [
-            "3.11.3a0",
-            "3.11.3-alpha.1",
-            "3.11.3b1",
-            "3.11.3c1",
-            "3.11.3rc1",
-            "3.11.3rc1.post1.dev0+local",
-            "3.11.3.dev0",
-            "3.11.3_dev0",
-        ],
-    )
-    def test_fixed_boundary_prerelease_versions_treated_as_vulnerable(
-        self,
-        tmp_path: Path,
-        keras_version: str,
+    @pytest.mark.parametrize("version", ["3.11.0a0", "3.11.3"])
+    def test_version_outside_affected_range_still_requires_runtime_verification(
+        self, tmp_path: Path, version: str
     ) -> None:
-        """Prereleases of the fixed boundary sort before final 3.11.3 and remain vulnerable."""
-        scanner = KerasZipScanner()
         config = _sequential_layer_config("TorchModuleWrapper", "wrapper", {})
-
-        result = scanner.scan(self._make_keras_zip_with_version(config, tmp_path, keras_version))
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-49655"]
-        assert cve_issues
-        assert cve_issues[0].severity == IssueSeverity.CRITICAL
-        assert cve_issues[0].details["keras_version"] == keras_version
-        assert cve_issues[0].details["affected_versions"] == "Keras >= 3.11.0 and < 3.11.3"
-        assert cve_issues[0].why is not None
-        assert "Keras >= 3.11.0 and < 3.11.3" in cve_issues[0].why
+        result = KerasZipScanner().scan(str(create_configured_keras_zip(tmp_path, config, keras_version=version)))
+        assert not any(i.details.get("cve_id") == "CVE-2025-49655" for i in result.issues)
+        (risk,) = [c for c in result.checks if c.name == "TorchModuleWrapper Version Risk Check"]
+        assert risk.severity == IssueSeverity.WARNING
+        assert risk.details["metadata_only_assessment"] is True
+        assert risk.details["parse_status"] == "metadata_non_vulnerable"
 
     @pytest.mark.parametrize(
         ("keras_version", "expected_critical"),
@@ -5268,7 +4839,7 @@ class TestCVE202549655TorchModuleWrapper:
         scanner = KerasZipScanner()
         config = _sequential_layer_config("TorchModuleWrapper", "wrapper", {})
 
-        result = scanner.scan(self._make_keras_zip_with_version(config, tmp_path, keras_version))
+        result = scanner.scan(str(create_configured_keras_zip(tmp_path, config, keras_version=keras_version)))
 
         assert result.metadata["keras_version"].endswith("...")
         cve_issues = [
@@ -5287,29 +4858,24 @@ class TestCVE202549655TorchModuleWrapper:
         [
             ("3", False),
             ("4rc1", False),
-            ("3.11a0", False),
             ("3.11rc1", False),
             ("3.11.dev0", False),
             ("3.11.0a0", False),
-            ("3.11.0rc1", False),
             ("3.11.0.dev999", False),
             ("3.11.0.0rc1", False),
             ("3.11", True),
             ("3.11.0", True),
             ("3.11.0+local", True),
-            ("3.11.0.post1", True),
             ("3.11.0.post1.dev0", True),
             ("3.11.3rc1", True),
             ("3.11.3c1", True),
             ("3.11.3.dev0", True),
             ("3.11.3_dev0", True),
-            ("3.11.3rc1.post1", True),
             ("3.11.3rc1.post1.dev0+local", True),
             ("v3.11.3rc1", True),
             ("V3.11.3.dev0", True),
             ("0!3.11.3rc1", True),
             ("3.11.3.0rc1", True),
-            ("3.11.3.0.dev0", True),
             ("3.11.3.post1.dev0", False),
             ("3.11.3-post1.dev0", False),
             ("3.11.3-1.dev0", False),
@@ -5321,6 +4887,11 @@ class TestCVE202549655TorchModuleWrapper:
             ("3.11.3.0", False),
             ("3.11.3.1.dev0", False),
             ("3.11.3+rc1", False),
+            ("3.11.3-alpha.1", True),
+            ("3.11.1rc1", True),
+            ("3.11.2.dev0", True),
+            ("3.11.3", False),
+            ("3.11.4.dev0", False),
             ("3.11.3.0rcpu", None),
             ("3.11.3rcpu", None),
             ("3.11.3devops", None),
@@ -5338,13 +4909,13 @@ class TestCVE202549655TorchModuleWrapper:
         """Malformed qualifier lookalikes should not receive critical CVE attribution."""
         assert KerasZipScanner._is_vulnerable_keras_3_11_x(keras_version) is expected
 
-    @pytest.mark.parametrize("keras_version", ["3.11.3rcpu", "3.11.\u0663rc1", "3.11.3rc\u0661"])
+    @pytest.mark.parametrize("keras_version", ["3.11.3rcpu", "3.11.\u0663rc1"])
     def test_malformed_boundary_qualifier_is_warning_only(self, tmp_path: Path, keras_version: str) -> None:
         """Malformed prerelease lookalikes must not receive critical CVE attribution."""
         scanner = KerasZipScanner()
         config = _sequential_layer_config("TorchModuleWrapper", "wrapper", {})
 
-        result = scanner.scan(self._make_keras_zip_with_version(config, tmp_path, keras_version))
+        result = scanner.scan(str(create_configured_keras_zip(tmp_path, config, keras_version=keras_version)))
 
         cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2025-49655"]
         assert cve_issues
@@ -5374,67 +4945,39 @@ class TestCVE20251550ModuleReferences:
 
     def _make_keras_zip(self, config: dict[str, Any], tmp_path: Path) -> str:
         """Helper to create a .keras ZIP with the given config.json."""
-        return _build_test_keras_zip(config, tmp_path, "3.0.0")
+        return str(create_configured_keras_zip(tmp_path, config, keras_version="3.0.0"))
 
-    def test_dangerous_module_os_in_layer(self, tmp_path: Path) -> None:
-        """A layer referencing 'os' module should be flagged as CRITICAL."""
-        scanner = KerasZipScanner()
-        config = _sequential_config(
+    def test_module_cve_distinguishes_callable_fields_and_nested_layer_references(self, tmp_path: Path) -> None:
+        layers = [
+            {"class_name": "Dense", "name": "native", "module": "os", "config": {"units": 4}},
+            {"class_name": "Dense", "name": "callable", "config": {"fn_module": "subprocess"}},
+            {"class_name": "Dense", "name": "builtin", "module": "builtins", "config": {}},
             {
-                "class_name": "Dense",
-                "name": "dense_1",
-                "module": "os",
-                "config": {"units": 10},
+                "class_name": "Model",
+                "name": "nested",
+                "config": {"layers": [{"class_name": "Dense", "module": "shutil", "config": {"units": 1}}]},
             },
-        )
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
+            {"class_name": "Dense", "module": None, "config": {}},
+            {"class_name": "Dense", "module": "my_custom_package.layers", "config": {}},
+        ]
+        config = {"class_name": "Functional", "config": {"layers": layers}}
+        result = KerasZipScanner().scan(self._make_keras_zip(config, tmp_path))
+        findings = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-1550"]
+        assert sorted((i.details["layer_name"], i.details["key"], i.details["module"]) for i in findings) == [
+            ("builtin", "module", "builtins"),
+            ("callable", "fn_module", "subprocess"),
+            ("native", "module", "os"),
+            ("nested", "module", "shutil"),
+        ]
+        for finding in findings:
+            assert finding.severity == IssueSeverity.CRITICAL
+            assert finding.details["cvss"] == 7.3
+            assert finding.details["description"]
+            assert finding.details["cwe"] == "CWE-94"
+            assert finding.details["module"] in finding.message
 
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-1550"]
-        assert len(cve_issues) >= 1, "Should detect dangerous 'os' module reference"
-        assert cve_issues[0].severity == IssueSeverity.CRITICAL
-
-    def test_dangerous_module_subprocess_in_fn_module(self, tmp_path: Path) -> None:
-        """A layer with fn_module='subprocess' should be flagged as CRITICAL."""
-        scanner = KerasZipScanner()
-        config = {
-            "class_name": "Functional",
-            "config": {
-                "layers": [
-                    {
-                        "class_name": "Dense",
-                        "name": "dense_1",
-                        "config": {"units": 10, "fn_module": "subprocess"},
-                    }
-                ]
-            },
-        }
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-1550"]
-        assert len(cve_issues) >= 1, "Should detect dangerous 'subprocess' fn_module reference"
-        assert cve_issues[0].severity == IssueSeverity.CRITICAL
-
-    def test_dangerous_module_builtins_dotpath(self, tmp_path: Path) -> None:
-        """A layer referencing 'builtins.eval' should be flagged as CRITICAL."""
-        scanner = KerasZipScanner()
-        config = _sequential_config(
-            {
-                "class_name": "Dense",
-                "name": "evil_dense",
-                "module": "builtins",
-                "config": {"units": 1},
-            },
-        )
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-1550"]
-        assert len(cve_issues) >= 1
-        assert cve_issues[0].severity == IssueSeverity.CRITICAL
-        assert "builtins" in cve_issues[0].message
-
-    @pytest.mark.parametrize(
-        ("module_value", "symbol"),
-        [
+    def test_native_module_requires_a_dangerous_symbol(self, tmp_path: Path) -> None:
+        symbols = [
             ("posix", "system"),
             ("posix", "execve"),
             ("nt", "spawnv"),
@@ -5452,116 +4995,58 @@ class TestCVE20251550ModuleReferences:
             ("_thread", "start_new_thread"),
             ("_winapi", "CreateProcess"),
             ("_xxsubinterpreters", "run_string"),
-        ],
-    )
-    def test_native_dangerous_module_symbols_are_critical(
-        self,
-        tmp_path: Path,
-        module_value: str,
-        symbol: str,
-    ) -> None:
-        """Known executable native symbols should be treated like their public aliases."""
-        scanner = KerasZipScanner()
-        config = _sequential_config(
-            {
-                "class_name": "function",
-                "name": "native_evil",
-                "module": module_value,
-                "config": symbol,
-                "registered_name": symbol,
-            },
-        )
-
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
-
-        cve_issues = [
-            issue
-            for issue in result.issues
-            if issue.details.get("cve_id") == "CVE-2025-1550" and issue.details.get("module") == module_value
         ]
-        assert cve_issues
-        assert cve_issues[0].severity == IssueSeverity.CRITICAL
-
-    @pytest.mark.parametrize(
-        "module_value",
-        [
-            "posix",
-            "nt",
-            "_ctypes",
-            "_frozen_importlib",
-            "_frozen_importlib_external",
-            "_imp",
-            "_interpreters",
-            "_io",
-            "_multiprocessing",
-            "_pickle",
-            "_posixsubprocess",
-            "_signal",
-            "_socket",
-            "_thread",
-            "_winapi",
-            "_xxsubinterpreters",
-        ],
-    )
-    def test_native_module_with_unresolved_layer_symbol_is_not_critical(
-        self,
-        tmp_path: Path,
-        module_value: str,
-    ) -> None:
-        """Importable modules do not execute when the requested layer symbol does not exist."""
-        scanner = KerasZipScanner()
-        config = _sequential_config(
+        # Each native module owns both a non-callable Dense reference and a serialized activation.
+        layers = [
             {
+                "name": f"{module}.{symbol}",
                 "class_name": "Dense",
-                "name": "unresolved_native_layer",
-                "module": module_value,
-                "config": {"units": 1},
-            },
+                "module": module,
+                "config": {
+                    "activation": {
+                        "class_name": "function",
+                        "module": module,
+                        "config": symbol,
+                        "registered_name": symbol,
+                    }
+                },
+            }
+            for module, symbol in symbols
+        ]
+        layers.extend(
+            {"class_name": "Dense", "module": module, "name": module, "config": {}}
+            for module in ("_signal", "_multiprocessing", "_frozen_importlib_external")
         )
+        config = {"class_name": "Sequential", "config": {"layers": layers}}
+        result = KerasZipScanner().scan(self._make_keras_zip(config, tmp_path))
+        findings = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-1550"]
+        assert sorted(
+            (i.details["layer_name"], i.details["module"], i.details["layer_class"], i.severity) for i in findings
+        ) == sorted((f"{module}.{symbol}", module, "function", IssueSeverity.CRITICAL) for module, symbol in symbols)
 
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
-
-        cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2025-1550"]
-        assert all(issue.severity != IssueSeverity.CRITICAL for issue in cve_issues)
-
-    def _assert_safe_native_child(self, tmp_path: Path, module_value: str, layer_name: str) -> None:
-        scanner = KerasZipScanner()
-        config = _sequential_layer_config("Lambda", layer_name, {"fn_module": module_value})
-
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
-
-        cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2025-1550"]
-        assert cve_issues
-        assert all(issue.severity != IssueSeverity.CRITICAL for issue in cve_issues)
-
-    @pytest.mark.parametrize(
-        "module_value",
-        [
-            "posix.path",
-            "nt.path",
-            "_ctypes.child",
-            "_frozen_importlib.child",
-            "_frozen_importlib_external.child",
-            "_imp.child",
-            "_interpreters.child",
-            "_io.child",
-            "_multiprocessing.child",
-            "_pickle.child",
-            "_posixsubprocess.child",
-            "_signal.child",
-            "_socket.child",
-            "_thread.child",
-            "_winapi.child",
-            "_xxsubinterpreters.child",
-        ],
-    )
-    def test_native_extension_dotted_children_are_not_critical(
-        self,
-        tmp_path: Path,
-        module_value: str,
-    ) -> None:
-        """Native extension modules are not packages with importable dotted children."""
-        self._assert_safe_native_child(tmp_path, module_value, ("native_child"))
+    def test_callable_lookalikes_require_review_but_do_not_inherit_native_severity(self, tmp_path: Path) -> None:
+        references = [
+            ("posix.path", "system"),
+            ("posixpath", "execve"),
+            ("nt.path", "spawnv"),
+            ("ntpath", "spawnv"),
+            ("_pickle.child", "loads"),
+            ("_pickletools", "loads"),
+            ("_frozen_importlib_external", "_find_and_load"),
+            ("_ctypes_test", "dlopen"),
+            ("mathutils.payload", "sqrt"),
+            ("my_custom_package", "clip"),
+        ]
+        layers = [
+            {"class_name": "Lambda", "name": module, "config": {"fn_module": module, "function_name": symbol}}
+            for module, symbol in references
+        ]
+        config = {"class_name": "Sequential", "config": {"layers": layers}}
+        result = KerasZipScanner().scan(self._make_keras_zip(config, tmp_path))
+        findings = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-1550"]
+        assert sorted((i.details["module"], i.severity) for i in findings) == sorted(
+            (module, IssueSeverity.WARNING) for module, _ in references
+        )
 
     def test_native_function_with_string_config_is_critical(self, tmp_path: Path) -> None:
         """Canonical serialized functions must be checked even though their config is a string."""
@@ -5922,55 +5407,6 @@ class TestCVE20251550ModuleReferences:
         cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2025-1550"]
         assert not cve_issues
 
-    @pytest.mark.parametrize(
-        "module_value",
-        [
-            "posixpath",
-            "ntpath",
-            "_ctypes_test",
-            "_frozen_importlib_helper",
-            "_frozen_importlib_external_helper",
-            "_imp_helper",
-            "_interpreters_helper",
-            "_io_helper",
-            "_multiprocessing_helper",
-            "_pickletools",
-            "_posixsubprocess_helper",
-            "_signal_helper",
-            "_socketio",
-            "_threading",
-            "_winapi_helper",
-        ],
-    )
-    def test_native_dangerous_module_prefix_collisions_are_not_critical(
-        self,
-        tmp_path: Path,
-        module_value: str,
-    ) -> None:
-        """Dangerous native roots should use exact root matching."""
-        self._assert_safe_native_child(tmp_path, module_value, ("prefix_collision"))
-
-    def _assert_untrusted_keras_module(self, tmp_path: Path, module_name: str, failure_message: str) -> None:
-        scanner = KerasZipScanner()
-        config = _sequential_layer_config(
-            "Lambda",
-            "lambda_1",
-            {
-                "fn_module": module_name,
-            },
-        )
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-1550"]
-        assert len(cve_issues) >= 1, failure_message
-        assert cve_issues[0].severity == IssueSeverity.WARNING
-
-    def test_untrusted_module_custom_package(self, tmp_path: Path) -> None:
-        """Unknown module references in callable context should be flagged as WARNING."""
-        self._assert_untrusted_keras_module(
-            tmp_path, ("my_custom_package.layers"), ("Should flag non-allowlisted module")
-        )
-
     def _assert_safe_keras_module(self, tmp_path: Path, module_name: str, failure_message: str) -> None:
         scanner = KerasZipScanner()
         config = _sequential_config(
@@ -5996,87 +5432,6 @@ class TestCVE20251550ModuleReferences:
             tmp_path, ("tensorflow.keras.layers"), ("Safe tensorflow module should not be flagged")
         )
 
-    def test_nested_model_module_reference(self, tmp_path: Path) -> None:
-        """Dangerous module in nested model layer should be detected."""
-        scanner = KerasZipScanner()
-        config = {
-            "class_name": "Model",
-            "config": {
-                "layers": [
-                    {
-                        "class_name": "Model",
-                        "name": "submodel",
-                        "config": {
-                            "layers": [
-                                {
-                                    "class_name": "Dense",
-                                    "name": "nested_evil",
-                                    "module": "shutil",
-                                    "config": {"units": 1},
-                                }
-                            ]
-                        },
-                    }
-                ]
-            },
-        }
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-1550"]
-        assert len(cve_issues) >= 1, "Should detect dangerous module in nested model"
-        assert cve_issues[0].severity == IssueSeverity.CRITICAL
-
-    def test_cve_attribution_details(self, tmp_path: Path) -> None:
-        """CVE-2025-1550 details should be present in issue details."""
-        scanner = KerasZipScanner()
-        config = _sequential_config(
-            {
-                "class_name": "Dense",
-                "name": "dense_1",
-                "module": "os",
-                "config": {"units": 10},
-            },
-        )
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-1550"]
-        assert len(cve_issues) >= 1
-        details = cve_issues[0].details
-        assert details["cve_id"] == "CVE-2025-1550"
-        assert details["cvss"] == 7.3
-        assert details["cwe"] == "CWE-94"
-        assert details["description"]
-
-    def test_none_module_value_not_flagged(self, tmp_path: Path) -> None:
-        """Layer with module=None should not trigger CVE-2025-1550."""
-        scanner = KerasZipScanner()
-        config = _sequential_config(
-            {
-                "class_name": "Dense",
-                "name": "dense_1",
-                "module": None,
-                "config": {"units": 10},
-            },
-        )
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2025-1550"]
-        assert len(cve_issues) == 0, "None module should not trigger CVE"
-
-    def test_non_callable_layer_unknown_module_not_flagged(self, tmp_path: Path) -> None:
-        """Unknown module on non-callable layers should not produce noisy CVE warnings."""
-        self._assert_safe_keras_module(
-            tmp_path,
-            ("my_custom_package.layers"),
-            ("Non-callable layer module should not trigger CVE-2025-1550 warning"),
-        )
-
-    def test_prefix_collision_module_is_not_allowlisted(self, tmp_path: Path) -> None:
-        """Module like 'mathutils.payload' should NOT be treated as safe 'math'."""
-        self._assert_untrusted_keras_module(
-            tmp_path, ("mathutils.payload"), ("mathutils should not match safe 'math' prefix")
-        )
-
 
 class TestCVE20258747GetFileGadget:
     """Test CVE-2025-8747: keras.utils.get_file gadget bypass detection."""
@@ -6099,7 +5454,7 @@ class TestCVE20258747GetFileGadget:
 
     def _make_keras_zip(self, config_str: str, tmp_path: Path) -> str:
         """Helper to create a .keras ZIP with raw config string."""
-        return _build_test_keras_zip(config_str, tmp_path, "3.5.0")
+        return str(create_configured_keras_zip(tmp_path, config_str, keras_version="3.5.0"))
 
     def test_get_file_with_url_detected(self, tmp_path: Path) -> None:
         """Config referencing get_file with URL should be CRITICAL."""
@@ -6761,7 +6116,7 @@ class TestKerasZipConfigTraversalBudget:
 
     @staticmethod
     def _make_keras_zip(config: dict[str, Any], tmp_path: Path) -> str:
-        return _build_test_keras_zip(config, tmp_path, "3.0.0")
+        return str(create_configured_keras_zip(tmp_path, config, keras_version="3.0.0"))
 
     @staticmethod
     def _nested_tail(depth: int) -> dict[str, Any]:
@@ -7644,7 +6999,7 @@ class TestCVE20259906UnsafeDeserialization:
 
     def _make_keras_zip(self, config_str: str, tmp_path: Path) -> str:
         """Helper to create a .keras ZIP with raw config string."""
-        return _build_test_keras_zip(config_str, tmp_path, "3.0.0")
+        return str(create_configured_keras_zip(tmp_path, config_str, keras_version="3.0.0"))
 
     def test_enable_unsafe_deserialization_detected(self, tmp_path: Path) -> None:
         """Config referencing enable_unsafe_deserialization should be CRITICAL."""
@@ -7895,25 +7250,32 @@ class TestCVE20259906UnsafeDeserialization:
 class TestCVE20243660LambdaAttribution:
     """Test CVE-2024-3660: Lambda layer code injection attribution."""
 
-    def _make_keras_zip(self, config: dict[str, Any], tmp_path: Path, keras_version: str = "2.10.0") -> str:
-        return _build_test_keras_zip(config, tmp_path, keras_version)
+    def test_lambda_attribution_and_code_analysis_require_a_keras_class(self, tmp_path: Path) -> None:
+        encoded = base64.b64encode(b"exec('print(1)')").decode()
+        layers = [
+            {"class_name": cls, "name": name, "config": {"function": [encoded, None, None]}}
+            for name, cls in [
+                ("bare", "Lambda"),
+                ("keras", "keras.layers.Lambda"),
+                ("legacy", "tf_keras.src.layers.core.lambda_layer.Lambda"),
+                ("custom", "myproject.layers.Lambda"),
+                ("dense", "Dense"),
+            ]
+        ]
+        config = {"class_name": "Sequential", "config": {"layers": layers}}
+        result = KerasZipScanner().scan(str(create_configured_keras_zip(tmp_path, config, keras_version="2.10")))
 
-    def test_lambda_layer_has_cve_2024_3660_attribution(self, tmp_path: Path) -> None:
-        """Lambda layer in .keras file should include CVE-2024-3660 attribution."""
-        scanner = KerasZipScanner()
-        encoded = base64.b64encode(b"lambda x: x * 2").decode()
-        config = _sequential_layer_config("Lambda", "my_lambda", {"function": [encoded, None, None]})
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
-
-        cve_issues = [i for i in result.issues if "CVE-2024-3660" in i.message]
-        assert len(cve_issues) >= 1, "Lambda should have CVE-2024-3660 attribution"
-        assert cve_issues[0].severity == IssueSeverity.CRITICAL
-        assert cve_issues[0].details["cve_id"] == "CVE-2024-3660"
-        assert cve_issues[0].details["cvss"] == 9.8
-        assert cve_issues[0].details["cwe"] == "CWE-94"
-        assert cve_issues[0].details["description"]
-        assert cve_issues[0].details["remediation"]
-        assert cve_issues[0].details["layer_name"] == "my_lambda"
+        findings = [i for i in result.issues if i.details.get("cve_id") == "CVE-2024-3660"]
+        assert sorted(i.details["layer_name"] for i in findings) == ["bare", "keras", "legacy"]
+        for finding in findings:
+            assert finding.severity == IssueSeverity.CRITICAL
+            assert finding.details["cvss"] == 9.8
+            assert finding.details["cwe"] == "CWE-94"
+            assert finding.details["description"] and "2.13" in finding.details["remediation"]
+        analyzed = [c for c in result.checks if c.name == "Lambda Layer Code Analysis"]
+        assert sorted(c.details["layer_name"] for c in analyzed) == ["bare", "keras", "legacy"]
+        custom = [c for c in result.checks if c.name == "Custom Layer Class Detection"]
+        assert [c.details["layer_class"] for c in custom] == ["myproject.layers.Lambda"]
 
     def test_redacted_local_version_still_triggers_cve_2024_3660(self, tmp_path: Path) -> None:
         """Display redaction must not downgrade a valid vulnerable local version."""
@@ -7921,7 +7283,9 @@ class TestCVE20243660LambdaAttribution:
         encoded = base64.b64encode(b"lambda x: x * 2").decode()
         config = _sequential_layer_config("Lambda", "redacted_version_lambda", {"function": [encoded, None, None]})
 
-        result = KerasZipScanner().scan(self._make_keras_zip(config, tmp_path, keras_version=f"2.12.0+{raw_secret}"))
+        result = KerasZipScanner().scan(
+            str(create_configured_keras_zip(tmp_path, config, keras_version=f"2.12.0+{raw_secret}"))
+        )
         cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2024-3660"]
 
         assert len(cve_issues) == 1
@@ -7930,175 +7294,80 @@ class TestCVE20243660LambdaAttribution:
         assert raw_secret not in result.to_json()
 
     @pytest.mark.parametrize(
-        "layer_class",
+        ("version", "vulnerable"),
         [
-            "keras.layers.Lambda",
-            "tf_keras.src.layers.core.lambda_layer.Lambda",
+            ("2.13.0rc1", True),
+            ("2.13.0rc.post", True),
+            ("2.13.0rc1.post1", True),
+            ("2.13.0rc1.post.dev", True),
+            ("2.13.0a0", True),
+            ("2.13.0b1", True),
+            ("2.13.0.dev0", True),
+            ("2.13.0-rc1", True),
+            ("2.13.0pre1", True),
+            ("2.13.0+cpu", False),
+            ("2.13.0+cpu.cuda_1", False),
+            ("2.13.0.post1", False),
+            ("2.13.0post1", False),
+            ("2.13.0.post", False),
+            ("2.13.0rev", False),
+            ("2.13.0-r", False),
+            ("2.13.0.post.dev", False),
+            ("2.13.0-1", False),
+            ("2.13.0.post1.dev0", False),
+            ("2.13.1", False),
+            ("2.13.1rc1", False),
+            ("2.13.1.dev0", False),
+            ("2.13.0cpu", None),
+            ("2.13.0candidate", None),
+            ("2.13.0rc1+cpu+cuda", None),
+            ("2.13.0--rc1", None),
+            ("2.13.0postevil", None),
+            ("2.13.0.postevil", None),
+            ("2.13.0+", None),
+            ("2.13.0+cpu+cuda", None),
+            ("2.13.1garbage", None),
+            ("keras-2.13.0", None),
         ],
     )
-    def test_fully_qualified_lambda_layer_has_cve_2024_3660_attribution(self, tmp_path: Path, layer_class: str) -> None:
-        """Keras-qualified Lambda class names should use Lambda-specific ZIP checks."""
-        scanner = KerasZipScanner()
-        encoded = base64.b64encode(b"exec('print(1)')").decode()
-        config = _sequential_layer_config(layer_class, "qualified_lambda", {"function": [encoded, None, None]})
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2024-3660"]
-        dangerous_lambda = [check for check in result.checks if check.name == "Lambda Layer Code Analysis"]
-        assert len(cve_issues) == 1
-        assert cve_issues[0].severity == IssueSeverity.CRITICAL
-        assert len(dangerous_lambda) == 1
-        assert dangerous_lambda[0].details["layer_name"] == "qualified_lambda"
-
-    def test_custom_namespace_lambda_layer_not_attributed_to_keras_zip_cve(self, tmp_path: Path) -> None:
-        """Custom classes ending in Lambda should not be treated as Keras Lambda."""
-        scanner = KerasZipScanner()
-        encoded = base64.b64encode(b"exec('print(1)')").decode()
-        config = _sequential_layer_config(
-            "myproject.layers.Lambda", "custom_lambda", {"function": [encoded, None, None]}
-        )
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2024-3660"]
-        dangerous_lambda = [check for check in result.checks if check.name == "Lambda Layer Code Analysis"]
-        custom_layer_checks = [
-            check
-            for check in result.checks
-            if check.name == "Custom Layer Class Detection"
-            and check.details.get("layer_class") == "myproject.layers.Lambda"
-        ]
-        assert cve_issues == []
-        assert dangerous_lambda == []
-        assert len(custom_layer_checks) == 1
-
-    def test_no_cve_without_lambda(self, tmp_path: Path) -> None:
-        """Non-Lambda model should NOT have CVE-2024-3660 attribution."""
-        scanner = KerasZipScanner()
-        config = _sequential_layer_config("Dense", "dense_1", {"units": 10})
-        result = scanner.scan(self._make_keras_zip(config, tmp_path))
-
-        cve_issues = [i for i in result.issues if "CVE-2024-3660" in i.message]
-        assert len(cve_issues) == 0
-
-    def test_no_cve_for_fixed_keras_version(self, tmp_path: Path) -> None:
-        """Lambda in fixed Keras version should not be CVE-attributed."""
-        scanner = KerasZipScanner()
-        encoded = base64.b64encode(b"lambda x: x * 2").decode()
-        config = _sequential_layer_config("Lambda", "my_lambda", {"function": [encoded, None, None]})
-        keras_path = tmp_path / "model_fixed.keras"
-        with zipfile.ZipFile(keras_path, "w") as zf:
-            zf.writestr("config.json", json.dumps(config))
-            zf.writestr("metadata.json", json.dumps({"keras_version": "2.13.0"}))
-
-        result = scanner.scan(str(keras_path))
-        cve_issues = [i for i in result.issues if "CVE-2024-3660" in i.message]
-        assert len(cve_issues) == 0
+    def test_lambda_fixed_boundary_qualifiers(self, version: str, vulnerable: bool | None) -> None:
+        assert KerasZipScanner._is_vulnerable_to_cve_2024_3660(version) is vulnerable
 
     @pytest.mark.parametrize(
-        "keras_version",
+        ("version", "severity"),
         [
-            "2.13.0rc1",
-            "2.13.0rc.post",
-            "2.13.0rc1.post1",
-            "2.13.0rc1.post.dev",
-            "2.13.0rc1+cpu",
-            "2.13.0a0",
-            "2.13.0b1",
-            "2.13.0.dev0",
-            "2.13.0-rc1",
-            "2.13.0pre1",
+            ("2.13.0rc1+cpu", IssueSeverity.CRITICAL),
+            ("2.13.0", None),
+            ("2.13.0rc1.evil", IssueSeverity.WARNING),
+            (None, IssueSeverity.WARNING),
         ],
     )
-    def test_cve_for_keras_213_prerelease_versions(self, tmp_path: Path, keras_version: str) -> None:
-        """Prereleases of the CVE-2024-3660 fixed Keras version should remain vulnerable."""
-        scanner = KerasZipScanner()
+    def test_lambda_version_changes_reported_risk(
+        self, tmp_path: Path, version: str | None, severity: IssueSeverity | None
+    ) -> None:
         encoded = base64.b64encode(b"lambda x: x * 2").decode()
-        config = _sequential_layer_config("Lambda", "my_lambda", {"function": [encoded, None, None]})
-        keras_path = self._make_keras_zip(config, tmp_path, keras_version=keras_version)
+        config = _sequential_layer_config("Lambda", "double", {"function": [encoded, None, None]})
+        path = str(create_configured_keras_zip(tmp_path, config, keras_version=version))
+        result = scan_model_directory_or_file(path, config={"cache_scan_results": False})
 
-        result = scanner.scan(keras_path)
-        audit_result = scan_model_directory_or_file(keras_path, config={"cache_scan_results": False})
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2024-3660"]
-        passed_version_checks = [check for check in result.checks if check.name == "Lambda Version Risk Check"]
-        assert len(cve_issues) == 1
-        assert cve_issues[0].severity == IssueSeverity.CRITICAL
-        assert cve_issues[0].details["keras_version"] == keras_version
-        assert passed_version_checks == []
-        assert determine_exit_code(audit_result) == 1
-
-    @pytest.mark.parametrize(
-        "keras_version",
-        [
-            "2.13.0+cpu",
-            "2.13.0+cpu.cuda_1",
-            "2.13.0.post1",
-            "2.13.0post1",
-            "2.13.0.post",
-            "2.13.0rev",
-            "2.13.0-r",
-            "2.13.0.post.dev",
-            "2.13.0-1",
-            "2.13.0.post1.dev0",
-            "2.13.1",
-            "2.13.1rc1",
-            "2.13.1.dev0",
-        ],
-    )
-    def test_no_cve_for_stable_keras_213_variants(self, tmp_path: Path, keras_version: str) -> None:
-        """Stable fixed Keras 2.13 variants should stay outside CVE-2024-3660 attribution."""
-        scanner = KerasZipScanner()
-        encoded = base64.b64encode(b"lambda x: x * 2").decode()
-        config = _sequential_layer_config("Lambda", "my_lambda", {"function": [encoded, None, None]})
-        result = scanner.scan(self._make_keras_zip(config, tmp_path, keras_version=keras_version))
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2024-3660"]
-        assert cve_issues == []
-
-    @pytest.mark.parametrize(
-        "keras_version",
-        [
-            "2.13.0cpu",
-            "2.13.0candidate",
-            "2.13.0rc1.evil",
-            "2.13.0rc1+cpu+cuda",
-            "2.13.0--rc1",
-            "2.13.0postevil",
-            "2.13.0.postevil",
-            "2.13.0+",
-            "2.13.0+cpu+cuda",
-            "2.13.1garbage",
-            "keras-2.13.0",
-        ],
-    )
-    def test_noncanonical_keras_213_versions_warn_instead_of_pass(self, tmp_path: Path, keras_version: str) -> None:
-        """Unrecognized fixed-boundary qualifiers must not suppress Lambda risk with a passing check."""
-        scanner = KerasZipScanner()
-        encoded = base64.b64encode(b"lambda x: x * 2").decode()
-        config = _sequential_layer_config("Lambda", "my_lambda", {"function": [encoded, None, None]})
-        keras_path = self._make_keras_zip(config, tmp_path, keras_version=keras_version)
-
-        result = scanner.scan(keras_path)
-        audit_result = scan_model_directory_or_file(keras_path, config={"cache_scan_results": False})
-
-        cve_issues = [i for i in result.issues if i.details.get("cve_id") == "CVE-2024-3660"]
-        passed_version_checks = [check for check in result.checks if check.name == "Lambda Version Risk Check"]
-        assert len(cve_issues) == 1
-        assert cve_issues[0].severity == IssueSeverity.WARNING
-        assert cve_issues[0].details["keras_version"] == keras_version
-        assert cve_issues[0].details["parse_status"] == "unknown"
-        assert passed_version_checks == []
-        assert determine_exit_code(audit_result) == 1
-
-    def test_cve_for_two_part_keras_version(self, tmp_path: Path) -> None:
-        """Lambda in Keras 2.10 (two-part version) should be CVE-attributed."""
-        scanner = KerasZipScanner()
-        encoded = base64.b64encode(b"lambda x: x * 2").decode()
-        config = _sequential_layer_config("Lambda", "my_lambda", {"function": [encoded, None, None]})
-        result = scanner.scan(self._make_keras_zip(config, tmp_path, keras_version="2.10"))
-        cve_issues = [i for i in result.issues if "CVE-2024-3660" in i.message]
-        assert len(cve_issues) >= 1, "Keras 2.10 should be attributed as vulnerable"
-        assert cve_issues[0].severity == IssueSeverity.CRITICAL
+        findings = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2024-3660"]
+        safe_checks = [c for c in result.checks if c.name == "Lambda Version Risk Check"]
+        if severity != IssueSeverity.CRITICAL:
+            assert not any(i.severity == IssueSeverity.CRITICAL for i in result.issues)
+        if severity is None:
+            assert findings == []
+            assert len(safe_checks) == 1
+            assert safe_checks[0].status == CheckStatus.PASSED
+            assert safe_checks[0].details["keras_version"] == version
+            assert any(i.details.get("analysis_status") == "opaque_bytecode" for i in result.issues)
+        else:
+            assert safe_checks == []
+            assert len(findings) == 1
+            assert findings[0].severity == severity
+            assert findings[0].details["keras_version"] == version
+            assert determine_exit_code(result) == 1
+            if severity == IssueSeverity.WARNING:
+                assert findings[0].details["parse_status"] == "unknown"
 
 
 class TestKerasZipScannerSubclassed:

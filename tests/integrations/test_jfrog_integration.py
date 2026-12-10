@@ -1,502 +1,201 @@
-import hashlib
+"""Artifactory acquisition, staging, and handoff to a local scan."""
+
+import json
 import logging
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from typing import Any
+from unittest.mock import patch
 
 import pytest
+import requests
 
+from modelaudit.core import scan_model_directory_or_file
 from modelaudit.integrations.jfrog import scan_jfrog_artifact
+from tests.helpers.http import FakeStreamingResponse
+
+_FOLDER = "https://company.jfrog.io/artifactory/repo/models/"
+_STORAGE = "https://company.jfrog.io/artifactory/api/storage/repo/models/"
+_FILE = _FOLDER + "model.pkl"
+_PAYLOAD = b"\x80\x04N."
 
 
-@contextmanager
-def _staging_mocks(tmp_path: Path) -> Iterator[tuple[str, MagicMock, MagicMock, MagicMock]]:
+def _metadata(data: dict[str, object]) -> FakeStreamingResponse:
+    return FakeStreamingResponse(json.dumps(data).encode())
+
+
+def test_artifact_reaches_scan_with_source_and_remaining_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MODELAUDIT_JFROG_ALLOWED_HOSTS", "company.jfrog.io")
+    previous = tmp_path / "jfrog" / "another-run"
+    previous.mkdir(parents=True)
+    responses = [_metadata({"size": "4", "repo": "registry"}), FakeStreamingResponse(_PAYLOAD)]
     with (
-        patch("modelaudit.integrations.jfrog.detect_jfrog_target_type") as mock_detect,
-        patch("modelaudit.integrations.jfrog.tempfile.mkdtemp") as mock_mkdtemp,
-        patch("modelaudit.integrations.jfrog.shutil.rmtree") as mock_rmtree,
+        patch("requests.get", side_effect=responses) as get,
+        patch("modelaudit.integrations.jfrog.time") as clock,
+        patch("modelaudit.core.scan_model_directory_or_file", wraps=scan_model_directory_or_file) as scan,
     ):
-        temp_dir = str(tmp_path / "modelaudit_jfrog_test")
-        mock_mkdtemp.return_value = temp_dir
-        yield temp_dir, mock_detect, mock_mkdtemp, mock_rmtree
-
-
-@patch("modelaudit.integrations.jfrog.download_artifact")
-@patch("modelaudit.core.scan_model_directory_or_file")
-def test_scan_jfrog_artifact_success(
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Test successful JFrog artifact scanning."""
-    with _staging_mocks(tmp_path) as (temp_dir, mock_detect, _, mock_rmtree):
-        # Mock file detection
-        mock_detect.return_value = {"type": "file", "repo": "test-repo", "size": 512, "size_known": True}
-
-        mock_download.return_value = Path(f"{temp_dir}/model.pt")
-
-        # Create mock result
-        from modelaudit.models import create_initial_audit_result
-
-        mock_result = create_initial_audit_result()
-        mock_result.bytes_scanned = 512
-        mock_result.files_scanned = 1
-        mock_result.scanner_names = ["test_scanner"]
-        mock_scan.return_value = mock_result
-
-        results = scan_jfrog_artifact(
-            "https://company.jfrog.io/artifactory/repo/model.pt",
-            api_token="token",
+        clock.time.side_effect = [10, 50]
+        result = scan_jfrog_artifact(
+            _FILE,
+            api_token="secret",
             timeout=200,
-            blacklist_patterns=["bad"],
-            max_file_size=1000,
-            max_total_size=2000,
+            max_file_size=4,
+            max_total_size=8,
+            blacklist_patterns=["blocked"],
+            cache_dir=str(tmp_path),
         )
 
-        # Verify file detection was called
-        mock_detect.assert_called_once_with(
-            "https://company.jfrog.io/artifactory/repo/model.pt",
-            api_token="token",
-            access_token=None,
-            timeout=30,  # Min of timeout and 30
-        )
+    lookup, download = get.call_args_list
+    assert lookup.args[0] == _STORAGE + "model.pkl"
+    assert lookup.kwargs["timeout"] == 30
+    assert download.args[0] == _FILE
+    assert download.kwargs["timeout"] == 200
+    assert lookup.kwargs["headers"]["X-JFrog-Art-Api"] == download.kwargs["headers"]["X-JFrog-Art-Api"] == "secret"
+    assert scan.call_args.kwargs["timeout"] == 160
+    assert scan.call_args.kwargs["blacklist_patterns"] == ["blocked"]
+    assert scan.call_args.kwargs["max_file_size"] == 4
+    assert scan.call_args.kwargs["max_total_size"] == 8
+    assert scan.call_args.kwargs["cache_enabled"] is True
+    assert scan.call_args.kwargs["cache_dir"] == str(tmp_path)
 
-        mock_download.assert_called_once_with(
-            "https://company.jfrog.io/artifactory/repo/model.pt",
-            cache_dir=Path(temp_dir),
-            api_token="token",
-            access_token=None,
-            timeout=200,
-            max_size=1000,
-        )
-        # Check that scan was called with adjusted timeout (should be slightly less than 200 due to download time)
-        scan_call = mock_scan.call_args
-        # Normalize paths for cross-platform comparison (Windows uses backslashes)
-        # scan_call[0][0] is a string (converted via str(download_path) in jfrog.py)
-        expected_path = str(Path(temp_dir) / "model.pt")
-        actual_path = str(scan_call[0][0])
-        assert Path(actual_path).as_posix() == Path(expected_path).as_posix()
-        assert scan_call[1]["blacklist_patterns"] == ["bad"]
-        assert 195 <= scan_call[1]["timeout"] <= 200  # Should be close to 200 but slightly reduced
-        assert scan_call[1]["max_file_size"] == 1000
-        assert scan_call[1]["max_total_size"] == 2000
-        assert scan_call[1]["cache_enabled"] is True
-        assert scan_call[1]["cache_dir"] is None
-        mock_rmtree.assert_called_once_with(Path(temp_dir), ignore_errors=True)
-        assert results == mock_result
-
-        # Verify JFrog metadata was added
-        assert hasattr(results, "metadata")
-        metadata = results.metadata
-        assert "jfrog_source" in metadata
-        assert metadata["jfrog_source"]["type"] == "file"
-        assert metadata["jfrog_source"]["url"] == "https://company.jfrog.io/artifactory/repo/model.pt"
-        assert metadata["jfrog_source"]["repo"] == "test-repo"
+    assert result.model_extra is not None
+    assert result.model_extra["metadata"]["jfrog_source"] == {"url": _FILE, "type": "file", "repo": "registry"}
+    assert result.content_hash == "f8cf8e63862d53f82e786158bdfdb8d3a9c3f11a2ac20f7f7074d5a34935b702"
+    assert "pickle" in result.scanner_names
+    path = Path(scan.call_args.args[0])
+    assert path.name == "model.pkl"
+    assert path.parent.parent == tmp_path / "jfrog"
+    assert list((tmp_path / "jfrog").iterdir()) == [previous]
 
 
-@patch("modelaudit.integrations.jfrog.download_artifact")
-@patch("modelaudit.core.scan_model_directory_or_file")
-def test_scan_jfrog_artifact_rejects_oversized_file_before_download(
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("declared", "limits", "message"),
+    [
+        (None, {"max_download_size": 5}, "Cannot verify JFrog artifact size"),
+        (10**400, {"max_download_size": 5}, "exceeds maximum allowed size"),
+        (6, {"max_file_size": 5}, "exceeds maximum allowed size"),
+        (6, {"max_total_size": 5}, "exceeds maximum allowed size"),
+    ],
+)
+def test_artifact_preflight_stops_before_transfer(
+    tmp_path: Path, declared: int | None, limits: dict[str, Any], message: str
 ) -> None:
-    """Storage API metadata should cap direct artifact transfer before body download."""
-    with _staging_mocks(tmp_path) as (temp_dir, mock_detect, _, mock_rmtree):
-        mock_detect.return_value = {"type": "file", "repo": "test-repo", "size": 6, "size_known": True}
+    with (
+        patch("requests.get", return_value=_metadata({"size": declared})) as get,
+        patch("modelaudit.core.scan_model_directory_or_file") as scan,
+        pytest.raises(ValueError, match=message),
+    ):
+        scan_jfrog_artifact(_FILE, cache_dir=str(tmp_path), **limits)
 
-        with pytest.raises(ValueError, match="exceeds maximum allowed size"):
-            scan_jfrog_artifact(
-                "https://company.jfrog.io/artifactory/repo/model.pt",
-                max_download_size=5,
-            )
-
-        mock_download.assert_not_called()
-        mock_scan.assert_not_called()
-        mock_rmtree.assert_called_once_with(Path(temp_dir), ignore_errors=True)
+    assert [call.args[0] for call in get.call_args_list] == [_STORAGE + "model.pkl"]
+    scan.assert_not_called()
+    assert not list((tmp_path / "jfrog").iterdir())
 
 
-@patch("modelaudit.integrations.jfrog.download_artifact")
-@patch("modelaudit.core.scan_model_directory_or_file")
-def test_scan_jfrog_artifact_rejects_huge_declared_size_without_format_overflow(
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    tmp_path: Path,
+def test_actual_transfer_enforces_limit_after_preflight(tmp_path: Path) -> None:
+    responses = [_metadata({"size": 3}), FakeStreamingResponse(_PAYLOAD)]
+    with patch("requests.get", side_effect=responses), pytest.raises(Exception, match="exceeds maximum allowed size"):
+        scan_jfrog_artifact(_FILE, max_total_size=3, cache_dir=str(tmp_path))
+    assert not list((tmp_path / "jfrog").iterdir())
+
+
+def test_source_url_is_raw_and_log_messages_escape_controls(caplog: pytest.LogCaptureFixture) -> None:
+    raw = "https://user:leaky-pass@company.jfrog.io/artifactory/repo/model.pkl?token=\x1b]52;c;leaky-token\r\n\tFORGED\x07"
+    responses = [_metadata({"size": 4}), FakeStreamingResponse(_PAYLOAD)]
+    with (
+        caplog.at_level(logging.DEBUG, logger="modelaudit.integrations.jfrog"),
+        patch("requests.get", side_effect=responses) as get,
+    ):
+        result = scan_jfrog_artifact(raw)
+
+    assert get.call_args.args[0] == raw
+    assert result.model_extra is not None
+    assert result.model_extra["metadata"]["jfrog_source"]["url"] == raw
+    messages = [record.message for record in caplog.records if record.name == "modelaudit.integrations.jfrog"]
+    assert any("user:leaky-pass" in message and "leaky-token" in message for message in messages)
+    assert all(not any(c in message for c in "\x1b\x07\r\n\t") for message in messages)
+
+
+def _folder_get(url: str, **_kwargs: object) -> FakeStreamingResponse:
+    contents = {"model.pkl": _PAYLOAD, "notes.unknown": b"# ok"}
+    if url.rstrip("/") == _STORAGE.rstrip("/"):
+        children = [{"uri": "/" + name, "folder": False, "size": len(body)} for name, body in contents.items()]
+        return _metadata({"repo": "registry", "children": children})
+    return FakeStreamingResponse(contents[url.removeprefix(_FOLDER)])
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, {"model.pkl"}),
+        ({"selective_download": False}, {"model.pkl", "notes.unknown"}),
+        ({"scannable_extensions": {".unknown"}, "scannable_filenames": {"model.pkl"}}, {"model.pkl", "notes.unknown"}),
+    ],
+)
+def test_folder_selection_controls_staged_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: dict[str, Any], expected: set[str]
 ) -> None:
-    """Attacker-controlled size metadata must not overflow error formatting."""
-    with _staging_mocks(tmp_path) as (temp_dir, mock_detect, _, mock_rmtree):
-        mock_detect.return_value = {
-            "type": "file",
-            "repo": "test-repo",
-            "size": 10**400,
-            "size_known": True,
-        }
+    monkeypatch.setenv("MODELAUDIT_JFROG_ALLOWED_HOSTS", "company.jfrog.io")
+    staged: set[str] = set()
 
-        with pytest.raises(ValueError, match="exceeds maximum allowed size"):
-            scan_jfrog_artifact(
-                "https://company.jfrog.io/artifactory/repo/model.pt",
-                max_download_size=5,
-            )
+    def capture(path: str, **options: Any) -> object:
+        staged.update(item.name for item in Path(path).iterdir())
+        return scan_model_directory_or_file(path, **options)
 
-        mock_download.assert_not_called()
-        mock_scan.assert_not_called()
-        mock_rmtree.assert_called_once_with(Path(temp_dir), ignore_errors=True)
-
-
-@patch("modelaudit.integrations.jfrog.download_artifact")
-@patch("modelaudit.core.scan_model_directory_or_file")
-def test_scan_jfrog_artifact_rejects_unknown_file_size_when_capped(
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Unknown Storage API sizes should fail closed when a download budget is active."""
-    with _staging_mocks(tmp_path) as (temp_dir, mock_detect, _, mock_rmtree):
-        mock_detect.return_value = {"type": "file", "repo": "test-repo", "size": 0, "size_known": False}
-
-        with pytest.raises(ValueError, match="Cannot verify JFrog artifact size"):
-            scan_jfrog_artifact(
-                "https://company.jfrog.io/artifactory/repo/model.pt",
-                max_download_size=5,
-            )
-
-        mock_download.assert_not_called()
-        mock_scan.assert_not_called()
-        mock_rmtree.assert_called_once_with(Path(temp_dir), ignore_errors=True)
-
-
-@patch("modelaudit.integrations.jfrog.download_artifact")
-@patch("modelaudit.core.scan_model_directory_or_file")
-def test_scan_jfrog_artifact_preserves_source_url(
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    caplog: pytest.LogCaptureFixture,
-    tmp_path: Path,
-) -> None:
-    """JFrog metadata stays raw while logs filter terminal controls."""
-    with _staging_mocks(tmp_path) as (temp_dir, mock_detect, _, mock_rmtree):
-        mock_detect.return_value = {"type": "file", "repo": "test-repo", "size": 512, "size_known": True}
-        mock_download.return_value = Path(f"{temp_dir}/model.pt")
-
-        from modelaudit.models import create_initial_audit_result
-
-        mock_result = create_initial_audit_result()
-        mock_scan.return_value = mock_result
-        raw_url = "https://user:leaky-pass@company.jfrog.io/artifactory/repo/model.pt?token=\x1b]52;c;leaky-token\r\n\tFORGED\x07"
-
-        with caplog.at_level(logging.DEBUG, logger="modelaudit.integrations.jfrog"):
-            results = scan_jfrog_artifact(raw_url, api_token="token")
-
-        assert results.model_extra is not None
-        jfrog_source = results.model_extra["metadata"]["jfrog_source"]
-        assert jfrog_source["url"] == raw_url
-        assert "user:leaky-pass" in caplog.text
-        assert "leaky-token" in caplog.text
-        assert "\x1b" not in caplog.text and "\x07" not in caplog.text
-        assert "\tFORGED" not in caplog.text
-        assert all(
-            len(record.message.splitlines()) == 1
-            for record in caplog.records
-            if record.name == "modelaudit.integrations.jfrog"
-        )
-        assert "user:leaky-pass" in jfrog_source["url"]
-        assert "leaky-token" in jfrog_source["url"]
-        mock_detect.assert_called_once_with(raw_url, api_token="token", access_token=None, timeout=30)
-        mock_download.assert_called_once_with(
-            raw_url,
-            cache_dir=Path(temp_dir),
-            api_token="token",
-            access_token=None,
-            timeout=3600,
-            max_size=None,
-        )
-        mock_rmtree.assert_called_once_with(Path(temp_dir), ignore_errors=True)
-
-
-@patch("modelaudit.integrations.jfrog.download_artifact")
-@patch("modelaudit.core.scan_model_directory_or_file")
-def test_scan_jfrog_artifact_uses_cache_dir_for_downloads(
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Test JFrog downloads use a dedicated subdirectory under cache_dir."""
-    with _staging_mocks(tmp_path) as (_, mock_detect, mock_mkdtemp, mock_rmtree):
-        url = "https://company.jfrog.io/artifactory/repo/model.pt"
-        cache_dir = tmp_path / "cache"
-        cache_key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
-        expected_download_root = cache_dir / "jfrog"
-        expected_download_dir = expected_download_root / f"{cache_key}-run"
-        mock_mkdtemp.return_value = str(expected_download_dir)
-
-        mock_detect.return_value = {"type": "file", "repo": "test-repo", "size": 512, "size_known": True}
-        mock_download.return_value = expected_download_dir / "model.pt"
-
-        from modelaudit.models import create_initial_audit_result
-
-        mock_result = create_initial_audit_result()
-        mock_result.bytes_scanned = 512
-        mock_result.files_scanned = 1
-        mock_result.scanner_names = ["test_scanner"]
-        mock_scan.return_value = mock_result
-
-        results = scan_jfrog_artifact(url, api_token="token", cache_enabled=True, cache_dir=str(cache_dir))
-
-        mock_mkdtemp.assert_called_once_with(prefix=f"{cache_key}-", dir=str(expected_download_root))
-        mock_download.assert_called_once_with(
-            url,
-            cache_dir=expected_download_dir,
-            api_token="token",
-            access_token=None,
-            timeout=3600,
-            max_size=None,
-        )
-        mock_scan.assert_called_once()
-        scan_call = mock_scan.call_args
-        assert scan_call[0][0] == str(expected_download_dir / "model.pt")
-        assert scan_call[1]["blacklist_patterns"] is None
-        assert 3599 <= scan_call[1]["timeout"] <= 3600
-        assert scan_call[1]["max_file_size"] == 0
-        assert scan_call[1]["max_total_size"] == 0
-        assert scan_call[1]["cache_enabled"] is True
-        assert scan_call[1]["cache_dir"] == str(cache_dir)
-        mock_rmtree.assert_called_once_with(expected_download_dir, ignore_errors=True)
-        assert results == mock_result
-
-
-@patch("modelaudit.integrations.jfrog.download_artifact")
-def test_scan_jfrog_artifact_download_error(
-    mock_download: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Test error handling when JFrog download fails."""
-    with _staging_mocks(tmp_path) as (temp_dir, mock_detect, _, mock_rmtree):
-        # Mock file detection (successful)
-        mock_detect.return_value = {"type": "file", "repo": "test-repo"}
-
-        # Mock download failure
-        mock_download.side_effect = Exception("fail")
-
-        with pytest.raises(Exception, match="fail"):
-            scan_jfrog_artifact("https://company.jfrog.io/artifactory/repo/model.pt")
-
-        mock_rmtree.assert_called_once_with(Path(temp_dir), ignore_errors=True)
-
-
-@patch("modelaudit.integrations.jfrog.download_jfrog_folder")
-@patch("modelaudit.core.scan_model_directory_or_file")
-def test_scan_jfrog_folder_success(
-    mock_scan: MagicMock,
-    mock_download_folder: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Test successful JFrog folder scanning."""
-    with _staging_mocks(tmp_path) as (temp_dir, mock_detect, _, mock_rmtree):
-        # Mock folder detection
-        mock_detect.return_value = {"type": "folder", "repo": "test-repo", "path": "/models"}
-
-        # Mock folder download
-        mock_download_folder.return_value = Path(f"{temp_dir}/models")
-
-        # Create mock result
-        from modelaudit.models import create_initial_audit_result
-
-        mock_result = create_initial_audit_result()
-        mock_result.bytes_scanned = 2048
-        mock_result.files_scanned = 3
-        mock_result.scanner_names = ["pickle_scanner", "pytorch_scanner"]
-        mock_scan.return_value = mock_result
-
-        results = scan_jfrog_artifact(
-            "https://company.jfrog.io/artifactory/repo/models/",
-            api_token="token",
-            timeout=200,
-            blacklist_patterns=["bad"],
-            max_file_size=1000,
-            max_total_size=2000,
+    with (
+        patch("requests.get", side_effect=_folder_get) as get,
+        patch("modelaudit.core.scan_model_directory_or_file", side_effect=capture),
+    ):
+        result = scan_jfrog_artifact(
+            _FOLDER,
+            access_token="token",
+            timeout=90,
+            cache_enabled=False,
+            cache_dir=str(tmp_path),
+            **options,
         )
 
-        # Verify folder detection was called
-        mock_detect.assert_called_once_with(
-            "https://company.jfrog.io/artifactory/repo/models/",
-            api_token="token",
-            access_token=None,
-            timeout=30,  # Min of timeout and 30
-        )
-
-        # Verify folder download was called (not file download)
-        mock_download_folder.assert_called_once_with(
-            "https://company.jfrog.io/artifactory/repo/models/",
-            cache_dir=Path(temp_dir),
-            api_token="token",
-            access_token=None,
-            timeout=200,
-            selective=True,
-            show_progress=True,
-            max_size=None,
-            max_file_size=1000,
-            max_total_size=2000,
-        )
-
-        # Verify scan was called on the folder with adjusted timeout
-        scan_call = mock_scan.call_args
-        # Normalize paths for cross-platform comparison (Windows uses backslashes)
-        # scan_call[0][0] is a string (converted via str(download_path) in jfrog.py)
-        expected_path = str(Path(temp_dir) / "models")
-        actual_path = str(scan_call[0][0])
-        assert Path(actual_path).as_posix() == Path(expected_path).as_posix()
-        assert scan_call[1]["blacklist_patterns"] == ["bad"]
-        assert 195 <= scan_call[1]["timeout"] <= 200  # Should be close to 200 but slightly reduced
-        assert scan_call[1]["max_file_size"] == 1000
-        assert scan_call[1]["max_total_size"] == 2000
-        assert scan_call[1]["cache_enabled"] is True
-        assert scan_call[1]["cache_dir"] is None
-
-        mock_rmtree.assert_called_once_with(Path(temp_dir), ignore_errors=True)
-
-        # Verify JFrog metadata was added to results
-        assert hasattr(results, "metadata")
-        metadata = results.metadata
-        assert "jfrog_source" in metadata
-        assert metadata["jfrog_source"]["type"] == "folder"
-        assert metadata["jfrog_source"]["url"] == "https://company.jfrog.io/artifactory/repo/models/"
-        assert metadata["jfrog_source"]["repo"] == "test-repo"
+    assert staged == expected
+    assert "pickle" in result.scanner_names
+    assert result.model_extra is not None
+    assert result.model_extra["metadata"]["jfrog_source"] == {"url": _FOLDER, "type": "folder", "repo": "registry"}
+    transfer = next(call for call in get.call_args_list if call.args[0] == _FILE)
+    assert transfer.kwargs["headers"]["Authorization"] == "Bearer token"
+    assert transfer.kwargs["timeout"] == 90
+    assert not (tmp_path / "jfrog").exists()
 
 
-@patch("modelaudit.integrations.jfrog.download_jfrog_folder")
-@patch("modelaudit.core.scan_model_directory_or_file")
-def test_scan_jfrog_folder_download_error_aborts_scan(
-    mock_scan: MagicMock,
-    mock_download_folder: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Test that folder download failures stop before scanning."""
-    with _staging_mocks(tmp_path) as (_, mock_detect, _, _):
-        mock_detect.return_value = {"type": "folder", "repo": "test-repo", "path": "/models"}
-        mock_download_folder.side_effect = Exception("JFrog folder download failed after 1 of 2 file(s) completed")
-
-        with pytest.raises(Exception, match="JFrog folder download failed"):
-            scan_jfrog_artifact("https://company.jfrog.io/artifactory/repo/models/")
-
-        mock_scan.assert_not_called()
+@pytest.mark.parametrize("limits", [{"max_download_size": 7}, {"max_total_size": 7}, {"max_file_size": 3}])
+def test_folder_limits_reject_listing_before_transfer(limits: dict[str, Any]) -> None:
+    with (
+        patch("requests.get", side_effect=_folder_get) as get,
+        pytest.raises(ValueError, match="exceeds maximum allowed size"),
+    ):
+        scan_jfrog_artifact(_FOLDER, selective_download=False, **limits)
+    assert all(call.args[0].startswith(_STORAGE.rstrip("/")) for call in get.call_args_list)
 
 
-@patch("modelaudit.integrations.jfrog.download_jfrog_folder")
-@patch("modelaudit.core.scan_model_directory_or_file")
-def test_scan_jfrog_folder_respects_selective_download(
-    mock_scan: MagicMock,
-    mock_download_folder: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Explicit selective_download should flow through to folder downloads."""
-    with _staging_mocks(tmp_path) as (temp_dir, mock_detect, _, mock_rmtree):
-        mock_detect.return_value = {"type": "folder", "repo": "test-repo", "path": "/models"}
-        mock_download_folder.return_value = Path(f"{temp_dir}/models")
+def test_interrupted_folder_transfer_never_scans_partial_tree(tmp_path: Path) -> None:
+    def interrupt(url: str, **options: object) -> FakeStreamingResponse:
+        if url == _FOLDER + "notes.unknown":
+            raise requests.ConnectionError("second transfer interrupted")
+        return _folder_get(url, **options)
 
-        from modelaudit.models import create_initial_audit_result
-
-        mock_result = create_initial_audit_result()
-        mock_result.bytes_scanned = 2048
-        mock_result.files_scanned = 3
-        mock_result.scanner_names = ["pickle_scanner", "pytorch_scanner"]
-        mock_scan.return_value = mock_result
-
-        scan_jfrog_artifact(
-            "https://company.jfrog.io/artifactory/repo/models/",
-            api_token="token",
-            timeout=200,
-            selective_download=False,
-            max_download_size=4096,
-        )
-
-        mock_download_folder.assert_called_once_with(
-            "https://company.jfrog.io/artifactory/repo/models/",
-            cache_dir=Path(temp_dir),
-            api_token="token",
-            access_token=None,
-            timeout=200,
-            selective=False,
-            show_progress=True,
-            max_size=4096,
-            max_file_size=0,
-            max_total_size=0,
-        )
-        mock_rmtree.assert_called_once_with(Path(temp_dir), ignore_errors=True)
+    with (
+        patch("requests.get", side_effect=interrupt),
+        patch("modelaudit.core.scan_model_directory_or_file") as scan,
+        pytest.raises(Exception, match=r"JFrog folder download failed after 1 of 2.*second transfer interrupted"),
+    ):
+        scan_jfrog_artifact(_FOLDER, selective_download=False, cache_dir=str(tmp_path))
+    scan.assert_not_called()
+    assert not list((tmp_path / "jfrog").iterdir())
 
 
-def test_scan_jfrog_artifact_detection_error(
-    tmp_path: Path,
-) -> None:
-    """Test error handling when JFrog target detection fails."""
-    with _staging_mocks(tmp_path) as (temp_dir, mock_detect, _, mock_rmtree):
-        mock_detect.side_effect = Exception("Authentication failed")
-
-        with pytest.raises(Exception, match="Authentication failed"):
-            scan_jfrog_artifact("https://company.jfrog.io/artifactory/repo/model.pt")
-
-        mock_rmtree.assert_called_once_with(Path(temp_dir), ignore_errors=True)
-
-
-class TestJFrogIntegrationEndToEnd:
-    """Integration tests that would work with a real JFrog instance."""
-
-    @pytest.mark.integration
-    @pytest.mark.skipif(True, reason="Integration tests disabled by default - enable with --run-integration-tests")
-    def test_scan_real_jfrog_file(self):
-        """Test scanning a real JFrog file (requires JFrog instance).
-
-        This test is skipped by default. To run it, you need:
-        1. A running JFrog Artifactory instance
-        2. Valid credentials in environment variables
-        3. A test model file uploaded to your repository
-        4. Run with: pytest --run-integration-tests
-        """
-        import os
-
-        # These should be set in your test environment
-        jfrog_url = os.getenv("JFROG_TEST_FILE_URL")
-        api_token = os.getenv("JFROG_API_TOKEN")
-
-        if not jfrog_url or not api_token:
-            pytest.skip("JFrog integration test credentials not available")
-
-        results = scan_jfrog_artifact(jfrog_url, api_token=api_token)
-
-        # Basic validation
-        assert results is not None
-        assert results.files_scanned >= 1
-        assert hasattr(results, "metadata")
-        metadata = results.metadata
-        assert "jfrog_source" in metadata
-        assert metadata["jfrog_source"]["type"] in ["file", "folder"]
-
-    @pytest.mark.integration
-    @pytest.mark.skipif(True, reason="Integration tests disabled by default - enable with --run-integration-tests")
-    def test_scan_real_jfrog_folder(self):
-        """Test scanning a real JFrog folder (requires JFrog instance).
-
-        This test is skipped by default. To run it, you need:
-        1. A running JFrog Artifactory instance
-        2. Valid credentials in environment variables
-        3. A test folder with model files uploaded to your repository
-        4. Run with: pytest --run-integration-tests
-        """
-        import os
-
-        # These should be set in your test environment
-        jfrog_url = os.getenv("JFROG_TEST_FOLDER_URL")
-        api_token = os.getenv("JFROG_API_TOKEN")
-
-        if not jfrog_url or not api_token:
-            pytest.skip("JFrog integration test credentials not available")
-
-        results = scan_jfrog_artifact(jfrog_url, api_token=api_token)
-
-        # Basic validation for folder scanning
-        assert results is not None
-        assert results.files_scanned >= 1  # Should find at least one model file
-        assert hasattr(results, "metadata")
-        metadata = results.metadata
-        assert "jfrog_source" in metadata
-        assert metadata["jfrog_source"]["type"] == "folder"
+def test_detection_error_cleans_staging(tmp_path: Path) -> None:
+    with (
+        patch("requests.get", side_effect=requests.ConnectionError("offline")),
+        pytest.raises(Exception, match="offline"),
+    ):
+        scan_jfrog_artifact(_FILE, cache_dir=str(tmp_path))
+    assert not list((tmp_path / "jfrog").iterdir())

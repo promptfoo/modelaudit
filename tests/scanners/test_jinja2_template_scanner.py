@@ -194,166 +194,86 @@ def test_jinja_scanner_reuses_precompiled_patterns(monkeypatch: pytest.MonkeyPat
     assert scanner._compiled_patterns
 
 
-class TestJinja2TemplateScannerCanHandle:
-    """Test the can_handle method."""
-
-    def test_can_handle_jinja_extension(self, tmp_path: Path) -> None:
-        """Test that scanner handles .jinja files."""
-        jinja_file = tmp_path / "template.jinja"
-        jinja_file.write_text("{{ content }}")
-
-        assert Jinja2TemplateScanner.can_handle(str(jinja_file)) is True
-
-    def test_can_handle_j2_extension(self, tmp_path: Path) -> None:
-        """Test that scanner handles .j2 files."""
-        j2_file = tmp_path / "template.j2"
-        j2_file.write_text("{{ content }}")
-
-        assert Jinja2TemplateScanner.can_handle(str(j2_file)) is True
-
-    def test_can_handle_template_extension(self, tmp_path: Path) -> None:
-        """Test that scanner handles .template files."""
-        template_file = tmp_path / "config.template"
-        template_file.write_text("{{ content }}")
-
-        assert Jinja2TemplateScanner.can_handle(str(template_file)) is True
-
-    def test_can_handle_tokenizer_config_json(self, tmp_path: Path) -> None:
-        """Test that scanner handles tokenizer_config.json."""
-        tokenizer_file = tmp_path / "tokenizer_config.json"
-        tokenizer_file.write_text('{"chat_template": "{{ content }}"}')
-
-        assert Jinja2TemplateScanner.can_handle(str(tokenizer_file)) is True
-
-    def test_can_handle_yaml_in_model_dir(self, tmp_path: Path) -> None:
-        """Test that scanner handles YAML files in model directories."""
-        model_dir = tmp_path / "model"
-        model_dir.mkdir()
-        yaml_file = model_dir / "config.yaml"
-        yaml_file.write_text("template: '{{ content }}'")
-
-        assert Jinja2TemplateScanner.can_handle(str(yaml_file)) is True
-
-    def test_cannot_handle_regular_json(self, tmp_path: Path) -> None:
-        """Test that scanner rejects regular JSON files."""
-        json_file = tmp_path / "data.json"
-        json_file.write_text('{"key": "value"}')
-
-        assert Jinja2TemplateScanner.can_handle(str(json_file)) is False
-
-    def test_cannot_handle_nonexistent_file(self) -> None:
-        """Test that scanner rejects nonexistent files."""
-        assert Jinja2TemplateScanner.can_handle("/nonexistent/path/template.jinja") is False
-
-    def test_cannot_handle_directory(self, tmp_path: Path) -> None:
-        """Test that scanner rejects directories."""
-        template_dir = tmp_path / "templates.jinja"
-        template_dir.mkdir()
-
-        assert Jinja2TemplateScanner.can_handle(str(template_dir)) is False
+@pytest.mark.parametrize(
+    ("name", "content", "accepted"),
+    [
+        ("template.jinja", "", True),
+        ("template.J2", "", True),
+        ("config.template", "", True),
+        ("tokenizer_config.json", '{"chat_template": "{{ content }}"}', True),
+        ("model/config.yaml", "template: '{{ content }}'", True),
+        ("data.json", '{"key": "value"}', False),
+    ],
+)
+def test_routes_template_files_by_format_and_context(tmp_path: Path, name: str, content: str, accepted: bool) -> None:
+    path = tmp_path / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    assert Jinja2TemplateScanner.can_handle(str(path)) is accepted
 
 
-class TestJinja2TemplateScannerCVE2024_34359:
-    """Test CVE-2024-34359: SSTI in llama-cpp-python via chat_template."""
-
-    def test_detects_cve_2024_34359_payload(self, tmp_path: Path) -> None:
-        """Test detection of CVE-2024-34359 payload."""
-        config = {
-            "tokenizer_class": "LlamaTokenizer",
-            "chat_template": (
-                "{% for c in [].__class__.__base__.__subclasses__() %}"
-                "{% if c.__name__ == 'catch_warnings' %}"
-                "{{ c()._module.__builtins__['__import__']('os').system('touch /tmp/pwned') }}"
-                "{% endif %}{% endfor %}"
-            ),
-        }
-
-        tokenizer_file = tmp_path / "tokenizer_config.json"
-        tokenizer_file.write_text(json.dumps(config))
-
-        scanner = Jinja2TemplateScanner()
-        result = scanner.scan(str(tokenizer_file))
-
-        # Should detect multiple patterns
-        failed_checks = [c for c in result.checks if c.status == CheckStatus.FAILED]
-        assert len(failed_checks) > 0
-
-        # Should detect object traversal and global access patterns
-        patterns = {c.details.get("pattern_type") for c in failed_checks if c.details}
-        assert "object_traversal" in patterns or "global_access" in patterns
-
-    def test_detects_subclasses_traversal(self, tmp_path: Path) -> None:
-        """Test detection of __subclasses__ traversal pattern."""
-        template_file = tmp_path / "malicious.jinja"
-        template_file.write_text("{{ ''.__class__.__mro__[1].__subclasses__() }}")
-
-        scanner = Jinja2TemplateScanner()
-        result = scanner.scan(str(template_file))
-
-        failed_checks = [c for c in result.checks if c.status == CheckStatus.FAILED]
-        assert len(failed_checks) > 0
-
-        patterns = {c.details.get("pattern_type") for c in failed_checks if c.details}
-        assert "object_traversal" in patterns
+def test_template_extensions_require_a_regular_file(tmp_path: Path) -> None:
+    path = tmp_path / "template.jinja"
+    assert not Jinja2TemplateScanner.can_handle(str(path))
+    path.mkdir()
+    assert not Jinja2TemplateScanner.can_handle(str(path))
 
 
-class TestJinja2TemplateScannerPatternCategories:
-    """Test detection of various SSTI pattern categories."""
+@pytest.mark.parametrize(("level", "expected"), [("low", IssueSeverity.INFO), ("high", IssueSeverity.WARNING)])
+def test_original_cve_payload_reports_both_traversal_and_global_access(level: str, expected: IssueSeverity) -> None:
+    path = JINJA2_ASSETS_DIR / "malicious" / "cve_2024_34359_original.json"
+    result = Jinja2TemplateScanner({"sensitivity_level": level}).scan(str(path))
 
-    def test_detects_critical_injection(self, tmp_path: Path) -> None:
-        """Test detection of critical injection patterns."""
-        _assert_critical_template(tmp_path, ("critical.jinja"), ("{{ lipsum.__globals__.os.popen('id').read() }}"))
+    assert result.success
+    found = {(i.details.get("pattern_type"), i.severity, i.details.get("template_location")) for i in result.issues}
+    assert ("object_traversal", expected, "chat_template") in found
+    assert ("global_access", expected, "chat_template") in found
 
-    def test_detects_global_access(self, tmp_path: Path) -> None:
-        """Test detection of global namespace access patterns."""
-        template_file = tmp_path / "globals.jinja"
-        template_file.write_text("{{ self.__init__.__globals__['os'] }}")
 
-        scanner = Jinja2TemplateScanner()
-        result = scanner.scan(str(template_file))
+@pytest.mark.parametrize(
+    ("filename", "template", "category"),
+    [
+        ("mro.jinja", "{{ ''.__class__.__mro__[1].__subclasses__() }}", "object_traversal"),
+        ("self.jinja", "{{ self.__init__.__globals__['os'] }}", "global_access"),
+        ("config.j2", "{{ config.__class__.__init__.__globals__.__builtins__ }}", "global_access"),
+        ("request.jinja", "{{ request.application.__globals__.__builtins__ }}", "global_access"),
+    ],
+)
+def test_standalone_templates_report_the_access_path(
+    tmp_path: Path, filename: str, template: str, category: str
+) -> None:
+    path = tmp_path / filename
+    path.write_text(template, encoding="utf-8")
+    result = Jinja2TemplateScanner().scan(str(path))
+    assert result.metadata["file_size"] == len(template)
+    assert any(
+        c.status == CheckStatus.FAILED and c.severity == IssueSeverity.WARNING and c.details["pattern_type"] == category
+        for c in _jinja_detection_checks(result)
+    )
 
-        failed_checks = [c for c in result.checks if c.status == CheckStatus.FAILED]
-        assert len(failed_checks) > 0
 
-        patterns = {c.details.get("pattern_type") for c in failed_checks if c.details}
-        assert "global_access" in patterns or "object_traversal" in patterns
-
-    def test_detects_builtins_access(self, tmp_path: Path) -> None:
-        """Test detection of __builtins__ access patterns."""
-        _assert_critical_template(
-            tmp_path, ("builtins.jinja"), ("{{ config.__class__.__init__.__globals__.__builtins__ }}")
-        )
-
-    def test_detects_request_object_access(self, tmp_path: Path) -> None:
-        """Test detection of request object access."""
-        _assert_critical_template(tmp_path, ("request.jinja"), ("{{ request.application.__globals__.__builtins__ }}"))
+def test_low_sensitivity_does_not_downgrade_command_execution(tmp_path: Path) -> None:
+    path = tmp_path / "critical.jinja"
+    path.write_text("{{ lipsum.__globals__.os.popen('id').read() }}", encoding="utf-8")
+    result = Jinja2TemplateScanner({"sensitivity_level": "low"}).scan(str(path))
+    assert any(
+        i.details.get("pattern_type") == "critical_injection" and i.severity == IssueSeverity.CRITICAL
+        for i in result.issues
+    )
 
 
 class TestJinja2TemplateScannerFalsePositives:
     """Test that benign patterns don't cause false positives."""
 
-    def test_benign_chat_template(self, tmp_path: Path) -> None:
-        """Test that standard chat templates don't cause false positives."""
-        huggingface_dir = tmp_path / "huggingface" / "model"
-        huggingface_dir.mkdir(parents=True)
-
-        config = {
-            "tokenizer_class": "GPT2Tokenizer",
-            "chat_template": (
-                "{% for message in messages %}{{ message['role'] }}: {{ message['content'] }}\n{% endfor %}"
-            ),
-        }
-
-        tokenizer_file = huggingface_dir / "tokenizer_config.json"
-        tokenizer_file.write_text(json.dumps(config))
-
-        scanner = Jinja2TemplateScanner()
-        result = scanner.scan(str(tokenizer_file))
-
-        critical_checks = [
-            c for c in result.checks if c.status == CheckStatus.FAILED and c.severity == IssueSeverity.CRITICAL
-        ]
-        assert len(critical_checks) == 0
+    def test_benign_chat_template_in_generic_json(self, tmp_path: Path) -> None:
+        template = "{% for message in messages %}{{ message['role'] }}: {{ message['content'] }}\\n{% endfor %}"
+        config = {"tokenizer_class": "GPT2Tokenizer", "chat_template": template}
+        path = tmp_path / "data.json"
+        path.write_text(json.dumps(config), encoding="utf-8")
+        result = Jinja2TemplateScanner().scan(str(path))
+        assert result.success
+        assert any(c.details.get("templates_analyzed") == 1 for c in result.checks)
+        assert not any(i.severity == IssueSeverity.CRITICAL for i in result.issues)
 
     def test_liquidai_template_no_false_positives(self, tmp_path: Path) -> None:
         """Test that LiquidAI-style bracket notation doesn't cause false positives."""
@@ -382,18 +302,10 @@ class TestJinja2TemplateScannerFalsePositives:
         tokenizer_file = huggingface_dir / "tokenizer_config.json"
         tokenizer_file.write_text(json.dumps(config))
 
-        scanner = Jinja2TemplateScanner()
-        result = scanner.scan(str(tokenizer_file))
-
-        critical_checks = [
-            c for c in result.checks if c.status == CheckStatus.FAILED and c.severity == IssueSeverity.CRITICAL
-        ]
-        warning_checks = [
-            c for c in result.checks if c.status == CheckStatus.FAILED and c.severity == IssueSeverity.WARNING
-        ]
-
-        assert len(critical_checks) == 0, "Should not have critical issues"
-        assert len(warning_checks) == 0, "Should not have warnings for legitimate bracket notation"
+        result = Jinja2TemplateScanner().scan(str(tokenizer_file))
+        assert result.success and result.metadata["ml_context"]["framework"] == "huggingface"
+        assert any(c.details.get("templates_analyzed") == 1 for c in result.checks)
+        assert not any(i.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for i in result.issues)
 
     def test_simple_variable_substitution(self, tmp_path: Path) -> None:
         """Test that simple variable substitution doesn't cause issues."""
@@ -2629,49 +2541,6 @@ class TestJinja2TemplateScannerConfiguration:
         assert scanner.sandbox_render_max_output_chars == 64 * 1024
         assert scanner.sandbox_render_max_memory_bytes == 512 * 1024 * 1024
 
-    def test_sensitivity_high(self, tmp_path: Path) -> None:
-        """Test high sensitivity mode."""
-        # High sensitivity should still complete
-        _assert_template_sensitivity(tmp_path, ("high"))
-
-    def test_sensitivity_low(self, tmp_path: Path) -> None:
-        """Test low sensitivity mode."""
-        # Low sensitivity should still complete
-        _assert_template_sensitivity(tmp_path, ("low"))
-
-    def test_skip_common_patterns_enabled(self, tmp_path: Path) -> None:
-        """Test that common ML patterns are skipped when configured."""
-        huggingface_dir = tmp_path / "huggingface" / "model"
-        huggingface_dir.mkdir(parents=True)
-
-        config = {
-            "chat_template": "{% for message in messages %}{{ message['role'] }}{% endfor %}",
-        }
-
-        tokenizer_file = huggingface_dir / "tokenizer_config.json"
-        tokenizer_file.write_text(json.dumps(config))
-
-        scanner = Jinja2TemplateScanner(config={"skip_common_patterns": True})
-        result = scanner.scan(str(tokenizer_file))
-
-        # Common patterns should be skipped
-        warning_checks = [
-            c for c in result.checks if c.status == CheckStatus.FAILED and c.severity == IssueSeverity.WARNING
-        ]
-        assert len(warning_checks) == 0
-
-
-class TestJinja2TemplateScannerStandaloneFiles:
-    """Test scanning of standalone template files."""
-
-    def test_scans_jinja_file(self, tmp_path: Path) -> None:
-        """Test scanning of .jinja file."""
-        _assert_critical_template(tmp_path, ("test.jinja"), ("{{ self.__init__.__globals__['os'] }}"))
-
-    def test_scans_j2_file(self, tmp_path: Path) -> None:
-        """Test scanning of .j2 file."""
-        _assert_critical_template(tmp_path, ("test.j2"), ("{{ config.__class__.__init__.__globals__ }}"))
-
 
 class TestJinja2TemplateCommittedCorpus:
     """Regression coverage for committed Jinja2 template fixtures."""
@@ -2763,49 +2632,6 @@ class TestJinja2TemplateCommittedCorpus:
             check.status == CheckStatus.FAILED and check.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
             for check in result.checks
         ), f"Expected committed benign Jinja2 fixture to stay quiet: {fixture_path}"
-
-
-class TestJinja2TemplateScannerMetadata:
-    """Test that metadata is properly populated."""
-
-    def test_metadata_includes_context(self, tmp_path: Path) -> None:
-        """Test that scan results include ML context metadata."""
-        huggingface_dir = tmp_path / "huggingface" / "model"
-        huggingface_dir.mkdir(parents=True)
-
-        config = {"chat_template": "{{ message }}"}
-
-        tokenizer_file = huggingface_dir / "tokenizer_config.json"
-        tokenizer_file.write_text(json.dumps(config))
-
-        scanner = Jinja2TemplateScanner()
-        result = scanner.scan(str(tokenizer_file))
-
-        # Check metadata includes ML context
-        assert "ml_context" in result.metadata
-        assert result.metadata["ml_context"]["framework"] == "huggingface"
-
-    def test_metadata_includes_file_size(self, tmp_path: Path) -> None:
-        """Test that scan results include file size."""
-        template_file = tmp_path / "test.jinja"
-        template_file.write_text("{{ content }}")
-
-        scanner = Jinja2TemplateScanner()
-        result = scanner.scan(str(template_file))
-
-        assert "file_size" in result.metadata
-        assert result.metadata["file_size"] > 0
-
-
-def _assert_template_sensitivity(tmp_path: Path, sensitivity: str) -> None:
-    template_file = tmp_path / "test.jinja"
-    template_file.write_text("{% for item in items %}{{ item }}{% endfor %}")
-
-    scanner = Jinja2TemplateScanner(config={"sensitivity_level": sensitivity})
-    result = scanner.scan(str(template_file))
-
-    # High sensitivity should still complete
-    assert result.success is True
 
 
 def _assert_sandbox_risk_after_budget(tmp_path: Path, filename: str, template: str) -> None:
@@ -2900,17 +2726,6 @@ def _assert_sandbox_range_budget(
     budget_checks = [c for c in result.checks if c.name == "Template Sandbox Safety Probe"]
     assert len(budget_checks) == 1
     assert budget_checks[0].details["budget_type"] == "worker_unavailable"
-
-
-def _assert_critical_template(tmp_path: Path, filename: str, source_text: str) -> None:
-    template_file = tmp_path / filename
-    template_file.write_text(source_text)
-
-    scanner = Jinja2TemplateScanner()
-    result = scanner.scan(str(template_file))
-
-    failed_checks = [c for c in result.checks if c.status == CheckStatus.FAILED]
-    assert len(failed_checks) > 0
 
 
 def _assert_sandbox_unavailable(

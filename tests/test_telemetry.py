@@ -1,1018 +1,562 @@
-"""
-Comprehensive tests for ModelAudit telemetry system.
-"""
+"""Exercise telemetry policy, persisted identity and the events prepared for delivery."""
 
 import json
-import os
-import tempfile
-from collections.abc import Iterator
-from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from typing import Any
+from unittest.mock import Mock, patch
+from uuid import UUID
 
 import pytest
 import yaml
-
-from modelaudit.telemetry import (
-    TelemetryClient,
-    TelemetryEvent,
-    UserConfig,
-    enable_telemetry,
-    get_telemetry_client,
-    is_telemetry_available,
-    record_event,
-    record_scan_started,
-)
-
-_NO_CI_ENV = (
-    "CI",
-    "GITHUB_ACTIONS",
-    "TRAVIS",
-    "CIRCLECI",
-    "JENKINS",
-    "GITLAB_CI",
-    "APPVEYOR",
-    "CODEBUILD_BUILD_ID",
-    "TF_BUILD",
-    "BITBUCKET_COMMIT",
-    "BUDDY",
-    "BUILDKITE",
-    "TEAMCITY_VERSION",
-    "IS_TESTING",
-    "PROMPTFOO_DISABLE_TELEMETRY",
-    "NO_ANALYTICS",
-)
-
-
-@contextmanager
-def enabled_telemetry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[TelemetryClient, MagicMock]]:
-    """Keep the enabled mock client and its private home within the test's scope."""
-    with tempfile.TemporaryDirectory(dir=tmp_path) as temp_dir, monkeypatch.context() as scoped:
-        for name in (*_NO_CI_ENV, "MODELAUDIT_TELEMETRY_DEV", "MODELAUDIT_TELEMETRY_FLUSH_IMMEDIATELY"):
-            scoped.setenv(name, "")
-        mock_posthog = MagicMock()
-        scoped.setattr("modelaudit.telemetry.Path.home", lambda: Path(temp_dir))
-        scoped.setattr("modelaudit.telemetry._IS_DEVELOPMENT", False)
-        scoped.setattr("modelaudit.telemetry.POSTHOG_AVAILABLE", True)
-        scoped.setattr("modelaudit.telemetry.POSTHOG_PROJECT_KEY", "test-project-key")
-        scoped.setattr("modelaudit.telemetry.Posthog", MagicMock(return_value=mock_posthog))
-        scoped.setattr("modelaudit.telemetry.atexit.register", MagicMock())
-        client = TelemetryClient()
-        client._posthog_client = mock_posthog
-        client._user_config.telemetry_enabled = True
-        yield client, mock_posthog
-
-
-class TestUserConfig:
-    """Test user configuration management."""
-
-    def test_user_config_creates_user_id(self, tmp_path: Path) -> None:
-        """Test that user config generates a UUID in Promptfoo's config format."""
-        promptfoo_config_file = tmp_path / ".promptfoo" / "promptfoo.yaml"
-
-        with patch("modelaudit.telemetry.Path.home") as mock_home:
-            mock_home.return_value = tmp_path
-            config = UserConfig()
-
-            assert config.user_id
-            assert len(config.user_id) == 36  # UUID length
-            assert promptfoo_config_file.parent.exists()
-            assert promptfoo_config_file.exists()
-            assert yaml.safe_load(promptfoo_config_file.read_text())["id"] == config.user_id
-
-    def test_user_config_uses_existing_promptfoo_user_id(self, tmp_path: Path) -> None:
-        """Existing Promptfoo IDs should be reused without rewriting ModelAudit config."""
-        promptfoo_config_file = tmp_path / ".promptfoo" / "promptfoo.yaml"
-        promptfoo_config_file.parent.mkdir()
-        promptfoo_config_file.write_text(yaml.safe_dump({"id": "promptfoo-id", "cloud": {"enabled": True}}))
-
-        with patch("modelaudit.telemetry.Path.home") as mock_home:
-            mock_home.return_value = tmp_path
-            config = UserConfig()
-
-            assert config.user_id == "promptfoo-id"
-            promptfoo_config = yaml.safe_load(promptfoo_config_file.read_text())
-            assert promptfoo_config["cloud"] == {"enabled": True}
-            assert not (tmp_path / ".modelaudit" / "user_config.json").exists()
-
-    def test_user_config_migrates_legacy_modelaudit_user_id_to_promptfoo_config(self, tmp_path: Path) -> None:
-        """Legacy ModelAudit IDs should remain stable when adopting Promptfoo config."""
-        legacy_user_id = "11111111-2222-4333-8444-555555555555"
-        modelaudit_config_file = tmp_path / ".modelaudit" / "user_config.json"
-        modelaudit_config_file.parent.mkdir()
-        modelaudit_config_file.write_text(json.dumps({"user_id": legacy_user_id}))
-        promptfoo_config_file = tmp_path / ".promptfoo" / "promptfoo.yaml"
-
-        with patch("modelaudit.telemetry.Path.home") as mock_home:
-            mock_home.return_value = tmp_path
-            config = UserConfig()
-
-            assert config.user_id == legacy_user_id
-            assert yaml.safe_load(promptfoo_config_file.read_text())["id"] == legacy_user_id
-
-    def test_user_config_migrates_legacy_id_into_existing_promptfoo_config(self, tmp_path: Path) -> None:
-        """Promptfoo configs without an ID should receive the legacy ID without losing settings."""
-        legacy_user_id = "11111111-2222-4333-8444-555555555555"
-        modelaudit_config_file = tmp_path / ".modelaudit" / "user_config.json"
-        modelaudit_config_file.parent.mkdir()
-        modelaudit_config_file.write_text(json.dumps({"user_id": legacy_user_id}))
-        promptfoo_config_file = tmp_path / ".promptfoo" / "promptfoo.yaml"
-        promptfoo_config_file.parent.mkdir()
-        promptfoo_config_file.write_text(
-            yaml.safe_dump({"cloud": {"apiKey": "test-key"}, "hasHarmfulRedteamConsent": True})
-        )
-
-        with patch("modelaudit.telemetry.Path.home") as mock_home:
-            mock_home.return_value = tmp_path
-            config = UserConfig()
-
-            assert config.user_id == legacy_user_id
-
-        promptfoo_config = yaml.safe_load(promptfoo_config_file.read_text())
-        assert promptfoo_config["id"] == legacy_user_id
-        assert promptfoo_config["cloud"] == {"apiKey": "test-key"}
-        assert promptfoo_config["hasHarmfulRedteamConsent"] is True
-
-    def test_user_config_falls_back_when_promptfoo_yaml_is_corrupt(self, tmp_path: Path) -> None:
-        """A malformed promptfoo.yaml must not crash; the legacy file is used."""
-        promptfoo_config_file = tmp_path / ".promptfoo" / "promptfoo.yaml"
-        promptfoo_config_file.parent.mkdir()
-        promptfoo_config_file.write_text("{not: valid: yaml: ::")
-        modelaudit_config_file = tmp_path / ".modelaudit" / "user_config.json"
-
-        with patch("modelaudit.telemetry.Path.home") as mock_home:
-            mock_home.return_value = tmp_path
-            config = UserConfig()
-            user_id = config.user_id
-
-        assert len(user_id) == 36
-        # The corrupt promptfoo file is left alone.
-        assert promptfoo_config_file.read_text() == "{not: valid: yaml: ::"
-        # Legacy fallback persists the freshly-minted ID.
-        assert modelaudit_config_file.exists()
-        assert json.loads(modelaudit_config_file.read_text())["user_id"] == user_id
-
-    def test_user_config_falls_back_when_promptfoo_yaml_is_unwritable(self, tmp_path: Path) -> None:
-        """If we cannot persist to promptfoo.yaml, the ID still lands in the legacy config."""
-        modelaudit_config_file = tmp_path / ".modelaudit" / "user_config.json"
-
-        with (
-            patch("modelaudit.telemetry.Path.home") as mock_home,
-            patch("modelaudit.auth.config._write_yaml_atomic", side_effect=OSError("disk full")),
-        ):
-            mock_home.return_value = tmp_path
-            config = UserConfig()
-            user_id = config.user_id
-
-        assert len(user_id) == 36
-        assert modelaudit_config_file.exists()
-        assert json.loads(modelaudit_config_file.read_text())["user_id"] == user_id
-
-    def test_user_config_defaults_to_enabled(self):
-        """Test that telemetry defaults to enabled (opt-out model)."""
-        with tempfile.TemporaryDirectory() as temp_dir, patch("modelaudit.telemetry.Path.home") as mock_home:
-            mock_home.return_value = Path(temp_dir)
-            config = UserConfig()
-
-            assert config.telemetry_enabled is True
-
-    def test_user_config_persists_settings(self):
-        """Test that settings are persisted to file."""
-        with tempfile.TemporaryDirectory() as temp_dir, patch("modelaudit.telemetry.Path.home") as mock_home:
-            mock_home.return_value = Path(temp_dir)
-
-            config1 = UserConfig()
-            config1.telemetry_enabled = True
-            config1.email = "test@example.com"
-
-            # Create new instance to test persistence
-            config2 = UserConfig()
-            assert config2.telemetry_enabled is True
-            assert config2.email == "test@example.com"
-
-    def test_user_config_handles_corrupted_file(self):
-        """Test that corrupted config files are handled gracefully."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            config_file = Path(temp_dir) / ".modelaudit" / "user_config.json"
-            config_file.parent.mkdir()
-            config_file.write_text("invalid json{")
-
-            with patch("modelaudit.telemetry.Path.home") as mock_home:
-                mock_home.return_value = Path(temp_dir)
-                config = UserConfig()
-
-                # Should create new config despite corrupted file
-                assert config.user_id
-                # Default to enabled (opt-out model)
-                assert config.telemetry_enabled is True
-
-
-class TestTelemetryClient:
-    """Test telemetry client functionality."""
-
-    def test_telemetry_enabled_by_default_in_production(self):
-        """Test that telemetry is enabled by default in production (non-editable install)."""
-        with (
-            tempfile.TemporaryDirectory() as temp_dir,
-            patch("modelaudit.telemetry.Path.home") as mock_home,
-            patch("modelaudit.telemetry._IS_DEVELOPMENT", False),  # Simulate production
-            patch.dict(
-                os.environ,
-                {"CI": "", "IS_TESTING": "", "PROMPTFOO_DISABLE_TELEMETRY": "", "NO_ANALYTICS": ""},
-                clear=False,
-            ),
-        ):
-            mock_home.return_value = Path(temp_dir)
-            client = TelemetryClient()
-
-            # Telemetry should be enabled by default in production
-            assert client._is_disabled() is False
-
-    def test_telemetry_disabled_in_development(self):
-        """Test that telemetry is disabled by default in development (editable install)."""
-        # Simulate development
-        # Telemetry should be disabled by default in development
-        _assert_development_telemetry_policy((""), (True))
-
-    def test_telemetry_can_be_enabled_in_development(self):
-        """Test that telemetry can be explicitly enabled in development."""
-        # Simulate development
-        # Telemetry should be enabled when explicitly opted in during development
-        _assert_development_telemetry_policy(("1"), (False))
-
-    def test_promptfoo_disable_env_var(self):
-        """Test that PROMPTFOO_DISABLE_TELEMETRY works."""
-        _assert_telemetry_disable_environment("PROMPTFOO_DISABLE_TELEMETRY")
-
-    def test_ci_environment_disables_telemetry(self):
-        """Test that CI environment disables telemetry."""
-        _assert_telemetry_disable_environment("CI")
-
-    def test_promptfoo_truthy_aliases_disable_telemetry(self, tmp_path: Path) -> None:
-        """Promptfoo truthy env aliases should use the same disable path as true/1."""
-        with (
-            patch.dict(os.environ, {"NO_ANALYTICS": "yeppers"}, clear=False),
-            patch("modelaudit.telemetry._IS_DEVELOPMENT", False),
-            patch("modelaudit.telemetry.Path.home") as mock_home,
-        ):
-            mock_home.return_value = tmp_path
-            client = TelemetryClient()
-
-            assert client._is_disabled() is True
-
-    def test_telemetry_can_be_disabled_via_config(self):
-        """Test that telemetry can be disabled via user config."""
-        with (
-            tempfile.TemporaryDirectory() as temp_dir,
-            patch("modelaudit.telemetry.Path.home") as mock_home,
-            patch("modelaudit.telemetry._IS_DEVELOPMENT", False),
-            patch.dict(
-                os.environ,
-                {"CI": "", "IS_TESTING": "", "PROMPTFOO_DISABLE_TELEMETRY": "", "NO_ANALYTICS": ""},
-                clear=False,
-            ),
-        ):
-            mock_home.return_value = Path(temp_dir)
-            client = TelemetryClient()
-            # Explicitly disable via config
-            client._user_config.telemetry_enabled = False
-
-            assert client._is_disabled() is True
-
-    def test_event_recording_when_enabled(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test that events are recorded when telemetry is enabled."""
-        with enabled_telemetry(tmp_path, monkeypatch) as (client, mock_posthog):
-            client.record_event(TelemetryEvent.COMMAND_USED, {"command": "test"})
-
-            # Should call PostHog capture
-            mock_posthog.capture.assert_called_once()
-            capture_kwargs = mock_posthog.capture.call_args.kwargs
-            assert capture_kwargs["distinct_id"] == client._user_config.user_id
-            assert capture_kwargs["properties"]["isRunningInCi"] is False
-            mock_posthog.flush.assert_not_called()
-
-    def test_identify_user_uses_stable_promptfoo_id_and_ci_property(self) -> None:
-        """Identify should use the same stable ID and Promptfoo-style CI property."""
-        mock_posthog = MagicMock()
-
-        with (
-            tempfile.TemporaryDirectory() as temp_dir,
-            patch("modelaudit.telemetry.Path.home") as mock_home,
-            patch("modelaudit.telemetry._IS_DEVELOPMENT", False),
-            patch("modelaudit.telemetry.POSTHOG_AVAILABLE", True),
-            patch("modelaudit.telemetry.Posthog", return_value=mock_posthog),
-            patch.dict(os.environ, dict.fromkeys(_NO_CI_ENV, ""), clear=False),
-        ):
-            home = Path(temp_dir)
-            promptfoo_config_file = home / ".promptfoo" / "promptfoo.yaml"
-            promptfoo_config_file.parent.mkdir()
-            promptfoo_config_file.write_text(yaml.safe_dump({"id": "promptfoo-id"}))
-            mock_home.return_value = home
-
-            TelemetryClient()
-
-            mock_posthog.set.assert_called_once()
-            set_kwargs = mock_posthog.set.call_args.kwargs
-            assert set_kwargs["distinct_id"] == "promptfoo-id"
-            assert set_kwargs["properties"]["isRunningInCi"] is False
-
-    def test_event_properties_mark_ci_environment(self) -> None:
-        """Telemetry payloads should expose Promptfoo-compatible CI state."""
-        _assert_ci_event_properties("GITHUB_ACTIONS", "true")
-
-    @pytest.mark.parametrize(
-        ("env_var", "value"),
-        [
-            ("TEAMCITY_VERSION", "2024.07.1"),
-            ("CODEBUILD_BUILD_ID", "codebuild:abc-123"),
-            ("BITBUCKET_COMMIT", "deadbeefcafef00ddeadbeefcafef00ddeadbeef"),
-            ("JENKINS", "/var/jenkins_home"),
-        ],
-    )
-    def test_marker_style_ci_vars_are_detected_by_presence(self, env_var: str, value: str) -> None:
-        """Marker-style CI vars carry build IDs, version strings, or paths — not booleans."""
-        _assert_ci_event_properties(env_var, value)
-
-    def test_event_recording_can_flush_immediately_when_configured(self):
-        """Immediate flush can be enabled for low-latency delivery."""
-        mock_posthog = MagicMock()
-
-        with (
-            tempfile.TemporaryDirectory() as temp_dir,
-            patch("modelaudit.telemetry.Path.home") as mock_home,
-            patch("modelaudit.telemetry._IS_DEVELOPMENT", False),
-            patch("modelaudit.telemetry.POSTHOG_AVAILABLE", True),
-            patch("modelaudit.telemetry.Posthog", return_value=mock_posthog),
-            patch.dict(
-                os.environ,
-                {
-                    "CI": "",
-                    "IS_TESTING": "",
-                    "PROMPTFOO_DISABLE_TELEMETRY": "",
-                    "NO_ANALYTICS": "",
-                    "MODELAUDIT_TELEMETRY_FLUSH_IMMEDIATELY": "1",
-                },
-                clear=False,
-            ),
-        ):
-            mock_home.return_value = Path(temp_dir)
-            client = TelemetryClient()
-            client._posthog_client = mock_posthog
-            client._user_config.telemetry_enabled = True
-
-            client.record_event(TelemetryEvent.COMMAND_USED, {"command": "test"})
-
-            mock_posthog.capture.assert_called_once()
-            mock_posthog.flush.assert_called()
-
-    def test_event_not_recorded_when_disabled(self):
-        """Test that events are not recorded when telemetry is disabled."""
-        mock_posthog = MagicMock()
-
-        with (
-            tempfile.TemporaryDirectory() as temp_dir,
-            patch("modelaudit.telemetry.Path.home") as mock_home,
-            patch("modelaudit.telemetry._IS_DEVELOPMENT", False),
-        ):
-            mock_home.return_value = Path(temp_dir)
-            client = TelemetryClient()
-            client._posthog_client = mock_posthog
-            # Explicitly disable telemetry
-            client._user_config.telemetry_enabled = False
-
-            client.record_event(TelemetryEvent.COMMAND_USED, {"command": "test"})
-
-            # Should not call PostHog
-            mock_posthog.capture.assert_not_called()
-
-    def test_scan_completed_uses_top_level_results_schema(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Test that scan completion telemetry aggregates without file identifiers."""
-        first_model = tmp_path / "a.pkl"
-        second_model = tmp_path / "b.zip"
-        first_model.write_bytes(b"pickle")
-        second_model.write_bytes(b"zip")
-        with enabled_telemetry(tmp_path, monkeypatch) as (client, mock_posthog):
-            results = {
-                "files_scanned": 2,
-                "scanner_names": ["pickle", "zip"],
-                "assets": [
-                    {"path": str(first_model), "type": "pickle"},
-                    {"path": str(second_model), "type": "zip"},
-                ],
-                "issues": [
-                    {"message": "Issue A", "severity": "critical", "location": str(first_model)},
-                    {"message": "Issue B", "severity": "warning", "location": str(second_model)},
-                    {
-                        "type": "pickle_dangerous_global",
-                        "message": "Legacy message should not be used when type exists",
-                        "severity": "info",
-                        "location": str(first_model),
-                    },
-                    {
-                        "message": "Issue with no location",
-                        "severity": "warning",
-                        "location": None,
-                    },
-                ],
-            }
-
-            client.record_scan_completed(1.5, results)
-            properties = mock_posthog.capture.call_args.kwargs["properties"]
-
-            assert properties["total_files"] == 2
-            assert properties["total_issues"] == 4
-            assert properties["issue_types"]["unknown_issue"] == 3
-            assert properties["issue_types"]["pickle_dangerous_global"] == 1
-            assert "Issue A" not in properties["issue_types"]
-            assert "Issue B" not in properties["issue_types"]
-            assert "Issue with no location" not in properties["issue_types"]
-            assert "Legacy message should not be used when type exists" not in properties["issue_types"]
-            assert properties["issue_severities"]["critical"] == 1
-            assert properties["issue_severities"]["warning"] == 2
-            assert properties["issue_severities"]["info"] == 1
-            assert properties["file_types"]["pickle"] == 1
-            assert properties["file_types"]["zip"] == 1
-            assert sorted(properties["scanners_used"]) == ["pickle", "zip"]
-            assert "files_scanned" not in properties
-            assert "file_identifiers" not in properties
-            assert "model_references" not in properties
-            assert properties["asset_reference_types"] == ["file:.pkl", "file:.zip"]
-            canonical_issue = next(
-                (detail for detail in properties["issue_details"] if detail["type"] == "pickle_dangerous_global"),
-                None,
-            )
-            assert canonical_issue is not None, "Expected issue detail with type 'pickle_dangerous_global'"
-            assert "model_name" not in canonical_issue
-            assert "model_reference" not in canonical_issue
-            assert "location_file_extension" not in canonical_issue
-            assert "location_reference_type" not in canonical_issue
-            missing_location_issue = next(
-                (
-                    detail
-                    for detail in properties["issue_details"]
-                    if detail["type"] == "unknown_issue" and detail["location_type"] == "unknown"
-                ),
-                None,
-            )
-            assert missing_location_issue is not None, (
-                "Expected issue detail with type 'unknown_issue' and location_type 'unknown'"
-            )
-            assert missing_location_issue["location_type"] == "unknown"
-            assert "location_file_extension" not in missing_location_issue
-            assert "location_reference_type" not in missing_location_issue
-            assert "location_identifier" not in canonical_issue
-            serialized = json.dumps(properties)
-            assert str(first_model) not in serialized
-            assert "a.pkl" not in serialized
-            assert "b.zip" not in serialized
-            assert '"None"' not in json.dumps(properties)
-
-    def test_scan_started_includes_per_path_fields(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Scan started events include coarse path metadata but no identifiers."""
-        model_path = tmp_path / "model.pkl"
-        model_path.write_bytes(b"pickle")
-        with enabled_telemetry(tmp_path, monkeypatch) as (client, mock_posthog):
-            paths = [str(model_path), "hf://meta-llama/Llama-2-7b"]
-            client.record_scan_started(paths, {"format": "json"})
-
-            properties = mock_posthog.capture.call_args.kwargs["properties"]
-            assert "paths" not in properties
-            assert "model_names" not in properties
-            assert "model_references" not in properties
-            assert properties["model_reference_types"] == ["file:.pkl", "huggingface:no_extension"]
-            assert properties["file_extensions"] == [".pkl", ""]
-            assert properties["file_extension_counts"] == {".pkl": 1}
-            assert properties["source_types"] == ["local", "huggingface"]
-            assert properties["path_types"][0] == "file"
-            assert properties["path_types"][1] == "huggingface_shorthand"
-            assert "path_identifiers" not in properties
-            serialized = json.dumps(properties)
-            assert str(model_path) not in serialized
-            assert "model.pkl" not in serialized
-            assert "meta-llama" not in serialized
-            assert "Llama-2-7b" not in serialized
-
-    def test_path_and_url_fields_omit_identifiers(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Path and URL fields should not include raw sensitive values or identifiers."""
-        sensitive_path = tmp_path / "private" / "model.pkl"
-        sensitive_path.parent.mkdir()
-        sensitive_path.write_bytes(b"pickle")
-        with enabled_telemetry(tmp_path, monkeypatch) as (client, mock_posthog):
-            sensitive_url = "https://user:pass@example.com/model.bin?token=secret"
-
-            client.record_file_type_detected(str(sensitive_path), "pickle")
-            file_props = mock_posthog.capture.call_args.kwargs["properties"]
-            assert "file_path" not in file_props
-            assert "model_name" not in file_props
-            assert "model_reference" not in file_props
-            assert file_props["model_reference_type"] == "file:.pkl"
-            assert file_props["source_type"] == "local"
-            assert "path_identifier" not in file_props
-            _assert_omitted(file_props, str(sensitive_path), "model.pkl")
-
-            client.record_issue_found("dangerous pattern", "critical", "pickle", str(sensitive_path))
-            issue_props = mock_posthog.capture.call_args.kwargs["properties"]
-            assert "file_path" not in issue_props
-            assert "model_name" not in issue_props
-            assert "model_reference" not in issue_props
-            assert issue_props["model_reference_type"] == "file:.pkl"
-            assert issue_props["source_type"] == "local"
-            assert "path_identifier" not in issue_props
-            _assert_omitted(issue_props, str(sensitive_path), "model.pkl")
-
-            client.record_download_started("http", sensitive_url)
-            download_props = mock_posthog.capture.call_args.kwargs["properties"]
-            assert "url" not in download_props
-            assert download_props["domain"] == "custom"
-            assert "model_name" not in download_props
-            assert "model_reference" not in download_props
-            assert download_props["model_reference_type"] == "http:.bin"
-            assert download_props["file_extension"] == ".bin"
-            assert "url_identifier" not in download_props
-            _assert_omitted(download_props, sensitive_url, "user:pass@", "example.com", "model.bin")
-
-            client.record_download_completed("http", 2.0, 2048, sensitive_url)
-            completed_props = mock_posthog.capture.call_args.kwargs["properties"]
-            assert "url" not in completed_props
-            assert completed_props["domain"] == "custom"
-            assert "model_name" not in completed_props
-            assert "model_reference" not in completed_props
-            assert completed_props["model_reference_type"] == "http:.bin"
-            assert completed_props["file_extension"] == ".bin"
-            assert "url_identifier" not in completed_props
-            _assert_omitted(completed_props, sensitive_url, "user:pass@", "example.com", "model.bin")
-
-    def test_download_events_preserve_explicit_source_type(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """URL classification must not overwrite the download integration name."""
-        with enabled_telemetry(tmp_path, monkeypatch) as (client, mock_posthog):
-            client.record_download_started("jfrog", "https://tenant.jfrog.io/artifactory/model.pt")
-            started_props = mock_posthog.capture.call_args.kwargs["properties"]
-            assert started_props["source_type"] == "jfrog"
-            assert started_props["model_reference_type"] == "jfrog:.pt"
-
-            client.record_download_completed(
-                "mlflow",
-                duration=1.0,
-                size_bytes=1024,
-                url="models:/private-model/Production",
-            )
-            completed_props = mock_posthog.capture.call_args.kwargs["properties"]
-            assert completed_props["source_type"] == "mlflow"
-            assert completed_props["model_reference_type"] == "mlflow:no_extension"
-
-    def test_source_type_classification_uses_scheme_and_provider_boundaries(self) -> None:
-        """Provider names in local paths or unrelated hosts must not change source type."""
-        with (
-            tempfile.TemporaryDirectory() as temp_dir,
-            patch("modelaudit.telemetry.Path.home") as mock_home,
-            patch("modelaudit.telemetry._IS_DEVELOPMENT", False),
-        ):
-            mock_home.return_value = Path(temp_dir)
-            client = TelemetryClient()
-
-            assert client._classify_source_type("/tmp/huggingface-private/model.pt") == "local"
-            assert client._classify_source_type("https://huggingface.evil.example/model.pt") == "http"
-            assert client._classify_source_type("https://example.com/pytorch/model.pt") == "http"
-            assert client._classify_source_type("https://tenant.jfrog.io/model.pt") == "jfrog"
-            assert client._classify_source_type("pytorch://org/repo/model.pt") == "pytorch_hub"
-            assert client._classify_source_type("azure://bucket/model.pt") == "azure"
-            assert client._classify_source_type("models:/private-model/Production") == "mlflow"
-
-    def test_model_reference_helpers_do_not_preserve_url_identifiers(self) -> None:
-        """Legacy model reference helpers should expose only coarse buckets."""
-        with (
-            tempfile.TemporaryDirectory() as temp_dir,
-            patch("modelaudit.telemetry.Path.home") as mock_home,
-            patch("modelaudit.telemetry._IS_DEVELOPMENT", False),
-        ):
-            mock_home.return_value = Path(temp_dir)
-            client = TelemetryClient()
-
-            assert client._extract_model_name("https://example.com/model.bin?token=secret") is None
-            assert client._extract_model_name("https://example.com/model.bin#fragment") is None
-            assert client._extract_domain("https://user:pass@example.com:8443") == "custom"
-            assert client._extract_model_name("https://user:pass@example.com") is None
-            assert (
-                client._extract_model_reference("https://user:pass@example.com/model.bin?token=secret") == "http:.bin"
-            )
-            assert client._extract_model_reference("https://user:pass@example.com") == "http:no_extension"
-
-    def test_unknown_extensions_are_bucketed_without_preserving_identifiers(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """User-defined suffixes should collapse to one non-identifying bucket."""
-        sensitive_path = "weights.customer-secret-project"
-        with enabled_telemetry(tmp_path, monkeypatch) as (client, mock_posthog):
-            client.record_scan_started([sensitive_path], {"format": "json"})
-            properties = mock_posthog.capture.call_args.kwargs["properties"]
-            assert properties["file_extensions"] == ["other_extension"]
-            assert properties["file_extension_counts"] == {"other_extension": 1}
-            assert properties["model_reference_types"] == ["unknown:other_extension"]
-            _assert_omitted(properties, sensitive_path, "customer-secret-project")
-
-            assert (
-                client._extract_file_extension("https://example.com/model.internal?token=secret") == "other_extension"
-            )
-            assert client._extract_model_reference("https://example.com/model.internal") == "http:other_extension"
-            assert client._extract_file_extension("model.safetensors") == ".safetensors"
-
-    def test_scan_completed_omits_metadata_derived_from_free_form_locations(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Issue location prose must not become identifying telemetry dimensions."""
-        sensitive_location = "/tmp/model.pb (node: company.secret)"
-        with enabled_telemetry(tmp_path, monkeypatch) as (client, mock_posthog):
-            client.record_scan_completed(
-                0.1,
-                {
-                    "issues": [
-                        {
-                            "type": "protobuf_dangerous_node",
-                            "severity": "critical",
-                            "location": sensitive_location,
-                        }
-                    ]
-                },
-            )
-
-            properties = mock_posthog.capture.call_args.kwargs["properties"]
-            issue_detail = properties["issue_details"][0]
-            assert issue_detail == {
-                "type": "protobuf_dangerous_node",
-                "severity": "critical",
-                "location_type": "unknown",
-            }
-            _assert_omitted(properties, sensitive_location, "company.secret")
-
-    def test_cloud_url_telemetry_fields_strip_query_and_fragment(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Cloud URL telemetry should not retain presigned query material."""
-        cloud_url = "s3://access:secret@bucket/path/model.pt?X-Amz-Signature=SECRET#frag"
-        with enabled_telemetry(tmp_path, monkeypatch) as (client, mock_posthog):
-            client.record_scan_started([cloud_url], {"format": "json"})
-            started_props = mock_posthog.capture.call_args.kwargs["properties"]
-            assert "model_names" not in started_props
-            assert "model_references" not in started_props
-            assert started_props["model_reference_types"] == ["s3:.pt"]
-            assert started_props["file_extensions"] == [".pt"]
-            _assert_omitted(started_props, "SECRET", "access:secret@", "bucket", "path/model.pt")
-
-            client.record_file_type_detected(cloud_url, "pytorch")
-            file_props = mock_posthog.capture.call_args.kwargs["properties"]
-            assert file_props["file_extension"] == ".pt"
-            assert "model_name" not in file_props
-            assert "model_reference" not in file_props
-            assert file_props["model_reference_type"] == "s3:.pt"
-            _assert_omitted(file_props, "SECRET", "access:secret@", "bucket", "path/model.pt")
-
-            client.record_download_started("s3", cloud_url)
-            download_props = mock_posthog.capture.call_args.kwargs["properties"]
-            assert download_props["domain"] == "s3"
-            assert "model_name" not in download_props
-            assert "model_reference" not in download_props
-            assert download_props["model_reference_type"] == "s3:.pt"
-            _assert_omitted(download_props, "SECRET", "access:secret@", "bucket", "path/model.pt")
-
-    @pytest.mark.parametrize(
-        ("model_uri", "identifiers", "secrets"),
-        [
-            (
-                "models:/access_token=TELEMETRYSECRET1234567890@champion",
-                ("access_token=", "champion"),
-                ("TELEMETRYSECRET1234567890",),
-            ),
-            (
-                "models:////user:TELEMETRYPASS1234567890@host/model?token=TELEMETRYQUERY1234567890",
-                ("user:", "host/model"),
-                ("TELEMETRYPASS1234567890", "TELEMETRYQUERY1234567890"),
-            ),
-            (
-                "models:/PublicModel/1?auth=TELEMETRYAUTH1234567890&session=TELEMETRYSESSION1234567890",
-                ("PublicModel",),
-                ("TELEMETRYAUTH1234567890", "TELEMETRYSESSION1234567890"),
-            ),
-        ],
-    )
-    def test_mlflow_telemetry_fields_redact_source_credentials(
-        self,
-        model_uri: str,
-        identifiers: tuple[str, ...],
-        secrets: tuple[str, ...],
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """MLflow telemetry must expose neither credentials nor model identifiers."""
-        with enabled_telemetry(tmp_path, monkeypatch) as (client, mock_posthog):
-            client.record_scan_started([model_uri], {"format": "json"})
-            started_props = mock_posthog.capture.call_args.kwargs["properties"]
-            assert "model_names" not in started_props
-            assert "model_references" not in started_props
-            assert started_props["model_reference_types"] == ["mlflow:no_extension"]
-            assert started_props["source_types"] == ["mlflow"]
-            started_json = json.dumps(started_props)
-            assert all(secret not in started_json for secret in (*identifiers, *secrets))
-
-            client.record_download_started("mlflow", model_uri)
-            download_props = mock_posthog.capture.call_args.kwargs["properties"]
-            assert "model_name" not in download_props
-            assert "model_reference" not in download_props
-            assert download_props["model_reference_type"] == "mlflow:no_extension"
-            download_json = json.dumps(download_props)
-            assert all(secret not in download_json for secret in (*identifiers, *secrets))
-
-            client.record_download_completed("mlflow", 2.0, 2048, model_uri)
-            completed_props = mock_posthog.capture.call_args.kwargs["properties"]
-            assert "model_name" not in completed_props
-            assert "model_reference" not in completed_props
-            assert completed_props["model_reference_type"] == "mlflow:no_extension"
-            completed_json = json.dumps(completed_props)
-            assert all(secret not in completed_json for secret in (*identifiers, *secrets))
-
-    def test_telemetry_available_false_when_posthog_unavailable(self):
-        """Telemetry should be unavailable when transport client is missing."""
-        with (
-            patch("modelaudit.telemetry.POSTHOG_AVAILABLE", False),
-            patch("modelaudit.telemetry._IS_DEVELOPMENT", False),
-            tempfile.TemporaryDirectory() as temp_dir,
-            patch("modelaudit.telemetry.Path.home") as mock_home,
-            patch.dict(
-                os.environ,
-                {"CI": "", "IS_TESTING": "", "PROMPTFOO_DISABLE_TELEMETRY": "", "NO_ANALYTICS": ""},
-                clear=False,
-            ),
-            patch("modelaudit.telemetry._telemetry_client", None),
-        ):
-            mock_home.return_value = Path(temp_dir)
-            assert is_telemetry_available() is False
-
-    def test_enable_telemetry_initializes_transport_for_existing_client(self, tmp_path: Path) -> None:
-        """Enabling telemetry should lazily initialize PostHog for an existing client."""
-        mock_posthog = MagicMock()
-
-        with (
-            patch("modelaudit.telemetry.Path.home") as mock_home,
-            patch("modelaudit.telemetry._IS_DEVELOPMENT", False),
-            patch("modelaudit.telemetry.POSTHOG_AVAILABLE", True),
-            patch("modelaudit.telemetry.Posthog", return_value=mock_posthog),
-            patch("modelaudit.telemetry._telemetry_client", None),
-            patch.dict(
-                os.environ,
-                {"CI": "", "IS_TESTING": "", "PROMPTFOO_DISABLE_TELEMETRY": "", "NO_ANALYTICS": ""},
-                clear=False,
-            ),
-        ):
-            mock_home.return_value = tmp_path
-            config_dir = tmp_path / ".modelaudit"
-            config_dir.mkdir()
-            (config_dir / "user_config.json").write_text(json.dumps({"telemetry_enabled": False}))
-
-            client = get_telemetry_client()
-            assert client is not None
-            assert client._posthog_client is None
-
-            enable_telemetry()
-            refreshed_client = get_telemetry_client()
-
-            assert refreshed_client is not None
-            assert refreshed_client._user_config.telemetry_enabled is True
-            assert refreshed_client._posthog_client is mock_posthog
-            assert is_telemetry_available() is True
-
-
-class TestDataHandling:
-    """Test data handling and sanitization."""
-
-    def test_error_events_omit_free_form_text(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Error telemetry should retain categories, never exception or context prose."""
-        sensitive_error = "Invalid max-size: secret-model.pkl password=hunter2 alice@example.com"
-        sensitive_context = "s3://access:secret@bucket/customer/model.pt?token=shortsecret"
-        with enabled_telemetry(tmp_path, monkeypatch) as (client, mock_posthog):
-            client.record_scan_failed(0.5, sensitive_error)
-            scan_failed_properties = mock_posthog.capture.call_args.kwargs["properties"]
-            assert scan_failed_properties["error_type"] == "str"
-            assert scan_failed_properties["error_category"] == "invalid_max_size"
-            assert "error_message" not in scan_failed_properties
-
-            client.record_error(ValueError(sensitive_error), sensitive_context)
-            error_properties = mock_posthog.capture.call_args.kwargs["properties"]
-            assert error_properties["error_type"] == "ValueError"
-            assert error_properties["has_context"] is True
-            assert "error_message" not in error_properties
-            assert "context" not in error_properties
-
-            serialized = json.dumps({"scan_failed": scan_failed_properties, "error": error_properties})
-            assert sensitive_error not in serialized
-            assert "secret-model.pkl" not in serialized
-            assert "password=hunter2" not in serialized
-            assert "alice@example.com" not in serialized
-            assert sensitive_context not in serialized
-            assert "shortsecret" not in serialized
-
-    def test_scan_error_categories_do_not_depend_on_user_text(self) -> None:
-        """Known failure prefixes should map to fixed telemetry values."""
-        assert TelemetryClient._classify_scan_error("No matching paths") == "no_matching_paths"
-        assert TelemetryClient._classify_scan_error("Invalid scanner selection: customer_alpha") == (
-            "invalid_scanner_selection"
-        )
-        assert TelemetryClient._classify_scan_error("customer-specific failure") == "other"
-        assert TelemetryClient._classify_scan_error(ValueError("customer-specific failure")) == "exception"
-
-
-class TestPrivacyCompliance:
-    """Test privacy and compliance features."""
-
-    def test_no_file_content_collection(self):
-        """Test that file contents are never collected."""
-        # This test verifies our implementation doesn't collect file contents
-        with (
-            tempfile.TemporaryDirectory() as temp_dir,
-            patch("modelaudit.telemetry.Path.home") as mock_home,
-            patch("modelaudit.telemetry._IS_DEVELOPMENT", False),
-        ):
-            mock_home.return_value = Path(temp_dir)
-            client = TelemetryClient()
-
-            # Inspect all record methods to ensure no file content collection
-            methods_to_check = [
-                "record_scan_started",
-                "record_file_type_detected",
-                "record_scanner_used",
-                "record_issue_found",
-            ]
-
-            for method_name in methods_to_check:
-                method = getattr(client, method_name)
-                # Method signatures should not include content parameters
-                assert "content" not in str(method.__annotations__)
-                assert "data" not in str(method.__annotations__)
-
-
-class TestConvenienceFunctions:
-    """Test convenience functions for telemetry."""
-
-    @patch("modelaudit.telemetry.get_telemetry_client")
-    def test_record_event_function(self, mock_get_client):
-        """Test the record_event convenience function."""
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
-
-        record_event(TelemetryEvent.COMMAND_USED, {"command": "test"})
-
-        mock_client.record_event.assert_called_once_with(TelemetryEvent.COMMAND_USED, {"command": "test"})
-
-    @patch("modelaudit.telemetry.get_telemetry_client")
-    def test_record_scan_started_function(self, mock_get_client):
-        """Test the record_scan_started convenience function."""
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
-
-        paths = ["test.pkl"]
-        options = {"format": "json"}
-
-        record_scan_started(paths, options)
-
-        mock_client.record_scan_started.assert_called_once_with(paths, options)
-
-
-class TestTelemetryIntegration:
-    """Test telemetry integration points."""
-
-    def test_global_client_singleton(self):
-        """Test that get_telemetry_client returns same instance."""
-        client1 = get_telemetry_client()
-        client2 = get_telemetry_client()
-
-        assert client1 is client2
-
-    def test_global_client_refreshes_when_runtime_changes(self, tmp_path: Path) -> None:
-        """Runtime-sensitive singleton state should refresh between different environments."""
-        mock_posthog = MagicMock()
-        first_home = tmp_path / "first-home"
-        second_home = tmp_path / "second-home"
-        first_home.mkdir()
-        second_home.mkdir()
-
-        with patch("modelaudit.telemetry._telemetry_client", None):
-            with (
-                patch("modelaudit.telemetry.Path.home") as mock_home,
-                patch.dict(os.environ, {"PROMPTFOO_DISABLE_TELEMETRY": "1"}, clear=False),
-            ):
-                mock_home.return_value = first_home
-                first_client = get_telemetry_client()
-
-            with (
-                patch("modelaudit.telemetry.Path.home") as mock_home,
-                patch("modelaudit.telemetry._IS_DEVELOPMENT", False),
-                patch("modelaudit.telemetry.POSTHOG_AVAILABLE", True),
-                patch("modelaudit.telemetry.Posthog", return_value=mock_posthog),
-                patch.dict(
-                    os.environ,
-                    {"CI": "", "IS_TESTING": "", "PROMPTFOO_DISABLE_TELEMETRY": "", "NO_ANALYTICS": ""},
-                    clear=False,
-                ),
-            ):
-                mock_home.return_value = second_home
-                refreshed_client = get_telemetry_client()
-
-            assert refreshed_client is not None
-            assert refreshed_client is not first_client
-            assert refreshed_client._posthog_client is mock_posthog
-
-    def test_posthog_import_failure_handling(self):
-        """Test that missing PostHog dependency is handled gracefully."""
-        with (
-            patch("modelaudit.telemetry.POSTHOG_AVAILABLE", False),
-            patch("modelaudit.telemetry._IS_DEVELOPMENT", False),
-            tempfile.TemporaryDirectory() as temp_dir,
-            patch("modelaudit.telemetry.Path.home") as mock_home,
-        ):
-            mock_home.return_value = Path(temp_dir)
-            client = TelemetryClient()
-
-            # Should still work without PostHog
-            assert client._posthog_client is None
-
-    def test_core_scan_emits_issue_found_telemetry(self) -> None:
-        """Core scans should emit issue telemetry for detected findings."""
-        from modelaudit.core import scan_model_directory_or_file
-
-        sample = Path(__file__).parent / "assets" / "samples" / "pickles" / "malicious_system_call.pkl"
-        with (
-            patch("modelaudit.core.record_issue_found") as mock_core_record_issue_found,
-            patch("modelaudit.core_results.record_issue_found") as mock_results_record_issue_found,
-        ):
-            result = scan_model_directory_or_file(str(sample))
-
-        assert len(result.issues) > 0
-        assert mock_core_record_issue_found.call_count + mock_results_record_issue_found.call_count > 0
-
-
-def _assert_ci_event_properties(env_var: str, value: str) -> None:
-    mock_posthog = MagicMock()
-
-    with (
-        tempfile.TemporaryDirectory() as temp_dir,
-        patch("modelaudit.telemetry.Path.home") as mock_home,
-        patch("modelaudit.telemetry._IS_DEVELOPMENT", False),
-        patch("modelaudit.telemetry.POSTHOG_AVAILABLE", False),
-        patch.dict(os.environ, {**dict.fromkeys(_NO_CI_ENV, ""), env_var: value}, clear=False),
+from click.testing import CliRunner
+from posthog import Posthog
+
+from modelaudit import telemetry
+from modelaudit.cli import cli
+
+Events = list[dict[str, Any]]
+PROMPTFOO = Path(".promptfoo/promptfoo.yaml")
+LEGACY = Path(".modelaudit/user_config.json")
+
+
+@pytest.fixture(autouse=True)
+def events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Events:
+    """Use the real client and SDK, with a private home and no workers or network delivery."""
+    for name in (
+        *telemetry._CI_TRUTHY_ENV_VARS,
+        *telemetry._CI_PRESENCE_ENV_VARS,
+        *telemetry._BEHAVIOR_GATING_ENV_VARS,
     ):
-        mock_home.return_value = Path(temp_dir)
-        client = TelemetryClient()
-        client._posthog_client = mock_posthog
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(telemetry, "_telemetry_client", None)
+    monkeypatch.setattr(telemetry, "_IS_DEVELOPMENT", False)
+    monkeypatch.setattr(telemetry, "POSTHOG_PROJECT_KEY", "phc_test")
+    monkeypatch.setattr(telemetry, "atexit", Mock())
+    messages: Events = []
+    monkeypatch.setattr(telemetry, "Posthog", partial(Posthog, send=False, sync_mode=True, before_send=messages.append))
+    return messages
 
-        client._send_event_internal(TelemetryEvent.COMMAND_USED, {"command": "test"})
 
-        properties = mock_posthog.capture.call_args.kwargs["properties"]
-        assert properties["isRunningInCi"] is True
+def _event(events: Events, name: str) -> dict[str, Any]:
+    [event] = [message for message in events if message["event"] == name]
+    return event
 
 
-def _assert_omitted(properties: dict[str, object], *values: str) -> None:
+def _assert_omitted(events: Events, *values: str) -> None:
+    payload = json.dumps(events, default=str).lower()
     for value in values:
-        serialized = json.dumps(properties)
-        assert value not in serialized, (value, serialized)
+        assert value.lower() not in payload
 
 
-def _assert_development_telemetry_policy(case_dev_override: str, case_disabled: bool) -> None:
+def _write(path: Path, contents: str) -> None:
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(contents, encoding="utf-8")
+
+
+def test_first_use_identifies_and_records_with_persisted_uuid(events: Events, tmp_path: Path) -> None:
+    telemetry.record_event(telemetry.TelemetryEvent.COMMAND_USED, {"command": "doctor"})
+    telemetry.record_feature_used("large_model_support")
+
+    identity = yaml.safe_load((tmp_path / PROMPTFOO).read_text())["id"]
+    assert str(UUID(identity)) == identity
+    assert telemetry.UserConfig().user_id == identity
+    assert not (tmp_path / LEGACY).exists()
+    profile = _event(events, "$set")
+    command = _event(events, "modelaudit_command_used")
+    feature = _event(events, "modelaudit_feature_used")
+    assert profile["distinct_id"] == command["distinct_id"] == command["properties"]["user_id"] == identity
+    assert profile["$set"]["isRunningInCi"] is False
+    assert command["properties"]["isRunningInCi"] is False
+    assert command["properties"]["command"] == "doctor"
+    assert feature["properties"]["feature"] == "large_model_support"
+    assert command["properties"]["session_id"] == feature["properties"]["session_id"]
+
+
+def test_promptfoo_identity_takes_precedence_and_preserves_legacy_email(events: Events, tmp_path: Path) -> None:
+    _write(tmp_path / LEGACY, '{"user_id": "legacy"}')
+    original = "id: promptfoo\ncloud: {apiKey: canary-key}\n"
+    _write(tmp_path / PROMPTFOO, original)
+    telemetry.UserConfig().email = "legacy@example.invalid"
+
+    telemetry.record_command_used("doctor")
+    profile = _event(events, "$set")
+    assert profile["distinct_id"] == "promptfoo"
+    assert profile["$set"]["email"] == "legacy@example.invalid"
+    assert (tmp_path / PROMPTFOO).read_text() == original
+    assert json.loads((tmp_path / LEGACY).read_text())["user_id"] == "legacy"
+    _assert_omitted(events, "canary-key")
+    telemetry.UserConfig().email = None
+    assert telemetry.UserConfig().email is None
+
+
+@pytest.mark.parametrize("settings", [{}, {"cloud": {"apiKey": "test-key"}, "hasHarmfulRedteamConsent": True}])
+def test_migrate_legacy_id_preserves_promptfoo_settings(tmp_path: Path, settings: dict[str, Any]) -> None:
+    _write(tmp_path / LEGACY, '{"user_id": "legacy-id"}')
+    if settings:
+        _write(tmp_path / PROMPTFOO, yaml.safe_dump(settings))
+
+    assert telemetry.UserConfig().user_id == "legacy-id"
+    assert yaml.safe_load((tmp_path / PROMPTFOO).read_text()) == {**settings, "id": "legacy-id"}
+
+
+@pytest.mark.parametrize("invalid", ["{not: valid: yaml: ::", "[non-mapping]"])
+def test_invalid_promptfoo_config_is_preserved_and_id_persists_locally(tmp_path: Path, invalid: str) -> None:
+    _write(tmp_path / PROMPTFOO, invalid)
+    identity = telemetry.UserConfig().user_id
+    assert str(UUID(identity)) == identity
+    assert json.loads((tmp_path / LEGACY).read_text())["user_id"] == identity
+    assert (tmp_path / PROMPTFOO).read_text() == invalid
+
+
+def test_id_falls_back_to_legacy_store_when_promptfoo_cannot_be_written(tmp_path: Path) -> None:
+    (tmp_path / ".promptfoo").touch()
+    identity = telemetry.UserConfig().user_id
+    assert str(UUID(identity)) == identity
+    assert json.loads((tmp_path / LEGACY).read_text())["user_id"] == identity
+
+
+def test_corrupt_legacy_config_still_allows_first_run(tmp_path: Path, events: Events) -> None:
+    _write(tmp_path / LEGACY, "invalid json{")
+    telemetry.record_command_used("doctor")
+    identity = yaml.safe_load((tmp_path / PROMPTFOO).read_text())["id"]
+    assert _event(events, "modelaudit_command_used")["distinct_id"] == identity
+
+
+def test_home_change_uses_new_identity_and_session(
+    events: Events, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    telemetry.record_command_used("first")
+    first = _event(events, "modelaudit_command_used")
+    events.clear()
+    other = tmp_path / "other"
+    other.mkdir()
+    _write(other / PROMPTFOO, "id: another-user")
+    monkeypatch.setattr(Path, "home", lambda: other)
+    telemetry.record_command_used("second")
+    second = _event(events, "modelaudit_command_used")
+    assert second["distinct_id"] == "another-user"
+    assert second["properties"]["session_id"] != first["properties"]["session_id"]
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("PROMPTFOO_DISABLE_TELEMETRY", "1"), ("NO_ANALYTICS", "yeppers"), ("CI", "true"), ("IS_TESTING", "1")],
+)
+def test_environment_opt_out_prevents_transport_creation(
+    name: str, value: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv(name, value)
+    with patch.object(telemetry, "Posthog") as transport:
+        telemetry.record_command_used("doctor")
+        assert not telemetry.is_telemetry_enabled()
+        assert not telemetry.is_telemetry_available()
+        transport.assert_not_called()
+    assert not (tmp_path / PROMPTFOO).exists()
+
+
+def test_editable_install_requires_opt_in(events: Events, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(telemetry, "_IS_DEVELOPMENT", True)
+    telemetry.record_command_used("before")
+    assert events == []
+    monkeypatch.setenv("MODELAUDIT_TELEMETRY_DEV", "1")
+    telemetry.record_command_used("after")
+    assert _event(events, "modelaudit_command_used")["properties"]["command"] == "after"
+
+
+def test_disabling_stops_live_events_and_persists_across_clients(
+    events: Events, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    telemetry.record_command_used("before")
+    assert _event(events, "modelaudit_command_used")["properties"]["command"] == "before"
+    events.clear()
+    telemetry.disable_telemetry()
+    telemetry.record_command_used("disabled")
+    assert not telemetry.is_telemetry_enabled()
+    assert not telemetry.UserConfig().telemetry_enabled
+
+    monkeypatch.setattr(telemetry, "_telemetry_client", None)
+    telemetry.record_command_used("still disabled")
+    assert not telemetry.is_telemetry_available()
+    assert events == []
+    telemetry.enable_telemetry()
+    assert _event(events, "$set")["distinct_id"] == telemetry.UserConfig().user_id
+    assert telemetry.UserConfig().telemetry_enabled
+    assert telemetry.is_telemetry_available()
+    telemetry.record_command_used("enabled")
+    assert _event(events, "modelaudit_command_used")["properties"]["command"] == "enabled"
+
+
+@pytest.mark.parametrize(
+    ("provider", "value"),
+    [
+        ("GITHUB_ACTIONS", "true"),
+        ("TEAMCITY_VERSION", "2024.07.1"),
+        ("CODEBUILD_BUILD_ID", "codebuild:abc-123"),
+        ("BITBUCKET_COMMIT", "deadbeefcafef00ddeadbeefcafef00ddeadbeef"),
+        ("JENKINS", "/var/jenkins_home"),
+    ],
+)
+def test_ci_provider_tags_profile_and_events(
+    events: Events, monkeypatch: pytest.MonkeyPatch, provider: str, value: str
+) -> None:
+    monkeypatch.setenv(provider, value)
+    telemetry.record_command_used("scan")
+    assert _event(events, "$set")["$set"]["isRunningInCi"] is True
+    assert _event(events, "modelaudit_command_used")["properties"]["isRunningInCi"] is True
+
+
+def test_immediate_flush_applies_to_each_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    flush = Mock()
+    monkeypatch.setattr(Posthog, "flush", flush)
+    telemetry.record_command_used("batched")
+    flush.assert_not_called()
+    monkeypatch.setenv("MODELAUDIT_TELEMETRY_FLUSH_IMMEDIATELY", "true")
+    telemetry.record_command_used("first")
+    flush.reset_mock()
+    telemetry.record_command_used("second")
+    flush.assert_called_once()
+
+
+def test_scan_start_groups_paths_without_identifiers(events: Events, tmp_path: Path) -> None:
+    local = tmp_path / "canary-huggingface.pkl"
+    local.touch()
+    paths = [str(local), "hf://canary-owner/canary-repo", "weights.canary-extension", str(tmp_path)]
+    telemetry.record_scan_started(paths, {"format": "json"})
+
+    props = _event(events, "modelaudit_scan_started")["properties"]
+    assert props["num_paths"] == 4
+    assert props["source_types"] == ["local", "huggingface", "local", "local"]
+    assert props["source_type_counts"] == {"local": 3, "huggingface": 1}
+    assert props["path_types"] == ["file", "huggingface_shorthand", "unknown", "directory"]
+    assert props["model_reference_types"] == [
+        "file:.pkl",
+        "huggingface:no_extension",
+        "unknown:other_extension",
+        "directory:no_extension",
+    ]
+    assert props["file_extensions"] == [".pkl", "", "other_extension", ""]
+    assert props["file_extension_counts"] == {".pkl": 1, "other_extension": 1}
+    assert {"paths", "model_names", "model_references", "path_identifiers"}.isdisjoint(props)
+    _assert_omitted(events, "canary", tmp_path.name)
+
+
+def test_provider_classification_uses_hostname_and_scheme(events: Events) -> None:
+    sources = {
+        "https://cdn.huggingface.co/canary/model.pt": "huggingface",
+        "https://huggingface.co.canary.example/model.pt": "http",
+        "https://canary.example/pytorch/model.pt": "http",
+        "https://download.pytorch.org/canary.pt": "pytorch_hub",
+        "pytorch://canary/repo/model.pt": "pytorch_hub",
+        "azure://canary/model.pt": "azure",
+        "gs://canary/model.pt": "gcs",
+        "ftp://canary.example/model.pt": "other_remote",
+    }
+    telemetry.record_scan_started(list(sources), {})
+    props = _event(events, "modelaudit_scan_started")["properties"]
+    assert props["source_types"] == list(sources.values())
+    _assert_omitted(events, "canary")
+
+
+@pytest.mark.parametrize(
+    ("uri", "integration", "source", "extension", "domain"),
+    [
+        ("https://canary:canary@canary.test/canary.bin?token=canary", "http", "http", ".bin", "custom"),
+        ("s3://canary:canary@canary/canary.pt?X-Amz-Signature=CANARY#canary", "cloud_storage", "s3", ".pt", "s3"),
+        ("https://canary.jfrog.io/canary.safetensors", "jfrog", "jfrog", ".safetensors", "jfrog"),
+        ("https://canary.test/model.canary-extension", "http", "http", "other_extension", "custom"),
+        ("models:/access_token=CANARYSECRET1234567890@canary-champion", "mlflow", "mlflow", "", "unknown"),
+        ("models:////canary:CANARYPASS@canary/canary?token=CANARYQUERY", "mlflow", "mlflow", "", "unknown"),
+        ("models:/CanaryModel/1?auth=CANARYAUTH&session=CANARYSESSION", "mlflow", "mlflow", "", "unknown"),
+    ],
+    ids=["userinfo", "signed-s3", "jfrog-tenant", "private-suffix", "mlflow-alias", "mlflow-userinfo", "mlflow-query"],
+)
+def test_remote_events_omit_credentials_and_model_identity(
+    events: Events, uri: str, integration: str, source: str, extension: str, domain: str
+) -> None:
+    telemetry.record_scan_started([uri], {})
+    telemetry.record_file_type_detected(uri, "weights")
+    telemetry.record_download_started(integration, uri)
+    telemetry.record_download_completed(integration, 2.0, 2048, uri)
+
+    reference = f"{source}:{extension or 'no_extension'}"
+    scan = _event(events, "modelaudit_scan_started")["properties"]
+    assert scan["source_types"] == [source]
+    assert scan["model_reference_types"] == [reference]
+    assert scan["file_extensions"] == [extension]
+    file = _event(events, "modelaudit_file_type_detected")["properties"]
+    assert file["source_type"] == source
+    assert file["model_reference_type"] == reference
+    assert file["file_extension"] == extension
+    for name in ("modelaudit_download_started", "modelaudit_download_completed"):
+        props = _event(events, name)["properties"]
+        assert props["source_type"] == integration
+        assert props["domain"] == domain
+        assert props["model_reference_type"] == reference
+        assert props["file_extension"] == extension
+        assert {"url", "url_identifier", "model_name", "model_reference"}.isdisjoint(props)
+    _assert_omitted(events, "canary", "access_token=", "X-Amz-Signature")
+
+
+def test_completed_scan_counts_assets_and_stable_findings(events: Events, tmp_path: Path) -> None:
+    model = tmp_path / "canary.pkl"
+    model.touch()
+    telemetry.record_scan_completed(
+        1.5,
+        {
+            "files_scanned": 3,
+            "scanner_names": ["pickle", "zip", "pickle"],
+            "assets": [
+                {"path": str(model), "type": "pickle"},
+                {"path": "s3://canary-bucket/canary.zip", "type": "zip"},
+            ],
+            "issues": [
+                {
+                    "severity": "critical",
+                    "rule_code": "S1101",
+                    "message": "CVE-2025-23304: canary",
+                    "details": {"cve_id": "CVE-2025-23304"},
+                    "location": str(model),
+                },
+                {
+                    "severity": "warning",
+                    "type": "pickle_dangerous_global",
+                    "message": "canary",
+                    "location": "model.pb (node: company.canary)",
+                },
+                {"severity": "warning", "details": {"rule_code": "s1101"}, "location": None},
+            ],
+        },
+    )
+
+    props = _event(events, "modelaudit_scan_completed")["properties"]
+    assert props["total_files"] == 3
+    assert props["total_issues"] == 3
+    assert props["scanners_used"] == ["pickle", "zip"]
+    assert props["file_types"] == {"pickle": 1, "zip": 1}
+    assert props["asset_reference_types"] == ["file:.pkl", "s3:.zip"]
+    assert props["issue_severities"] == {"critical": 1, "warning": 2}
+    assert props["issue_types"] == {"rule:S1101": 2, "pickle_dangerous_global": 1}
+    assert props["issue_details"] == [
+        {"severity": "critical", "type": "rule:S1101", "location_type": "file"},
+        {"severity": "warning", "type": "pickle_dangerous_global", "location_type": "unknown"},
+        {"severity": "warning", "type": "rule:S1101", "location_type": "unknown"},
+    ]
+    assert {"files_scanned", "model_references", "file_identifiers"}.isdisjoint(props)
+    _assert_omitted(events, "canary")
+
+
+def test_issue_detail_limit_keeps_full_aggregate(events: Events) -> None:
+    issues = [{"rule_code": "S201"}] * 50 + [{"rule_code": "S1101"}]
+    telemetry.record_scan_completed(1.0, {"issues": issues})
+    props = _event(events, "modelaudit_scan_completed")["properties"]
+    assert props["issue_types"] == {"rule:S201": 50, "rule:S1101": 1}
+    assert [detail["type"] for detail in props["issue_details"]] == ["rule:S201"] * 50
+
+
+def test_legacy_messages_provide_only_rule_and_cve_tokens(events: Events) -> None:
+    secrets = [
+        "private-model.pkl",
+        "secret-token-abc123",
+        "sk_live_1234567890abcdef",
+        "AKIAIOSFODNN7EXAMPLE",
+        "ghp_1234567890abcdef1234567890abcdef1234",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature",
+    ]
+    telemetry.record_scan_completed(
+        0.1,
+        {
+            "issues": [
+                *[{"message": value} for value in secrets],
+                {"message": "canary_project_key", "rule_code": None, "cve_id": "", "details": ["canary"]},
+                {"message": "CVE-2025-23304: canary file"},
+                {"message": "S1101: canary token"},
+            ]
+        },
+    )
+    props = _event(events, "modelaudit_scan_completed")["properties"]
+    assert props["issue_types"] == {"unknown_issue": 7, "cve:CVE-2025-23304": 1, "rule:S1101": 1}
+    _assert_omitted(events, "canary", *secrets)
+
+
+@pytest.mark.parametrize(
+    ("issue_type", "message", "expected"),
+    [
+        ("private-model.pkl", None, "unknown_issue"),
+        ("secret-token-abc123", None, "unknown_issue"),
+        ("sk_live_1234567890abcdef", None, "unknown_issue"),
+        ("Unsafe pickle at canary.pkl, token=canary, Authorization: Bearer canary", None, "unknown_issue"),
+        ("pickle_dangerous_global", "canary", "pickle_dangerous_global"),
+        ("unknown_issue", "canary CVE-2025-23304", "cve:CVE-2025-23304"),
+        ("unknown_issue", "canary S1101", "rule:S1101"),
+    ],
+)
+def test_individual_issue_reports_stable_identifier(
+    events: Events, issue_type: str, message: str | None, expected: str
+) -> None:
+    telemetry.record_issue_found(issue_type, "critical", "pickle", issue_message=message)
+    props = _event(events, "modelaudit_issue_found")["properties"]
+    assert props["issue_type"] == expected
+    assert "issue_message" not in props
+    _assert_omitted(events, "canary", "private-model.pkl", "secret-token-abc123", "sk_live_1234567890abcdef")
+
+
+@pytest.mark.parametrize(
+    ("error", "category", "error_type"),
+    [
+        ("Invalid scanner selection: canary", "invalid_scanner_selection", "str"),
+        ("canary error text", "other", "str"),
+        (ValueError("canary message"), "exception", "ValueError"),
+    ],
+)
+def test_scan_failure_has_category_without_error_text(
+    events: Events, error: str | Exception, category: str, error_type: str
+) -> None:
+    telemetry.record_scan_failed(0.5, error)
+    props = _event(events, "modelaudit_scan_failed")["properties"]
+    assert props["error_type"] == error_type
+    assert props["error_category"] == category
+    assert "error_message" not in props
+    _assert_omitted(events, "canary")
+
+
+def test_error_event_excludes_exception_and_context_text(events: Events) -> None:
+    telemetry.TelemetryClient().record_error(ValueError("password=canary"), "s3://canary-bucket/model.pt")
+    props = _event(events, "modelaudit_error_occurred")["properties"]
+    assert props["error_type"] == "ValueError"
+    assert props["has_context"] is True
+    assert {"context", "error_message"}.isdisjoint(props)
+    _assert_omitted(events, "canary", "model.pt")
+
+
+def test_cli_scan_sends_rule_but_keeps_path_and_content_local(tmp_path: Path, events: Events) -> None:
+    model = tmp_path / "canary-model.pkl"
+    model.write_bytes(b"cos\nsystem\n(Vecho canary-content\ntR.")
+    result = CliRunner().invoke(cli, ["scan", "--no-cache", "--format", "json", str(model)], catch_exceptions=False)
+    assert result.exit_code == 1, result.output
+    report = json.loads(result.stdout)
+    assert report["assets"][0]["path"] == str(model)
+    assert any(issue["rule_code"] == "S201" for issue in report["issues"])
+
+    findings = [msg["properties"] for msg in events if msg["event"] == "modelaudit_issue_found"]
+    assert any(
+        f["issue_type"] == "rule:S201" and f["severity"] == "critical" and f["scanner"] == "pickle" for f in findings
+    )
+    complete = _event(events, "modelaudit_scan_completed")["properties"]
+    assert complete["issue_types"]["rule:S201"] > 0
+    file = _event(events, "modelaudit_file_type_detected")["properties"]
+    for props in [file, *findings]:
+        assert props["model_reference_type"] == "file:.pkl"
+        assert props["source_type"] == "local"
+        assert {"file_path", "path_identifier", "model_name", "model_reference"}.isdisjoint(props)
+    _assert_omitted(events, "canary", tmp_path.name)
+
+
+@pytest.mark.parametrize(
+    ("args", "category", "message", "has_size"),
+    [
+        (["*.canary-extension"], "no_matching_paths", "did not match", False),
+        (["canary.pkl", "--max-size", "canary-size"], "invalid_max_size", "Error parsing --max-size", True),
+    ],
+)
+def test_cli_validation_failure_flushes_category_without_input(
+    args: list[str],
+    category: str,
+    message: str,
+    has_size: bool,
+    events: Events,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "canary.pkl").touch()
+    with patch.object(Posthog, "flush") as flush:
+        result = CliRunner().invoke(cli, ["scan", *args], catch_exceptions=False)
+        assert result.exit_code == 2
+        assert message in result.output
+        failure = _event(events, "modelaudit_scan_failed")["properties"]
+        assert failure["error_category"] == category
+        assert failure["duration"] >= 0
+        assert _event(events, "modelaudit_command_used")["properties"]["has_max_file_size"] is has_size
+        assert _event(events, "modelaudit_scan_started")["properties"]["has_max_file_size"] is has_size
+        flush.assert_called_once()
+    _assert_omitted(events, "canary")
+
+
+@pytest.mark.parametrize(("name", "value"), [("POSTHOG_AVAILABLE", False), ("POSTHOG_PROJECT_KEY", "")])
+def test_unconfigured_transport_is_unavailable(name: str, value: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(telemetry, name, value)
+    with patch.object(telemetry, "Posthog") as constructor:
+        telemetry.record_command_used("scan")
+        telemetry.flush_telemetry()
+        assert telemetry.is_telemetry_enabled()
+        assert not telemetry.is_telemetry_available()
+        constructor.assert_not_called()
+
+
+def test_transport_can_recover_after_initialization_failure(events: Events) -> None:
+    with patch.object(telemetry, "Posthog", side_effect=OSError("unavailable")):
+        assert not telemetry.is_telemetry_available()
+    telemetry.record_command_used("doctor")
+    assert _event(events, "modelaudit_command_used")["properties"]["command"] == "doctor"
+
+
+def test_no_home_is_safe_for_telemetry_callers(events: Events) -> None:
+    with patch.object(Path, "home", side_effect=RuntimeError("no home")):
+        assert telemetry.get_telemetry_client() is None
+        assert not telemetry.is_telemetry_enabled()
+        assert not telemetry.is_telemetry_available()
+        telemetry.record_event(telemetry.TelemetryEvent.COMMAND_USED)
+        telemetry.record_command_used("scan")
+        telemetry.record_feature_used("large_model_support")
+        telemetry.record_scanner_used("pickle", "pickle", 0.1)
+        telemetry.record_file_type_detected("model.pkl", "pickle")
+        telemetry.record_issue_found("pickle_check", "critical", "pickle")
+        telemetry.disable_telemetry()
+        telemetry.enable_telemetry()
+        telemetry.flush_telemetry()
+    assert events == []
+
+
+def test_broken_client_reports_unavailable_and_suppresses_recording_errors(events: Events) -> None:
+    with patch.object(telemetry, "get_telemetry_client", side_effect=RuntimeError("client failure")):
+        assert not telemetry.is_telemetry_enabled()
+        assert not telemetry.is_telemetry_available()
+        telemetry.record_event(telemetry.TelemetryEvent.COMMAND_USED)
+        telemetry.record_command_used("scan")
+    assert events == []
+
+
+def test_unwritable_home_keeps_identity_for_session(events: Events, tmp_path: Path) -> None:
+    (tmp_path / ".promptfoo").touch()
+    (tmp_path / ".modelaudit").touch()
+    telemetry.record_command_used("doctor")
+    assert _event(events, "$set")["distinct_id"] == _event(events, "modelaudit_command_used")["distinct_id"]
+
+
+def test_transport_errors_preserve_cli_security_result(tmp_path: Path) -> None:
+    model = tmp_path / "config.json"
+    model.write_text('{"name": "blocked"}')
     with (
-        tempfile.TemporaryDirectory() as temp_dir,
-        patch("modelaudit.telemetry.Path.home") as mock_home,
-        patch("modelaudit.telemetry._IS_DEVELOPMENT", True),
-        patch.dict(
-            os.environ,
-            {
-                "CI": "",
-                "IS_TESTING": "",
-                "PROMPTFOO_DISABLE_TELEMETRY": "",
-                "NO_ANALYTICS": "",
-                "MODELAUDIT_TELEMETRY_DEV": case_dev_override,
-            },
-            clear=False,
-        ),
+        patch.object(Posthog, "set", side_effect=ConnectionError) as identify,
+        patch.object(Posthog, "capture", side_effect=ConnectionError) as capture,
+        patch.object(Posthog, "flush", side_effect=ConnectionError) as flush,
     ):
-        mock_home.return_value = Path(temp_dir)
-        client = TelemetryClient()
-
-        assert client._is_disabled() is case_disabled
-
-
-def _assert_telemetry_disable_environment(case_environment_key: str) -> None:
-    with (
-        patch.dict(os.environ, {case_environment_key: "1"}),
-        patch("modelaudit.telemetry._IS_DEVELOPMENT", False),
-        tempfile.TemporaryDirectory() as temp_dir,
-        patch("modelaudit.telemetry.Path.home") as mock_home,
-    ):
-        mock_home.return_value = Path(temp_dir)
-        client = TelemetryClient()
-
-        assert client._is_disabled() is True
+        result = CliRunner().invoke(
+            cli, ["scan", "--format", "json", "--no-cache", "--blacklist", "blocked", str(model)]
+        )
+        assert identify.called and capture.called and flush.called
+    assert result.exit_code == 1, result.output
+    assert any(issue["rule_code"] == "S1001" for issue in json.loads(result.stdout)["issues"])
 
 
-if __name__ == "__main__":
-    pytest.main([__file__])
+def test_safe_telemetry_preserves_return_value_and_suppresses_exceptions() -> None:
+    parse = telemetry.safe_telemetry(int)
+    assert parse("42") == 42
+    assert parse("invalid") is None
+
+
+def test_telemetry_context_suppresses_delivery_error() -> None:
+    with telemetry.telemetry_context():
+        raise ConnectionError("offline")

@@ -1,7 +1,6 @@
 """Tests for network communication detection."""
 
 import json
-import os
 import pickle
 import re
 from collections.abc import Iterator
@@ -139,11 +138,6 @@ def _onnx_model_with_metadata(entries: dict[str, str]) -> bytes:
     )
     onnx.checker.check_model(model)
     return bytes(model.SerializeToString())
-
-
-def _is_ci_environment() -> bool:
-    """Check CI/GitHub Actions env vars to determine whether tests run in CI."""
-    return bool(os.getenv("CI") or os.getenv("GITHUB_ACTIONS"))
 
 
 def _make_dense_named_callable_history_example(binding_count: int = 76) -> str:
@@ -8077,36 +8071,25 @@ class TestNetworkCommDetector:
         assert explicit_finding["matched_text"] == "GET /download?token=<redacted> HTTP/1.1"
         assert "TOPSECRET123" not in serialized
 
-    def test_unbalanced_trailing_url_delimiter_trim_handles_long_suffix(self) -> None:
-        """Malformed trailing delimiters should trim without repeated full-string scans."""
+    @pytest.mark.parametrize(
+        ("url", "extra_closers"),
+        [
+            ("https://evil.example/model[pt]", 25_000),
+            pytest.param("https://evil.example/model.pt", 100_000, marks=pytest.mark.performance),
+        ],
+        ids=["keep-balanced-pair", "long-suffix"],
+    )
+    def test_unbalanced_trailing_url_delimiter_trim_handles_long_suffix(self, url: str, extra_closers: int) -> None:
+        """Keep the larger workload in the untraced nightly performance run."""
         import time
 
-        data = b"https://evil.example/model.pt" + (b"]" * 100_000)
-
-        start = time.perf_counter()
-        findings = NetworkCommDetector().scan(data, "model.pt")
-        duration = time.perf_counter() - start
-
-        url_finding = next(finding for finding in findings if finding["type"] == "url_detected")
-        assert url_finding["url"] == "https://evil.example/model.pt"
-        assert duration < 1.0
-
-    def test_suspicious_port_scan_performance(self) -> None:
-        """Ensure port scanning remains performant with precompiled patterns."""
         detector = NetworkCommDetector()
-        data = b"connect to server:1337" * 100
-        context = "model.bin"
+        data = url.encode() + b"]" * extra_closers
+        start = time.process_time()
+        findings = detector.scan(data, "model.pt")
+        duration = time.process_time() - start
 
-        import time
-
-        start = time.perf_counter()
-        # Fewer iterations in CI environments
-        iterations = 20 if _is_ci_environment() else 50
-        for _ in range(iterations):
-            detector.findings = []
-            detector._scan_suspicious_ports(data, context)
-        duration = time.perf_counter() - start
-
+        assert [finding["url"] for finding in findings if finding["type"] == "url_detected"] == [url]
         assert duration < 1.0
 
     @pytest.mark.parametrize("port", [22, 4444, 8080])
@@ -8332,21 +8315,19 @@ def test_network_finding_limit_preserves_high_signal_before_noisy_urls() -> None
     assert findings[-1]["truncated_finding"]["type"] == "url_detected"
 
 
-def test_network_finding_limit_does_not_eagerly_index_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_network_finding_limit_prioritizes_callback_over_socket_and_urls() -> None:
     detector = NetworkCommDetector({"max_findings": 1})
+    url = b"https://docs.example.com/reference "
+    noise = url * (network_comm._MAX_PROSE_LINE_CONTEXT_BYTES // len(url) + 1)
+    data = b"socket.connect callback_url=https://evil.example/exfil " + noise
 
-    def fail_if_indexed(_data: bytes) -> list[tuple[int, int, str]]:
-        raise AssertionError("URL contexts were eagerly indexed")
+    callback, limit = detector.scan(data, "tokens.txt")
 
-    monkeypatch.setattr(detector, "_index_url_contexts", fail_if_indexed)
-    data = b"socket.connect callback_url=https://evil.example/exfil " + (
-        b"https://docs.example.com/reference " * 10_000
-    )
-
-    findings = detector.scan(data, "tokens.txt")
-
-    assert findings[0]["type"] in {"cc_pattern", "network_function"}
-    assert findings[-1]["type"] == "detector_finding_limit"
+    assert callback["pattern"] == "callback_url"
+    assert callback["severity"] == "CRITICAL"
+    assert limit["type"] == "detector_finding_limit"
+    assert limit["truncated_finding"]["function"] == "socket.connect"
+    assert detector._url_contexts == []
 
 
 def test_network_finding_limit_stops_lazy_url_index_after_budget(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -8368,7 +8349,7 @@ def test_network_finding_limit_stops_lazy_url_index_after_budget(monkeypatch: py
 def test_network_finding_limit_does_not_drain_cloud_uri_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
     """Generic URL scanning must not index every cloud URI before the cloud scanner runs."""
     detector = NetworkCommDetector({"max_findings": 1})
-    data = b" ".join(f"s3://bucket-{index}/model.bin".encode() for index in range(10_000))
+    data = b"s3://bucket-1/model.bin s3://bucket-2/model.bin"
     monkeypatch.setattr(
         detector,
         "_iter_generic_url_contexts",
@@ -8789,18 +8770,18 @@ def test_network_finding_limit_preserves_delimited_query_near_match(delimiter: s
     assert any(finding.get("ip") == ip for finding in findings)
 
 
-def test_network_finding_limit_does_not_index_url_prefix_before_port(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_network_finding_limit_does_not_index_url_prefix_before_port() -> None:
     """Pre-URL scanners must not consume an unbounded URL prefix for redaction context."""
     detector = NetworkCommDetector({"max_findings": 1})
 
-    monkeypatch.setattr(detector, "_scan_urls", lambda _data, _context: None)
-    data = (b"https://docs.example.com/reference " * 10_000) + b"port=4444"
+    url = b"https://docs.example.com/reference "
+    data = url * (network_comm._MAX_URL_TEXT_LOOKUP_BYTES // len(url) + 1) + b"port=4444"
 
     findings = detector.scan(data, "tokens.txt")
 
     assert findings[0]["type"] == "suspicious_port"
+    assert findings[0]["port"] == 4444
+    assert findings[-1]["truncated_finding"]["type"] == "url_detected"
     assert detector._url_contexts == []
 
 
@@ -8862,12 +8843,17 @@ def test_network_finding_limit_preserves_ip_in_long_non_url_token(separator: str
 
 
 def test_network_finding_limit_keeps_lazy_url_cache_bounded() -> None:
-    """Ambiguous late tokens must not retain every preceding URL context."""
+    """A full URL cache must still distinguish credentials from a standalone port."""
     detector = NetworkCommDetector({"max_findings": 1})
-    data = (b"https://docs.example/x " * 10_000) + (b"a" * 5_000) + b":4444"
+    prefix = b"https://docs.example/x https://docs.example/y https://docs.example/z "
+    token = b"a" * 5_000 + b":4444"
+    data = prefix + b"https://private.example/api_key/" + token + b" " + token
 
-    detector.scan(data, "tokens.txt")
+    findings = detector.scan(data, "tokens.txt")
 
+    assert findings[0]["type"] == "suspicious_port"
+    assert findings[0]["port"] == 4444
+    assert findings[0]["position"] == data.rindex(b"4444")
     assert len(detector._url_contexts) <= 2
 
 

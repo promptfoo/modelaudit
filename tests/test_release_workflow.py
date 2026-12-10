@@ -20,11 +20,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 from packaging.requirements import Requirement
 
 from tests.helpers.tar import add_tar_bytes, make_tar_link
-from tests.helpers.workflows import _jobs, _step_by_name, _workflow_triggers
+from tests.helpers.workflows import _jobs, _load_workflow, _step_by_name, _workflow_triggers
 
 try:
     import tomllib
@@ -45,10 +44,7 @@ def _is_trusted_checkout_v6_pin(uses: object) -> bool:
 
 
 def _load_release_workflow() -> dict[str, Any]:
-    workflow_path = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release-please.yml"
-    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
-    assert isinstance(workflow, dict)
-    return workflow
+    return _load_workflow("release-please.yml")
 
 
 def _job_steps(workflow: dict[str, Any], job_name: str) -> list[dict[str, Any]]:
@@ -124,7 +120,7 @@ def test_standalone_cpython_support_covers_release_platforms_and_preserves_abi()
     package_dir = root_dir / "packages/modelaudit-picklescan"
     project = tomllib.loads((package_dir / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     cargo = tomllib.loads((package_dir / "Cargo.toml").read_text(encoding="utf-8"))
-    workflow = yaml.safe_load((root_dir / ".github/workflows/test.yml").read_text(encoding="utf-8"))
+    workflow = _load_workflow("test.yml")
     job = _jobs(workflow)["picklescan-package"]
     matrix = job["strategy"]["matrix"]
     release_platforms = {
@@ -190,7 +186,7 @@ def test_standalone_package_lint_uses_locked_root_ruff_version() -> None:
     groups = tomllib.loads((root_dir / "pyproject.toml").read_text(encoding="utf-8"))["dependency-groups"]
     assert {"include-group": "lint"} in groups["dev"]
     assert [Requirement(entry).name for entry in groups["lint"]] == ["ruff"]
-    ci = yaml.safe_load((root_dir / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8"))
+    ci = _load_workflow("test.yml")
     checks = ("check", "format --check")
     ruff = "uv run --project ../.. --locked --isolated --only-group lint ruff"
     standalone = {f"{ruff} {check} src tests" for check in checks}
@@ -223,7 +219,7 @@ def test_standalone_type_check_uses_supported_mypy(workflow_name: str, job_name:
         for entry in root_project["dependency-groups"]["dev"]
         if isinstance(entry, str) and (requirement := Requirement(entry)).name == "mypy"
     )
-    workflow = yaml.safe_load((root_dir / ".github" / "workflows" / workflow_name).read_text(encoding="utf-8"))
+    workflow = _load_workflow(workflow_name)
     step = _step_by_name(_job_steps(workflow, job_name), "Type check standalone package with mypy")
     command = shlex.split(step["run"])
     requirements = [Requirement(command[index + 1]) for index, arg in enumerate(command) if arg == "--with"]

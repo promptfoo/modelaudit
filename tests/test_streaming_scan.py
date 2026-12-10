@@ -11,11 +11,11 @@ import subprocess
 import sys
 import tempfile
 import time
-import uuid
 import zipfile
 from collections.abc import Iterator
 from contextlib import ExitStack
 from functools import partial
+from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -52,8 +52,6 @@ from tests.helpers import create_malicious_pickle, create_mock_pytorch_zip, writ
 from tests.helpers.file_creators import (
     EvalPayload,
     build_external_onnx_payload,
-    download_onnx_fixture,
-    download_onnx_only_fixture,
     write_hf_cachedir_tag,
     write_hf_download_metadata,
 )
@@ -63,11 +61,9 @@ from tests.helpers.file_creators import (
 from tests.helpers.scanners import fail_onnx_bounded_discovery as fail_bounded_discovery
 
 
-def _file_generator(files: list[Path]) -> Iterator[tuple[Path, bool]]:
-    """Yield each path with whether it is the last file."""
-    for i, file_path in enumerate(files):
-        is_last = i == len(files) - 1
-        yield (file_path, is_last)
+def _scan_paths(*paths: Path, delete_after_scan: bool = False, **options: Any) -> ModelAuditResultModel:
+    files = ((path, index == len(paths) - 1) for index, path in enumerate(paths))
+    return scan_model_streaming(files, delete_after_scan=delete_after_scan, timeout=30, **options)
 
 
 def _tracked_file_generator(path: Path, closed: list[bool]) -> Iterator[tuple[Path, bool]]:
@@ -100,31 +96,6 @@ def _streaming_member_record(metadata: dict[str, Any], path_segments: list[str])
     return records[0]
 
 
-@pytest.fixture
-def temp_test_files() -> Iterator[list[Path]]:
-    """Create temporary test files for streaming."""
-    files: list[Path] = []
-    for i in range(3):
-        with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".txt") as tmp:
-            tmp.write(f"Test content {i}")
-            files.append(Path(tmp.name))
-    yield files
-    # Cleanup
-    for file_path in files:
-        if file_path.exists():
-            file_path.unlink()
-
-
-def create_mock_scan_result(bytes_scanned: int = 1024, with_critical_issue: bool = False) -> ScanResult:
-    """Create a mock ScanResult for testing."""
-    result = ScanResult(scanner_name="test_scanner")
-    result.bytes_scanned = bytes_scanned
-    result.success = True
-    if with_critical_issue:
-        result.add_issue("Detected malicious behavior", severity=IssueSeverity.CRITICAL, location="test.pkl")
-    return result
-
-
 def create_external_onnx_payload(tmp_path: Path, external_path: str = "model.onnx_data") -> bytes:
     return build_external_onnx_payload(tmp_path, external_path, "streaming_external_data_graph")
 
@@ -146,17 +117,21 @@ def _write_onnx_cache_snapshot(
     return snapshot_dir, model_blob, sidecar_blob
 
 
-def assert_only_onnx_external_schema_validation_skipped(result: Any) -> None:
-    schema_issues = [
-        issue
-        for issue in result.issues
-        if issue.details.get("schema_validation_reason") == "onnx_schema_validation_failed"
-        and issue.details.get("checker_available") is True
-        and issue.details.get("external_data_present") is True
-    ]
-    assert len(schema_issues) == 1
-    assert result.issues == schema_issues
+def assert_only_onnx_external_schema_validation_skipped(result: ModelAuditResultModel, *, count: int = 1) -> None:
+    assert len(result.issues) == count
+    for issue in result.issues:
+        assert issue.details["schema_validation_reason"] == "onnx_schema_validation_failed"
+        assert issue.details["checker_available"] is True
+        assert issue.details["external_data_present"] is True
     assert determine_exit_code(result) == 2
+
+
+def _external_references(result: ModelAuditResultModel) -> list[tuple[CheckStatus, str]]:
+    return [
+        (check.status, check.details["file"])
+        for check in result.checks
+        if check.name == "External Data Reference Check"
+    ]
 
 
 def write_large_valid_userblock_keras_hdf5(path: Path) -> int:
@@ -168,769 +143,334 @@ def write_large_valid_userblock_keras_hdf5(path: Path) -> int:
             {"class_name": "Sequential", "config": {"layers": [{"class_name": "Dense", "config": {"units": 1}}]}},
         )
         h5_file.attrs["keras_version"] = "3.13.2"
-    with path.open("ab") as handle:
+    with path.open("r+b") as handle:
+        # Reserved MessagePack marker stops unrelated Flax routing before the sparse user block.
+        handle.write(b"\xc1")
         handle.truncate(DEFAULT_MAX_FILE_READ_SIZE + 4096)
     return userblock_size
 
 
-def create_mock_location_scan_result(
-    resolved_path: Path,
-    *,
-    issue_suffix: str = ":payload",
-    check_suffix: str = " (weights)",
-) -> ScanResult:
-    """Create a mock result whose locations are anchored to the resolved target."""
-    result = ScanResult(scanner_name="test_scanner")
-    result.bytes_scanned = 128
-    result.add_check(
-        name="Suspicious Payload",
-        passed=False,
-        message="Detected malicious behavior",
-        severity=IssueSeverity.CRITICAL,
-        location=f"{resolved_path}{issue_suffix}",
-    )
-    result.add_check(
-        name="Layout Inspection",
-        passed=True,
-        message="Model structure inspected",
-        location=f"{resolved_path}{check_suffix}",
-    )
-    result.finish(success=True)
-    return result
+def _scan_remote_pickle(source: str, body: bytes, *, max_file_size: int = 0) -> ModelAuditResultModel:
+    with patch("fsspec.filesystem") as filesystem:
+        filesystem.return_value.info.return_value = {"size": len(body)}
+        filesystem.return_value.open.return_value = BytesIO(body)
+        return scan_model_directory_or_file(f"STREAM://{source}", max_file_size=max_file_size)
 
 
-def test_scan_model_directory_or_file_streaming_path() -> None:
-    """Ensure stream:// paths route to streaming analysis."""
-    stream_url = "s3://bucket/model.pkl"
-    scan_result = ScanResult(scanner_name="streaming")
-    scan_result.bytes_scanned = 123
-    scan_result.finish(success=True)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "S3://bucket/model.pkl",
+        "https://bucket.s3.amazonaws.com/model.pkl%3FX-Amz-Signature%3Ddeadbeef%26token%3Dsecret-token",
+    ],
+)
+def test_streamed_pickle_routes_by_suffix_and_reports_original_source(source: str) -> None:
+    result = _scan_remote_pickle(source, b"I1\n.")
 
-    with (
-        patch("modelaudit.core.stream_analyze_file") as mock_stream,
-        patch("modelaudit.scanners.get_scanner_for_file") as mock_scanner,
-    ):
-        dummy_scanner = object()
-        mock_scanner.return_value = dummy_scanner
-        mock_stream.return_value = (scan_result, True)
-
-        result = scan_model_directory_or_file(f"stream://{stream_url}")
-
-        args, kwargs = mock_scanner.call_args
-        assert args[0] == "/model.pkl"
-        assert "config" in kwargs
-        mock_stream.assert_called_once_with(stream_url, dummy_scanner)
-        assert result.files_scanned == 1
-        assert result.bytes_scanned == 123
     assert determine_exit_code(result) == 0
+    assert result.files_scanned == 1
+    assert result.bytes_scanned == 4
+    assert [asset.path for asset in result.assets] == [source]
+    assert result.file_metadata[source]["bytes_analyzed"] == 4
 
 
-def test_scan_model_directory_or_file_streaming_path_enforces_max_file_size() -> None:
-    """The configured file limit must cap the actual remote stream read."""
-    stream_url = "s3://bucket/model.pkl"
-    scan_result = ScanResult(scanner_name="streaming")
-    scan_result.finish(success=True)
+def test_streamed_pickle_read_limit_hides_unread_payload_and_reports_incomplete_coverage() -> None:
+    source = "s3://bucket/model.pkl"
+    result = _scan_remote_pickle(source, b"I1\n.cos\nsystem\n(S'echo demo'\ntR.", max_file_size=4)
 
-    with (
-        patch("modelaudit.core.stream_analyze_file", return_value=(scan_result, False)) as mock_stream,
-        patch("modelaudit.scanners.get_scanner_for_file", return_value=object()) as mock_scanner,
-    ):
-        scan_model_directory_or_file(f"stream://{stream_url}", max_file_size=4096)
-
-    mock_stream.assert_called_once_with(stream_url, mock_scanner.return_value, max_bytes=4096)
-
-
-def test_scan_model_directory_or_file_encoded_signed_query_preserves_routing() -> None:
-    """Encoded signed queries must not hide the model suffix from scanner routing."""
-    stream_url = "https://bucket.s3.amazonaws.com/model.pkl%3FX-Amz-Signature%3Ddeadbeef%26token%3Dsecret-token"
-    scan_result = ScanResult(scanner_name="streaming")
-    scan_result.finish(success=True)
-
-    with (
-        patch("modelaudit.core.stream_analyze_file", return_value=(scan_result, True)) as mock_stream,
-        patch("modelaudit.scanners.get_scanner_for_file", return_value=object()) as mock_scanner,
-    ):
-        result = scan_model_directory_or_file(f"stream://{stream_url}")
-
-    assert mock_scanner.call_args.args[0] == "/model.pkl"
-    mock_stream.assert_called_once_with(stream_url, mock_scanner.return_value)
-    serialized = result.model_dump_json(exclude_none=True)
-    assert "deadbeef" in serialized
-    assert "secret-token" in serialized
-
-
-def test_scan_model_directory_or_file_mixed_case_streaming_path() -> None:
-    """URI scheme casing must not bypass streaming routing."""
-    stream_url = "S3://bucket/model.pkl"
-    scan_result = ScanResult(scanner_name="streaming")
-    scan_result.finish(success=True)
-
-    with (
-        patch("modelaudit.core.stream_analyze_file") as mock_stream,
-        patch("modelaudit.scanners.get_scanner_for_file") as mock_scanner,
-    ):
-        dummy_scanner = object()
-        mock_scanner.return_value = dummy_scanner
-        mock_stream.return_value = (scan_result, True)
-
-        scan_model_directory_or_file(f"STREAM://{stream_url}")
-
-    mock_stream.assert_called_once_with(stream_url, dummy_scanner)
-
-
-def test_scan_model_directory_or_file_incomplete_streaming_path_returns_exit_code_2() -> None:
-    """Incomplete stream:// analysis without findings should be explicit and fail closed."""
-    stream_url = "s3://bucket/model.pkl"
-    scan_result = ScanResult(scanner_name="streaming")
-    scan_result.bytes_scanned = 128
-    scan_result.finish(success=True)
-
-    with (
-        patch("modelaudit.core.stream_analyze_file") as mock_stream,
-        patch("modelaudit.scanners.get_scanner_for_file") as mock_scanner,
-    ):
-        dummy_scanner = object()
-        mock_scanner.return_value = dummy_scanner
-        mock_stream.return_value = (scan_result, False)
-
-        result = scan_model_directory_or_file(f"stream://{stream_url}")
-
-    metadata = result.file_metadata[stream_url].model_dump()
+    assert result.bytes_scanned == 4
+    assert result.files_scanned == 1
+    metadata = result.file_metadata[source]
     assert metadata["scan_outcome"] == "inconclusive"
     assert metadata["analysis_incomplete"] is True
     assert "streaming_analysis_incomplete" in metadata["scan_outcome_reasons"]
-    assert "failed closed" in metadata["scan_outcome_message"]
-    assert any(
-        issue.message == "Streaming analysis incomplete - full scanner coverage was not available"
-        for issue in result.issues
-    )
+    assert [(issue.location, issue.severity) for issue in result.issues] == [(source, IssueSeverity.INFO)]
     assert result.has_errors is False
-    assert result.files_scanned == 1
     assert result.success is False
     assert determine_exit_code(result) == 2
 
 
-def test_scan_model_directory_or_file_partial_streaming_security_finding_returns_exit_code_1() -> None:
-    """Security findings should outrank partial stream:// analysis metadata."""
-    stream_url = "s3://bucket/model.pkl"
-    scan_result = ScanResult(scanner_name="streaming")
-    scan_result.bytes_scanned = 128
-    scan_result.add_issue(
-        "Dangerous payload found in streamed prefix",
-        severity=IssueSeverity.CRITICAL,
-        location=stream_url,
+def test_malicious_streamed_prefix_outranks_incomplete_coverage() -> None:
+    url = "https://bucket.s3.amazonaws.com/model.pkl"
+    source = f"{url}?X-Amz-Signature=deadbeef&token=secret-token"
+    prefix = b"cos\nsystem\n(S'echo demo'\ntR."
+
+    result = _scan_remote_pickle(source, prefix + b"I1\n.", max_file_size=len(prefix))
+
+    assert result.bytes_scanned == len(prefix)
+    assert any(
+        issue.severity == IssueSeverity.CRITICAL
+        and issue.location
+        and issue.location.startswith(source)
+        and "os.system" in issue.message
+        for issue in result.issues
     )
-    scan_result.finish(success=True)
-
-    with (
-        patch("modelaudit.core.stream_analyze_file") as mock_stream,
-        patch("modelaudit.scanners.get_scanner_for_file") as mock_scanner,
-    ):
-        dummy_scanner = object()
-        mock_scanner.return_value = dummy_scanner
-        mock_stream.return_value = (scan_result, False)
-
-        result = scan_model_directory_or_file(f"stream://{stream_url}")
-
-    metadata = result.file_metadata[stream_url].model_dump()
+    metadata = result.file_metadata[source]
+    assert metadata["source_identity"] == {"producer": "stream", "path": url}
     assert metadata["scan_outcome"] == "inconclusive"
     assert result.success is False
     assert determine_exit_code(result) == 1
 
 
-def test_streaming_signed_url_is_preserved_from_results_and_sarif() -> None:
-    """Streaming preserves raw source evidence and structured result serialization."""
-    stream_url = (
-        "https://bucket.s3.amazonaws.com/model.pkl?"
-        "X-Amz-Credential=AKIASECRET&X-Amz-Signature=deadbeef&token=secret-token"
+def test_streamed_evidence_preserves_nested_credentials_in_json_and_sarif() -> None:
+    source = "https://bucket.s3.amazonaws.com/model.pkl?X-Amz-Signature=deadbeef&token=secret-token"
+    related = (
+        "https://collector.example/related?AWSAccessKeyId=AKIARELATED&Signature=legacy#access_token=fragment-secret"
     )
-    safe_url = stream_url
-    related_url = (
-        "https://collector.example/upload?"
-        "visible=yes&token=secondary-secret&password=password-secret&opaque=unknown-secret"
-    )
+    credentials = {"Authorization": "Bearer nested-secret", "access%252525255Ftoken": "encoded-key"}
 
-    class CustomPath(os.PathLike[str]):
+    class WeightsPath(os.PathLike[str]):
         def __fspath__(self) -> str:
             return "model.weights"
 
-    parsed_credentials = {
-        "Authorization": "Bearer nested-auth-secret",
-        "client_secret": "nested-client-secret",
-        "access%252525255Ftoken": "deeply-encoded-token-secret",
-        "tokenizer": "sentencepiece",
+    details = {
+        "source_bytes": source.encode(),
+        "binary": b"\xff",
+        "urls": {source, related},
+        "weights": WeightsPath(),
+        "license_info": [LicenseInfoModel(url=related)],
+        "parsed_query": credentials,
+        "nested": Issue(message=related, details={source: related.encode()}),
     }
-    fragment_url = "https://collector.example/callback#access_token=fragment-secret"
-    legacy_signed_url = (
-        "https://bucket.s3.amazonaws.com/related.pkl?"
-        "AWSAccessKeyId=AKIARELATED&Expires=123456&Signature=related-signature"
-    )
-    scan_result = ScanResult(scanner_name="streaming")
-    scan_result.bytes_scanned = 128
-    scan_result.metadata.update(
-        {
-            "source_url": stream_url,
-            "related_url": related_url,
-            "fragment_url": fragment_url,
-            "path_url": Path(related_url),
-            "custom_path": CustomPath(),
-            "license_info": [LicenseInfoModel(url=related_url)],
-            "source_set": {stream_url, related_url},
-            "source_bytes": stream_url.encode(),
-            "legacy_signed_url": legacy_signed_url,
-            "parsed_query": parsed_credentials,
-            "nested_model": Issue(message=stream_url, details={"source_bytes": stream_url.encode()}),
-        }
-    )
-    scan_result.add_issue(
-        f"Dangerous payload from {stream_url}",
-        severity=IssueSeverity.CRITICAL,
-        location=f"{stream_url}:payload",
-        details={
-            "source": stream_url,
-            "nested": [stream_url],
-            stream_url: {"source": stream_url},
-            "related_url": related_url,
-            "fragment_url": fragment_url,
-            "path_url": Path(related_url),
-            "custom_path": CustomPath(),
-            "license_info": [LicenseInfoModel(url=related_url)],
-            "source_set": {stream_url, related_url},
-            "source_bytes": stream_url.encode(),
-            "legacy_signed_url": legacy_signed_url,
-            "parsed_query": parsed_credentials,
-            "nested_model": Issue(message=stream_url, details={"source_bytes": stream_url.encode()}),
-        },
-    )
-    scan_result.add_check(
-        name=f"Streaming Payload {stream_url}",
+    scan = ScanResult(scanner_name="streaming")
+    scan.metadata.update(details)
+    scan.add_check(
+        name="Payload Check",
         passed=False,
-        message=f"Checked {stream_url}",
         severity=IssueSeverity.CRITICAL,
-        location=f"{stream_url} (header)",
-        details={
-            "source": stream_url,
-            stream_url: {"source": stream_url},
-            "parsed_query": parsed_credentials,
-        },
-        why=f"Matched {stream_url}",
+        location=f"{source}:payload",
+        message=f"Payload at {source}",
+        details=details,
     )
-    cast(Any, scan_result.issues[0]).source_index = {stream_url: stream_url}
-    cast(Any, scan_result.checks[0]).source_index = {stream_url: stream_url}
-    cast(Any, scan_result.issues[0]).parsed_query = parsed_credentials
-    cast(Any, scan_result.checks[0]).parsed_query = parsed_credentials
-    scan_result.finish(success=True)
+    scan.add_check(name="Header", passed=True, message="Read header", location=source)
+    for finding in (scan.issues[0], scan.checks[0]):
+        cast(Any, finding).source_index = {source: related}
+    scan.finish(success=True)
 
-    with (
-        patch("modelaudit.core.stream_analyze_file") as mock_stream,
-        patch("modelaudit.scanners.get_scanner_for_file") as mock_scanner,
-    ):
-        dummy_scanner = object()
-        mock_scanner.return_value = dummy_scanner
-        mock_stream.return_value = (scan_result, True)
+    with patch("modelaudit.core.stream_analyze_file", return_value=(scan, True)):
+        result = scan_model_directory_or_file(f"stream://{source}")
 
-        result = scan_model_directory_or_file(f"stream://{stream_url}")
-
-    mock_stream.assert_called_once_with(stream_url, dummy_scanner)
-    json_text = result.model_dump_json(exclude_none=True)
-    sarif_text = format_sarif_output(result, [f"stream://{stream_url}"])
-
-    for leaked in (
-        "AKIASECRET",
-        "deadbeef",
-        "secret-token",
-        "secondary-secret",
-        "password-secret",
-        "unknown-secret",
-        "fragment-secret",
-        "AKIARELATED",
-        "related-signature",
-        "X-Amz-Signature",
-        "nested-auth-secret",
-        "nested-client-secret",
-        "deeply-encoded-token-secret",
-    ):
-        assert leaked in json_text
-        assert leaked in sarif_text
-    assert "sentencepiece" in json_text
-    assert "sentencepiece" in sarif_text
-    assert stream_url in json_text
-    assert stream_url in sarif_text
-    assert safe_url in json_text
-    assert safe_url in sarif_text
-    assert "visible=yes" in json_text
-    assert "visible=yes" in sarif_text
-    assert "token=secondary-secret" in sarif_text
-    assert "opaque=unknown-secret" in json_text
-    assert "opaque=unknown-secret" in sarif_text
-    assert "https://collector.example/upload<redacted>" not in sarif_text
-    assert safe_url in result.file_metadata
-    assert all(asset.path == stream_url for asset in result.assets)
-    payload = result.model_dump(mode="json", exclude_none=True)
-    for record in (payload["issues"][0], payload["checks"][0]):
-        assert record["source_index"] == {stream_url: stream_url}
-        assert record["parsed_query"] == parsed_credentials
-        assert record["details"]["source"] == stream_url
-    for details in (payload["issues"][0]["details"], payload["file_metadata"][stream_url]):
-        assert details["source_bytes"] == stream_url
-        assert isinstance(details["source_set"], list)
-        assert sorted(details["source_set"], key=repr) == sorted([stream_url, related_url], key=repr)
-        assert details["path_url"] == str(Path(related_url))
-        assert details["custom_path"] == "model.weights"
-        assert details["nested_model"]["message"] == stream_url
-        assert details["license_info"][0]["url"] == related_url
+    payload = json.loads(result.model_dump_json())
+    issue, check = payload["issues"][0], payload["checks"][0]
+    assert payload["checks"][1]["location"] == source
+    for finding_json in (issue, check):
+        assert finding_json["location"] == f"{source}:payload"
+        assert finding_json["source_index"] == {source: related}
+    sarif = json.loads(format_sarif_output(result, [f"stream://{source}"]))
+    sarif_issue = sarif["runs"][0]["results"][0]
+    assert sarif_issue["message"]["text"] == f"Payload at {source}"
+    for record in (payload["file_metadata"][source], issue["details"], check["details"], sarif_issue["properties"]):
+        assert record["source_bytes"] == source
+        assert record["binary"] == "<binary data>"
+        assert set(record["urls"]) == {source, related}
+        assert record["weights"] == "model.weights"
+        assert record["license_info"][0]["url"] == related
+        assert record["parsed_query"] == credentials
+        assert record["nested"]["message"] == related
+        assert record["nested"]["details"] == {source: related}
 
 
-def test_streaming_invalid_utf8_metadata_is_replaced_before_reporting() -> None:
-    """Opaque binary metadata must not break JSON output."""
-    stream_url = "https://bucket.s3.amazonaws.com/model.pkl?token=secret-token"
-    scan_result = ScanResult(scanner_name="streaming")
-    scan_result.metadata["opaque_blob"] = b"\xff" + stream_url.encode()
-    scan_result.finish(success=True)
+@pytest.mark.parametrize(
+    ("source", "reason"),
+    [
+        ("https://user:password@example.com:notaport/model.pkl?token=secret-token", "Unsupported cloud storage URL:"),
+        ("bucket/model.pkl?session=secret-token", "Unsupported cloud storage URL:"),
+        ("https://bucket.s3.amazonaws.com/file.unknown?X-Amz-Signature=deadbeef", "No scanner available for"),
+    ],
+)
+def test_invalid_stream_retains_source_in_error_and_asset_without_fetching(source: str, reason: str) -> None:
+    with patch("fsspec.filesystem") as filesystem:
+        result = scan_model_directory_or_file(f"stream://{source}")
 
-    with (
-        patch("modelaudit.core.stream_analyze_file", return_value=(scan_result, True)),
-        patch("modelaudit.scanners.get_scanner_for_file", return_value=object()),
-    ):
-        result = scan_model_directory_or_file(f"stream://{stream_url}")
-
-    json_text = result.model_dump_json(exclude_none=True)
-    assert "<binary data>" in json_text
-    assert "secret-token" in json_text
-
-
-def test_streaming_malformed_port_error_is_preserved() -> None:
-    """Malformed stream URLs should produce a safe operational result, not escape error handling."""
-    _assert_stream_port_error(
-        ("https://user:password@example.com:notaport/model.pkl?token=secret-token"),
-        ("stream://"),
-        ("password"),
-        ("secret-token"),
-    )
-
-
-def test_streaming_signed_url_no_scanner_error_is_preserved() -> None:
-    """Scanner-routing failures preserve their source and operational status."""
-    stream_url = "https://bucket.s3.amazonaws.com/model.pkl?X-Amz-Signature=deadbeef&token=secret-token"
-
-    with patch("modelaudit.scanners.get_scanner_for_file", return_value=None) as mock_scanner:
-        result = scan_model_directory_or_file(f"stream://{stream_url}")
-
-    mock_scanner.assert_called_once()
-    json_text = result.model_dump_json(exclude_none=True)
-    assert "deadbeef" in json_text
-    assert "secret-token" in json_text
-    assert "X-Amz-Signature" in json_text
-    assert "stream://https://bucket.s3.amazonaws.com/model.pkl" in json_text
-    assert [asset.path for asset in result.assets] == [f"stream://{stream_url}"]
+    filesystem.assert_not_called()
+    assert [issue.message for issue in result.issues] == [f"Error during scan: {reason} {source}"]
+    assert [asset.path for asset in result.assets] == [f"stream://{source}"]
     assert determine_exit_code(result) == 2
 
 
-def test_streaming_signed_url_analysis_none_error_is_preserved() -> None:
-    """stream:// analysis failures must not persist signed URL material."""
-    stream_url = "https://bucket.s3.amazonaws.com/model.pkl?X-Amz-Signature=deadbeef&token=secret-token"
+def test_stream_fetch_failure_preserves_signed_url_in_log_and_report(caplog: pytest.LogCaptureFixture) -> None:
+    source = "https://bucket.s3.amazonaws.com/model.pkl?X-Amz-Signature=deadbeef&token=secret-token"
+    with patch("fsspec.filesystem") as filesystem, caplog.at_level(logging.ERROR, logger="modelaudit.core"):
+        filesystem.return_value.info.side_effect = OSError("fetch failed")
+        result = scan_model_directory_or_file(f"stream://{source}")
 
-    with (
-        patch("modelaudit.core.stream_analyze_file", return_value=(None, False)),
-        patch("modelaudit.scanners.get_scanner_for_file", return_value=object()),
-    ):
-        result = scan_model_directory_or_file(f"stream://{stream_url}")
-
-    json_text = result.model_dump_json(exclude_none=True)
-    assert "deadbeef" in json_text
-    assert "secret-token" in json_text
-    assert "X-Amz-Signature" in json_text
-    assert "stream://https://bucket.s3.amazonaws.com/model.pkl" in json_text
-    assert [asset.path for asset in result.assets] == [f"stream://{stream_url}"]
+    filesystem.return_value.info.assert_called_once_with(source)
+    assert source in caplog.text
+    assert [issue.message for issue in result.issues] == [f"Error during scan: Streaming analysis failed for {source}"]
+    assert [asset.path for asset in result.assets] == [f"stream://{source}"]
     assert determine_exit_code(result) == 2
 
 
-def test_streaming_signed_url_routing_exception_log_is_preserved(caplog: pytest.LogCaptureFixture) -> None:
-    """Routing exceptions preserve their source in the error log."""
-    stream_url = "https://bucket.s3.amazonaws.com/model.pkl?X-Amz-Signature=deadbeef&token=secret-token"
-
-    with (
-        caplog.at_level(logging.ERROR, logger="modelaudit.core"),
-        patch(
-            "modelaudit.scanners.get_scanner_for_file",
-            side_effect=RuntimeError(f"route failed for {stream_url}"),
-        ),
-    ):
-        result = scan_model_directory_or_file(f"stream://{stream_url}")
-
-    assert determine_exit_code(result) == 2
-    assert "https://bucket.s3.amazonaws.com/model.pkl" in caplog.text
-    assert "deadbeef" in caplog.text
-    assert "secret-token" in caplog.text
-    assert "X-Amz-Signature" in caplog.text
-
-
-@pytest.mark.parametrize("control", ["\x1b", "\x07", "\r", "\n", "\t", "\r\n"])
-def test_streaming_failure_filters_terminal_controls_but_preserves_saved_evidence(
+def test_stream_failure_escapes_terminal_controls_in_log_and_preserves_raw_report(
     caplog: pytest.LogCaptureFixture,
-    control: str,
 ) -> None:
-    source = f"s3://synthetic-bucket/model.pkl?token=synthetic-secret{control}FORGED"
-    with (
-        caplog.at_level(logging.ERROR, logger="modelaudit.core"),
-        patch("fsspec.filesystem", side_effect=AssertionError("unsupported source must not access network")) as fs,
-    ):
-        result = scan_model_directory_or_file("stream://" + source, cache_scan_results=False)
-    fs.assert_not_called()
+    source = "s3://bucket/model.pkl?token=secret\x1b[31m\x07\r\n\tFORGED"
+    with patch("fsspec.filesystem") as filesystem, caplog.at_level(logging.ERROR, logger="modelaudit.core"):
+        result = scan_model_directory_or_file(f"stream://{source}")
+
+    filesystem.assert_not_called()
     assert determine_exit_code(result) == 2
     message = next(record.message for record in caplog.records if record.name == "modelaudit.core")
-    assert message.startswith("Error during scan: ")
-    assert len(message.splitlines()) == 1
-    assert control + "FORGED" not in message
-    assert "synthetic-secret" in message
+    assert message.endswith(r"token=secret[31m\r\n\tFORGED")
     saved = json.loads(result.model_dump_json())
-    assert any(source in issue["message"] for issue in saved["issues"])
+    assert source in saved["issues"][0]["message"]
 
 
-def test_streaming_signed_url_with_invalid_port_fails_closed() -> None:
-    """Malformed URL authorities fail closed with their source in the report."""
-    _assert_stream_port_error(
-        ("https://example.com:not-a-port/model.pkl?token=secret-token"),
-        ("secret-token"),
-        ("token="),
-        ("Unsupported cloud storage URL"),
-    )
+# SHA-256 of the sorted hex digests of protocol-0 pickles for 1 and 42.
+_PICKLE_PAIR_HASH = "95abaa19627b4cf89fe070bd61aef51cc00c9e48f3ab330923fcbee42bb1e579"
 
 
-def test_streaming_signed_url_without_inner_scheme_fails_closed() -> None:
-    """Malformed stream identifiers must report their operational failure in error assets."""
-    _assert_stream_port_error("bucket/model.pkl?session=secret-token", "secret-token", "session=", "stream://")
+def test_stream_reports_both_pickles_and_hashes_before_deleting_each(tmp_path: Path) -> None:
+    left = tmp_path / "left.pkl"
+    right = tmp_path / "right.pkl"
+    progress: list[str] = []
 
+    def files() -> Iterator[tuple[Path, bool]]:
+        left.write_bytes(b"I1\n.")
+        yield left, False
+        assert not left.exists()
+        right.write_bytes(b"I42\n.")
+        yield right, True
 
-def test_scan_model_streaming_basic(temp_test_files: list[Path]) -> None:
-    """Test basic streaming scan functionality."""
+    result = scan_model_streaming(files(), progress_callback=lambda message, _: progress.append(message))
 
-    with patch("modelaudit.core.scan_file") as mock_scan:
-        # Mock scan_file to return scan results
-        mock_scan.side_effect = [create_mock_scan_result(bytes_scanned=100) for _ in temp_test_files]
-
-        # Run streaming scan (don't delete for this test)
-        result = scan_model_streaming(
-            file_generator=_file_generator(temp_test_files),
-            timeout=30,
-            delete_after_scan=False,
-        )
-
-        # Verify results
-        assert result.bytes_scanned == 300  # 3 files * 100 bytes
-        assert result.files_scanned == 3
-        assert result.has_errors is False
-        assert result.content_hash is not None
-        assert len(result.content_hash) == 64  # SHA256 hex string
-
-
-@patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-@patch("modelaudit.utils.sources.huggingface._get_model_extensions", return_value={".onnx"})
-@patch(
-    "modelaudit.utils.sources.huggingface._list_repo_files_with_timeout",
-    return_value=(["onnx/model.onnx", "onnx/model.onnx_data"], "a" * 40, None),
-)
-@patch("huggingface_hub.hf_hub_download")
-def test_scan_model_streaming_hf_onnx_external_data_sidecar_matches_local_directory(
-    mock_hf_hub_download: Any,
-    _mock_list_repo_files: Any,
-    _mock_get_extensions: Any,
-    _mock_detect_content: Any,
-    tmp_path: Path,
-) -> None:
-    """HF streaming should preserve declared ONNX sidecars for the parent scan."""
-    payload = create_external_onnx_payload(tmp_path)
-    sidecar_bytes = struct.pack("f", 1.0)
-
-    mock_hf_hub_download.side_effect = partial(download_onnx_fixture, payload, sidecar_bytes)
-    generator = download_model_streaming(
-        "https://huggingface.co/test/model",
-        cache_dir=tmp_path / "cache",
-        scannable_extensions={".onnx"},
-        scannable_scanner_ids={"onnx"},
-    )
-
-    result = scan_model_streaming(
-        generator,
-        timeout=30,
-        delete_after_scan=True,
-        cache_enabled=False,
-        scanners=["onnx"],
-        skip_file_types=False,
-    )
-
-    failed_external = [
-        check
-        for check in result.checks
-        if check.name == "External Data Reference Check" and check.status.value == "failed"
+    assert not right.exists()
+    assert result.files_scanned == 2
+    assert result.bytes_scanned == 9
+    assert [(a.path, a.type, a.size, a.is_streamed) for a in result.assets] == [
+        (str(left), "pickle", 4, True),
+        (str(right), "pickle", 5, True),
     ]
-    passed_external = [
-        check
-        for check in result.checks
-        if check.name == "External Data Reference Check" and check.status.value == "passed"
-    ]
-    assert failed_external == []
-    assert passed_external
-    assert_only_onnx_external_schema_validation_skipped(result)
-    assert [call.kwargs["filename"] for call in mock_hf_hub_download.call_args_list] == [
-        "onnx/model.onnx",
-        "onnx/model.onnx_data",
-    ]
+    assert result.content_hash == _PICKLE_PAIR_HASH
+    for path in (left, right):
+        assert f"Hashing {path.name}" in progress
+        assert f"Scanning {path.name}" in progress
+    assert determine_exit_code(result) == 0
 
 
-@patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-@patch("modelaudit.utils.sources.huggingface._get_model_extensions", return_value={".onnx"})
-@patch(
-    "modelaudit.utils.sources.huggingface._list_repo_files_with_timeout",
-    return_value=(["onnx/model-a.onnx", "onnx/model-b.onnx", "onnx/shared.onnx_data"], "a" * 40, None),
-)
-@patch("modelaudit.utils.sources.huggingface._get_huggingface_path_sizes")
-@patch("huggingface_hub.hf_hub_download")
-def test_scan_model_streaming_hf_shared_onnx_external_data_counts_bytes_once(
-    mock_hf_hub_download: Any,
-    mock_get_path_sizes: Any,
-    _mock_list_repo_files: Any,
-    _mock_get_extensions: Any,
-    _mock_detect_content: Any,
-    tmp_path: Path,
-) -> None:
-    """A shared context-only ONNX sidecar should count once toward streaming totals."""
-    model_a_payload = create_external_onnx_payload(tmp_path, external_path="shared.onnx_data")
-    model_b_payload = create_external_onnx_payload(tmp_path, external_path="shared.onnx_data")
-    sidecar_payload = struct.pack("f", 1.0)
-    remote_payloads = {
-        "onnx/model-a.onnx": model_a_payload,
-        "onnx/model-b.onnx": model_b_payload,
-        "onnx/shared.onnx_data": sidecar_payload,
-    }
-    remote_sizes = {filename: len(payload) for filename, payload in remote_payloads.items()}
-    unique_bytes = sum(remote_sizes.values())
-    expected_hash = compute_aggregate_hash(
-        [
-            hashlib.sha256(model_a_payload).hexdigest(),
-            hashlib.sha256(sidecar_payload).hexdigest(),
-            hashlib.sha256(model_b_payload).hexdigest(),
-        ]
-    )
+def _stream_hf_onnx_repository(
+    cache: Path,
+    files: dict[str, bytes],
+) -> tuple[ModelAuditResultModel, list[str]]:
+    sizes = {name: len(data) for name, data in files.items()}
+    budget = sum(sizes.values())
+    revision = "a" * 40
+    downloaded: list[str] = []
 
-    def get_path_sizes(
-        _repo_id: str,
-        filenames: list[str],
-        **_kwargs: object,
-    ) -> tuple[dict[str, int | None], str]:
-        return {filename: remote_sizes[filename] for filename in filenames}, "a" * 40
-
-    def download_side_effect(*, filename: str, local_dir: str | None = None, **_kwargs: object) -> str:
-        assert local_dir is not None
+    def download(*, filename: str, local_dir: str, **kwargs: object) -> str:
+        assert kwargs["revision"] == revision
+        downloaded.append(filename)
         path = Path(local_dir) / filename
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(remote_payloads[filename])
+        path.write_bytes(files[filename])
         return str(path)
 
-    mock_get_path_sizes.side_effect = get_path_sizes
-    mock_hf_hub_download.side_effect = download_side_effect
-    generator = download_model_streaming(
-        "https://huggingface.co/test/model",
-        cache_dir=tmp_path / "cache",
-        max_size=unique_bytes,
-        scannable_extensions={".onnx"},
-        scannable_scanner_ids={"onnx"},
-    )
-
-    result = scan_model_streaming(
-        generator,
-        timeout=30,
-        delete_after_scan=True,
-        cache_enabled=False,
-        max_total_size=unique_bytes,
-        scanners=["onnx"],
-        skip_file_types=False,
-    )
-
-    assert result.bytes_scanned == unique_bytes
-    assert result.content_hash == expected_hash
-    assert not any("Total scan size limit exceeded" in issue.message for issue in result.issues)
-    assert [call.kwargs["filename"] for call in mock_hf_hub_download.call_args_list] == [
-        "onnx/model-a.onnx",
-        "onnx/shared.onnx_data",
-        "onnx/model-b.onnx",
-    ]
-
-
-@patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-@patch("modelaudit.utils.sources.huggingface._get_model_extensions", return_value={".onnx"})
-@patch(
-    "modelaudit.utils.sources.huggingface._list_repo_files_with_timeout",
-    return_value=(["onnx/model.onnx"], "a" * 40, None),
-)
-@patch("huggingface_hub.hf_hub_download")
-def test_scan_model_streaming_hf_onnx_missing_external_data_still_warns(
-    mock_hf_hub_download: Any,
-    _mock_list_repo_files: Any,
-    _mock_get_extensions: Any,
-    _mock_detect_content: Any,
-    tmp_path: Path,
-) -> None:
-    """Missing declared sidecars should remain visible instead of being suppressed."""
-    payload = create_external_onnx_payload(tmp_path)
-
-    mock_hf_hub_download.side_effect = partial(download_onnx_only_fixture, payload)
-    generator = download_model_streaming(
-        "https://huggingface.co/test/model",
-        cache_dir=tmp_path / "cache",
-        scannable_extensions={".onnx"},
-        scannable_scanner_ids={"onnx"},
-    )
-
-    result = scan_model_streaming(
-        generator,
-        timeout=30,
-        delete_after_scan=True,
-        cache_enabled=False,
-        scanners=["onnx"],
-        skip_file_types=False,
-    )
-
-    missing_external = [
-        check
-        for check in result.checks
-        if check.name == "External Data Reference Check" and check.status.value == "failed"
-    ]
-    assert len(missing_external) == 1
-    assert missing_external[0].details["file"] == "model.onnx_data"
-    assert determine_exit_code(result) == 1
-    assert [call.kwargs["filename"] for call in mock_hf_hub_download.call_args_list] == ["onnx/model.onnx"]
-
-
-@patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-@patch("modelaudit.utils.sources.huggingface._get_model_extensions", return_value={".onnx"})
-@patch(
-    "modelaudit.utils.sources.huggingface._list_repo_files_with_timeout",
-    return_value=(["onnx/model.onnx", "secret.bin"], "a" * 40, None),
-)
-@patch("huggingface_hub.hf_hub_download")
-def test_scan_model_streaming_hf_onnx_escaping_external_data_remains_cve(
-    mock_hf_hub_download: Any,
-    _mock_list_repo_files: Any,
-    _mock_get_extensions: Any,
-    _mock_detect_content: Any,
-    tmp_path: Path,
-) -> None:
-    """Escaping sidecars must not be downloaded and made to look safe."""
-    payload = create_external_onnx_payload(tmp_path, external_path="../secret.bin")
-
-    mock_hf_hub_download.side_effect = partial(download_onnx_only_fixture, payload)
-    generator = download_model_streaming(
-        "https://huggingface.co/test/model",
-        cache_dir=tmp_path / "cache",
-        scannable_extensions={".onnx"},
-        scannable_scanner_ids={"onnx"},
-    )
-
-    result = scan_model_streaming(
-        generator,
-        timeout=30,
-        delete_after_scan=True,
-        cache_enabled=False,
-        scanners=["onnx"],
-        skip_file_types=False,
-    )
-
-    assert any("CVE-2022-25882" in check.name for check in result.checks)
-    assert all(
-        not (
-            check.name == "External Data Reference Check"
-            and check.status.value == "failed"
-            and check.details.get("file") == "../secret.bin"
+    with (
+        patch(
+            "modelaudit.utils.sources.huggingface._list_repo_files_with_timeout",
+            return_value=(list(files), revision, None),
+        ),
+        patch("modelaudit.utils.sources.huggingface._get_huggingface_path_sizes", return_value=(sizes, revision)),
+        patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None),
+        patch("huggingface_hub.hf_hub_download", side_effect=download),
+    ):
+        artifacts = download_model_streaming(
+            "https://huggingface.co/test/model",
+            cache_dir=cache,
+            max_size=budget,
+            scannable_extensions={".onnx"},
+            scannable_scanner_ids={"onnx"},
         )
-        for check in result.checks
-    )
+        result = scan_model_streaming(artifacts, max_total_size=budget, scanners=["onnx"], cache_enabled=False)
+    return result, downloaded
+
+
+def test_hf_onnx_models_share_one_sidecar_at_exact_byte_limit(tmp_path: Path) -> None:
+    files = {
+        "onnx/model-a.onnx": build_external_onnx_payload(tmp_path, "shared.onnx_data", "a"),
+        "onnx/model-b.onnx": build_external_onnx_payload(tmp_path, "shared.onnx_data", "b"),
+        "onnx/shared.onnx_data": struct.pack("<f", 1.0),
+    }
+
+    result, downloaded = _stream_hf_onnx_repository(tmp_path / "cache", files)
+
+    assert sorted(downloaded) == sorted(files)
+    assert result.files_scanned == 2
+    assert result.bytes_scanned == sum(len(data) for data in files.values())
+    assert result.content_hash == compute_aggregate_hash([hashlib.sha256(data).hexdigest() for data in files.values()])
+    assert _external_references(result) == [(CheckStatus.PASSED, "shared.onnx_data")] * 2
+    assert_only_onnx_external_schema_validation_skipped(result, count=2)
+
+
+def test_hf_onnx_reports_missing_external_file(tmp_path: Path) -> None:
+    model = create_external_onnx_payload(tmp_path)
+
+    result, downloaded = _stream_hf_onnx_repository(tmp_path / "cache", {"onnx/model.onnx": model})
+
+    assert downloaded == ["onnx/model.onnx"]
+    assert _external_references(result) == [(CheckStatus.FAILED, "model.onnx_data")]
     assert determine_exit_code(result) == 1
-    assert [call.kwargs["filename"] for call in mock_hf_hub_download.call_args_list] == ["onnx/model.onnx"]
 
 
-def test_scan_model_directory_hf_cache_onnx_external_data_uses_snapshot_alias(
+def test_hf_onnx_reports_traversal_without_fetching_escaping_reference(tmp_path: Path) -> None:
+    files = {
+        "onnx/model.onnx": create_external_onnx_payload(tmp_path, external_path="../secret.bin"),
+        "secret.bin": struct.pack("<f", 1.0),
+    }
+
+    result, downloaded = _stream_hf_onnx_repository(tmp_path / "cache", files)
+
+    assert downloaded == ["onnx/model.onnx"]
+    assert any("CVE-2022-25882" in c.name and c.status == CheckStatus.FAILED for c in result.checks)
+    assert not _external_references(result)
+    assert determine_exit_code(result) == 1
+
+
+@pytest.mark.parametrize("model_name", ["model.onnx", "renamed"])
+def test_directory_onnx_uses_snapshot_companion_through_symlinked_hf_cache_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     requires_symlinks: None,
+    model_name: str,
 ) -> None:
-    """Local scans over HF cache snapshots should resolve ONNX sidecars beside the snapshot alias."""
-    cache_hub = tmp_path / "hf-hub"
-    monkeypatch.setenv("HF_HUB_CACHE", str(cache_hub))
-    cache_root = cache_hub / "models--test--model"
-    snapshot_dir, _, _ = _write_onnx_cache_snapshot(tmp_path, cache_root)
+    cache = tmp_path / "real-hub"
+    cache.mkdir()
+    link = tmp_path / "linked-hub"
+    link.symlink_to(cache, target_is_directory=True)
+    monkeypatch.setenv("HF_HUB_CACHE", str(link))
+    snapshot, _, _ = _write_onnx_cache_snapshot(tmp_path, link / "models--test--model", model_name=model_name)
 
-    result = scan_model_directory_or_file(
-        str(snapshot_dir),
-        cache_enabled=False,
-        scanners=["onnx"],
-        skip_file_types=False,
-    )
+    result = scan_model_directory_or_file(str(snapshot), cache_enabled=False, scanners=["onnx"], skip_file_types=False)
 
-    failed_external = [
-        check
-        for check in result.checks
-        if check.name == "External Data Reference Check" and check.status.value == "failed"
-    ]
-    passed_external = [
-        check
-        for check in result.checks
-        if check.name == "External Data Reference Check"
-        and check.status.value == "passed"
-        and check.details.get("file") == "model.onnx_data"
-    ]
-    assert failed_external == []
-    assert len(passed_external) == 1
+    assert _external_references(result) == [(CheckStatus.PASSED, "model.onnx_data")]
     assert_only_onnx_external_schema_validation_skipped(result)
 
 
-def test_scan_model_directory_hf_cache_onnx_external_data_accepts_symlinked_cache_root(
+@pytest.mark.parametrize("streaming", [False, True])
+def test_onnx_rejects_nested_hf_cache_lookalike(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     requires_symlinks: None,
+    streaming: bool,
 ) -> None:
-    """Configured HF cache roots reached through symlinks should still trust snapshot aliases."""
-    _assert_symlinked_hf_onnx_cache_root(tmp_path, monkeypatch, requires_symlinks, ("model.onnx"))
+    cache = tmp_path / "hub"
+    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
+    snapshot, _, _ = _write_onnx_cache_snapshot(tmp_path, cache / "scratch" / "models--test--model")
+    if streaming:
+        result = scan_model_streaming(
+            iterate_files_streaming(snapshot),
+            delete_after_scan=False,
+            scan_root=str(snapshot),
+            scanners=["onnx"],
+            cache_enabled=False,
+        )
+    else:
+        result = scan_model_directory_or_file(
+            str(snapshot), cache_enabled=False, scanners=["onnx"], skip_file_types=False
+        )
 
-
-def test_scan_model_directory_hf_cache_content_routed_onnx_external_data_accepts_symlinked_cache_root(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    requires_symlinks: None,
-) -> None:
-    """Extensionless ONNX aliases under symlinked HF cache roots should keep snapshot sidecar context."""
-    _assert_symlinked_hf_onnx_cache_root(tmp_path, monkeypatch, requires_symlinks, ("renamed"))
-
-
-def test_scan_model_directory_hf_cache_onnx_external_data_rejects_nested_cache_lookalike(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    requires_symlinks: None,
-) -> None:
-    """Nested models--* directories under a configured hub root must not become trusted cache roots."""
-    cache_hub = tmp_path / "hf-hub"
-    monkeypatch.setenv("HF_HUB_CACHE", str(cache_hub))
-    fake_cache_root = cache_hub / "scratch" / "models--test--model"
-    snapshot_dir, _, _ = _write_onnx_cache_snapshot(tmp_path, fake_cache_root)
-
-    result = scan_model_directory_or_file(
-        str(snapshot_dir),
-        cache_enabled=False,
-        scanners=["onnx"],
-        skip_file_types=False,
-    )
-
-    traversal_issues = [issue for issue in result.issues if "path traversal" in issue.message.lower()]
-    passed_external = [
-        check
-        for check in result.checks
-        if check.name == "External Data Reference Check"
-        and check.status.value == "passed"
-        and check.details.get("file") == "model.onnx_data"
-    ]
-
-    assert traversal_issues
-    assert passed_external == []
+    assert any("path traversal" in i.message.lower() and i.severity == IssueSeverity.CRITICAL for i in result.issues)
+    assert not _external_references(result)
     assert determine_exit_code(result) == 1
 
 
@@ -994,103 +534,78 @@ def test_scan_model_directory_hf_cache_onnx_external_data_keeps_snapshot_alias_i
     assert determine_exit_code(result) == 1
 
 
+@pytest.fixture
+def staged_shards() -> Iterator[list[Path]]:
+    header = b'{"__metadata__":{"format":"pt"}}'
+    shards = []
+    with ExitStack() as stack:
+        for index in range(1, 4):
+            staging = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="modelaudit_stream_")))
+            snapshot = staging / "huggingface" / "models--org--repo" / "snapshots" / "revision"
+            snapshot.mkdir(parents=True)
+            path = snapshot / f"model-{index:05d}-of-00003.safetensors"
+            path.write_bytes(struct.pack("<Q", len(header)) + header)
+            shards.append(path)
+        yield shards
+
+
+def _assert_family_reconciled(result: ModelAuditResultModel, shards: list[Path]) -> None:
+    assert result.files_scanned == len(shards)
+    assert set(result.file_metadata) == {str(path) for path in shards}
+    for metadata in result.file_metadata.values():
+        assert "missing_model_shards" not in metadata.get("scan_outcome_reasons", [])
+        assert not metadata.get("scan_outcome_message")
+    for records in (result.issues, result.checks):
+        assert not any(record.details.get("scan_outcome_reason") == "missing_model_shards" for record in records)
+
+
 @pytest.mark.parametrize("delete_after_scan", [False, True])
-def test_scan_model_streaming_reconciles_cross_directory_shard_coverage(
-    delete_after_scan: bool,
+def test_stream_reconciles_shards_from_distinct_staging_roots(
+    staged_shards: list[Path], delete_after_scan: bool
 ) -> None:
-    """A complete streamed family should not fail merely because each shard has its own directory."""
-    header = b'{"__metadata__":{"format":"pt"}}'
-    with ExitStack() as stack:
-        shards: list[Path] = []
-        for shard_index in range(1, 4):
-            staging_root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="modelaudit_stream_")))
-            shard_dir = staging_root / "huggingface" / "models--org--repo" / "snapshots" / "revision"
-            shard_dir.mkdir(parents=True)
-            shard_path = shard_dir / f"model-{shard_index:05d}-of-00003.safetensors"
-            shard_path.write_bytes(struct.pack("<Q", len(header)) + header)
-            shards.append(shard_path)
+    result = _scan_paths(
+        *staged_shards,
+        delete_after_scan=delete_after_scan,
+        shard_family_group="trusted-stream:model-a",
+        cache_enabled=False,
+    )
 
-        result = scan_model_streaming(
-            file_generator=iter((shard, index == len(shards) - 1) for index, shard in enumerate(shards)),
-            timeout=30,
-            delete_after_scan=delete_after_scan,
-            shard_family_group="trusted-stream:model-a",
-            cache_enabled=False,
-        )
-
-        assert result.files_scanned == 3
-        assert result.success is True
-        assert determine_exit_code(result) == 0
-        assert not any(check.details.get("scan_outcome_reason") == "missing_model_shards" for check in result.checks)
-        assert not any(issue.details.get("scan_outcome_reason") == "missing_model_shards" for issue in result.issues)
-        assert all(
-            "missing_model_shards" not in metadata.model_dump().get("scan_outcome_reasons", [])
-            for metadata in result.file_metadata.values()
-        )
-        assert all(
-            "scan_outcome_message" not in metadata.model_dump(exclude_none=True)
-            for metadata in result.file_metadata.values()
-        )
+    _assert_family_reconciled(result, staged_shards)
+    assert all(shard.exists() != delete_after_scan for shard in staged_shards)
+    assert result.success is True
+    assert determine_exit_code(result) == 0
 
 
-def test_scan_model_streaming_preserves_max_total_size_failure_after_shard_reconciliation() -> None:
-    """Completing a shard family must not erase an independent aggregate size failure."""
-    header = b'{"__metadata__":{"format":"pt"}}'
-    with ExitStack() as stack:
-        shards: list[Path] = []
-        for shard_index in range(1, 3):
-            shard_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="modelaudit_stream_")))
-            shard_path = shard_dir / f"model-{shard_index:05d}-of-00002.safetensors"
-            shard_path.write_bytes(struct.pack("<Q", len(header)) + header)
-            shards.append(shard_path)
+def test_stream_reconciliation_preserves_total_size_failure(staged_shards: list[Path]) -> None:
+    budget = sum(path.stat().st_size for path in staged_shards) - 1
 
-        max_total_size = sum(shard.stat().st_size for shard in shards) - 1
-        result = scan_model_streaming(
-            file_generator=iter((shard, index == len(shards) - 1) for index, shard in enumerate(shards)),
-            timeout=30,
-            delete_after_scan=False,
-            max_total_size=max_total_size,
-            shard_family_group="trusted-stream:model-a",
-            cache_enabled=False,
-        )
+    result = _scan_paths(
+        *staged_shards, max_total_size=budget, shard_family_group="trusted-stream:model-a", cache_enabled=False
+    )
 
-        assert not any(check.details.get("scan_outcome_reason") == "missing_model_shards" for check in result.checks)
-        assert not any(issue.details.get("scan_outcome_reason") == "missing_model_shards" for issue in result.issues)
-        assert any(issue.details.get("max_total_size") == max_total_size for issue in result.issues)
-        assert result.has_errors is True
-        assert result.success is False
-        assert determine_exit_code(result) == 2
+    _assert_family_reconciled(result, staged_shards)
+    assert result.bytes_scanned == budget + 1
+    assert any(issue.details.get("max_total_size") == budget for issue in result.issues)
+    assert result.content_hash is None
+    assert result.has_errors is True
+    assert determine_exit_code(result) == 2
 
 
-def test_scan_model_streaming_preserves_malicious_cross_directory_shard_findings() -> None:
-    """Coverage reconciliation must not suppress a malicious finding from a complete family."""
-    safe_header = b'{"__metadata__":{"format":"pt"}}'
-    malicious_header = (
+def test_stream_reconciliation_keeps_finding_from_middle_shard(staged_shards: list[Path]) -> None:
+    header = (
         b'{"tensor":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"__metadata__":{"api_key":"SECRET_METADATA_TOKEN"}}'
     )
-    with ExitStack() as stack:
-        shards: list[Path] = []
-        for shard_index in range(1, 4):
-            shard_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="modelaudit_stream_")))
-            shard_path = shard_dir / f"model-{shard_index:05d}-of-00003.safetensors"
-            header = malicious_header if shard_index == 2 else safe_header
-            tensor_data = b"\x00" if shard_index == 2 else b""
-            shard_path.write_bytes(struct.pack("<Q", len(header)) + header + tensor_data)
-            shards.append(shard_path)
+    middle = staged_shards[1]
+    middle.write_bytes(struct.pack("<Q", len(header)) + header + b"\x00")
 
-        result = scan_model_streaming(
-            file_generator=iter((shard, index == len(shards) - 1) for index, shard in enumerate(shards)),
-            timeout=30,
-            delete_after_scan=False,
-            shard_family_group="trusted-stream:model-a",
-            cache_enabled=False,
-        )
+    result = _scan_paths(*staged_shards, shard_family_group="trusted-stream:model-a", cache_enabled=False)
 
-        assert result.files_scanned == 3
-        assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
-        assert determine_exit_code(result) == 1
-        assert not any(check.details.get("scan_outcome_reason") == "missing_model_shards" for check in result.checks)
-        assert not any(issue.details.get("scan_outcome_reason") == "missing_model_shards" for issue in result.issues)
+    _assert_family_reconciled(result, staged_shards)
+    assert any(
+        issue.location and issue.location.startswith(str(middle)) and issue.severity == IssueSeverity.CRITICAL
+        for issue in result.issues
+    )
+    assert determine_exit_code(result) == 1
 
 
 def test_streaming_shard_alias_aba_cannot_hide_malicious_content() -> None:
@@ -1129,13 +644,7 @@ def test_streaming_shard_alias_aba_cannot_hide_malicious_content() -> None:
                 alias.symlink_to("malicious.safetensors")
 
         with patch("modelaudit.core.scan_file", side_effect=swap_during_scan):
-            result = scan_model_streaming(
-                file_generator=iter((shard, index == len(shards) - 1) for index, shard in enumerate(shards)),
-                timeout=30,
-                delete_after_scan=False,
-                shard_family_group="trusted-stream:test",
-                cache_enabled=False,
-            )
+            result = _scan_paths(*shards, shard_family_group="trusted-stream:test", cache_enabled=False)
 
         assert all(shard.resolve().name == "malicious.safetensors" for shard in shards)
         assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
@@ -1179,13 +688,7 @@ def test_streaming_shard_staging_directory_aba_cannot_hide_malicious_content() -
                 preserved_directory.rename(staging_directory)
 
         with patch("modelaudit.core.scan_file", side_effect=exchange_staging_directory):
-            result = scan_model_streaming(
-                file_generator=iter((shard, index == len(shards) - 1) for index, shard in enumerate(shards)),
-                timeout=30,
-                delete_after_scan=False,
-                shard_family_group="trusted-stream:test",
-                cache_enabled=False,
-            )
+            result = _scan_paths(*shards, shard_family_group="trusted-stream:test", cache_enabled=False)
 
         assert all(b"SECRET_METADATA_TOKEN" in shard.read_bytes() for shard in shards)
         assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
@@ -1205,13 +708,7 @@ def test_streaming_shard_scan_does_not_require_hard_link_support() -> None:
             shards.append(shard)
 
         with patch("modelaudit.utils.file.handlers.os.link", side_effect=OSError("hard links unavailable")):
-            result = scan_model_streaming(
-                file_generator=iter((shard, index == len(shards) - 1) for index, shard in enumerate(shards)),
-                timeout=30,
-                delete_after_scan=False,
-                shard_family_group="trusted-stream:test",
-                cache_enabled=False,
-            )
+            result = _scan_paths(*shards, shard_family_group="trusted-stream:test", cache_enabled=False)
 
         assert result.success is True
         assert result.has_errors is False
@@ -1227,13 +724,7 @@ def test_streaming_shard_pin_failure_is_explicit_operational_error() -> None:
         shard.write_bytes(struct.pack("<Q", len(header)) + header)
 
         with patch("modelaudit.utils.file.handlers._validated_stat_matches_target", return_value=False):
-            result = scan_model_streaming(
-                file_generator=iter([(shard, True)]),
-                timeout=30,
-                delete_after_scan=False,
-                shard_family_group="trusted-stream:test",
-                cache_enabled=False,
-            )
+            result = _scan_paths(shard, shard_family_group="trusted-stream:test", cache_enabled=False)
 
         assert result.success is False
         assert result.has_errors is True
@@ -1271,7 +762,7 @@ def test_streaming_changed_pin_invalidates_singleton_shard(
 
         monkeypatch.setattr("modelaudit.core.scan_file", retarget)
 
-    result = scan_model_streaming(iter([(shard, True)]), cache_enabled=False)
+    result = _scan_paths(shard, delete_after_scan=True, cache_enabled=False)
 
     assert shard.exists()
     assert not result.success and result.has_errors
@@ -1305,7 +796,7 @@ def test_streaming_retarget_before_first_shard_snapshot_fails_closed(
         return _snapshot_validated_shard_target(source_path, **kwargs)
 
     monkeypatch.setattr("modelaudit.core._snapshot_validated_shard_target", replace)
-    result = scan_model_streaming(iter([(shard, True)]), scan_root=str(root), cache_enabled=False)
+    result = _scan_paths(shard, delete_after_scan=True, scan_root=str(root), cache_enabled=False)
 
     if replace_link:
         assert shard.read_bytes() == b"unscanned replacement"
@@ -1324,20 +815,14 @@ def test_scan_model_streaming_does_not_reconcile_distinct_remote_model_directori
         staging_root = Path(staging_directory)
         shards: list[Path] = []
         for shard_index, model_id in ((1, "model-a"), (2, "model-b")):
-            shard_dir = staging_root / model_id
-            shard_dir.mkdir()
+            shard_dir = staging_root / "remote" / model_id
+            shard_dir.mkdir(parents=True)
             shard_path = shard_dir / f"model-{shard_index:05d}-of-00002.safetensors"
             header = f'{{"__metadata__":{{"format":"pt","model_id":"{model_id}"}}}}'.encode()
             shard_path.write_bytes(struct.pack("<Q", len(header)) + header)
             shards.append(shard_path)
 
-        result = scan_model_streaming(
-            file_generator=iter((shard, index == len(shards) - 1) for index, shard in enumerate(shards)),
-            timeout=30,
-            delete_after_scan=False,
-            shard_family_group="trusted-stream:remote-repo",
-            cache_enabled=False,
-        )
+        result = _scan_paths(*shards, shard_family_group="trusted-stream:remote-repo", cache_enabled=False)
 
         assert result.success is False
         assert determine_exit_code(result) == 2
@@ -1364,13 +849,7 @@ def test_scan_model_streaming_keeps_hf_snapshot_symlink_families_separate(
             shard_path.symlink_to(blob_path)
             shards.append(shard_path)
 
-        result = scan_model_streaming(
-            file_generator=iter((shard, index == len(shards) - 1) for index, shard in enumerate(shards)),
-            timeout=30,
-            delete_after_scan=False,
-            shard_family_group="trusted-stream:remote-repo",
-            cache_enabled=False,
-        )
+        result = _scan_paths(*shards, shard_family_group="trusted-stream:remote-repo", cache_enabled=False)
 
         assert result.success is False
         assert determine_exit_code(result) == 2
@@ -1378,405 +857,204 @@ def test_scan_model_streaming_keeps_hf_snapshot_symlink_families_separate(
         assert any(issue.details.get("scan_outcome_reason") == "missing_model_shards" for issue in result.issues)
 
 
-def test_stream_staging_family_groups_are_scoped_to_nested_logical_parent() -> None:
-    """Nested trusted staging paths must not combine unrelated remote model directories."""
-    with tempfile.TemporaryDirectory(prefix="modelaudit_stream_") as staging_directory:
-        staging_root = Path(staging_directory)
-        snapshots = []
-        for shard_index, model_id in ((1, "model-a"), (2, "model-b")):
-            shard_dir = staging_root / "remote" / model_id
-            shard_dir.mkdir(parents=True)
-            shard_path = shard_dir / f"model-{shard_index:05d}-of-00002.safetensors"
-            shard_path.write_bytes(b"shard")
-            snapshots.append(
-                _snapshot_validated_shard_target(
-                    str(shard_path),
-                    family_group="trusted-stream:remote-repo",
-                    family_group_policy="stream_staging",
-                )
-            )
-
-    family_groups = [next(iter(snapshot.values())).get("family_group") for snapshot in snapshots]
-    assert all(isinstance(family_group, str) for family_group in family_groups)
-    assert family_groups[0] != family_groups[1]
-
-
-def test_stream_staging_family_group_rejects_nested_prefix_lookalike(tmp_path: Path) -> None:
-    """A prefixed directory outside the direct temp root must not gain trusted grouping."""
-    shard_dir = tmp_path / "modelaudit_stream_untrusted" / "remote" / "model-a"
-    shard_dir.mkdir(parents=True)
-    shard_path = shard_dir / "model-00001-of-00002.safetensors"
-    shard_path.write_bytes(b"shard")
+@pytest.mark.parametrize("staging", ["modelaudit_stream_untrusted/remote/model-a", "persistent"])
+def test_caller_paths_do_not_grant_trusted_shard_family(tmp_path: Path, staging: str) -> None:
+    parent = tmp_path / staging
+    parent.mkdir(parents=True)
+    shard = parent / "model-00001-of-00002.safetensors"
+    shard.write_bytes(b"shard")
 
     snapshot = _snapshot_validated_shard_target(
-        str(shard_path),
-        family_group="attacker-controlled",
-        family_group_policy="stream_staging",
-    )
-
-    assert snapshot
-    assert "family_group" not in next(iter(snapshot.values()))
-
-
-def test_stream_staging_family_group_rejects_plain_persistent_root(tmp_path: Path) -> None:
-    """A caller-provided path must not act as a trusted persistent stream root."""
-    shard_path = tmp_path / "model-00001-of-00002.safetensors"
-    shard_path.write_bytes(b"shard")
-
-    snapshot = _snapshot_validated_shard_target(
-        str(shard_path),
+        str(shard),
         family_group="attacker-controlled",
         family_group_policy="stream_staging",
         trusted_root_marker=tmp_path,
     )
 
-    assert snapshot
-    assert "family_group" not in next(iter(snapshot.values()))
+    assert "family_group" not in snapshot[str(shard)]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory modes are required")
-def test_stream_staging_family_group_rejects_publicly_writable_temp_root(tmp_path: Path) -> None:
-    """A forgeable temp prefix must not authorize a publicly mutable shard family."""
-    shard_dir = Path(tempfile.gettempdir()) / f"modelaudit_stream_public_{uuid.uuid4().hex}"
-    shard_dir.mkdir(mode=0o777)
-    shard_dir.chmod(0o777)
-    try:
-        shard_path = shard_dir / "model-00001-of-00002.safetensors"
-        shard_path.write_bytes(b"shard")
+def test_stream_staging_family_group_rejects_publicly_writable_temp_root() -> None:
+    with tempfile.TemporaryDirectory(prefix="modelaudit_stream_") as staging:
+        root = Path(staging)
+        root.chmod(0o777)
+        shard = root / "model-00001-of-00002.safetensors"
+        shard.write_bytes(b"shard")
 
         snapshot = _snapshot_validated_shard_target(
-            str(shard_path),
-            family_group="attacker-controlled",
-            family_group_policy="stream_staging",
+            str(shard), family_group="attacker-controlled", family_group_policy="stream_staging"
         )
 
-        assert snapshot
-        assert "family_group" not in next(iter(snapshot.values()))
-    finally:
-        shutil.rmtree(shard_dir)
+        assert "family_group" not in snapshot[str(shard)]
 
 
 def test_cross_directory_shard_reconciliation_bounds_untrusted_expected_total() -> None:
-    """An attacker-controlled shard count must not allocate the declared range."""
-    script = "\n".join(
-        (
-            "import faulthandler",
-            "from modelaudit.core import _complete_validated_shard_family_sources",
-            "total = '9' * 100",
-            "source = f'/tmp/part-1/model-00001-of-{total}.safetensors'",
-            "targets = {source: {'resolved_path': '/tmp/one', 'device': 1, 'inode': 1}}",
-            "faulthandler.dump_traceback_later(5, exit=True)",
-            "assert _complete_validated_shard_family_sources(targets) == set()",
-            "faulthandler.cancel_dump_traceback_later()",
-        )
-    )
+    script = """
+import faulthandler
+from modelaudit.core import _complete_validated_shard_family_sources
 
-    completed = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=60,  # The outer deadline includes interpreter startup and scanner imports.
-    )
-
-    assert completed.returncode == 0, completed.stderr
+total = int('9' * 100)
+source = f'model-00001-of-{total}.safetensors'
+targets = {source: {'resolved_path': 'one', 'repository_directory': 'remote'}}
+summary = {}
+faulthandler.dump_traceback_later(5, exit=True)
+assert not _complete_validated_shard_family_sources(targets, summary)
+assert list(summary.values()) == [(list(range(2, 1002)), total - 1, True)]
+faulthandler.cancel_dump_traceback_later()
+"""
+    # Isolate accidental allocation/iteration of the declared range. Allow time for scanner imports.
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
 
 
-def test_cross_directory_shard_reconciliation_distinguishes_reused_inode_generations() -> None:
-    """Sequential streamed files may legitimately reuse an inode after deletion."""
-    shard_one = "/tmp/part-1/model-00001-of-00002.safetensors"
-    shard_two = "/tmp/part-2/model-00002-of-00002.safetensors"
+@pytest.mark.parametrize(
+    ("links_before_deletion", "second_ctime", "complete"),
+    [(1, 200, True), (1, 100, False), (2, 200, False)],
+    ids=["reused-inode", "unchanged-generation", "hardlink-after-unlink"],
+)
+def test_shard_family_distinguishes_inode_reuse_from_hardlinked_alias(
+    links_before_deletion: int,
+    second_ctime: int,
+    complete: bool,
+) -> None:
+    first = "a/model-00001-of-00002.safetensors"
+    second = "b/model-00002-of-00002.safetensors"
+    same_inode: dict[str, int | str] = {
+        "device": 1,
+        "inode": 7,
+        "size": 10,
+        "mtime_ns": 100,
+        "family_group": "stream-staging:test",
+    }
     targets: dict[str, dict[str, int | str]] = {
-        shard_one: {
-            "resolved_path": "/tmp/part-1/target",
-            "device": 1,
-            "inode": 7,
-            "size": 10,
-            "mtime_ns": 100,
-            "ctime_ns": 100,
-            "nlink": 1,
-            "family_group": "stream-staging:test",
-        },
-        shard_two: {
-            "resolved_path": "/tmp/part-2/target",
-            "device": 1,
-            "inode": 7,
-            "size": 10,
-            "mtime_ns": 200,
-            "ctime_ns": 200,
-            "nlink": 1,
-            "family_group": "stream-staging:test",
-        },
+        first: {**same_inode, "resolved_path": first, "ctime_ns": 100, "nlink": links_before_deletion},
+        second: {**same_inode, "resolved_path": second, "ctime_ns": second_ctime, "nlink": 1},
     }
 
-    expected_sources = {
-        os.path.normcase(os.path.normpath(os.path.abspath(shard_one))),
-        os.path.normcase(os.path.normpath(os.path.abspath(shard_two))),
-    }
-    assert _complete_validated_shard_family_sources(targets) == expected_sources
+    sources = _complete_validated_shard_family_sources(targets)
+
+    assert {Path(path).name for path in sources} == ({Path(first).name, Path(second).name} if complete else set())
 
 
-def test_cross_directory_shard_reconciliation_rejects_sequential_hardlinks() -> None:
-    """Deleting one hardlink must not make its peer look like a reused inode generation."""
-    shard_one = "/tmp/part-1/model-00001-of-00002.safetensors"
-    shard_two = "/tmp/part-2/model-00002-of-00002.safetensors"
-    targets: dict[str, dict[str, int | str]] = {
-        shard_one: {
-            "resolved_path": "/tmp/part-1/target",
-            "device": 1,
-            "inode": 7,
-            "size": 10,
-            "mtime_ns": 100,
-            "ctime_ns": 100,
-            "nlink": 2,
-            "family_group": "stream-staging:test",
-        },
-        shard_two: {
-            "resolved_path": "/tmp/part-2/target",
-            "device": 1,
-            "inode": 7,
-            "size": 10,
-            "mtime_ns": 100,
-            "ctime_ns": 200,
-            "nlink": 1,
-            "family_group": "stream-staging:test",
-        },
-    }
-
-    assert _complete_validated_shard_family_sources(targets) == set()
-
-
-def _create_validated_streaming_shards(
-    stack: ExitStack, tmp_path: Path
-) -> tuple[list[Path], dict[str, dict[str, int | str]]]:
-    stack.enter_context(patch.object(tempfile, "tempdir", str(tmp_path)))
-    shards: list[Path] = []
-    validated_targets = {}
-    for shard_index in range(1, 3):
-        shard_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=tmp_path, prefix="modelaudit_stream_")))
-        shard_path = shard_dir / f"model-{shard_index:05d}-of-00002.safetensors"
-        shard_path.write_bytes(b"shard")
-        shards.append(shard_path)
-        validated_targets.update(
-            _snapshot_validated_shard_target(
-                str(shard_path),
-                family_group="trusted-stream:model-a",
-                family_group_policy="stream_staging",
-            )
-        )
-    return shards, validated_targets
-
-
-def _create_failed_streaming_shard_result(
-    stack: ExitStack, tmp_path: Path, *, files_scanned: int
-) -> tuple[ModelAuditResultModel, dict[str, dict[str, int | str]]]:
-    stack.enter_context(patch.object(tempfile, "tempdir", str(tmp_path)))
-    validated_targets = {}
+def _missing_shard_result() -> tuple[ModelAuditResultModel, dict[str, dict[str, int | str]]]:
     result = create_initial_audit_result()
-    result.files_scanned = files_scanned
-    result.has_errors = True
+    result.files_scanned = 2
     result.success = False
-    for shard_index in range(1, 3):
-        shard_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=tmp_path, prefix="modelaudit_stream_")))
-        shard_path = shard_dir / f"model-{shard_index:05d}-of-00002.safetensors"
-        shard_path.write_bytes(b"shard")
-        validated_targets.update(
-            _snapshot_validated_shard_target(
-                str(shard_path),
-                family_group="trusted-stream:model-a",
-                family_group_policy="stream_staging",
-            )
-        )
-        result.file_metadata[str(shard_path)] = FileMetadataModel(
+    result.has_errors = True
+    targets: dict[str, dict[str, int | str]] = {}
+    for index in (1, 2):
+        path = f"stage-{index}/model-{index:05d}-of-00002.safetensors"
+        targets[path] = {"resolved_path": path, "family_group": "stream-staging:test"}
+        result.file_metadata[path] = FileMetadataModel(
             analysis_incomplete=True,
             scan_outcome="inconclusive",
             scan_outcome_reason="missing_model_shards",
             scan_outcome_reasons=["missing_model_shards"],
+            scan_outcome_message="Missing model shards.",
         )
-    return result, validated_targets
+    return result, targets
 
 
-def test_cross_directory_shard_reconciliation_updates_stale_scalar_reason(tmp_path: Path) -> None:
-    """Removing one reason must leave scalar outcome metadata aligned with the remaining reason."""
-    with ExitStack() as stack:
-        shards, validated_targets = _create_validated_streaming_shards(stack, tmp_path)
+def test_shard_reconciliation_removes_disproven_metadata_and_its_error() -> None:
+    result, targets = _missing_shard_result()
 
-        result = create_initial_audit_result()
-        result.success = False
-        for shard in shards:
-            result.file_metadata[str(shard)] = FileMetadataModel(
-                analysis_incomplete=True,
-                scan_outcome="inconclusive",
-                scan_outcome_reason="missing_model_shards",
-                scan_outcome_reasons=["missing_model_shards", "shard_scan_error"],
-            )
+    _reconcile_cross_directory_shard_coverage(result, targets, missing_shard_errors_only=True)
 
-        assert _reconcile_cross_directory_shard_coverage(result, validated_targets) is True
-        assert result.success is False
-        for metadata_model in result.file_metadata.values():
-            metadata = metadata_model.model_dump()
-            assert metadata["scan_outcome_reasons"] == ["shard_scan_error"]
-            assert metadata["scan_outcome_reason"] == "shard_scan_error"
-            assert metadata["analysis_incomplete"] is True
-            assert metadata["scan_outcome"] == "inconclusive"
+    assert result.has_errors is False
+    assert determine_exit_code(result) == 0
+    for path in targets:
+        metadata = result.file_metadata[path].model_dump(exclude_none=True)
+        assert not {
+            "analysis_incomplete",
+            "scan_outcome",
+            "scan_outcome_message",
+            "scan_outcome_reason",
+            "scan_outcome_reasons",
+        }.intersection(metadata)
 
 
-def test_cross_directory_shard_reconciliation_preserves_secondary_coverage_failure(tmp_path: Path) -> None:
-    """Disproving missing peers must retain another incomplete-coverage explanation."""
-    with ExitStack() as stack:
-        shards, validated_targets = _create_validated_streaming_shards(stack, tmp_path)
+@pytest.mark.parametrize(
+    ("count_field", "remaining_reason", "message"),
+    [
+        ("unreadable_shard_count", "unreadable_model_shards", "Unable to read 1 model shard(s)"),
+        ("out_of_scope_shard_count", "out_of_scope_model_shards", "outside the direct scan directory"),
+        ("unvalidated_shard_count", "unvalidated_model_shards", "outside the validated family"),
+        ("duplicate_shard_count", "duplicate_model_shard_targets", "duplicate"),
+    ],
+)
+def test_reconciled_shard_reports_secondary_gap_consistently(
+    count_field: str,
+    remaining_reason: str,
+    message: str,
+) -> None:
+    result, targets = _missing_shard_result()
+    path = next(iter(targets))
+    reasons = ["missing_model_shards", remaining_reason]
+    result.file_metadata[path] = FileMetadataModel(
+        analysis_incomplete=True,
+        scan_outcome="inconclusive",
+        scan_outcome_reason="missing_model_shards",
+        scan_outcome_reasons=reasons,
+    )
+    incomplete = ScanResult(scanner_name="safetensors")
+    incomplete.add_check(
+        name="Sharded Model Coverage Check",
+        passed=False,
+        message="Missing shard",
+        location=path,
+        severity=IssueSeverity.INFO,
+        details={
+            "missing_shard_count": 1,
+            count_field: 1,
+            "analysis_incomplete": True,
+            "scan_outcome": "inconclusive",
+            "scan_outcome_reason": "missing_model_shards",
+            "scan_outcome_reasons": reasons,
+            "scan_outcome_message": "Missing model shards.",
+        },
+    )
+    result.checks = list(incomplete.checks)
+    result.issues = list(incomplete.issues)
 
-        source_result = ScanResult(scanner_name="safetensors")
-        source_result.add_check(
-            name="Sharded Model Coverage Check",
-            passed=False,
-            message="Missing 1 expected model shard(s); scan coverage is incomplete.",
-            severity=IssueSeverity.INFO,
-            location=str(shards[0]),
-            details={
-                "missing_shard_count": 1,
-                "unreadable_shard_count": 1,
-                "unreadable_shards": [str(shards[0].with_name("unreadable.safetensors"))],
-                "analysis_incomplete": True,
-                "scan_outcome": "inconclusive",
-                "scan_outcome_reason": "missing_model_shards",
-                "scan_outcome_reasons": ["missing_model_shards", "unreadable_model_shards"],
-                "scan_outcome_message": "Missing model shards prevented complete analysis.",
-            },
-        )
-        result = create_initial_audit_result()
-        result.success = False
-        result.checks = list(source_result.checks)
-        result.issues = list(source_result.issues)
-        for shard in shards:
-            result.file_metadata[str(shard)] = FileMetadataModel(
-                analysis_incomplete=True,
-                scan_outcome="inconclusive",
-                scan_outcome_reason="missing_model_shards",
-                scan_outcome_reasons=["missing_model_shards", "unreadable_model_shards"],
-            )
+    _reconcile_cross_directory_shard_coverage(result, targets, missing_shard_errors_only=True)
 
-        assert _reconcile_cross_directory_shard_coverage(result, validated_targets) is True
-        assert result.success is False
-        assert len(result.checks) == 1
-        assert result.checks[0].details["scan_outcome_reason"] == "unreadable_model_shards"
-        assert result.checks[0].details["scan_outcome_reasons"] == ["unreadable_model_shards"]
-        assert "scan_outcome_message" not in result.checks[0].details
-        assert "Unable to read 1 model shard(s)" in result.checks[0].message
-        assert len(result.issues) == 1
-        assert result.issues[0].details["scan_outcome_reason"] == "unreadable_model_shards"
-        assert result.issues[0].details["scan_outcome_reasons"] == ["unreadable_model_shards"]
-        assert "scan_outcome_message" not in result.issues[0].details
-        assert "Unable to read 1 model shard(s)" in result.issues[0].message
-
-
-def test_cross_directory_shard_reconciliation_clears_stale_outcome_message(tmp_path: Path) -> None:
-    """Removing the final inconclusive reason must remove its stale explanation."""
-    with ExitStack() as stack:
-        shards, validated_targets = _create_validated_streaming_shards(stack, tmp_path)
-
-        result = create_initial_audit_result()
-        result.success = False
-        for shard in shards:
-            result.file_metadata[str(shard)] = FileMetadataModel(
-                analysis_incomplete=True,
-                scan_outcome="inconclusive",
-                scan_outcome_reason="missing_model_shards",
-                scan_outcome_reasons=["missing_model_shards"],
-                scan_outcome_message="Scan analysis incomplete; failed closed because full coverage was not available.",
-            )
-
-        assert _reconcile_cross_directory_shard_coverage(result, validated_targets) is True
-        assert result.success is True
-        for metadata_model in result.file_metadata.values():
-            metadata = metadata_model.model_dump(exclude_none=True)
-            assert "analysis_incomplete" not in metadata
-            assert "scan_outcome" not in metadata
-            assert "scan_outcome_reason" not in metadata
-            assert "scan_outcome_reasons" not in metadata
-            assert "scan_outcome_message" not in metadata
+    assert len(result.checks) == len(result.issues) == 1
+    for item in (result.issues[0], result.checks[0]):
+        assert message in item.message
+        assert "missing_shard_count" not in item.details
+        assert "scan_outcome_message" not in item.details
+    for record in (result.checks[0].details, result.issues[0].details, result.file_metadata[path].model_dump()):
+        assert record["scan_outcome_reason"] == remaining_reason
+        assert record["scan_outcome_reasons"] == [remaining_reason]
+        assert record["scan_outcome"] == "inconclusive"
+        assert record["analysis_incomplete"] is True
+    assert result.success is False
+    assert determine_exit_code(result) == 2
 
 
-def test_cross_directory_shard_reconciliation_clears_stale_operational_error_state(tmp_path: Path) -> None:
-    """A disproven missing-shard failure must not leave the aggregate at exit code 2."""
-    with ExitStack() as stack:
-        result, validated_targets = _create_failed_streaming_shard_result(stack, tmp_path, files_scanned=2)
-
-        assert (
-            _reconcile_cross_directory_shard_coverage(
-                result,
-                validated_targets,
-                missing_shard_errors_only=True,
-            )
-            is True
-        )
-        assert result.has_errors is False
-        assert result.success is True
-        assert determine_exit_code(result) == 0
-
-
-def test_cross_directory_shard_reconciliation_preserves_retained_aggregate_failure(tmp_path: Path) -> None:
-    """A retained incomplete-analysis issue must keep the aggregate at exit code 2."""
-    with ExitStack() as stack:
-        result, validated_targets = _create_failed_streaming_shard_result(stack, tmp_path, files_scanned=2)
+@pytest.mark.parametrize("failure", ["unattributed", "retained-issue", "other-file"])
+def test_shard_reconciliation_retains_independent_aggregate_errors(failure: str) -> None:
+    result, targets = _missing_shard_result()
+    if failure == "retained-issue":
         result.issues.append(
-            Issue(
-                message="Total scan size limit exceeded",
-                severity=IssueSeverity.INFO,
-                details={"max_total_size": 1, "analysis_incomplete": True},
-            )
+            Issue(message="Size limit exceeded", severity=IssueSeverity.INFO, details={"analysis_incomplete": True})
+        )
+    elif failure == "other-file":
+        result.files_scanned += 1
+        result.file_metadata["other"] = FileMetadataModel(
+            operational_error=True, operational_error_reason="download_failed"
         )
 
-        assert (
-            _reconcile_cross_directory_shard_coverage(
-                result,
-                validated_targets,
-                missing_shard_errors_only=True,
-            )
-            is True
-        )
-        assert result.has_errors is True
-        assert result.success is False
-        assert determine_exit_code(result) == 2
+    reconciled = _reconcile_cross_directory_shard_coverage(
+        result,
+        targets,
+        missing_shard_errors_only=failure != "unattributed",
+    )
 
-
-def test_cross_directory_shard_reconciliation_preserves_unattributed_runtime_failure(tmp_path: Path) -> None:
-    """Caller provenance must preserve a runtime failure without durable result evidence."""
-    with ExitStack() as stack:
-        result, validated_targets = _create_failed_streaming_shard_result(stack, tmp_path, files_scanned=2)
-
-        assert (
-            _reconcile_cross_directory_shard_coverage(
-                result,
-                validated_targets,
-            )
-            is True
-        )
-        assert result.has_errors is True
-        assert result.success is False
-        assert determine_exit_code(result) == 2
-
-
-def test_cross_directory_shard_reconciliation_preserves_independent_operational_error(tmp_path: Path) -> None:
-    """Clearing a shard gap must retain an unrelated explicit operational failure."""
-    with ExitStack() as stack:
-        result, validated_targets = _create_failed_streaming_shard_result(stack, tmp_path, files_scanned=3)
-        result.file_metadata["failed-download"] = FileMetadataModel(
-            operational_error=True,
-            operational_error_reason="download_failed",
-        )
-
-        assert (
-            _reconcile_cross_directory_shard_coverage(
-                result,
-                validated_targets,
-                missing_shard_errors_only=True,
-            )
-            is True
-        )
-        assert result.has_errors is True
-        assert result.success is False
-        assert determine_exit_code(result) == 2
+    assert reconciled
+    assert result.has_errors is True
+    assert result.success is False
+    assert determine_exit_code(result) == 2
 
 
 def test_scan_model_streaming_does_not_reconcile_duplicate_shard_targets(
@@ -1795,116 +1073,79 @@ def test_scan_model_streaming_does_not_reconcile_duplicate_shard_targets(
         shard_path.symlink_to(shared_target)
         shards.append(shard_path)
 
-    result = scan_model_streaming(
-        file_generator=iter((shard, index == len(shards) - 1) for index, shard in enumerate(shards)),
-        timeout=30,
-        delete_after_scan=False,
-        shard_family_group="trusted-stream:model-a",
-        cache_enabled=False,
-    )
+    result = _scan_paths(*shards, shard_family_group="trusted-stream:model-a", cache_enabled=False)
 
     assert result.success is False
     assert determine_exit_code(result) == 2
     assert any(check.details.get("scan_outcome_reason") == "missing_model_shards" for check in result.checks)
 
 
-def _write_openvino_pair(model_dir: Path, *, stem: str = "model", xml_content: str | None = None) -> tuple[Path, Path]:
-    xml_path = model_dir / f"{stem}.xml"
-    bin_path = model_dir / f"{stem}.bin"
-    xml_path.write_text(xml_content or "<net version='10'></net>", encoding="utf-8")
-    bin_path.write_bytes(b"\x00" * 16)
-    return xml_path, bin_path
+# Aggregate hash of the 24-byte XML and 16 zero weights, using sorted individual SHA-256 digests.
+_OPENVINO_PAIR_HASH = "30295f4dc6985234013e5ed070bb0cae0f513f78bd2b2655b701cb5955f4104a"
 
 
-def test_scan_model_streaming_preserves_openvino_companion_when_bin_arrives_first(tmp_path: Path) -> None:
-    """A streamed OpenVINO .bin sidecar must not be deleted before its XML owner is scanned."""
-    xml_path, bin_path = _write_openvino_pair(tmp_path)
+def _write_openvino_pair(model_dir: Path) -> tuple[Path, Path]:
+    xml = model_dir / "model.xml"
+    weights = model_dir / "model.bin"
+    xml.write_bytes(b"<net version='10'></net>")
+    weights.write_bytes(bytes(16))
+    return xml, weights
 
-    result = scan_model_streaming(
-        file_generator=iter([(bin_path, False), (xml_path, True)]),
-        timeout=30,
+
+@pytest.mark.parametrize(
+    ("weights_yielded", "select_openvino"),
+    [(False, False), (True, False), (True, True)],
+    ids=["prefetched", "weights-first", "weights-first-with-extension-filter"],
+)
+def test_openvino_stream_accounts_for_both_files_before_cleanup(
+    tmp_path: Path,
+    weights_yielded: bool,
+    select_openvino: bool,
+) -> None:
+    xml, weights = _write_openvino_pair(tmp_path)
+    paths = [weights, xml] if weights_yielded else [xml]
+
+    result = _scan_paths(
+        *paths,
         delete_after_scan=True,
         cache_enabled=False,
+        scanners=["openvino"] if select_openvino else None,
+        skip_file_types=select_openvino,
+        max_total_size=40,
     )
 
-    assert determine_exit_code(result) == 0
-    assert "pytorch_binary" not in result.scanner_names
-    assert not xml_path.exists()
-    assert not bin_path.exists()
-    assert result.file_metadata[str(xml_path)]["bin_size"] == 16
-    assert not any(check.rule_code == "S701" for check in result.checks)
-    assert not any(check.rule_code == "S901" for check in result.checks)
-
-
-def test_scan_model_streaming_preserves_executable_openvino_bin_sidecar_route(tmp_path: Path) -> None:
-    """Executable same-stem .bin content must not be consumed only by OpenVINO XML scanning."""
-    xml_path, bin_path = _write_openvino_pair(tmp_path)
-    create_mock_pytorch_zip(bin_path, malicious=True)
-
-    result = scan_model_streaming(
-        file_generator=iter([(bin_path, False), (xml_path, True)]),
-        timeout=30,
-        delete_after_scan=True,
-        cache_enabled=False,
-        skip_file_types=True,
-    )
-
-    assert determine_exit_code(result) == 1
-    assert result.files_scanned == 2
-    assert "openvino" in result.scanner_names
-    assert "pytorch_zip" in result.scanner_names
-    assert not xml_path.exists()
-    assert not bin_path.exists()
-    assert result.file_metadata[str(xml_path)]["bin_size"] > 0
-    assert any(
-        issue.location and str(bin_path) in issue.location and issue.severity == IssueSeverity.CRITICAL
-        for issue in result.issues
-    )
-
-
-def test_scan_model_streaming_executable_openvino_sidecar_counts_once_for_max_total_size(tmp_path: Path) -> None:
-    """Independently routed OpenVINO .bin sidecars must not be double-counted by XML accounting."""
-    xml_path, bin_path = _write_openvino_pair(tmp_path)
-    create_mock_pytorch_zip(bin_path, malicious=False)
-    max_total_size = xml_path.stat().st_size + bin_path.stat().st_size
-
-    result = scan_model_streaming(
-        file_generator=iter([(bin_path, False), (xml_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-        skip_file_types=True,
-        max_total_size=max_total_size,
-    )
-
-    assert determine_exit_code(result) == 0
-    assert result.success is True
-    assert result.files_scanned == 2
-    assert "openvino" in result.scanner_names
-    assert "pytorch_zip" in result.scanner_names
-    assert result.bytes_scanned <= max_total_size
-    assert result.file_metadata[str(xml_path)]["bin_size"] == bin_path.stat().st_size
-    assert not any("Total scan size limit exceeded" in issue.message for issue in result.issues)
-
-
-def test_scan_model_streaming_keeps_benign_openvino_sidecar_accounting(tmp_path: Path) -> None:
-    """Benign OpenVINO weights remain accounted without standalone .bin scanner routing."""
-    xml_path, bin_path = _write_openvino_pair(tmp_path)
-    expected_hash = compute_aggregate_hash([compute_sha256_hash(xml_path), compute_sha256_hash(bin_path)])
-
-    result = scan_model_streaming(
-        file_generator=iter([(bin_path, False), (xml_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-        skip_file_types=True,
-    )
-
-    assert determine_exit_code(result) == 0
+    assert not xml.exists() and not weights.exists()
     assert result.scanner_names == ["openvino"]
-    assert result.file_metadata[str(xml_path)]["bin_size"] == bin_path.stat().st_size
-    assert result.bytes_scanned == xml_path.stat().st_size + bin_path.stat().st_size
-    assert result.content_hash == expected_hash
+    assert result.file_metadata[str(xml)]["bin_size"] == 16
+    assert result.bytes_scanned == 40
+    assert result.content_hash == _OPENVINO_PAIR_HASH
+    assert determine_exit_code(result) == 0
+
+
+@pytest.mark.parametrize(("malicious", "exit_code"), [(False, 0), (True, 1)])
+def test_openvino_stream_scans_archive_weights_independently(tmp_path: Path, malicious: bool, exit_code: int) -> None:
+    xml, weights = _write_openvino_pair(tmp_path)
+    create_mock_pytorch_zip(weights, malicious=malicious)
+    weight_size = weights.stat().st_size
+    budget = xml.stat().st_size + weight_size
+
+    result = _scan_paths(
+        weights, xml, delete_after_scan=True, cache_enabled=False, skip_file_types=True, max_total_size=budget
+    )
+
+    assert not weights.exists() and not xml.exists()
+    assert result.files_scanned == 2
+    assert set(result.scanner_names) == {"openvino", "pytorch_zip"}
+    assert result.file_metadata[str(xml)]["bin_size"] == weight_size
+    assert 24 < result.bytes_scanned <= budget  # XML plus inspected archive members
+    assert (
+        any(
+            i.location and i.location.startswith(str(weights)) and i.severity == IssueSeverity.CRITICAL
+            for i in result.issues
+        )
+        is malicious
+    )
+    assert determine_exit_code(result) == exit_code
 
 
 def test_scan_model_streaming_preserves_path_sensitive_openvino_companions_with_duplicate_basenames(
@@ -1920,18 +1161,8 @@ def test_scan_model_streaming_preserves_path_sensitive_openvino_companions_with_
     encoder_bin.write_bytes(b"e" * 11)
     decoder_bin.write_bytes(b"d" * 23)
 
-    result = scan_model_streaming(
-        file_generator=iter(
-            [
-                (encoder_bin, False),
-                (decoder_bin, False),
-                (encoder_xml, False),
-                (decoder_xml, True),
-            ]
-        ),
-        timeout=30,
-        delete_after_scan=True,
-        cache_enabled=False,
+    result = _scan_paths(
+        encoder_bin, decoder_bin, encoder_xml, decoder_xml, delete_after_scan=True, cache_enabled=False
     )
 
     assert determine_exit_code(result) == 0
@@ -1944,64 +1175,6 @@ def test_scan_model_streaming_preserves_path_sensitive_openvino_companions_with_
     assert result.file_metadata[str(decoder_xml)]["bin_size"] == 23
     assert not any(check.rule_code == "S701" for check in result.checks)
     assert not any(check.rule_code == "S901" for check in result.checks)
-
-
-def test_scan_model_streaming_openvino_xml_with_prefetched_companion(tmp_path: Path) -> None:
-    """HF-style streaming can yield only XML after pre-staging the .bin companion."""
-    xml_path, bin_path = _write_openvino_pair(tmp_path)
-
-    result = scan_model_streaming(
-        file_generator=iter([(xml_path, True)]),
-        timeout=30,
-        delete_after_scan=True,
-        cache_enabled=False,
-    )
-
-    assert determine_exit_code(result) == 0
-    assert result.scanner_names == ["openvino"]
-    assert not xml_path.exists()
-    assert not bin_path.exists()
-    assert result.file_metadata[str(xml_path)]["bin_size"] == 16
-    assert not any("weights file not found" in check.message.lower() for check in result.checks)
-
-
-def test_scan_model_streaming_openvino_prefetched_companion_contributes_content_hash(tmp_path: Path) -> None:
-    """A staged OpenVINO .bin sidecar must remain part of the streaming aggregate hash."""
-    xml_path, bin_path = _write_openvino_pair(tmp_path)
-    expected_hash = compute_aggregate_hash([compute_sha256_hash(xml_path), compute_sha256_hash(bin_path)])
-
-    result = scan_model_streaming(
-        file_generator=iter([(xml_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-    )
-
-    assert determine_exit_code(result) == 0
-    assert result.content_hash == expected_hash
-
-
-def test_scan_model_streaming_openvino_prefetched_companion_changes_content_hash(tmp_path: Path) -> None:
-    """HF-style XML-only yields must include staged OpenVINO weights in the aggregate hash."""
-    xml_path, bin_path = _write_openvino_pair(tmp_path)
-    first_result = scan_model_streaming(
-        file_generator=iter([(xml_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=True,
-    )
-
-    bin_path.write_bytes(b"\x01" * 16)
-    second_result = scan_model_streaming(
-        file_generator=iter([(xml_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=True,
-    )
-
-    assert first_result.content_hash is not None
-    assert second_result.content_hash is not None
-    assert first_result.content_hash != second_result.content_hash
 
 
 @pytest.mark.parametrize("weights_first", [False, True])
@@ -2033,9 +1206,7 @@ def test_streamed_onnx_weights_require_a_complete_flax_key_exclusion(
     weights.write_bytes(contents)
     paths = [weights, model] if weights_first else [model, weights]
 
-    result = scan_model_streaming(
-        _file_generator(paths), timeout=30, delete_after_scan=False, cache_enabled=False, scan_root=str(root)
-    )
+    result = _scan_paths(*paths, cache_enabled=False, scan_root=str(root))
 
     assert result.content_hash == compute_aggregate_hash([compute_sha256_hash(path) for path in paths])
     assert any(
@@ -2063,96 +1234,53 @@ def test_scan_model_streaming_onnx_external_data_contributes_content_hash(
         lambda *_args, **_kwargs: pytest.fail("streaming sidecar discovery must not preload ONNX"),
     )
 
-    result = scan_model_streaming(
-        file_generator=iter([(model_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-        scanners=["onnx"],
-        skip_file_types=False,
-    )
+    result = _scan_paths(model_path, cache_enabled=False, scanners=["onnx"])
 
     assert_only_onnx_external_schema_validation_skipped(result)
     assert result.content_hash == expected_hash
 
     sidecar_path.write_bytes(struct.pack("f", 2.0))
     changed_hash = compute_aggregate_hash([compute_sha256_hash(model_path), compute_sha256_hash(sidecar_path)])
-    changed_result = scan_model_streaming(
-        file_generator=iter([(model_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-        scanners=["onnx"],
-        skip_file_types=False,
-    )
+    changed_result = _scan_paths(model_path, cache_enabled=False, scanners=["onnx"])
 
     assert_only_onnx_external_schema_validation_skipped(changed_result)
     assert changed_result.content_hash == changed_hash
     assert changed_result.content_hash != result.content_hash
 
 
-def test_streamed_onnx_sidecar_discovery_invokes_interrupt_callback(
+def test_streamed_onnx_sidecar_discovery_honors_cancellation_after_loading(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from modelaudit import core
     from modelaudit.scanners import onnx_scanner
 
-    model_path = tmp_path / "model.onnx"
-    model_path.write_bytes(create_external_onnx_payload(tmp_path))
-    onnx = pytest.importorskip("onnx")
-    parsed_model = onnx.load_model_from_string(model_path.read_bytes())
-    callback_invocations = 0
+    path = tmp_path / "model.onnx"
+    path.write_bytes(create_external_onnx_payload(tmp_path))
+    load = onnx_scanner._load_onnx_structure_file_backed
 
-    def cancel() -> None:
-        nonlocal callback_invocations
-        callback_invocations += 1
-        if callback_invocations == 3:
-            raise KeyboardInterrupt
+    def interrupt() -> None:
+        raise KeyboardInterrupt("cancelled after load")
 
-    def load_without_invoking_callback(
-        _path: str,
-        _file_size: int,
-        _interrupt_check: Any,
-        *,
-        expected_stat: os.stat_result,
-    ) -> Any:
-        assert expected_stat.st_size == model_path.stat().st_size
-        return parsed_model, object()
+    def cancel_after_loading(*args: Any, **kwargs: Any) -> Any:
+        model = load(*args, **kwargs)
+        monkeypatch.setattr(core, "check_interrupted", interrupt)
+        return model
 
-    monkeypatch.setattr(core, "check_interrupted", cancel)
-    monkeypatch.setattr(onnx_scanner, "_load_onnx_structure_file_backed", load_without_invoking_callback)
+    monkeypatch.setattr(onnx_scanner, "_load_onnx_structure_file_backed", cancel_after_loading)
 
-    with pytest.raises(KeyboardInterrupt):
-        core._streamed_onnx_external_data_hash_paths(model_path)
-    assert callback_invocations == 3
+    with pytest.raises(KeyboardInterrupt, match="cancelled after load"):
+        core._streamed_onnx_external_data_hash_paths(path)
 
 
-def test_streamed_onnx_sidecar_discovery_honors_scan_deadline(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_streamed_onnx_sidecar_discovery_honors_scan_deadline(tmp_path: Path) -> None:
     from modelaudit import core
-    from modelaudit.scanners import onnx_scanner
 
-    model_path = tmp_path / "model.onnx"
-    model_path.write_bytes(create_external_onnx_payload(tmp_path))
-
-    def invoke_interrupt_check(
-        _path: str,
-        _file_size: int,
-        interrupt_check: Any,
-        *,
-        expected_stat: os.stat_result,
-    ) -> Any:
-        assert expected_stat.st_size == model_path.stat().st_size
-        interrupt_check()
-        pytest.fail("expired ONNX discovery should stop before parsing")
-
-    monkeypatch.setattr(onnx_scanner, "_load_onnx_structure_file_backed", invoke_interrupt_check)
+    model = tmp_path / "model.onnx"
+    model.write_bytes(create_external_onnx_payload(tmp_path))
 
     with pytest.raises(TimeoutError, match="external_data discovery exceeded"):
-        core._streamed_onnx_external_data_hash_paths(model_path, deadline=time.time() - 1)
+        core._streamed_onnx_external_data_hash_paths(model, deadline=time.time() - 1)
 
 
 def test_scan_model_streaming_onnx_sidecar_discovery_enforces_timeout(
@@ -2164,19 +1292,22 @@ def test_scan_model_streaming_onnx_sidecar_discovery_enforces_timeout(
     model_path = tmp_path / "model.onnx"
     model_path.write_bytes(create_external_onnx_payload(tmp_path))
 
-    def delay_until_deadline(
+    now = 0.0
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    def expire_during_discovery(
         _path: str,
         _file_size: int,
         interrupt_check: Any,
         *,
         expected_stat: os.stat_result,
     ) -> Any:
-        assert expected_stat.st_size == model_path.stat().st_size
-        time.sleep(1.05)
+        nonlocal now
+        now = 2.0
         interrupt_check()
         pytest.fail("expired ONNX discovery should not return a parsed model")
 
-    monkeypatch.setattr(onnx_scanner, "_load_onnx_structure_file_backed", delay_until_deadline)
+    monkeypatch.setattr(onnx_scanner, "_load_onnx_structure_file_backed", expire_during_discovery)
 
     result = scan_model_streaming(
         file_generator=iter([(model_path, True)]),
@@ -2187,6 +1318,8 @@ def test_scan_model_streaming_onnx_sidecar_discovery_enforces_timeout(
         skip_file_types=False,
     )
 
+    assert now == 2.0
+    assert determine_exit_code(result) == 2
     assert result.success is False
     assert result.has_errors is True
     assert result.content_hash is None
@@ -2205,217 +1338,81 @@ def test_scan_model_streaming_defers_hash_when_onnx_sidecar_discovery_is_incompl
 
     monkeypatch.setattr(onnx_scanner, "_load_onnx_structure_file_backed", fail_bounded_discovery)
 
-    result = scan_model_streaming(
-        file_generator=iter([(model_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-        scanners=["onnx"],
-        skip_file_types=False,
-    )
+    result = _scan_paths(model_path, cache_enabled=False, scanners=["onnx"])
 
     assert result.content_hash is None
 
 
-def test_scan_model_streaming_defers_file_backed_onnx_hash(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from modelaudit.utils.helpers import file_hash as file_hash_module
+def test_scan_model_streaming_defers_file_backed_onnx_hash(tmp_path: Path) -> None:
+    model = tmp_path / "model.onnx"
+    model.write_bytes(create_external_onnx_payload(tmp_path))
+    (tmp_path / "model.onnx_data").write_bytes(struct.pack("<f", 1.0))
 
-    model_path = tmp_path / "model.onnx"
-    sidecar_path = tmp_path / "model.onnx_data"
-    model_path.write_bytes(create_external_onnx_payload(tmp_path))
-    sidecar_path.write_bytes(struct.pack("f", 1.0))
-    hashed_paths: list[Path] = []
+    with patch("modelaudit.utils.helpers.file_hash.compute_sha256_hash") as hash_file:
+        result = _scan_paths(model, cache_enabled=True, scanners=["onnx"], onnx_raw_detector_max_bytes=1)
 
-    def record_hash(path: Path) -> str:
-        hashed_paths.append(path)
-        return "a" * 64
-
-    monkeypatch.setattr(file_hash_module, "compute_sha256_hash", record_hash)
-
-    result = scan_model_streaming(
-        file_generator=iter([(model_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=True,
-        scanners=["onnx"],
-        skip_file_types=False,
-        onnx_raw_detector_max_bytes=1,
-    )
-
+    hash_file.assert_not_called()
     assert result.content_hash is None
-    assert hashed_paths == []
-    assert result.bytes_scanned == model_path.stat().st_size + sidecar_path.stat().st_size
-    assert result.file_metadata[str(model_path)]["onnx_structure_parse"]["parse_mode"] == "file_backed_structure"
-    assert any(
-        check.name == "External Data Reference Check"
-        and check.status.value == "passed"
-        and check.details.get("file") == "model.onnx_data"
-        for check in result.checks
+    assert result.bytes_scanned == model.stat().st_size + 4
+    assert result.file_metadata[str(model)]["onnx_structure_parse"]["parse_mode"] == "file_backed_structure"
+    assert _external_references(result) == [(CheckStatus.PASSED, "model.onnx_data")]
+
+
+def test_stream_refetches_sidecar_after_deletion_and_counts_it_once(tmp_path: Path) -> None:
+    model = tmp_path / "model.onnx"
+    sidecar = tmp_path / "model.onnx_data"
+    payload = create_external_onnx_payload(tmp_path)
+    weights = struct.pack("<f", 1.0)
+
+    def files() -> Iterator[tuple[Path, bool]]:
+        sidecar.write_bytes(weights)
+        yield sidecar, False
+        assert not sidecar.exists()
+        sidecar.write_bytes(weights)
+        model.write_bytes(payload)
+        yield model, True
+
+    result = scan_model_streaming(files(), scanners=["onnx"], cache_enabled=False)
+
+    assert result.files_scanned == 2
+    assert result.bytes_scanned == len(payload) + len(weights)
+    assert result.content_hash == compute_aggregate_hash(
+        [hashlib.sha256(data).hexdigest() for data in (payload, weights)]
     )
+    assert _external_references(result) == [(CheckStatus.PASSED, "model.onnx_data")]
 
 
-def test_scan_model_streaming_onnx_external_data_refetch_does_not_duplicate_content_hash(
-    tmp_path: Path,
-) -> None:
-    """A selected sidecar later re-fetched as ONNX context should stay one aggregate member."""
-    model_path = tmp_path / "model.onnx"
-    sidecar_path = tmp_path / "model.onnx_data"
-    model_payload = create_external_onnx_payload(tmp_path)
-    sidecar_payload = struct.pack("f", 1.0)
+def test_onnx_sidecar_over_total_cap_is_counted_and_not_hashed(tmp_path: Path) -> None:
+    model = tmp_path / "model.onnx"
+    model.write_bytes(create_external_onnx_payload(tmp_path))
+    (tmp_path / "model.onnx_data").write_bytes(bytes(64))
+    budget = model.stat().st_size + 63
 
-    model_path.write_bytes(model_payload)
-    sidecar_path.write_bytes(sidecar_payload)
-    expected_hash = compute_aggregate_hash([compute_sha256_hash(sidecar_path), compute_sha256_hash(model_path)])
-    model_path.unlink()
-    sidecar_path.unlink()
+    with patch("modelaudit.utils.helpers.file_hash.compute_sha256_hash", wraps=compute_sha256_hash) as hash_file:
+        result = _scan_paths(model, cache_enabled=False, max_total_size=budget, scanners=["onnx"])
 
-    def refetched_sidecar_generator() -> Iterator[tuple[Path, bool]]:
-        sidecar_path.write_bytes(sidecar_payload)
-        yield sidecar_path, False
-        model_path.write_bytes(model_payload)
-        sidecar_path.write_bytes(sidecar_payload)
-        yield model_path, True
-
-    with patch("modelaudit.core.scan_file") as mock_scan:
-        mock_scan.return_value = create_mock_scan_result(bytes_scanned=1)
-        result = scan_model_streaming(
-            file_generator=refetched_sidecar_generator(),
-            timeout=30,
-            delete_after_scan=True,
-            cache_enabled=False,
-            scanners=["onnx"],
-            skip_file_types=False,
-        )
-
-    assert result.content_hash == expected_hash
-    assert result.bytes_scanned == 2
-    assert mock_scan.call_args_list[0].args[0] == str(sidecar_path)
-    assert mock_scan.call_args_list[1].args[0] == str(model_path)
-
-
-def test_scan_model_streaming_onnx_external_data_counts_toward_max_total_size(tmp_path: Path) -> None:
-    """Staged ONNX external_data sidecars must count against total streaming caps."""
-    model_path = tmp_path / "model.onnx"
-    sidecar_path = tmp_path / "model.onnx_data"
-    sidecar_size = 64
-    model_path.write_bytes(create_external_onnx_payload(tmp_path))
-    sidecar_path.write_bytes(b"\x00" * sidecar_size)
-    max_total_size = model_path.stat().st_size + sidecar_size - 1
-
-    result = scan_model_streaming(
-        file_generator=iter([(model_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-        max_total_size=max_total_size,
-        scanners=["onnx"],
-        skip_file_types=False,
-    )
-
+    hash_file.assert_called_once_with(model)
+    assert _external_references(result) == [(CheckStatus.PASSED, "model.onnx_data")]
+    assert result.bytes_scanned == budget + 1
+    assert result.content_hash is None
+    assert any(i.details.get("max_total_size") == budget for i in result.issues)
     assert determine_exit_code(result) == 2
-    assert result.bytes_scanned > max_total_size
-    assert result.bytes_scanned >= model_path.stat().st_size + sidecar_size
-    assert result.content_hash is None
-    assert any("Total scan size limit exceeded" in issue.message for issue in result.issues)
 
 
-def test_scan_model_streaming_onnx_external_data_over_total_cap_skips_sidecar_hash(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Oversized ONNX external_data context must not be read for aggregate hashing."""
-    model_path = tmp_path / "model.onnx"
-    sidecar_path = tmp_path / "model.onnx_data"
-    sidecar_size = 64
-    model_path.write_bytes(create_external_onnx_payload(tmp_path))
-    sidecar_path.write_bytes(b"\x00" * sidecar_size)
-    max_total_size = model_path.stat().st_size + sidecar_size - 1
-    hashed_paths: list[Path] = []
+def test_stream_hashes_distinct_contents_staged_at_same_path(tmp_path: Path) -> None:
+    path = tmp_path / "stage.pkl"
 
-    def track_hash(path: Path) -> str:
-        hashed_paths.append(path)
-        if path == sidecar_path:
-            pytest.fail("streaming ONNX external_data sidecar must not be hashed past max_total_size")
-        return "a" * 64
+    def files() -> Iterator[tuple[Path, bool]]:
+        path.write_bytes(b"I1\n.")
+        yield path, False
+        path.write_bytes(b"I42\n.")
+        yield path, True
 
-    monkeypatch.setattr("modelaudit.utils.helpers.file_hash.compute_sha256_hash", track_hash)
+    result = scan_model_streaming(files(), delete_after_scan=False, cache_enabled=False)
 
-    result = scan_model_streaming(
-        file_generator=iter([(model_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-        max_total_size=max_total_size,
-        scanners=["onnx"],
-        skip_file_types=False,
-    )
-
-    assert model_path in hashed_paths
-    assert sidecar_path not in hashed_paths
-    assert result.bytes_scanned > max_total_size
-    assert result.content_hash is None
-    assert any("Total scan size limit exceeded" in issue.message for issue in result.issues)
-    assert any(
-        check.name == "External Data Reference Check"
-        and check.status.value == "passed"
-        and check.details.get("file") == "model.onnx_data"
-        for check in result.checks
-    )
-    assert not any(
-        check.name == "External Data Reference Check"
-        and check.status.value == "failed"
-        and check.details.get("file") == "model.onnx_data"
-        for check in result.checks
-    )
-
-
-def test_scan_model_streaming_hashes_reused_path_file_instances(tmp_path: Path) -> None:
-    """A streaming source may reuse one staging path for multiple distinct files."""
-    stage_path = tmp_path / "stage.txt"
-    first_payload = b"first streamed file"
-    second_payload = b"second streamed file"
-    stage_path.write_bytes(first_payload)
-    first_hash = compute_sha256_hash(stage_path)
-    stage_path.write_bytes(second_payload)
-    second_hash = compute_sha256_hash(stage_path)
-
-    def reused_path_generator() -> Iterator[tuple[Path, bool]]:
-        stage_path.write_bytes(first_payload)
-        yield stage_path, False
-        stage_path.write_bytes(second_payload)
-        yield stage_path, True
-
-    result = scan_model_streaming(
-        file_generator=reused_path_generator(),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-    )
-
+    assert result.files_scanned == 2
+    assert result.content_hash == _PICKLE_PAIR_HASH
     assert determine_exit_code(result) == 0
-    assert result.content_hash == compute_aggregate_hash([first_hash, second_hash])
-
-
-def test_scan_model_streaming_openvino_prefetched_companion_counts_toward_max_total_size(tmp_path: Path) -> None:
-    """HF-style XML-only yields must count staged OpenVINO weights against total scan caps."""
-    xml_path, bin_path = _write_openvino_pair(tmp_path)
-    bin_path.write_bytes(b"\x00" * 64)
-
-    result = scan_model_streaming(
-        file_generator=iter([(xml_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-        max_total_size=32,
-    )
-
-    assert determine_exit_code(result) == 2
-    assert result.bytes_scanned > 32
-    assert result.content_hash is None
-    assert any("Total scan size limit exceeded" in issue.message for issue in result.issues)
 
 
 def test_scan_model_streaming_openvino_missing_companion_still_reports_s701(tmp_path: Path) -> None:
@@ -2423,12 +1420,7 @@ def test_scan_model_streaming_openvino_missing_companion_still_reports_s701(tmp_
     xml_path = tmp_path / "model.xml"
     xml_path.write_text("<net version='10'></net>", encoding="utf-8")
 
-    result = scan_model_streaming(
-        file_generator=iter([(xml_path, True)]),
-        timeout=30,
-        delete_after_scan=True,
-        cache_enabled=False,
-    )
+    result = _scan_paths(xml_path, delete_after_scan=True, cache_enabled=False)
 
     assert any(
         check.rule_code == "S701" and "weights file not found" in check.message.lower() for check in result.checks
@@ -2451,12 +1443,7 @@ def test_scan_model_streaming_openvino_symlink_escape_fails_closed(
     escaped_weights.write_bytes(b"secret-weights")
     bin_path.symlink_to(escaped_weights)
 
-    result = scan_model_streaming(
-        file_generator=iter([(xml_path, True)]),
-        timeout=30,
-        delete_after_scan=True,
-        cache_enabled=False,
-    )
+    result = _scan_paths(xml_path, delete_after_scan=True, cache_enabled=False)
 
     assert determine_exit_code(result) == 1
     assert result.content_hash is None
@@ -2482,12 +1469,7 @@ def test_scan_model_streaming_openvino_companion_swap_fails_closed(tmp_path: Pat
         return real_scan_file(path, config=config)
 
     with patch("modelaudit.core.scan_file", side_effect=swap_companion):
-        result = scan_model_streaming(
-            file_generator=iter([(xml_path, True)]),
-            timeout=30,
-            delete_after_scan=False,
-            cache_enabled=False,
-        )
+        result = _scan_paths(xml_path, cache_enabled=False)
 
     assert determine_exit_code(result) == 2
     assert any(
@@ -2502,12 +1484,7 @@ def test_scan_model_streaming_openvino_bin_without_yielded_xml_fails_closed(tmp_
     _xml_path, bin_path = _write_openvino_pair(tmp_path)
     create_malicious_pickle(bin_path)
 
-    result = scan_model_streaming(
-        file_generator=iter([(bin_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-    )
+    result = _scan_paths(bin_path, cache_enabled=False)
 
     assert determine_exit_code(result) == 1
     assert "pickle" in result.scanner_names
@@ -2519,40 +1496,13 @@ def test_scan_model_streaming_openvino_pickle_sidecar_reports_payload(tmp_path: 
     xml_path, bin_path = _write_openvino_pair(tmp_path)
     create_malicious_pickle(bin_path)
 
-    result = scan_model_streaming(
-        file_generator=iter([(xml_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-    )
+    result = _scan_paths(xml_path, cache_enabled=False)
 
     assert determine_exit_code(result) == 1
     assert result.scanner_names == ["openvino"]
     assert result.file_metadata[str(xml_path)]["openvino_weights_pickle_payload_scanned"] is True
     assert "pickle" in result.file_metadata[str(xml_path)]["scanner_dependency_ids"]
     assert any(issue.location == str(bin_path) and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
-
-
-def test_scan_model_streaming_selected_openvino_preserves_bin_before_skip_filter(tmp_path: Path) -> None:
-    """OpenVINO-only streaming must defer bin-first sidecars before extension filtering."""
-    xml_path, bin_path = _write_openvino_pair(tmp_path)
-
-    result = scan_model_streaming(
-        file_generator=iter([(bin_path, False), (xml_path, True)]),
-        timeout=30,
-        delete_after_scan=True,
-        cache_enabled=False,
-        skip_file_types=True,
-        scanners=["openvino"],
-    )
-
-    assert determine_exit_code(result) == 0
-    assert result.scanner_names == ["openvino"]
-    assert not xml_path.exists()
-    assert not bin_path.exists()
-    assert result.file_metadata[str(xml_path)]["bin_size"] == 16
-    assert not any("weights file not found" in check.message.lower() for check in result.checks)
-    assert not any(check.rule_code == "S701" for check in result.checks)
 
 
 def test_scan_model_streaming_openvino_case_variant_companion(tmp_path: Path) -> None:
@@ -2563,13 +1513,8 @@ def test_scan_model_streaming_openvino_case_variant_companion(tmp_path: Path) ->
     xml_path.write_text("<net version='10'></net>", encoding="utf-8")
     bin_path.write_bytes(b"\x00" * 16)
 
-    result = scan_model_streaming(
-        file_generator=iter([(bin_path, False), (xml_path, True)]),
-        timeout=30,
-        delete_after_scan=True,
-        cache_enabled=False,
-        skip_file_types=True,
-        scanners=["openvino"],
+    result = _scan_paths(
+        bin_path, xml_path, delete_after_scan=True, cache_enabled=False, skip_file_types=True, scanners=["openvino"]
     )
 
     assert determine_exit_code(result) == 0
@@ -2581,64 +1526,48 @@ def test_scan_model_streaming_openvino_case_variant_companion(tmp_path: Path) ->
     assert not any(check.name == "Scanner Selection" and check.location == str(bin_path) for check in result.checks)
 
 
-def test_scan_model_directory_or_file_openvino_bin_sidecar_not_pytorch(tmp_path: Path) -> None:
-    """Local directory scans should not route declared OpenVINO weights as PyTorch binaries."""
-    xml_path, bin_path = _write_openvino_pair(tmp_path)
-
-    result = scan_model_directory_or_file(str(tmp_path), cache_enabled=False, skip_file_types=True)
-
-    assert determine_exit_code(result) == 0
-    assert "pytorch_binary" not in result.scanner_names
-    assert result.file_metadata[str(xml_path)]["bin_size"] == bin_path.stat().st_size
-    assert not any(check.rule_code == "S901" for check in result.checks)
-
-
-def test_scan_model_directory_or_file_selected_openvino_sidecar_changes_content_hash(tmp_path: Path) -> None:
-    """OpenVINO-only directory scans must hash selected same-stem weights sidecars."""
-    xml_path, bin_path = _write_openvino_pair(tmp_path)
-    first_result = scan_model_directory_or_file(
-        str(tmp_path),
-        cache_enabled=False,
-        skip_file_types=True,
-        scanners=["openvino"],
-    )
-    bin_path.write_bytes(b"\x01" * 16)
-    second_result = scan_model_directory_or_file(
-        str(tmp_path),
-        cache_enabled=False,
-        skip_file_types=True,
-        scanners=["openvino"],
-    )
-
-    assert determine_exit_code(first_result) == 0
-    assert determine_exit_code(second_result) == 0
-    assert first_result.files_scanned == 2
-    assert second_result.files_scanned == 2
-    assert first_result.file_metadata[str(xml_path)]["bin_size"] == 16
-    assert second_result.file_metadata[str(xml_path)]["bin_size"] == 16
-    assert first_result.content_hash is not None
-    assert second_result.content_hash is not None
-    assert first_result.content_hash != second_result.content_hash
-    assert str(bin_path) in first_result.file_metadata
-
-
-def test_scan_model_directory_or_file_selected_openvino_sidecar_counts_toward_max_total_size(tmp_path: Path) -> None:
-    """OpenVINO-only directory scans must count selected same-stem weights against total caps."""
-    _xml_path, bin_path = _write_openvino_pair(tmp_path)
-    bin_path.write_bytes(b"\x00" * 64)
+@pytest.mark.parametrize("select_openvino", [False, True])
+def test_directory_scan_includes_openvino_sidecar_in_inventory_and_hash(
+    tmp_path: Path,
+    select_openvino: bool,
+) -> None:
+    xml, weights = _write_openvino_pair(tmp_path)
 
     result = scan_model_directory_or_file(
         str(tmp_path),
         cache_enabled=False,
-        skip_file_types=True,
-        scanners=["openvino"],
-        max_total_size=32,
+        skip_file_types=select_openvino,
+        scanners=["openvino"] if select_openvino else None,
+        max_total_size=40,
     )
 
-    assert determine_exit_code(result) == 2
-    assert result.bytes_scanned > 32
+    assert result.files_scanned == 2
+    assert "pytorch_binary" not in result.scanner_names
+    assert result.file_metadata[str(xml)]["bin_size"] == 16
+    assert str(weights) in result.file_metadata
+    assert result.bytes_scanned == 40
+    assert result.content_hash == _OPENVINO_PAIR_HASH
+    assert determine_exit_code(result) == 0
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_openvino_weights_exceed_total_size_by_one(tmp_path: Path, streaming: bool) -> None:
+    xml, _ = _write_openvino_pair(tmp_path)
+    if streaming:
+        result = _scan_paths(xml, cache_enabled=False, max_total_size=39)
+    else:
+        result = scan_model_directory_or_file(
+            str(tmp_path),
+            cache_enabled=False,
+            skip_file_types=True,
+            scanners=["openvino"],
+            max_total_size=39,
+        )
+
+    assert result.bytes_scanned == 40
     assert result.content_hash is None
     assert any("Total scan size limit exceeded" in issue.message for issue in result.issues)
+    assert determine_exit_code(result) == 2
 
 
 def test_openvino_bin_sidecar_respects_selected_pytorch_binary_scanner(tmp_path: Path) -> None:
@@ -2696,28 +1625,22 @@ def test_non_openvino_xml_near_match_does_not_hide_malicious_bin(tmp_path: Path)
     assert any(issue.location == str(bin_path) and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
 
 
-def test_scan_model_streaming_skips_non_model_files(tmp_path: Path) -> None:
-    """Streaming directory scans should honor the normal skip_file_types policy."""
-    ignored_file = tmp_path / "notes.log"
-    ignored_file.write_text("debug output")
-    model_file = tmp_path / "model.pkl"
-    with model_file.open("wb") as f:
-        pickle.dump({"data": "safe"}, f)
+@pytest.mark.parametrize("skip", [True, False])
+def test_unknown_file_filter_keeps_malicious_model(tmp_path: Path, skip: bool) -> None:
+    log = tmp_path / "notes.log"
+    log.write_text("debug")
+    model = create_malicious_pickle(tmp_path / "model.pkl")
 
-    with patch("modelaudit.core.scan_file") as mock_scan:
-        mock_scan.return_value = create_mock_scan_result(bytes_scanned=100)
+    result = _scan_paths(log, model, skip_file_types=skip)
 
-        result = scan_model_streaming(
-            file_generator=iter([(ignored_file, False), (model_file, True)]),
-            timeout=30,
-            delete_after_scan=False,
-            skip_file_types=True,
-        )
-
-    mock_scan.assert_called_once()
-    assert mock_scan.call_args.args[0] == str(model_file)
-    assert mock_scan.call_args.kwargs["config"]["skip_file_types"] is True
-    assert result.files_scanned == 1
+    expected = [model] if skip else [log, model]
+    assert result.files_scanned == len(expected)
+    assert [Path(asset.path) for asset in result.assets] == expected
+    assert result.bytes_scanned == sum(path.stat().st_size for path in expected)
+    assert result.has_errors is False
+    assert result.success is True
+    assert any(i.location == str(model) and i.severity == IssueSeverity.CRITICAL for i in result.issues)
+    assert determine_exit_code(result) == 1
 
 
 def test_scan_model_streaming_tokenizer_json_late_chat_template_after_structure_budget_reports_issue(
@@ -2731,13 +1654,7 @@ def test_scan_model_streaming_tokenizer_json_late_chat_template_after_structure_
         padding_size=256,
     )
 
-    result = scan_model_streaming(
-        file_generator=iter([(tokenizer_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_scan_results=False,
-        skip_file_types=False,
-    )
+    result = _scan_paths(tokenizer_path, cache_scan_results=False)
 
     assert result.files_scanned == 1
     assert determine_exit_code(result) == 1
@@ -2747,148 +1664,32 @@ def test_scan_model_streaming_tokenizer_json_late_chat_template_after_structure_
     )
 
 
-def test_scan_model_streaming_preserves_license_metadata_when_skipped(tmp_path: Path) -> None:
-    """Skipped license files should still populate file metadata in streaming mode."""
+def test_stream_records_license_and_copyright_without_scanning_license_as_model(tmp_path: Path) -> None:
     license_file = tmp_path / "license.txt"
     license_file.write_text("MIT License\nCopyright 2026 Example")
 
-    with patch("modelaudit.core.scan_file") as mock_scan:
-        result = scan_model_streaming(
-            file_generator=iter([(license_file, True)]),
-            timeout=30,
-            delete_after_scan=False,
-            skip_file_types=True,
-        )
+    result = _scan_paths(license_file, skip_file_types=True)
 
-    mock_scan.assert_not_called()
     assert result.files_scanned == 0
-    assert str(license_file) in result.file_metadata
-    metadata = result.file_metadata[str(license_file)].model_dump()
-    assert "license_info" in metadata
-    assert "copyright_notices" in metadata
+    metadata = result.file_metadata[str(license_file)]
+    assert [item.spdx_id for item in metadata.license_info] == ["MIT"]
+    assert [(notice.holder, notice.year) for notice in metadata.copyright_notices] == [("Example", "2026")]
 
 
-def test_scan_model_streaming_skip_file_types_preserves_malicious_findings(tmp_path: Path) -> None:
-    """Prefiltering should skip non-model files without dropping model security findings."""
-    ignored_file = tmp_path / "notes.log"
-    ignored_file.write_text("debug output")
-    model_file = tmp_path / "model.pkl"
-    with model_file.open("wb") as f:
-        pickle.dump({"data": "safe"}, f)
+def test_stream_excludes_snapshot_download_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    snapshot = tmp_path / "hub" / "models--test-model" / "snapshots" / "abc123"
+    metadata = snapshot / "config.json.metadata"
+    write_hf_download_metadata(metadata)
+    model = snapshot / "model.pkl"
+    model.write_bytes(b"I1\n.")
 
-    with patch("modelaudit.core.scan_file") as mock_scan:
-        mock_scan.return_value = create_mock_scan_result(bytes_scanned=100, with_critical_issue=True)
+    result = _scan_paths(metadata, model, scan_root=str(snapshot), cache_enabled=False)
 
-        result = scan_model_streaming(
-            file_generator=iter([(ignored_file, False), (model_file, True)]),
-            timeout=30,
-            delete_after_scan=False,
-            skip_file_types=True,
-        )
-
-    mock_scan.assert_called_once()
-    assert mock_scan.call_args.args[0] == str(model_file)
-    assert result.files_scanned == 1
-    assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
-    assert determine_exit_code(result) == 1
-
-
-def test_scan_model_streaming_keeps_non_model_files_when_skip_disabled(tmp_path: Path) -> None:
-    """The skip_file_types flag should remain opt-out for streaming scans."""
-    ignored_file = tmp_path / "notes.log"
-    ignored_file.write_text("debug output")
-    model_file = tmp_path / "model.pkl"
-    with model_file.open("wb") as f:
-        pickle.dump({"data": "safe"}, f)
-
-    with patch("modelaudit.core.scan_file") as mock_scan:
-        mock_scan.return_value = create_mock_scan_result(bytes_scanned=100)
-
-        result = scan_model_streaming(
-            file_generator=iter([(ignored_file, False), (model_file, True)]),
-            timeout=30,
-            delete_after_scan=False,
-            skip_file_types=False,
-        )
-
-    assert [call.args[0] for call in mock_scan.call_args_list] == [str(ignored_file), str(model_file)]
-    assert result.files_scanned == 2
-
-
-def test_scan_model_streaming_skips_huggingface_cache_metadata(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Streaming scans should skip HF bookkeeping metadata like regular scans."""
-    hf_home = tmp_path / ".cache" / "huggingface"
-    monkeypatch.setenv("HF_HOME", str(hf_home))
-    snapshots_dir = hf_home / "hub" / "models--test-model" / "snapshots" / "abc123"
-    snapshots_dir.mkdir(parents=True)
-
-    metadata_file = snapshots_dir / "config.json.metadata"
-    write_hf_download_metadata(metadata_file)
-    model_file = snapshots_dir / "model.pkl"
-    with model_file.open("wb") as f:
-        pickle.dump({"data": "safe"}, f)
-
-    with patch("modelaudit.core.scan_file") as mock_scan:
-        mock_scan.return_value = create_mock_scan_result(bytes_scanned=100)
-
-        result = scan_model_streaming(
-            file_generator=iter([(metadata_file, False), (model_file, True)]),
-            timeout=30,
-            delete_after_scan=False,
-            scan_root=str(snapshots_dir),
-            cache_enabled=False,
-        )
-
-    mock_scan.assert_called_once()
-    assert mock_scan.call_args.args[0] == str(model_file)
-    assert result.files_scanned == 1
-
-
-def test_scan_model_streaming_skips_local_download_sidecars(tmp_path: Path) -> None:
-    """Streaming directory scans should skip snapshot_download(local_dir=...) sidecars."""
-    model_dir = tmp_path / "downloaded-model"
-    model_dir.mkdir()
-    config_path = model_dir / "config.json"
-    config_path.write_text('{"model_type":"bert"}', encoding="utf-8")
-    vocab_path = model_dir / "vocab.txt"
-    vocab_path.write_text("[PAD]\n[UNK]\n", encoding="utf-8")
-
-    download_root = model_dir / ".cache" / "huggingface" / "download"
-    config_metadata = download_root / "config.json.metadata"
-    config_lock = download_root / "config.json.lock"
-    vocab_metadata = download_root / "vocab.txt.metadata"
-    cachedir_tag = model_dir / ".cache" / "huggingface" / "CACHEDIR.TAG"
-    write_hf_download_metadata(config_metadata)
-    config_lock.touch()
-    write_hf_download_metadata(vocab_metadata)
-    write_hf_cachedir_tag(cachedir_tag)
-
-    with patch("modelaudit.core.scan_file") as mock_scan:
-        mock_scan.return_value = create_mock_scan_result(bytes_scanned=100)
-
-        result = scan_model_streaming(
-            file_generator=iter(
-                [
-                    (config_metadata, False),
-                    (config_lock, False),
-                    (vocab_metadata, False),
-                    (cachedir_tag, False),
-                    (config_path, False),
-                    (vocab_path, True),
-                ]
-            ),
-            timeout=30,
-            delete_after_scan=False,
-            scan_root=str(model_dir),
-            skip_file_types=True,
-            cache_enabled=False,
-        )
-
-    assert [call.args[0] for call in mock_scan.call_args_list] == [str(config_path), str(vocab_path)]
-    assert result.files_scanned == 2
+    assert [asset.path for asset in result.assets] == [str(model)]
+    assert list(result.file_metadata) == [str(model)]
+    assert result.bytes_scanned == 4
+    assert determine_exit_code(result) == 0
 
 
 def test_scan_model_streaming_local_download_sidecars_end_to_end_inventory(tmp_path: Path) -> None:
@@ -2896,9 +1697,9 @@ def test_scan_model_streaming_local_download_sidecars_end_to_end_inventory(tmp_p
     model_dir = tmp_path / "downloaded-model"
     model_dir.mkdir()
     config_path = model_dir / "config.json"
-    config_path.write_text('{"model_type":"bert"}', encoding="utf-8")
+    config_path.write_bytes(b'{"model_type":"bert"}')
     vocab_path = model_dir / "vocab.txt"
-    vocab_path.write_text("[PAD]\n[UNK]\n", encoding="utf-8")
+    vocab_path.write_bytes(b"[PAD]\n[UNK]\n")
 
     download_root = model_dir / ".cache" / "huggingface" / "download"
     write_hf_download_metadata(download_root / "config.json.metadata")
@@ -2915,7 +1716,7 @@ def test_scan_model_streaming_local_download_sidecars_end_to_end_inventory(tmp_p
         cache_enabled=False,
     )
     cache_fragment = ".cache/huggingface"
-    expected_hash = compute_aggregate_hash([compute_sha256_hash(config_path), compute_sha256_hash(vocab_path)])
+    expected_hash = "59c8a9d3f65a110c5e3b4e2a6e65ee34f887e24175ccbc0d86c3bec6f4740888"
 
     assert result.files_scanned == 2
     assert {Path(asset.path).relative_to(model_dir).as_posix() for asset in result.assets} == {
@@ -2941,17 +1742,11 @@ def test_scan_model_streaming_local_download_json_metadata_payload_is_scanned(tm
         encoding="utf-8",
     )
 
-    result = scan_model_streaming(
-        file_generator=iter([(sidecar, False), (config_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        scan_root=str(model_dir),
-        skip_file_types=True,
-        cache_enabled=False,
-    )
+    result = _scan_paths(sidecar, config_path, scan_root=str(model_dir), skip_file_types=True, cache_enabled=False)
 
     assert result.files_scanned == 2
-    assert str(sidecar) in result.file_metadata
+    assert any(i.location == f"{sidecar}:chat_template" and i.severity == IssueSeverity.CRITICAL for i in result.issues)
+    assert determine_exit_code(result) == 1
 
 
 def test_scan_model_streaming_hf_snapshot_metadata_symlink_payload_is_scanned(
@@ -3017,88 +1812,48 @@ def test_scan_model_streaming_scans_local_file_named_main(tmp_path: Path) -> Non
     payload = tmp_path / "main"
     payload.write_bytes(b"\x80\x02cos\nsystem\n.")
 
-    result = scan_model_streaming(
-        file_generator=iter([(payload, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-    )
+    result = _scan_paths(payload, cache_enabled=False)
 
     assert result.files_scanned == 1
     assert any(issue.severity == IssueSeverity.CRITICAL and "system" in issue.message for issue in result.issues)
     assert determine_exit_code(result) == 1
 
 
-def test_scan_model_streaming_symlink_outside_directory_matches_normal_scan(
+@pytest.mark.parametrize(
+    ("streaming", "safe_sibling"),
+    [(False, True), (True, True), (True, False)],
+    ids=["directory", "stream", "stream-with-only-link"],
+)
+def test_rejects_escaping_symlink_and_scans_only_safe_sibling(
     tmp_path: Path,
     requires_symlinks: None,
+    streaming: bool,
+    safe_sibling: bool,
 ) -> None:
-    """Local streaming scans should reject symlinks that escape the requested directory."""
-    base_dir = tmp_path / "base"
-    base_dir.mkdir()
-    outside_dir = tmp_path / "outside"
-    outside_dir.mkdir()
+    root = tmp_path / "models"
+    root.mkdir()
+    external = create_malicious_pickle(tmp_path / "secret.pkl")
+    link = root / "link.pkl"
+    link.symlink_to(external)
+    safe = root / "safe.pkl"
+    if safe_sibling:
+        safe.write_bytes(b"I1\n.")
 
-    with (base_dir / "safe.pkl").open("wb") as f:
-        pickle.dump({"data": "safe"}, f)
-    with (outside_dir / "secret.pkl").open("wb") as f:
-        pickle.dump({"data": "secret"}, f)
+    if streaming:
+        result = scan_model_streaming(
+            iterate_files_streaming(root), delete_after_scan=False, scan_root=str(root), cache_enabled=False
+        )
+    else:
+        result = scan_model_directory_or_file(str(root), cache_enabled=False)
 
-    symlink_path = base_dir / "link.pkl"
-    symlink_path.symlink_to(outside_dir / "secret.pkl")
-
-    normal_result = scan_model_directory_or_file(str(base_dir), cache_enabled=False)
-    streaming_result = scan_model_streaming(
-        file_generator=iterate_files_streaming(base_dir),
-        timeout=30,
-        delete_after_scan=False,
-        scan_root=str(base_dir),
-        cache_enabled=False,
-    )
-
-    normal_traversal_issues = [i for i in normal_result.issues if "path traversal" in i.message.lower()]
-    streaming_traversal_issues = [i for i in streaming_result.issues if "path traversal" in i.message.lower()]
-
-    assert len(normal_traversal_issues) == 1
-    assert len(streaming_traversal_issues) == 1
-    assert normal_traversal_issues[0].location == str(symlink_path)
-    assert streaming_traversal_issues[0].location == str(symlink_path)
-    assert streaming_traversal_issues[0].severity == IssueSeverity.CRITICAL
-    assert normal_result.files_scanned == 1
-    assert streaming_result.files_scanned == 1
-
-
-def test_scan_model_streaming_symlink_outside_directory_without_safe_files_returns_security_exit_code(
-    tmp_path: Path,
-    requires_symlinks: None,
-) -> None:
-    """Traversal findings should keep the security exit code even when no files were scanned."""
-    base_dir = tmp_path / "base"
-    base_dir.mkdir()
-    outside_dir = tmp_path / "outside"
-    outside_dir.mkdir()
-
-    with (outside_dir / "secret.pkl").open("wb") as f:
-        pickle.dump({"data": "secret"}, f)
-
-    symlink_path = base_dir / "link.pkl"
-    symlink_path.symlink_to(outside_dir / "secret.pkl")
-
-    result = scan_model_streaming(
-        file_generator=iterate_files_streaming(base_dir),
-        timeout=30,
-        delete_after_scan=False,
-        scan_root=str(base_dir),
-        cache_enabled=False,
-    )
-
-    traversal_issues = [issue for issue in result.issues if "path traversal" in issue.message.lower()]
-
-    assert result.files_scanned == 0
+    assert result.files_scanned == int(safe_sibling)
+    assert [Path(asset.path) for asset in result.assets] == ([safe] if safe_sibling else [])
+    assert len(result.issues) == 1
+    issue = result.issues[0]
+    assert "path traversal" in issue.message.lower()
+    assert issue.location == str(link)
+    assert issue.severity == IssueSeverity.CRITICAL
     assert result.has_errors is False
-    assert len(traversal_issues) == 1
-    assert traversal_issues[0].location == str(symlink_path)
-    assert traversal_issues[0].severity == IssueSeverity.CRITICAL
     assert determine_exit_code(result) == 1
 
 
@@ -3117,13 +1872,7 @@ def test_scan_model_streaming_fifo_cache_tag_fails_closed_without_hashing(
         lambda _path: pytest.fail("special streamed entries must not be opened for hashing"),
     )
 
-    result = scan_model_streaming(
-        file_generator=iter([(fifo, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        scan_root=str(tmp_path),
-        cache_enabled=False,
-    )
+    result = _scan_paths(fifo, scan_root=str(tmp_path), cache_enabled=False)
 
     assert result.files_scanned == 0
     assert result.success is False
@@ -3134,242 +1883,90 @@ def test_scan_model_streaming_fifo_cache_tag_fails_closed_without_hashing(
     )
 
 
-def test_scan_model_streaming_hf_cache_symlink_allowed(
+def test_stream_finds_malicious_pickle_through_alias_in_custom_hf_home(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     requires_symlinks: None,
 ) -> None:
-    """Local streaming scans should preserve HuggingFace cache symlink handling."""
-    hf_home = tmp_path / ".cache" / "huggingface"
-    monkeypatch.setenv("HF_HOME", str(hf_home))
-    cache_dir = hf_home / "hub" / "models--test-model"
-    snapshots_dir = cache_dir / "snapshots" / "abc123"
-    blobs_dir = cache_dir / "blobs"
-    snapshots_dir.mkdir(parents=True)
-    blobs_dir.mkdir(parents=True)
-
-    blob_path = blobs_dir / "blob123"
-    with blob_path.open("wb") as f:
-        pickle.dump({"data": "safe"}, f)
-
-    model_link = snapshots_dir / "model.pkl"
-    os.symlink(os.path.relpath(blob_path, model_link.parent), model_link)
+    home = tmp_path / "custom-hf-home"
+    monkeypatch.setenv("HF_HOME", str(home))
+    cache = home / "hub" / "models--test-model"
+    blob = cache / "blobs" / "blob123"
+    blob.parent.mkdir(parents=True)
+    create_malicious_pickle(blob)
+    snapshot = cache / "snapshots" / "abc123"
+    snapshot.mkdir(parents=True)
+    alias = snapshot / "model.pkl"
+    alias.symlink_to(os.path.relpath(blob, snapshot))
 
     result = scan_model_streaming(
-        file_generator=iterate_files_streaming(snapshots_dir),
-        timeout=30,
-        delete_after_scan=False,
-        scan_root=str(snapshots_dir),
-        cache_enabled=False,
+        iterate_files_streaming(snapshot), delete_after_scan=False, scan_root=str(snapshot), cache_enabled=False
     )
 
-    path_traversal_issues = [i for i in result.issues if "path traversal" in i.message.lower()]
     assert result.files_scanned == 1
-    assert len(path_traversal_issues) == 0
+    assert [(a.path, a.size) for a in result.assets] == [(str(alias), blob.stat().st_size)]
+    assert result.file_metadata[str(alias)]["source_path"] == str(alias)
+    assert result.file_metadata[str(alias)]["resolved_path"] == str(blob)
+    for records in (result.checks, result.issues):
+        locations = {record.location for record in records if record.rule_code == "S201"}
+        assert str(alias) in locations
+        assert any(path and path.startswith(f"{alias} (pos ") for path in locations)
+    assert not any("path traversal" in issue.message.lower() for issue in result.issues)
+    assert determine_exit_code(result) == 1
 
 
-def test_scan_model_streaming_hf_home_cache_symlink_allowed(
+def test_stream_reports_archive_member_under_symlink_path(tmp_path: Path, requires_symlinks: None) -> None:
+    archive = create_mock_pytorch_zip(tmp_path / "real.pt", malicious=True)
+    alias = tmp_path / "alias.pt"
+    alias.symlink_to(archive.name)
+
+    result = _scan_paths(alias, scan_root=tmp_path, cache_enabled=False)
+
+    assert result.files_scanned == 1
+    assert [(a.path, a.size) for a in result.assets] == [(str(alias), archive.stat().st_size)]
+    assert result.file_metadata[str(alias)]["source_path"] == str(alias)
+    assert result.file_metadata[str(alias)]["resolved_path"] == str(archive)
+    for records in (result.checks, result.issues):
+        assert any(
+            record.location
+            and record.location.startswith(f"{alias}:data.pkl")
+            and record.severity == IssueSeverity.CRITICAL
+            for record in records
+        )
+    assert determine_exit_code(result) == 1
+
+
+@pytest.mark.parametrize("yield_sidecar", [False, True])
+def test_streamed_snapshot_counts_onnx_companion_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     requires_symlinks: None,
+    yield_sidecar: bool,
 ) -> None:
-    """Custom HF_HOME cache roots should preserve symlink handling in streaming scans."""
-    monkeypatch.setenv("HF_HOME", str(tmp_path / "custom-hf-home"))
-    cache_dir = tmp_path / "custom-hf-home" / "hub" / "models--test-model"
-    snapshots_dir = cache_dir / "snapshots" / "abc123"
-    blobs_dir = cache_dir / "blobs"
-    snapshots_dir.mkdir(parents=True)
-    blobs_dir.mkdir(parents=True)
-
-    blob_path = blobs_dir / "blob123"
-    with blob_path.open("wb") as f:
-        pickle.dump({"data": "safe"}, f)
-
-    model_link = snapshots_dir / "model.pkl"
-    os.symlink(os.path.relpath(blob_path, model_link.parent), model_link)
+    cache = tmp_path / "hub"
+    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
+    snapshot, model, sidecar = _write_onnx_cache_snapshot(tmp_path, cache / "models--test--model")
+    size = model.stat().st_size + sidecar.stat().st_size
+    model_link = snapshot / "model.onnx"
+    if yield_sidecar:
+        files = list(iterate_files_streaming(snapshot))
+        assert {path for path, _ in files} == {model_link, snapshot / "model.onnx_data"}
+    else:
+        files = [(model_link, True)]
 
     result = scan_model_streaming(
-        file_generator=iterate_files_streaming(snapshots_dir),
-        timeout=30,
+        iter(files),
         delete_after_scan=False,
-        scan_root=str(snapshots_dir),
-        cache_enabled=False,
-    )
-
-    path_traversal_issues = [i for i in result.issues if "path traversal" in i.message.lower()]
-    assert result.files_scanned == 1
-    assert len(path_traversal_issues) == 0
-
-
-def test_scan_model_streaming_symlink_reports_source_path_consistently(
-    tmp_path: Path,
-    requires_symlinks: None,
-) -> None:
-    """Streaming scans should report source paths even when scanning a resolved symlink target."""
-    base_dir = tmp_path / "base"
-    nested_dir = base_dir / "nested"
-    nested_dir.mkdir(parents=True)
-
-    resolved_target = nested_dir / "model.pkl"
-    with resolved_target.open("wb") as f:
-        pickle.dump({"data": "safe"}, f)
-
-    source_link = base_dir / "link.pkl"
-    source_link.symlink_to(resolved_target.relative_to(source_link.parent))
-
-    with patch("modelaudit.core.scan_file") as mock_scan:
-        mock_scan.return_value = create_mock_location_scan_result(resolved_target)
-
-        result = scan_model_streaming(
-            file_generator=iter([(source_link, True)]),
-            timeout=30,
-            delete_after_scan=False,
-            scan_root=str(base_dir),
-            cache_enabled=False,
-        )
-
-    assert mock_scan.call_args[0][0] == str(resolved_target)
-    assert result.files_scanned == 1
-    assert result.assets[0].path == str(source_link)
-    assert result.assets[0].size == resolved_target.stat().st_size
-
-    metadata = result.file_metadata[str(source_link)].model_dump()
-    assert metadata["source_path"] == str(source_link)
-    assert metadata["resolved_path"] == str(resolved_target)
-
-    assert result.issues[0].location == f"{source_link}:payload"
-    check_locations = {check.name: check.location for check in result.checks}
-    assert check_locations["Suspicious Payload"] == f"{source_link}:payload"
-    assert check_locations["Layout Inspection"] == f"{source_link} (weights)"
-
-
-def test_scan_model_streaming_hf_cache_symlink_reports_snapshot_path(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    requires_symlinks: None,
-) -> None:
-    """HuggingFace cache symlinks should keep snapshot paths in streamed results."""
-    hf_home = tmp_path / ".cache" / "huggingface"
-    monkeypatch.setenv("HF_HOME", str(hf_home))
-    cache_dir = hf_home / "hub" / "models--test-model"
-    snapshots_dir = cache_dir / "snapshots" / "abc123"
-    blobs_dir = cache_dir / "blobs"
-    snapshots_dir.mkdir(parents=True)
-    blobs_dir.mkdir(parents=True)
-
-    blob_path = blobs_dir / "blob123"
-    with blob_path.open("wb") as f:
-        pickle.dump({"data": "safe"}, f)
-
-    model_link = snapshots_dir / "model.pkl"
-    os.symlink(os.path.relpath(blob_path, model_link.parent), model_link)
-
-    with patch("modelaudit.core.scan_file") as mock_scan:
-        mock_scan.return_value = create_mock_location_scan_result(blob_path, issue_suffix="", check_suffix=":tensor")
-
-        result = scan_model_streaming(
-            file_generator=iterate_files_streaming(snapshots_dir),
-            timeout=30,
-            delete_after_scan=False,
-            scan_root=str(snapshots_dir),
-            cache_enabled=False,
-        )
-
-    assert mock_scan.call_args[0][0] == str(blob_path)
-    assert result.files_scanned == 1
-    assert result.assets[0].path == str(model_link)
-
-    metadata = result.file_metadata[str(model_link)].model_dump()
-    assert metadata["source_path"] == str(model_link)
-    assert metadata["resolved_path"] == str(blob_path)
-
-    assert result.issues[0].location == str(model_link)
-    check_locations = {check.name: check.location for check in result.checks}
-    assert check_locations["Suspicious Payload"] == str(model_link)
-    assert check_locations["Layout Inspection"] == f"{model_link}:tensor"
-
-
-def test_scan_model_streaming_hf_cache_onnx_external_data_uses_snapshot_alias(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    requires_symlinks: None,
-) -> None:
-    """Streaming scans over trusted HF cache aliases should keep ONNX sidecar context."""
-    cache_hub = tmp_path / "hf-hub"
-    monkeypatch.setenv("HF_HUB_CACHE", str(cache_hub))
-    cache_root = cache_hub / "models--test--model"
-    snapshot_dir, _, _ = _write_onnx_cache_snapshot(tmp_path, cache_root)
-
-    result = scan_model_streaming(
-        file_generator=iterate_files_streaming(snapshot_dir),
-        timeout=30,
-        delete_after_scan=False,
-        scan_root=str(snapshot_dir),
-        cache_enabled=False,
+        scan_root=str(snapshot),
         scanners=["onnx"],
-        skip_file_types=False,
+        max_total_size=size,
+        cache_enabled=False,
     )
 
-    failed_external = [
-        check
-        for check in result.checks
-        if check.name == "External Data Reference Check" and check.status.value == "failed"
-    ]
-    passed_external = [
-        check
-        for check in result.checks
-        if check.name == "External Data Reference Check"
-        and check.status.value == "passed"
-        and check.details.get("file") == "model.onnx_data"
-    ]
-    symlink_traversal_checks = [
-        check for check in result.checks if check.name == "CVE-2026-34447: External Data Symlink Traversal"
-    ]
-
-    assert failed_external == []
-    assert len(passed_external) == 1
-    assert symlink_traversal_checks == []
+    assert _external_references(result) == [(CheckStatus.PASSED, "model.onnx_data")]
+    assert result.bytes_scanned == size
+    assert result.content_hash == compute_aggregate_hash([compute_sha256_hash(model), compute_sha256_hash(sidecar)])
     assert_only_onnx_external_schema_validation_skipped(result)
-
-
-def test_scan_model_streaming_hf_cache_onnx_external_data_dedupes_yielded_alias_sidecar(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    requires_symlinks: None,
-) -> None:
-    """A yielded HF sidecar alias should count once when also used as ONNX context."""
-    cache_hub = tmp_path / "hf-hub"
-    monkeypatch.setenv("HF_HUB_CACHE", str(cache_hub))
-    cache_root = cache_hub / "models--test--model"
-    snapshot_dir, model_blob, sidecar_blob = _write_onnx_cache_snapshot(tmp_path, cache_root)
-    model_link = snapshot_dir / "model.onnx"
-    sidecar_link = snapshot_dir / "model.onnx_data"
-
-    yielded_paths = {path for path, _is_last in iterate_files_streaming(snapshot_dir)}
-    assert yielded_paths == {model_link, sidecar_link}
-
-    unique_bytes = model_blob.stat().st_size + sidecar_blob.stat().st_size
-    expected_hash = compute_aggregate_hash([compute_sha256_hash(model_link), compute_sha256_hash(sidecar_link)])
-
-    def scan_file_side_effect(path: str, config: dict[str, Any]) -> ScanResult:
-        return create_mock_scan_result(bytes_scanned=Path(path).stat().st_size)
-
-    with patch("modelaudit.core.scan_file", side_effect=scan_file_side_effect):
-        result = scan_model_streaming(
-            file_generator=iterate_files_streaming(snapshot_dir),
-            timeout=30,
-            delete_after_scan=False,
-            scan_root=str(snapshot_dir),
-            cache_enabled=False,
-            max_total_size=unique_bytes,
-            scanners=["onnx"],
-            skip_file_types=False,
-        )
-
-    assert result.bytes_scanned == unique_bytes
-    assert result.content_hash == expected_hash
-    assert not any("Total scan size limit exceeded" in issue.message for issue in result.issues)
-    assert determine_exit_code(result) == 0
 
 
 def _write_external_onnx_pair_with_impossible_msgpack_length(model: Path, sidecar: Path) -> None:
@@ -3472,13 +2069,7 @@ def test_scan_model_streaming_scans_consumed_scannable_onnx_external_data_alias(
         [compute_sha256_hash(model_path), compute_sha256_hash(sidecar_path), compute_sha256_hash(sidecar_path)]
     )
 
-    result = scan_model_streaming(
-        file_generator=iter([(model_path, False), (sidecar_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-        scanners=["onnx", "pickle"],
-    )
+    result = _scan_paths(model_path, sidecar_path, cache_enabled=False, scanners=["onnx", "pickle"])
 
     pickle_issues = [
         issue
@@ -3490,403 +2081,141 @@ def test_scan_model_streaming_scans_consumed_scannable_onnx_external_data_alias(
     assert result.content_hash != duplicate_sidecar_hash
 
 
-def test_scan_model_streaming_hf_cache_context_only_onnx_external_data_contributes_hash_and_size(
+@pytest.mark.parametrize("header_acquired", [True, False])
+def test_remote_header_result_neither_scans_nor_deletes_local_namesake(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    requires_symlinks: None,
+    header_acquired: bool,
 ) -> None:
-    """Trusted HF snapshot sidecar aliases should be hashed even when yielded only as context."""
-    cache_hub = tmp_path / "hf-hub"
-    monkeypatch.setenv("HF_HUB_CACHE", str(cache_hub))
-    cache_root = cache_hub / "models--test--model"
-    snapshot_dir, model_blob, sidecar_blob = _write_onnx_cache_snapshot(tmp_path, cache_root)
-    model_link = snapshot_dir / "model.onnx"
-    sidecar_link = snapshot_dir / "model.onnx_data"
-    expected_hash = compute_aggregate_hash([compute_sha256_hash(model_link), compute_sha256_hash(sidecar_link)])
-
-    result = scan_model_streaming(
-        file_generator=iter([(model_link, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        scan_root=str(snapshot_dir),
-        cache_enabled=False,
-        scanners=["onnx"],
-        skip_file_types=False,
-    )
-
-    assert_only_onnx_external_schema_validation_skipped(result)
-    assert result.files_scanned == 1
-    assert result.content_hash == expected_hash
-    assert result.bytes_scanned >= model_blob.stat().st_size + sidecar_blob.stat().st_size
-
-
-def test_scan_model_streaming_hf_cache_onnx_external_data_rejects_nested_cache_lookalike(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    requires_symlinks: None,
-) -> None:
-    """Nested models--* lookalikes must not gain trusted HF cache alias handling."""
-    cache_hub = tmp_path / "hf-hub"
-    monkeypatch.setenv("HF_HUB_CACHE", str(cache_hub))
-    fake_cache_root = cache_hub / "scratch" / "models--test--model"
-    snapshot_dir, _, _ = _write_onnx_cache_snapshot(tmp_path, fake_cache_root)
-
-    result = scan_model_streaming(
-        file_generator=iterate_files_streaming(snapshot_dir),
-        timeout=30,
-        delete_after_scan=False,
-        scan_root=str(snapshot_dir),
-        cache_enabled=False,
-        scanners=["onnx"],
-        skip_file_types=False,
-    )
-
-    traversal_issues = [issue for issue in result.issues if "path traversal" in issue.message.lower()]
-    passed_external = [
-        check
-        for check in result.checks
-        if check.name == "External Data Reference Check"
-        and check.status.value == "passed"
-        and check.details.get("file") == "model.onnx_data"
-    ]
-
-    assert traversal_issues
-    assert passed_external == []
-    assert determine_exit_code(result) == 1
-
-
-def test_scan_model_streaming_with_deletion(temp_test_files: list[Path]) -> None:
-    """Test that files are deleted after scanning in streaming mode."""
-
-    with patch("modelaudit.core.scan_file") as mock_scan:
-        mock_scan.side_effect = [create_mock_scan_result(bytes_scanned=100) for _ in temp_test_files]
-
-        # Verify files exist before scan
-        for f in temp_test_files:
-            assert f.exists()
-
-        # Run streaming scan with deletion
-        result = scan_model_streaming(
-            file_generator=_file_generator(temp_test_files),
-            timeout=30,
-            delete_after_scan=True,
-        )
-
-        # Verify files were deleted
-        for f in temp_test_files:
-            assert not f.exists()
-
-    # Verify scan completed
-    assert result.files_scanned == 3
-    assert result.content_hash is not None
-
-
-def test_scan_model_streaming_precomputed_remote_result_does_not_delete_local_match(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Precomputed remote scans must not unlink same-named local files."""
     monkeypatch.chdir(tmp_path)
-    local_match = Path("model.safetensors")
-    local_match.write_bytes(b"local file that was never streamed")
-    remote_path = "hf://test/model@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/model.safetensors"
-    precomputed = ScanResult(scanner_name="safetensors")
-    precomputed.bytes_scanned = 32
-    precomputed.metadata.update(
-        {
-            "remote_header_only": True,
-            "remote_source_path": remote_path,
-            "source_path": remote_path,
-        }
-    )
-    precomputed.add_check(
-        name="Remote SafeTensors Header Integrity",
-        passed=True,
-        message="Remote SafeTensors header was scanned with bounded range reads",
+    local = Path("model.safetensors")
+    local.write_bytes(b"local contents")
+    remote = "hf://test/model@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/model.safetensors"
+    scan = ScanResult(scanner_name="safetensors")
+    scan.bytes_scanned = 8
+    scan.metadata.update(remote_header_only=True, remote_source_path=remote)
+    if not header_acquired:
+        scan.metadata.update(
+            operational_error=True,
+            scan_outcome="inconclusive",
+            scan_outcome_reason="remote_safetensors_header_range_failed",
+        )
+    scan.add_check(
+        name="Header Acquisition",
+        passed=header_acquired,
+        message="Fetched header",
         severity=IssueSeverity.INFO,
-        location=remote_path,
+        location=remote,
     )
-    precomputed.finish(success=True)
-
-    result = scan_model_streaming(
-        file_generator=iter([(local_match, True, precomputed)]),
-        timeout=30,
-        delete_after_scan=True,
-    )
-
-    assert local_match.exists()
-    assert result.files_scanned == 1
-    assert result.file_metadata[remote_path].model_dump()["remote_header_only"] is True
-    assert result.assets
-
-
-def test_scan_model_streaming_preserves_precomputed_inconclusive_failure_without_cache_write() -> None:
-    """A failed source-native result must remain an operational failure and bypass local caching."""
-    source_path = "hf://test/model@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/model.safetensors"
-    precomputed = ScanResult(scanner_name="safetensors")
-    precomputed.bytes_scanned = 8
-    precomputed.metadata.update(
-        {
-            "remote_header_only": True,
-            "remote_source_path": source_path,
-            "source_path": source_path,
-            "analysis_incomplete": True,
-            "scan_outcome": "inconclusive",
-            "scan_outcome_reason": "remote_safetensors_header_range_failed",
-            "scan_outcome_reasons": ["remote_safetensors_header_range_failed"],
-            "operational_error": True,
-            "operational_error_reason": "remote_safetensors_header_range_failed",
-        }
-    )
-    precomputed.add_check(
-        name="Remote SafeTensors Header Acquisition",
-        passed=False,
-        message="Remote SafeTensors header could not be acquired",
-        severity=IssueSeverity.INFO,
-        location=source_path,
-        details={
-            "analysis_incomplete": True,
-            "scan_outcome": "inconclusive",
-            "scan_outcome_reason": "remote_safetensors_header_range_failed",
-            "operational_error": True,
-        },
-    )
-    precomputed.finish(success=False)
+    scan.finish(success=header_acquired)
 
     with (
-        patch("modelaudit.core.scan_file") as mock_scan_file,
-        patch("modelaudit.cache.scan_results_cache.ScanResultsCache.store_result") as mock_cache_store,
+        patch("modelaudit.core.scan_file") as local_scan,
+        patch("modelaudit.cache.scan_results_cache.ScanResultsCache.store_result") as cache_write,
     ):
-        result = scan_model_streaming(
-            file_generator=iter([(Path("model.safetensors"), True, precomputed)]),
-            timeout=30,
-            delete_after_scan=True,
-            cache_enabled=True,
-        )
+        result = scan_model_streaming(iter([(local, True, scan)]), cache_enabled=True)
 
-    assert result.success is False
-    assert result.has_errors is True
+    local_scan.assert_not_called()
+    cache_write.assert_not_called()
+    assert local.read_bytes() == b"local contents"
     assert result.files_scanned == 1
     assert result.bytes_scanned == 8
-    assert determine_exit_code(result) == 2
-    assert result.file_metadata[source_path].model_dump()["scan_outcome"] == "inconclusive"
-    mock_scan_file.assert_not_called()
-    mock_cache_store.assert_not_called()
+    assert result.content_hash is None
+    assert [(asset.path, asset.is_streamed) for asset in result.assets] == [(remote, True)]
+    assert result.file_metadata[remote]["remote_header_only"] is True
+    assert result.checks[0].location == remote
+    if header_acquired:
+        assert determine_exit_code(result) == 0
+    else:
+        assert result.file_metadata[remote]["scan_outcome"] == "inconclusive"
+        assert result.file_metadata[remote]["scan_outcome_reason"] == "remote_safetensors_header_range_failed"
+        assert result.has_errors is True
+        assert determine_exit_code(result) == 2
 
 
-def test_scan_model_streaming_critical_findings_do_not_set_operational_errors(
-    temp_test_files: list[Path],
-) -> None:
-    """Security findings in streaming mode should still return the security exit code."""
+@pytest.mark.parametrize("malicious", [True, False])
+def test_interrupted_source_retains_prefix_findings_but_withholds_hash(tmp_path: Path, malicious: bool) -> None:
+    path = tmp_path / "prefix.pkl"
+    if malicious:
+        create_malicious_pickle(path)
+    else:
+        path.write_bytes(b"I1\n.")
+    size = path.stat().st_size
 
-    def file_generator():
-        yield (temp_test_files[0], True)
+    def files() -> Iterator[tuple[Path, bool]]:
+        yield path, False
+        raise OSError("transfer interrupted")
 
-    finding = ScanResult(scanner_name="test_scanner")
-    finding.bytes_scanned = 1024
-    finding.success = True
-    finding.add_issue(
-        "Detected malicious payload",
-        severity=IssueSeverity.CRITICAL,
-        location=str(temp_test_files[0]),
-    )
+    result = scan_model_streaming(files())
 
-    with patch("modelaudit.core.scan_file") as mock_scan:
-        mock_scan.return_value = finding
-
-        result = scan_model_streaming(
-            file_generator=file_generator(),
-            timeout=30,
-            delete_after_scan=False,
-        )
-
+    assert not path.exists()
     assert result.files_scanned == 1
-    assert len(result.issues) == 1
-    assert result.issues[0].message == "Detected malicious payload"
-    assert result.issues[0].severity == IssueSeverity.CRITICAL
-    assert result.issues[0].location == str(temp_test_files[0])
-    assert result.has_errors is False
-    assert result.success is True
-    assert determine_exit_code(result) == 1
-
-
-def test_scan_model_streaming_late_source_failure_preserves_critical_findings(tmp_path: Path) -> None:
-    streamed_file = tmp_path / "synthetic-malicious.pkl"
-    streamed_file.write_bytes(b"synthetic pickle payload")
-
-    def file_generator() -> Iterator[tuple[Path, bool]]:
-        yield streamed_file, False
-        raise RuntimeError("late synthetic stream failure")
-
-    finding = ScanResult(scanner_name="pickle")
-    finding.bytes_scanned = streamed_file.stat().st_size
-    finding.add_issue(
-        "Detected malicious payload before stream failure",
-        severity=IssueSeverity.CRITICAL,
-        location=str(streamed_file),
-    )
-    finding.finish(success=True)
-
-    with patch("modelaudit.core.scan_file", return_value=finding):
-        result = scan_model_streaming(
-            file_generator=file_generator(),
-            timeout=30,
-            delete_after_scan=False,
+    assert result.bytes_scanned == size
+    assert result.content_hash is None
+    assert [asset.path for asset in result.assets] == [str(path)]
+    assert (
+        any(
+            issue.severity == IssueSeverity.CRITICAL and "os.system" in issue.message and issue.location == str(path)
+            for issue in result.issues
         )
-
-    interruption_issues = [issue for issue in result.issues if issue.type == "streaming_source_interrupted"]
-    assert result.files_scanned == 1
-    assert result.bytes_scanned == streamed_file.stat().st_size
-    assert any(
-        issue.message == "Detected malicious payload before stream failure"
-        and issue.severity == IssueSeverity.CRITICAL
-        and issue.location == str(streamed_file)
-        for issue in result.issues
+        is malicious
     )
-    assert len(interruption_issues) == 1
-    interruption_details = interruption_issues[0].details
-    assert interruption_details["operational_error"] is True
-    assert interruption_details["scan_outcome"] == "inconclusive"
-    assert interruption_details["scan_outcome_reason"] == "streaming_source_interrupted"
-    assert interruption_details["files_scanned_before_failure"] == 1
-    assert "huggingface_acquisition_error" not in interruption_details.get("scan_outcome_reasons", [])
-    assert not any(issue.details.get("acquisition_error") is True for issue in result.issues)
+    failures = [i.details for i in result.issues if i.type == "streaming_source_interrupted"]
+    assert len(failures) == 1
+    assert failures[0]["operational_error"] is True
+    assert failures[0]["scan_outcome"] == "inconclusive"
+    assert failures[0]["scan_outcome_reason"] == "streaming_source_interrupted"
+    assert failures[0]["files_scanned_before_failure"] == 1
+    assert not any(i.details.get("acquisition_error") for i in result.issues)
     assert result.has_errors is True
     assert result.success is False
     assert determine_exit_code(result) == 2
 
 
-def test_scan_model_streaming_late_source_failure_after_benign_prefix_fails_closed(tmp_path: Path) -> None:
-    streamed_file = tmp_path / "synthetic-benign.pkl"
-    streamed_file.write_bytes(b"synthetic benign payload")
-
-    def file_generator() -> Iterator[tuple[Path, bool]]:
-        yield streamed_file, False
-        raise OSError("late synthetic stream failure")
-
-    clean_result = ScanResult(scanner_name="pickle")
-    clean_result.bytes_scanned = streamed_file.stat().st_size
-    clean_result.finish(success=True)
-
-    with patch("modelaudit.core.scan_file", return_value=clean_result):
-        result = scan_model_streaming(
-            file_generator=file_generator(),
-            timeout=30,
-            delete_after_scan=False,
-        )
-
-    interruption_issues = [issue for issue in result.issues if issue.type == "streaming_source_interrupted"]
-    assert result.files_scanned == 1
-    assert result.bytes_scanned == streamed_file.stat().st_size
-    assert str(streamed_file) in result.file_metadata
-    assert len(interruption_issues) == 1
-    assert interruption_issues[0].severity == IssueSeverity.INFO
-    assert interruption_issues[0].details["operational_error"] is True
-    assert interruption_issues[0].details["scan_outcome"] == "inconclusive"
-    assert interruption_issues[0].details["scan_outcome_reason"] == "streaming_source_interrupted"
-    assert not any(issue.severity in (IssueSeverity.WARNING, IssueSeverity.CRITICAL) for issue in result.issues)
-    assert not any(issue.details.get("acquisition_error") is True for issue in result.issues)
-    assert result.has_errors is True
-    assert result.success is False
-    assert determine_exit_code(result) == 2
-
-
-def test_scan_model_streaming_informational_failed_scan_does_not_set_operational_errors(
-    temp_test_files: list[Path],
+@pytest.mark.parametrize(("has_finding", "expected_exit"), [(False, 2), (True, 1)])
+def test_stream_normalizes_unsuccessful_result_without_declared_outcome(
+    tmp_path: Path,
+    has_finding: bool,
+    expected_exit: int,
 ) -> None:
-    """Informational failed scans should not override security findings with exit code 2."""
+    incomplete = tmp_path / "trailing.npy"
+    incomplete.write_bytes(b"sample")
+    scan = ScanResult(scanner_name="numpy")
+    scan.add_issue("Trailing bytes after embedded pickle", severity=IssueSeverity.INFO)
+    scan.finish(success=False)
+    paths = [incomplete]
+    results = [scan]
+    if has_finding:
+        malicious = create_malicious_pickle(tmp_path / "malicious.pkl")
+        paths.append(malicious)
+        results.append(scan_file(str(malicious)))
 
-    def file_generator():
-        yield (temp_test_files[0], False)
-        yield (temp_test_files[1], True)
+    with patch("modelaudit.core.scan_file", side_effect=results):
+        result = _scan_paths(*paths)
 
-    info_result = ScanResult(scanner_name="numpy")
-    info_result.add_issue(
-        "Object-dtype payload contains trailing bytes after the embedded pickle stream",
-        severity=IssueSeverity.INFO,
-        location="trailing.npy",
-    )
-    info_result.finish(success=False)
-
-    with patch("modelaudit.core.scan_file") as mock_scan:
-        mock_scan.side_effect = [info_result, create_mock_scan_result(with_critical_issue=True)]
-
-        result = scan_model_streaming(
-            file_generator=file_generator(),
-            timeout=30,
-            delete_after_scan=False,
-        )
-
-    assert result.files_scanned == 2
-    assert result.success is False
-    assert result.has_errors is False
-    assert determine_exit_code(result) == 1
-
-
-def test_scan_model_streaming_bare_failed_scan_fails_closed(
-    temp_test_files: list[Path],
-) -> None:
-    """Streaming dict aggregation should preserve bare failed-scan inconclusive metadata."""
-
-    def file_generator() -> Iterator[tuple[Path, bool]]:
-        yield (temp_test_files[0], True)
-
-    info_result = ScanResult(scanner_name="numpy")
-    info_result.add_issue(
-        "Object-dtype payload contains trailing bytes after the embedded pickle stream",
-        severity=IssueSeverity.INFO,
-        location=str(temp_test_files[0]),
-    )
-    info_result.finish(success=False)
-
-    with patch("modelaudit.core.scan_file", return_value=info_result):
-        result = scan_model_streaming(
-            file_generator=file_generator(),
-            timeout=30,
-            delete_after_scan=False,
-        )
-
-    metadata = result.file_metadata[str(temp_test_files[0])]
+    metadata = result.file_metadata[str(incomplete)]
     assert metadata["scan_outcome"] == "inconclusive"
     assert "scanner_reported_unsuccessful_without_outcome" in metadata["scan_outcome_reasons"]
+    assert result.files_scanned == len(paths)
     assert result.has_errors is False
     assert result.success is False
-    assert determine_exit_code(result) == 2
+    assert determine_exit_code(result) == expected_exit
 
 
-def test_scan_model_streaming_operational_info_failure_sets_exit_code_2(
-    temp_test_files: list[Path],
-) -> None:
-    """Informational coverage failures must still fail closed when flagged as operational."""
+def test_stream_propagates_operational_coverage_failure(tmp_path: Path) -> None:
+    path = tmp_path / "large.pkl"
+    path.write_bytes(b"I1\n.")
+    scan = ScanResult(scanner_name="pickle")
+    scan.add_check(name="Coverage", passed=False, message="Analysis unavailable", severity=IssueSeverity.INFO)
+    scan.metadata.update(operational_error=True, operational_error_reason="unsupported_bounded_large_file_analysis")
+    scan.finish(success=False)
 
-    def file_generator():
-        yield (temp_test_files[0], True)
+    with patch("modelaudit.core.scan_file", return_value=scan):
+        result = _scan_paths(path)
 
-    info_result = ScanResult(scanner_name="pickle")
-    info_result.add_check(
-        name="Large File Coverage Check",
-        passed=False,
-        message=(
-            "Error scanning file: scanner pickle does not support bounded large-file analysis "
-            "for this file size; aborting to avoid partial coverage."
-        ),
-        severity=IssueSeverity.INFO,
-        location=str(temp_test_files[0]),
-    )
-    info_result.metadata["operational_error"] = True
-    info_result.metadata["operational_error_reason"] = "unsupported_bounded_large_file_analysis"
-    info_result.finish(success=False)
-
-    with patch("modelaudit.core.scan_file", return_value=info_result):
-        result = scan_model_streaming(
-            file_generator=file_generator(),
-            timeout=30,
-            delete_after_scan=False,
-        )
-
-    assert result.files_scanned == 1
-    assert result.success is False
+    assert result.file_metadata[str(path)]["operational_error_reason"] == "unsupported_bounded_large_file_analysis"
     assert result.has_errors is True
+    assert result.success is False
     assert determine_exit_code(result) == 2
 
 
@@ -3898,7 +2227,8 @@ def test_scan_model_streaming_oversized_renamed_safetensors_fails_before_hashing
     header_len = SAFETENSORS_ROUTING_HEADER_PARSE_BYTES + 1
     with payload.open("wb") as handle:
         handle.write(struct.pack("<Q", header_len))
-        handle.write(b"{")
+        # Keep the plausible SafeTensors opener, then end the unrelated MessagePack probe.
+        handle.write(b"{\xc1")
         handle.truncate(8 + header_len + 1)
 
     monkeypatch.setattr(
@@ -3911,12 +2241,7 @@ def test_scan_model_streaming_oversized_renamed_safetensors_fails_before_hashing
         lambda _self, _path: pytest.fail("streaming bounded SafeTensors failure must not run scanner hashes"),
     )
 
-    result = scan_model_streaming(
-        file_generator=iter([(payload, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-    )
+    result = _scan_paths(payload, cache_enabled=False)
 
     assert result.files_scanned == 1
     assert result.success is False
@@ -3938,12 +2263,7 @@ def test_scan_model_streaming_defers_hash_for_large_valid_hdf5_userblock_beyond_
         lambda _path: pytest.fail("streaming large file-backed HDF5 artifact must not be whole-file hashed"),
     )
 
-    result = scan_model_streaming(
-        file_generator=iter([(payload, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-    )
+    result = _scan_paths(payload, cache_enabled=False)
 
     metadata = result.file_metadata[str(payload)]
     assert result.files_scanned == 1
@@ -3967,13 +2287,7 @@ def test_scan_model_streaming_does_not_hash_files_over_max_file_size(
         lambda _path: pytest.fail("streaming oversized file must not be hashed before rejection"),
     )
 
-    result = scan_model_streaming(
-        file_generator=iter([(payload, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        max_file_size=64,
-        cache_enabled=False,
-    )
+    result = _scan_paths(payload, max_file_size=64, cache_enabled=False)
 
     assert result.files_scanned == 1
     assert result.success is False
@@ -3986,8 +2300,8 @@ def test_scan_model_streaming_preserves_pretransferred_bytes_across_max_file_siz
     payload = tmp_path / "selected-index.json"
     payload.write_bytes(b"X" * 128)
     accounting = StreamedSourceByteAccounting(
-        pretransferred_bytes=payload.stat().st_size,
-        source_bytes_preaccounted=payload.stat().st_size,
+        pretransferred_bytes=140,  # 128 source bytes plus an earlier 12-byte probe
+        source_bytes_preaccounted=128,
     )
 
     result = scan_model_streaming(
@@ -3998,7 +2312,7 @@ def test_scan_model_streaming_preserves_pretransferred_bytes_across_max_file_siz
         cache_enabled=False,
     )
 
-    assert result.bytes_scanned == payload.stat().st_size
+    assert result.bytes_scanned == 140
     assert result.files_scanned == 1
     assert result.success is False
     assert any(issue.message.startswith("File too large to scan") for issue in result.issues)
@@ -4049,116 +2363,39 @@ def test_streamed_source_byte_accounting_rejects_invalid_source_path(source_path
         StreamedSourceByteAccounting(source_path=cast(Any, source_path))
 
 
-def test_scan_model_streaming_fails_closed_after_max_total_size(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    payload = tmp_path / "oversized.pkl"
-    payload.write_bytes(pickle.dumps({"safe": True}) + b"X" * 128)
-    later = tmp_path / "later.pkl"
-    later.write_bytes(pickle.dumps({"safe": "later"}))
-    scan_result = ScanResult(scanner_name="bounded_test")
-    scan_result.bytes_scanned = 128
-    scan_result.finish(success=True)
-    hashed_paths: list[Path] = []
-    file_hash = "a" * 64
-
-    def track_hash(path: Path) -> str:
-        hashed_paths.append(path)
-        return file_hash
-
-    monkeypatch.setattr("modelaudit.utils.helpers.file_hash.compute_sha256_hash", track_hash)
-    monkeypatch.setattr("modelaudit.core.scan_file", lambda _path, **_kwargs: scan_result)
-
-    result = scan_model_streaming(
-        file_generator=iter([(payload, False), (later, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        max_total_size=64,
-        cache_enabled=False,
-    )
-
-    assert hashed_paths == [payload]
-    assert result.files_scanned == 1
-    assert result.success is False
-    assert determine_exit_code(result) == 2
-    assert any(issue.message.startswith("Total scan size limit exceeded") for issue in result.issues)
-    assert result.content_hash is None
-
-
-def test_scan_model_streaming_stops_hashing_at_max_total_size(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_stream_stops_before_processing_next_file_after_scan_byte_limit(tmp_path: Path) -> None:
     first = tmp_path / "first.pkl"
-    first.write_bytes(b"A" * 32)
-    second = tmp_path / "second.pkl"
-    second.write_bytes(b"B" * 33)
-    third = tmp_path / "third.pkl"
-    third.write_bytes(b"C")
-    hashed_paths: list[Path] = []
-    first_hash = "a" * 64
+    first.write_bytes(b"I1\n.")
+    later = create_malicious_pickle(tmp_path / "later.pkl")
 
-    def track_hash(path: Path) -> str:
-        hashed_paths.append(path)
-        return first_hash
+    result = _scan_paths(first, later, delete_after_scan=True, max_total_size=3, cache_enabled=False)
 
-    monkeypatch.setattr("modelaudit.utils.helpers.file_hash.compute_sha256_hash", track_hash)
-    monkeypatch.setattr("modelaudit.core.scan_file", lambda _path, **_kwargs: create_mock_scan_result(bytes_scanned=1))
-
-    result = scan_model_streaming(
-        file_generator=iter([(first, False), (second, False), (third, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        max_total_size=64,
-        cache_enabled=False,
-    )
-
-    assert hashed_paths == [first, second]
-    assert result.files_scanned == 3
+    assert not first.exists() and later.exists()
+    assert result.files_scanned == 1
+    assert result.bytes_scanned == 4
+    assert [a.path for a in result.assets] == [str(first)]
+    assert any(i.details.get("max_total_size") == 3 for i in result.issues)
     assert result.content_hash is None
-    assert result.success is True
+    assert determine_exit_code(result) == 2
 
 
-def test_scan_model_streaming_content_hash_deterministic():
-    """Test that content hash is deterministic for same files."""
-    # Create two files with same content
-    files1 = []
-    files2 = []
+def test_stream_omits_hash_when_archive_overhead_exceeds_hash_budget(tmp_path: Path) -> None:
+    first = tmp_path / "first.pkl"
+    first.write_bytes(b"I1\n.")
+    archive = create_mock_pytorch_zip(tmp_path / "archive.pt")
+    later = tmp_path / "later.pkl"
+    later.write_bytes(b"I1\n.")
+    budget = first.stat().st_size + archive.stat().st_size - 1
 
-    for _i in range(2):
-        with tempfile.NamedTemporaryFile(mode="w", delete=False) as tmp:
-            tmp.write("Same content")
-            files1.append(Path(tmp.name))
+    with patch("modelaudit.utils.helpers.file_hash.compute_sha256_hash", wraps=compute_sha256_hash) as hash_file:
+        result = _scan_paths(first, archive, later, max_total_size=budget, cache_enabled=False)
 
-    for _i in range(2):
-        with tempfile.NamedTemporaryFile(mode="w", delete=False) as tmp:
-            tmp.write("Same content")
-            files2.append(Path(tmp.name))
-
-    try:
-
-        def gen1():
-            for i, f in enumerate(files1):
-                yield (f, i == len(files1) - 1)
-
-        def gen2():
-            for i, f in enumerate(files2):
-                yield (f, i == len(files2) - 1)
-
-        with patch("modelaudit.core.scan_file") as mock_scan:
-            mock_scan.side_effect = [create_mock_scan_result() for _ in files1 + files2]
-
-            result1 = scan_model_streaming(file_generator=gen1(), timeout=30, delete_after_scan=False)
-            result2 = scan_model_streaming(file_generator=gen2(), timeout=30, delete_after_scan=False)
-
-            # Same content should produce same hash
-            assert result1.content_hash == result2.content_hash
-
-    finally:
-        for file_path in files1 + files2:
-            if file_path.exists():
-                file_path.unlink()
+    # Hashing counts the full archive, scanner accounting counts inspected members.
+    assert [call.args[0] for call in hash_file.call_args_list] == [first, archive]
+    assert result.files_scanned == 3
+    assert 8 < result.bytes_scanned <= budget
+    assert result.content_hash is None
+    assert determine_exit_code(result) == 0
 
 
 def test_scan_model_streaming_keeps_member_hashes_separate_from_parent(tmp_path: Path) -> None:
@@ -4174,12 +2411,7 @@ def test_scan_model_streaming_keeps_member_hashes_separate_from_parent(tmp_path:
     outer_hash = hashlib.sha256(model_path.read_bytes()).hexdigest()
     malicious_hash = hashlib.sha256(malicious_payload).hexdigest()
 
-    result = scan_model_streaming(
-        file_generator=iter([(model_path, True)]),
-        timeout=30,
-        delete_after_scan=False,
-        cache_enabled=False,
-    )
+    result = _scan_paths(model_path, cache_enabled=False)
 
     metadata = result.file_metadata[str(model_path)].model_dump(mode="json", exclude_none=True)
     assert result.content_hash == compute_aggregate_hash([outer_hash])
@@ -4195,39 +2427,28 @@ def test_scan_model_streaming_keeps_member_hashes_separate_from_parent(tmp_path:
     )
 
 
-def test_scan_model_streaming_empty_generator():
-    """Test streaming scan with empty file generator."""
+def test_empty_stream_has_no_content_hash() -> None:
+    result = scan_model_streaming(iter(()))
 
-    def empty_generator():
-        return
-        yield  # Make it a generator
-
-    result = scan_model_streaming(
-        file_generator=empty_generator(),
-        timeout=30,
-        delete_after_scan=True,
-    )
-
-    # Should complete without errors but with no results
     assert result.files_scanned == 0
     assert result.bytes_scanned == 0
-    assert result.content_hash is None or result.content_hash == compute_aggregate_hash([])
+    assert result.content_hash is None
 
 
 def test_scan_model_streaming_timeout_closes_generator_and_deletes_yielded_file(tmp_path: Path) -> None:
     streamed_file = tmp_path / "streamed.pkl"
     streamed_file.write_bytes(b"payload")
     generator_closed = [False]
-    clock_calls = 0
+    now = 0.0
 
-    def fake_time() -> float:
-        nonlocal clock_calls
-        clock_calls += 1
-        return 0.0 if clock_calls == 1 else 1.0
+    def file_generator() -> Iterator[tuple[Path, bool]]:
+        nonlocal now
+        now = 1.0
+        yield from _tracked_file_generator(streamed_file, generator_closed)
 
-    retained_generator = _tracked_file_generator(streamed_file, generator_closed)
+    retained_generator = file_generator()
     with (
-        patch("modelaudit.core.time.time", side_effect=fake_time),
+        patch("modelaudit.core.time.time", lambda: now),
         patch("modelaudit.core.scan_file") as mock_scan,
     ):
         result = scan_model_streaming(
@@ -4249,17 +2470,17 @@ def test_scan_model_streaming_timeout_omits_successful_prefix_hash(
 ) -> None:
     first = tmp_path / "first.pkl"
     second = tmp_path / "second.pkl"
-    first.write_bytes(b"first")
-    second.write_bytes(b"second")
-    now = [0.0]
+    first.write_bytes(b"I1\n.")
+    second.write_bytes(b"I2\n.")
+    now = 0.0
 
     def file_generator() -> Iterator[tuple[Path, bool]]:
+        nonlocal now
         yield first, False
-        now[0] = 2.0
+        now = 2.0
         yield second, True
 
-    monkeypatch.setattr("modelaudit.core.time.time", lambda: now[0])
-    monkeypatch.setattr("modelaudit.core.scan_file", lambda _path, **_kwargs: create_mock_scan_result())
+    monkeypatch.setattr(time, "time", lambda: now)
 
     result = scan_model_streaming(
         file_generator=file_generator(),
@@ -4268,6 +2489,8 @@ def test_scan_model_streaming_timeout_omits_successful_prefix_hash(
     )
 
     assert result.files_scanned == 1
+    assert [asset.path for asset in result.assets] == [str(first)]
+    assert first.exists() and second.exists()
     assert result.has_errors is True
     assert result.success is False
     assert determine_exit_code(result) == 2
@@ -4293,98 +2516,65 @@ def test_scan_model_streaming_interruption_closes_generator_and_deletes_yielded_
     assert not streamed_file.exists()
 
 
-def test_scan_model_streaming_delete_failure_is_operational_error(
+@pytest.mark.parametrize("generator_cleanup", [True, False])
+def test_failed_unlink_is_reported_if_generator_leaves_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    generator_cleanup: bool,
 ) -> None:
-    streamed_file = tmp_path / "streamed.pkl"
-    streamed_file.write_bytes(b"payload")
-    original_unlink = Path.unlink
+    streamed = tmp_path / "streamed.pkl"
+    streamed.write_bytes(b"I1\n.")
+    unlink = Path.unlink
 
-    def fail_streamed_unlink(path: Path, missing_ok: bool = False) -> None:
-        if path == streamed_file:
+    def deny_unlink(path: Path, missing_ok: bool = False) -> None:
+        if path == streamed:
             raise PermissionError("delete denied")
-        original_unlink(path, missing_ok=missing_ok)
+        unlink(path, missing_ok=missing_ok)
 
-    monkeypatch.setattr(Path, "unlink", fail_streamed_unlink)
-    monkeypatch.setattr("modelaudit.core.scan_file", lambda _path, **_kwargs: create_mock_scan_result())
-
-    result = scan_model_streaming(
-        file_generator=iter([(streamed_file, True)]),
-        delete_after_scan=True,
-    )
-
-    assert streamed_file.exists()
-    assert result.has_errors is True
-    assert result.success is False
-    assert determine_exit_code(result) == 2
-    assert any(
-        issue.location == str(streamed_file)
-        and issue.details.get("operational_error") is True
-        and "delete denied" in issue.message
-        for issue in result.issues
-    )
-
-
-def test_scan_model_streaming_accepts_generator_fallback_cleanup(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    streamed_file = tmp_path / "streamed.pkl"
-    streamed_file.write_bytes(b"payload")
-    original_unlink = Path.unlink
-
-    def file_generator() -> Iterator[tuple[Path, bool]]:
+    def files() -> Iterator[tuple[Path, bool]]:
         try:
-            yield streamed_file, True
+            yield streamed, True
         finally:
-            original_unlink(streamed_file)
+            if generator_cleanup:
+                unlink(streamed)
 
-    def fail_streamed_unlink(path: Path, missing_ok: bool = False) -> None:
-        if path == streamed_file:
-            raise PermissionError("delete denied")
-        original_unlink(path, missing_ok=missing_ok)
+    monkeypatch.setattr(Path, "unlink", deny_unlink)
+    result = scan_model_streaming(files())
 
-    monkeypatch.setattr(Path, "unlink", fail_streamed_unlink)
-    monkeypatch.setattr("modelaudit.core.scan_file", lambda _path, **_kwargs: create_mock_scan_result())
-
-    result = scan_model_streaming(
-        file_generator=file_generator(),
-        delete_after_scan=True,
-    )
-
-    assert not streamed_file.exists()
-    assert result.has_errors is False
-    assert result.success is True
-    assert determine_exit_code(result) == 0
-    assert not any("Failed to delete streamed source" in issue.message for issue in result.issues)
+    assert result.files_scanned == 1
+    if generator_cleanup:
+        assert not streamed.exists()
+        assert not result.issues
+        assert result.success is True
+        assert determine_exit_code(result) == 0
+    else:
+        assert streamed.exists()
+        assert len(result.issues) == 1
+        issue = result.issues[0]
+        assert issue.location == str(streamed)
+        assert issue.details["operational_error"] is True
+        assert "delete denied" in issue.message
+        assert determine_exit_code(result) == 2
 
 
 def test_scan_model_streaming_close_failure_is_operational_error(tmp_path: Path) -> None:
-    streamed_file = tmp_path / "streamed.pkl"
-    streamed_file.write_bytes(b"payload")
+    streamed = tmp_path / "streamed.pkl"
+    streamed.write_bytes(b"I1\n.")
 
     class CloseFails(Iterator[tuple[Path, bool]]):
-        def __init__(self) -> None:
-            self.yielded = False
+        items = iter([(streamed, True)])
 
         def __next__(self) -> tuple[Path, bool]:
-            if self.yielded:
-                raise StopIteration
-            self.yielded = True
-            return streamed_file, True
+            return next(self.items)
 
         def close(self) -> None:
             raise OSError("close failed")
 
-    with patch("modelaudit.core.scan_file", return_value=create_mock_scan_result()):
-        result = scan_model_streaming(
-            file_generator=CloseFails(),
-            delete_after_scan=False,
-        )
+    result = scan_model_streaming(CloseFails())
 
+    assert result.files_scanned == 1
+    assert not streamed.exists()
     assert result.has_errors is True
-    assert result.success is False
     assert determine_exit_code(result) == 2
     assert any(
         issue.message == "Failed to close streaming file generator: close failed"
@@ -4393,214 +2583,24 @@ def test_scan_model_streaming_close_failure_is_operational_error(tmp_path: Path)
     )
 
 
-def test_scan_model_streaming_scan_error_handling(temp_test_files: list[Path]) -> None:
-    """Test that scan errors are handled gracefully in streaming mode."""
+def test_stream_continues_after_scanner_exception_and_omits_hash(tmp_path: Path) -> None:
+    before = tmp_path / "before.pkl"
+    before.write_bytes(b"I1\n.")
+    broken = tmp_path / "broken.pkl"
+    broken.write_bytes(b"I2\n.")
+    after = create_malicious_pickle(tmp_path / "after.pkl")
 
-    with patch("modelaudit.core.scan_file") as mock_scan:
-        # First file succeeds, second fails, third succeeds
-        mock_scan.side_effect = [
-            create_mock_scan_result(),
-            Exception("Scan failed"),
-            create_mock_scan_result(),
-        ]
+    def fail_on_broken(path: str, **kwargs: Any) -> ScanResult:
+        if path == str(broken):
+            raise OSError("scan failed")
+        return scan_file(path, **kwargs)
 
-        result = scan_model_streaming(
-            file_generator=_file_generator(temp_test_files),
-            timeout=30,
-            delete_after_scan=False,
-        )
+    with patch("modelaudit.core.scan_file", side_effect=fail_on_broken):
+        result = _scan_paths(before, broken, after, delete_after_scan=True)
 
-        # Should have errors flag set
-        assert result.has_errors is True
-        # Should have scanned 2 files (1st and 3rd)
-        assert result.files_scanned == 2
-        assert result.content_hash is None
-
-
-@pytest.mark.slow
-def test_scan_model_streaming_timeout():
-    """Test that timeout is respected in streaming mode."""
-    # Create multiple files to trigger timeout between scans
-    temp_files = []
-    for i in range(3):
-        with tempfile.NamedTemporaryFile(mode="w", delete=False) as f:
-            f.write(f"Test {i}")
-            temp_files.append(Path(f.name))
-
-    try:
-
-        def slow_generator():
-            for i, f in enumerate(temp_files):
-                yield (f, i == len(temp_files) - 1)
-
-        with patch("modelaudit.core.scan_file") as mock_scan:
-            # Make each scan take 0.5 seconds (3 files = 1.5s total)
-            def slow_scan(*args, **kwargs):
-                time.sleep(0.5)
-                return create_mock_scan_result()
-
-            mock_scan.side_effect = slow_scan
-
-            # Set timeout to 1 second (should complete 1-2 files, then timeout)
-            result = scan_model_streaming(
-                file_generator=slow_generator(),
-                timeout=1,  # 1 second timeout
-                delete_after_scan=False,
-            )
-
-            # Should timeout and have errors
-            assert result.has_errors is True
-            # Should have scanned at least 1 file but not all 3
-            assert 1 <= result.files_scanned < 3
-
-    finally:
-        for file_path in temp_files:
-            if file_path.exists():
-                file_path.unlink()
-
-
-def test_compute_aggregate_hash_empty_list():
-    """Test aggregate hash computation with empty list."""
-    result = compute_aggregate_hash([])
-    # Should return hash of empty string
-    expected = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    assert result == expected
-
-
-def test_compute_aggregate_hash_single_hash():
-    """Test aggregate hash computation with single hash."""
-    file_hash = "a" * 64  # Mock SHA256 hash
-    result = compute_aggregate_hash([file_hash])
-    assert len(result) == 64
-    assert result != file_hash  # Should be different (hash of hash)
-
-
-def test_compute_aggregate_hash_multiple_hashes():
-    """Test aggregate hash computation with multiple hashes."""
-    hashes = [
-        "a" * 64,
-        "b" * 64,
-        "c" * 64,
-    ]
-    result = compute_aggregate_hash(hashes)
-    assert len(result) == 64
-
-
-def test_compute_aggregate_hash_order_independence():
-    """Test that aggregate hash is order-independent (sorted)."""
-    hashes = ["aaa", "bbb", "ccc"]
-    reversed_hashes = ["ccc", "bbb", "aaa"]
-
-    result1 = compute_aggregate_hash(hashes)
-    result2 = compute_aggregate_hash(reversed_hashes)
-
-    # Should be the same (sorted internally)
-    assert result1 == result2
-
-
-def test_scan_model_streaming_progress_callback(temp_test_files: list[Path]) -> None:
-    """Test that progress callback is called during streaming scan."""
-    progress_calls: list[tuple[str, float]] = []
-
-    def progress_callback(message: str, percentage: float) -> None:
-        progress_calls.append((message, percentage))
-
-    with patch("modelaudit.core.scan_file") as mock_scan:
-        mock_scan.side_effect = [create_mock_scan_result() for _ in temp_test_files]
-
-        scan_model_streaming(
-            file_generator=_file_generator(temp_test_files),
-            timeout=30,
-            progress_callback=progress_callback,
-            delete_after_scan=False,
-        )
-
-        # Should have received progress updates
-        assert len(progress_calls) > 0
-        # Should have both hashing and scanning messages
-        messages = [msg for msg, _ in progress_calls]
-        assert any("Hashing" in msg for msg in messages)
-        assert any("Scanning" in msg for msg in messages)
-
-
-def test_scan_model_streaming_asset_creation(temp_test_files: list[Path]) -> None:
-    """Test that assets are created during streaming scan."""
-
-    with (
-        patch("modelaudit.core.scan_file") as mock_scan,
-        patch("modelaudit.utils.helpers.assets.asset_from_scan_result") as mock_asset,
-    ):
-        mock_scan.side_effect = [create_mock_scan_result() for _ in temp_test_files]
-
-        # Mock asset creation
-        mock_asset.return_value = {
-            "path": "test",
-            "type": "test",
-            "size": 100,
-        }
-
-        result = scan_model_streaming(
-            file_generator=_file_generator(temp_test_files),
-            timeout=30,
-            delete_after_scan=False,
-        )
-
-        # asset_from_scan_result should be called for each file
-        assert result.success is True
-        assert result.files_scanned == len(temp_test_files)
-        assert mock_asset.call_count == 3
-        assert result.assets
-        assert all(asset.is_streamed is True for asset in result.assets)
-
-
-def _assert_symlinked_hf_onnx_cache_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requires_symlinks: None, case_filename: str
-) -> None:
-    real_hub = tmp_path / "real-hub"
-    link_hub = tmp_path / "link-hub"
-    real_hub.mkdir()
-    link_hub.symlink_to(real_hub, target_is_directory=True)
-    monkeypatch.setenv("HF_HUB_CACHE", str(link_hub))
-
-    cache_root = link_hub / "models--test--model"
-    snapshot_dir, _, _ = _write_onnx_cache_snapshot(tmp_path, cache_root, model_name=case_filename)
-
-    result = scan_model_directory_or_file(
-        str(snapshot_dir),
-        cache_enabled=False,
-        scanners=["onnx"],
-        skip_file_types=False,
-    )
-
-    failed_external = [
-        check
-        for check in result.checks
-        if check.name == "External Data Reference Check" and check.status.value == "failed"
-    ]
-    passed_external = [
-        check
-        for check in result.checks
-        if check.name == "External Data Reference Check"
-        and check.status.value == "passed"
-        and check.details.get("file") == "model.onnx_data"
-    ]
-    symlink_traversal_checks = [
-        check for check in result.checks if check.name == "CVE-2026-34447: External Data Symlink Traversal"
-    ]
-
-    assert failed_external == []
-    assert len(passed_external) == 1
-    assert symlink_traversal_checks == []
-    assert_only_onnx_external_schema_validation_skipped(result)
-
-
-def _assert_stream_port_error(case_url: str, first_fragment: str, second_fragment: str, third_fragment: str) -> None:
-    stream_url = case_url
-
-    result = scan_model_directory_or_file(f"stream://{stream_url}")
-
-    json_text = result.model_dump_json(exclude_none=True)
+    assert not any(path.exists() for path in (before, broken, after))
+    assert result.files_scanned == 2
+    assert [asset.path for asset in result.assets] == [str(before), str(after)]
+    assert any(issue.location == str(after) and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    assert result.content_hash is None
     assert determine_exit_code(result) == 2
-    assert first_fragment in json_text
-    assert second_fragment in json_text
-    assert third_fragment in json_text

@@ -1,48 +1,32 @@
 from __future__ import annotations
 
-import subprocess
 import sys
-import textwrap
-from importlib.util import find_spec
+from types import SimpleNamespace
 
-from modelaudit_picklescan.api import _RUST_EXTENSION_MODULE
+import pytest
 
-
-def test_rust_extension_module_name_is_stable() -> None:
-    assert _RUST_EXTENSION_MODULE == "modelaudit_picklescan._rust"
+from modelaudit_picklescan import SafetyVerdict, ScanStatus, scan_bytes
 
 
-def test_default_scan_imports_native_module_without_engine_package() -> None:
-    if find_spec(_RUST_EXTENSION_MODULE) is None:
-        return
+@pytest.mark.parametrize(
+    ("backend", "exception_type"),
+    [
+        (None, "ModuleNotFoundError"),
+        (SimpleNamespace(scan_bytes=lambda *_: []), "TypeError"),
+    ],
+    ids=["unavailable", "malformed-report"],
+)
+def test_native_backend_failure_returns_incomplete_error_report(
+    monkeypatch: pytest.MonkeyPatch, backend: SimpleNamespace | None, exception_type: str
+) -> None:
+    monkeypatch.setitem(sys.modules, "modelaudit_picklescan._rust", backend)
+    report = scan_bytes(b"cos\nsystem\n)R.", source="payload.pkl")
 
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            textwrap.dedent(
-                """
-                import pickle
-                import sys
-
-                from modelaudit_picklescan import ScanStatus, scan_bytes
-
-                report = scan_bytes(
-                    pickle.dumps({"weights": [1, 2, 3]}, protocol=4),
-                    source="rust-only-default.pkl",
-                )
-                if report.status != ScanStatus.COMPLETE:
-                    raise SystemExit(f"unexpected status: {report.status!r}")
-                if any(name.startswith("modelaudit_picklescan.engine") for name in sys.modules):
-                    raise SystemExit("deleted engine package was imported")
-                if "modelaudit_picklescan._rust" not in sys.modules:
-                    raise SystemExit("Rust extension was not imported")
-                """
-            ),
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-
-    assert completed.returncode == 0, completed.stderr or completed.stdout
+    assert report.status == ScanStatus.ERROR
+    assert report.verdict == SafetyVerdict.UNKNOWN
+    assert report.coverage.opcode_scan_complete is False
+    assert report.coverage.raw_scan_complete is False
+    (error,) = report.errors
+    assert error.category == "rust_engine_error"
+    assert error.location == "payload.pkl"
+    assert error.exception_type == exception_type

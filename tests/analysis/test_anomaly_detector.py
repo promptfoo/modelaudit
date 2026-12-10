@@ -1,369 +1,135 @@
-"""Tests for anomaly detector module."""
-
+import sys
 from dataclasses import replace
-from typing import Any
 
 import pytest
 
-from modelaudit.analysis.anomaly_detector import AnomalyDetector, StatisticalProfile
+from modelaudit.analysis.anomaly_detector import AnomalyDetector
 
 
-def _block_numpy_import(monkeypatch: pytest.MonkeyPatch, *, include_scipy: bool = False) -> None:
-    """Block optional numerical imports until the calling test's monkeypatch teardown."""
-    import builtins
+def test_profile_distance_controls_the_verdict() -> None:
+    detector = AnomalyDetector()
+    profile = detector.layer_profiles["dense_weights"]
+    nearby = replace(profile, mean=0.01, std=0.11, skewness=0.1, kurtosis=3.1)
+    assert not profile.is_anomalous(nearby)[0]
+    assert detector._analyze_anomaly(profile, nearby) == {}
+    assert profile.is_anomalous(replace(profile, mean=5.0))[0]
+    _, score = profile.is_anomalous(replace(profile, sparsity=0.95))
+    assert score > 1
 
-    real_import = builtins.__import__
-
-    def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "numpy" or (include_scipy and name == "scipy"):
-            raise ImportError("No module named 'numpy'")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", mock_import)
-
-
-@pytest.fixture
-def detector() -> AnomalyDetector:
-    """Create an anomaly detector instance."""
-    return AnomalyDetector()
-
-
-@pytest.fixture
-def base_profile() -> StatisticalProfile:
-    """Create a base profile for testing."""
-    return StatisticalProfile(
-        mean=0.0,
-        std=0.1,
-        min_val=-0.5,
-        max_val=0.5,
-        percentiles={1: -0.25, 5: -0.2, 25: -0.1, 50: 0.0, 75: 0.1, 95: 0.2, 99: 0.25},
-        skewness=0.0,
-        kurtosis=3.0,
-        entropy=7.5,
-        zero_ratio=0.01,
-        sparsity=0.05,
-    )
+    extreme = replace(profile, mean=1.0, std=0.5, skewness=5.0, kurtosis=20.0, sparsity=0.95)
+    assert set(detector._analyze_anomaly(profile, extreme)) == {
+        "mean_shift",
+        "variance_change",
+        "skewness",
+        "kurtosis",
+        "sparsity",
+    }
 
 
-class TestStatisticalProfile:
-    """Tests for StatisticalProfile dataclass."""
-
-    def test_create_profile(self, base_profile):
-        """Test creating a statistical profile."""
-        assert base_profile.mean == 0.0
-        assert base_profile.std == 0.1
-        assert base_profile.entropy == 7.5
-
-    def test_is_anomalous_similar_profiles(self, base_profile: StatisticalProfile) -> None:
-        """Test similar profiles are not anomalous."""
-        similar = replace(
-            base_profile,
-            mean=0.01,
-            std=0.11,
-            percentiles=base_profile.percentiles.copy(),
-            skewness=0.1,
-            kurtosis=3.1,
-            sparsity=0.06,
-        )
-        is_anomalous, score = base_profile.is_anomalous(similar)
-        assert is_anomalous is False
-        assert score < 3.0
-
-    def test_is_anomalous_different_mean(self, base_profile: StatisticalProfile) -> None:
-        """Test profile with very different mean is anomalous."""
-        different = replace(
-            base_profile,
-            mean=5.0,  # Very different mean
-            percentiles=base_profile.percentiles.copy(),
-        )
-        is_anomalous, score = base_profile.is_anomalous(different)
-        assert is_anomalous is True
-        assert score > 3.0
-
-    def test_is_anomalous_zero_std(self, base_profile: StatisticalProfile) -> None:
-        """Test with zero standard deviation."""
-        profile_zero_std = StatisticalProfile(
-            mean=0.0,
-            std=0.0,
-            min_val=0.0,
-            max_val=0.0,
-            percentiles={1: 0.0, 5: 0.0, 25: 0.0, 50: 0.0, 75: 0.0, 95: 0.0, 99: 0.0},
-            skewness=0.0,
-            kurtosis=0.0,
-            entropy=0.0,
-            zero_ratio=1.0,
-            sparsity=1.0,
-        )
-        other = replace(
-            base_profile,
-            mean=1.0,
-            percentiles={1: 0.0, 5: 0.0, 25: 0.0, 50: 0.0, 75: 0.0, 95: 0.0, 99: 0.0},
-        )
-        # Should not crash with zero std
-        is_anomalous, score = profile_zero_std.is_anomalous(other)
-        assert isinstance(is_anomalous, bool)
-        assert isinstance(score, float)
-
-    def test_is_anomalous_high_sparsity_difference(self, base_profile: StatisticalProfile) -> None:
-        """Test profile with very different sparsity."""
-        sparse = replace(
-            base_profile,
-            percentiles=base_profile.percentiles.copy(),
-            zero_ratio=0.9,
-            sparsity=0.95,  # Very high sparsity difference
-        )
-        _is_anomalous, score = base_profile.is_anomalous(sparse)
-        assert score > 1.0  # Should have elevated score
+def test_no_numpy_fallback_and_zero_variance(monkeypatch: pytest.MonkeyPatch) -> None:
+    detector = AnomalyDetector()
+    monkeypatch.setitem(sys.modules, "numpy", None)
+    values = [1, 2, 3]
+    empty = detector.compute_statistical_profile(values)
+    assert empty.mean == empty.std == 0
+    assert empty.sparsity == 1
+    assert empty.is_anomalous(empty) == (False, 0.0)
+    assert empty.is_anomalous(replace(empty, sparsity=0.0))[0]
+    assert detector._check_suspicious_patterns(values) == []
+    assert not detector._contains_executable_signature(values)
+    assert not detector._contains_encoded_strings(values)
+    assert not detector._has_repeating_patterns(values)
+    assert not detector._violates_distribution_laws(values)
 
 
-class TestAnomalyDetector:
-    """Tests for AnomalyDetector class."""
-
-    def test_initialization(self, detector):
-        """Test detector initialization."""
-        assert "conv2d_weights" in detector.layer_profiles
-        assert "dense_weights" in detector.layer_profiles
-        assert "attention_weights" in detector.layer_profiles
-        assert "embedding_weights" in detector.layer_profiles
-        assert "batch_norm_weights" in detector.layer_profiles
-
-    def test_layer_profiles_have_expected_values(self, detector):
-        """Test layer profiles have reasonable values."""
-        conv_profile = detector.layer_profiles["conv2d_weights"]
-        assert conv_profile.mean == 0.0
-        assert conv_profile.std == 0.05
-
-        bn_profile = detector.layer_profiles["batch_norm_weights"]
-        assert bn_profile.mean == 1.0  # BatchNorm gamma typically initialized to 1
-
-    def test_anomaly_thresholds_exist(self, detector):
-        """Test anomaly thresholds are defined."""
-        assert "weight_distribution" in detector.anomaly_thresholds
-        assert "activation_pattern" in detector.anomaly_thresholds
-        assert detector.anomaly_thresholds["weight_distribution"] == 3.0
-
-    def test_compute_statistical_profile_no_numpy(
-        self, detector: AnomalyDetector, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Test profile computation falls back gracefully without numpy."""
-        _block_numpy_import(monkeypatch, include_scipy=True)
-
-        # Should return empty profile
-        profile = detector.compute_statistical_profile([1, 2, 3])
-        assert profile.mean == 0.0
-        assert profile.sparsity == 1.0
-
-    def test_infer_layer_type_conv(self, detector):
-        """Test layer type inference for conv layers."""
-        assert detector._infer_layer_type("conv2d.weight", (64, 3, 3, 3)) == "conv2d_weights"
-        assert detector._infer_layer_type("convolution_layer", (64, 3, 3, 3)) == "conv2d_weights"
-
-    def test_infer_layer_type_dense(self, detector):
-        """Test layer type inference for dense layers."""
-        assert detector._infer_layer_type("dense.weight", (100, 100)) == "dense_weights"
-        assert detector._infer_layer_type("linear.weight", (100, 100)) == "dense_weights"
-        assert detector._infer_layer_type("fc_layer", (100, 100)) == "dense_weights"
-
-    def test_infer_layer_type_attention(self, detector):
-        """Test layer type inference for attention layers."""
-        assert detector._infer_layer_type("attention.weight", (100, 100)) == "attention_weights"
-        assert detector._infer_layer_type("query_proj", (100, 100)) == "attention_weights"
-        assert detector._infer_layer_type("key_weight", (100, 100)) == "attention_weights"
-        assert detector._infer_layer_type("value.weight", (100, 100)) == "attention_weights"
-
-    def test_infer_layer_type_embedding(self, detector):
-        """Test layer type inference for embedding layers."""
-        assert detector._infer_layer_type("embedding.weight", (30000, 768)) == "embedding_weights"
-        assert detector._infer_layer_type("embed_tokens", (30000, 768)) == "embedding_weights"
-
-    def test_infer_layer_type_batch_norm(self, detector):
-        """Test layer type inference for batch norm layers."""
-        assert detector._infer_layer_type("batch_norm.weight", (256,)) == "batch_norm_weights"
-        assert detector._infer_layer_type("bn1.weight", (256,)) == "batch_norm_weights"
-        assert detector._infer_layer_type("batchnorm.gamma", (256,)) == "batch_norm_weights"
-
-    def test_infer_layer_type_from_shape(self, detector):
-        """Test layer type inference from shape when name doesn't match."""
-        # 4D tensor -> conv2d
-        assert detector._infer_layer_type("unknown_layer", (64, 3, 3, 3)) == "conv2d_weights"
-        # 2D tensor -> dense
-        assert detector._infer_layer_type("unknown_layer", (100, 100)) == "dense_weights"
-
-    def test_score_to_severity(self, detector):
-        """Test score to severity conversion."""
-        assert detector._score_to_severity(0.5) == "low"
-        assert detector._score_to_severity(1.9) == "low"
-        assert detector._score_to_severity(2.5) == "medium"
-        assert detector._score_to_severity(3.5) == "high"
-        assert detector._score_to_severity(6.0) == "critical"
-
-    @pytest.mark.parametrize(
-        ("field", "value", "expected_detail"),
-        [
-            pytest.param("mean", 1.0, "mean_shift", id="mean_shift"),
-            pytest.param("std", 0.5, "variance_change", id="variance_change"),  # 5x std change
-            pytest.param("skewness", 5.0, "skewness", id="high_skewness"),
-            pytest.param("kurtosis", 20.0, "kurtosis", id="abnormal_kurtosis"),
-            pytest.param("sparsity", 0.95, "sparsity", id="extreme_sparsity"),
-        ],
-    )
-    def test_analyze_anomaly(
-        self,
-        detector: AnomalyDetector,
-        base_profile: StatisticalProfile,
-        field: str,
-        value: float,
-        expected_detail: str,
-    ) -> None:
-        """Detect each statistical anomaly against an otherwise identical profile."""
-        expected = replace(base_profile, percentiles={})
-        actual = replace(expected, percentiles={}, **{field: value})
-        details = detector._analyze_anomaly(expected, actual)
-        assert expected_detail in details
+@pytest.mark.parametrize(
+    ("names", "profile"),
+    [
+        (["conv2d.weight", "convolution_layer"], "conv2d_weights"),
+        (["dense.weight", "linear.weight", "fc_layer"], "dense_weights"),
+        (["attention.weight", "query_proj", "key_weight", "value.weight"], "attention_weights"),
+        (["embedding.weight", "embed_tokens"], "embedding_weights"),
+        (["batch_norm.weight", "bn1.weight", "batchnorm.gamma"], "batch_norm_weights"),
+    ],
+)
+def test_layer_name_overrides_shape(names: list[str], profile: str) -> None:
+    detector = AnomalyDetector()
+    shape = (2, 2) if profile == "conv2d_weights" else (2, 2, 2, 2)
+    for name in names:
+        assert detector._infer_layer_type(name, shape) == profile, name
+    assert profile in detector.layer_profiles
 
 
-class TestSuspiciousPatternDetection:
-    """Tests for suspicious pattern detection without numpy."""
-
-    def test_check_suspicious_patterns_no_numpy(
-        self, detector: AnomalyDetector, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Test suspicious pattern checking falls back without numpy."""
-        _block_numpy_import(monkeypatch)
-        result = detector._check_suspicious_patterns([1, 2, 3])
-        assert result == []
-
-    def test_contains_executable_signature_no_numpy(
-        self, detector: AnomalyDetector, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Test executable signature check without numpy."""
-        _block_numpy_import(monkeypatch)
-        result = detector._contains_executable_signature([1, 2, 3])
-        assert result is False
-
-    def test_contains_encoded_strings_no_numpy(
-        self, detector: AnomalyDetector, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Test encoded strings check without numpy."""
-        _block_numpy_import(monkeypatch)
-        result = detector._contains_encoded_strings([1, 2, 3])
-        assert result is False
-
-    def test_has_repeating_patterns_no_numpy(self, detector: AnomalyDetector, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test repeating patterns check without numpy."""
-        _block_numpy_import(monkeypatch)
-        result = detector._has_repeating_patterns([1, 2, 3])
-        assert result is False
-
-    def test_has_repeating_patterns_short_data(self, detector):
-        """Test repeating patterns with short data returns False."""
-        pytest.importorskip("numpy")
-        import numpy as np
-
-        # Use smooth, non-repeating data
-        short_data = np.linspace(0.0, 10.0, 100)
-        result = detector._has_repeating_patterns(short_data)
-        assert result is False
-
-    def test_violates_distribution_laws_no_numpy(
-        self, detector: AnomalyDetector, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Test distribution law check without numpy."""
-        _block_numpy_import(monkeypatch)
-        result = detector._violates_distribution_laws([1, 2, 3])
-        assert result is False
+def test_unknown_layer_uses_shape() -> None:
+    detector = AnomalyDetector()
+    assert detector._infer_layer_type("unknown", (2, 2, 2, 2)) == "conv2d_weights"
+    assert detector._infer_layer_type("unknown", (2, 2)) == "dense_weights"
+    assert detector._infer_layer_type("unknown", (4,)) == "dense_weights"
 
 
-class TestWithNumpy:
-    """Tests that require numpy."""
+def test_severity_at_thresholds() -> None:
+    detector = AnomalyDetector()
+    assert [detector._score_to_severity(x) for x in (1.99, 2, 3, 5)] == ["low", "medium", "high", "critical"]
 
-    @pytest.fixture
-    def np(self):
-        """Import numpy or skip."""
-        return pytest.importorskip("numpy")
 
-    def test_compute_statistical_profile_normal_data(self, detector, np):
-        """Test profile computation with normal data."""
-        pytest.importorskip("scipy")
-        # Create data with known statistical properties: mean≈0, std≈1
-        # Using combination of sine waves with different frequencies for variety
-        x = np.linspace(0, 10 * np.pi, 1000, dtype=np.float32)
-        data = (np.sin(x) + np.sin(x * 2.3) / 2 + np.sin(x * 0.7) / 3).astype(np.float32)
-        # Normalize to have mean≈0 and std≈1
-        data = (data - data.mean()) / data.std()
-        profile = detector.compute_statistical_profile(data)
+def test_matrix_statistics_and_empty_weights() -> None:
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+    detector = AnomalyDetector()
+    profile = detector.compute_statistical_profile(np.array([[-1, 0], [0, 1]], dtype=np.float32))
+    assert profile.mean == profile.percentiles[50] == 0
+    assert profile.std == pytest.approx(0.5**0.5)
+    assert profile.zero_ratio == profile.sparsity == 0.5
+    assert profile.entropy == 1.5
+    empty = detector.compute_statistical_profile(np.array([]))
+    assert empty.mean == empty.std == 0
+    assert empty.sparsity == 1
 
-        assert abs(profile.mean) < 0.2  # Should be close to 0
-        assert 0.8 < profile.std < 1.2  # Should be close to 1
-        assert profile.entropy > 0
 
-    def test_compute_statistical_profile_empty_data(self, detector, np):
-        """Test profile computation with empty data."""
-        pytest.importorskip("scipy")
-        data = np.array([]).astype(np.float32)
-        profile = detector.compute_statistical_profile(data)
-
-        assert profile.mean == 0.0
-        assert profile.sparsity == 1.0
-
-    def test_compute_statistical_profile_2d_data(self, detector, np):
-        """Test profile computation with 2D data."""
-        pytest.importorskip("scipy")
-        # Create 2D data with predictable pattern
-        data = np.arange(10000, dtype=np.float32).reshape(100, 100) / 100.0
-        profile = detector.compute_statistical_profile(data)
-
-        assert isinstance(profile.mean, float)
-        assert isinstance(profile.std, float)
-
-    def test_detect_weight_anomalies_normal_weights(self, detector, np):
-        """Test anomaly detection with normal weights."""
-        pytest.importorskip("scipy")
-        # Create weight tensors with predictable patterns in typical ranges
-        conv_size = 64 * 3 * 3 * 3
-        dense_size = 100 * 100
-        weights = {
-            "conv1.weight": (np.arange(conv_size, dtype=np.float32) / conv_size - 0.5).reshape(64, 3, 3, 3) * 0.1,
-            "dense1.weight": (np.arange(dense_size, dtype=np.float32) / dense_size - 0.5).reshape(100, 100) * 0.2,
+def test_weight_report_names_shifted_and_executable_layers() -> None:
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+    detector = AnomalyDetector()
+    clean = np.array([-0.05, 0.05], dtype=np.float32)
+    executable = np.frombuffer(b"MZ\x00\x3d", dtype=np.float32)
+    reports = detector.detect_weight_anomalies(
+        {
+            "conv.weight": clean,
+            "dense.weight": clean + 5,
+            "linear.weight": np.concatenate((executable, clean)),
         }
-        anomalies = detector.detect_weight_anomalies(weights)
-        # Should return a dictionary of anomaly results
-        assert isinstance(anomalies, dict)
+    )
+    assert set(reports) == {"dense.weight", "linear.weight"}
+    shifted = reports["dense.weight"]
+    assert (shifted["type"], shifted["severity"]) == ("weight_distribution", "critical")
+    assert shifted["expected_stats"].mean == 0
+    assert shifted["actual_stats"].mean == 5
+    assert "mean_shift" in shifted["details"]
+    [signature] = reports["linear.weight"]["suspicious_patterns"]
+    assert (signature["pattern"], signature["severity"]) == ("executable_signature", "critical")
 
-    def test_check_suspicious_patterns_with_array(self, detector, np):
-        """Test suspicious pattern checking with numpy array."""
-        # Use predictable data to test pattern checking
-        normal_data = np.linspace(-0.5, 0.5, 1000, dtype=np.float32)
-        result = detector._check_suspicious_patterns(normal_data)
-        assert isinstance(result, list)
 
-    def test_contains_executable_signature_clean(self, detector, np):
-        """Test executable signature detection with clean data."""
-        # Use smooth, predictable data that won't contain executable byte patterns
-        clean_data = np.linspace(0.0, 1.0, 1000, dtype=np.float32)
-        result = detector._contains_executable_signature(clean_data)
-        assert result is False
+def test_signature_alignment_and_printable_strings() -> None:
+    np = pytest.importorskip("numpy")
+    detector = AnomalyDetector()
+    assert detector._check_suspicious_patterns(np.frombuffer(b"\x00MZ\x3d", dtype=np.float32)) == []
+    text = np.frombuffer(b"print('payload')", dtype=np.uint8).astype(np.float32) / 255
+    [pattern] = detector._check_suspicious_patterns(text)
+    assert (pattern["pattern"], pattern["severity"]) == ("encoded_strings", "high")
 
-    def test_contains_encoded_strings_clean(self, detector, np):
-        """Test encoded string detection with clean data."""
-        # Use smooth, predictable data that won't contain encoded strings
-        clean_data = np.linspace(-1.0, 1.0, 1000, dtype=np.float32)
-        result = detector._contains_encoded_strings(clean_data)
-        assert result is False
 
-    def test_has_repeating_patterns_random(self, detector, np):
-        """Test repeating pattern detection with non-repeating data."""
-        # Use varied, non-repeating data with irregular pattern
-        # Combine multiple frequencies to avoid regular repetition
-        x = np.linspace(0, 20 * np.pi, 2000, dtype=np.float32)
-        random_data = (np.sin(x * 1.7) + np.sin(x * 2.9) / 2 + np.sin(x * 0.4) / 3).astype(np.float32)
-        result = detector._has_repeating_patterns(random_data)
-        assert result is False
-
-    def test_violates_distribution_laws_normal(self, detector, np):
-        """Test distribution law check returns a boolean."""
-        # Use predictable data to test the function returns the correct type
-        normal_data = np.linspace(90.0, 110.0, 2000, dtype=np.float32)
-        result = detector._violates_distribution_laws(normal_data)
-        # Should return a boolean indicating whether distribution laws are violated
-        assert isinstance(result, bool)
+def test_repetition_and_first_digit_checks_at_minimum_sample_sizes() -> None:
+    np = pytest.importorskip("numpy")
+    detector = AnomalyDetector()
+    # A leading 9 is rare under Benford's law.
+    assert detector._check_suspicious_patterns([9.0] * 999) == []
+    repeated = np.full(1001, 9.0)
+    [pattern] = detector._check_suspicious_patterns(repeated[:1000])
+    assert pattern["pattern"] == "repeating_pattern"
+    assert {p["pattern"] for p in detector._check_suspicious_patterns(repeated)} == {
+        "repeating_pattern",
+        "distribution_violation",
+    }
+    x = np.linspace(0, 20 * np.pi, 2000, dtype=np.float32)
+    varying = np.sin(x * 1.7) + np.sin(x * 2.9) / 2 + np.sin(x * 0.4) / 3
+    assert detector._check_suspicious_patterns(varying) == []

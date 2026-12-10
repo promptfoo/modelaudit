@@ -6,6 +6,7 @@ import ast
 import builtins
 import importlib
 import io
+import json
 import mailbox
 import os
 import pickle
@@ -845,102 +846,10 @@ def _sitebuiltins_helper_call_iterator_payload(*, consume: bool) -> bytes:
     return b"".join(parts)
 
 
-def _builtins_help_call_iterator_next_payload(*, consume: bool, with_default: bool = False) -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("builtins", "iter"),
-        _global_operand("builtins", "help"),
-        _unicode_operand("stop"),
-        b"\x86R",
-    ]
-    if consume:
-        parts.extend(
-            [
-                b"\x94",
-                b"0",
-                _global_operand("builtins", "next"),
-                _args_tuple(b"h\x00", _unicode_operand("fallback")) if with_default else _args_tuple(b"h\x00"),
-                b"R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
-
-
-def _builtins_help_call_iterator_deque_payload(*, consume: bool, with_maxlen: bool = False) -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("builtins", "iter"),
-        _global_operand("builtins", "help"),
-        _unicode_operand("stop"),
-        b"\x86R",
-    ]
-    if consume:
-        parts.extend(
-            [
-                b"\x94",
-                b"0",
-                _global_operand("collections", "deque"),
-                _args_tuple(b"h\x00", b"K\x00") if with_maxlen else _args_tuple(b"h\x00"),
-                b"R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
-
-
-def _builtins_help_call_iterator_builtin_consumer_payload(
-    consumer: str,
-    *,
-    consume: bool,
-    extra_arg_operands: tuple[bytes, ...] = (),
-) -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("builtins", "iter"),
-        _global_operand("builtins", "help"),
-        _unicode_operand("stop"),
-        b"\x86R",
-    ]
-    if consume:
-        parts.extend(
-            [
-                b"\x94",
-                b"0",
-                _global_operand("builtins", consumer),
-                _args_tuple(b"h\x00", *extra_arg_operands),
-                b"R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
-
-
-def _builtins_help_call_iterator_join_payload(
-    join_name: str,
-    separator_operand: bytes,
-    *,
-    consume: bool,
-) -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("builtins", "iter"),
-        _global_operand("builtins", "help"),
-        _unicode_operand("stop"),
-        b"\x86R",
-    ]
-    if consume:
-        parts.extend(
-            [
-                b"\x94",
-                b"0",
-                _global_operand("builtins", join_name),
-                _args_tuple(separator_operand, b"h\x00"),
-                b"R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
+def _help_iterator_operand() -> bytes:
+    return (
+        _global_operand("builtins", "iter") + _global_operand("builtins", "help") + _unicode_operand("stop") + b"\x86R"
+    )
 
 
 def _builtins_help_call_iterator_bytearray_join_payload(*, consume: bool) -> bytes:
@@ -951,10 +860,7 @@ def _builtins_help_call_iterator_bytearray_join_payload(*, consume: bool) -> byt
         b"\x85R",
         b"\x94",
         b"0",
-        _global_operand("builtins", "iter"),
-        _global_operand("builtins", "help"),
-        _unicode_operand("stop"),
-        b"\x86R",
+        _help_iterator_operand(),
     ]
     if consume:
         parts.extend(
@@ -970,123 +876,11 @@ def _builtins_help_call_iterator_bytearray_join_payload(*, consume: bool) -> byt
     return b"".join(parts)
 
 
-def _builtins_help_call_iterator_lazy_wrapper_payload(
-    wrapper: str,
-    *,
-    consume: bool,
-    extra_wrapper_arg_operands: tuple[bytes, ...] = (),
-) -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("builtins", "iter"),
-        _global_operand("builtins", "help"),
-        _unicode_operand("stop"),
-        b"\x86R",
-        b"\x94",
-        b"0",
-        _global_operand("builtins", wrapper),
-        _args_tuple(b"h\x00", *extra_wrapper_arg_operands),
-        b"R",
-    ]
-    if consume:
-        parts.extend(
-            [
-                b"\x94",
-                b"0",
-                _global_operand("builtins", "list"),
-                _args_tuple(b"h\x01"),
-                b"R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
-
-
-def _builtins_help_call_iterator_itertools_wrapper_payload(
-    wrapper: str,
-    *,
-    consume: bool,
-    first_arg_operand: bytes = b"h\x00",
-    extra_wrapper_arg_operands: tuple[bytes, ...] = (),
-) -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("builtins", "iter"),
-        _global_operand("builtins", "help"),
-        _unicode_operand("stop"),
-        b"\x86R",
-        b"\x94",
-        b"0",
-        _global_operand("itertools", wrapper),
-        _args_tuple(first_arg_operand, *extra_wrapper_arg_operands),
-        b"R",
-    ]
-    if consume:
-        parts.extend(
-            [
-                b"\x94",
-                b"0",
-                _global_operand("builtins", "list"),
-                _args_tuple(b"h\x01"),
-                b"R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
-
-
-def _builtins_help_call_iterator_itertools_product_payload() -> bytes:
-    return b"".join(
-        [
-            b"\x80\x04",
-            _global_operand("builtins", "iter"),
-            _global_operand("builtins", "help"),
-            _unicode_operand("stop"),
-            b"\x86R",
-            b"\x94",
-            b"0",
-            _global_operand("itertools", "product"),
-            _args_tuple(b"h\x00"),
-            b"R.",
-        ]
-    )
-
-
-def _builtins_help_call_iterator_itertools_next_wrapper_payload(
-    wrapper: str,
-    *,
-    first_arg_operand: bytes = b"h\x00",
-    extra_wrapper_arg_operands: tuple[bytes, ...] = (),
-) -> bytes:
-    return b"".join(
-        [
-            b"\x80\x04",
-            _global_operand("builtins", "iter"),
-            _global_operand("builtins", "help"),
-            _unicode_operand("stop"),
-            b"\x86R",
-            b"\x94",
-            b"0",
-            _global_operand("itertools", wrapper),
-            _args_tuple(first_arg_operand, *extra_wrapper_arg_operands),
-            b"R",
-            b"\x94",
-            b"0",
-            _global_operand("builtins", "next"),
-            _args_tuple(b"h\x01"),
-            b"R.",
-        ]
-    )
-
-
 def _builtins_help_call_iterator_itertools_tee_getitem_next_payload() -> bytes:
     return b"".join(
         [
             b"\x80\x04",
-            _global_operand("builtins", "iter"),
-            _global_operand("builtins", "help"),
-            _unicode_operand("stop"),
-            b"\x86R",
+            _help_iterator_operand(),
             b"\x94",
             b"0",
             _global_operand("itertools", "tee"),
@@ -1106,66 +900,8 @@ def _builtins_help_call_iterator_itertools_tee_getitem_next_payload() -> bytes:
     )
 
 
-def _builtins_help_call_iterator_stdlib_materializer_payload(
-    module: str,
-    name: str,
-    *materializer_arg_operands: bytes,
-) -> bytes:
-    return b"".join(
-        [
-            b"\x80\x04",
-            _global_operand("builtins", "iter"),
-            _global_operand("builtins", "help"),
-            _unicode_operand("stop"),
-            b"\x86R",
-            b"\x94",
-            b"0",
-            _global_operand(module, name),
-            _args_tuple(*materializer_arg_operands),
-            b"R.",
-        ]
-    )
-
-
 def _constructed_call_operand(module: str, name: str, *arg_operands: bytes) -> bytes:
     return b"".join([_global_operand(module, name), _args_tuple(*arg_operands), b"R"])
-
-
-def _builtins_help_call_iterator_method_descriptor_payload(
-    module: str,
-    name: str,
-    *method_arg_operands: bytes,
-) -> bytes:
-    return _builtins_help_call_iterator_stdlib_materializer_payload(module, name, *method_arg_operands)
-
-
-def _builtins_help_call_iterator_operator_payload(
-    name: str,
-    *arg_operands: bytes,
-) -> bytes:
-    return _builtins_help_call_iterator_stdlib_materializer_payload("operator", name, *arg_operands)
-
-
-def _builtins_help_call_iterator_heapq_merge_next_payload() -> bytes:
-    return b"".join(
-        [
-            b"\x80\x04",
-            _global_operand("builtins", "iter"),
-            _global_operand("builtins", "help"),
-            _unicode_operand("stop"),
-            b"\x86R",
-            b"\x94",
-            b"0",
-            _global_operand("heapq", "merge"),
-            _args_tuple(b"h\x00"),
-            b"R",
-            b"\x94",
-            b"0",
-            _global_operand("builtins", "next"),
-            _args_tuple(b"h\x01"),
-            b"R.",
-        ]
-    )
 
 
 def _builtins_help_heapq_key_callback_payload(name: str, iterable_operand: bytes) -> bytes:
@@ -1193,7 +929,10 @@ def _builtins_help_re_pattern_sub_payload(
     pattern: str,
     value: str,
     compile_flags_operand: bytes | None = None,
+    *,
+    count: bytes | None = None,
 ) -> bytes:
+    count_argument = () if count is None else (count,)
     compile_arguments: tuple[bytes, ...] = (_unicode_operand(pattern),)
     if compile_flags_operand is not None:
         compile_arguments = (_unicode_operand(pattern), compile_flags_operand)
@@ -1206,7 +945,7 @@ def _builtins_help_re_pattern_sub_payload(
             b"\x94",
             b"0",
             _global_operand("re", f"Pattern.{name}"),
-            _args_tuple(b"h\x00", _global_operand("builtins", "help"), _unicode_operand(value)),
+            _args_tuple(b"h\x00", _global_operand("builtins", "help"), _unicode_operand(value), *count_argument),
             b"R.",
         ]
     )
@@ -4982,2017 +4721,389 @@ def test_scan_bytes_blocks_iter_callable_sentinel_consumption_rce(tmp_path: Path
     assert marker.read_text() == marker_content
 
 
-@pytest.mark.parametrize("with_default", [False, True])
-def test_scan_bytes_blocks_next_call_iterator_consumption_rce(
-    tmp_path: Path,
-    with_default: bool,
-) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_pydoc_help_result(
-        tmp_path, "next_call_iterator_marker", marker_content, "factory-value"
-    )
-
-    lazy_payload = _builtins_help_call_iterator_next_payload(consume=False)
-    report = scan_bytes(lazy_payload, source="next-call-iterator-lazy.pkl")
-
-    assert report.verdict == SafetyVerdict.CLEAN
-
-    payload = _builtins_help_call_iterator_next_payload(consume=True, with_default=with_default)
-    suffix = "default" if with_default else "single"
-    report = scan_bytes(payload, source=f"next-call-iterator-{suffix}-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 0)
-
-    assert not marker.exists()
-    child_code = _FACTORY_VALUE_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
-
-
-@pytest.mark.parametrize("with_maxlen", [False, True])
-def test_scan_bytes_blocks_deque_call_iterator_consumption_rce(
-    tmp_path: Path,
-    with_maxlen: bool,
-) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_pydoc_help_result(tmp_path, "deque_call_iterator_marker", marker_content, "stop")
-
-    lazy_payload = _builtins_help_call_iterator_deque_payload(consume=False)
-    report = scan_bytes(lazy_payload, source="deque-call-iterator-lazy.pkl")
-
-    assert report.verdict == SafetyVerdict.CLEAN
-
-    payload = _builtins_help_call_iterator_deque_payload(consume=True, with_maxlen=with_maxlen)
-    suffix = "maxlen" if with_maxlen else "single"
-    report = scan_bytes(payload, source=f"deque-call-iterator-{suffix}-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 0)
-
-    assert not marker.exists()
-    child_code = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-expected_maxlen = None if sys.argv[5] == "None" else int(sys.argv[5])
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if type(result).__name__ != "deque":
-    raise SystemExit(f"expected deque result, got {type(result).__name__}")
-if len(result) != 0:
-    raise SystemExit(f"expected empty deque result, got {result!r}")
-if result.maxlen != expected_maxlen:
-    raise SystemExit(f"expected maxlen {expected_maxlen!r}, got {result.maxlen!r}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-    expected_maxlen = "0" if with_maxlen else "None"
-    _assert_isolated_python(
-        tmp_path,
-        [
-            sys.executable,
-            "-c",
-            child_code,
-            str(module_dir),
-            str(marker),
-            payload.hex(),
-            marker_content,
-            expected_maxlen,
-        ],
-    )
-    assert marker.read_text() == marker_content
-
-
-@pytest.mark.parametrize(
-    ("consumer", "extra_arg_operands", "expected_repr"),
-    [
-        ("all", (), "True"),
-        ("any", (), "False"),
-        ("bytearray", (), "bytearray(b'')"),
-        ("bytes", (), "b''"),
-        ("sorted", (), "[]"),
-        ("sum", (), "0"),
-        ("sum", (b"K\x0a",), "10"),
-    ],
-)
-def test_scan_bytes_blocks_builtin_iterable_call_iterator_consumption_rce(
-    tmp_path: Path,
-    consumer: str,
-    extra_arg_operands: tuple[bytes, ...],
-    expected_repr: str,
-) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_pydoc_help_result(
-        tmp_path, "builtin_iterable_call_iterator_marker", marker_content, "stop"
-    )
-
-    lazy_payload = _builtins_help_call_iterator_builtin_consumer_payload(consumer, consume=False)
-    report = scan_bytes(lazy_payload, source="builtin-iterable-call-iterator-lazy.pkl")
-
-    assert report.verdict == SafetyVerdict.CLEAN
-
-    payload = _builtins_help_call_iterator_builtin_consumer_payload(
-        consumer,
-        consume=True,
-        extra_arg_operands=extra_arg_operands,
-    )
-    report = scan_bytes(payload, source=f"builtin-{consumer}-call-iterator-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 0)
-
-    assert not marker.exists()
-    child_code = _ITERABLE_RESULT_REPR_ORACLE
-    _assert_isolated_python(
-        tmp_path,
-        [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content, expected_repr],
-    )
-    assert marker.read_text() == marker_content
-
-
-@pytest.mark.parametrize(
-    ("join_name", "separator_operand", "expected_repr"),
-    [
-        ("str.join", _unicode_operand(""), "''"),
-        ("bytes.join", b"C\x00", "b''"),
-    ],
-)
-def test_scan_bytes_blocks_join_call_iterator_consumption_rce(
-    tmp_path: Path,
-    join_name: str,
-    separator_operand: bytes,
-    expected_repr: str,
-) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_pydoc_help_result(tmp_path, "join_call_iterator_marker", marker_content, "stop")
-
-    lazy_payload = _builtins_help_call_iterator_join_payload(
-        join_name,
-        separator_operand,
-        consume=False,
-    )
-    report = scan_bytes(lazy_payload, source=f"builtin-{join_name}-call-iterator-lazy.pkl")
-
-    assert report.verdict == SafetyVerdict.CLEAN
-
-    payload = _builtins_help_call_iterator_join_payload(
-        join_name,
-        separator_operand,
-        consume=True,
-    )
-    report = scan_bytes(payload, source=f"builtin-{join_name}-call-iterator-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 0)
-
-    assert not marker.exists()
-    child_code = _ITERABLE_RESULT_REPR_ORACLE
-    _assert_isolated_python(
-        tmp_path,
-        [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content, expected_repr],
-    )
-    assert marker.read_text() == marker_content
-
-
-def test_scan_bytes_blocks_bytearray_join_call_iterator_consumption_rce(
-    tmp_path: Path,
-) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_pydoc_help_result(
-        tmp_path, "bytearray_join_call_iterator_marker", marker_content, "stop"
-    )
-
-    lazy_payload = _builtins_help_call_iterator_bytearray_join_payload(consume=False)
-    report = scan_bytes(lazy_payload, source="builtin-bytearray-join-call-iterator-lazy.pkl")
-
-    assert report.verdict == SafetyVerdict.CLEAN
-
-    payload = _builtins_help_call_iterator_bytearray_join_payload(consume=True)
-    report = scan_bytes(payload, source="builtin-bytearray-join-call-iterator-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 0)
-
-    assert not marker.exists()
-    child_code = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if repr(result) != "bytearray(b'')":
-    raise SystemExit(f"expected empty bytearray result, got {result!r}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
-
-
-@pytest.mark.parametrize("consumer", ["max", "min"])
-def test_scan_bytes_blocks_min_max_call_iterator_consumption_rce(
-    tmp_path: Path,
-    consumer: str,
-) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_pydoc_help_result(tmp_path, "min_max_call_iterator_marker", marker_content, "stop")
-
-    payload = _builtins_help_call_iterator_builtin_consumer_payload(consumer, consume=True)
-    report = scan_bytes(payload, source=f"builtin-{consumer}-call-iterator-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 0)
-
-    assert not marker.exists()
-    child_code = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-consumer = sys.argv[5]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-try:
-    pickle.loads(payload)
-except ValueError as exc:
-    if "empty" not in str(exc):
-        raise
-else:
-    raise SystemExit(f"expected {consumer} to reject empty iterator")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-    _assert_isolated_python(
-        tmp_path,
-        [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content, consumer],
-    )
-    assert marker.read_text() == marker_content
-
-
-@pytest.mark.parametrize(
-    ("wrapper", "extra_wrapper_arg_operands"),
-    [
-        ("iter", ()),
-        ("enumerate", ()),
-        ("enumerate", (b"K\x0a",)),
-        ("zip", ()),
-    ],
-)
-def test_scan_bytes_blocks_lazy_wrapper_call_iterator_consumption_rce(
-    tmp_path: Path,
-    wrapper: str,
-    extra_wrapper_arg_operands: tuple[bytes, ...],
-) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_pydoc_help_result(tmp_path, "lazy_wrapper_call_iterator_marker", marker_content, "stop")
-
-    lazy_payload = _builtins_help_call_iterator_lazy_wrapper_payload(
-        wrapper,
-        consume=False,
-        extra_wrapper_arg_operands=extra_wrapper_arg_operands,
-    )
-    report = scan_bytes(lazy_payload, source=f"builtin-{wrapper}-call-iterator-wrapper-lazy.pkl")
-
-    assert report.verdict == SafetyVerdict.CLEAN
-
-    payload = _builtins_help_call_iterator_lazy_wrapper_payload(
-        wrapper,
-        consume=True,
-        extra_wrapper_arg_operands=extra_wrapper_arg_operands,
-    )
-    report = scan_bytes(payload, source=f"builtin-{wrapper}-call-iterator-wrapper-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 0)
-
-    assert not marker.exists()
-    child_code = _EMPTY_LIST_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
-
-
-@pytest.mark.parametrize(
-    ("wrapper", "first_arg_operand", "extra_wrapper_arg_operands"),
-    [
-        ("chain", b"h\x00", ()),
-        ("islice", b"h\x00", (b"K\x01",)),
-        ("chain.from_iterable", b"h\x00", ()),
-        ("chain.from_iterable", b"(h\x00t", ()),
-    ],
-)
-def test_scan_bytes_blocks_itertools_lazy_wrapper_call_iterator_consumption_rce(
-    tmp_path: Path,
-    wrapper: str,
-    first_arg_operand: bytes,
-    extra_wrapper_arg_operands: tuple[bytes, ...],
-) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_pydoc_help_result(
-        tmp_path, "itertools_wrapper_call_iterator_marker", marker_content, "stop"
-    )
-
-    lazy_payload = _builtins_help_call_iterator_itertools_wrapper_payload(
-        wrapper,
-        consume=False,
-        first_arg_operand=first_arg_operand,
-        extra_wrapper_arg_operands=extra_wrapper_arg_operands,
-    )
-    report = scan_bytes(lazy_payload, source=f"itertools-{wrapper}-call-iterator-wrapper-lazy.pkl")
-
-    assert report.verdict == SafetyVerdict.CLEAN
-
-    payload = _builtins_help_call_iterator_itertools_wrapper_payload(
-        wrapper,
-        consume=True,
-        first_arg_operand=first_arg_operand,
-        extra_wrapper_arg_operands=extra_wrapper_arg_operands,
-    )
-    report = scan_bytes(payload, source=f"itertools-{wrapper}-call-iterator-wrapper-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 0)
-
-    assert not marker.exists()
-    child_code = _EMPTY_LIST_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
-
-
-def test_scan_bytes_blocks_itertools_product_call_iterator_materialization_rce(tmp_path: Path) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_iterator_pydoc(
-        tmp_path, "itertools_product_call_iterator_marker", marker_content, "['owned-value', 'stop']"
-    )
-
-    payload = _builtins_help_call_iterator_itertools_product_payload()
-    report = scan_bytes(payload, source="itertools-product-call-iterator-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 0)
-
-    assert not marker.exists()
-    child_code = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if list(result) != [("owned-value",)]:
-    raise SystemExit("unexpected product contents")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
-
-
-@pytest.mark.parametrize(
-    ("payload", "expected_repr"),
-    [
-        (_builtins_help_call_iterator_itertools_next_wrapper_payload("cycle"), "'owned-value'"),
-        (
-            _builtins_help_call_iterator_itertools_next_wrapper_payload(
-                "zip_longest",
-                extra_wrapper_arg_operands=(b")",),
-            ),
-            "('owned-value', None)",
-        ),
-        (
-            _builtins_help_call_iterator_itertools_next_wrapper_payload(
-                "compress",
-                extra_wrapper_arg_operands=(b"(K\x01t",),
-            ),
-            "'owned-value'",
-        ),
-        (_builtins_help_call_iterator_itertools_next_wrapper_payload("pairwise"), "('owned-value', 'b')"),
-        (_builtins_help_call_iterator_itertools_tee_getitem_next_payload(), "'owned-value'"),
-    ],
-)
-def test_scan_bytes_blocks_itertools_adapter_next_call_iterator_consumption_rce(
-    tmp_path: Path,
-    payload: bytes,
-    expected_repr: str,
-) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_iterator_pydoc(
-        tmp_path, "itertools_adapter_call_iterator_marker", marker_content, "['owned-value', 'b', 'stop']"
-    )
-
-    report = scan_bytes(payload, source="itertools-adapter-next-call-iterator-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 0)
-
-    assert not marker.exists()
-    child_code = _EAGER_CALL_ITERATOR_ORACLE
-    _assert_isolated_python(
-        tmp_path,
-        [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content, expected_repr],
-    )
-    assert marker.read_text() == marker_content
-
-
-@pytest.mark.parametrize(
-    ("payload", "values_literal", "expected_repr", "requires_python_3_11_plus"),
-    [
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("array", "array", _unicode_operand("i"), b"h\x00"),
-            "[7, 'stop']",
-            "array('i', [7])",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("collections", "Counter", b"h\x00"),
-            "['owned-value', 'stop']",
-            "Counter({'owned-value': 1})",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("collections", "OrderedDict", b"h\x00"),
-            "[('owned-key', 'owned-value'), 'stop']",
-            "OrderedDict({'owned-key': 'owned-value'})",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("collections", "UserDict", b"h\x00"),
-            "[('owned-key', 'owned-value'), 'stop']",
-            "{'owned-key': 'owned-value'}",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("collections", "UserList", b"h\x00"),
-            "['owned-value', 'stop']",
-            "['owned-value']",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("math", "prod", b"h\x00"),
-            "[7, 'stop']",
-            "7",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("math", "fsum", b"h\x00"),
-            "[7, 'stop']",
-            "7.0",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("heapq", "nlargest", b"K\x01", b"h\x00"),
-            "['owned-value', 'stop']",
-            "['owned-value']",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("heapq", "nlargest", b"K\x01", b"h\x00", b"N"),
-            "['owned-value', 'stop']",
-            "['owned-value']",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("heapq", "nsmallest", b"K\x01", b"h\x00"),
-            "['owned-value', 'stop']",
-            "['owned-value']",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("heapq", "nsmallest", b"K\x01", b"h\x00", b"N"),
-            "['owned-value', 'stop']",
-            "['owned-value']",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "fmean", b"h\x00"),
-            "[7, 'stop']",
-            "7.0",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "fmean", b"h\x00", b"N"),
-            "[7, 'stop']",
-            "7.0",
-            True,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "geometric_mean", b"h\x00"),
-            "[7, 'stop']",
-            "6.999999999999999",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "harmonic_mean", b"h\x00"),
-            "[7, 'stop']",
-            "7",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload(
-                "statistics",
-                "harmonic_mean",
-                b"h\x00",
-                b"N",
-            ),
-            "[7, 'stop']",
-            "7",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "mean", b"h\x00"),
-            "[7, 'stop']",
-            "7",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "median", b"h\x00"),
-            "[7, 'stop']",
-            "7",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "median_grouped", b"h\x00"),
-            "[7, 'stop']",
-            "7.0",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload(
-                "statistics",
-                "median_grouped",
-                b"h\x00",
-                b"K\x01",
-            ),
-            "[7, 'stop']",
-            "7.0",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "median_high", b"h\x00"),
-            "[7, 'stop']",
-            "7",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "median_low", b"h\x00"),
-            "[7, 'stop']",
-            "7",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "mode", b"h\x00"),
-            "[7, 7, 'stop']",
-            "7",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "multimode", b"h\x00"),
-            "[7, 7, 'stop']",
-            "[7]",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "quantiles", b"h\x00"),
-            "[7, 8, 'stop']",
-            "[6.75, 7.5, 8.25]",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "pstdev", b"h\x00"),
-            "[7, 7, 'stop']",
-            "0.0",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "pstdev", b"h\x00", b"N"),
-            "[7, 7, 'stop']",
-            "0.0",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "pvariance", b"h\x00"),
-            "[7, 7, 'stop']",
-            "0",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "pvariance", b"h\x00", b"N"),
-            "[7, 7, 'stop']",
-            "0",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "stdev", b"h\x00"),
-            "[7, 7, 'stop']",
-            "0.0",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "stdev", b"h\x00", b"N"),
-            "[7, 7, 'stop']",
-            "0.0",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "variance", b"h\x00"),
-            "[7, 7, 'stop']",
-            "0",
-            False,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("statistics", "variance", b"h\x00", b"N"),
-            "[7, 7, 'stop']",
-            "0",
-            False,
-        ),
-    ],
-)
-def test_scan_bytes_blocks_stdlib_eager_call_iterator_consumption_rce(
-    tmp_path: Path,
-    payload: bytes,
-    values_literal: str,
-    expected_repr: str,
-    requires_python_3_11_plus: bool,
-) -> None:
-    child_code = """
-import ast
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-expected_repr = sys.argv[5]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-result_repr = repr(result)
-try:
-    expected_value = ast.literal_eval(expected_repr)
-except (SyntaxError, ValueError):
-    expected_value = None
-expected_ordered_dict_repr = None
-if expected_repr.startswith("OrderedDict(") and expected_repr.endswith(")"):
-    expected_ordered_dict_repr = expected_repr[len("OrderedDict(") : -1]
-if result_repr != expected_repr and not (
-    isinstance(result, (int, float))
-    and isinstance(expected_value, (int, float))
-    and result == expected_value
-) and not (
-    type(result).__name__ == "OrderedDict" and repr(dict(result)) == expected_ordered_dict_repr
-):
-    raise SystemExit(f"expected {expected_repr}, got {result!r}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-    _assert_eager_call_iterator(
-        tmp_path,
-        payload,
-        values_literal,
-        expected_repr,
-        "stdlib_eager_call_iterator_marker",
-        "stdlib-eager-call-iterator-rce.pkl",
-        child_code,
-        requires_python_3_11_plus,
-    )
-
-
-@pytest.mark.parametrize(
-    ("payload", "values_literal", "expected_repr", "requires_python_3_11_plus"),
-    [
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload(
-                "statistics",
-                "fmean",
-                _singleton_small_int_tuple_operand(7),
-                b"h\x00",
-            ),
-            "[1, 'stop']",
-            "7.0",
-            True,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload(
-                "statistics",
-                "harmonic_mean",
-                _singleton_small_int_tuple_operand(7),
-                b"h\x00",
-            ),
-            "[1, 'stop']",
-            "7.0",
-            False,
-        ),
-    ],
-)
-def test_scan_bytes_blocks_weighted_statistics_call_iterator_consumption_rce(
-    tmp_path: Path,
-    payload: bytes,
-    values_literal: str,
-    expected_repr: str,
-    requires_python_3_11_plus: bool,
-) -> None:
-    child_code = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-expected_repr = sys.argv[5]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if repr(result) != expected_repr:
-    raise SystemExit(f"expected {expected_repr}, got {result!r}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-    _assert_eager_call_iterator(
-        tmp_path,
-        payload,
-        values_literal,
-        expected_repr,
-        "weighted_statistics_call_iterator_marker",
-        "weighted-statistics-call-iterator-rce.pkl",
-        child_code,
-        requires_python_3_11_plus,
-    )
-
-
-@pytest.mark.parametrize(
-    ("payload", "setup_code", "expected_type", "expected_len"),
-    [
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("weakref", "WeakSet", b"h\x00"),
-            "class Box:\n    pass\n_box = Box()\n_values = [_box, 'stop']\n",
-            "WeakSet",
-            1,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("weakref", "WeakKeyDictionary", b"h\x00"),
-            "class Box:\n    pass\n_key = Box()\n_values = [(_key, 'owned-value'), 'stop']\n",
-            "WeakKeyDictionary",
-            1,
-        ),
-        (
-            _builtins_help_call_iterator_stdlib_materializer_payload("weakref", "WeakValueDictionary", b"h\x00"),
-            "class Box:\n    pass\n_value = Box()\n_values = [('owned-key', _value), 'stop']\n",
-            "WeakValueDictionary",
-            1,
-        ),
-    ],
-)
-def test_scan_bytes_blocks_weakref_materializer_call_iterator_consumption_rce(
-    tmp_path: Path,
-    payload: bytes,
-    setup_code: str,
-    expected_type: str,
-    expected_len: int,
-) -> None:
-    module_dir, marker = _module_dir_and_marker_path(tmp_path, "weakref_materializer_call_iterator_marker")
-    marker_content = "pydoc-owned"
-    (module_dir / "pydoc.py").write_text(
-        "from pathlib import Path\n"
-        f"Path({str(marker)!r}).write_text({marker_content!r})\n"
-        f"{setup_code}"
-        "def help(*args, **kwargs):\n"
-        "    return _values.pop(0) if _values else 'stop'\n",
-        encoding="utf-8",
-    )
-
-    report = scan_bytes(payload, source="weakref-materializer-call-iterator-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 0)
-
-    assert not marker.exists()
-    child_code = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-expected_type = sys.argv[5]
-expected_len = int(sys.argv[6])
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if type(result).__name__ != expected_type:
-    raise SystemExit(f"expected {expected_type}, got {type(result).__name__}")
-if len(result) != expected_len:
-    raise SystemExit(f"expected len {expected_len}, got {len(result)}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-    _assert_isolated_python(
-        tmp_path,
-        [
-            sys.executable,
-            "-c",
-            child_code,
-            str(module_dir),
-            str(marker),
-            payload.hex(),
-            marker_content,
-            expected_type,
-            str(expected_len),
-        ],
-    )
-    assert marker.read_text() == marker_content
-
-
-@pytest.mark.parametrize(
-    ("payload", "values_literal", "expected_repr"),
-    [
-        (
-            _builtins_help_call_iterator_method_descriptor_payload("builtins", "set.union", b"\x8f", b"h\x00"),
-            "['owned-value', 'stop']",
-            "{'owned-value'}",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload("builtins", "set.update", b"\x8f", b"h\x00"),
-            "['owned-value', 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload("builtins", "set.intersection", b"\x8f", b"h\x00"),
-            "['owned-value', 'stop']",
-            "set()",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload("builtins", "set.difference", b"\x8f", b"h\x00"),
-            "['owned-value', 'stop']",
-            "set()",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "builtins",
-                "set.difference_update",
-                b"\x8f",
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "builtins",
-                "set.symmetric_difference",
-                b"\x8f",
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "{'owned-value'}",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "builtins",
-                "set.symmetric_difference_update",
-                b"\x8f",
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "builtins",
-                "set.intersection_update",
-                b"\x8f",
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload("builtins", "set.isdisjoint", b"\x8f", b"h\x00"),
-            "['owned-value', 'stop']",
-            "True",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "builtins",
-                "frozenset.union",
-                _constructed_call_operand("builtins", "frozenset"),
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "frozenset({'owned-value'})",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "builtins",
-                "frozenset.difference",
-                _constructed_call_operand("builtins", "frozenset"),
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "frozenset()",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "builtins",
-                "frozenset.isdisjoint",
-                _constructed_call_operand("builtins", "frozenset"),
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "True",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload("builtins", "set.__init__", b"\x8f", b"h\x00"),
-            "['owned-value', 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload("builtins", "dict.update", b"}", b"h\x00"),
-            "[('owned-key', 'owned-value'), 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "builtins",
-                "dict.fromkeys",
-                b"h\x00",
-                _unicode_operand("owned-value"),
-            ),
-            "['owned-key', 'stop']",
-            "{'owned-key': 'owned-value'}",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload("builtins", "list.extend", b"]", b"h\x00"),
-            "['owned-value', 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "builtins",
-                "bytearray.extend",
-                _constructed_call_operand("builtins", "bytearray", b"C\x00"),
-                b"h\x00",
-            ),
-            "[65, 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "collections",
-                "deque.extend",
-                _constructed_call_operand("collections", "deque"),
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "array",
-                "array.extend",
-                _constructed_call_operand("array", "array", _unicode_operand("i")),
-                b"h\x00",
-            ),
-            "[7, 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "collections",
-                "Counter.update",
-                _constructed_call_operand("collections", "Counter"),
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "collections",
-                "Counter.subtract",
-                _constructed_call_operand("collections", "Counter"),
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "collections",
-                "OrderedDict.update",
-                _constructed_call_operand("collections", "OrderedDict"),
-                b"h\x00",
-            ),
-            "[('owned-key', 'owned-value'), 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "collections",
-                "UserList.extend",
-                _constructed_call_operand("collections", "UserList"),
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "collections",
-                "UserDict.update",
-                _constructed_call_operand("collections", "UserDict"),
-                b"h\x00",
-            ),
-            "[('owned-key', 'owned-value'), 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "collections",
-                "ChainMap.update",
-                _constructed_call_operand("collections", "ChainMap"),
-                b"h\x00",
-            ),
-            "[('owned-key', 'owned-value'), 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "collections",
-                "defaultdict.update",
-                _constructed_call_operand("collections", "defaultdict"),
-                b"h\x00",
-            ),
-            "[('owned-key', 'owned-value'), 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "collections",
-                "OrderedDict.__init__",
-                _constructed_call_operand("collections", "OrderedDict"),
-                b"h\x00",
-            ),
-            "[('owned-key', 'owned-value'), 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "collections",
-                "defaultdict.__init__",
-                _constructed_call_operand("collections", "defaultdict"),
-                b"N",
-                b"h\x00",
-            ),
-            "[('owned-key', 'owned-value'), 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "collections",
-                "Counter.__init__",
-                _constructed_call_operand("collections", "Counter"),
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "collections",
-                "UserDict.__init__",
-                _constructed_call_operand("collections", "UserDict"),
-                b"h\x00",
-            ),
-            "[('owned-key', 'owned-value'), 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "collections",
-                "UserList.__init__",
-                _constructed_call_operand("collections", "UserList"),
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "None",
-        ),
-    ],
-)
-def test_scan_bytes_blocks_method_descriptor_call_iterator_consumption_rce(
-    tmp_path: Path,
-    payload: bytes,
-    values_literal: str,
-    expected_repr: str,
-) -> None:
-    _assert_eager_call_iterator(
-        tmp_path,
-        payload,
-        values_literal,
-        expected_repr,
-        "method_descriptor_call_iterator_marker",
-        "method-descriptor-call-iterator-rce.pkl",
-        _EAGER_CALL_ITERATOR_ORACLE,
-    )
-
-
-def test_scan_bytes_keeps_defaultdict_init_factory_call_iterator_lazy(tmp_path: Path) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_iterator_pydoc(
-        tmp_path,
-        "defaultdict_init_factory_call_iterator_marker",
-        marker_content,
-        "[('owned-key', 'owned-value'), 'stop']",
-    )
-    payload = _builtins_help_call_iterator_method_descriptor_payload(
+# The unpickler stores iter(help, "stop") in memo slot 0. Its first call
+# to help imports pydoc. The receiver type and argument position determine
+# whether the iterator is consumed during unpickling.
+_ITERATOR = b"h\x00"
+_ITERATOR_PREFIX = b"\x80\x04" + _help_iterator_operand()
+
+
+def _iterator_case(
+    module: str, name: str, *operands: bytes, consume_with: str | None = None, outcome: str = "imported"
+) -> tuple[str, bytes, str]:
+    label = f"{module}.{name}-{len(operands)}"
+    payload = _ITERATOR_PREFIX + b"\x940" + _constructed_call_operand(module, name, *operands)
+    if consume_with is not None:
+        label += f"-{consume_with}"
+        payload += b"\x940" + _constructed_call_operand("builtins", consume_with, b"h\x01")
+    return label, payload + b".", outcome
+
+
+_WRAPPERS: list[tuple[str, str, tuple[bytes, ...]]] = [
+    ("builtins", "iter", (_ITERATOR,)),
+    ("builtins", "enumerate", (_ITERATOR,)),
+    ("builtins", "enumerate", (_ITERATOR, b"K\x0a")),
+    ("builtins", "zip", (_ITERATOR,)),
+    ("itertools", "chain", (_ITERATOR,)),
+    ("itertools", "islice", (_ITERATOR, b"K\x01")),
+    ("itertools", "chain.from_iterable", (_ITERATOR,)),
+    ("itertools", "chain.from_iterable", (b"(h\x00t",)),
+]
+
+# Keep full import-path checks for each dispatch family, including every lazy
+# control and wrapper. The other eager reducers feed the same zero-argument
+# help invocation into source analysis.
+_ITERATOR_CALL_GRAPH_CASES = [
+    ("unconsumed", _ITERATOR_PREFIX + b".", "returned"),
+    _iterator_case("builtins", "next", _ITERATOR),
+    _iterator_case("builtins", "next", _ITERATOR, _unicode_operand("fallback")),
+    _iterator_case("collections", "deque", _ITERATOR),
+    _iterator_case("collections", "deque", _ITERATOR, b"K\x00"),
+    ("bytearray.join", _builtins_help_call_iterator_bytearray_join_payload(consume=True), "imported"),
+    ("bytearray-unconsumed", _builtins_help_call_iterator_bytearray_join_payload(consume=False), "returned"),
+    *(_iterator_case(module, name, *args, outcome="returned") for module, name, args in _WRAPPERS),
+    *(_iterator_case(module, name, *args, consume_with="list") for module, name, args in _WRAPPERS),
+    _iterator_case("itertools", "product", _ITERATOR),
+    _iterator_case("itertools", "cycle", _ITERATOR, consume_with="next"),
+    _iterator_case("itertools", "zip_longest", _ITERATOR, b")", consume_with="next"),
+    _iterator_case("itertools", "compress", _ITERATOR, b"(K\x01t", consume_with="next"),
+    _iterator_case("itertools", "pairwise", _ITERATOR, consume_with="next"),
+    ("itertools.tee", _builtins_help_call_iterator_itertools_tee_getitem_next_payload(), "imported"),
+    _iterator_case("heapq", "merge", _ITERATOR, consume_with="next"),
+    _iterator_case("array", "array", _unicode_operand("i"), _ITERATOR),
+    _iterator_case("math", "fsum", _ITERATOR),
+    _iterator_case("statistics", "fmean", _ITERATOR),
+    _iterator_case("statistics", "fmean", _ITERATOR, b"N"),
+    _iterator_case("statistics", "fmean", _singleton_small_int_tuple_operand(7), _ITERATOR),
+    _iterator_case("statistics", "harmonic_mean", _singleton_small_int_tuple_operand(7), _ITERATOR),
+    _iterator_case("weakref", "WeakKeyDictionary", _ITERATOR),
+    _iterator_case("builtins", "dict.fromkeys", _ITERATOR),
+    _iterator_case("builtins", "dict.fromkeys", _ITERATOR, _unicode_operand("owned-value")),
+    _iterator_case("collections", "Counter.update", _constructed_call_operand("collections", "Counter"), _ITERATOR),
+    _iterator_case(
+        "collections", "defaultdict.__init__", _constructed_call_operand("collections", "defaultdict"), b"N", _ITERATOR
+    ),
+    _iterator_case("weakref", "WeakSet.update", _constructed_call_operand("weakref", "WeakSet"), _ITERATOR),
+    _iterator_case("operator", "contains", _ITERATOR, _unicode_operand("never")),
+    _iterator_case("operator", "iadd", _constructed_call_operand("collections", "UserList"), _ITERATOR),
+    _iterator_case("operator", "ior", _constructed_call_operand("collections", "OrderedDict"), _ITERATOR),
+    _iterator_case(
+        "operator",
+        "setitem",
+        _constructed_call_operand("builtins", "bytearray", b"C\x00"),
+        _constructed_call_operand("builtins", "slice", b"N"),
+        _ITERATOR,
+    ),
+    _iterator_case(
         "collections",
         "defaultdict.__init__",
         _constructed_call_operand("collections", "defaultdict"),
-        b"h\x00",
-    )
+        _ITERATOR,
+        outcome="TypeError",
+    ),
+    _iterator_case("builtins", "dict.fromkeys", _singleton_small_int_tuple_operand(7), _ITERATOR, outcome="returned"),
+    _iterator_case("operator", "contains", _singleton_small_int_tuple_operand(7), _ITERATOR, outcome="returned"),
+    _iterator_case("builtins", "dict.setdefault", b"}", _ITERATOR, outcome="returned"),
+    _iterator_case("operator", "length_hint", _ITERATOR, outcome="returned"),
+    _iterator_case("operator", "iadd", b"K\x01", _ITERATOR, outcome="TypeError"),
+    _iterator_case(
+        "operator", "iadd", _constructed_call_operand("builtins", "bytearray", b"C\x00"), _ITERATOR, outcome="TypeError"
+    ),
+    _iterator_case(
+        "operator", "iconcat", _constructed_call_operand("collections", "UserList"), _ITERATOR, outcome="TypeError"
+    ),
+    _iterator_case(
+        "operator", "ior", _constructed_call_operand("collections", "Counter"), _ITERATOR, outcome="AttributeError"
+    ),
+]
 
-    report = scan_bytes(payload, source="defaultdict-init-factory-call-iterator.pkl")
-
-    _assert_clean_without_help_invocation(report, 0)
-
-    child_code = _LAZY_TYPE_ERROR_ORACLE
-    _assert_isolated_python(tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex()])
-    assert not marker.exists()
-
-
-@pytest.mark.parametrize(
-    ("payload", "setup_code"),
-    [
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "weakref",
-                "WeakSet.update",
-                _constructed_call_operand("weakref", "WeakSet"),
-                b"h\x00",
-            ),
-            "class Box:\n    pass\n_box = Box()\n_values = [_box, 'stop']\n",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "weakref",
-                "WeakKeyDictionary.update",
-                _constructed_call_operand("weakref", "WeakKeyDictionary"),
-                b"h\x00",
-            ),
-            "class Box:\n    pass\n_key = Box()\n_values = [(_key, 'owned-value'), 'stop']\n",
-        ),
-        (
-            _builtins_help_call_iterator_method_descriptor_payload(
-                "weakref",
-                "WeakValueDictionary.update",
-                _constructed_call_operand("weakref", "WeakValueDictionary"),
-                b"h\x00",
-            ),
-            "class Box:\n    pass\n_value = Box()\n_values = [('owned-key', _value), 'stop']\n",
-        ),
-    ],
-)
-def test_scan_bytes_blocks_weakref_method_descriptor_call_iterator_consumption_rce(
-    tmp_path: Path,
-    payload: bytes,
-    setup_code: str,
-) -> None:
-    module_dir, marker = _module_dir_and_marker_path(tmp_path, "weakref_method_descriptor_call_iterator_marker")
-    marker_content = "pydoc-owned"
-    (module_dir / "pydoc.py").write_text(
-        "from pathlib import Path\n"
-        f"Path({str(marker)!r}).write_text({marker_content!r})\n"
-        f"{setup_code}"
-        "def help(*args, **kwargs):\n"
-        "    return _values.pop(0) if _values else 'stop'\n",
-        encoding="utf-8",
-    )
-
-    report = scan_bytes(payload, source="weakref-method-descriptor-call-iterator-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 0)
-
-    assert not marker.exists()
-    child_code = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if result is not None:
-    raise SystemExit(f"expected None, got {result!r}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
-
-
-def test_scan_bytes_keeps_non_consuming_method_descriptor_call_iterator_lazy(tmp_path: Path) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_iterator_pydoc(
-        tmp_path, "method_descriptor_lazy_call_iterator_marker", marker_content, "['owned-key', 'stop']"
-    )
-    payload = _builtins_help_call_iterator_method_descriptor_payload("builtins", "dict.setdefault", b"}", b"h\x00")
-
-    report = scan_bytes(payload, source="method-descriptor-lazy-call-iterator.pkl")
-
-    _assert_clean_without_help_invocation(report, 0)
-
-    child_code = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if result is not None:
-    raise SystemExit(f"expected None, got {result!r}")
-if marker.exists():
-    raise SystemExit("marker was written")
-"""
-    _assert_isolated_python(tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex()])
-    assert not marker.exists()
-
-
-@pytest.mark.parametrize(
-    ("payload", "values_literal", "expected_repr"),
-    [
-        (
-            _builtins_help_call_iterator_operator_payload("contains", b"h\x00", _unicode_operand("never")),
-            "['owned-value', 'stop']",
-            "False",
-        ),
-        (
-            _builtins_help_call_iterator_operator_payload("countOf", b"h\x00", _unicode_operand("never")),
-            "['owned-value', 'stop']",
-            "0",
-        ),
-        (
-            _builtins_help_call_iterator_operator_payload("indexOf", b"h\x00", _unicode_operand("owned-value")),
-            "['owned-value', 'stop']",
-            "0",
-        ),
-    ],
-)
-def test_scan_bytes_blocks_operator_sequence_search_call_iterator_consumption_rce(
-    tmp_path: Path,
-    payload: bytes,
-    values_literal: str,
-    expected_repr: str,
-) -> None:
-    _assert_eager_call_iterator(
-        tmp_path,
-        payload,
-        values_literal,
-        expected_repr,
-        "operator_sequence_search_call_iterator_marker",
-        "operator-sequence-search-call-iterator-rce.pkl",
-        _EAGER_CALL_ITERATOR_ORACLE,
-    )
-
-
-def test_scan_bytes_keeps_operator_length_hint_call_iterator_lazy(tmp_path: Path) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_iterator_pydoc(
-        tmp_path, "operator_length_hint_call_iterator_marker", marker_content, "['owned-value', 'stop']"
-    )
-    payload = _builtins_help_call_iterator_operator_payload("length_hint", b"h\x00")
-
-    report = scan_bytes(payload, source="operator-length-hint-call-iterator.pkl")
-
-    _assert_clean_without_help_invocation(report, 0)
-
-    child_code = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if result != 0:
-    raise SystemExit(f"expected 0, got {result!r}")
-if marker.exists():
-    raise SystemExit("marker was written")
-"""
-    _assert_isolated_python(tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex()])
-    assert not marker.exists()
-
-
-@pytest.mark.parametrize(
-    ("payload", "values_literal", "expected_repr"),
-    [
-        (
-            _builtins_help_call_iterator_operator_payload("iadd", b"]", b"h\x00"),
-            "['owned-value', 'stop']",
-            "['owned-value']",
-        ),
-        (
-            _builtins_help_call_iterator_operator_payload("iconcat", b"]", b"h\x00"),
-            "['owned-value', 'stop']",
-            "['owned-value']",
-        ),
-        (
-            _builtins_help_call_iterator_operator_payload(
-                "iadd",
-                _constructed_call_operand("collections", "deque"),
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "deque(['owned-value'])",
-        ),
-        (
-            _builtins_help_call_iterator_operator_payload(
-                "iconcat",
-                _constructed_call_operand("collections", "deque"),
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "deque(['owned-value'])",
-        ),
-        (
-            _builtins_help_call_iterator_operator_payload(
-                "iadd",
-                _constructed_call_operand("collections", "UserList"),
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "['owned-value']",
-        ),
-        (
-            _builtins_help_call_iterator_operator_payload("ior", b"}", b"h\x00"),
-            "[('owned-key', 'owned-value'), 'stop']",
-            "{'owned-key': 'owned-value'}",
-        ),
-        (
-            _builtins_help_call_iterator_operator_payload(
-                "ior",
-                _constructed_call_operand("collections", "ChainMap"),
-                b"h\x00",
-            ),
-            "[('owned-key', 'owned-value'), 'stop']",
-            "ChainMap({'owned-key': 'owned-value'})",
-        ),
-        (
-            _builtins_help_call_iterator_operator_payload(
-                "ior",
-                _constructed_call_operand("collections", "defaultdict"),
-                b"h\x00",
-            ),
-            "[('owned-key', 'owned-value'), 'stop']",
-            "defaultdict(None, {'owned-key': 'owned-value'})",
-        ),
-        (
-            _builtins_help_call_iterator_operator_payload(
-                "ior",
-                _constructed_call_operand("collections", "defaultdict", b"N"),
-                b"h\x00",
-            ),
-            "[('owned-key', 'owned-value'), 'stop']",
-            "defaultdict(None, {'owned-key': 'owned-value'})",
-        ),
-        (
-            _builtins_help_call_iterator_operator_payload(
-                "ior",
-                _constructed_call_operand("collections", "OrderedDict"),
-                b"h\x00",
-            ),
-            "[('owned-key', 'owned-value'), 'stop']",
-            "OrderedDict({'owned-key': 'owned-value'})",
-        ),
-        (
-            _builtins_help_call_iterator_operator_payload(
-                "ior",
-                _constructed_call_operand("collections", "UserDict"),
-                b"h\x00",
-            ),
-            "[('owned-key', 'owned-value'), 'stop']",
-            "{'owned-key': 'owned-value'}",
-        ),
-        (
-            _builtins_help_call_iterator_operator_payload(
-                "setitem",
-                b"]",
-                _constructed_call_operand("builtins", "slice", b"N"),
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_operator_payload(
-                "setitem",
-                _constructed_call_operand("collections", "UserList"),
-                _constructed_call_operand("builtins", "slice", b"N"),
-                b"h\x00",
-            ),
-            "['owned-value', 'stop']",
-            "None",
-        ),
-        (
-            _builtins_help_call_iterator_operator_payload(
-                "setitem",
-                _constructed_call_operand("builtins", "bytearray", b"C\x00"),
-                _constructed_call_operand("builtins", "slice", b"N"),
-                b"h\x00",
-            ),
-            "[65, 'stop']",
-            "None",
-        ),
-    ],
-)
-def test_scan_bytes_blocks_operator_protocol_call_iterator_consumption_rce(
-    tmp_path: Path,
-    payload: bytes,
-    values_literal: str,
-    expected_repr: str,
-) -> None:
-    _assert_eager_call_iterator(
-        tmp_path,
-        payload,
-        values_literal,
-        expected_repr,
-        "operator_protocol_call_iterator_marker",
-        "operator-protocol-call-iterator-rce.pkl",
-        _EAGER_CALL_ITERATOR_ORACLE,
-    )
-
-
-def test_scan_bytes_keeps_operator_iadd_numeric_receiver_call_iterator_lazy(tmp_path: Path) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_iterator_pydoc(
-        tmp_path, "operator_iadd_numeric_receiver_marker", marker_content, "['owned-value', 'stop']"
-    )
-    payload = _builtins_help_call_iterator_operator_payload("iadd", b"K\x01", b"h\x00")
-
-    report = scan_bytes(payload, source="operator-iadd-numeric-receiver-call-iterator.pkl")
-
-    _assert_clean_without_help_invocation(report, 0)
-
-    child_code = _LAZY_TYPE_ERROR_ORACLE
-    _assert_isolated_python(tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex()])
-    assert not marker.exists()
-
-
-def test_scan_bytes_keeps_operator_iadd_bytearray_receiver_call_iterator_lazy(tmp_path: Path) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_iterator_pydoc(
-        tmp_path, "operator_iadd_bytearray_receiver_marker", marker_content, "[65, 'stop']"
-    )
-    payload = _builtins_help_call_iterator_operator_payload(
-        "iadd",
-        _constructed_call_operand("builtins", "bytearray", b"C\x00"),
-        b"h\x00",
-    )
-
-    report = scan_bytes(payload, source="operator-iadd-bytearray-receiver-call-iterator.pkl")
-
-    _assert_clean_without_help_invocation(report, 0)
-
-    child_code = _LAZY_TYPE_ERROR_ORACLE
-    _assert_isolated_python(tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex()])
-    assert not marker.exists()
-
-
-def test_scan_bytes_keeps_operator_iconcat_userlist_receiver_call_iterator_lazy(tmp_path: Path) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_iterator_pydoc(
-        tmp_path, "operator_iconcat_userlist_receiver_marker", marker_content, "['owned-value', 'stop']"
-    )
-    payload = _builtins_help_call_iterator_operator_payload(
-        "iconcat",
+_EAGER_ITERATOR_CASES = [
+    _iterator_case("builtins", "all", _ITERATOR),
+    _iterator_case("builtins", "any", _ITERATOR),
+    _iterator_case("builtins", "bytearray", _ITERATOR),
+    _iterator_case("builtins", "bytes", _ITERATOR),
+    _iterator_case("builtins", "sorted", _ITERATOR),
+    _iterator_case("builtins", "sum", _ITERATOR),
+    _iterator_case("builtins", "sum", _ITERATOR, b"K\x0a"),
+    _iterator_case("builtins", "max", _ITERATOR),
+    _iterator_case("builtins", "min", _ITERATOR),
+    _iterator_case("builtins", "str.join", _unicode_operand(""), _ITERATOR),
+    _iterator_case("builtins", "bytes.join", b"C\x00", _ITERATOR),
+    _iterator_case("collections", "Counter", _ITERATOR),
+    _iterator_case("collections", "OrderedDict", _ITERATOR),
+    _iterator_case("collections", "UserDict", _ITERATOR),
+    _iterator_case("collections", "UserList", _ITERATOR),
+    _iterator_case("math", "prod", _ITERATOR),
+    _iterator_case("heapq", "nlargest", b"K\x01", _ITERATOR),
+    _iterator_case("heapq", "nlargest", b"K\x01", _ITERATOR, b"N"),
+    _iterator_case("heapq", "nsmallest", b"K\x01", _ITERATOR),
+    _iterator_case("heapq", "nsmallest", b"K\x01", _ITERATOR, b"N"),
+    _iterator_case("statistics", "geometric_mean", _ITERATOR),
+    _iterator_case("statistics", "harmonic_mean", _ITERATOR),
+    _iterator_case("statistics", "harmonic_mean", _ITERATOR, b"N"),
+    _iterator_case("statistics", "mean", _ITERATOR),
+    _iterator_case("statistics", "median", _ITERATOR),
+    _iterator_case("statistics", "median_grouped", _ITERATOR),
+    _iterator_case("statistics", "median_grouped", _ITERATOR, b"K\x01"),
+    _iterator_case("statistics", "median_high", _ITERATOR),
+    _iterator_case("statistics", "median_low", _ITERATOR),
+    _iterator_case("statistics", "mode", _ITERATOR),
+    _iterator_case("statistics", "multimode", _ITERATOR),
+    _iterator_case("statistics", "quantiles", _ITERATOR),
+    _iterator_case("statistics", "pstdev", _ITERATOR),
+    _iterator_case("statistics", "pstdev", _ITERATOR, b"N"),
+    _iterator_case("statistics", "pvariance", _ITERATOR),
+    _iterator_case("statistics", "pvariance", _ITERATOR, b"N"),
+    _iterator_case("statistics", "stdev", _ITERATOR),
+    _iterator_case("statistics", "stdev", _ITERATOR, b"N"),
+    _iterator_case("statistics", "variance", _ITERATOR),
+    _iterator_case("statistics", "variance", _ITERATOR, b"N"),
+    _iterator_case("weakref", "WeakSet", _ITERATOR),
+    _iterator_case("weakref", "WeakValueDictionary", _ITERATOR),
+    _iterator_case("builtins", "set.union", b"\x8f", _ITERATOR),
+    _iterator_case("builtins", "set.update", b"\x8f", _ITERATOR),
+    _iterator_case("builtins", "set.intersection", b"\x8f", _ITERATOR),
+    _iterator_case("builtins", "set.difference", b"\x8f", _ITERATOR),
+    _iterator_case("builtins", "set.difference_update", b"\x8f", _ITERATOR),
+    _iterator_case("builtins", "set.symmetric_difference", b"\x8f", _ITERATOR),
+    _iterator_case("builtins", "set.symmetric_difference_update", b"\x8f", _ITERATOR),
+    _iterator_case("builtins", "set.intersection_update", b"\x8f", _ITERATOR),
+    _iterator_case("builtins", "set.isdisjoint", b"\x8f", _ITERATOR),
+    _iterator_case("builtins", "frozenset.union", _constructed_call_operand("builtins", "frozenset"), _ITERATOR),
+    _iterator_case("builtins", "frozenset.difference", _constructed_call_operand("builtins", "frozenset"), _ITERATOR),
+    _iterator_case("builtins", "frozenset.isdisjoint", _constructed_call_operand("builtins", "frozenset"), _ITERATOR),
+    _iterator_case("builtins", "set.__init__", b"\x8f", _ITERATOR),
+    _iterator_case("builtins", "dict.__init__", b"}", _ITERATOR),
+    _iterator_case("builtins", "dict.update", b"}", _ITERATOR),
+    _iterator_case("builtins", "list.__init__", b"]", _ITERATOR),
+    _iterator_case("builtins", "list.extend", b"]", _ITERATOR),
+    _iterator_case(
+        "builtins", "bytearray.__init__", _constructed_call_operand("builtins", "bytearray", b"C\x00"), _ITERATOR
+    ),
+    _iterator_case(
+        "builtins", "bytearray.extend", _constructed_call_operand("builtins", "bytearray", b"C\x00"), _ITERATOR
+    ),
+    _iterator_case("collections", "deque.__init__", _constructed_call_operand("collections", "deque"), _ITERATOR),
+    _iterator_case("collections", "deque.extendleft", _constructed_call_operand("collections", "deque"), _ITERATOR),
+    _iterator_case("collections", "deque.extend", _constructed_call_operand("collections", "deque"), _ITERATOR),
+    _iterator_case(
+        "array", "array.extend", _constructed_call_operand("array", "array", _unicode_operand("i")), _ITERATOR
+    ),
+    _iterator_case("collections", "Counter.subtract", _constructed_call_operand("collections", "Counter"), _ITERATOR),
+    _iterator_case(
+        "collections", "OrderedDict.update", _constructed_call_operand("collections", "OrderedDict"), _ITERATOR
+    ),
+    _iterator_case("collections", "UserList.extend", _constructed_call_operand("collections", "UserList"), _ITERATOR),
+    _iterator_case("collections", "UserDict.update", _constructed_call_operand("collections", "UserDict"), _ITERATOR),
+    _iterator_case("collections", "ChainMap.update", _constructed_call_operand("collections", "ChainMap"), _ITERATOR),
+    _iterator_case(
+        "collections", "defaultdict.update", _constructed_call_operand("collections", "defaultdict"), _ITERATOR
+    ),
+    _iterator_case(
+        "collections", "OrderedDict.__init__", _constructed_call_operand("collections", "OrderedDict"), _ITERATOR
+    ),
+    _iterator_case("collections", "Counter.__init__", _constructed_call_operand("collections", "Counter"), _ITERATOR),
+    _iterator_case("collections", "UserDict.__init__", _constructed_call_operand("collections", "UserDict"), _ITERATOR),
+    _iterator_case("collections", "UserList.__init__", _constructed_call_operand("collections", "UserList"), _ITERATOR),
+    _iterator_case(
+        "weakref", "WeakKeyDictionary.update", _constructed_call_operand("weakref", "WeakKeyDictionary"), _ITERATOR
+    ),
+    _iterator_case(
+        "weakref", "WeakValueDictionary.update", _constructed_call_operand("weakref", "WeakValueDictionary"), _ITERATOR
+    ),
+    _iterator_case("operator", "countOf", _ITERATOR, _unicode_operand("never")),
+    _iterator_case("operator", "indexOf", _ITERATOR, _unicode_operand("owned-value")),
+    _iterator_case("operator", "iadd", b"]", _ITERATOR),
+    _iterator_case("operator", "iconcat", b"]", _ITERATOR),
+    _iterator_case("operator", "iadd", _constructed_call_operand("collections", "deque"), _ITERATOR),
+    _iterator_case("operator", "iconcat", _constructed_call_operand("collections", "deque"), _ITERATOR),
+    _iterator_case("operator", "ior", b"}", _ITERATOR),
+    _iterator_case("operator", "ior", _constructed_call_operand("collections", "ChainMap"), _ITERATOR),
+    _iterator_case("operator", "ior", _constructed_call_operand("collections", "defaultdict"), _ITERATOR),
+    _iterator_case("operator", "ior", _constructed_call_operand("collections", "defaultdict", b"N"), _ITERATOR),
+    _iterator_case("operator", "ior", _constructed_call_operand("collections", "UserDict"), _ITERATOR),
+    _iterator_case("operator", "setitem", b"]", _constructed_call_operand("builtins", "slice", b"N"), _ITERATOR),
+    _iterator_case(
+        "operator",
+        "setitem",
         _constructed_call_operand("collections", "UserList"),
-        b"h\x00",
-    )
-
-    report = scan_bytes(payload, source="operator-iconcat-userlist-receiver-call-iterator.pkl")
-
-    _assert_clean_without_help_invocation(report, 0)
-
-    child_code = _LAZY_TYPE_ERROR_ORACLE
-    _assert_isolated_python(tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex()])
-    assert not marker.exists()
+        _constructed_call_operand("builtins", "slice", b"N"),
+        _ITERATOR,
+    ),
+]
 
 
-def test_scan_bytes_keeps_operator_ior_counter_receiver_call_iterator_lazy(tmp_path: Path) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_iterator_pydoc(
-        tmp_path, "operator_ior_counter_receiver_marker", marker_content, "[('owned-key', 1), 'stop']"
-    )
-    payload = _builtins_help_call_iterator_operator_payload(
-        "ior",
-        _constructed_call_operand("collections", "Counter"),
-        b"h\x00",
-    )
-
-    report = scan_bytes(payload, source="operator-ior-counter-receiver-call-iterator.pkl")
-
-    _assert_clean_without_help_invocation(report, 0)
-
-    child_code = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-try:
-    pickle.loads(payload)
-except AttributeError:
-    pass
-else:
-    raise SystemExit("expected AttributeError")
-if marker.exists():
-    raise SystemExit("marker was written")
-"""
-    _assert_isolated_python(tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex()])
-    assert not marker.exists()
+@pytest.mark.parametrize("payload", [pytest.param(p, id=label) for label, p, _ in _EAGER_ITERATOR_CASES])
+def test_scan_bytes_records_eager_iterator_consumption(payload: bytes) -> None:
+    _assert_eager_help_call(payload, 0)
 
 
-def test_scan_bytes_blocks_heapq_merge_call_iterator_consumption_rce(tmp_path: Path) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_iterator_pydoc(
-        tmp_path, "heapq_merge_call_iterator_marker", marker_content, "['owned-value', 'stop']"
-    )
-
-    payload = _builtins_help_call_iterator_heapq_merge_next_payload()
-    report = scan_bytes(payload, source="heapq-merge-call-iterator-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 0)
-
-    assert not marker.exists()
-    child_code = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if result != "owned-value":
-    raise SystemExit(f"unexpected result {result!r}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+def _assert_eager_help_call(payload: bytes, argc: int) -> None:
+    report = scan_bytes(payload, enrich_call_graph=False)
+    calls = [
+        (i["module"], i["name"], i["positional_arg_count"], i["opcode"], i["opcode_position"])
+        for i in report.metadata.get("callable_invocations", ())
+        if i.get("import_reference") == "builtins.help"
+    ]
+    assert calls == [("builtins", "help", argc, "REDUCE", len(payload) - 2)]
 
 
-@pytest.mark.parametrize("name", ["nlargest", "nsmallest"])
-def test_scan_bytes_blocks_heapq_key_callback_rce(tmp_path: Path, name: str) -> None:
-    module_dir, marker = _module_dir_and_marker_path(tmp_path, "heapq_key_callback_marker")
-    marker_content = "pydoc-owned"
-    (module_dir / "pydoc.py").write_text(
-        "from pathlib import Path\n"
-        f"Path({str(marker)!r}).write_text({marker_content!r})\n"
-        "def help(*args, **kwargs):\n"
-        "    return 0\n",
+@pytest.mark.parametrize(
+    ("payload", "outcome"), [pytest.param(p, o, id=label) for label, p, o in _ITERATOR_CALL_GRAPH_CASES]
+)
+def test_scan_bytes_detects_help_iterator_consumption(payload: bytes, outcome: str) -> None:
+    report = scan_bytes(payload)
+    if outcome == "imported":
+        _assert_malicious_help_invocation(report, 0)
+    else:
+        _assert_clean_without_help_invocation(report, 0)
+
+
+def test_iterator_consumers_import_shadowed_pydoc_through_help(tmp_path: Path) -> None:
+    _assert_help_imports(tmp_path, _ITERATOR_CALL_GRAPH_CASES + _EAGER_ITERATOR_CASES)
+
+
+def _assert_help_imports(tmp_path: Path, inputs: list[tuple[str, bytes, str]]) -> None:
+    (tmp_path / "pydoc.py").write_text(
+        "from __main__ import PydocImported\nPydocImported.attempted = True\nraise PydocImported\n",
         encoding="utf-8",
     )
-    payload = _builtins_help_heapq_key_callback_payload(
-        name,
-        _args_tuple(_unicode_operand("owned-value")),
-    )
-
-    report = scan_bytes(payload, source=f"heapq-{name}-key-callback-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 1)
-
-    assert not marker.exists()
-    child_code = """
+    cases = [(label, payload.hex(), outcome) for label, payload, outcome in inputs]
+    (tmp_path / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
+    script = """
+import json
 import pickle
 import sys
 from pathlib import Path
+from traceback import walk_tb
+
+class PydocImported(Exception):
+    attempted = False
+
+def probe(call, argument):
+    PydocImported.attempted = False
+    try:
+        call(argument)
+    except PydocImported as exc:
+        assert any(frame.f_code is type(help).__call__.__code__ for frame, _ in walk_tb(exc.__traceback__))
+        return "imported"
+    except (AttributeError, TypeError) as exc:
+        return type(exc).__name__
+    return "returned"
 
 module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
 sys.path.insert(0, str(module_dir))
 sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if result != ["owned-value"]:
-    raise SystemExit(f"unexpected result {result!r}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
+iterator = pickle.loads(bytes.fromhex(sys.argv[2]))
+assert iter(iterator) is iterator
+assert not PydocImported.attempted
+assert probe(next, iterator) == "imported"
+
+for label, payload, expected in json.loads((module_dir / "cases.json").read_text(encoding="utf-8")):
+    # CPython 3.10 rejects the weights argument before consuming either iterator.
+    if label == "statistics.fmean-2" and sys.version_info < (3, 11):
+        expected = "TypeError"
+    assert "pydoc" not in sys.modules
+    observed = probe(pickle.loads, bytes.fromhex(payload))
+    assert observed == expected, (label, observed, expected)
+    assert PydocImported.attempted == (expected == "imported"), label
 """
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    iterator = _ITERATOR_PREFIX + b"."
+    _assert_isolated_python(tmp_path, [sys.executable, "-I", "-c", script, str(tmp_path), iterator.hex()])
 
 
-@pytest.mark.parametrize("name", ["nlargest", "nsmallest"])
-def test_scan_bytes_keeps_heapq_empty_iterable_key_callback_lazy(tmp_path: Path, name: str) -> None:
-    module_dir, marker = _module_dir_and_marker_path(tmp_path, "heapq_empty_key_callback_marker")
-    marker_content = "pydoc-owned"
-    (module_dir / "pydoc.py").write_text(
-        "from pathlib import Path\n"
-        f"Path({str(marker)!r}).write_text({marker_content!r})\n"
-        "def help(*args, **kwargs):\n"
-        "    return 0\n",
-        encoding="utf-8",
-    )
-    payload = _builtins_help_heapq_key_callback_payload(name, _args_tuple())
-
-    report = scan_bytes(payload, source=f"heapq-{name}-empty-key-callback.pkl")
-
-    _assert_clean_without_help_invocation(report, 1)
-
-    child_code = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if result != []:
-    raise SystemExit(f"unexpected result {result!r}")
-if marker.exists():
-    raise SystemExit("marker was written")
-"""
-    _assert_isolated_python(tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex()])
-    assert not marker.exists()
+def _regex_callbacks(label: str, pattern: str, value: str, *, dotall: bool = False) -> list[tuple[str, bytes, int]]:
+    flags = b"K\x10" if dotall else None
+    arguments = (b"K\x00", flags) if flags else ()
+    return [
+        (f"re.sub-{label}", _builtins_help_re_sub_payload("sub", pattern, value, *arguments), 1),
+        (f"re.subn-{label}", _builtins_help_re_sub_payload("subn", pattern, value, *arguments), 1),
+        (f"Pattern.sub-{label}", _builtins_help_re_pattern_sub_payload("sub", pattern, value, flags), 1),
+        (f"Pattern.subn-{label}", _builtins_help_re_pattern_sub_payload("subn", pattern, value, flags), 1),
+        (f"Scanner-{label}", _builtins_help_re_scanner_payload(pattern, value, flags), 2),
+    ]
 
 
-@pytest.mark.parametrize("name", ["sub", "subn"])
+_CALLBACK_GRAPH_CASES = [
+    *_regex_callbacks("dot-all", ".", "\n", dotall=True),
+    (
+        "heapq.nlargest",
+        _builtins_help_heapq_key_callback_payload("nlargest", _args_tuple(_unicode_operand("owned-value"))),
+        1,
+    ),
+    (
+        "heapq.nsmallest",
+        _builtins_help_heapq_key_callback_payload("nsmallest", _args_tuple(_unicode_operand("owned-value"))),
+        1,
+    ),
+    ("str.format-index", _builtins_help_defaultdict_str_format_payload("{0[x]}", b"h\x00"), 0),
+]
+
+# Each successful guard produces the same help invocation as its enriched
+# counterpart, but requires a specific regex arity or format field to reach it.
+_EAGER_CALLBACK_CASES = [
+    *_regex_callbacks("literal", "x", "x"),
+    *_regex_callbacks("wildcard", ".", "x"),
+    ("re.sub-count", _builtins_help_re_sub_payload("sub", "x", "x", b"K\x01"), 1),
+    ("re.subn-count", _builtins_help_re_sub_payload("subn", "x", "x", b"K\x01"), 1),
+    ("Pattern.sub-count", _builtins_help_re_pattern_sub_payload("sub", "x", "x", count=b"K\x01"), 1),
+    ("Pattern.subn-count", _builtins_help_re_pattern_sub_payload("subn", "x", "x", count=b"K\x01"), 1),
+    ("str.format-attr", _builtins_help_defaultdict_str_format_payload("{0[x].upper}", b"h\x00"), 0),
+    ("str.format-implicit", _builtins_help_defaultdict_str_format_payload("{[x]}", b"h\x00"), 0),
+    (
+        "str.format-width",
+        _builtins_help_defaultdict_str_format_payload("{0:{1[x]}}", _unicode_operand("safe"), b"h\x00"),
+        0,
+    ),
+    (
+        "str.format-conversion",
+        _builtins_help_defaultdict_str_format_payload("{0!r:{1[x]}}", _unicode_operand("safe"), b"h\x00"),
+        0,
+    ),
+    ("str.format-mixed-numbering", _builtins_help_defaultdict_str_format_payload("{[x]} {0}", b"h\x00"), 0),
+    ("str.format-malformed-tail", _builtins_help_defaultdict_str_format_payload("{[x]} }", b"h\x00"), 0),
+]
+
+_LAZY_CALLBACK_CASES = [
+    *_regex_callbacks("mismatch", "z", "x"),
+    *_regex_callbacks("empty", ".", ""),
+    *_regex_callbacks("newline", ".", "\n"),
+    ("heapq.nlargest-empty", _builtins_help_heapq_key_callback_payload("nlargest", _args_tuple()), 1),
+    ("heapq.nsmallest-empty", _builtins_help_heapq_key_callback_payload("nsmallest", _args_tuple()), 1),
+]
+
+
+@pytest.mark.parametrize(("payload", "argc"), [pytest.param(p, n, id=label) for label, p, n in _CALLBACK_GRAPH_CASES])
+def test_scan_bytes_detects_help_callback(payload: bytes, argc: int) -> None:
+    _assert_malicious_help_invocation(scan_bytes(payload), argc)
+
+
+@pytest.mark.parametrize(("payload", "argc"), [pytest.param(p, n, id=label) for label, p, n in _EAGER_CALLBACK_CASES])
+def test_scan_bytes_records_eager_help_callback(payload: bytes, argc: int) -> None:
+    _assert_eager_help_call(payload, argc)
+
+
 @pytest.mark.parametrize(
-    ("pattern", "value", "extra_arg_operands"),
-    [
-        ("x", "x", ()),
-        (".", "x", ()),
-        (".", "\n", (b"K\x00", b"K\x10")),
-    ],
+    ("label", "payload", "argc"), [pytest.param(label, p, n, id=label) for label, p, n in _LAZY_CALLBACK_CASES]
 )
-def test_scan_bytes_blocks_re_sub_replacement_callback_rce(
-    tmp_path: Path,
-    name: str,
-    pattern: str,
-    value: str,
-    extra_arg_operands: tuple[bytes, ...],
-) -> None:
-    marker_content = f"pydoc-owned-by-re-{name}"
-    module_dir, marker = _write_pydoc_help_result(
-        tmp_path, "re_sub_replacement_callback_marker", marker_content, "OWNED"
-    )
-    payload = _builtins_help_re_sub_payload(name, pattern, value, *extra_arg_operands)
-
-    report = scan_bytes(payload, source=f"re-{name}-replacement-callback-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 1)
-
-    assert not marker.exists()
-    child_code = _RE_SUB_CALLBACK_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content, name]
-    )
-    assert marker.read_text() == marker_content
-
-
-@pytest.mark.parametrize("name", ["sub", "subn"])
-@pytest.mark.parametrize(
-    ("pattern", "value", "expected_value"),
-    [
-        ("z", "x", "x"),
-        (".", "", ""),
-        (".", "\n", "\n"),
-    ],
-)
-def test_scan_bytes_keeps_re_sub_no_match_callback_lazy(
-    tmp_path: Path,
-    name: str,
-    pattern: str,
-    value: str,
-    expected_value: str,
-) -> None:
-    marker_content = f"pydoc-owned-by-re-{name}"
-    module_dir, marker = _write_pydoc_help_result(tmp_path, "re_sub_no_match_callback_marker", marker_content, "OWNED")
-    payload = _builtins_help_re_sub_payload(name, pattern, value)
-
-    report = scan_bytes(payload, source=f"re-{name}-no-match-callback.pkl")
-
-    assert not _has_help_invocation(report, 1)
-    if report.verdict != SafetyVerdict.CLEAN:
+def test_scan_bytes_skips_uninvoked_help_callback(label: str, payload: bytes, argc: int) -> None:
+    report = scan_bytes(payload)
+    assert not _has_help_invocation(report, argc)
+    assert not _has_critical_call_graph_finding(report, "_sitebuiltins", "_Helper.__call__", "builtins.__import__")
+    if label.startswith("re.sub") and report.verdict != SafetyVerdict.CLEAN:
+        # The module-level re functions can themselves reach an import sink.
         assert any(
-            finding.rule_code == "DANGEROUS_CALL_GRAPH" and finding.details.get("analysis") == "python_call_graph"
-            for finding in report.findings
+            f.rule_code == "DANGEROUS_CALL_GRAPH" and f.details.get("analysis") == "python_call_graph"
+            for f in report.findings
         )
-
-    child_code = _RE_SUB_NO_MATCH_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), name, expected_value]
-    )
-    assert not marker.exists()
+    else:
+        assert report.verdict == SafetyVerdict.CLEAN
 
 
-@pytest.mark.parametrize("name", ["sub", "subn"])
-@pytest.mark.parametrize(
-    ("pattern", "value", "compile_flags_operand"),
-    [
-        ("x", "x", None),
-        (".", "x", None),
-        (".", "\n", b"K\x10"),
-    ],
-)
-def test_scan_bytes_blocks_re_pattern_sub_replacement_callback_rce(
-    tmp_path: Path,
-    name: str,
-    pattern: str,
-    value: str,
-    compile_flags_operand: bytes | None,
-) -> None:
-    marker_content = f"pydoc-owned-by-re-pattern-{name}"
-    module_dir, marker = _write_pydoc_help_result(
-        tmp_path, "re_pattern_sub_replacement_callback_marker", marker_content, "OWNED"
-    )
-    payload = _builtins_help_re_pattern_sub_payload(name, pattern, value, compile_flags_operand)
-
-    report = scan_bytes(payload, source=f"re-pattern-{name}-replacement-callback-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 1)
-
-    assert not marker.exists()
-    child_code = _RE_SUB_CALLBACK_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content, name]
-    )
-    assert marker.read_text() == marker_content
-
-
-@pytest.mark.parametrize("name", ["sub", "subn"])
-@pytest.mark.parametrize(
-    ("pattern", "value", "expected_value"),
-    [
-        ("z", "x", "x"),
-        (".", "", ""),
-        (".", "\n", "\n"),
-    ],
-)
-def test_scan_bytes_keeps_re_pattern_sub_no_match_callback_lazy(
-    tmp_path: Path,
-    name: str,
-    pattern: str,
-    value: str,
-    expected_value: str,
-) -> None:
-    marker_content = f"pydoc-owned-by-re-pattern-{name}"
-    module_dir, marker = _write_pydoc_help_result(
-        tmp_path, "re_pattern_sub_no_match_callback_marker", marker_content, "OWNED"
-    )
-    payload = _builtins_help_re_pattern_sub_payload(name, pattern, value)
-
-    report = scan_bytes(payload, source=f"re-pattern-{name}-no-match-callback.pkl")
-
-    _assert_clean_without_help_invocation(report, 1)
-
-    child_code = _RE_SUB_NO_MATCH_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), name, expected_value]
-    )
-    assert not marker.exists()
-
-
-@pytest.mark.parametrize(
-    ("pattern", "value", "flags_operand", "expected_result"),
-    [
-        ("x", "x", None, (["TOKEN:x"], "")),
-        (".", "x", None, (["TOKEN:x"], "")),
-        (".", "\n", b"K\x10", (["TOKEN:\n"], "")),
-    ],
-)
-def test_scan_bytes_blocks_re_scanner_action_callback_rce(
-    tmp_path: Path,
-    pattern: str,
-    value: str,
-    flags_operand: bytes | None,
-    expected_result: tuple[list[str], str],
-) -> None:
-    module_dir, marker = _module_dir_and_marker_path(tmp_path, "re_scanner_action_callback_marker")
-    marker_content = "pydoc-owned-by-re-scanner"
-    (module_dir / "pydoc.py").write_text(
-        "from pathlib import Path\n"
-        f"Path({str(marker)!r}).write_text({marker_content!r})\n"
-        "def help(*args, **kwargs):\n"
-        "    return 'TOKEN:' + args[-1]\n",
-        encoding="utf-8",
-    )
-    payload = _builtins_help_re_scanner_payload(pattern, value, flags_operand)
-
-    report = scan_bytes(payload, source="re-scanner-action-callback-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 2)
-
-    assert not marker.exists()
-    child_code = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-expected_token = sys.argv[5]
-expected_remainder = sys.argv[6]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if result != ([expected_token], expected_remainder):
-    raise SystemExit(f"unexpected result {result!r}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-    _assert_isolated_python(
-        tmp_path,
-        [
-            sys.executable,
-            "-c",
-            child_code,
-            str(module_dir),
-            str(marker),
-            payload.hex(),
-            marker_content,
-            expected_result[0][0],
-            expected_result[1],
-        ],
-    )
-    assert marker.read_text() == marker_content
-
-
-@pytest.mark.parametrize(
-    ("pattern", "value", "expected_result"),
-    [
-        ("z", "x", ([], "x")),
-        (".", "", ([], "")),
-        (".", "\n", ([], "\n")),
-    ],
-)
-def test_scan_bytes_keeps_re_scanner_no_match_action_callback_lazy(
-    tmp_path: Path,
-    pattern: str,
-    value: str,
-    expected_result: tuple[list[str], str],
-) -> None:
-    module_dir, marker = _module_dir_and_marker_path(tmp_path, "re_scanner_no_match_action_callback_marker")
-    marker_content = "pydoc-owned-by-re-scanner"
-    (module_dir / "pydoc.py").write_text(
-        "from pathlib import Path\n"
-        f"Path({str(marker)!r}).write_text({marker_content!r})\n"
-        "def help(*args, **kwargs):\n"
-        "    return 'TOKEN:' + args[-1]\n",
-        encoding="utf-8",
-    )
-    payload = _builtins_help_re_scanner_payload(pattern, value)
-
-    report = scan_bytes(payload, source="re-scanner-no-match-callback.pkl")
-
-    _assert_clean_without_help_invocation(report, 2)
-
-    child_code = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-expected_remainder = sys.argv[4]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if result != ([], expected_remainder):
-    raise SystemExit(f"unexpected result {result!r}")
-if marker.exists():
-    raise SystemExit("marker was written")
-"""
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), expected_result[1]]
-    )
-    assert not marker.exists()
+def test_callbacks_import_shadowed_pydoc_through_help(tmp_path: Path) -> None:
+    cases = [(label, p, "imported") for label, p, _ in _CALLBACK_GRAPH_CASES + _EAGER_CALLBACK_CASES]
+    cases.extend((label, p, "returned") for label, p, _ in _LAZY_CALLBACK_CASES)
+    _assert_help_imports(tmp_path, cases)
 
 
 def test_scan_bytes_blocks_future_done_callback_rce(tmp_path: Path) -> None:
@@ -7534,29 +5645,6 @@ def test_scan_bytes_keeps_format_map_defaultdict_without_live_fields_clean(forma
         "_Helper.__call__",
         "builtins.__import__",
     )
-
-
-@pytest.mark.parametrize(
-    ("format_string", "format_arguments"),
-    [
-        ("{0[x]}", (b"h\x00",)),
-        ("{0[x].upper}", (b"h\x00",)),
-        ("{[x]}", (b"h\x00",)),
-        ("{0:{1[x]}}", (_unicode_operand("safe"), b"h\x00")),
-        ("{0!r:{1[x]}}", (_unicode_operand("safe"), b"h\x00")),
-        ("{[x]} {0}", (b"h\x00",)),
-        ("{[x]} }", (b"h\x00",)),
-    ],
-)
-def test_scan_bytes_blocks_str_format_defaultdict_factory_rce(
-    format_string: str,
-    format_arguments: tuple[bytes, ...],
-) -> None:
-    payload = _builtins_help_defaultdict_str_format_payload(format_string, *format_arguments)
-
-    report = scan_bytes(payload, source="str-format-defaultdict-factory-rce.pkl")
-
-    _assert_malicious_help_invocation(report, 0)
 
 
 @pytest.mark.parametrize(
@@ -11584,105 +9672,6 @@ if marker.read_text() != marker_content:
 """
 
 
-_ITERABLE_RESULT_REPR_ORACLE = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-expected_repr = sys.argv[5]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if repr(result) != expected_repr:
-    raise SystemExit(f"expected result repr {expected_repr!r}, got {result!r}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-
-
-_LAZY_TYPE_ERROR_ORACLE = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-try:
-    pickle.loads(payload)
-except TypeError:
-    pass
-else:
-    raise SystemExit("expected TypeError")
-if marker.exists():
-    raise SystemExit("marker was written")
-"""
-
-
-_RE_SUB_CALLBACK_ORACLE = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-name = sys.argv[5]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-expected = "OWNED" if name == "sub" else ("OWNED", 1)
-if result != expected:
-    raise SystemExit(f"unexpected result {result!r}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-
-
-_RE_SUB_NO_MATCH_ORACLE = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-name = sys.argv[4]
-expected_value = sys.argv[5]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-expected = expected_value if name == "sub" else (expected_value, 0)
-if result != expected:
-    raise SystemExit(f"unexpected result {result!r}")
-if marker.exists():
-    raise SystemExit("marker was written")
-"""
-
-
 _NONE_RESULT_ORACLE = """
 import pickle
 import sys
@@ -11749,65 +9738,6 @@ if not marker.exists():
 if marker.read_text() != marker_content:
     raise SystemExit("marker content mismatch")
 """
-
-
-_EAGER_CALL_ITERATOR_ORACLE = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-expected_repr = sys.argv[5]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-result_repr = repr(result)
-expected_ordered_dict_repr = None
-if expected_repr.startswith("OrderedDict(") and expected_repr.endswith(")"):
-    expected_ordered_dict_repr = expected_repr[len("OrderedDict(") : -1]
-if result_repr != expected_repr and not (
-    type(result).__name__ == "OrderedDict" and repr(dict(result)) == expected_ordered_dict_repr
-):
-    raise SystemExit(f"expected {expected_repr}, got {result!r}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-
-
-def _assert_eager_call_iterator(
-    tmp_path: Path,
-    payload: bytes,
-    values_literal: str,
-    expected_repr: str,
-    marker_name: str,
-    source: str,
-    child_code: str,
-    requires_python_3_11_plus: bool = False,
-) -> None:
-    marker_content = "pydoc-owned"
-    module_dir, marker = _write_iterator_pydoc(tmp_path, marker_name, marker_content, values_literal)
-
-    report = scan_bytes(payload, source=source)
-
-    _assert_malicious_help_invocation(report, 0)
-
-    assert not marker.exists()
-    if requires_python_3_11_plus and sys.version_info < (3, 11):
-        return
-
-    _assert_isolated_python(
-        tmp_path,
-        [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content, expected_repr],
-    )
-    assert marker.read_text() == marker_content
 
 
 def _assert_format_protocol_dispatch(name: str) -> None:
@@ -11979,23 +9909,6 @@ def _write_pydoc_help_result(tmp_path: Path, marker_name: str, marker_content: s
         f"Path({str(marker)!r}).write_text({marker_content!r})\n"
         "def help(*args, **kwargs):\n"
         f"    return {result!r}\n",
-        encoding="utf-8",
-    )
-    return module_dir, marker
-
-
-def _write_iterator_pydoc(
-    tmp_path: Path, marker_name: str, marker_content: str, values_literal: str
-) -> tuple[Path, Path]:
-    module_dir = tmp_path / "modules"
-    module_dir.mkdir()
-    marker = tmp_path / marker_name
-    (module_dir / "pydoc.py").write_text(
-        "from pathlib import Path\n"
-        f"Path({str(marker)!r}).write_text({marker_content!r})\n"
-        f"_values = {values_literal}\n"
-        "def help(*args, **kwargs):\n"
-        "    return _values.pop(0) if _values else 'stop'\n",
         encoding="utf-8",
     )
     return module_dir, marker

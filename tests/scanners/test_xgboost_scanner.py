@@ -47,7 +47,6 @@ from modelaudit.utils.file.detection import (
 )
 from modelaudit.utils.helpers.file_iterator import iterate_files_streaming
 from tests.cache_lifecycle import IsolatedCacheManager
-from tests.cli_output import parse_click_json_output
 from tests.helpers.file_creators import (
     _encode_protobuf_varint as _proto_varint,
 )
@@ -436,7 +435,7 @@ def _scan_tokenizer_directory(
         ["scan", "--stream", "--no-cache", "--format", "json", str(directory)],
         env={"PROMPTFOO_DISABLE_TELEMETRY": "1"},
     )
-    cli_payload = parse_click_json_output(cli_result.output)
+    cli_payload = json.loads(cli_result.stdout)
     return direct, aggregate, streaming, cli_result, cli_payload
 
 
@@ -447,7 +446,7 @@ def _scan_tokenizer_archive(archive_file: Path) -> tuple[ModelAuditResultModel, 
         ["scan", "--no-cache", "--format", "json", str(archive_file)],
         env={"PROMPTFOO_DISABLE_TELEMETRY": "1"},
     )
-    cli_payload = parse_click_json_output(cli_result.output)
+    cli_payload = json.loads(cli_result.stdout)
     return result, cli_result, cli_payload
 
 
@@ -2382,7 +2381,7 @@ class TestXGBoostFailClosedEndToEnd:
             ["scan", "--no-cache", "--format", "json", "--scanners", "xgboost", str(tmp_path)],
             env={"PROMPTFOO_DISABLE_TELEMETRY": "1"},
         )
-        cli_payload = parse_click_json_output(cli_result.output)
+        cli_payload = json.loads(cli_result.stdout)
 
         assert cli_result.exit_code == 0
         assert "xgboost" not in cli_payload.get("scanner_names", [])
@@ -2483,7 +2482,7 @@ class TestXGBoostFailClosedEndToEnd:
             ["scan", "--no-cache", "--format", "json", str(tmp_path)],
             env={"PROMPTFOO_DISABLE_TELEMETRY": "1"},
         )
-        cli_payload = parse_click_json_output(cli_result.output)
+        cli_payload = json.loads(cli_result.stdout)
 
         assert (
             file_detection.detect_format_from_magic_bytes(

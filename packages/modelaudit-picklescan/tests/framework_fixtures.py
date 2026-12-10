@@ -361,14 +361,19 @@ def _require_torch_distribution() -> None:
         pytest.skip("torch distribution not installed")
 
 
-def _static_getattr_protocol0_unicode_payload() -> bytes:
-    return b"c__builtin__\ngetattr\ncultralytics.nn.modules.head\nDetect\nVforward\n\x86R."
-
-
-def _clear_ultralytics_modules() -> None:
-    for module_name in tuple(sys.modules):
-        if module_name == "ultralytics" or module_name.startswith("ultralytics."):
-            sys.modules.pop(module_name, None)
+def _write_ultralytics_head_source(tmp_path: Path, monkeypatch: "pytest.MonkeyPatch", source: str) -> Path:
+    for name in tuple(sys.modules):
+        if name == "ultralytics" or name.startswith("ultralytics."):
+            monkeypatch.delitem(sys.modules, name)
+    package = tmp_path
+    for component in ("ultralytics", "nn", "modules"):
+        package = package / component
+        package.mkdir()
+        (package / "__init__.py").touch()
+    head = package / "head.py"
+    head.write_text(source, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    return head
 
 
 def _stack_global_reference_payload(protocol: int) -> bytes:

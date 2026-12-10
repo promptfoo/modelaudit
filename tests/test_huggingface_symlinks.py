@@ -17,79 +17,43 @@ from modelaudit.scanners.base import IssueSeverity
 class TestHuggingFaceSymlinks:
     """Test that HuggingFace cache symlinks are handled correctly."""
 
-    @pytest.fixture
-    def mock_hf_cache(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-        """Create a mock HuggingFace cache structure with symlinks."""
-        hf_home = tmp_path / ".cache" / "huggingface"
-        monkeypatch.setenv("HF_HOME", str(hf_home))
-        # Create HuggingFace cache structure
-        cache_dir = hf_home / "hub" / "models--test-model"
-        snapshots_dir = cache_dir / "snapshots" / "abc123"
-        blobs_dir = cache_dir / "blobs"
-
-        # Create directories
-        snapshots_dir.mkdir(parents=True)
-        blobs_dir.mkdir(parents=True)
-
-        # Create blob files
-        blob1_path = blobs_dir / "blob1234567890"
-        blob2_path = blobs_dir / "blob0987654321"
-
-        with open(blob1_path, "w") as f:
-            f.write("Model data")
-
-        with open(blob2_path, "w") as f:
-            f.write("Config data")
-
-        # Create symlinks in snapshots directory
-        model_link = snapshots_dir / "model.safetensors"
-        config_link = snapshots_dir / "config.json"
-
-        # Create relative symlinks (as HuggingFace does)
-        os.symlink("../../blobs/blob1234567890", model_link)
-        os.symlink("../../blobs/blob0987654321", config_link)
-
-        return snapshots_dir
-
-    def test_hf_cache_symlinks_no_path_traversal_warnings(self, mock_hf_cache):
-        """Test that HuggingFace cache symlinks don't trigger path traversal warnings."""
-        # Scan the snapshots directory
-        results = core_module.scan_model_directory_or_file(str(mock_hf_cache))
-
-        # Check that files were scanned
-        assert results.files_scanned == 2
-
-        # Check that there are no path traversal warnings
-        path_traversal_issues = [
-            issue for issue in results.issues if "path traversal" in getattr(issue, "message", "").lower()
-        ]
-        assert len(path_traversal_issues) == 0
-
-    def test_hf_home_cache_symlinks_no_path_traversal_warnings(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+    @pytest.mark.parametrize(
+        ("home", "repo"),
+        [(".cache/huggingface", "models--test-model"), ("custom-hf-home", "models--org--model")],
+    )
+    def test_snapshot_links_only_allow_blobs_of_the_same_repository(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: str, repo: str
     ) -> None:
-        """Custom HF_HOME cache roots should preserve allowed snapshot-to-blob symlinks."""
-        monkeypatch.setenv("HF_HOME", str(tmp_path / "custom-hf-home"))
-        cache_dir = tmp_path / "custom-hf-home" / "hub" / "models--test-model"
-        snapshots_dir = cache_dir / "snapshots" / "abc123"
-        blobs_dir = cache_dir / "blobs"
-        snapshots_dir.mkdir(parents=True)
-        blobs_dir.mkdir(parents=True)
+        hf_home = tmp_path / home
+        monkeypatch.setenv("HF_HOME", str(hf_home))
+        model = hf_home / "hub" / repo
+        snapshot = model / "snapshots" / "abc123"
+        snapshot.mkdir(parents=True)
+        blobs = model / "blobs"
+        blobs.mkdir()
+        weights = (Path(__file__).parent / "assets/samples/safetensors/safe_model.safetensors").read_bytes()
+        config = b'{"model_type": "bert"}'
+        (blobs / "weights").write_bytes(weights)
+        (blobs / "config").write_bytes(config)
+        (snapshot / "model.safetensors").symlink_to(os.path.relpath(blobs / "weights", snapshot))
+        (snapshot / "config.json").symlink_to(os.path.relpath(blobs / "config", snapshot))
 
-        blob_path = blobs_dir / "blob1234567890"
-        blob_path.write_text("Model data")
-        model_link = snapshots_dir / "model.safetensors"
-        os.symlink("../../blobs/blob1234567890", model_link)
+        other = model.with_name(f"{repo}-other") / "blobs" / "weights"
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b"cos\nsystem\n.")
+        foreign = snapshot / "extra.bin"
+        foreign.symlink_to(os.path.relpath(other, snapshot))
 
-        results = core_module.scan_model_directory_or_file(str(snapshots_dir))
+        report = core_module.scan_model_directory_or_file(str(snapshot), cache_enabled=False)
 
-        path_traversal_issues = [
-            issue for issue in results.issues if "path traversal" in getattr(issue, "message", "").lower()
-        ]
-        assert results.files_scanned == 1
-        assert len(path_traversal_issues) == 0
+        assert report.files_scanned == 2
+        assert report.bytes_scanned == len(weights) + len(config)
+        (issue,) = report.issues
+        assert "path traversal" in issue.message.lower()
+        assert issue.severity == IssueSeverity.CRITICAL
+        assert issue.location == str(foreign)
+        assert issue.details["resolved_path"] == str(other.resolve())
+        assert core_module.determine_exit_code(report) == 1
 
     @pytest.mark.parametrize(
         "windows_reparse",
@@ -195,77 +159,19 @@ class TestHuggingFaceSymlinks:
         assert restore_checks[0].location == str(metadata_link)
         assert restore_checks[0].details["restore_fn"] == "os.system"
 
-    def test_malicious_symlink_outside_cache(self, tmp_path):
-        """Test that symlinks pointing outside the cache structure are still caught."""
-        # Create a directory structure
+    def test_malicious_symlink_outside_cache(self, tmp_path: Path) -> None:
         scan_dir = tmp_path / "scan_me"
         scan_dir.mkdir()
+        outside = tmp_path / "outside.txt"
+        outside.write_text("model notes")
+        link = scan_dir / "bad_link.txt"
+        link.symlink_to(outside)
 
-        # Create a file outside the scan directory
-        outside_file = tmp_path / "outside.txt"
-        with open(outside_file, "w") as f:
-            f.write("Malicious content")
+        result = core_module.scan_model_directory_or_file(str(scan_dir), cache_enabled=False)
 
-        # Create a symlink pointing outside
-        symlink = scan_dir / "bad_link.txt"
-        os.symlink(str(outside_file), symlink)
-
-        # Scan the directory
-        results = core_module.scan_model_directory_or_file(str(scan_dir))
-
-        # Should have path traversal warning
-        path_traversal_issues = [
-            issue for issue in results.issues if "path traversal" in getattr(issue, "message", "").lower()
-        ]
-        assert len(path_traversal_issues) == 1
-
-    def test_nested_hf_cache_structure(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test more complex nested HuggingFace cache structures."""
-        hf_home = tmp_path / ".cache" / "huggingface"
-        monkeypatch.setenv("HF_HOME", str(hf_home))
-        # Create nested cache structure
-        cache_dir = hf_home / "hub" / "models--org--model-name"
-        snapshots_dir = cache_dir / "snapshots" / "commit123456"
-        blobs_dir = cache_dir / "blobs"
-        refs_dir = cache_dir / "refs"
-
-        # Create all directories
-        for d in [snapshots_dir, blobs_dir, refs_dir]:
-            d.mkdir(parents=True)
-
-        # Create various files
-        blob_files = []
-        for i, (name, content) in enumerate(
-            [
-                ("model.bin", "PyTorch model"),
-                ("config.json", '{"model_type": "bert"}'),
-                ("tokenizer.json", '{"vocab_size": 30522}'),
-            ]
-        ):
-            blob_path = blobs_dir / f"blob{i:010d}"
-            with open(blob_path, "w") as f:
-                f.write(content)
-            blob_files.append((name, blob_path))
-
-            # Create symlink
-            link_path = snapshots_dir / name
-            os.symlink(f"../../blobs/{blob_path.name}", link_path)
-
-        # Create refs (these should be skipped)
-        with open(refs_dir / "main", "w") as f:
-            f.write("commit123456")
-
-        # Scan
-        results = core_module.scan_model_directory_or_file(str(snapshots_dir))
-
-        # Should scan the actual model files, not refs
-        assert results.files_scanned == 3
-
-        # No path traversal warnings
-        path_traversal_issues = [
-            issue for issue in results.issues if "path traversal" in getattr(issue, "message", "").lower()
-        ]
-        assert len(path_traversal_issues) == 0
+        assert result.files_scanned == 0
+        traversal = [issue for issue in result.issues if "path traversal" in issue.message.lower()]
+        assert [(issue.severity, issue.location) for issue in traversal] == [(IssueSeverity.CRITICAL, str(link))]
 
     def test_broken_symlink_warning(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Broken HuggingFace symlinks should produce a warning."""
