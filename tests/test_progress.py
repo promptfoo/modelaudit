@@ -1,8 +1,4 @@
-"""Tests for progress tracking functionality."""
-
-import os
-import tempfile
-import time
+import json
 from pathlib import Path
 
 import pytest
@@ -11,325 +7,144 @@ from modelaudit.progress import (
     ConsoleProgressReporter,
     FileProgressReporter,
     ProgressPhase,
-    ProgressReporter,
     ProgressStats,
     SimpleConsoleReporter,
 )
-from modelaudit.progress.hooks import (
-    CustomFunctionHook,
-    ProgressHookManager,
-)
+from modelaudit.progress.hooks import CustomFunctionHook, ProgressHookManager
 from modelaudit.progress.multi_phase import MultiPhaseProgressTracker
-from modelaudit.scanners.base import BaseScanner, ScanResult
+from modelaudit.scanner_results import ScanResult
+from modelaudit.scanners.pickle_scanner import PickleScanner
 
 
-class TestMultiPhaseProgressTracker:
-    """Test MultiPhaseProgressTracker functionality."""
+def test_phase_transitions_preserve_totals_and_reset_weighted_progress() -> None:
+    weights = {ProgressPhase.LOADING: 0.3, ProgressPhase.ANALYZING: 0.6, ProgressPhase.FINALIZING: 0.1}
+    tracker = MultiPhaseProgressTracker(list(weights), phase_weights=weights, total_bytes=1000)
+    first = tracker.get_current_phase_stats()
+    assert first and first.phase == ProgressPhase.LOADING and not first.is_complete
+    tracker.update_bytes(500)
+    assert tracker.get_overall_progress() == pytest.approx(15)
+    tracker.update_bytes(1000)
+    tracker.update_items(1)
 
-    def test_init_with_phases(self) -> None:
-        """Test initialization with phases."""
-        phases = [ProgressPhase.LOADING, ProgressPhase.ANALYZING, ProgressPhase.CHECKING]
-        tracker = MultiPhaseProgressTracker(phases, total_bytes=1000)
-
-        assert tracker.phases == phases
-        assert tracker.stats.current_phase == ProgressPhase.LOADING
-        assert len(tracker._phase_stats) == 3
-
-    def test_next_phase(self) -> None:
-        """Test phase progression."""
-        phases = [ProgressPhase.LOADING, ProgressPhase.ANALYZING, ProgressPhase.CHECKING]
-        tracker = MultiPhaseProgressTracker(phases)
-
-        # Should start at first phase
-        assert tracker.stats.current_phase == ProgressPhase.LOADING
-
-        # Move to next phase
-        result = tracker.next_phase("Starting analysis")
-        assert result is True
-        assert tracker.stats.current_phase == ProgressPhase.ANALYZING  # type: ignore[comparison-overlap]
-        assert tracker.stats.status_message == "Starting analysis"  # type: ignore[unreachable]
-
-        # Move to last phase
-        result = tracker.next_phase("Final checks")
-        assert result is True
-        assert tracker.stats.current_phase == ProgressPhase.CHECKING
-
-        # No more phases
-        result = tracker.next_phase()
-        assert result is False
-
-    def test_overall_progress(self) -> None:
-        """Test overall progress calculation."""
-        phases = [ProgressPhase.LOADING, ProgressPhase.ANALYZING]
-        weights = {ProgressPhase.LOADING: 0.3, ProgressPhase.ANALYZING: 0.7}
-        tracker = MultiPhaseProgressTracker(phases, phase_weights=weights, total_bytes=1000)
-
-        # Complete first phase
-        tracker.update_bytes(500)  # 50% of bytes for this phase
-
-        # Should show partial progress weighted by phase
-        progress = tracker.get_overall_progress()
-        # First phase is 30% weight, 50% complete = 15% overall
-        assert 10 <= progress <= 20  # Allow some tolerance
-
-        # Complete first phase and move to next
-        tracker.update_bytes(1000)  # 100% of bytes for this phase
-        tracker.next_phase()
-
-        # Should be 30% complete (first phase weight)
-        progress = tracker.get_overall_progress()
-        assert 25 <= progress <= 35  # Allow some tolerance
-
-    def test_phase_stats(self) -> None:
-        """Test phase statistics tracking."""
-        phases = [ProgressPhase.LOADING, ProgressPhase.ANALYZING]
-        tracker = MultiPhaseProgressTracker(phases)
-
-        # Get current phase stats
-        current_stats = tracker.get_current_phase_stats()
-        assert current_stats is not None
-        assert current_stats.phase == ProgressPhase.LOADING
-        assert not current_stats.is_complete
-
-        # Move to next phase
-        tracker.next_phase()
-
-        # Previous phase should be complete
-        loading_stats = tracker._phase_stats[ProgressPhase.LOADING]
-        assert loading_stats.is_complete
-        assert loading_stats.end_time is not None
+    assert tracker.next_phase("Starting analysis")
+    loading = tracker.get_phase_stats()[ProgressPhase.LOADING]
+    assert loading.is_complete and loading.end_time is not None
+    assert (loading.bytes_processed, loading.items_processed) == (1000, 1)
+    current = tracker.get_stats()
+    assert (current.current_phase, current.status_message) == (ProgressPhase.ANALYZING, "Starting analysis")
+    assert current.bytes_processed == current.items_processed == 0
+    assert tracker.get_overall_progress() == pytest.approx(30)
+    tracker.update_bytes(500)
+    assert tracker.get_overall_progress() == pytest.approx(60)
+    assert tracker.next_phase()
+    assert tracker.get_stats().current_phase == ProgressPhase.FINALIZING
+    assert not tracker.next_phase()
+    assert tracker.get_overall_progress() == pytest.approx(100)
 
 
-class MockReporter(ProgressReporter):
-    """Mock reporter for testing."""
-
-    def __init__(self):
-        super().__init__()
-        self.progress_calls = []
-        self.phase_changes = []
-        self.completion_calls = []
-        self.error_calls = []
-
-    def report_progress(self, stats):
-        self.progress_calls.append(stats)
-
-    def report_phase_change(self, old_phase, new_phase):
-        self.phase_changes.append((old_phase, new_phase))
-
-    def report_completion(self, stats):
-        self.completion_calls.append(stats)
-
-    def report_error(self, error, stats):
-        self.error_calls.append((error, stats))
+def test_phase_progress_uses_items_until_byte_total_is_known() -> None:
+    tracker = MultiPhaseProgressTracker([ProgressPhase.LOADING, ProgressPhase.ANALYZING], total_items=2)
+    tracker.update_items(1)
+    assert tracker.get_overall_progress() == pytest.approx(25)
+    tracker.set_totals(total_bytes=100)
+    tracker.update_bytes(80)
+    assert tracker.get_overall_progress() == pytest.approx(40)
 
 
-class TestProgressReporters:
-    """Test progress reporters."""
-
-    def test_console_reporter_creation(self) -> None:
-        """Test console reporter creation."""
-        reporter = ConsoleProgressReporter()
-        # Note: tqdm might be disabled on non-TTY environments (CI)
-        assert reporter.show_bytes
-        assert reporter.show_items
-
-    def test_simple_console_reporter(self) -> None:
-        """Test simple console reporter."""
-        reporter = SimpleConsoleReporter()
-
-        stats = ProgressStats(total_bytes=1000)
-        stats.bytes_processed = 500
-        stats.current_phase = ProgressPhase.ANALYZING
-        stats.current_item = "model.pkl"
-        stats.update_performance_metrics()
-
-        # Should not raise any errors
-        reporter.report_progress(stats)
+def test_noninteractive_console_reports_both_counters(capsys: pytest.CaptureFixture[str]) -> None:
+    stats = ProgressStats(total_bytes=1000, bytes_processed=500, total_items=4, items_processed=1)
+    stats.current_phase = ProgressPhase.ANALYZING
+    stats.current_item = "model.pkl"
+    stats.status_message = "Reading"
+    for reporter in (ConsoleProgressReporter(), SimpleConsoleReporter()):
         reporter.report_phase_change(ProgressPhase.LOADING, ProgressPhase.ANALYZING)
+        reporter.report_progress(stats)
         reporter.report_completion(stats)
-        reporter.report_error(Exception("Test error"), stats)
-
-    def test_file_reporter(self, tmp_path: Path) -> None:
-        """Test file progress reporter."""
-        with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".log", dir=tmp_path) as f:
-            log_file = f.name
-
-        try:
-            reporter = FileProgressReporter(
-                log_file=log_file,
-                format_type="json",
-                append_mode=False,
-            )
-
-            stats = ProgressStats(total_bytes=1000)
-            stats.bytes_processed = 500
-            stats.current_phase = ProgressPhase.ANALYZING
-            stats.update_performance_metrics()
-
-            # Report some progress
-            reporter.report_progress(stats)
-            reporter.report_completion(stats)
-            reporter.close()
-
-            # Check that log file was written
-            assert os.path.exists(log_file)
-            with open(log_file) as f:
-                content = f.read()
-                assert "header" in content
-                assert "progress" in content
-                assert "completion" in content
-
-        finally:
-            if os.path.exists(log_file):
-                os.unlink(log_file)
+        reporter.report_error(ValueError("truncated file"), stats)
+        output = capsys.readouterr().out
+        assert "model.pkl" in output and "Reading" in output and "50.0%" in output
+        assert "Scan completed" in output and "truncated file" in output
+        if isinstance(reporter, ConsoleProgressReporter):
+            assert "25.0%" in output
 
 
-class TestProgressHooks:
-    """Test progress hooks system."""
+def test_file_reporter_writes_structured_progress(tmp_path: Path) -> None:
+    path = tmp_path / "progress.log"
+    path.write_text("stale log", encoding="utf-8")
+    reporter = FileProgressReporter(str(path), append_mode=False)
+    stats = ProgressStats(total_bytes=1000, bytes_processed=500, current_phase=ProgressPhase.ANALYZING)
+    reporter.report_progress(stats)
+    reporter.report_completion(stats)
+    reporter.close()
+    header, progress, completion, footer = map(json.loads, path.read_text(encoding="utf-8").splitlines())
+    assert [header["type"], progress["type"], completion["type"]] == ["header", "progress", "completion"]
+    assert footer["type"] == "footer"
+    assert progress["bytes"]["percentage"] == 50
+    assert completion["bytes_processed"] == 500
+    assert completion["final_phase"] == "analyzing"
 
-    def test_custom_function_hook(self) -> None:
-        """Test custom function hook."""
-        start_calls: list[ProgressStats] = []
-        progress_calls: list[ProgressStats] = []
-        complete_calls: list[ProgressStats] = []
 
-        hook = CustomFunctionHook(
-            name="test_hook",
-            on_start_func=start_calls.append,
-            on_progress_func=progress_calls.append,
-            on_complete_func=complete_calls.append,
-        )
-
-        stats = ProgressStats()
-
-        hook.on_start(stats)
-        assert len(start_calls) == 1
-
-        hook.on_progress(stats)
-        assert len(progress_calls) == 1
-
-        hook.on_complete(stats)
-        assert len(complete_calls) == 1
-
-    def test_hook_manager(self) -> None:
-        """Test progress hook manager."""
-        manager = ProgressHookManager()
-
-        # Add hooks
-        hook1 = CustomFunctionHook("hook1")
-        hook2 = CustomFunctionHook("hook2")
-
-        manager.add_hook(hook1)
-        manager.add_hook(hook2)
-
-        assert len(manager.list_hooks()) == 2
-        assert manager.get_hook("hook1") == hook1
-        assert manager.get_hook("hook2") == hook2
-
-        # Remove hook
-        assert manager.remove_hook("hook1") is True
-        assert len(manager.list_hooks()) == 1
-        assert manager.get_hook("hook1") is None
-
-        # Clear all hooks
-        manager.clear_hooks()
-        assert len(manager.list_hooks()) == 0
-
-    def test_hook_enable_disable(self) -> None:
-        """Test hook enable/disable functionality."""
-        calls: list[ProgressStats] = []
-
-        hook = CustomFunctionHook("test", on_progress_func=calls.append)
-        manager = ProgressHookManager()
-        manager.add_hook(hook)
-
-        stats = ProgressStats()
-
-        # Hook should be enabled by default
-        manager.trigger_progress(stats)
-        assert len(calls) == 1
-
-        # Unknown hooks should report failure
-        assert manager.disable_hook("missing-hook") is False
-        assert manager.enable_hook("missing-hook") is False
-
-        # Disable hook
-        assert manager.disable_hook("test") is True
-        manager.trigger_progress(stats)
-        assert len(calls) == 1  # No new calls
-
-        # Re-enable hook
-        assert manager.enable_hook("test") is True
-        manager.trigger_progress(stats)
-        assert len(calls) == 2
+def test_hook_manager_dispatches_to_enabled_hooks() -> None:
+    manager = ProgressHookManager()
+    stats = ProgressStats(bytes_processed=3)
+    events = []
+    hook = CustomFunctionHook(
+        "scan",
+        on_start_func=lambda s: events.append(("start", s.bytes_processed)),
+        on_progress_func=lambda s: events.append(("progress", s.bytes_processed)),
+        on_complete_func=lambda s: events.append(("complete", s.bytes_processed)),
+        on_error_func=lambda error, s: events.append((str(error), s.bytes_processed)),
+    )
+    other: list[ProgressStats] = []
+    manager.add_hook(hook)
+    manager.add_hook(CustomFunctionHook("other", on_progress_func=other.append))
+    assert manager.get_hook("scan") is hook
+    assert not manager.disable_hook("missing") and not manager.enable_hook("missing")
+    manager.trigger_start(stats)
+    manager.trigger_progress(stats)
+    assert manager.disable_hook("scan")
+    manager.trigger_progress(stats)
+    assert events == [("start", 3), ("progress", 3)]
+    assert other == [stats, stats]
+    assert manager.remove_hook("other")
+    assert manager.get_hook("other") is None
+    assert manager.enable_hook("scan")
+    manager.trigger_progress(stats)
+    manager.trigger_complete(stats)
+    manager.trigger_error(OSError("disk"), stats)
+    assert events[2:] == [("progress", 3), ("complete", 3), ("disk", 3)]
+    assert len(other) == 2
+    manager.clear_hooks()
+    assert manager.list_hooks() == []
 
 
 @pytest.mark.integration
-class TestProgressIntegration:
-    """Integration tests for progress tracking."""
+def test_scan_progress_delivers_completion_or_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class ReportingScanner(PickleScanner):
+        def scan(self, path: str) -> ScanResult:
+            self._set_progress_phase(ProgressPhase.LOADING)
+            result = super().scan(path)
+            self._update_progress_bytes(result.bytes_scanned)
+            return result
 
-    def test_progress_with_mock_scanner(self, tmp_path: Path) -> None:
-        """Test progress tracking with a mock scanner."""
+    model = tmp_path / "model.pkl"
+    model.write_bytes(b"\x80\x02N.")
+    log = tmp_path / "events.jsonl"
+    reporter = FileProgressReporter(str(log), update_interval=0)
+    scanner = ReportingScanner(config={"enable_progress": True})
+    scanner.add_progress_reporter(reporter)
+    assert scanner.scan_with_progress(str(model)).success
 
-        class MockScanner(BaseScanner):
-            name = "mock"
+    def fail(path: str) -> ScanResult:
+        raise OSError("interrupted read")
 
-            @classmethod
-            def can_handle(cls, path: str) -> bool:
-                return True
-
-            def scan(self, path: str) -> ScanResult:
-                result = self._create_result()
-
-                # Simulate progress updates
-                if self.progress_tracker:
-                    self._set_progress_phase(ProgressPhase.LOADING, "Loading file")
-                    time.sleep(0.1)
-
-                    self._update_progress_bytes(512, "Reading headers")
-                    time.sleep(0.1)
-
-                    self._next_progress_phase("Analyzing content")
-                    self._update_progress_bytes(1024, "Processing data")
-                    time.sleep(0.1)
-
-                    self._next_progress_phase("Final checks")
-                    self._update_progress_bytes(1024, "Completing scan")
-
-                result.finish(success=True)
-                return result
-
-        # Create mock file
-        with tempfile.NamedTemporaryFile(delete=False, dir=tmp_path) as f:
-            f.write(b"test data" * 128)  # 1152 bytes
-            temp_file = f.name
-
-        try:
-            # Create scanner with progress tracking enabled
-            config = {"enable_progress": True}
-            scanner = MockScanner(config)
-
-            # Add mock reporter
-            mock_reporter = MockReporter()
-            scanner.add_progress_reporter(mock_reporter)
-
-            # Run scan
-            result = scanner.scan_with_progress(temp_file)
-
-            # Check that progress was tracked
-            assert result.success
-            assert len(mock_reporter.progress_calls) > 0
-            assert len(mock_reporter.phase_changes) > 0
-            assert len(mock_reporter.completion_calls) == 1
-
-            # Check final stats
-            final_stats = mock_reporter.completion_calls[0]
-            assert final_stats.bytes_processed == 1024
-
-        finally:
-            if os.path.exists(temp_file):
-                os.unlink(temp_file)
-
-
-if __name__ == "__main__":
-    pytest.main([__file__])
+    monkeypatch.setattr(scanner, "scan", fail)
+    with pytest.raises(OSError, match="interrupted read"):
+        scanner.scan_with_progress(str(model))
+    reporter.close()
+    events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert any(e["type"] == "phase_change" and e["new_phase"] == "loading" for e in events)
+    assert any(e["type"] == "progress" and e["bytes"]["total"] == model.stat().st_size for e in events)
+    [complete, error] = [e for e in events if e["type"] in {"completion", "error"}]
+    assert complete["type"] == "completion" and complete["bytes_processed"] == model.stat().st_size
+    assert error["type"] == "error" and error["error_message"] == "interrupted read"
