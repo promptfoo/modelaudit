@@ -8,14 +8,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic import HttpUrl
 
 from modelaudit.core import scan_model_directory_or_file
 from modelaudit.detectors import _metadata
 from modelaudit.integrations import dataset_license, license_checker
 from modelaudit.integrations.license_checker import (
     _LICENSE_HEADER_MAX_BYTES,
-    CopyrightInfo,
     LicenseInfo,
     _is_ml_config_file,
     _is_ml_model_directory,
@@ -57,80 +55,30 @@ BIGSCIENCE_DATASET_NOTICE = """
 class TestLicenseDetection:
     """Test license detection from file headers."""
 
-    def test_mit_license_detection(self, tmp_path: Path) -> None:
-        """Test detection of MIT license."""
-        test_file = tmp_path / "mit_file.py"
-        content = (
-            MIT_HEADER
-            + """
-def example_function():
-    pass
-"""
-        )
-        test_file.write_text(content)
-
-        licenses = scan_for_license_headers(str(test_file))
-
-        assert len(licenses) == 1
-        assert licenses[0].spdx_id == "MIT"
-        assert licenses[0].name == "MIT License"
-        assert licenses[0].commercial_allowed is True
-        assert licenses[0].source == "file_header"
-        assert licenses[0].confidence == 0.8
-
-    def test_apache_license_detection(self, tmp_path: Path) -> None:
-        """Test detection of Apache 2.0 license."""
-        test_file = tmp_path / "apache_file.py"
-        content = (
-            APACHE_HEADER
-            + """
-import numpy as np
-"""
-        )
-        test_file.write_text(content)
-
-        licenses = scan_for_license_headers(str(test_file))
-
-        assert len(licenses) == 1
-        assert licenses[0].spdx_id == "Apache-2.0"
-        assert licenses[0].commercial_allowed is True
+    @pytest.mark.parametrize(
+        ("header", "identifier", "commercial"),
+        [
+            (MIT_HEADER, "MIT", True),
+            (APACHE_HEADER, "Apache-2.0", True),
+            (CC_BY_NC_HEADER, "CC-BY-NC-4.0", False),
+        ],
+    )
+    def test_declared_license(self, tmp_path: Path, header: str, identifier: str, commercial: bool) -> None:
+        path = tmp_path / "header"
+        path.write_text(header)
+        [license_info] = scan_for_license_headers(str(path))
+        assert license_info.spdx_id == identifier
+        assert license_info.commercial_allowed is commercial
+        assert (license_info.source, license_info.confidence) == ("file_header", 0.8)
+        if identifier == "MIT":
+            assert license_info.name == "MIT License"
+            assert scan_for_license_headers(str(path), max_lines=0) == []
 
     def test_agpl_license_detection(self, tmp_path: Path) -> None:
-        """Test detection of AGPL license."""
-        test_file = tmp_path / "agpl_file.py"
-        content = (
-            AGPL_HEADER
-            + """
-def network_service():
-    pass
-"""
-        )
-        test_file.write_text(content)
-
-        licenses = scan_for_license_headers(str(test_file))
-
-        # May detect both GPL and AGPL patterns, check that AGPL is present
-        assert len(licenses) >= 1
-        agpl_licenses = [lic for lic in licenses if lic.spdx_id == "AGPL-3.0"]
-        assert len(agpl_licenses) == 1
-        assert agpl_licenses[0].commercial_allowed is True  # But with strong obligations
-
-    def test_cc_by_nc_license_detection(self, tmp_path: Path) -> None:
-        """Test detection of Creative Commons NonCommercial license."""
-        test_file = tmp_path / "cc_nc_file.txt"
-        content = (
-            CC_BY_NC_HEADER
-            + """
-Some dataset content here...
-"""
-        )
-        test_file.write_text(content)
-
-        licenses = scan_for_license_headers(str(test_file))
-
-        assert len(licenses) == 1
-        assert licenses[0].spdx_id == "CC-BY-NC-4.0"
-        assert licenses[0].commercial_allowed is False
+        path = tmp_path / "component.py"
+        path.write_text(AGPL_HEADER)
+        [agpl] = [lic for lic in scan_for_license_headers(str(path)) if lic.spdx_id == "AGPL-3.0"]
+        assert agpl.commercial_allowed is True
 
     @pytest.mark.parametrize("notice", ["RAIL License", "Responsible AI License", "OpenRAIL-M"])
     def test_rail_license_detection(self, tmp_path: Path, notice: str) -> None:
@@ -152,35 +100,15 @@ Some dataset content here...
 
         assert any(lic.spdx_id in {"RAIL", "BigScience-OpenRAIL-M"} for lic in licenses)
 
-    def test_no_license_detection(self, tmp_path):
-        """Test file with no license information."""
-        test_file = tmp_path / "no_license.py"
-        content = """# Just a regular file with no license info
-
-def some_function():
-    pass
-"""
-        test_file.write_text(content)
-
-        licenses = scan_for_license_headers(str(test_file))
-
-        assert len(licenses) == 0
-
-    def test_binary_file_handling(self, tmp_path):
-        """Test handling of binary files."""
-        test_file = tmp_path / "binary_file.bin"
-        test_file.write_bytes(b"\x00\x01\x02\x03\x04\x05")
-
-        licenses = scan_for_license_headers(str(test_file))
-
-        # Should handle gracefully and return empty list
-        assert len(licenses) == 0
-
-    def test_nonexistent_file_handling(self):
-        """Test handling of nonexistent files."""
-        licenses = scan_for_license_headers("/path/that/does/not/exist")
-
-        assert len(licenses) == 0
+    def test_undeclared_headers(self, tmp_path: Path) -> None:
+        path = tmp_path / "header"
+        assert scan_for_license_headers(str(path)) == []
+        assert extract_copyright_notices(str(path)) == []
+        path.write_text("# No license or copyright notice")
+        assert scan_for_license_headers(str(path)) == []
+        assert extract_copyright_notices(str(path)) == []
+        path.write_bytes(b"\x00\x01\x02\x03\x04\x05")
+        assert scan_for_license_headers(str(path)) == []
 
     def test_binary_archive_header_probe_is_bounded(self, tmp_path: Path) -> None:
         """Binary payloads should not be re-read as one huge text line."""
@@ -245,93 +173,27 @@ def some_function():
         assert licenses == []
 
 
-class TestCopyrightExtraction:
-    """Test copyright notice extraction."""
-
-    def test_copyright_extraction_basic(self, tmp_path):
-        """Test basic copyright notice extraction."""
-        test_file = tmp_path / "copyright_file.py"
-        content = """# Copyright 2024 Example Corporation
-# Copyright (c) 2023-2024 Another Corp
-
-def example():
-    pass
-"""
-        test_file.write_text(content)
-
-        copyrights = extract_copyright_notices(str(test_file))
-
-        # May extract duplicates, check that we have the expected holders
-        assert len(copyrights) >= 2
-        holders = {cr.holder for cr in copyrights}
-        assert "Example Corporation" in holders
-        assert "Another Corp" in holders
-
-        # Check years are extracted correctly
-        example_corp_copyrights = [cr for cr in copyrights if cr.holder == "Example Corporation"]
-        assert len(example_corp_copyrights) >= 1
-        assert example_corp_copyrights[0].year == "2024"
-
-    def test_copyright_symbols(self, tmp_path):
-        """Test different copyright symbols."""
-        test_file = tmp_path / "symbols.py"
-        content = """# © 2024 Unicode Corp
-# (c) 2023 Parentheses Corp
-
-def test():
-    pass
-"""
-        test_file.write_text(content, encoding="utf-8")
-
-        copyrights = extract_copyright_notices(str(test_file))
-
-        assert len(copyrights) == 2
-        holders = {cr.holder for cr in copyrights}
-        assert "Unicode Corp" in holders
-        assert "Parentheses Corp" in holders
-
-    def test_no_copyright_notices(self, tmp_path):
-        """Test file with no copyright notices."""
-        test_file = tmp_path / "no_copyright.py"
-        content = """# Just some code without copyright
-
-def function():
-    pass
-"""
-        test_file.write_text(content)
-
-        copyrights = extract_copyright_notices(str(test_file))
-
-        assert len(copyrights) == 0
+def test_copyright_holders_and_years(tmp_path: Path) -> None:
+    path = tmp_path / "header"
+    path.write_text("# Copyright 2024 Example Corporation\n# Copyright (c) 2023-2024 Another Corp\n")
+    notices = extract_copyright_notices(str(path))
+    assert {(n.holder, n.year) for n in notices} == {("Example Corporation", "2024"), ("Another Corp", "2023-2024")}
+    path.write_text("# © 2024 Unicode Corp\n# (c) 2023 Parentheses Corp\n", encoding="utf-8")
+    notices = extract_copyright_notices(str(path))
+    assert len(notices) == 2
+    assert {(n.holder, n.year) for n in notices} == {("Unicode Corp", "2024"), ("Parentheses Corp", "2023")}
 
 
-class TestLicenseFiles:
-    """Test license file discovery."""
-
-    def test_find_license_files(self, tmp_path):
-        """Test finding license files in directory."""
-        # Create various license files
-        (tmp_path / "LICENSE").write_text("MIT License")
-        (tmp_path / "LICENSE.txt").write_text("Apache License")
-        (tmp_path / "COPYING").write_text("GPL License")
-        (tmp_path / "COPYRIGHT").write_text("Copyright notices")
-        (tmp_path / "README.md").write_text("Not a license file")
-
-        license_files = find_license_files(str(tmp_path))
-
-        assert len(license_files) == 4
-        filenames = {Path(f).name.lower() for f in license_files}
-        assert "license" in filenames
-        assert "license.txt" in filenames
-        assert "copying" in filenames
-        assert "copyright" in filenames
-        assert "readme.md" not in filenames
-
-    def test_find_license_files_nonexistent_dir(self):
-        """Test handling of nonexistent directory."""
-        license_files = find_license_files("/path/that/does/not/exist")
-
-        assert len(license_files) == 0
+def test_find_license_files(tmp_path: Path) -> None:
+    for name in ("LICENSE", "LICENSE.txt", "COPYING", "COPYRIGHT", "README.md"):
+        (tmp_path / name).touch()
+    assert sorted(Path(f).name for f in find_license_files(str(tmp_path))) == [
+        "COPYING",
+        "COPYRIGHT",
+        "LICENSE",
+        "LICENSE.txt",
+    ]
+    assert find_license_files(str(tmp_path / "missing")) == []
 
 
 class TestUnlicensedDatasetDetection:
@@ -367,48 +229,33 @@ class TestUnlicensedDatasetDetection:
         path.write_text(json.dumps({"weight_map": {"encoder/w": "shards/model.safetensors"}}))
         assert collect_license_metadata(str(path))["is_dataset"] is False
 
-    def test_detect_unlicensed_csv(self, tmp_path):
-        """Test detection of unlicensed CSV file."""
-        csv_file = tmp_path / "data.csv"
-        csv_file.write_text("name,age,score\nAlice,25,85\nBob,30,92")
+    def test_sibling_license_and_cached_headers(self, tmp_path: Path) -> None:
+        csv = tmp_path / "data.csv"
+        csv.write_text("name,age\nAlice,25")
+        path = str(csv)
+        assert detect_unlicensed_datasets([path]) == [path]
+        assert detect_unlicensed_datasets([path], license_info_by_path={path: ["MIT"]}) == []
+        csv.write_text(MIT_HEADER)
+        assert detect_unlicensed_datasets([path]) == []
+        assert detect_unlicensed_datasets([path], license_info_by_path={path: []}) == [path]
+        (tmp_path / "LICENSE").write_text("MIT License")
+        assert detect_unlicensed_datasets([path], license_info_by_path={path: []}) == []
 
-        unlicensed = detect_unlicensed_datasets([str(csv_file)])
+    def test_missing_directory_does_not_imply_a_license(self, tmp_path: Path) -> None:
+        path = str(tmp_path / "removed" / "data.csv")
+        assert detect_unlicensed_datasets([path]) == [path]
+        assert check_commercial_use_warnings({"file_metadata": {path: {}}}) == []
 
-        assert len(unlicensed) == 1
-        assert str(csv_file) in unlicensed
-
-    def test_detect_unlicensed_json_large(self, tmp_path):
-        """Test detection of large unlicensed JSON file."""
-        json_file = tmp_path / "large_data.json"
-        # Create a large file (>100KB)
-        large_data = {"data": [{"id": i, "value": f"item_{i}"} for i in range(5000)]}
-        json_file.write_text(json.dumps(large_data))
-
-        unlicensed = detect_unlicensed_datasets([str(json_file)])
-
-        assert len(unlicensed) == 1
-        assert str(json_file) in unlicensed
-
-    def test_small_single_files_are_reported_by_raw_detection(self, tmp_path: Path) -> None:
-        """Raw detection reports unlicensed datasets before warning significance filtering."""
-        small_json = tmp_path / "small.json"
-        small_json.write_text('{"test": "data"}')
-
-        unlicensed = detect_unlicensed_datasets([str(small_json)])
-
-        assert unlicensed == [str(small_json)]
-
-    def test_dataset_with_nearby_license(self, tmp_path):
-        """Test dataset with license file in same directory."""
-        csv_file = tmp_path / "data.csv"
-        csv_file.write_text("name,age\nAlice,25\nBob,30")
-
-        license_file = tmp_path / "LICENSE"
-        license_file.write_text("MIT License")
-
-        unlicensed = detect_unlicensed_datasets([str(csv_file)])
-
-        assert len(unlicensed) == 0  # Should not be flagged due to nearby license
+    def test_json_size_only_affects_warnings(self, tmp_path: Path) -> None:
+        path = tmp_path / "data.json"
+        metadata: dict[str, Any] = {"file_metadata": {str(path): {}}}
+        path.write_bytes(b'{"test":"data"}'.ljust(100 * 1024))
+        assert detect_unlicensed_datasets([str(path)]) == [str(path)]
+        assert check_commercial_use_warnings(metadata) == []
+        path.write_bytes(path.read_bytes() + b" ")
+        [warning] = check_commercial_use_warnings(metadata)
+        assert warning["message"] == "Datasets with unspecified licenses detected (1 file). Verify data usage rights."
+        assert warning["severity"] == "info"
 
     def test_reuses_sibling_directory_listing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Reuse same-directory license discovery across sibling datasets."""
@@ -701,30 +548,15 @@ class TestUnlicensedDatasetDetection:
 class TestMLDirectoryDetection:
     """Test ML model directory detection."""
 
-    def test_is_ml_model_directory_huggingface(self):
-        """Test detection of HuggingFace model directory."""
-        files = [
-            "/path/config.json",
-            "/path/pytorch_model.bin",
-            "/path/tokenizer_config.json",
-        ]
+    def test_weight_and_config_names(self) -> None:
+        for name in ("config.json", "pytorch_model.bin", "tokenizer_config.json", "model.safetensors"):
+            assert _is_ml_model_directory([name])
+        assert not _is_ml_model_directory(["data.csv", "analysis.py", "README.md"])
+        assert not _is_ml_model_directory(["model-01.bin"])
+        assert not _is_ml_model_directory(["encoder_config.json"])
+        assert _is_ml_model_directory(["weights/MODEL-01.BIN", "encoder_config.json"])
 
-        assert _is_ml_model_directory(files) is True
-
-    def test_is_ml_model_directory_pytorch(self):
-        """Test detection of PyTorch model directory."""
-        files = ["/path/model.safetensors", "/path/config.json"]
-
-        assert _is_ml_model_directory(files) is True
-
-    def test_is_not_ml_model_directory(self):
-        """Test non-ML directory detection."""
-        files = ["/path/data.csv", "/path/analysis.py", "/path/README.md"]
-
-        assert _is_ml_model_directory(files) is False
-
-    def test_is_ml_config_file(self):
-        """Test ML config file recognition."""
+    def test_is_ml_config_file(self) -> None:
         assert _is_ml_config_file("config.json") is True
         assert _is_ml_config_file("tokenizer_config.json") is True
         assert _is_ml_config_file("model.json") is True
@@ -754,48 +586,34 @@ class TestCommercialUseWarnings:
         metadata = {"license_info": [{"spdx_id": None}, {"spdx_id": "AGPL-1.0"}, {"spdx_id": "AGPL-3.0"}]}
         assert detect_agpl_components({"file_metadata": {path: metadata}}) == [path]
 
-    def test_no_agpl_detection(self) -> None:
-        """Test when no AGPL components are present."""
-        scan_results = _license_results("/path/mit_file.py", spdx_id="MIT", commercial_allowed=True)
+    def test_strict_agpl_reports_network_and_copyleft_obligations(self) -> None:
+        paths = [f"component-{i}.py" for i in range(6)]
+        license_info = LicenseInfo(spdx_id="AGPL-3.0", name="AGPL", commercial_allowed=True, source="file_header")
+        metadata = {path: {"license_info": [license_info, license_info]} for path in paths}
+        agpl, copyleft, deprecated = check_commercial_use_warnings({"file_metadata": metadata}, strict=True)
+        assert (agpl["type"], agpl["severity"]) == ("license_warning", "warning")
+        assert "network use restrictions" in agpl["message"]
+        assert agpl["details"] == {
+            "files": paths[:5],
+            "total_count": 6,
+            "license_type": "AGPL",
+            "impact": "Requires source code disclosure for network services",
+        }
+        assert copyleft["severity"] == "info"
+        assert "Strong copyleft" in copyleft["message"]
+        assert deprecated["severity"] == "error"
+        assert deprecated["message"] == "Deprecated licenses detected (6 files)."
 
-        agpl_files = detect_agpl_components(scan_results)
+    def test_noncommercial_dataset(self, tmp_path: Path) -> None:
+        results = _license_results(str(tmp_path / "data.csv"), spdx_id="CC-BY-NC-4.0", commercial_allowed=False)
+        [warning] = check_commercial_use_warnings(results)
+        assert warning["severity"] == "warning"
+        assert "Non-commercial" in warning["message"] and "cannot be used commercially" in warning["message"]
 
-        assert len(agpl_files) == 0
-
-    def test_check_commercial_use_warnings_agpl(self) -> None:
-        """Test commercial use warnings for AGPL components."""
-        scan_results = _license_results("/path/agpl_component.py", spdx_id="AGPL-3.0", commercial_allowed=True)
-
-        warnings = check_commercial_use_warnings(scan_results)
-
-        # AGPL may trigger both AGPL-specific and general copyleft warnings
-        assert len(warnings) >= 1
-
-        # Check that AGPL-specific warning is present
-        agpl_warnings = [w for w in warnings if "AGPL" in w["message"]]
-        assert len(agpl_warnings) == 1
-        assert agpl_warnings[0]["type"] == "license_warning"
-        assert agpl_warnings[0]["severity"] == "warning"
-        assert "network use restrictions" in agpl_warnings[0]["message"]
-
-    def test_check_commercial_use_warnings_noncommercial(self) -> None:
-        """Test warnings for non-commercial licensed components."""
-        scan_results = _license_results("/path/cc_nc_dataset.csv", spdx_id="CC-BY-NC-4.0", commercial_allowed=False)
-
-        warnings = check_commercial_use_warnings(scan_results)
-
-        assert len(warnings) >= 1
-        assert any(w["severity"] == "warning" for w in warnings)
-        assert any("Non-commercial" in w["message"] for w in warnings)
-        assert any("cannot be used commercially" in w["message"] for w in warnings)
-
-    def test_check_commercial_use_warnings_clean(self) -> None:
-        """Test no warnings for clean licenses."""
-        scan_results = _license_results("/path/mit_file.py", spdx_id="MIT", commercial_allowed=True)
-
-        warnings = check_commercial_use_warnings(scan_results)
-
-        assert len(warnings) == 0
+    def test_permissive_license(self) -> None:
+        results = _license_results("mit.py", spdx_id="MIT", commercial_allowed=True)
+        assert detect_agpl_components(results) == []
+        assert check_commercial_use_warnings(results) == []
 
 
 class TestSpdxLicenseChecks:
@@ -1060,44 +878,8 @@ test,data
 class TestEdgeCases:
     """Test edge cases and error handling."""
 
-    def test_malformed_scan_results(self):
-        """Test handling of malformed scan results."""
-        # Empty results
-        warnings = check_commercial_use_warnings({})
-        assert len(warnings) == 0
-
-        # Missing file_metadata
-        warnings = check_commercial_use_warnings({"issues": []})
-        assert len(warnings) == 0
-
-    def test_empty_file_paths(self):
-        """Test handling of empty file path lists."""
+    def test_no_metadata_or_paths(self) -> None:
+        assert check_commercial_use_warnings({}) == []
+        assert check_commercial_use_warnings({"issues": []}) == []
         assert detect_unlicensed_datasets([]) == []
-        assert _is_ml_model_directory([]) is False
-
-    def test_license_data_classes(self):
-        """Test license data classes."""
-        # Test LicenseInfo
-        license_info = LicenseInfo(
-            spdx_id="MIT",
-            name="MIT License",
-            commercial_allowed=True,
-            source="test",
-            confidence=0.9,
-            text="License text",
-            url=HttpUrl("https://opensource.org/licenses/MIT"),
-        )
-
-        assert license_info.spdx_id == "MIT"
-        assert license_info.commercial_allowed is True
-
-        # Test CopyrightInfo
-        copyright_info = CopyrightInfo(
-            holder="Test Corp",
-            year="2024",
-            text="Copyright 2024 Test Corp",
-            confidence=0.9,
-        )
-
-        assert copyright_info.holder == "Test Corp"
-        assert copyright_info.year == "2024"
+        assert not _is_ml_model_directory([])
