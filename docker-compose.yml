@@ -1,22 +1,28 @@
-version: "3"
+x-scanner: &scanner
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  read_only: true
+  tmpfs:
+    - /tmp
+  volumes:
+    - ./models:/models:ro
+  command: scan --help
 
 services:
   modelaudit-base:
+    <<: *scanner
     build: .
-    volumes: &model-volume
-      - ./models:/models
-    command: scan --help
 
   modelaudit-tensorflow:
+    <<: *scanner
     build:
       context: .
       dockerfile: Dockerfile.tensorflow
-    volumes: *model-volume
-    command: scan --help
 
   modelaudit-full:
+    <<: *scanner
     build:
       context: .
       dockerfile: Dockerfile.full
-    volumes: *model-volume
-    command: scan --help

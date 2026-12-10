@@ -14,7 +14,7 @@ ARG TARGETARCH
 
 WORKDIR /build
 
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md LICENSE ./
 COPY packages/modelaudit-picklescan ./packages/modelaudit-picklescan
 COPY modelaudit ./modelaudit
 COPY docker-install-rust.sh ./
@@ -26,25 +26,25 @@ RUN apt-get update \
     && PATH="/root/.cargo/bin:${PATH}" pip wheel --no-cache-dir --wheel-dir /wheels \
         ./packages/modelaudit-picklescan \
         . \
-    && pip install --no-cache-dir --prefix=/install /wheels/*.whl
+    && pip install --no-cache-dir --prefix=/install --no-index /wheels/*.whl
 
-FROM ${PYTHON_IMAGE} AS runtime
+FROM ${PYTHON_IMAGE} AS prepare
 
 WORKDIR /app
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends --only-upgrade \
         apt bsdutils gzip libapt-pkg7.0 libc-bin libc6 libblkid1 libcap2 liblastlog2-2 libmount1 libpcre2-8-0 libsmartcols1 libsqlite3-0 \
-        libssl3t64 libsystemd0 libudev1 libuuid1 libzstd1 login mount perl-base util-linux zlib1g \
+        libssl3t64 libsystemd0 libudev1 libuuid1 libzstd1 login login.defs mount passwd perl-base util-linux zlib1g \
     && apt-get install --yes --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# The scanner runs from the builder's installed wheels. Keep the installer and
-# its bundled bootstrap wheel out of the lightweight runtime.
-RUN python -m pip uninstall --yes pip \
-    && rm -rf /usr/local/lib/python*/ensurepip
-
 COPY --from=builder /install /usr/local
+
+# Keep installers and bootstrap wheels out of the final runtime.
+RUN python -m pip check \
+    && python -m pip uninstall --yes pip \
+    && rm -rf /usr/local/lib/python*/ensurepip
 
 ARG UID=10001
 RUN adduser \
@@ -56,7 +56,18 @@ RUN adduser \
     --uid "${UID}" \
     appuser
 
+COPY docker-runtime.sh /tmp/
+RUN sh /tmp/docker-runtime.sh lightweight
+
+FROM scratch AS runtime
+WORKDIR /app
+COPY --from=prepare /rootfs/ /
+COPY --from=prepare /usr/local/ /usr/local/
+ENV PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8
 USER appuser
+
+# Load native extensions as the runtime user with only the final image libraries.
+RUN ["/usr/local/bin/python", "-I", "-B", "-c", "import _decimal, _uuid, bz2, ctypes, curses, dbm.gnu, dbm.ndbm, lzma, readline, sqlite3, ssl, zlib, modelaudit_picklescan._rust, numpy, scipy.linalg"]
 
 ENTRYPOINT ["modelaudit"]
 CMD ["--help"]

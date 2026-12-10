@@ -39,3 +39,12 @@ scratch/
 
 # CI/CD
 .github/
+
+# Local build outputs and private inputs must not reach the builder.
+**/target/
+**/.venv/
+**/__pycache__/
+**/*.so
+**/.env
+**/.env.*
+models/

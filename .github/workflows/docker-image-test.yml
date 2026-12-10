@@ -14,7 +14,11 @@ on:
       - "requirements-tensorflow.txt"
       - "uv.lock"
       - ".github/workflows/docker-image-test.yml"
+      - "LICENSE"
       - ".github/scripts/fetch-verified-release.sh"
+      - "docker-entrypoint.py"
+      - "docker-runtime.sh"
+      - "tests/docker_runtime.py"
   push:
     branches:
       - main
@@ -52,7 +56,11 @@ jobs:
               - 'pyproject.toml'
               - 'uv.lock'
               - '.github/workflows/docker-image-test.yml'
+              - 'LICENSE'
               - '.github/scripts/fetch-verified-release.sh'
+              - 'docker-entrypoint.py'
+              - 'docker-runtime.sh'
+              - 'tests/docker_runtime.py'
             full-image:
               - 'Dockerfile.full'
               - '.dockerignore'
@@ -62,7 +70,11 @@ jobs:
               - 'docker-entrypoint.sh'
               - 'packages/modelaudit-picklescan/!(changes/**)'
               - '.github/workflows/docker-image-test.yml'
+              - 'LICENSE'
               - '.github/scripts/fetch-verified-release.sh'
+              - 'docker-entrypoint.py'
+              - 'docker-runtime.sh'
+              - 'tests/docker_runtime.py'
             tensorflow-image:
               - 'Dockerfile.tensorflow'
               - '.dockerignore'
@@ -72,7 +84,10 @@ jobs:
               - 'packages/modelaudit-picklescan/!(changes/**)'
               - 'pyproject.toml'
               - '.github/workflows/docker-image-test.yml'
+              - 'LICENSE'
               - '.github/scripts/fetch-verified-release.sh'
+              - 'docker-runtime.sh'
+              - 'tests/docker_runtime.py'
 
   build-test-lightweight:
     env:
@@ -105,6 +120,13 @@ jobs:
           cache-to: type=gha,mode=max,scope=lightweight-${{ matrix.arch }}
           build-args: &inline-cache-build-args |
             BUILDKIT_INLINE_CACHE=1
+
+      - name: Check minimal runtime
+        env:
+          VARIANT: lightweight
+        run: &check-runtime |
+          docker run --rm -i --network none --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges --entrypoint python "modelaudit:$VARIANT" -I - "$VARIANT" < tests/docker_runtime.py
 
       - name: Test lightweight container help command
         run: |
@@ -202,6 +224,11 @@ jobs:
           build-args: *inline-cache-build-args
         timeout-minutes: 60 # Increased timeout for ML dependency build
 
+      - name: Check minimal runtime
+        env:
+          VARIANT: full
+        run: *check-runtime
+
       - name: Test full container help command
         run: |
           docker run --rm modelaudit:full --help
@@ -215,9 +242,12 @@ jobs:
           # Test that the package is properly installed
           docker run --rm modelaudit:full --version
 
-      - name: Test full container runs as non-root
+      - name: Test full entrypoint forwards Python arguments as non-root
         run: |
-          docker run --rm modelaudit:full python -c "import os; uid = os.getuid(); print(f'Container UID: {uid}'); assert uid == 10001"
+          # The entrypoint used to replace commands mentioning test_numpy.pkl with a file write.
+          result=$(docker run --rm --read-only modelaudit:full \
+            python -c 'import os, sys; print(os.getuid(), sys.argv[1])' test_numpy.pkl)
+          test "$result" = "10001 test_numpy.pkl"
 
       - *cache-trivy
       - *install-trivy
@@ -253,6 +283,11 @@ jobs:
           load: true
           cache-from: type=gha,scope=tensorflow
           cache-to: type=gha,mode=max,scope=tensorflow
+
+      - name: Check minimal runtime
+        env:
+          VARIANT: tensorflow
+        run: *check-runtime
 
       - name: Test TensorFlow container help command
         run: |
