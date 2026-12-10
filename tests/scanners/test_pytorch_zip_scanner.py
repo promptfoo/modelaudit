@@ -2542,9 +2542,13 @@ def test_pytorch_zip_discovery_inspects_impossible_length_operand(
 ) -> None:
     storage_blob = prefix + (b"c" if has_global else b"!") + b"os\nsystem\n."
 
-    result = _scan_referenced_float_storage_blob(tmp_path, "overlapping_length_operand.pt", storage_blob)
+    # Synthetic storage probes do not need mutable checkout or framework import paths.
+    runtime_paths = [entry for entry in sys.path if Path(entry).is_relative_to(sys.base_prefix)]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "path", runtime_paths)
+        result = _scan_referenced_float_storage_blob(tmp_path, "overlapping_length_operand.pt", storage_blob)
 
-    assert result.success is not has_global
+    assert result.success is not has_global, result.to_dict(include_private_metadata=True)
     if has_global:
         assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
         assert any(
