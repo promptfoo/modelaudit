@@ -240,7 +240,6 @@ _RAW_NESTED_MEMO_OPCODE_RE = re.compile(rb"[pqr\x94ghj]")
 _RAW_NESTED_MEMO_GET_RE = re.compile(rb"[ghj]")
 _PROTO0_GLOBAL_OR_INST_PREFIX_WITHOUT_NEWLINE_RE = re.compile(rb"[ci][A-Za-z_][A-Za-z0-9_.]*")
 _PROTO0_NAME_OPERAND_START_RE = re.compile(rb"[ci](?=[A-Za-z_\xc2-\xf4])")
-_REPEATED_PROTO0_INT_STREAM_RE = re.compile(rb"(?:I[+-]?\d+\n\.)+")
 _PROTO0_GLOBAL_NAME_START_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
 _PROTO0_GLOBAL_NAME_BYTES = _PROTO0_GLOBAL_NAME_START_BYTES | frozenset(b"0123456789.")
 _PROTO0_UTF8_NAME_START_BYTES = _PROTO0_GLOBAL_NAME_START_BYTES | frozenset(range(0xC2, 0xF5))
@@ -2916,23 +2915,7 @@ class PyTorchZipScanner(BaseScanner):
             raise _StorageProbeLimit("trusted PyTorch storage padding probe budget exceeded")
         padding_probe_bytes_remaining[0] -= probe_bytes
 
-    @staticmethod
-    def _binary_pickle_probe_should_scan(sample: bytes, *, sample_is_prefix: bool) -> bool:
-        opcode_count = 0
-        try:
-            for opcode, _arg, _pos in pickletools.genops(sample):
-                opcode_count += 1
-                if opcode.name == "STOP":
-                    return opcode_count >= 2
-        except Exception:
-            return sample_is_prefix and (
-                opcode_count >= 2 or PyTorchZipScanner._has_known_binary_pickle_second_opcode(sample)
-            )
-        return sample_is_prefix and opcode_count >= 2
-
-    @staticmethod
-    def _has_known_binary_pickle_second_opcode(sample: bytes) -> bool:
-        return len(sample) >= 3 and sample[0] == 0x80 and sample[2] in _PICKLE_OPCODE_BYTES
+    _binary_pickle_probe_should_scan = staticmethod(_picklescan_api._binary_pickle_probe_should_scan)
 
     @staticmethod
     def _proto0_or_1_trusted_storage_probe_should_scan(
@@ -3751,22 +3734,7 @@ class PyTorchZipScanner(BaseScanner):
             return PyTorchZipScanner._literal_str_to_scan_bytes(value)
         return None
 
-    @staticmethod
-    def _literal_str_to_scan_bytes(value: str) -> bytes:
-        output = bytearray()
-        text_segment: list[str] = []
-        for char in value:
-            code_point = ord(char)
-            if code_point <= 0xFF:
-                if text_segment:
-                    output.extend("".join(text_segment).encode("utf-8", errors="surrogatepass"))
-                    text_segment.clear()
-                output.append(code_point)
-            else:
-                text_segment.append(char)
-        if text_segment:
-            output.extend("".join(text_segment).encode("utf-8", errors="surrogatepass"))
-        return bytes(output)
+    _literal_str_to_scan_bytes = staticmethod(_picklescan_api._literal_str_to_scan_bytes)
 
     @staticmethod
     def _literal_value_has_nested_security_pickle(
@@ -6971,59 +6939,9 @@ class PyTorchZipScanner(BaseScanner):
             search_start = offset + 1
         return False
 
-    @staticmethod
-    def _raw_nested_extension_candidate_start(
-        value: bytes,
-        offset: int,
-        parse_budget_remaining: list[int],
-    ) -> tuple[int, bool]:
-        def parse_candidate(start: int) -> tuple[int | None, int | None, bool]:
-            if not PyTorchZipScanner._consume_raw_nested_structural_parse_budget(parse_budget_remaining):
-                return None, None, True
-            candidate_start, stop_pos = PyTorchZipScanner._parsed_raw_nested_extension_candidate_start(
-                value,
-                start,
-                offset,
-            )
-            return candidate_start, stop_pos, False
+    _raw_nested_extension_candidate_start = staticmethod(_picklescan_api._raw_nested_extension_candidate_start)
 
-        window_start = max(0, offset - _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES + 1)
-        search_start = window_start
-        while search_start <= offset:
-            while search_start < offset and value[search_start] in PROTO0_1_IGNORABLE_TRAILING_BYTES:
-                search_start += 1
-            candidate_start, stop_pos, exhausted_budget = parse_candidate(search_start)
-            if exhausted_budget:
-                return search_start, True
-            if candidate_start is not None:
-                return candidate_start, False
-            if stop_pos is None or stop_pos < search_start:
-                break
-            search_start = stop_pos + 1
-
-        mark = value.rfind(bytes([_PICKLE_MARK_OPCODE_BYTE]), window_start, offset)
-        while mark >= window_start:
-            candidate_start, _stop_pos, exhausted_budget = parse_candidate(mark)
-            if exhausted_budget:
-                return mark, True
-            if candidate_start is not None:
-                return candidate_start, False
-            mark = value.rfind(bytes([_PICKLE_MARK_OPCODE_BYTE]), window_start, mark)
-        return offset, False
-
-    @staticmethod
-    def _has_complete_extension_opcode_stream(candidate: bytes) -> bool:
-        saw_extension_opcode = False
-        try:
-            for opcode, _arg, _pos in pickletools.genops(candidate):
-                if opcode.name in _PICKLE_EXTENSION_OPCODES:
-                    saw_extension_opcode = True
-                    continue
-                if opcode.name == "STOP":
-                    return saw_extension_opcode
-        except Exception:
-            return False
-        return False
+    _has_complete_extension_opcode_stream = staticmethod(_picklescan_api._has_complete_extension_opcode_stream)
 
     @staticmethod
     def _extension_candidate_after_exhausted_context_should_scan(candidate: bytes) -> bool:
@@ -7033,60 +6951,6 @@ class PyTorchZipScanner(BaseScanner):
             candidate,
             fail_closed_on_truncated_extension=False,
         )
-
-    @staticmethod
-    def _parsed_raw_nested_extension_candidate_start(
-        value: bytes,
-        start: int,
-        offset: int,
-    ) -> tuple[int | None, int | None]:
-        parse_end = min(len(value), offset + 5)
-        stack: list[int | None] = []
-
-        def pop_stack() -> None:
-            if stack:
-                stack.pop()
-
-        def pop_until_mark() -> None:
-            while stack:
-                if stack.pop() is not None:
-                    break
-
-        def live_mark() -> int | None:
-            return next((item for item in reversed(stack) if item is not None), None)
-
-        try:
-            for opcode, _arg, pos in pickletools.genops(value[start:parse_end]):
-                if pos is None:
-                    continue
-                absolute_pos = start + pos
-                if absolute_pos == offset:
-                    if opcode.name in _PICKLE_EXTENSION_OPCODES:
-                        mark = live_mark()
-                        return (mark if mark is not None else offset), None
-                    return None, None
-                if absolute_pos > offset:
-                    return start, None
-                if opcode.name == "STOP":
-                    return None, absolute_pos
-                if opcode.name == "MARK":
-                    stack.append(absolute_pos)
-                    continue
-                if opcode.name == "POP":
-                    pop_stack()
-                    continue
-                if opcode.name == "POP_MARK":
-                    pop_until_mark()
-                    continue
-                if opcode.stack_before:
-                    for _ in opcode.stack_before:
-                        pop_stack()
-                if opcode.stack_after:
-                    for _ in opcode.stack_after:
-                        stack.append(None)
-        except Exception:
-            return None, None
-        return None, None
 
     @staticmethod
     def _raw_nested_binary_opcode_candidate_has_structural_signal(
@@ -7615,127 +7479,17 @@ class PyTorchZipScanner(BaseScanner):
 
     _contains_pickle_frame_opcode = staticmethod(_picklescan_api._contains_pickle_frame_opcode)
 
-    @staticmethod
-    def _has_complete_pickle_stream_without_frame_stop_overrun(sample: bytes) -> bool:
-        stream = io.BytesIO(sample)
-        offset = 0
-        skipped_trivial_prefix = False
-        sample_length = len(sample)
-        while offset < sample_length:
-            if (
-                offset + 1 < sample_length
-                and sample[offset : offset + 1] == b"#"
-                and sample[offset + 1] in PROTO0_1_START_BYTES
-            ):
-                offset += 1
-            trivial_offset = PyTorchZipScanner._repeated_trivial_stream_offset(sample, offset)
-            if trivial_offset != offset:
-                if trivial_offset >= sample_length:
-                    return False
-                if sample[trivial_offset] in _BINARY_SECURITY_OPCODE_REQUIRING_EXISTING_STACK_BYTES:
-                    return False
-                offset = trivial_offset
-                skipped_trivial_prefix = True
-                continue
-            stream.seek(offset)
-            active_frame_end = 0
-            opcode_count = 0
-            has_non_trivial_opcode = False
-            has_security_relevant_opcode = False
-            try:
-                for opcode, arg, pos in pickletools.genops(stream):
-                    opcode_count += 1
-                    if pos is None:
-                        continue
-                    if opcode.name == "FRAME":
-                        if not isinstance(arg, int):
-                            return False
-                        active_frame_end = max(active_frame_end, pos + _PICKLE_FRAME_OPCODE_BYTES + arg)
-                    elif opcode.name == "STOP":
-                        if opcode_count < 2 or active_frame_end > sample_length:
-                            return False
-                        if has_non_trivial_opcode:
-                            return has_security_relevant_opcode or not skipped_trivial_prefix
-                        offset = pos + 1
-                        while offset < sample_length and sample[offset] in PROTO0_1_IGNORABLE_TRAILING_BYTES:
-                            offset += 1
-                        if offset >= sample_length:
-                            return False
-                        skipped_trivial_prefix = True
-                        break
-                    elif opcode.name not in PROTO0_1_TRIVIAL_LEADING_OPCODES:
-                        has_non_trivial_opcode = True
-                        if opcode.name in _PICKLE_SECURITY_RELEVANT_OPCODES:
-                            has_security_relevant_opcode = True
-                else:
-                    return False
-            except Exception:
-                return False
-        return False
+    _has_complete_pickle_stream_without_frame_stop_overrun = staticmethod(
+        _picklescan_api._has_complete_pickle_stream_without_frame_stop_overrun
+    )
 
-    @staticmethod
-    def _repeated_trivial_stream_offset(sample: bytes, offset: int) -> int:
-        sample_length = len(sample)
-        while offset < sample_length:
-            if offset + 2 <= sample_length and sample[offset : offset + 2] == b"N.":
-                offset += 2
-            elif sample[offset : offset + 1] == b"I":
-                match = _REPEATED_PROTO0_INT_STREAM_RE.match(sample, offset)
-                if match is None:
-                    break
-                offset = match.end()
-            else:
-                break
-            while offset < sample_length and sample[offset] in PROTO0_1_IGNORABLE_TRAILING_BYTES:
-                offset += 1
-        return offset
+    _repeated_trivial_stream_offset = staticmethod(_picklescan_api._repeated_trivial_stream_offset)
 
-    @staticmethod
-    def _repeated_none_stream_trailing(sample: bytes) -> bytes | None:
-        offset = 0
-        saw_stream = False
-        sample_length = len(sample)
-        while offset + 2 <= sample_length and sample[offset : offset + 2] == b"N.":
-            saw_stream = True
-            offset += 2
-            while offset < sample_length and sample[offset] in PROTO0_1_IGNORABLE_TRAILING_BYTES:
-                offset += 1
-        if not saw_stream:
-            return None
-        return sample[offset:] if offset < sample_length else b""
+    _repeated_none_stream_trailing = staticmethod(_picklescan_api._repeated_none_stream_trailing)
 
-    @staticmethod
-    def _looks_like_binary_pickle_prefix(sample: bytes, *, sample_is_prefix: bool) -> bool:
-        """Validate binary pickle-looking bytes enough to avoid random tensor false positives."""
-        if not any(sample.startswith(magic) for magic in _PICKLE_BINARY_PROTOCOL_PREFIXES):
-            return False
-
-        # Thresholds tuned for the discovery probe:
-        # * ``>= 4`` on a clean parse — a ``PROTO`` byte plus three additional
-        #   opcodes is unlikely to appear coincidentally in tensor storage noise
-        #   that just happens to start with ``\x80\x0?``, but any real pickle
-        #   (even trivial ones) will clear it quickly.
-        # * ``>= 2`` when ``genops`` either ran out of bytes mid-stream (prefix
-        #   sample) or raised a truncation-style ``ValueError``. Two valid
-        #   opcodes before the cliff is enough structural evidence to route to
-        #   the full pickle scanner, where the authoritative parse happens.
-        op_count = 0
-        try:
-            for opcode, _arg, _pos in pickletools.genops(sample):
-                op_count += 1
-                if opcode.name == "STOP":
-                    return True
-                if op_count >= 4:
-                    return True
-        except ValueError as exc:
-            message = str(exc).lower()
-            return (
-                sample_is_prefix
-                and op_count >= 2
-                and ("exhausted before seeing stop" in message or "not enough data" in message or "expected" in message)
-            )
-
-        return sample_is_prefix and op_count >= 2
+    # The binary probe accepts STOP or four parsed opcodes. Truncation needs a prefix
+    # sample and at least two parsed opcodes to distinguish it from tensor noise.
+    _looks_like_binary_pickle_prefix = staticmethod(_picklescan_api._looks_like_binary_pickle_prefix)
 
     def _check_pytorch_vulnerabilities(
         self,

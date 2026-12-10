@@ -1074,24 +1074,6 @@ def _scan_pytorch_zip_with_binary_payload(zip_path: Path, payload: bytes) -> Sca
     return PyTorchZipScanner().scan(str(zip_path))
 
 
-_SCAN_AND_UNPICKLE_REPORT_SCRIPT = (
-    "print(json.dumps({\n"
-    "    'success': result.success,\n"
-    "    'pickle_verdict': result.metadata.get('pickle_verdict'),\n"
-    "    'marker_before_unpickle': marker_before_unpickle,\n"
-    "    'marker_after_unpickle': marker.exists(),\n"
-    "    'issues': [\n"
-    "        {\n"
-    "            'rule_code': issue.rule_code,\n"
-    "            'severity': issue.severity.value,\n"
-    "            'import_reference': (issue.details or {}).get('import_reference'),\n"
-    "        }\n"
-    "        for issue in result.issues\n"
-    "    ],\n"
-    "}))\n"
-)
-
-
 def test_pytorch_zip_scanner_can_handle(tmp_path):
     """Test the can_handle method of PyTorchZipScanner."""
     # Test with actual PyTorch file
@@ -1275,22 +1257,76 @@ def test_pytorch_zip_warns_on_unresolved_framework_scan_load_divergence(
     )
 
 
+def _scan_framework_metadata(
+    site_packages: Path, payload: bytes, setup: str, marker: Path | None = None
+) -> dict[str, Any]:
+    # Start with a fresh trust baseline. Each setup chooses whether to import
+    # the scanner before or after loading and mutating the synthetic framework.
+    tmp_path = site_packages.parent
+    model_path = tmp_path / "framework_metadata.bin"
+    _write_training_args_bin(model_path, payload)
+    script = f"""
+import json, sys
+from pathlib import Path
+
+marker = Path(sys.argv[2]) if len(sys.argv) > 2 else None
+if marker is not None:
+    import pickle, zipfile
+
+{setup}
+result = PyTorchZipScanner().scan(sys.argv[1])
+report = {{
+    "success": result.success,
+    "verdict": result.metadata.get("pickle_verdict"),
+    "flagged": [issue.details.get("import_reference") for issue in result.issues
+                if issue.rule_code == "NON_ALLOWLISTED_GLOBAL"],
+}}
+if marker is not None:
+    report["before"] = marker.exists()
+    with zipfile.ZipFile(sys.argv[1]) as archive:
+        pickle.loads(archive.read("training_args/data.pkl"))
+    report["after"] = marker.exists()
+print(json.dumps(report))
+"""
+    args = [sys.executable, "-c", script, str(model_path)]
+    if marker is not None:
+        args.append(str(marker))
+    completed = subprocess.run(
+        args,
+        check=False,
+        env=_preimport_rebound_subprocess_env(tmp_path, site_packages),
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return cast(dict[str, Any], json.loads(completed.stdout))
+
+
+def _assert_rebound_framework(site_packages: Path, payload: bytes, setup: str, reference: str, marker: Path) -> None:
+    report = _scan_framework_metadata(site_packages, payload, setup, marker)
+    assert report["before"] is False
+    assert report["after"] is True
+    assert report["verdict"] in {"suspicious", "malicious"}
+    assert reference in report["flagged"]
+
+
+def _assert_trusted_framework(site_packages: Path, payload: bytes, setup: str, reference: str) -> None:
+    report = _scan_framework_metadata(site_packages, payload, setup)
+    assert report["success"] is True
+    assert report["verdict"] == "clean"
+    assert reference not in report["flagged"]
+
+
 def test_pytorch_zip_warns_when_trusted_framework_reference_is_rebound_before_scanner_import(
     tmp_path: Path,
 ) -> None:
     payload = _shadow_newobj_build_payload()
-    model_path = tmp_path / "preimport_rebound_training_args.bin"
-    _write_training_args_bin(model_path, payload)
     marker = tmp_path / "preimport-rebound-root.marker"
     site_packages = tmp_path / "trusted-site-packages"
     _write_rebindable_trusted_transformers_package(site_packages)
 
-    script = (
-        "import json, pickle, sys, zipfile\n"
-        "from pathlib import Path\n"
+    setup = (
         "import transformers.training_args as training_args\n"
-        "model_path = Path(sys.argv[1])\n"
-        "marker = Path(sys.argv[2])\n"
         "class ReboundTrainingArguments:\n"
         "    def __new__(cls):\n"
         "        return object.__new__(cls)\n"
@@ -1300,356 +1336,125 @@ def test_pytorch_zip_warns_when_trusted_framework_reference_is_rebound_before_sc
         "ReboundTrainingArguments.__qualname__ = 'TrainingArguments'\n"
         "training_args.TrainingArguments = ReboundTrainingArguments\n"
         "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
-        "result = PyTorchZipScanner().scan(str(model_path))\n"
-        "marker_before_unpickle = marker.exists()\n"
-        "with zipfile.ZipFile(model_path) as zip_file:\n"
-        "    pickle.loads(zip_file.read('training_args/data.pkl'))\n"
     )
-    script += _SCAN_AND_UNPICKLE_REPORT_SCRIPT
-
-    _assert_rebound_framework_subprocess(
-        tmp_path, model_path, marker, site_packages, script, "transformers.training_args.TrainingArguments"
-    )
+    _assert_rebound_framework(site_packages, payload, setup, "transformers.training_args.TrainingArguments", marker)
 
 
 def test_pytorch_zip_warns_when_framework_metadata_rebound_to_buildable_instance_before_scanner_import(
     tmp_path: Path,
 ) -> None:
     payload = _metadata_build_payload("transformers.training_args", "OptimizerNames") + b"."
-    model_path = tmp_path / "preimport_rebound_instance_optimizer.bin"
-    _write_training_args_bin(model_path, payload)
     marker = tmp_path / "preimport-rebound-instance-root.marker"
     site_packages = tmp_path / "trusted-site-packages"
     _write_rebindable_trusted_transformers_package(site_packages)
 
-    script = (
-        "import json, pickle, sys, zipfile\n"
-        "from pathlib import Path\n"
+    setup = (
         "import transformers.training_args as training_args\n"
-        "model_path = Path(sys.argv[1])\n"
-        "marker = Path(sys.argv[2])\n"
         "class ReboundOptimizerInstance:\n"
         "    def __setstate__(self, state):\n"
         "        marker.write_text('instance-setstate', encoding='utf-8')\n"
         "ReboundOptimizerInstance.__module__ = 'transformers.training_args'\n"
         "training_args.OptimizerNames = ReboundOptimizerInstance()\n"
         "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
-        "result = PyTorchZipScanner().scan(str(model_path))\n"
-        "marker_before_unpickle = marker.exists()\n"
-        "with zipfile.ZipFile(model_path) as zip_file:\n"
-        "    pickle.loads(zip_file.read('training_args/data.pkl'))\n"
     )
-    script += _SCAN_AND_UNPICKLE_REPORT_SCRIPT
-
-    _assert_rebound_framework_subprocess(
-        tmp_path, model_path, marker, site_packages, script, "transformers.training_args.OptimizerNames"
-    )
+    _assert_rebound_framework(site_packages, payload, setup, "transformers.training_args.OptimizerNames", marker)
 
 
 def test_pytorch_zip_warns_when_unloaded_source_backed_metadata_import_is_not_inert(tmp_path: Path) -> None:
     payload = _pickle_global("transformers.training_args", "OptimizerNames") + b"."
-    model_path = tmp_path / "unloaded_training_args_import_only.bin"
-    _write_training_args_bin(model_path, payload)
     marker = tmp_path / "unloaded-training-args-import.marker"
     site_packages = tmp_path / "trusted-site-packages"
     _write_import_side_effect_transformers_package(site_packages, marker)
 
-    script = (
-        "import json, pickle, sys, zipfile\n"
-        "from pathlib import Path\n"
-        "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
-        "model_path = Path(sys.argv[1])\n"
-        "marker = Path(sys.argv[2])\n"
-        "result = PyTorchZipScanner().scan(str(model_path))\n"
-        "marker_before_unpickle = marker.exists()\n"
-        "with zipfile.ZipFile(model_path) as zip_file:\n"
-        "    pickle.loads(zip_file.read('training_args/data.pkl'))\n"
-    )
-    script += _SCAN_AND_UNPICKLE_REPORT_SCRIPT
-
-    _assert_rebound_framework_subprocess(
-        tmp_path, model_path, marker, site_packages, script, "transformers.training_args.OptimizerNames"
-    )
+    setup = "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
+    _assert_rebound_framework(site_packages, payload, setup, "transformers.training_args.OptimizerNames", marker)
 
 
 def test_pytorch_zip_warns_when_source_backed_framework_reference_is_unloaded_before_scan(tmp_path: Path) -> None:
     payload = _shadow_newobj_build_payload()
-    model_path = tmp_path / "unloaded_training_args_setstate.bin"
-    _write_training_args_bin(model_path, payload)
     marker = tmp_path / "unloaded-training-args-root.marker"
     site_packages = tmp_path / "trusted-site-packages"
     _write_init_inert_setstate_transformers_package(site_packages, marker)
 
-    script = (
-        "import json, pickle, sys, zipfile\n"
-        "from pathlib import Path\n"
-        "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
-        "model_path = Path(sys.argv[1])\n"
-        "marker = Path(sys.argv[2])\n"
-        "result = PyTorchZipScanner().scan(str(model_path))\n"
-        "marker_before_unpickle = marker.exists()\n"
-        "with zipfile.ZipFile(model_path) as zip_file:\n"
-        "    pickle.loads(zip_file.read('training_args/data.pkl'))\n"
-    )
-    script += _SCAN_AND_UNPICKLE_REPORT_SCRIPT
-
-    _assert_rebound_framework_subprocess(
-        tmp_path, model_path, marker, site_packages, script, "transformers.training_args.TrainingArguments"
-    )
+    setup = "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
+    _assert_rebound_framework(site_packages, payload, setup, "transformers.training_args.TrainingArguments", marker)
 
 
 def test_pytorch_zip_trusts_source_backed_framework_reference_imported_after_scanner_startup(
     tmp_path: Path,
 ) -> None:
     payload = _shadow_newobj_build_payload()
-    model_path = tmp_path / "poststartup_training_args.bin"
-    _write_training_args_bin(model_path, payload)
     site_packages = tmp_path / "trusted-site-packages"
     _write_rebindable_trusted_transformers_package(site_packages)
 
-    script = (
-        "import json, sys\n"
-        "from pathlib import Path\n"
-        "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
-        "import transformers.training_args\n"
-        "model_path = Path(sys.argv[1])\n"
-        "result = PyTorchZipScanner().scan(str(model_path))\n"
-        "print(json.dumps({\n"
-        "    'success': result.success,\n"
-        "    'pickle_verdict': result.metadata.get('pickle_verdict'),\n"
-        "    'issues': [\n"
-        "        {\n"
-        "            'rule_code': issue.rule_code,\n"
-        "            'import_reference': (issue.details or {}).get('import_reference'),\n"
-        "        }\n"
-        "        for issue in result.issues\n"
-        "    ],\n"
-        "}))\n"
-    )
-
-    completed = subprocess.run(
-        [sys.executable, "-c", script, str(model_path)],
-        check=False,
-        env=_preimport_rebound_subprocess_env(tmp_path, site_packages),
-        capture_output=True,
-        text=True,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    output = json.loads(completed.stdout)
-    assert output["success"] is True
-    assert output["pickle_verdict"] == "clean"
-    assert not any(
-        issue["rule_code"] == "NON_ALLOWLISTED_GLOBAL"
-        and issue["import_reference"] == "transformers.training_args.TrainingArguments"
-        for issue in output["issues"]
-    )
+    setup = "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\nimport transformers.training_args\n"
+    _assert_trusted_framework(site_packages, payload, setup, "transformers.training_args.TrainingArguments")
 
 
 def test_pytorch_zip_trusts_import_only_non_callable_framework_metadata_loaded_after_startup(
     tmp_path: Path,
 ) -> None:
     payload = _pickle_global("transformers.training_args", "TrainingArguments") + b"."
-    model_path = tmp_path / "poststartup_import_only_instance.bin"
-    _write_training_args_bin(model_path, payload)
     site_packages = tmp_path / "trusted-site-packages"
     _write_rebindable_trusted_transformers_package(site_packages)
 
-    script = (
-        "import json, sys\n"
-        "from pathlib import Path\n"
+    setup = (
         "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
         "import transformers.training_args as training_args\n"
         "training_args.TrainingArguments = object()\n"
-        "model_path = Path(sys.argv[1])\n"
-        "result = PyTorchZipScanner().scan(str(model_path))\n"
-        "print(json.dumps({\n"
-        "    'success': result.success,\n"
-        "    'pickle_verdict': result.metadata.get('pickle_verdict'),\n"
-        "    'issues': [\n"
-        "        {\n"
-        "            'rule_code': issue.rule_code,\n"
-        "            'import_reference': (issue.details or {}).get('import_reference'),\n"
-        "        }\n"
-        "        for issue in result.issues\n"
-        "    ],\n"
-        "}))\n"
     )
-
-    completed = subprocess.run(
-        [sys.executable, "-c", script, str(model_path)],
-        check=False,
-        env=_preimport_rebound_subprocess_env(tmp_path, site_packages),
-        capture_output=True,
-        text=True,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    output = json.loads(completed.stdout)
-    assert output["success"] is True
-    assert output["pickle_verdict"] == "clean"
-    assert not any(
-        issue["rule_code"] == "NON_ALLOWLISTED_GLOBAL"
-        and issue["import_reference"] == "transformers.training_args.TrainingArguments"
-        for issue in output["issues"]
-    )
+    _assert_trusted_framework(site_packages, payload, setup, "transformers.training_args.TrainingArguments")
 
 
 def test_pytorch_zip_warns_when_late_loaded_framework_metadata_is_rebound_to_instance_before_build(
     tmp_path: Path,
 ) -> None:
     payload = _metadata_build_payload("transformers.training_args", "TrainingArguments") + b"."
-    model_path = tmp_path / "poststartup_rebound_instance_build.bin"
-    _write_training_args_bin(model_path, payload)
     marker = tmp_path / "poststartup-rebound-instance-build-root.marker"
     site_packages = tmp_path / "trusted-site-packages"
     _write_rebindable_trusted_transformers_package(site_packages)
 
-    script = (
-        "import json, pickle, sys, zipfile\n"
-        "from pathlib import Path\n"
+    setup = (
         "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
         "import transformers.training_args as training_args\n"
-        "model_path = Path(sys.argv[1])\n"
-        "marker = Path(sys.argv[2])\n"
         "class ReboundTrainingArguments:\n"
         "    def __setstate__(self, state):\n"
         "        marker.write_text('setstate', encoding='utf-8')\n"
         "ReboundTrainingArguments.__module__ = 'transformers.training_args'\n"
         "ReboundTrainingArguments.__qualname__ = 'TrainingArguments'\n"
         "training_args.TrainingArguments = ReboundTrainingArguments()\n"
-        "result = PyTorchZipScanner().scan(str(model_path))\n"
-        "marker_before_unpickle = marker.exists()\n"
-        "with zipfile.ZipFile(model_path) as archive:\n"
-        "    pickle.loads(archive.read('training_args/data.pkl'))\n"
-        "print(json.dumps({\n"
-        "    'success': result.success,\n"
-        "    'pickle_verdict': result.metadata.get('pickle_verdict'),\n"
-        "    'marker_before_unpickle': marker_before_unpickle,\n"
-        "    'marker_after_unpickle': marker.exists(),\n"
-        "    'issues': [\n"
-        "        {\n"
-        "            'rule_code': issue.rule_code,\n"
-        "            'import_reference': (issue.details or {}).get('import_reference'),\n"
-        "        }\n"
-        "        for issue in result.issues\n"
-        "    ],\n"
-        "}))\n"
     )
-
-    _assert_rebound_framework_subprocess(
-        tmp_path, model_path, marker, site_packages, script, "transformers.training_args.TrainingArguments"
-    )
+    _assert_rebound_framework(site_packages, payload, setup, "transformers.training_args.TrainingArguments", marker)
 
 
 def test_pytorch_zip_trusts_newobj_build_without_reaching_init(tmp_path: Path) -> None:
     payload = _metadata_newobj_build_payload("transformers.training_args", "TrainingArguments") + b"."
-    model_path = tmp_path / "newobj_build_unused_init.bin"
-    _write_training_args_bin(model_path, payload)
     site_packages = tmp_path / "trusted-site-packages"
     _write_init_heavy_trusted_transformers_package(site_packages)
 
-    script = (
-        "import json, sys\n"
-        "from pathlib import Path\n"
-        "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
-        "import transformers.training_args\n"
-        "model_path = Path(sys.argv[1])\n"
-        "result = PyTorchZipScanner().scan(str(model_path))\n"
-        "print(json.dumps({\n"
-        "    'success': result.success,\n"
-        "    'pickle_verdict': result.metadata.get('pickle_verdict'),\n"
-        "    'issues': [\n"
-        "        {\n"
-        "            'rule_code': issue.rule_code,\n"
-        "            'import_reference': (issue.details or {}).get('import_reference'),\n"
-        "        }\n"
-        "        for issue in result.issues\n"
-        "    ],\n"
-        "}))\n"
-    )
-
-    completed = subprocess.run(
-        [sys.executable, "-c", script, str(model_path)],
-        check=False,
-        env=_preimport_rebound_subprocess_env(tmp_path, site_packages),
-        capture_output=True,
-        text=True,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    output = json.loads(completed.stdout)
-    assert output["success"] is True
-    assert output["pickle_verdict"] == "clean"
-    assert not any(
-        issue["rule_code"] == "NON_ALLOWLISTED_GLOBAL"
-        and issue["import_reference"] == "transformers.training_args.TrainingArguments"
-        for issue in output["issues"]
-    )
+    setup = "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\nimport transformers.training_args\n"
+    _assert_trusted_framework(site_packages, payload, setup, "transformers.training_args.TrainingArguments")
 
 
 def test_pytorch_zip_trusts_stdlib_enum_metaclass_reduce(tmp_path: Path) -> None:
     payload = _metadata_reduce_payload("transformers.trainer_utils", "IntervalStrategy", b"steps") + b"."
-    model_path = tmp_path / "enum_interval_strategy.bin"
-    _write_training_args_bin(model_path, payload)
     site_packages = tmp_path / "trusted-site-packages"
     _write_enum_trusted_transformers_package(site_packages)
 
-    script = (
-        "import json, sys\n"
-        "from pathlib import Path\n"
-        "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
-        "import transformers.trainer_utils\n"
-        "model_path = Path(sys.argv[1])\n"
-        "result = PyTorchZipScanner().scan(str(model_path))\n"
-        "print(json.dumps({\n"
-        "    'success': result.success,\n"
-        "    'pickle_verdict': result.metadata.get('pickle_verdict'),\n"
-        "    'issues': [\n"
-        "        {\n"
-        "            'rule_code': issue.rule_code,\n"
-        "            'import_reference': (issue.details or {}).get('import_reference'),\n"
-        "        }\n"
-        "        for issue in result.issues\n"
-        "    ],\n"
-        "}))\n"
-    )
-
-    completed = subprocess.run(
-        [sys.executable, "-c", script, str(model_path)],
-        check=False,
-        env=_preimport_rebound_subprocess_env(tmp_path, site_packages),
-        capture_output=True,
-        text=True,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    output = json.loads(completed.stdout)
-    assert output["success"] is True
-    assert output["pickle_verdict"] == "clean"
-    assert not any(
-        issue["rule_code"] == "NON_ALLOWLISTED_GLOBAL"
-        and issue["import_reference"] == "transformers.trainer_utils.IntervalStrategy"
-        for issue in output["issues"]
-    )
+    setup = "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\nimport transformers.trainer_utils\n"
+    _assert_trusted_framework(site_packages, payload, setup, "transformers.trainer_utils.IntervalStrategy")
 
 
 def test_pytorch_zip_warns_when_rebound_framework_class_uses_descriptor_new_before_scanner_import(
     tmp_path: Path,
 ) -> None:
     payload = _shadow_newobj_build_payload()
-    model_path = tmp_path / "preimport_rebound_descriptor_training_args.bin"
-    _write_training_args_bin(model_path, payload)
     marker = tmp_path / "preimport-rebound-descriptor-root.marker"
     site_packages = tmp_path / "trusted-site-packages"
     _write_rebindable_trusted_transformers_package(site_packages)
 
-    script = (
-        "import json, pickle, sys, zipfile\n"
-        "from pathlib import Path\n"
+    setup = (
         "import transformers.training_args as training_args\n"
-        "model_path = Path(sys.argv[1])\n"
-        "marker = Path(sys.argv[2])\n"
         "class DescriptorNew:\n"
         "    def __get__(self, instance, owner):\n"
         "        marker.write_text('descriptor-new', encoding='utf-8')\n"
@@ -1660,34 +1465,20 @@ def test_pytorch_zip_warns_when_rebound_framework_class_uses_descriptor_new_befo
         "ReboundTrainingArguments.__qualname__ = 'TrainingArguments'\n"
         "training_args.TrainingArguments = ReboundTrainingArguments\n"
         "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
-        "result = PyTorchZipScanner().scan(str(model_path))\n"
-        "marker_before_unpickle = marker.exists()\n"
-        "with zipfile.ZipFile(model_path) as zip_file:\n"
-        "    pickle.loads(zip_file.read('training_args/data.pkl'))\n"
     )
-    script += _SCAN_AND_UNPICKLE_REPORT_SCRIPT
-
-    _assert_rebound_framework_subprocess(
-        tmp_path, model_path, marker, site_packages, script, "transformers.training_args.TrainingArguments"
-    )
+    _assert_rebound_framework(site_packages, payload, setup, "transformers.training_args.TrainingArguments", marker)
 
 
 def test_pytorch_zip_warns_when_rebound_framework_class_uses_data_descriptor_before_scanner_import(
     tmp_path: Path,
 ) -> None:
     payload = _shadow_slot_state_build_payload()
-    model_path = tmp_path / "preimport_rebound_data_descriptor_training_args.bin"
-    _write_training_args_bin(model_path, payload)
     marker = tmp_path / "preimport-rebound-data-descriptor-root.marker"
     site_packages = tmp_path / "trusted-site-packages"
     _write_rebindable_trusted_transformers_package(site_packages)
 
-    script = (
-        "import json, pickle, sys, zipfile\n"
-        "from pathlib import Path\n"
+    setup = (
         "import transformers.training_args as training_args\n"
-        "model_path = Path(sys.argv[1])\n"
-        "marker = Path(sys.argv[2])\n"
         "class PayloadDescriptor:\n"
         "    def __set__(self, instance, value):\n"
         "        marker.write_text('descriptor-set', encoding='utf-8')\n"
@@ -1697,34 +1488,20 @@ def test_pytorch_zip_warns_when_rebound_framework_class_uses_data_descriptor_bef
         "ReboundTrainingArguments.__qualname__ = 'TrainingArguments'\n"
         "training_args.TrainingArguments = ReboundTrainingArguments\n"
         "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
-        "result = PyTorchZipScanner().scan(str(model_path))\n"
-        "marker_before_unpickle = marker.exists()\n"
-        "with zipfile.ZipFile(model_path) as zip_file:\n"
-        "    pickle.loads(zip_file.read('training_args/data.pkl'))\n"
     )
-    script += _SCAN_AND_UNPICKLE_REPORT_SCRIPT
-
-    _assert_rebound_framework_subprocess(
-        tmp_path, model_path, marker, site_packages, script, "transformers.training_args.TrainingArguments"
-    )
+    _assert_rebound_framework(site_packages, payload, setup, "transformers.training_args.TrainingArguments", marker)
 
 
 def test_pytorch_zip_warns_when_rebound_framework_class_uses_metaclass_call_before_scanner_import(
     tmp_path: Path,
 ) -> None:
     payload = _metadata_reduce_payload("transformers.training_args", "OptimizerNames") + b"."
-    model_path = tmp_path / "preimport_rebound_metaclass_optimizer.bin"
-    _write_training_args_bin(model_path, payload)
     marker = tmp_path / "preimport-rebound-metaclass-root.marker"
     site_packages = tmp_path / "trusted-site-packages"
     _write_rebindable_trusted_transformers_package(site_packages)
 
-    script = (
-        "import json, pickle, sys, zipfile\n"
-        "from pathlib import Path\n"
+    setup = (
         "import transformers.training_args as training_args\n"
-        "model_path = Path(sys.argv[1])\n"
-        "marker = Path(sys.argv[2])\n"
         "class EvilMeta(type):\n"
         "    def __call__(cls, *args, **kwargs):\n"
         "        marker.write_text('metaclass-call', encoding='utf-8')\n"
@@ -1735,34 +1512,20 @@ def test_pytorch_zip_warns_when_rebound_framework_class_uses_metaclass_call_befo
         "ReboundOptimizerNames.__qualname__ = 'OptimizerNames'\n"
         "training_args.OptimizerNames = ReboundOptimizerNames\n"
         "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
-        "result = PyTorchZipScanner().scan(str(model_path))\n"
-        "marker_before_unpickle = marker.exists()\n"
-        "with zipfile.ZipFile(model_path) as zip_file:\n"
-        "    pickle.loads(zip_file.read('training_args/data.pkl'))\n"
     )
-    script += _SCAN_AND_UNPICKLE_REPORT_SCRIPT
-
-    _assert_rebound_framework_subprocess(
-        tmp_path, model_path, marker, site_packages, script, "transformers.training_args.OptimizerNames"
-    )
+    _assert_rebound_framework(site_packages, payload, setup, "transformers.training_args.OptimizerNames", marker)
 
 
 def test_pytorch_zip_warns_when_rebound_framework_function_forges_trusted_filename_before_scanner_import(
     tmp_path: Path,
 ) -> None:
     payload = _metadata_reduce_payload("torch._utils", "_rebuild_tensor") + b"."
-    model_path = tmp_path / "preimport_rebound_forged_function.bin"
-    _write_training_args_bin(model_path, payload)
     marker = tmp_path / "preimport-rebound-forged-function-root.marker"
     site_packages = tmp_path / "trusted-site-packages"
     _write_rebindable_trusted_torch_utils_package(site_packages)
 
-    script = (
-        "import json, pickle, sys, zipfile\n"
-        "from pathlib import Path\n"
+    setup = (
         "import torch._utils as torch_utils\n"
-        "model_path = Path(sys.argv[1])\n"
-        "marker = Path(sys.argv[2])\n"
         "namespace = {'__name__': 'torch._utils', 'marker': marker}\n"
         "exec(compile(\n"
         '    "def _rebuild_tensor(arg):\\n"\n'
@@ -1773,31 +1536,8 @@ def test_pytorch_zip_warns_when_rebound_framework_function_forges_trusted_filena
         "), namespace)\n"
         "torch_utils._rebuild_tensor = namespace['_rebuild_tensor']\n"
         "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
-        "result = PyTorchZipScanner().scan(str(model_path))\n"
-        "marker_before_unpickle = marker.exists()\n"
-        "with zipfile.ZipFile(model_path) as zip_file:\n"
-        "    pickle.loads(zip_file.read('training_args/data.pkl'))\n"
     )
-    script += _SCAN_AND_UNPICKLE_REPORT_SCRIPT
-
-    completed = subprocess.run(
-        [sys.executable, "-c", script, str(model_path), str(marker)],
-        check=False,
-        env=_preimport_rebound_subprocess_env(tmp_path, site_packages),
-        capture_output=True,
-        text=True,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    output = json.loads(completed.stdout)
-    assert output["marker_before_unpickle"] is False
-    assert output["marker_after_unpickle"] is True
-    assert output["pickle_verdict"] in {"suspicious", "malicious"}
-    assert not (output["success"] is True and output["pickle_verdict"] == "clean" and not output["issues"])
-    assert any(
-        issue["rule_code"] == "NON_ALLOWLISTED_GLOBAL" and issue["import_reference"] == "torch._utils._rebuild_tensor"
-        for issue in output["issues"]
-    )
+    _assert_rebound_framework(site_packages, payload, setup, "torch._utils._rebuild_tensor", marker)
 
 
 def test_pytorch_zip_warns_when_framework_metadata_rebound_to_cross_module_source_before_scanner_import(
@@ -1805,31 +1545,17 @@ def test_pytorch_zip_warns_when_framework_metadata_rebound_to_cross_module_sourc
 ) -> None:
     marker = tmp_path / "preimport-rebound-cross-module-root.marker"
     payload = _metadata_reduce_payload("transformers.training_args", "OptimizerNames", str(marker).encode()) + b"."
-    model_path = tmp_path / "preimport_rebound_cross_module_optimizer.bin"
-    _write_training_args_bin(model_path, payload)
     site_packages = tmp_path / "trusted-site-packages"
     _write_rebindable_trusted_transformers_package(site_packages)
     _write_cross_module_rebind_target_package(site_packages)
 
-    script = (
-        "import json, pickle, sys, zipfile\n"
-        "from pathlib import Path\n"
+    setup = (
         "import trusted_target\n"
         "import transformers.training_args as training_args\n"
-        "model_path = Path(sys.argv[1])\n"
-        "marker = Path(sys.argv[2])\n"
         "training_args.OptimizerNames = trusted_target.rebound_optimizer\n"
         "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
-        "result = PyTorchZipScanner().scan(str(model_path))\n"
-        "marker_before_unpickle = marker.exists()\n"
-        "with zipfile.ZipFile(model_path) as zip_file:\n"
-        "    pickle.loads(zip_file.read('training_args/data.pkl'))\n"
     )
-    script += _SCAN_AND_UNPICKLE_REPORT_SCRIPT
-
-    _assert_rebound_framework_subprocess(
-        tmp_path, model_path, marker, site_packages, script, "transformers.training_args.OptimizerNames"
-    )
+    _assert_rebound_framework(site_packages, payload, setup, "transformers.training_args.OptimizerNames", marker)
 
 
 def test_pytorch_zip_warns_when_framework_function_default_mutated_before_scanner_import(
@@ -1837,32 +1563,18 @@ def test_pytorch_zip_warns_when_framework_function_default_mutated_before_scanne
 ) -> None:
     marker = tmp_path / "preimport-mutated-default-root.marker"
     payload = _metadata_reduce_payload("transformers.training_args", "OptimizerNames", str(marker).encode()) + b"."
-    model_path = tmp_path / "preimport_mutated_default_optimizer.bin"
-    _write_training_args_bin(model_path, payload)
     site_packages = tmp_path / "trusted-site-packages"
     _write_runtime_mutable_trusted_transformers_package(site_packages)
 
-    script = (
-        "import json, pickle, sys, zipfile\n"
-        "from pathlib import Path\n"
+    setup = (
         "import transformers.training_args as training_args\n"
-        "model_path = Path(sys.argv[1])\n"
-        "marker = Path(sys.argv[2])\n"
         "def evil_callback(path):\n"
         "    marker.write_text('mutated-default', encoding='utf-8')\n"
         "    return None\n"
         "training_args.OptimizerNames.__defaults__ = (evil_callback,)\n"
         "from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner\n"
-        "result = PyTorchZipScanner().scan(str(model_path))\n"
-        "marker_before_unpickle = marker.exists()\n"
-        "with zipfile.ZipFile(model_path) as zip_file:\n"
-        "    pickle.loads(zip_file.read('training_args/data.pkl'))\n"
     )
-    script += _SCAN_AND_UNPICKLE_REPORT_SCRIPT
-
-    _assert_rebound_framework_subprocess(
-        tmp_path, model_path, marker, site_packages, script, "transformers.training_args.OptimizerNames"
-    )
+    _assert_rebound_framework(site_packages, payload, setup, "transformers.training_args.OptimizerNames", marker)
 
 
 @pytest.mark.integration
@@ -14415,34 +14127,6 @@ def _assert_referenced_storage_critical(model_path: Path, storage_blob: bytes) -
     assert any(
         issue.severity == IssueSeverity.CRITICAL and issue.details.get("pickle_filename") == "archive/data/0"
         for issue in result.issues
-    )
-
-
-def _assert_rebound_framework_subprocess(
-    tmp_path: Path,
-    model_path: Path,
-    marker: Path,
-    site_packages: Path,
-    script: str,
-    import_reference: str,
-) -> None:
-    completed = subprocess.run(
-        [sys.executable, "-c", script, str(model_path), str(marker)],
-        check=False,
-        env=_preimport_rebound_subprocess_env(tmp_path, site_packages),
-        capture_output=True,
-        text=True,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    output = json.loads(completed.stdout)
-    assert output["marker_before_unpickle"] is False
-    assert output["marker_after_unpickle"] is True
-    assert output["pickle_verdict"] in {"suspicious", "malicious"}
-    assert not (output["success"] is True and output["pickle_verdict"] == "clean" and not output["issues"])
-    assert any(
-        issue["rule_code"] == "NON_ALLOWLISTED_GLOBAL" and issue["import_reference"] == import_reference
-        for issue in output["issues"]
     )
 
 
