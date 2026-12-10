@@ -28,7 +28,7 @@ RUN apt-get update \
         . \
     && pip install --no-cache-dir --prefix=/install --no-index /wheels/*.whl
 
-FROM ${PYTHON_IMAGE} AS runtime
+FROM ${PYTHON_IMAGE} AS prepare
 
 WORKDIR /app
 
@@ -56,6 +56,14 @@ RUN adduser \
     --uid "${UID}" \
     appuser
 
+COPY docker-runtime.sh /tmp/
+RUN sh /tmp/docker-runtime.sh lightweight
+
+FROM scratch AS runtime
+WORKDIR /app
+COPY --from=prepare /rootfs/ /
+COPY --from=prepare /usr/local/ /usr/local/
+ENV PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8
 USER appuser
 
 ENTRYPOINT ["modelaudit"]

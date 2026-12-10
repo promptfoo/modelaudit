@@ -86,6 +86,7 @@ jobs:
             docker:
               - 'Dockerfile*'
               - 'docker-install-rust.sh'
+              - 'docker-runtime.sh'
               - '.dockerignore'
             workflows:
               - '.github/workflows/**'

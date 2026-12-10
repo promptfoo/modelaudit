@@ -81,13 +81,14 @@ def test_dockerfiles_pin_python_base_images_by_digest(path: str, version: str) -
     assert _SHA256_RE.fullmatch(digest)
     lines = _dockerfile_lines(path)
     assert lines.count("FROM ${PYTHON_IMAGE} AS builder") == 1
-    assert lines.count("FROM ${PYTHON_IMAGE} AS runtime") == 1
+    assert lines.count("FROM ${PYTHON_IMAGE} AS prepare") == 1
+    assert [line for line in lines if line.startswith("FROM ")][-1] == "FROM scratch AS runtime"
 
 
 @pytest.mark.parametrize("dockerfile", ("Dockerfile", "Dockerfile.full", "Dockerfile.tensorflow"))
 def test_docker_runtime_images_upgrade_vulnerable_debian_packages(dockerfile: str) -> None:
     content = (_REPO_ROOT / dockerfile).read_text(encoding="utf-8")
-    runtime_stage = content.split("FROM ${PYTHON_IMAGE} AS runtime", maxsplit=1)[1]
+    runtime_stage = content.split("FROM ${PYTHON_IMAGE} AS prepare", maxsplit=1)[1].split("FROM scratch")[0]
     normalized_stage = re.sub(r"\\\s*\n\s*", " ", runtime_stage)
     upgrade_commands = re.findall(r"apt-get install[^&\n]*--only-upgrade\s+([^&\n]+)", normalized_stage)
     upgraded_packages = {package for command in upgrade_commands for package in command.split()}
@@ -121,12 +122,17 @@ def test_runtime_checks_dependencies_before_removing_installers(dockerfile: str)
     assert "COPY . ." not in content
     if dockerfile != "Dockerfile.tensorflow":
         assert "--no-index /wheels/*.whl" in content
-    runtime = content.split("FROM ${PYTHON_IMAGE} AS runtime", maxsplit=1)[1]
-    check = runtime.index("python -m pip check")
-    assert runtime.index("COPY --from=builder /install") < check
-    assert runtime.rfind("pip install") < check
-    assert check < runtime.index("python -m pip uninstall --yes pip") < runtime.index("USER appuser")
-    assert "rm -rf /usr/local/lib/python*/ensurepip" in runtime
+    prepare, runtime = content.split("FROM scratch AS runtime")
+    check = prepare.index("python -m pip check")
+    assert prepare.index("COPY --from=builder /install") < check
+    assert prepare.rfind("pip install") < check
+    assert check < prepare.index("python -m pip uninstall --yes pip") < prepare.index("RUN sh /tmp/docker-runtime.sh")
+    assert "rm -rf /usr/local/lib/python*/ensurepip" in prepare
+    assert "USER appuser" in runtime
+    assert [line for line in runtime.splitlines() if line.startswith("COPY ")] == [
+        "COPY --from=prepare /rootfs/ /",
+        "COPY --from=prepare /usr/local/ /usr/local/",
+    ]
 
 
 def test_compose_protects_model_inputs_and_limits_privileges() -> None:
@@ -336,7 +342,7 @@ def test_dockerfiles_copy_installed_runtime_without_buildkit(dockerfile: str) ->
     content = (_REPO_ROOT / dockerfile).read_text(encoding="utf-8")
     wheel_build = content.index("pip wheel")
     staged_install = content.index("pip install --no-cache-dir --prefix=/install")
-    runtime_stage = content.index("FROM ${PYTHON_IMAGE} AS runtime")
+    runtime_stage = content.index("FROM ${PYTHON_IMAGE} AS prepare")
     installed_copy = content.index("COPY --from=builder /install /usr/local")
 
     assert wheel_build < staged_install < runtime_stage < installed_copy

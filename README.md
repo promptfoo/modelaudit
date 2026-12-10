@@ -180,7 +180,11 @@ docker run --rm --cap-drop=ALL --security-opt=no-new-privileges \
   -v "$PWD/model.pkl:/models/model.pkl:ro" ghcr.io/promptfoo/modelaudit:latest /models/model.pkl
 ```
 
-All Docker images run as a non-root user (UID 10001 by default) and omit pip and ensurepip.
+All Docker images run as a non-root user (UID 10001 by default). The minimal runtimes
+include Python, SQLite, CA certificates and Debian package records. They omit package
+managers, pip, ensurepip, login and mount tools, Perl and `/bin/sh`. Only the full image
+includes Bash for its entrypoint. For diagnostics, use `--entrypoint python`.
+Rebuild the images to update system packages or certificates.
 Make sure the mounted model is readable by that user. Docker Compose mounts `./models`
 read-only and provides writable temporary storage at `/tmp`.
 
