@@ -87,6 +87,7 @@ jobs:
               - 'Dockerfile*'
               - 'docker-install-rust.sh'
               - '.dockerignore'
+              - 'docker-compose.yml'
             workflows:
               - '.github/workflows/**'
               - '.github/scripts/fetch-verified-release.sh'

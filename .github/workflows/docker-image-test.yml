@@ -5,6 +5,7 @@ on:
     paths:
       - "Dockerfile*"
       - "docker-install-rust.sh"
+      - "docker-entrypoint.sh"
       - ".dockerignore"
       - "modelaudit/**"
       - "packages/modelaudit-picklescan/**"
@@ -13,6 +14,7 @@ on:
       - "requirements-tensorflow.txt"
       - "uv.lock"
       - ".github/workflows/docker-image-test.yml"
+      - "LICENSE"
       - ".github/scripts/fetch-verified-release.sh"
   push:
     branches:
@@ -40,6 +42,7 @@ jobs:
           filters: |
             docker:
               - 'Dockerfile*'
+              - 'docker-entrypoint.sh'
               - 'docker-install-rust.sh'
               - '.dockerignore'
               - 'modelaudit/**'
@@ -47,12 +50,15 @@ jobs:
               - 'pyproject.toml'
               - 'uv.lock'
               - '.github/workflows/docker-image-test.yml'
+              - 'LICENSE'
               - '.github/scripts/fetch-verified-release.sh'
             full-image:
               - 'Dockerfile.full'
               - 'docker-install-rust.sh'
+              - 'docker-entrypoint.sh'
               - 'packages/modelaudit-picklescan/!(changes/**)'
               - '.github/workflows/docker-image-test.yml'
+              - 'LICENSE'
               - '.github/scripts/fetch-verified-release.sh'
             tensorflow-image:
               - 'Dockerfile.tensorflow'
@@ -62,6 +68,7 @@ jobs:
               - 'packages/modelaudit-picklescan/!(changes/**)'
               - 'pyproject.toml'
               - '.github/workflows/docker-image-test.yml'
+              - 'LICENSE'
               - '.github/scripts/fetch-verified-release.sh'
 
   build-test-lightweight:
@@ -185,9 +192,12 @@ jobs:
           # Test that the package is properly installed
           docker run --rm modelaudit:full --version
 
-      - name: Test full container runs as non-root
+      - name: Test full entrypoint forwards Python arguments as non-root
         run: |
-          docker run --rm modelaudit:full python -c "import os; uid = os.getuid(); print(f'Container UID: {uid}'); assert uid == 10001"
+          # The entrypoint used to replace commands mentioning test_numpy.pkl with a file write.
+          result=$(docker run --rm --read-only modelaudit:full \
+            python -c 'import os, sys; print(os.getuid(), sys.argv[1])' test_numpy.pkl)
+          test "$result" = "10001 test_numpy.pkl"
 
       - *cache-trivy
       - *install-trivy

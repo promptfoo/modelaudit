@@ -119,6 +119,7 @@ def test_docker_runtime_images_upgrade_vulnerable_debian_packages(dockerfile: st
 def test_runtime_checks_dependencies_before_removing_installers(dockerfile: str) -> None:
     content = (_REPO_ROOT / dockerfile).read_text(encoding="utf-8")
     assert "COPY . ." not in content
+    assert content.index("COPY pyproject.toml README.md LICENSE ./") < content.index("pip wheel")
     if dockerfile != "Dockerfile.tensorflow":
         assert "--no-index /wheels/*.whl" in content
     runtime = content.split("FROM ${PYTHON_IMAGE} AS runtime", maxsplit=1)[1]
@@ -138,18 +139,6 @@ def test_compose_protects_model_inputs_and_limits_privileges() -> None:
         assert "/tmp" in service["tmpfs"]
         assert service["cap_drop"] == ["ALL"]
         assert "no-new-privileges:true" in service["security_opt"]
-
-
-@pytest.mark.skipif(shutil.which("bash") is None, reason="Docker entrypoint requires bash")
-def test_full_entrypoint_passes_python_commands_through(tmp_path: Path) -> None:
-    result = subprocess.run(
-        ["bash", str(_REPO_ROOT / "docker-entrypoint.sh"), "python", "-c", "print('test_numpy.pkl')"],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert result.stdout.strip() == "test_numpy.pkl"
 
 
 def test_release_please_calls_docker_publisher_for_root_releases() -> None:
@@ -404,6 +393,8 @@ def test_docker_image_filters_ignore_standalone_release_fragments() -> None:
     for image in ("docker", "full-image", "tensorflow-image"):
         sibling = [path for path in filters[image] if path.startswith("packages/modelaudit-picklescan/")]
         assert sibling == ["packages/modelaudit-picklescan/!(changes/**)"]
+        assert "LICENSE" in filters[image]
+    assert "LICENSE" in _workflow_triggers(_load_workflow("docker-image-test.yml"))["pull_request"]["paths"]
 
 
 def test_tensorflow_image_changes_are_built_and_probed() -> None:
