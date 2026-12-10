@@ -5513,86 +5513,41 @@ def test_scan_huggingface_streaming_dry_run_metadata_failure_fails_closed() -> N
     assert_no_acquisition()
 
 
-@patch(
-    "modelaudit.utils.sources.huggingface._list_repo_files_with_timeout",
-    return_value=(["notes.txt"], _HF_TEST_REVISION, None),
+@pytest.mark.parametrize(
+    ("options", "files"),
+    [
+        ([], ["sidecar.notmodel"]),
+        (["--stream", "--scanners", "safetensors"], ["notes.txt"]),
+        (["--max-size", "1KB"], ["model.safetensors", "renamed"]),
+        (["--stream", "--scanners", "safetensors", "--max-size", "1KB"], ["model.safetensors", "renamed"]),
+    ],
+    ids=["standard-unselected", "stream-unselected", "standard-renamed", "stream-renamed"],
 )
-@patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-def test_scan_huggingface_streaming_dry_run_refuses_without_selected_scannable_files(
-    mock_detect_content: MagicMock,
-    _mock_list_repo_files: MagicMock,
-) -> None:
-    """Repository dry-run previews must fail when streaming planning selects no scannable files."""
+def test_scan_huggingface_dry_run_refuses_unprobed_candidates(options: list[str], files: list[str]) -> None:
+    from modelaudit.utils.sources import huggingface as hf
+
     with (
-        patch("modelaudit.utils.sources.huggingface.get_model_info") as mock_get_model_info,
+        patch.object(hf, "_list_repo_files_with_timeout", return_value=(files, _HF_TEST_REVISION, None)) as listing,
+        patch.object(hf, "plan_huggingface_streaming_download", wraps=hf.plan_huggingface_streaming_download) as stream,
+        patch.object(hf, "_detect_huggingface_content_route_format") as probe,
+        patch.object(hf, "_get_huggingface_path_sizes") as sizes,
+        patch.object(hf, "get_model_info") as preview,
         _mock_huggingface_acquisition() as assert_no_acquisition,
     ):
         result = CliRunner().invoke(
-            cli,
-            [
-                "scan",
-                "--dry-run",
-                "--stream",
-                "--format",
-                "json",
-                "--scanners",
-                "safetensors",
-                "hf://test/model",
-            ],
-            catch_exceptions=False,
+            cli, ["scan", "--dry-run", "--format", "json", *options, "hf://test/model"], catch_exceptions=False
         )
 
     assert result.exit_code == 2
     assert "metadata-only dry-run selection incomplete" in result.output
     assert "cannot prove selection without content probes" in result.output
-    assert "notes.txt" in result.output
-    parsed = json.loads(result.stdout)
-    assert_huggingface_acquisition_error_payload(parsed, "hf://test/model", blocked=False)
-    mock_detect_content.assert_not_called()
-    mock_get_model_info.assert_not_called()
-    assert_no_acquisition()
-
-
-def test_scan_huggingface_streaming_dry_run_refuses_unprobed_renamed_candidate_before_max_size() -> None:
-    """Scanner-selected capped dry-runs must not pass with unprobed renamed candidates."""
-    repo_files = ["model.safetensors", "renamed"]
-    with (
-        patch(
-            "modelaudit.utils.sources.huggingface._list_repo_files_with_timeout",
-            return_value=(repo_files, _HF_TEST_REVISION, None),
-        ) as mock_list_repo_files,
-        patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format") as mock_detect_content,
-        patch("modelaudit.utils.sources.huggingface._get_huggingface_path_sizes") as mock_path_sizes,
-        patch("modelaudit.utils.sources.huggingface.get_model_info") as mock_get_model_info,
-        _mock_huggingface_acquisition() as assert_no_acquisition,
-    ):
-        result = CliRunner().invoke(
-            cli,
-            [
-                "scan",
-                "--dry-run",
-                "--stream",
-                "--format",
-                "json",
-                "--max-size",
-                "1KB",
-                "--scanners",
-                "safetensors",
-                "hf://test/model",
-            ],
-            catch_exceptions=False,
-        )
-
-    assert result.exit_code == 2
-    assert "metadata-only dry-run selection incomplete" in result.output
-    assert "cannot prove selection without content probes" in result.output
-    assert "renamed" in result.output
-    parsed = json.loads(result.stdout)
-    assert_huggingface_acquisition_error_payload(parsed, "hf://test/model", blocked=False)
-    mock_list_repo_files.assert_called_once()
-    mock_detect_content.assert_not_called()
-    mock_path_sizes.assert_not_called()
-    mock_get_model_info.assert_not_called()
+    assert files[-1] in result.output
+    assert_huggingface_acquisition_error_payload(json.loads(result.stdout), "hf://test/model", blocked=False)
+    assert stream.called == ("--stream" in options)
+    listing.assert_called_once()
+    probe.assert_not_called()
+    sizes.assert_not_called()
+    preview.assert_not_called()
     assert_no_acquisition()
 
 
@@ -5774,43 +5729,6 @@ def test_scan_huggingface_streaming_dry_run_metadata_selection_ignores_unselecte
 
 @patch(
     "modelaudit.utils.sources.huggingface._list_repo_files_with_timeout",
-    return_value=(["sidecar.notmodel"], _HF_TEST_REVISION, None),
-)
-@patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-def test_scan_huggingface_standard_dry_run_refuses_without_selected_scannable_files(
-    mock_detect_content: MagicMock,
-    _mock_list_repo_files: MagicMock,
-) -> None:
-    """Standard repository dry-run previews must also fail when no selected file would download."""
-    with (
-        patch("modelaudit.utils.sources.huggingface.get_model_info") as mock_get_model_info,
-        _mock_huggingface_acquisition() as assert_no_acquisition,
-    ):
-        result = CliRunner().invoke(
-            cli,
-            [
-                "scan",
-                "--dry-run",
-                "--format",
-                "json",
-                "hf://test/model",
-            ],
-            catch_exceptions=False,
-        )
-
-    assert result.exit_code == 2
-    assert "metadata-only dry-run selection incomplete" in result.output
-    assert "cannot prove selection without content probes" in result.output
-    assert "sidecar.notmodel" in result.output
-    parsed = json.loads(result.stdout)
-    assert_huggingface_acquisition_error_payload(parsed, "hf://test/model", blocked=False)
-    mock_detect_content.assert_not_called()
-    mock_get_model_info.assert_not_called()
-    assert_no_acquisition()
-
-
-@patch(
-    "modelaudit.utils.sources.huggingface._list_repo_files_with_timeout",
     return_value=(
         ["model.safetensors", *[f"metadata/{index}/.gitattributes" for index in range(129)]],
         _HF_TEST_REVISION,
@@ -5856,48 +5774,6 @@ def test_scan_huggingface_standard_dry_run_uses_standard_selection_not_streaming
     assert preview["artifact_downloads"] == 0
     assert preview["scanner_execution"] is False
     mock_detect_content.assert_not_called()
-    mock_streaming_plan.assert_not_called()
-    assert_no_acquisition()
-
-
-def test_scan_huggingface_standard_dry_run_refuses_unprobed_renamed_candidate_before_max_size() -> None:
-    """Capped standard dry-runs must not pass with unprobed renamed candidates."""
-    repo_files = ["model.safetensors", "renamed"]
-    with (
-        patch(
-            "modelaudit.utils.sources.huggingface._list_repo_files_with_timeout",
-            return_value=(repo_files, _HF_TEST_REVISION, None),
-        ) as mock_list_repo_files,
-        patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format") as mock_detect_content,
-        patch("modelaudit.utils.sources.huggingface._get_huggingface_path_sizes") as mock_path_sizes,
-        patch("modelaudit.utils.sources.huggingface.get_model_info") as mock_get_model_info,
-        patch("modelaudit.utils.sources.huggingface.plan_huggingface_streaming_download") as mock_streaming_plan,
-        _mock_huggingface_acquisition() as assert_no_acquisition,
-    ):
-        result = CliRunner().invoke(
-            cli,
-            [
-                "scan",
-                "--dry-run",
-                "--format",
-                "json",
-                "--max-size",
-                "1KB",
-                "hf://test/model",
-            ],
-            catch_exceptions=False,
-        )
-
-    assert result.exit_code == 2
-    assert "metadata-only dry-run selection incomplete" in result.output
-    assert "cannot prove selection without content probes" in result.output
-    assert "renamed" in result.output
-    parsed = json.loads(result.stdout)
-    assert_huggingface_acquisition_error_payload(parsed, "hf://test/model", blocked=False)
-    mock_list_repo_files.assert_called_once()
-    mock_detect_content.assert_not_called()
-    mock_path_sizes.assert_not_called()
-    mock_get_model_info.assert_not_called()
     mock_streaming_plan.assert_not_called()
     assert_no_acquisition()
 
@@ -7635,30 +7511,26 @@ def test_scan_cloud_url_strict_disables_selective_prefiltering(
     assert mock_scan.call_args.kwargs["skip_file_types"] is False
 
 
-@patch("modelaudit.cli.is_jfrog_url")
+@pytest.mark.parametrize(("token", "timeout"), [(None, None), ("test-token", 600)], ids=["defaults", "authenticated"])
 @patch("modelaudit.cli.scan_jfrog_artifact")
 def test_scan_jfrog_url_success(
-    mock_scan_jfrog: MagicMock,
-    mock_is_jfrog: MagicMock,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    mock_scan_jfrog: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, token: str | None, timeout: int | None
 ) -> None:
-    """Test scanning a JFrog URL."""
     monkeypatch.setenv("HOME", str(tmp_path))
-    mock_is_jfrog.return_value = True
-    mock_scan_jfrog.return_value = create_mock_scan_result(
-        bytes_scanned=512, issues=[], files_scanned=1, assets=[], has_errors=False, scanners=["test_scanner"]
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "https://company.jfrog.io/artifactory/repo/model.bin"])
+    mock_scan_jfrog.return_value = create_mock_scan_result()
+    source = "https://company.jfrog.io/artifactory/repo/model.bin"
+    options = ["--timeout", str(timeout)] if timeout is not None else []
+    monkeypatch.delenv("JFROG_API_TOKEN", raising=False)
+    monkeypatch.delenv("JFROG_ACCESS_TOKEN", raising=False)
+    env = {"JFROG_API_TOKEN": token} if token is not None else {}
+    result = CliRunner().invoke(cli, ["scan", source, *options], env=env)
 
     assert result.exit_code == 0
     mock_scan_jfrog.assert_called_once_with(
-        "https://company.jfrog.io/artifactory/repo/model.bin",
-        api_token=None,
+        source,
+        api_token=token,
         access_token=None,
-        timeout=3600,
+        timeout=3600 if timeout is None else timeout,
         blacklist_patterns=None,
         max_file_size=0,
         max_total_size=0,
@@ -7817,126 +7689,31 @@ def test_scan_rejected_jfrog_url_preserves_sensitive_url(scheme: str) -> None:
     assert "?token=" in result.output
 
 
-@patch("modelaudit.cli.is_jfrog_url")
-@patch("modelaudit.cli.scan_jfrog_artifact")
-def test_scan_jfrog_url_with_auth(
-    mock_scan_jfrog: MagicMock,
-    mock_is_jfrog: MagicMock,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("source", "adapter"),
+    [
+        ("https://company.jfrog.io/artifactory/repo/model.bin", "modelaudit.cli.scan_jfrog_artifact"),
+        ("models:/TestModel/1", "modelaudit.integrations.mlflow.scan_mlflow_model"),
+    ],
+    ids=["jfrog", "mlflow"],
+)
+@pytest.mark.parametrize("enabled", [True, False], ids=["cache-dir", "no-cache-overrides-dir"])
+def test_scan_registry_cache_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, adapter: str, enabled: bool
 ) -> None:
-    """Test scanning a JFrog URL with authentication."""
-    monkeypatch.setenv("HOME", str(tmp_path))
-    mock_is_jfrog.return_value = True
-    mock_scan_jfrog.return_value = create_mock_scan_result(
-        bytes_scanned=512, issues=[], files_scanned=1, assets=[], has_errors=False, scanners=["test_scanner"]
-    )
-
-    runner = CliRunner()
-    # Use environment variable instead of CLI flag
-    result = runner.invoke(
-        cli,
-        [
-            "scan",
-            "https://company.jfrog.io/artifactory/repo/model.bin",
-            "--timeout",
-            "600",
-        ],
-        env={"JFROG_API_TOKEN": "test-token"},
-    )
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    cache_dir = str(tmp_path / "registry-cache")
+    options = [] if enabled else ["--no-cache"]
+    with patch(adapter, return_value=create_mock_scan_result()) as scan:
+        result = CliRunner().invoke(cli, ["scan", "--cache-dir", cache_dir, *options, source])
 
     assert result.exit_code == 0
-    mock_scan_jfrog.assert_called_once_with(
-        "https://company.jfrog.io/artifactory/repo/model.bin",
-        api_token="test-token",
-        access_token=None,
-        timeout=600,
-        blacklist_patterns=None,
-        max_file_size=0,
-        max_total_size=0,
-        strict_license=False,
-        skip_file_types=True,
-        cache_enabled=True,
-        cache_dir=default_remote_cache_dir(),
-        selective_download=True,
-        use_hf_whitelist=True,
-    )
-
-
-@patch("modelaudit.cli.is_jfrog_url")
-@patch("modelaudit.cli.scan_jfrog_artifact")
-def test_scan_jfrog_url_with_cache_dir(mock_scan_jfrog: MagicMock, mock_is_jfrog: MagicMock, tmp_path: Path) -> None:
-    """Test scanning a JFrog URL with an explicit cache directory."""
-    mock_is_jfrog.return_value = True
-    mock_scan_jfrog.return_value = create_mock_scan_result(
-        bytes_scanned=512, issues=[], files_scanned=1, assets=[], has_errors=False, scanners=["test_scanner"]
-    )
-
-    cache_dir = tmp_path / "jfrog-cache"
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        ["scan", "--cache-dir", str(cache_dir), "https://company.jfrog.io/artifactory/repo/model.bin"],
-    )
-
-    assert result.exit_code == 0
-    mock_scan_jfrog.assert_called_once_with(
-        "https://company.jfrog.io/artifactory/repo/model.bin",
-        api_token=None,
-        access_token=None,
-        timeout=3600,
-        blacklist_patterns=None,
-        max_file_size=0,
-        max_total_size=0,
-        strict_license=False,
-        skip_file_types=True,
-        cache_enabled=True,
-        cache_dir=str(cache_dir),
-        selective_download=True,
-        use_hf_whitelist=True,
-    )
-
-
-@patch("modelaudit.cli.is_jfrog_url")
-@patch("modelaudit.cli.scan_jfrog_artifact")
-def test_scan_jfrog_url_no_cache_overrides_cache_dir(
-    mock_scan_jfrog: MagicMock, mock_is_jfrog: MagicMock, tmp_path: Path
-) -> None:
-    """Test that --no-cache disables JFrog caching even when --cache-dir is set."""
-    mock_is_jfrog.return_value = True
-    mock_scan_jfrog.return_value = create_mock_scan_result(
-        bytes_scanned=512, issues=[], files_scanned=1, assets=[], has_errors=False, scanners=["test_scanner"]
-    )
-
-    cache_dir = tmp_path / "jfrog-cache"
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        [
-            "scan",
-            "--cache-dir",
-            str(cache_dir),
-            "--no-cache",
-            "https://company.jfrog.io/artifactory/repo/model.bin",
-        ],
-    )
-
-    assert result.exit_code == 0
-    mock_scan_jfrog.assert_called_once_with(
-        "https://company.jfrog.io/artifactory/repo/model.bin",
-        api_token=None,
-        access_token=None,
-        timeout=3600,
-        blacklist_patterns=None,
-        max_file_size=0,
-        max_total_size=0,
-        strict_license=False,
-        skip_file_types=True,
-        cache_enabled=False,
-        cache_dir=None,
-        selective_download=True,
-        use_hf_whitelist=True,
-    )
+    scan.assert_called_once()
+    assert scan.call_args.args == (source,)
+    if source.startswith("models:"):
+        assert scan.call_args.kwargs["registry_uri"] is None
+    assert scan.call_args.kwargs["cache_enabled"] is enabled
+    assert scan.call_args.kwargs["cache_dir"] == (cache_dir if enabled else None)
 
 
 @patch("modelaudit.cli.is_jfrog_url")
@@ -8053,145 +7830,35 @@ def test_scan_mlflow_uri_with_options(
     )
 
 
+@pytest.mark.parametrize(
+    ("issue_type", "reason"),
+    [
+        ("mlflow_download_budget", "configured size budget"),
+        ("mlflow_artifact_trust", "MLflow artifact trust policy"),
+        ("mlflow_download_path", "MLflow staging safety checks"),
+    ],
+    ids=["budget", "trust", "staging"],
+)
 @patch("modelaudit.cli.record_download_completed")
 @patch("modelaudit.integrations.mlflow.scan_mlflow_model")
-def test_scan_mlflow_uri_budget_refusal_is_not_recorded_as_completed(
-    mock_scan_mlflow: MagicMock,
-    mock_record_download_completed: MagicMock,
+def test_scan_mlflow_uri_refusal_is_not_recorded_as_completed(
+    mock_scan_mlflow: MagicMock, mock_record_download_completed: MagicMock, issue_type: str, reason: str
 ) -> None:
-    """Budget refusals should not emit successful-download telemetry."""
     mock_scan_mlflow.return_value = create_mock_scan_result(
         bytes_scanned=0,
-        issues=[
-            {
-                "message": "Unable to determine MLflow artifact size before download",
-                "severity": "info",
-                "type": "mlflow_download_budget",
-            }
-        ],
+        issues=[{"message": "Refused download", "severity": "info", "type": issue_type}],
         files_scanned=0,
         has_errors=True,
         success=False,
         scanners=["mlflow"],
     )
 
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--format", "text", "models:/TestModel/1"])
+    result = CliRunner().invoke(cli, ["scan", "--format", "text", "models:/TestModel/1"])
 
     assert result.exit_code == 2
-    assert "Download refused by configured size budget" in result.output
-    mock_record_download_completed.assert_not_called()
-
-
-@patch("modelaudit.cli.record_download_completed")
-@patch("modelaudit.integrations.mlflow.scan_mlflow_model")
-def test_scan_mlflow_uri_trust_refusal_is_not_recorded_as_completed(
-    mock_scan_mlflow: MagicMock,
-    mock_record_download_completed: MagicMock,
-) -> None:
-    """MLflow artifact trust refusals should not emit successful-download telemetry."""
-    mock_scan_mlflow.return_value = create_mock_scan_result(
-        bytes_scanned=0,
-        issues=[
-            {
-                "message": "MLflow artifact repository is not in the configured allowlist",
-                "severity": "info",
-                "type": "mlflow_artifact_trust",
-            }
-        ],
-        files_scanned=0,
-        has_errors=True,
-        success=False,
-        scanners=["mlflow"],
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--format", "text", "models:/TestModel/1"])
-
-    assert result.exit_code == 2
-    assert "Download refused by MLflow artifact trust policy" in result.output
-    mock_record_download_completed.assert_not_called()
-
-
-@patch("modelaudit.cli.record_download_completed")
-@patch("modelaudit.integrations.mlflow.scan_mlflow_model")
-def test_scan_mlflow_uri_path_refusal_is_not_recorded_as_completed(
-    mock_scan_mlflow: MagicMock,
-    mock_record_download_completed: MagicMock,
-) -> None:
-    """Staging safety refusals must not emit successful-download output or telemetry."""
-    mock_scan_mlflow.return_value = create_mock_scan_result(
-        bytes_scanned=0,
-        issues=[
-            {
-                "message": "MLflow staging directory changed during artifact download",
-                "severity": "info",
-                "type": "mlflow_download_path",
-            }
-        ],
-        files_scanned=0,
-        has_errors=True,
-        success=False,
-        scanners=["mlflow"],
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--format", "text", "models:/TestModel/1"])
-
-    assert result.exit_code == 2
-    assert "Download refused by MLflow staging safety checks" in result.output
+    assert f"Download refused by {reason}" in result.output
     assert "Downloaded and scanned successfully" not in result.output
     mock_record_download_completed.assert_not_called()
-
-
-@patch("modelaudit.integrations.mlflow.scan_mlflow_model")
-def test_scan_mlflow_uri_with_cache_dir(mock_scan_mlflow: MagicMock, tmp_path: Path) -> None:
-    """Test scanning an MLflow URI with an explicit cache directory."""
-    mock_scan_mlflow.return_value = create_mock_scan_result(
-        bytes_scanned=1024, issues=[], files_scanned=1, assets=[], has_errors=False, scanners=["test_scanner"]
-    )
-
-    cache_dir = tmp_path / "mlflow-cache"
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--cache-dir", str(cache_dir), "models:/TestModel/1"])
-
-    assert result.exit_code == 0
-    mock_scan_mlflow.assert_called_once_with(
-        "models:/TestModel/1",
-        registry_uri=None,
-        timeout=3600,
-        blacklist_patterns=None,
-        max_file_size=0,
-        max_total_size=0,
-        cache_enabled=True,
-        cache_dir=str(cache_dir),
-        use_hf_whitelist=True,
-    )
-
-
-@patch("modelaudit.integrations.mlflow.scan_mlflow_model")
-def test_scan_mlflow_uri_no_cache_overrides_cache_dir(mock_scan_mlflow: MagicMock, tmp_path: Path) -> None:
-    """Test that --no-cache disables MLflow caching even when --cache-dir is set."""
-    mock_scan_mlflow.return_value = create_mock_scan_result(
-        bytes_scanned=1024, issues=[], files_scanned=1, assets=[], has_errors=False, scanners=["test_scanner"]
-    )
-
-    cache_dir = tmp_path / "mlflow-cache"
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--cache-dir", str(cache_dir), "--no-cache", "models:/TestModel/1"])
-
-    assert result.exit_code == 0
-    mock_scan_mlflow.assert_called_once_with(
-        "models:/TestModel/1",
-        registry_uri=None,
-        timeout=3600,
-        blacklist_patterns=None,
-        max_file_size=0,
-        max_total_size=0,
-        cache_enabled=False,
-        cache_dir=None,
-        use_hf_whitelist=True,
-    )
 
 
 @patch("modelaudit.integrations.mlflow.scan_mlflow_model")
