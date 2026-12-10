@@ -294,9 +294,8 @@ def _make_legacy_pytorch_container(
 
 @contextmanager
 def _isolated_runtime_import_path() -> Iterator[None]:
-    # Parallel workers can write to checkout directories while import context is verified.
-    roots = (Path(sys.prefix), Path(sys.base_prefix))
-    runtime_paths = [entry for entry in sys.path if any(Path(entry).is_relative_to(root) for root in roots)]
+    # Synthetic containers need no installed frameworks or mutable checkout import paths.
+    runtime_paths = [entry for entry in sys.path if Path(entry).is_relative_to(sys.base_prefix)]
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(sys, "path", runtime_paths)
         yield
@@ -3428,6 +3427,7 @@ def test_large_legacy_pytorch_container_defers_file_size_limit(tmp_path: Path) -
         result = PickleScanner(config={"max_file_read_size": 256}).scan(str(path))
 
     assert result.success is False
+    assert "legacy_pytorch_container" in result.metadata, result.to_dict(include_private_metadata=True)
     assert result.metadata["legacy_pytorch_container"] is True
     assert result.metadata["legacy_pytorch_storage_start"] == pickle_end
     assert result.metadata["legacy_pytorch_storage_payload_skipped"] is True
