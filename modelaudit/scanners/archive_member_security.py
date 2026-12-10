@@ -1225,33 +1225,19 @@ def _decode_operator_itemgetter_key(field: str) -> tuple[bool, _StaticItemKey]:
 
 
 def _resolve_static_container_update_names(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> list[tuple[_StaticItemKey, _AliasValue]] | None:
     literal_updates = _resolve_static_container_update_items(node)
     if literal_updates is not None:
         return [
             (
                 key,
-                _resolve_static_reference_names(
-                    value_node,
-                    alias_scopes,
-                    allow_module_locals_mapping=allow_module_locals_mapping,
-                    allow_local_namespace_mapping=allow_local_namespace_mapping,
-                ),
+                _resolve_static_reference_names(value_node, alias_scopes, locals_alias),
             )
             for key, value_node in literal_updates
         ]
 
-    aliases = _resolve_static_reference_names(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    aliases = _resolve_static_reference_names(node, alias_scopes, locals_alias)
     if aliases is None or _STATIC_DICT_COMPLETE_ALIAS not in aliases or _STATIC_DICT_UNCERTAIN_ALIAS in aliases:
         return None
     decoded_updates: dict[_StaticItemKey, set[str]] = {}
@@ -1352,31 +1338,17 @@ def _single_static_call_argument(
 
 
 def _resolve_getattr_call_names(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     # Resolve literal names and compile-time string concatenation. Runtime-built
     # names still fall outside this static member analysis by design.
     if isinstance(node, ast.Attribute) and node.attr == "__call__":
-        return _resolve_getattr_call_names(
-            node.value,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        return _resolve_getattr_call_names(node.value, alias_scopes, locals_alias)
 
     if not isinstance(node, ast.Call):
         return None
 
-    unbound_getattribute_names = _resolve_unbound_getattribute_call_names(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    unbound_getattribute_names = _resolve_unbound_getattribute_call_names(node, alias_scopes, locals_alias)
     if unbound_getattribute_names is not None:
         return unbound_getattribute_names
 
@@ -1386,19 +1358,9 @@ def _resolve_getattr_call_names(
     else:
         resolved_helper_names = None
         if not isinstance(node.func, ast.Call):
-            resolved_helper_names = _resolve_static_reference_names(
-                node.func,
-                alias_scopes,
-                allow_module_locals_mapping=allow_module_locals_mapping,
-                allow_local_namespace_mapping=allow_local_namespace_mapping,
-            )
+            resolved_helper_names = _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
         if resolved_helper_names is None:
-            resolved_helper_names = _resolve_getattr_call_names(
-                node.func,
-                alias_scopes,
-                allow_module_locals_mapping=allow_module_locals_mapping,
-                allow_local_namespace_mapping=allow_local_namespace_mapping,
-            )
+            resolved_helper_names = _resolve_getattr_call_names(node.func, alias_scopes, locals_alias)
     if resolved_helper_names is None:
         return None
 
@@ -1413,12 +1375,7 @@ def _resolve_getattr_call_names(
     if normalized_helper_names & {"object.__getattribute__", "builtins.object.__getattribute__"}:
         if expanded_args is None or len(expanded_args) != 2:
             return None
-        resolved_target_roots = _resolve_static_reference_names(
-            expanded_args[0],
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        resolved_target_roots = _resolve_static_reference_names(expanded_args[0], alias_scopes, locals_alias)
         attr_name = _resolve_static_string(expanded_args[1])
         if resolved_target_roots is None:
             return None
@@ -1497,12 +1454,7 @@ def _resolve_getattr_call_names(
     if _is_static_non_string(attr_name_node):
         return None
     attr_name = _resolve_static_string(attr_name_node)
-    resolved_target_roots = _resolve_static_reference_names(
-        target_root_node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    resolved_target_roots = _resolve_static_reference_names(target_root_node, alias_scopes, locals_alias)
     if resolved_target_roots is None:
         return None
     if has_hasattr_helper and not has_getattr_helper:
@@ -1524,11 +1476,7 @@ def _resolve_getattr_call_names(
 
 
 def _resolve_unbound_getattribute_call_names(
-    node: ast.Call,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.Call, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     if (
         not isinstance(node.func, ast.Attribute)
@@ -1540,38 +1488,18 @@ def _resolve_unbound_getattribute_call_names(
     if _is_static_non_string(node.args[1]):
         return None
     attr_name = _resolve_static_string(node.args[1])
-    target_roots = _resolve_static_reference_names(
-        node.args[0],
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    target_roots = _resolve_static_reference_names(node.args[0], alias_scopes, locals_alias)
     if target_roots is None:
         return None
 
     class_owner = node.func.value
     owner_roots: frozenset[str] | None = None
     if isinstance(class_owner, ast.Attribute) and class_owner.attr == "__class__":
-        owner_roots = _resolve_static_reference_names(
-            class_owner.value,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        owner_roots = _resolve_static_reference_names(class_owner.value, alias_scopes, locals_alias)
     elif isinstance(class_owner, ast.Call) and _canonical_type_call_argument(class_owner, alias_scopes) is not None:
-        owner_roots = _resolve_static_reference_names(
-            class_owner.args[0],
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        owner_roots = _resolve_static_reference_names(class_owner.args[0], alias_scopes, locals_alias)
     else:
-        resolved_class_names = _resolve_static_reference_names(
-            class_owner,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        resolved_class_names = _resolve_static_reference_names(class_owner, alias_scopes, locals_alias)
         if resolved_class_names and resolved_class_names & _CTYPES_LIBRARY_LOADER_CONSTRUCTORS:
             owner_roots = target_roots
     if owner_roots is None:
@@ -1622,44 +1550,20 @@ def _augment_noncanonical_module_member_names(
 
 
 def _resolve_namespace_mapping_roots(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     """Resolve statically selected namespace mappings relevant to risky lookups."""
-    implicit_builtins_roots = _resolve_globals_builtins_mapping_roots(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    implicit_builtins_roots = _resolve_globals_builtins_mapping_roots(node, alias_scopes, locals_alias)
     if implicit_builtins_roots is not None:
         return implicit_builtins_roots
 
-    mapping_aliases = _resolve_globals_mapping_alias(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    mapping_aliases = _resolve_globals_mapping_alias(node, alias_scopes, locals_alias)
     if mapping_aliases is not None:
         return mapping_aliases
 
     for operator_accessor_names in (
-        _resolve_operator_attrgetter_call_result_names(
-            node,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        ),
-        _resolve_operator_methodcaller_dynamic_access_names(
-            node,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        ),
+        _resolve_operator_attrgetter_call_result_names(node, alias_scopes, locals_alias),
+        _resolve_operator_methodcaller_dynamic_access_names(node, alias_scopes, locals_alias),
     ):
         namespace_roots = frozenset(
             name.removesuffix(".__dict__")
@@ -1670,23 +1574,13 @@ def _resolve_namespace_mapping_roots(
             return namespace_roots
 
     if isinstance(node, ast.Attribute) and node.attr == "__dict__":
-        resolved_module_names = _resolve_static_reference_names(
-            node.value,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        resolved_module_names = _resolve_static_reference_names(node.value, alias_scopes, locals_alias)
         tracked_module_roots = frozenset(
             name for name in resolved_module_names or frozenset() if name in _TRACKED_STATIC_MODULE_ROOTS
         )
         if tracked_module_roots:
             return tracked_module_roots
-        nested_roots = _resolve_namespace_mapping_roots(
-            node.value,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        nested_roots = _resolve_namespace_mapping_roots(node.value, alias_scopes, locals_alias)
         if nested_roots is not None:
             return nested_roots
 
@@ -1707,12 +1601,7 @@ def _resolve_namespace_mapping_roots(
             if namespace_roots:
                 return namespace_roots
 
-    getattr_names = _resolve_getattr_call_names(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    getattr_names = _resolve_getattr_call_names(node, alias_scopes, locals_alias)
     if getattr_names is not None:
         getattr_names = _normalize_implicit_builtins_names(getattr_names, alias_scopes)
         if getattr_names is None:
@@ -1723,12 +1612,7 @@ def _resolve_namespace_mapping_roots(
         if namespace_roots:
             return namespace_roots
 
-    lookup_names = _resolve_namespace_mapping_lookup_names(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    lookup_names = _resolve_namespace_mapping_lookup_names(node, alias_scopes, locals_alias)
     if lookup_names is not None:
         namespace_roots = frozenset(
             name.removesuffix(".__dict__") for name in lookup_names if name == "builtins" or name.endswith(".__dict__")
@@ -1739,12 +1623,7 @@ def _resolve_namespace_mapping_roots(
     if not isinstance(node, ast.Call):
         return None
 
-    resolved_helper_names = _resolve_static_reference_names(
-        node.func,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    resolved_helper_names = _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
     if resolved_helper_names is None or not (resolved_helper_names & {"vars", "builtins.vars"}):
         return None
     if len(node.args) != 1 or node.keywords:
@@ -1758,11 +1637,7 @@ def _resolve_namespace_mapping_roots(
 
 
 def _resolve_globals_mapping_alias(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     """Resolve statically tracked mappings returned by globals(), locals(), or vars()."""
     if isinstance(node, ast.Call):
@@ -1775,11 +1650,7 @@ def _resolve_globals_mapping_alias(
         locals_helpers = {"locals", "builtins.locals", "vars", "builtins.vars"}
         if resolved_helpers is None or not (resolved_helpers & locals_helpers):
             return None
-        if allow_module_locals_mapping:
-            return frozenset({_MODULE_LOCALS_MAPPING_ALIAS})
-        if allow_local_namespace_mapping:
-            return frozenset({_LOCAL_NAMESPACE_MAPPING_ALIAS})
-        return None
+        return frozenset({locals_alias}) if locals_alias is not None else None
 
     reference_name = _resolve_call_name(node)
     if reference_name is None:
@@ -1805,14 +1676,14 @@ _NAMESPACE_MAPPING_METHODS = _NAMESPACE_LOOKUP_METHODS | _NAMESPACE_WRITE_METHOD
 
 
 def _resolve_module_namespace_key_names(
-    key: str, alias_scopes: _AliasScopes, *, allow_module_locals_mapping: bool
+    key: str, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> tuple[frozenset[str] | None, bool]:
     """Resolve a literal key selected from the current module namespace."""
     write_name = f"{_MODULE_NAMESPACE_WRITE_PREFIX}{key}"
     for scope in reversed(alias_scopes):
         if write_name in scope:
             return scope[write_name], True
-    visible_scopes = alias_scopes if allow_module_locals_mapping else alias_scopes[:1]
+    visible_scopes = alias_scopes if locals_alias == _MODULE_LOCALS_MAPPING_ALIAS else alias_scopes[:1]
     for scope in reversed(visible_scopes):
         if key not in scope:
             continue
@@ -1833,18 +1704,10 @@ def _resolve_local_namespace_key_names(key: str, alias_scopes: _AliasScopes) -> 
 
 
 def _resolve_mapping_root_item_names(
-    root: str,
-    key: str,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
+    root: str, key: str, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> tuple[frozenset[str] | None, bool]:
     if root in _TRACKED_MODULE_NAMESPACE_ALIASES:
-        return _resolve_module_namespace_key_names(
-            key,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-        )
+        return _resolve_module_namespace_key_names(key, alias_scopes, locals_alias)
     if root == _LOCAL_NAMESPACE_MAPPING_ALIAS:
         return _resolve_local_namespace_key_names(key, alias_scopes)
 
@@ -1858,11 +1721,7 @@ def _resolve_mapping_root_item_names(
 
 
 def _resolve_globals_builtins_mapping_roots(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     """Resolve the implicit builtins mapping read from a tracked namespace."""
     mapping_node: ast.AST
@@ -1888,20 +1747,13 @@ def _resolve_globals_builtins_mapping_roots(
 
     if _resolve_static_string(key_node) != "__builtins__":
         return None
-    mapping_aliases = _resolve_globals_mapping_alias(
-        mapping_node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    mapping_aliases = _resolve_globals_mapping_alias(mapping_node, alias_scopes, locals_alias)
     if mapping_aliases is None:
         return None
     if mapping_aliases & {_LOCAL_NAMESPACE_MAPPING_ALIAS}:
         selected_names, _guaranteed = _resolve_local_namespace_key_names("__builtins__", alias_scopes)
     elif mapping_aliases & _TRACKED_MODULE_NAMESPACE_ALIASES:
-        selected_names, _guaranteed = _resolve_module_namespace_key_names(
-            "__builtins__", alias_scopes, allow_module_locals_mapping=allow_module_locals_mapping
-        )
+        selected_names, _guaranteed = _resolve_module_namespace_key_names("__builtins__", alias_scopes, locals_alias)
     else:
         return None
     if selected_names is None:
@@ -1911,20 +1763,11 @@ def _resolve_globals_builtins_mapping_roots(
 
 
 def _resolve_namespace_mapping_lookup_names(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     """Resolve bounded literal callable retrieval from a tracked namespace."""
     if isinstance(node, ast.Attribute) and node.attr == "__call__":
-        return _resolve_namespace_mapping_lookup_names(
-            node.value,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        return _resolve_namespace_mapping_lookup_names(node.value, alias_scopes, locals_alias)
 
     mapping_node: ast.AST | None = None
     key_node: ast.AST
@@ -1966,12 +1809,7 @@ def _resolve_namespace_mapping_lookup_names(
             while resolved_method_name.endswith(".__call__"):
                 resolved_method_name = resolved_method_name.removesuffix(".__call__")
             normalized_method_names.add(resolved_method_name)
-        getattr_names = _resolve_getattr_call_names(
-            node.func,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        getattr_names = _resolve_getattr_call_names(node.func, alias_scopes, locals_alias)
         for getattr_name in getattr_names or ():
             while getattr_name.endswith(".__call__"):
                 getattr_name = getattr_name.removesuffix(".__call__")
@@ -1988,12 +1826,7 @@ def _resolve_namespace_mapping_lookup_names(
             or (method in _NAMESPACE_LOOKUP_METHODS_WITH_DEFAULTS and len(node.args) in {2, 3})
         }
         if valid_descriptor_methods:
-            resolved_roots = _resolve_namespace_mapping_roots(
-                node.args[0],
-                alias_scopes,
-                allow_module_locals_mapping=allow_module_locals_mapping,
-                allow_local_namespace_mapping=allow_local_namespace_mapping,
-            )
+            resolved_roots = _resolve_namespace_mapping_roots(node.args[0], alias_scopes, locals_alias)
             if resolved_roots is None:
                 return None
             key_node = node.args[1]
@@ -2029,32 +1862,17 @@ def _resolve_namespace_mapping_lookup_names(
         return None
 
     if resolved_roots is None and mapping_node is not None:
-        resolved_roots = _resolve_namespace_mapping_roots(
-            mapping_node,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        resolved_roots = _resolve_namespace_mapping_roots(mapping_node, alias_scopes, locals_alias)
     default_names: frozenset[str] | None = None
     if default_node is not None and lookup_methods & _NAMESPACE_LOOKUP_METHODS_WITH_DEFAULTS:
-        default_names = _resolve_static_reference_names(
-            default_node,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        default_names = _resolve_static_reference_names(default_node, alias_scopes, locals_alias)
     key = _resolve_static_string(key_node)
     if resolved_roots is None or key is None:
         return default_names
     selected_names: set[str] = set()
     selected_value_guaranteed = bool(resolved_roots)
     for resolved_root in resolved_roots:
-        member_names, guaranteed = _resolve_mapping_root_item_names(
-            resolved_root,
-            key,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-        )
+        member_names, guaranteed = _resolve_mapping_root_item_names(resolved_root, key, alias_scopes, locals_alias)
         if member_names is not None:
             selected_names.update(member_names)
         selected_value_guaranteed = selected_value_guaranteed and guaranteed
@@ -2065,20 +1883,11 @@ def _resolve_namespace_mapping_lookup_names(
 
 
 def _resolve_webbrowser_controller_factory_roots(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     if not isinstance(node, ast.Call):
         return None
-    resolved_func_names = _resolve_static_reference_names(
-        node.func,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    resolved_func_names = _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
     if resolved_func_names is None:
         return None
     controller_factories = resolved_func_names & _WEBBROWSER_CONTROLLER_FACTORIES
@@ -2107,20 +1916,11 @@ def _operator_accessor_target_node(node: ast.Call) -> ast.AST | None:
 
 
 def _resolve_operator_accessor_factory_names(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     if not isinstance(node, ast.Call):
         return None
-    helper_names = _resolve_static_reference_names(
-        node.func,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    helper_names = _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
     normalized_helper_names = frozenset(
         _strip_dunder_call_suffixes(helper_name) for helper_name in helper_names or frozenset()
     )
@@ -2159,12 +1959,7 @@ def _resolve_operator_accessor_factory_names(
         if method_name:
             if method_name in {"update", "__ior__"} and len(expanded_args) <= 2:
                 updates = (
-                    _resolve_static_container_update_names(
-                        expanded_args[1],
-                        alias_scopes,
-                        allow_module_locals_mapping=allow_module_locals_mapping,
-                        allow_local_namespace_mapping=allow_local_namespace_mapping,
-                    )
+                    _resolve_static_container_update_names(expanded_args[1], alias_scopes, locals_alias)
                     if len(expanded_args) == 2
                     else []
                 )
@@ -2179,22 +1974,14 @@ def _resolve_operator_accessor_factory_names(
                                 precise_updates = False
                                 break
                             keyword_names.add(keyword.arg)
-                            value_names = _resolve_static_reference_names(
-                                keyword.value,
-                                alias_scopes,
-                                allow_module_locals_mapping=allow_module_locals_mapping,
-                                allow_local_namespace_mapping=allow_local_namespace_mapping,
-                            )
+                            value_names = _resolve_static_reference_names(keyword.value, alias_scopes, locals_alias)
                             updates.append((keyword.arg, value_names))
                             if len(updates) > _MAX_STATIC_CONTAINER_UPDATE_ITEMS:
                                 precise_updates = False
                                 break
                             continue
                         expanded_updates = _resolve_static_container_update_names(
-                            keyword.value,
-                            alias_scopes,
-                            allow_module_locals_mapping=allow_module_locals_mapping,
-                            allow_local_namespace_mapping=allow_local_namespace_mapping,
+                            keyword.value, alias_scopes, locals_alias
                         )
                         if expanded_updates is None:
                             precise_updates = False
@@ -2257,19 +2044,9 @@ def _resolve_operator_accessor_factory_names(
             if (method_name in _NAMESPACE_LOOKUP_METHODS_WITH_DEFAULTS and len(expanded_args) >= 3) or (
                 method_name in {"__setitem__", "insert"} and len(expanded_args) == 3
             ):
-                fallback_names = _resolve_static_reference_names(
-                    expanded_args[2],
-                    alias_scopes,
-                    allow_module_locals_mapping=allow_module_locals_mapping,
-                    allow_local_namespace_mapping=allow_local_namespace_mapping,
-                )
+                fallback_names = _resolve_static_reference_names(expanded_args[2], alias_scopes, locals_alias)
             elif method_name == "append" and len(expanded_args) == 2:
-                fallback_names = _resolve_static_reference_names(
-                    expanded_args[1],
-                    alias_scopes,
-                    allow_module_locals_mapping=allow_module_locals_mapping,
-                    allow_local_namespace_mapping=allow_local_namespace_mapping,
-                )
+                fallback_names = _resolve_static_reference_names(expanded_args[1], alias_scopes, locals_alias)
             for fallback_name in fallback_names or frozenset({""}):
                 accessor_names.add(
                     _encode_operator_accessor_name(
@@ -2295,12 +2072,7 @@ def _resolve_static_member_names(
 
 
 def _resolve_static_container_item_names(
-    node: ast.AST,
-    key: _StaticItemKey,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, key: _StaticItemKey, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> tuple[frozenset[str] | None, bool] | None:
     selected_node: ast.AST | None = None
     if isinstance(node, ast.Dict):
@@ -2319,12 +2091,7 @@ def _resolve_static_container_item_names(
             return None, False
         selected_node = node.elts[sequence_index]
     else:
-        container_aliases = _resolve_static_reference_names(
-            node,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        container_aliases = _resolve_static_reference_names(node, alias_scopes, locals_alias)
         if container_aliases is None:
             return None
         container_kinds = [(_STATIC_DICT_ITEM_ALIAS_PREFIX, _STATIC_DICT_COMPLETE_ALIAS, _STATIC_DICT_UNCERTAIN_ALIAS)]
@@ -2383,22 +2150,13 @@ def _resolve_static_container_item_names(
             )
         return frozenset(selected_names) or None, selected_value_guaranteed
     return (
-        _resolve_static_reference_names(
-            selected_node,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        ),
+        _resolve_static_reference_names(selected_node, alias_scopes, locals_alias),
         True,
     )
 
 
 def _resolve_static_container_aliases(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     entries: dict[_StaticItemKey, ast.expr]
     item_alias_prefix: str
@@ -2422,12 +2180,7 @@ def _resolve_static_container_aliases(
 
     aliases = {complete_alias}
     for key, value_node in entries.items():
-        value_names = _resolve_static_reference_names(
-            value_node,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        value_names = _resolve_static_reference_names(value_node, alias_scopes, locals_alias)
         for value_name in value_names or frozenset({""}):
             aliases.add(
                 _encode_operator_accessor_name(
@@ -2440,38 +2193,17 @@ def _resolve_static_container_aliases(
 
 
 def _resolve_operator_itemgetter_target_names(
-    target_node: ast.AST,
-    key: _StaticItemKey,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    target_node: ast.AST, key: _StaticItemKey, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
-    literal_lookup = _resolve_static_container_item_names(
-        target_node,
-        key,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    literal_lookup = _resolve_static_container_item_names(target_node, key, alias_scopes, locals_alias)
     if literal_lookup is not None:
         return literal_lookup[0]
     if not isinstance(key, str):
         return None
-    mapping_roots = _resolve_namespace_mapping_roots(
-        target_node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    mapping_roots = _resolve_namespace_mapping_roots(target_node, alias_scopes, locals_alias)
     selected_names: set[str] = set()
     for mapping_root in mapping_roots or frozenset():
-        member_names, _guaranteed = _resolve_mapping_root_item_names(
-            mapping_root,
-            key,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-        )
+        member_names, _guaranteed = _resolve_mapping_root_item_names(mapping_root, key, alias_scopes, locals_alias)
         selected_names.update(member_names or frozenset())
     return frozenset(selected_names) or None
 
@@ -2505,23 +2237,14 @@ def _operator_methodcaller_fields(accessor_names: frozenset[str] | None) -> froz
 
 
 def _resolve_operator_attrgetter_call_result_names(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     if not isinstance(node, ast.Call):
         return None
     target_node = _operator_accessor_target_node(node)
     if target_node is None:
         return None
-    accessor_names = _resolve_static_reference_names(
-        node.func,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    accessor_names = _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
     attr_names = frozenset(
         fields[0]
         for fields in _operator_accessor_field_groups(accessor_names, _OPERATOR_ATTRGETTER_ALIAS_PREFIX)
@@ -2530,12 +2253,7 @@ def _resolve_operator_attrgetter_call_result_names(
     del accessor_names
     if not attr_names:
         return None
-    target_roots = _resolve_static_reference_names(
-        target_node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    target_roots = _resolve_static_reference_names(target_node, alias_scopes, locals_alias)
     resolved_names: set[str] = set()
     for attr_name in attr_names:
         resolved_names.update(_resolve_static_member_names(target_roots, attr_name, alias_scopes) or frozenset())
@@ -2543,48 +2261,26 @@ def _resolve_operator_attrgetter_call_result_names(
 
 
 def _resolve_operator_itemgetter_call_result_names(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     if not isinstance(node, ast.Call):
         return None
     target_node = _operator_accessor_target_node(node)
     if target_node is None:
         return None
-    item_keys = _operator_itemgetter_keys(
-        _resolve_static_reference_names(
-            node.func,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
-    )
+    item_keys = _operator_itemgetter_keys(_resolve_static_reference_names(node.func, alias_scopes, locals_alias))
     if not item_keys:
         return None
     resolved_names: set[str] = set()
     for item_key in item_keys:
         resolved_names.update(
-            _resolve_operator_itemgetter_target_names(
-                target_node,
-                item_key,
-                alias_scopes,
-                allow_module_locals_mapping=allow_module_locals_mapping,
-                allow_local_namespace_mapping=allow_local_namespace_mapping,
-            )
-            or frozenset()
+            _resolve_operator_itemgetter_target_names(target_node, item_key, alias_scopes, locals_alias) or frozenset()
         )
     return frozenset(resolved_names) or None
 
 
 def _resolve_operator_accessor_sequence_item_names(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     if (
         not isinstance(node, ast.Subscript)
@@ -2595,22 +2291,12 @@ def _resolve_operator_accessor_sequence_item_names(
     target_node = _operator_accessor_target_node(node.value)
     if target_node is None:
         return None
-    accessor_names = _resolve_static_reference_names(
-        node.value.func,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    accessor_names = _resolve_static_reference_names(node.value.func, alias_scopes, locals_alias)
     selected_names: set[str] = set()
     sequence_index = _resolve_static_integer(node.slice)
     if sequence_index is None:
         return None
-    target_roots = _resolve_static_reference_names(
-        target_node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    target_roots = _resolve_static_reference_names(target_node, alias_scopes, locals_alias)
     for fields in _operator_accessor_field_groups(accessor_names, _OPERATOR_ATTRGETTER_ALIAS_PREFIX):
         if len(fields) <= 1 or not -len(fields) <= sequence_index < len(fields):
             continue
@@ -2622,47 +2308,25 @@ def _resolve_operator_accessor_sequence_item_names(
         if not item_key_resolved:
             continue
         selected_names.update(
-            _resolve_operator_itemgetter_target_names(
-                target_node,
-                item_key,
-                alias_scopes,
-                allow_module_locals_mapping=allow_module_locals_mapping,
-                allow_local_namespace_mapping=allow_local_namespace_mapping,
-            )
-            or ()
+            _resolve_operator_itemgetter_target_names(target_node, item_key, alias_scopes, locals_alias) or ()
         )
     return frozenset(selected_names) or None
 
 
 def _resolve_operator_accessor_unpacking_names(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    expected_count: int,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, expected_count: int, locals_alias: str | None
 ) -> tuple[frozenset[str] | None, ...] | None:
     if not isinstance(node, ast.Call):
         return None
     target_node = _operator_accessor_target_node(node)
     if target_node is None:
         return None
-    accessor_names = _resolve_static_reference_names(
-        node.func,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    accessor_names = _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
     attr_field_groups = _operator_accessor_field_groups(accessor_names, _OPERATOR_ATTRGETTER_ALIAS_PREFIX)
     if len(attr_field_groups) == 1:
         fields = next(iter(attr_field_groups))
         if len(fields) == expected_count:
-            target_roots = _resolve_static_reference_names(
-                target_node,
-                alias_scopes,
-                allow_module_locals_mapping=allow_module_locals_mapping,
-                allow_local_namespace_mapping=allow_local_namespace_mapping,
-            )
+            target_roots = _resolve_static_reference_names(target_node, alias_scopes, locals_alias)
             return tuple(_resolve_static_member_names(target_roots, field, alias_scopes) for field in fields)
     item_field_groups = _operator_accessor_field_groups(accessor_names, _OPERATOR_ITEMGETTER_ALIAS_PREFIX)
     if len(item_field_groups) == 1:
@@ -2671,13 +2335,7 @@ def _resolve_operator_accessor_unpacking_names(
             item_keys = tuple(_decode_operator_itemgetter_key(field) for field in fields)
             if all(resolved for resolved, _item_key in item_keys):
                 return tuple(
-                    _resolve_operator_itemgetter_target_names(
-                        target_node,
-                        item_key,
-                        alias_scopes,
-                        allow_module_locals_mapping=allow_module_locals_mapping,
-                        allow_local_namespace_mapping=allow_local_namespace_mapping,
-                    )
+                    _resolve_operator_itemgetter_target_names(target_node, item_key, alias_scopes, locals_alias)
                     for _resolved, item_key in item_keys
                 )
     return None
@@ -2702,34 +2360,20 @@ def _static_sequence_aliases_from_resolved_items(
 
 
 def _resolve_operator_accessor_result_sequence_aliases(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     if not isinstance(node, ast.Call):
         return None
     target_node = _operator_accessor_target_node(node)
     if target_node is None:
         return None
-    accessor_names = _resolve_static_reference_names(
-        node.func,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    accessor_names = _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
 
     attr_field_groups = _operator_accessor_field_groups(accessor_names, _OPERATOR_ATTRGETTER_ALIAS_PREFIX)
     if len(attr_field_groups) == 1:
         fields = next(iter(attr_field_groups))
         if len(fields) > 1:
-            target_roots = _resolve_static_reference_names(
-                target_node,
-                alias_scopes,
-                allow_module_locals_mapping=allow_module_locals_mapping,
-                allow_local_namespace_mapping=allow_local_namespace_mapping,
-            )
+            target_roots = _resolve_static_reference_names(target_node, alias_scopes, locals_alias)
             return _static_sequence_aliases_from_resolved_items(
                 tuple(_resolve_static_member_names(target_roots, field, alias_scopes) for field in fields)
             )
@@ -2741,13 +2385,7 @@ def _resolve_operator_accessor_result_sequence_aliases(
         if len(fields) > 1 and all(resolved for resolved, _key in decoded_keys):
             return _static_sequence_aliases_from_resolved_items(
                 tuple(
-                    _resolve_operator_itemgetter_target_names(
-                        target_node,
-                        key,
-                        alias_scopes,
-                        allow_module_locals_mapping=allow_module_locals_mapping,
-                        allow_local_namespace_mapping=allow_local_namespace_mapping,
-                    )
+                    _resolve_operator_itemgetter_target_names(target_node, key, alias_scopes, locals_alias)
                     for _resolved, key in decoded_keys
                 )
             )
@@ -2755,11 +2393,7 @@ def _resolve_operator_accessor_result_sequence_aliases(
 
 
 def _resolve_operator_methodcaller_dynamic_access_names(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     if not isinstance(node, ast.Call):
         return None
@@ -2767,12 +2401,7 @@ def _resolve_operator_methodcaller_dynamic_access_names(
     if target_node is None:
         return None
     method_fields = _operator_methodcaller_fields(
-        _resolve_static_reference_names(
-            node.func,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
     )
     if not method_fields:
         return None
@@ -2788,22 +2417,11 @@ def _resolve_operator_methodcaller_dynamic_access_names(
             if not isinstance(lookup_key, str):
                 continue
             if target_roots is None:
-                target_roots = _resolve_static_reference_names(
-                    target_node,
-                    alias_scopes,
-                    allow_module_locals_mapping=allow_module_locals_mapping,
-                    allow_local_namespace_mapping=allow_local_namespace_mapping,
-                )
+                target_roots = _resolve_static_reference_names(target_node, alias_scopes, locals_alias)
             resolved_names.update(_resolve_static_member_names(target_roots, lookup_key, alias_scopes) or frozenset())
             continue
         if method_name in _NAMESPACE_LOOKUP_METHODS:
-            literal_lookup = _resolve_static_container_item_names(
-                target_node,
-                lookup_key,
-                alias_scopes,
-                allow_module_locals_mapping=allow_module_locals_mapping,
-                allow_local_namespace_mapping=allow_local_namespace_mapping,
-            )
+            literal_lookup = _resolve_static_container_item_names(target_node, lookup_key, alias_scopes, locals_alias)
             if literal_lookup is not None:
                 selected_names, selected_value_guaranteed = literal_lookup
                 resolved_names.update(selected_names or frozenset())
@@ -2811,20 +2429,12 @@ def _resolve_operator_methodcaller_dynamic_access_names(
                     resolved_names.update(_apply_aliases(fallback_name, alias_scopes) or frozenset())
                 continue
             if mapping_roots is None:
-                mapping_roots = _resolve_namespace_mapping_roots(
-                    target_node,
-                    alias_scopes,
-                    allow_module_locals_mapping=allow_module_locals_mapping,
-                    allow_local_namespace_mapping=allow_local_namespace_mapping,
-                )
+                mapping_roots = _resolve_namespace_mapping_roots(target_node, alias_scopes, locals_alias)
             if isinstance(lookup_key, str):
                 selected_value_guaranteed = bool(mapping_roots)
                 for mapping_root in mapping_roots or frozenset():
                     selected_names, guaranteed = _resolve_mapping_root_item_names(
-                        mapping_root,
-                        lookup_key,
-                        alias_scopes,
-                        allow_module_locals_mapping=allow_module_locals_mapping,
+                        mapping_root, lookup_key, alias_scopes, locals_alias
                     )
                     resolved_names.update(selected_names or frozenset())
                     selected_value_guaranteed = selected_value_guaranteed and guaranteed
@@ -2836,11 +2446,7 @@ def _resolve_operator_methodcaller_dynamic_access_names(
 
 
 def _resolve_operator_methodcaller_invoked_method_names(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     if not isinstance(node, ast.Call):
         return None
@@ -2850,23 +2456,13 @@ def _resolve_operator_methodcaller_invoked_method_names(
     method_names = frozenset(
         method_name
         for method_name, _lookup_name, _fallback_name in _operator_methodcaller_fields(
-            _resolve_static_reference_names(
-                node.func,
-                alias_scopes,
-                allow_module_locals_mapping=allow_module_locals_mapping,
-                allow_local_namespace_mapping=allow_local_namespace_mapping,
-            )
+            _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
         )
         if method_name not in _OPERATOR_METHODCALLER_DYNAMIC_ACCESS_METHODS and "." not in method_name
     )
     if not method_names:
         return None
-    target_roots = _resolve_static_reference_names(
-        target_node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    target_roots = _resolve_static_reference_names(target_node, alias_scopes, locals_alias)
     resolved_names: set[str] = set()
     for method_name in method_names:
         resolved_names.update(_resolve_static_member_names(target_roots, method_name, alias_scopes) or frozenset())
@@ -2874,22 +2470,13 @@ def _resolve_operator_methodcaller_invoked_method_names(
 
 
 def _resolve_ctypes_library_loader_instance_roots(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     if isinstance(node, ast.Subscript):
         library_name = _resolve_static_string(node.slice)
         if library_name is None:
             return None
-        resolved_loader_names = _resolve_static_reference_names(
-            node.value,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        resolved_loader_names = _resolve_static_reference_names(node.value, alias_scopes, locals_alias)
         if resolved_loader_names is None:
             return None
         subscript_loader_roots = frozenset(
@@ -2902,12 +2489,7 @@ def _resolve_ctypes_library_loader_instance_roots(
     if not isinstance(node, ast.Call):
         return None
 
-    resolved_func_names = _resolve_static_reference_names(
-        node.func,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    resolved_func_names = _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
     if resolved_func_names is None:
         return None
 
@@ -2916,12 +2498,7 @@ def _resolve_ctypes_library_loader_instance_roots(
     if constructor_roots:
         loader_type_node = _single_static_call_argument(node.args, node.keywords, keyword_name="dlltype")
         if loader_type_node is not None:
-            resolved_loader_types = _resolve_static_reference_names(
-                loader_type_node,
-                alias_scopes,
-                allow_module_locals_mapping=allow_module_locals_mapping,
-                allow_local_namespace_mapping=allow_local_namespace_mapping,
-            )
+            resolved_loader_types = _resolve_static_reference_names(loader_type_node, alias_scopes, locals_alias)
             if _canonical_ctypes_loader_type_aliases(resolved_loader_types):
                 loader_roots.add(_CTYPES_LIBRARY_LOADER_INSTANCE_ROOT)
     library_name_node = _single_static_call_argument(node.args, node.keywords, keyword_name="name")
@@ -2961,12 +2538,7 @@ def _resolve_ctypes_library_loader_instance_roots(
             unbound_library_name_node = keyword_values["name"]
         if self_node is None or unbound_library_name_node is None or _is_static_non_string(unbound_library_name_node):
             continue
-        resolved_self_names = _resolve_static_reference_names(
-            self_node,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        resolved_self_names = _resolve_static_reference_names(self_node, alias_scopes, locals_alias)
         self_loader_roots = frozenset(
             resolved_name
             for resolved_name in resolved_self_names or frozenset()
@@ -2980,11 +2552,7 @@ def _resolve_ctypes_library_loader_instance_roots(
 
 
 def _union_static_reference_names(
-    nodes: Iterable[ast.AST],
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    nodes: Iterable[ast.AST], alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     """Resolve each candidate value and union the known references.
 
@@ -2994,12 +2562,7 @@ def _union_static_reference_names(
     """
     combined: set[str] = set()
     for sub_node in nodes:
-        resolved = _resolve_static_reference_names(
-            sub_node,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        resolved = _resolve_static_reference_names(sub_node, alias_scopes, locals_alias)
         if resolved:
             combined.update(resolved)
     return frozenset(combined) or None
@@ -3025,23 +2588,14 @@ def _statically_known_truth_value(node: ast.AST, alias_scopes: _AliasScopes) -> 
 
 
 def _resolve_sys_modules_lookup_names(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     if not isinstance(node, ast.Subscript):
         return None
     module_name = _resolve_static_string(node.slice)
     if module_name not in _TRACKED_STATIC_MODULE_ROOTS:
         return None
-    registry_names = _resolve_static_reference_names(
-        node.value,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    registry_names = _resolve_static_reference_names(node.value, alias_scopes, locals_alias)
     if registry_names != frozenset({"sys.modules"}):
         return None
     selected_names, found = _lookup_bound_alias(f"{_SYS_MODULES_BINDING_PREFIX}{module_name}", alias_scopes)
@@ -3049,121 +2603,53 @@ def _resolve_sys_modules_lookup_names(
 
 
 def _resolve_static_reference_names(
-    node: ast.AST,
-    alias_scopes: _AliasScopes,
-    *,
-    allow_module_locals_mapping: bool = False,
-    allow_local_namespace_mapping: bool = False,
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
     if isinstance(node, ast.NamedExpr):
-        return _resolve_static_reference_names(
-            node.value,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        return _resolve_static_reference_names(node.value, alias_scopes, locals_alias)
     if isinstance(node, ast.IfExp):
         condition_value = _statically_known_truth_value(node.test, alias_scopes)
         if condition_value is not None:
             return _resolve_static_reference_names(
-                node.body if condition_value else node.orelse,
-                alias_scopes,
-                allow_module_locals_mapping=allow_module_locals_mapping,
-                allow_local_namespace_mapping=allow_local_namespace_mapping,
+                node.body if condition_value else node.orelse, alias_scopes, locals_alias
             )
-        return _union_static_reference_names(
-            (node.body, node.orelse),
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        return _union_static_reference_names((node.body, node.orelse), alias_scopes, locals_alias)
     if isinstance(node, ast.BoolOp):
         for value in node.values[:-1]:
             truth_value = _statically_known_truth_value(value, alias_scopes)
             if truth_value is None:
                 break
             if isinstance(node.op, ast.Or) and truth_value:
-                return _resolve_static_reference_names(
-                    value,
-                    alias_scopes,
-                    allow_module_locals_mapping=allow_module_locals_mapping,
-                    allow_local_namespace_mapping=allow_local_namespace_mapping,
-                )
+                return _resolve_static_reference_names(value, alias_scopes, locals_alias)
             if isinstance(node.op, ast.And) and not truth_value:
-                return _resolve_static_reference_names(
-                    value,
-                    alias_scopes,
-                    allow_module_locals_mapping=allow_module_locals_mapping,
-                    allow_local_namespace_mapping=allow_local_namespace_mapping,
-                )
+                return _resolve_static_reference_names(value, alias_scopes, locals_alias)
         else:
-            return _resolve_static_reference_names(
-                node.values[-1],
-                alias_scopes,
-                allow_module_locals_mapping=allow_module_locals_mapping,
-                allow_local_namespace_mapping=allow_local_namespace_mapping,
-            )
-        return _union_static_reference_names(
-            node.values,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
-    sys_modules_names = _resolve_sys_modules_lookup_names(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+            return _resolve_static_reference_names(node.values[-1], alias_scopes, locals_alias)
+        return _union_static_reference_names(node.values, alias_scopes, locals_alias)
+    sys_modules_names = _resolve_sys_modules_lookup_names(node, alias_scopes, locals_alias)
     if sys_modules_names is not None:
         return sys_modules_names
-    operator_accessor_factory_names = _resolve_operator_accessor_factory_names(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    operator_accessor_factory_names = _resolve_operator_accessor_factory_names(node, alias_scopes, locals_alias)
     if operator_accessor_factory_names is not None:
         return operator_accessor_factory_names
-    operator_attrgetter_names = _resolve_operator_attrgetter_call_result_names(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    operator_attrgetter_names = _resolve_operator_attrgetter_call_result_names(node, alias_scopes, locals_alias)
     if operator_attrgetter_names is not None:
         return operator_attrgetter_names
-    operator_itemgetter_names = _resolve_operator_itemgetter_call_result_names(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    operator_itemgetter_names = _resolve_operator_itemgetter_call_result_names(node, alias_scopes, locals_alias)
     if operator_itemgetter_names is not None:
         return operator_itemgetter_names
     operator_methodcaller_access_names = _resolve_operator_methodcaller_dynamic_access_names(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
+        node, alias_scopes, locals_alias
     )
     if operator_methodcaller_access_names is not None:
         return operator_methodcaller_access_names
     operator_accessor_sequence_item_names = _resolve_operator_accessor_sequence_item_names(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
+        node, alias_scopes, locals_alias
     )
     if operator_accessor_sequence_item_names is not None:
         return operator_accessor_sequence_item_names
     if isinstance(node, ast.Attribute) and node.attr == "__call__":
-        callable_names = _resolve_static_reference_names(
-            node.value,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        callable_names = _resolve_static_reference_names(node.value, alias_scopes, locals_alias)
         if callable_names is not None and any(
             name.endswith(f".__dict__.{method}") for name in callable_names for method in _NAMESPACE_MAPPING_METHODS
         ):
@@ -3171,29 +2657,14 @@ def _resolve_static_reference_names(
         if callable_names is not None:
             return frozenset(f"{name}.__call__" for name in callable_names)
     if isinstance(node, ast.Attribute) and node.attr in _NAMESPACE_MAPPING_METHODS:
-        mapping_method_roots = _resolve_namespace_mapping_roots(
-            node.value,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        mapping_method_roots = _resolve_namespace_mapping_roots(node.value, alias_scopes, locals_alias)
         if mapping_method_roots is not None:
             return frozenset(f"{root}.__dict__.{node.attr}" for root in mapping_method_roots)
-    ctypes_loader_roots = _resolve_ctypes_library_loader_instance_roots(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    ctypes_loader_roots = _resolve_ctypes_library_loader_instance_roots(node, alias_scopes, locals_alias)
     if ctypes_loader_roots is not None:
         return ctypes_loader_roots
     if isinstance(node, ast.Call):
-        webbrowser_controller_roots = _resolve_webbrowser_controller_factory_roots(
-            node,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        webbrowser_controller_roots = _resolve_webbrowser_controller_factory_roots(node, alias_scopes, locals_alias)
         if webbrowser_controller_roots is not None:
             return webbrowser_controller_roots
     call_name = _resolve_call_name(node)
@@ -3202,91 +2673,42 @@ def _resolve_static_reference_names(
         if call_name == "__builtins__" and resolved_names == frozenset({"__builtins__"}):
             return frozenset({"builtins", "builtins.__dict__"})
         return _normalize_implicit_builtins_names(resolved_names, alias_scopes)
-    getattr_names = _resolve_getattr_call_names(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    getattr_names = _resolve_getattr_call_names(node, alias_scopes, locals_alias)
     if getattr_names is not None:
         return _normalize_implicit_builtins_names(getattr_names, alias_scopes)
     if isinstance(node, ast.Attribute) and node.attr != "__call__":
-        ctypes_loader_roots = _resolve_ctypes_library_loader_instance_roots(
-            node.value,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        ctypes_loader_roots = _resolve_ctypes_library_loader_instance_roots(node.value, alias_scopes, locals_alias)
         if ctypes_loader_roots is not None:
             return _apply_aliases_to_names(
                 frozenset(f"{root}.{node.attr}" for root in ctypes_loader_roots), alias_scopes
             )
         webbrowser_controller_roots = _resolve_webbrowser_controller_factory_roots(
-            node.value,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
+            node.value, alias_scopes, locals_alias
         )
         if webbrowser_controller_roots is not None:
             return frozenset(f"{root}.{node.attr}" for root in webbrowser_controller_roots)
-        resolved_value_names = _resolve_static_reference_names(
-            node.value,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        resolved_value_names = _resolve_static_reference_names(node.value, alias_scopes, locals_alias)
         if resolved_value_names is not None:
             return frozenset(f"{name}.{node.attr}" for name in resolved_value_names)
-        selected_names = _resolve_namespace_mapping_lookup_names(
-            node.value,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        selected_names = _resolve_namespace_mapping_lookup_names(node.value, alias_scopes, locals_alias)
         if selected_names is not None:
             return frozenset(f"{name}.{node.attr}" for name in selected_names)
-        attribute_roots = _resolve_namespace_mapping_roots(
-            node.value,
-            alias_scopes,
-            allow_module_locals_mapping=allow_module_locals_mapping,
-            allow_local_namespace_mapping=allow_local_namespace_mapping,
-        )
+        attribute_roots = _resolve_namespace_mapping_roots(node.value, alias_scopes, locals_alias)
         if attribute_roots is not None:
             return frozenset(f"{root}.{node.attr}" for root in attribute_roots)
-    mapping_lookup_names = _resolve_namespace_mapping_lookup_names(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    mapping_lookup_names = _resolve_namespace_mapping_lookup_names(node, alias_scopes, locals_alias)
     if mapping_lookup_names is not None:
         return mapping_lookup_names
     if isinstance(node, ast.Subscript):
         key_resolved, key = _resolve_static_item_key(node.slice)
         if key_resolved:
-            static_item = _resolve_static_container_item_names(
-                node.value,
-                key,
-                alias_scopes,
-                allow_module_locals_mapping=allow_module_locals_mapping,
-                allow_local_namespace_mapping=allow_local_namespace_mapping,
-            )
+            static_item = _resolve_static_container_item_names(node.value, key, alias_scopes, locals_alias)
             if static_item is not None:
                 return static_item[0]
-    mapping_roots = _resolve_namespace_mapping_roots(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    mapping_roots = _resolve_namespace_mapping_roots(node, alias_scopes, locals_alias)
     if mapping_roots is not None:
         return frozenset(name for root in mapping_roots for name in (root, f"{root}.__dict__"))
-    globals_mapping_alias = _resolve_globals_mapping_alias(
-        node,
-        alias_scopes,
-        allow_module_locals_mapping=allow_module_locals_mapping,
-        allow_local_namespace_mapping=allow_local_namespace_mapping,
-    )
+    globals_mapping_alias = _resolve_globals_mapping_alias(node, alias_scopes, locals_alias)
     if globals_mapping_alias is not None:
         return globals_mapping_alias
     return None
@@ -3360,25 +2782,24 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         finally:
             self._annotations_are_postponed = annotations_are_postponed
 
+    @property
+    def _locals_alias(self) -> str | None:
+        """Namespace tracked for unshadowed locals() and vars() in the current scope."""
+        if self._non_module_scope_depth == 0:
+            return _MODULE_LOCALS_MAPPING_ALIAS
+        if self._comprehension_outer_scope_indices:
+            return _LOCAL_NAMESPACE_MAPPING_ALIAS
+        return None
+
     def _resolve_reference_names(self, node: ast.AST) -> frozenset[str] | None:
-        resolved_names = _resolve_static_reference_names(
-            node,
-            self.alias_scopes,
-            allow_module_locals_mapping=self._non_module_scope_depth == 0,
-            allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-        )
+        resolved_names = _resolve_static_reference_names(node, self.alias_scopes, self._locals_alias)
         noncanonical_namespace_roots = self._noncanonical_module_namespace_roots(node)
         if noncanonical_namespace_roots:
             resolved_names = self._merge_alias_values(
                 resolved_names, frozenset(f"{root}.__dict__" for root in noncanonical_namespace_roots)
             )
         if isinstance(node, ast.Attribute):
-            owner_names = _resolve_static_reference_names(
-                node.value,
-                self.alias_scopes,
-                allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-            )
+            owner_names = _resolve_static_reference_names(node.value, self.alias_scopes, self._locals_alias)
             module_roots = frozenset(
                 owner_name for owner_name in owner_names or frozenset() if owner_name in _TRACKED_STATIC_MODULE_ROOTS
             )
@@ -3399,12 +2820,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         if isinstance(node, ast.Attribute) and node.attr == "__dict__":
             module_node = node.value
         elif isinstance(node, ast.Call):
-            helper_names = _resolve_static_reference_names(
-                node.func,
-                self.alias_scopes,
-                allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-            )
+            helper_names = _resolve_static_reference_names(node.func, self.alias_scopes, self._locals_alias)
             if (
                 helper_names and helper_names <= {"vars", "builtins.vars"} and len(node.args) == 1 and not node.keywords
             ) or (
@@ -3424,12 +2840,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 module_node = node.func.value
         if module_node is None:
             return frozenset()
-        resolved_module_names = _resolve_static_reference_names(
-            module_node,
-            self.alias_scopes,
-            allow_module_locals_mapping=self._non_module_scope_depth == 0,
-            allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-        )
+        resolved_module_names = _resolve_static_reference_names(module_node, self.alias_scopes, self._locals_alias)
         module_roots = frozenset(
             name for name in resolved_module_names or frozenset() if name in _TRACKED_STATIC_MODULE_ROOTS
         )
@@ -3446,12 +2857,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args:
             if node.func.attr not in _NAMESPACE_LOOKUP_METHODS:
                 return frozenset()
-            descriptor_names = _resolve_static_reference_names(
-                node.func,
-                self.alias_scopes,
-                allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-            )
+            descriptor_names = _resolve_static_reference_names(node.func, self.alias_scopes, self._locals_alias)
             is_descriptor = bool(descriptor_names and descriptor_names & _NAMESPACE_LOOKUP_DESCRIPTORS)
             mapping_node = node.args[0] if is_descriptor else node.func.value
             key_node = node.args[1] if is_descriptor and len(node.args) > 1 else node.args[0]
@@ -3600,12 +3006,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 self._localized_instance_root_for_binding(_CTYPES_LIBRARY_LOADER_INSTANCE_ROOT, local_name)
             )
         webbrowser_controller_roots = (
-            _resolve_webbrowser_controller_factory_roots(
-                value,
-                self.alias_scopes,
-                allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-            )
+            _resolve_webbrowser_controller_factory_roots(value, self.alias_scopes, self._locals_alias)
             if value is not None
             else None
         )
@@ -3724,12 +3125,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def _resolve_binding_value_names(self, value: ast.AST | None) -> _AliasValue:
         if value is None:
             return None
-        static_container_aliases = _resolve_static_container_aliases(
-            value,
-            self.alias_scopes,
-            allow_module_locals_mapping=self._non_module_scope_depth == 0,
-            allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-        )
+        static_container_aliases = _resolve_static_container_aliases(value, self.alias_scopes, self._locals_alias)
         if static_container_aliases is not None:
             self._static_container_generation += 1
             aliases = {
@@ -3740,10 +3136,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 aliases.add(_STATIC_MUTABLE_SEQUENCE_ALIAS)
             return frozenset(aliases)
         operator_accessor_sequence_aliases = _resolve_operator_accessor_result_sequence_aliases(
-            value,
-            self.alias_scopes,
-            allow_module_locals_mapping=self._non_module_scope_depth == 0,
-            allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
+            value, self.alias_scopes, self._locals_alias
         )
         if operator_accessor_sequence_aliases is not None:
             self._static_container_generation += 1
@@ -3842,12 +3235,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 self._bind_name(registry_target_name, self._resolve_binding_value_names(value))
                 return
             key = _resolve_static_string(target.slice)
-            roots = _resolve_namespace_mapping_roots(
-                target.value,
-                self.alias_scopes,
-                allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-            )
+            roots = _resolve_namespace_mapping_roots(target.value, self.alias_scopes, self._locals_alias)
             if key is not None and roots is not None:
                 if self._namespace_mapping_dispatch_is_uncertain(roots):
                     self._invalidate_unknown_callable_side_effects()
@@ -3942,11 +3330,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                     self._bind_target_to_value(target_element, value_element)
             else:
                 operator_accessor_names = _resolve_operator_accessor_unpacking_names(
-                    value,
-                    self.alias_scopes,
-                    len(target.elts),
-                    allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                    allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
+                    value, self.alias_scopes, len(target.elts), self._locals_alias
                 )
                 if operator_accessor_names is None:
                     for name in _binding_names(target):
@@ -3994,12 +3378,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 self._bind_name(registry_target_name, None)
                 return
             key = _resolve_static_string(target.slice)
-            roots = _resolve_namespace_mapping_roots(
-                target.value,
-                self.alias_scopes,
-                allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-            )
+            roots = _resolve_namespace_mapping_roots(target.value, self.alias_scopes, self._locals_alias)
             if key is not None and roots is not None:
                 if self._namespace_mapping_dispatch_is_uncertain(roots):
                     self._invalidate_unknown_callable_side_effects()
@@ -4121,12 +3500,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         else:
             return None
 
-        roots = _resolve_namespace_mapping_roots(
-            mapping_node,
-            self.alias_scopes,
-            allow_module_locals_mapping=self._non_module_scope_depth == 0,
-            allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-        )
+        roots = _resolve_namespace_mapping_roots(mapping_node, self.alias_scopes, self._locals_alias)
         key = _resolve_static_string(key_node)
         if roots is None or key is None:
             return None
@@ -4143,11 +3517,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
 
     def _setdefault_value_for_key(self, root: str, key: str, default_names: _AliasValue) -> _AliasValue:
         if root in _TRACKED_MODULE_NAMESPACE_ALIASES:
-            existing_names, guaranteed = _resolve_module_namespace_key_names(
-                key,
-                self.alias_scopes,
-                allow_module_locals_mapping=self._non_module_scope_depth == 0,
-            )
+            existing_names, guaranteed = _resolve_module_namespace_key_names(key, self.alias_scopes, self._locals_alias)
             if guaranteed:
                 return default_names if existing_names == frozenset() else existing_names
             return self._merge_alias_values(existing_names, default_names)
@@ -4583,11 +3953,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                         return
                     if method_name == "setdefault":
                         existing_item = _resolve_static_container_item_names(
-                            target_node,
-                            key,
-                            self.alias_scopes,
-                            allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                            allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
+                            target_node, key, self.alias_scopes, self._locals_alias
                         )
                         if existing_item is not None and existing_item[1]:
                             return
@@ -4642,11 +4008,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                         self._replace_static_container_item(target_name, aliases, key, arguments[1])
                         return
                     existing_item = _resolve_static_container_item_names(
-                        target_node,
-                        key,
-                        self.alias_scopes,
-                        allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                        allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
+                        target_node, key, self.alias_scopes, self._locals_alias
                     )
                     if existing_item is not None and existing_item[1]:
                         return
@@ -4665,12 +4027,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             updates: list[tuple[_StaticItemKey, _AliasValue]] = []
             if len(arguments) <= 1:
                 positional_updates = (
-                    _resolve_static_container_update_names(
-                        arguments[0],
-                        self.alias_scopes,
-                        allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                        allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-                    )
+                    _resolve_static_container_update_names(arguments[0], self.alias_scopes, self._locals_alias)
                     if arguments
                     else []
                 )
@@ -4685,10 +4042,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                                 break
                             continue
                         expanded_updates = _resolve_static_container_update_names(
-                            keyword.value,
-                            self.alias_scopes,
-                            allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                            allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
+                            keyword.value, self.alias_scopes, self._locals_alias
                         )
                         if expanded_updates is None:
                             precise_keywords = False
@@ -4793,12 +4147,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         methodcaller_fields = _operator_methodcaller_fields(self._resolve_reference_names(node.func))
         methodcaller_target = _operator_accessor_target_node(node) if methodcaller_fields else None
         methodcaller_roots = (
-            _resolve_namespace_mapping_roots(
-                methodcaller_target,
-                self.alias_scopes,
-                allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-            )
+            _resolve_namespace_mapping_roots(methodcaller_target, self.alias_scopes, self._locals_alias)
             if methodcaller_target is not None
             else None
         )
@@ -4870,12 +4219,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             if not has_rebound_root or rebound_root_names == frozenset({descriptor_root}):
                 descriptor_names.add(resolved_method_name)
         if descriptor_names and node.args:
-            update_roots = _resolve_namespace_mapping_roots(
-                node.args[0],
-                self.alias_scopes,
-                allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-            )
+            update_roots = _resolve_namespace_mapping_roots(node.args[0], self.alias_scopes, self._locals_alias)
             update_arguments = node.args[1:]
         elif isinstance(node.func, ast.Attribute) and node.func.attr in update_methods:
             resolved_attribute_methods = self._resolve_reference_names(node.func)
@@ -4891,20 +4235,10 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 if not has_rebound_root or rebound_root_names == frozenset({descriptor_root}):
                     attribute_descriptor_names.add(resolved_method_name)
             if attribute_descriptor_names and node.args:
-                update_roots = _resolve_namespace_mapping_roots(
-                    node.args[0],
-                    self.alias_scopes,
-                    allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                    allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-                )
+                update_roots = _resolve_namespace_mapping_roots(node.args[0], self.alias_scopes, self._locals_alias)
                 update_arguments = node.args[1:]
             else:
-                update_roots = _resolve_namespace_mapping_roots(
-                    node.func.value,
-                    self.alias_scopes,
-                    allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                    allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-                )
+                update_roots = _resolve_namespace_mapping_roots(node.func.value, self.alias_scopes, self._locals_alias)
         else:
             resolved_method_names = self._resolve_reference_names(node.func)
             if resolved_method_names is not None:
@@ -4915,12 +4249,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                     "builtins.dict.__ior__",
                 }
                 if aliased_descriptor_names and node.args:
-                    update_roots = _resolve_namespace_mapping_roots(
-                        node.args[0],
-                        self.alias_scopes,
-                        allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                        allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-                    )
+                    update_roots = _resolve_namespace_mapping_roots(node.args[0], self.alias_scopes, self._locals_alias)
                     update_arguments = node.args[1:]
                 bound_roots = {
                     name.rsplit(".__dict__.", maxsplit=1)[0]
@@ -5294,12 +4623,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             target_names.update(overwritable_target_names)
         else:
             key = _resolve_static_string(target.slice)
-            roots = _resolve_namespace_mapping_roots(
-                target.value,
-                self.alias_scopes,
-                allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-            )
+            roots = _resolve_namespace_mapping_roots(target.value, self.alias_scopes, self._locals_alias)
             if key is not None and roots is not None:
                 target_names.update(
                     f"{root}.{key}" for root in roots if _is_overwritable_high_risk_reference(f"{root}.{key}")
@@ -5483,9 +4807,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             elif name.startswith(_MODULE_NAMESPACE_WRITE_PREFIX):
                 key = name.removeprefix(_MODULE_NAMESPACE_WRITE_PREFIX)
                 base_value, _guaranteed = _resolve_module_namespace_key_names(
-                    key,
-                    self.alias_scopes,
-                    allow_module_locals_mapping=self._non_module_scope_depth == 0,
+                    key, self.alias_scopes, self._locals_alias
                 )
             elif name in {"dict", "builtins.dict"}:
                 base_value, found = _lookup_bound_alias(name, self.alias_scopes)
@@ -5768,12 +5090,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         class_local_names = self._class_local_method_aliases(node, class_scope, class_name)
         if class_local_names:
             return class_local_names
-        return _resolve_static_reference_names(
-            node,
-            [*self.alias_scopes, initializer_scope],
-            allow_module_locals_mapping=self._non_module_scope_depth == 0,
-            allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-        )
+        return _resolve_static_reference_names(node, [*self.alias_scopes, initializer_scope], self._locals_alias)
 
     def _reference_identity_names(self, node: ast.AST) -> frozenset[str]:
         names = set(self._resolve_reference_names(node) or frozenset())
@@ -6946,7 +6263,6 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         generators: list[ast.comprehension],
         result_nodes: list[ast.AST],
         *,
-        inline_module_scope: bool,
         eager_body: bool = True,
         hashed_result_nodes: tuple[ast.AST, ...] = (),
     ) -> None:
@@ -6963,9 +6279,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         self._push_alias_scope()
         self._comprehension_outer_scope_indices.append(outer_scope_index)
         self._comprehension_unknown_side_effects.append(False)
-        has_module_locals = inline_module_scope and self._non_module_scope_depth == 0
-        if not has_module_locals:
-            self._non_module_scope_depth += 1
+        self._non_module_scope_depth += 1
         try:
             first_generator, *remaining_generators = generators
             self._invalidate_iterated_unpacking_target(first_generator.target, first_generator.iter)
@@ -6992,8 +6306,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                         inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_HASH_DISPATCH_REFERENCES,
                     )
         finally:
-            if not has_module_locals:
-                self._non_module_scope_depth -= 1
+            self._non_module_scope_depth -= 1
             has_unknown_side_effects = self._comprehension_unknown_side_effects.pop()
             self._comprehension_outer_scope_indices.pop()
             self._pop_alias_scope()
@@ -7001,26 +6314,16 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             self._invalidate_unknown_callable_side_effects()
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
-        self._visit_comprehension(node.generators, [node.elt], inline_module_scope=False)
+        self._visit_comprehension(node.generators, [node.elt])
 
     def visit_SetComp(self, node: ast.SetComp) -> None:
-        self._visit_comprehension(
-            node.generators,
-            [node.elt],
-            inline_module_scope=False,
-            hashed_result_nodes=(node.elt,),
-        )
+        self._visit_comprehension(node.generators, [node.elt], hashed_result_nodes=(node.elt,))
 
     def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
-        self._visit_comprehension(node.generators, [node.elt], inline_module_scope=False, eager_body=False)
+        self._visit_comprehension(node.generators, [node.elt], eager_body=False)
 
     def visit_DictComp(self, node: ast.DictComp) -> None:
-        self._visit_comprehension(
-            node.generators,
-            [node.key, node.value],
-            inline_module_scope=False,
-            hashed_result_nodes=(node.key,),
-        )
+        self._visit_comprehension(node.generators, [node.key, node.value], hashed_result_nodes=(node.key,))
 
     def visit_Dict(self, node: ast.Dict) -> None:
         for key, value in zip(node.keys, node.values, strict=True):
@@ -7078,12 +6381,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             node.value, inert_loader_dispatch_references=dispatch_references
         )
         if isinstance(node.op, ast.BitOr):
-            roots = _resolve_namespace_mapping_roots(
-                node.target,
-                self.alias_scopes,
-                allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-            )
+            roots = _resolve_namespace_mapping_roots(node.target, self.alias_scopes, self._locals_alias)
             updates = _resolve_static_namespace_update_items(node.value)
             if roots is not None and updates is not None:
                 self._apply_static_namespace_updates(roots, updates)
@@ -7494,10 +6792,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             if normalized_name is not None:
                 self.risky_calls.add(normalized_name)
         operator_method_names = _resolve_operator_methodcaller_invoked_method_names(
-            node,
-            self.alias_scopes,
-            allow_module_locals_mapping=self._non_module_scope_depth == 0,
-            allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
+            node, self.alias_scopes, self._locals_alias
         )
         for operator_method_name in operator_method_names or frozenset():
             normalized_name = _normalized_high_risk_python_call_name(operator_method_name)
@@ -7548,12 +6843,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         )
         modeled_unbound_explicit_dunder_call = self._unbound_explicit_dunder_call_is_nonexecuting(node)
         namespace_lookup_roots = (
-            _resolve_namespace_mapping_roots(
-                node,
-                self.alias_scopes,
-                allow_module_locals_mapping=self._non_module_scope_depth == 0,
-                allow_local_namespace_mapping=bool(self._comprehension_outer_scope_indices),
-            )
+            _resolve_namespace_mapping_roots(node, self.alias_scopes, self._locals_alias)
             if resolved_function_names and resolved_function_names <= {"vars", "builtins.vars"}
             else None
         )
