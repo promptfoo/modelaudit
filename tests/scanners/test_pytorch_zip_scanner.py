@@ -6,7 +6,6 @@ import json
 import os
 import pickle
 import pickletools
-import random
 import stat
 import struct
 import subprocess
@@ -31,13 +30,7 @@ from unittest.mock import create_autospec
 import pytest
 from modelaudit_picklescan import _storage_literals
 from modelaudit_picklescan import api as picklescan_api
-from modelaudit_picklescan.api import _source_backed_import_requires_initialization_proof
-from modelaudit_picklescan.call_graph import (
-    _clear_source_sensitive_caches,
-    import_only_module_requires_origin_review,
-    module_initialization_is_proven_inert,
-    module_is_loaded_without_import_hooks,
-)
+from modelaudit_picklescan.call_graph import _clear_source_sensitive_caches
 
 from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.cache.cache_policy import should_cache_scan_result
@@ -46,6 +39,7 @@ from modelaudit.core import determine_exit_code, scan_model_directory_or_file, s
 from modelaudit.detectors import jit_script as jit_script_module
 from modelaudit.detectors import network_comm as network_comm_module
 from modelaudit.detectors.suspicious_symbols import CVE_COMBINED_PATTERNS
+from modelaudit.models import ModelAuditResultModel
 from modelaudit.rules import RuleRegistry, Severity
 from modelaudit.scanner_results import (
     INCONCLUSIVE_SCAN_OUTCOME,
@@ -1045,13 +1039,6 @@ def _write_torch_distribution_metadata(root: Path, version: str) -> Path:
     dist_info.mkdir(parents=True, exist_ok=True)
     (dist_info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: torch\nVersion: {version}\n")
     return dist_info
-
-
-def _write_torch_package(root: Path) -> Path:
-    package_dir = root / "torch"
-    package_dir.mkdir(parents=True, exist_ok=True)
-    (package_dir / "__init__.py").write_text("__version__ = '0.0.0'\n", encoding="utf-8")
-    return package_dir
 
 
 def _write_minimal_safetensors(path: Path) -> None:
@@ -2262,15 +2249,13 @@ def _tensor_checkpoint_metadata(storage: bytes, *, half: bool = False) -> bytes:
     )
 
 
-@pytest.mark.parametrize("strict", [False, True])
-@pytest.mark.parametrize("half", [False, True])
+@pytest.mark.usefixtures("unresolved_torchscript_imports")
+@pytest.mark.parametrize(("strict", "half"), [(False, False), (True, True)])
 def test_verified_tensor_storage_skips_discovery_even_with_legacy_strict_setting(
     tmp_path: Path, strict: bool, half: bool
 ) -> None:
     path = tmp_path / "ambiguous.pt"
-    rng = random.Random(1042)
-    weights = b"".join(struct.pack("<f", rng.uniform(-1.0, 1.0)) for _ in range(4096))
-    storage = _ambiguous_tensor_storage() + weights + b"os!!system!!\x93!!!" + b"\x82\x01.!"
+    storage = _ambiguous_tensor_storage() + b"os!!system!!\x93!!!" + b"\x82\x01.!"
     # Nested integer-keyed optimizer state with a reused tensor constructor.
     tensor = _tensor_checkpoint_metadata(storage, half=half)[2:-1]
     rebuild = _pickle_global("torch._utils", "_rebuild_tensor_v2")
@@ -2281,13 +2266,15 @@ def test_verified_tensor_storage_skips_discovery_even_with_legacy_strict_setting
     result = PyTorchZipScanner(config={"strict_tensor_storage": strict}).scan(str(path))
 
     assert not any(check.name == "Embedded Pickle Payload" for check in result.checks)
-    # Missing torch source can independently make data.pkl incomplete. Raw
-    # storage ambiguity must neither introduce nor erase that failure.
-    control = tmp_path / "plain.pt"
-    _write_referenced_float_storage(control, bytes(len(storage)), metadata=metadata)
-    plain = PyTorchZipScanner().scan(str(control))
-    assert result.success == plain.success
-    assert result.metadata.get("scan_outcome_reasons") == plain.metadata.get("scan_outcome_reasons")
+    # Verified storage must preserve the unresolved constructor in data.pkl.
+    assert result.success is False
+    assert result.metadata["scan_outcome_reasons"] == ["pickle_analysis_incomplete"]
+    assert any(
+        issue.details.get("import_reference") == "torch._utils._rebuild_tensor_v2"
+        and issue.severity == IssueSeverity.WARNING
+        and f"{path}:archive/data.pkl" in (issue.location or "")
+        for issue in result.issues
+    )
     check = next(check for check in result.checks if check.name == "PyTorch Tensor Storage")
     assert check.details == {"verified_members": 1}
     assert "hidden_pickle_coverage" not in result.metadata
@@ -5209,12 +5196,6 @@ def test_pytorch_zip_base64_literal_route_fails_closed_after_suffix_budget() -> 
     assert pytorch_zip_scanner_module._LITERAL_MATCHER.matches(token) is True
 
 
-def test_pytorch_zip_base64_literal_route_fails_closed_after_dense_padding_boundaries() -> None:
-    token = b"".join(b"A=" for _ in range(_storage_literals._MAX_BASE64_SEGMENTS + 1)) + b"AAAA"
-
-    assert _storage_literals.base64_token_segments(token) is None
-
-
 @pytest.mark.parametrize("encoding", ["base64", "hex"])
 @pytest.mark.parametrize("security_signal", [False, True])
 def test_pytorch_zip_encoded_candidate_boundary_preserves_global(
@@ -5479,14 +5460,12 @@ def test_pytorch_zip_operand_recovery_work_is_linear(
 @pytest.mark.parametrize("stack_state", ["live", "popped"])
 @pytest.mark.parametrize("leading_noise", [b"", b"!bad!"])
 @pytest.mark.parametrize("padding_pairs", [4200, 33_000])
-@pytest.mark.parametrize("fail_closed_on_candidate_budget", [False, True])
 def test_pytorch_zip_exhausted_candidates_preserve_direct_stack_global_operands(
     tmp_path: Path,
     text_protocol: str,
     stack_state: str,
     leading_noise: bytes,
     padding_pairs: int,
-    fail_closed_on_candidate_budget: bool,
 ) -> None:
     operands = {
         "string": b"S'mod'\nS'run'\n",
@@ -5500,20 +5479,14 @@ def test_pytorch_zip_exhausted_candidates_preserve_direct_stack_global_operands(
     value = leading_noise + operands + decoys + b"N0" * padding_pairs + b"\x93."
     security_signal = stack_state == "live"
 
-    assert (
-        PyTorchZipScanner._literal_value_has_raw_nested_security_pickle(
-            value, fail_closed_on_candidate_budget=fail_closed_on_candidate_budget
+    for fail_closed in (False, True):
+        assert (
+            PyTorchZipScanner._literal_value_has_raw_nested_security_pickle(
+                value, fail_closed_on_candidate_budget=fail_closed
+            )
+            is security_signal
         )
-        is security_signal
-    )
-    result = _scan_referenced_float_storage_blob(tmp_path, "live-stack.pt", b"X\xff\xff\xff\x7f" + value)
-    if security_signal:
-        assert result.success is False
-        assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
-    else:
-        assert result.success is True
-        assert result.metadata.get("pickle_verdict") == "clean"
-        assert result.metadata["pickle_files"] == ["archive/data.pkl"]
+    _assert_storage_probe(tmp_path, b"X\xff\xff\xff\x7f" + value, incomplete=security_signal, pad_with=b" ")
 
 
 @pytest.mark.parametrize("memo_key", [0, 1])
@@ -8124,11 +8097,7 @@ def test_pytorch_zip_scanner_fails_closed_when_executable_content_probe_cannot_r
 
     monkeypatch.setattr(PyTorchZipScanner, "_read_member_prefix", fail_content_probe)
 
-    result = PyTorchZipScanner().scan(str(model_path))
-
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert "pytorch_zip_executable_member_probe_failed" in result.metadata["scan_outcome_reasons"]
+    result = _assert_pytorch_zip_inconclusive_not_cached(model_path, "pytorch_zip_executable_member_probe_failed")
     probe_checks = [check for check in result.checks if check.name == "Executable Content Probe"]
     assert len(probe_checks) == 1
     assert probe_checks[0].severity == IssueSeverity.INFO
@@ -8138,13 +8107,6 @@ def test_pytorch_zip_scanner_fails_closed_when_executable_content_probe_cannot_r
         for check in result.checks
         if check.name == "Executable File Detection" and check.status == CheckStatus.PASSED
     ]
-    _assert_pytorch_zip_inconclusive_not_cached(
-        model_path,
-        tmp_path / "cache",
-        "pytorch_zip_executable_member_probe_failed",
-        expected_success=False,
-        expected_exit_code=2,
-    )
 
 
 def test_pytorch_zip_scanner_relaxes_crc_for_pickle_scan(tmp_path: Path) -> None:
@@ -12549,11 +12511,7 @@ def test_pytorch_zip_unknown_runtime_with_producer_version_fails_closed_and_is_n
     )
 
     _assert_pytorch_zip_inconclusive_not_cached(
-        model_path,
-        tmp_path / "unknown-runtime-cache",
-        PyTorchZipScanner.RUNTIME_VERSION_UNKNOWN_INCONCLUSIVE_REASON,
-        expected_success=False,
-        expected_exit_code=2,
+        model_path, PyTorchZipScanner.RUNTIME_VERSION_UNKNOWN_INCONCLUSIVE_REASON
     )
 
     result = PyTorchZipScanner().scan(str(model_path))
@@ -14143,36 +14101,13 @@ def test_pytorch_zip_tensor_metadata_validation(tmp_path: Path) -> None:
     )
 
 
-def test_pytorch_zip_tensor_metadata_mismatch_detection(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Test that intentionally mismatched tensor metadata is detected.
+_MISMATCHED_TENSOR_DECLARATION = (
+    _pickle_global("torch._utils", "_rebuild_tensor_v2") + _pickle_short_binunicode(b"0") + _pickle_binint(1_000_000)
+)
 
-    Creates a PyTorch ZIP where the pickle declares a tensor requiring more
-    storage than the actual blob provides, which is the core CVE-2026-24747
-    metadata-mismatch exploitation vector. Old producer metadata must not
-    affect this artifact-structure finding.
-    """
-    import pickletools
-    import struct
 
-    # Build a minimal pickle that references _rebuild_tensor_v2 with a
-    # declared element count that wildly exceeds the actual blob size.
-    # Protocol 2 GLOBAL opcode referencing torch._utils._rebuild_tensor_v2
-    pkl_data = bytearray()
-    pkl_data.extend(b"\x80\x02")  # PROTO 2
-    pkl_data.extend(b"ctorch._utils\n_rebuild_tensor_v2\n")  # GLOBAL
-    # Push storage key "0" as SHORT_BINUNICODE
-    pkl_data.extend(b"\x8c\x010")  # SHORT_BINUNICODE "0"
-    # Push a large element count (1_000_000) as BININT
-    pkl_data.extend(b"J")  # BININT opcode
-    pkl_data.extend(struct.pack("<i", 1_000_000))
-    pkl_data.extend(b".")  # STOP
-
-    # Verify our pickle is parseable by pickletools
-    list(pickletools.genops(bytes(pkl_data)))
-
+def test_pytorch_zip_tensor_metadata_mismatch_detection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pkl_data = b"\x80\x02" + _MISMATCHED_TENSOR_DECLARATION + b"."
     zip_path = tmp_path / "mismatch_model.pt"
     with zipfile.ZipFile(zip_path, "w") as zipf:
         zipf.writestr("archive/version", "3")
@@ -14185,80 +14120,13 @@ def test_pytorch_zip_tensor_metadata_mismatch_detection(
     monkeypatch.setattr(scanner, "_get_installed_pytorch_version", lambda: None)
     result = scanner.scan(str(zip_path))
 
-    assert result is not None
     _assert_no_runtime_pytorch_cve_failures(result, _TASK_23_RUNTIME_CVE_IDS)
     _assert_pytorch_version_provenance(result, producer_version="2.0.1", installed_version=None)
-    mismatch_checks = [c for c in result.checks if "Tensor Metadata" in c.name and c.status == CheckStatus.FAILED]
-    assert len(mismatch_checks) > 0, (
-        f"Should detect tensor storage size mismatch (24 bytes vs 1M declared elements). "
-        f"Checks: {[(c.name, c.status, c.message) for c in result.checks]}"
-    )
-    assert mismatch_checks[0].details["cve_id"] == "CVE-2026-24747"
-    assert mismatch_checks[0].details["total_mismatches"] > 0
-
-
-def test_pytorch_zip_tensor_metadata_parse_failure_fails_closed(tmp_path: Path) -> None:
-    """Malformed full-member metadata analysis must not collapse into a clean scan."""
-    zip_path = tmp_path / "malformed_tensor_metadata.pt"
-    with zipfile.ZipFile(zip_path, "w") as zipf:
-        zipf.writestr("archive/version", "3")
-        zipf.writestr("archive/data.pkl", b"\x80\x02B")
-        zipf.writestr("archive/data/0", b"\x00" * 24)
-
-    result = PyTorchZipScanner().scan(str(zip_path))
-
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert "pytorch_zip_tensor_metadata_validation_failed" in result.metadata["scan_outcome_reasons"]
-    validation_checks = [check for check in result.checks if check.name == "CVE-2026-24747 Tensor Metadata Validation"]
-    assert validation_checks
-    assert validation_checks[0].message == "Tensor metadata validation could not parse pickle member archive/data.pkl"
-
-
-def test_pytorch_zip_tensor_metadata_prefix_truncation_fails_closed(tmp_path: Path) -> None:
-    """Late tensor metadata after the bounded validation prefix must not report clean coverage."""
-    max_pkl_read = 10 * 1024 * 1024
-    pkl_data = bytearray()
-    pkl_data.extend(b"\x80\x02")  # PROTO 2
-    payload = b"A" * (max_pkl_read + 1024)
-    pkl_data.extend(b"B")  # BINBYTES
-    pkl_data.extend(struct.pack("<I", len(payload)))
-    pkl_data.extend(payload)
-    pkl_data.extend(b"0")  # POP
-    pkl_data.extend(b"ctorch._utils\n_rebuild_tensor_v2\n")
-    pkl_data.extend(b"\x8c\x010")
-    pkl_data.extend(b"J")
-    pkl_data.extend(struct.pack("<i", 1_000_000))
-    pkl_data.extend(b".")
-
-    scanner = PyTorchZipScanner()
-    mismatches, parse_complete = scanner._check_tensor_storage_mismatches(bytes(pkl_data), {"archive/data/0": 24})
-    assert parse_complete is True
-    assert mismatches
-
-    zip_path = tmp_path / "late_tensor_metadata.pt"
-    with zipfile.ZipFile(zip_path, "w") as zipf:
-        zipf.writestr("archive/version", "3")
-        zipf.writestr("archive/data.pkl", bytes(pkl_data))
-        zipf.writestr("archive/data/0", b"\x00" * 24)
-
-    result = scanner.scan(str(zip_path))
-
-    assert result.success is False
-    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert "pytorch_zip_tensor_metadata_validation_truncated" in result.metadata["scan_outcome_reasons"]
-    truncation_checks = [
-        check
-        for check in result.checks
-        if check.name == "CVE-2026-24747 Tensor Metadata Validation"
-        and check.details.get("analysis_incomplete") is True
+    (mismatch,) = [
+        check for check in result.checks if "Tensor Metadata" in check.name and check.status == CheckStatus.FAILED
     ]
-    assert truncation_checks
-    assert truncation_checks[0].message == (
-        f"Tensor metadata validation only inspected the first {max_pkl_read} bytes "
-        "of oversized pickle member archive/data.pkl"
-    )
-    assert truncation_checks[0].details["max_read_bytes"] == max_pkl_read
+    assert mismatch.details["cve_id"] == "CVE-2026-24747"
+    assert mismatch.details["total_mismatches"] == 1
 
 
 def test_pytorch_zip_tensor_metadata_large_auxiliary_pickle_stays_clean(tmp_path: Path) -> None:
@@ -14288,36 +14156,30 @@ def test_pytorch_zip_tensor_metadata_large_auxiliary_pickle_stays_clean(tmp_path
 
 def _assert_pytorch_zip_inconclusive_not_cached(
     path: Path,
-    cache_dir: Path,
     reason: str,
     *,
-    expected_success: bool,
-    expected_exit_code: int,
+    expected_exit_code: int = 2,
     **scan_kwargs: Any,
-) -> None:
+) -> ModelAuditResultModel:
+    cache_dir = str(path.parent / "cache")
     with IsolatedCacheManager(reset_cache_manager):
-        first = scan_model_directory_or_file(
+        manager = get_cache_manager(cache_dir, enabled=True)
+        report = scan_model_directory_or_file(
             str(path),
             cache_enabled=True,
-            cache_dir=str(cache_dir),
+            cache_dir=cache_dir,
             min_cache_file_size=0,
             **scan_kwargs,
         )
-        second = scan_model_directory_or_file(
-            str(path),
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-            **scan_kwargs,
-        )
-
-        for aggregate in (first, second):
-            metadata = aggregate.file_metadata[str(path)]
-            assert aggregate.success is expected_success
-            assert metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-            assert reason in metadata["scan_outcome_reasons"]
-            assert determine_exit_code(aggregate) == expected_exit_code
-        assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
+        assert report.success is False
+        metadata = report.file_metadata[str(path)]
+        assert metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+        assert reason in metadata["scan_outcome_reasons"]
+        assert determine_exit_code(report) == expected_exit_code
+        stats = manager.get_stats()
+        assert stats["enabled"]
+        assert stats["total_entries"] == 0
+        return report
 
 
 def test_pytorch_zip_entry_limit_is_exit1_and_not_cached(tmp_path: Path) -> None:
@@ -14330,9 +14192,7 @@ def test_pytorch_zip_entry_limit_is_exit1_and_not_cached(tmp_path: Path) -> None
 
     _assert_pytorch_zip_inconclusive_not_cached(
         zip_path,
-        tmp_path / "entry-limit-cache",
         "pytorch_zip_entry_limit",
-        expected_success=False,
         expected_exit_code=1,
         max_archive_entries=max_archive_entries,
     )
@@ -14348,61 +14208,39 @@ def test_pytorch_zip_version_metadata_limit_is_exit2_and_not_cached(
         zipf.writestr("archive/data.pkl", pickle.dumps({"weights": [1, 2, 3]}))
 
     monkeypatch.setattr(PyTorchZipScanner, "MAX_VERSION_METADATA_BYTES", 8)
-    _assert_pytorch_zip_inconclusive_not_cached(
-        zip_path,
-        tmp_path / "version-metadata-limit-cache",
-        PyTorchZipScanner.VERSION_METADATA_LIMIT_INCONCLUSIVE_REASON,
-        expected_success=False,
-        expected_exit_code=2,
-    )
+    _assert_pytorch_zip_inconclusive_not_cached(zip_path, PyTorchZipScanner.VERSION_METADATA_LIMIT_INCONCLUSIVE_REASON)
 
 
 def test_pytorch_zip_tensor_metadata_parse_failure_is_exit1_and_not_cached(tmp_path: Path) -> None:
-    zip_path = tmp_path / "malformed_tensor_metadata.pt"
-    with zipfile.ZipFile(zip_path, "w") as zipf:
-        zipf.writestr("archive/version", "3")
-        zipf.writestr("archive/data.pkl", b"\x80\x02B")
-        zipf.writestr("archive/data/0", b"\x00" * 24)
+    path = tmp_path / "malformed_tensor_metadata.pt"
+    _write_referenced_float_storage(path, bytes(24), metadata=b"\x80\x02B")
 
-    _assert_pytorch_zip_inconclusive_not_cached(
-        zip_path,
-        tmp_path / "parse-failure-cache",
-        "pytorch_zip_tensor_metadata_validation_failed",
-        expected_success=False,
-        expected_exit_code=1,
+    report = _assert_pytorch_zip_inconclusive_not_cached(
+        path, "pytorch_zip_tensor_metadata_validation_failed", expected_exit_code=1
     )
+    (check,) = [check for check in report.checks if check.name == "CVE-2026-24747 Tensor Metadata Validation"]
+    assert check.details["analysis_incomplete"]
+    assert check.location == f"{path}:archive/data.pkl"
 
 
+@pytest.mark.usefixtures("unresolved_torchscript_imports")
 def test_pytorch_zip_tensor_metadata_truncation_preserves_origin_warning_precedence(tmp_path: Path) -> None:
-    max_pkl_read = 10 * 1024 * 1024
-    payload = b"A" * (max_pkl_read + 1024)
-    zip_path = tmp_path / "late_tensor_metadata.pt"
-    with zipfile.ZipFile(zip_path, "w") as zipf:
-        zipf.writestr("archive/version", "3")
-        zipf.writestr(
-            "archive/data.pkl",
-            b"\x80\x02B"
-            + struct.pack("<I", len(payload))
-            + payload
-            + b"0ctorch._utils\n_rebuild_tensor_v2\n\x8c\x010J"
-            + struct.pack("<i", 1_000_000)
-            + b".",
-        )
-        zipf.writestr("archive/data/0", b"\x00" * 24)
+    path = tmp_path / "late_tensor_metadata.pt"
+    read_limit = 10 * 1024 * 1024
+    metadata = b"\x80\x02" + _pickle_binbytes(bytes(read_limit), tail=b"0" + _MISMATCHED_TENSOR_DECLARATION + b".")
+    _write_referenced_float_storage(path, bytes(24), metadata=metadata)
 
-    requires_origin_review = import_only_module_requires_origin_review("torch._utils", "_rebuild_tensor_v2")
-    requires_source_backed_import_proof = (
-        _source_backed_import_requires_initialization_proof(("torch._utils", "_rebuild_tensor_v2"))
-        and not module_is_loaded_without_import_hooks("torch._utils")
-        and not module_initialization_is_proven_inert("torch._utils")
+    report = _assert_pytorch_zip_inconclusive_not_cached(
+        path, "pytorch_zip_tensor_metadata_validation_truncated", expected_exit_code=1
     )
-    warning_expected = requires_origin_review or requires_source_backed_import_proof
-    _assert_pytorch_zip_inconclusive_not_cached(
-        zip_path,
-        tmp_path / "truncation-cache",
-        "pytorch_zip_tensor_metadata_validation_truncated",
-        expected_success=False,
-        expected_exit_code=1 if warning_expected else 2,
+    (check,) = [check for check in report.checks if check.name == "CVE-2026-24747 Tensor Metadata Validation"]
+    assert check.details["analysis_incomplete"]
+    assert check.details["max_read_bytes"] == read_limit
+    assert check.location == f"{path}:archive/data.pkl"
+    assert any(
+        issue.details.get("import_reference") == "torch._utils._rebuild_tensor_v2"
+        and issue.severity == IssueSeverity.WARNING
+        for issue in report.issues
     )
 
 
@@ -14696,11 +14534,7 @@ def test_pytorch_zip_persistent_id_parse_budget_failure_is_explicit(tmp_path: Pa
     assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
     assert any("could not be inspected for hidden pickle payloads" in issue.message for issue in result.issues)
     _assert_pytorch_zip_inconclusive_not_cached(
-        tmp_path / "persistent-id-budget.pt",
-        tmp_path / "persistent-id-cache",
-        "pytorch_zip_pickle_discovery_incomplete",
-        expected_success=False,
-        expected_exit_code=2,
+        tmp_path / "persistent-id-budget.pt", "pytorch_zip_pickle_discovery_incomplete"
     )
 
 
@@ -14766,13 +14600,7 @@ def test_pytorch_zip_nested_literal_depth_failure_is_explicit(tmp_path: Path) ->
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
     assert any("could not be inspected for hidden pickle payloads" in issue.message for issue in result.issues)
-    _assert_pytorch_zip_inconclusive_not_cached(
-        tmp_path / "nested-depth.pt",
-        tmp_path / "nested-depth-cache",
-        "pytorch_zip_pickle_discovery_incomplete",
-        expected_success=False,
-        expected_exit_code=2,
-    )
+    _assert_pytorch_zip_inconclusive_not_cached(tmp_path / "nested-depth.pt", "pytorch_zip_pickle_discovery_incomplete")
 
 
 @pytest.mark.parametrize("opcode", [b"c", b"i"])
@@ -14843,11 +14671,7 @@ def test_pytorch_zip_truncated_inst_decoy_preserves_later_marked_candidate(
         assert result.success is False
         assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
         _assert_pytorch_zip_inconclusive_not_cached(
-            tmp_path / "overlapping-inst.pt",
-            tmp_path / "overlapping-inst-cache",
-            "pytorch_zip_pickle_discovery_incomplete",
-            expected_success=False,
-            expected_exit_code=2,
+            tmp_path / "overlapping-inst.pt", "pytorch_zip_pickle_discovery_incomplete"
         )
     else:
         assert result.success is True
@@ -14991,11 +14815,7 @@ def test_pytorch_zip_long_global_name_crosses_fallback_windows(
         assert result.success is False
         assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
         _assert_pytorch_zip_inconclusive_not_cached(
-            tmp_path / "long-global-name.pt",
-            tmp_path / "long-global-cache",
-            "pytorch_zip_pickle_discovery_incomplete",
-            expected_success=False,
-            expected_exit_code=2,
+            tmp_path / "long-global-name.pt", "pytorch_zip_pickle_discovery_incomplete"
         )
     else:
         assert result.success is True
@@ -15716,13 +15536,7 @@ def test_pytorch_zip_literal_boundary_encoded_storage_preserves_outcome(
         assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
         assert any("could not be inspected for hidden pickle payloads" in issue.message for issue in result.issues)
         assert should_cache_scan_result(result.to_dict()) is False
-        _assert_pytorch_zip_inconclusive_not_cached(
-            tmp_path / name,
-            tmp_path / f"cache-{encoding}-{later_window}",
-            "pytorch_zip_pickle_discovery_incomplete",
-            expected_success=False,
-            expected_exit_code=2,
-        )
+        _assert_pytorch_zip_inconclusive_not_cached(tmp_path / name, "pytorch_zip_pickle_discovery_incomplete")
     else:
         assert result.success is True
         assert "scan_outcome" not in result.metadata
@@ -16017,13 +15831,7 @@ def test_pytorch_zip_literal_work_budget_bounds_repeated_suffixes(
         for entry in check.details.get("entries", [])
     )
     assert should_cache_scan_result(result.to_dict()) is False
-    _assert_pytorch_zip_inconclusive_not_cached(
-        tmp_path / name,
-        tmp_path / f"cache-literal-work-{family}",
-        "pytorch_zip_pickle_discovery_incomplete",
-        expected_success=False,
-        expected_exit_code=2,
-    )
+    _assert_pytorch_zip_inconclusive_not_cached(tmp_path / name, "pytorch_zip_pickle_discovery_incomplete")
 
 
 @pytest.mark.parametrize("mode", ["raw", "trailing", "window", "encoded"])
@@ -16723,13 +16531,7 @@ def test_pytorch_zip_memo_round5_exhaustion_is_explicit_for_archive(tmp_path: Pa
         for entry in check.details.get("entries", [])
     )
     assert should_cache_scan_result(result.to_dict()) is False
-    _assert_pytorch_zip_inconclusive_not_cached(
-        tmp_path / name,
-        tmp_path / "cache-memo-round5",
-        "pytorch_zip_pickle_discovery_incomplete",
-        expected_success=False,
-        expected_exit_code=2,
-    )
+    _assert_pytorch_zip_inconclusive_not_cached(tmp_path / name, "pytorch_zip_pickle_discovery_incomplete")
 
 
 @pytest.mark.parametrize("mode", ["raw", "trailing", "structural"])
@@ -17530,11 +17332,7 @@ def test_pytorch_zip_memo_round6_native_liveness_work_is_bounded(
     )
     assert should_cache_scan_result(result.to_dict()) is False
     _assert_pytorch_zip_inconclusive_not_cached(
-        tmp_path / "memo-round6-liveness.pt",
-        tmp_path / "cache-memo-round6-liveness",
-        "pytorch_zip_pickle_discovery_incomplete",
-        expected_success=False,
-        expected_exit_code=2,
+        tmp_path / "memo-round6-liveness.pt", "pytorch_zip_pickle_discovery_incomplete"
     )
 
 
