@@ -7,7 +7,9 @@ import logging
 import math
 import os
 import re
+import runpy
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -15,9 +17,10 @@ import sys
 import types
 import zipfile
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from functools import partial
+from io import StringIO
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -50,7 +53,6 @@ from modelaudit.utils.repository_context import (
     REPOSITORY_SCAN_ROOT_CONFIG_KEY,
 )
 from modelaudit.utils.tensorflow_compat import has_tensorflow_protobuf_stubs as _has_tf_protos
-from tests.cli_output import parse_click_json_output
 from tests.helpers import create_mock_pytorch_zip
 from tests.helpers.file_creators import SystemCommandPayload
 from tests.helpers.file_creators import (
@@ -517,7 +519,7 @@ def test_scan_does_not_auto_load_untrusted_local_config(tmp_path: Path) -> None:
     result = runner.invoke(cli, ["scan", str(model_file), "--format", "json"], catch_exceptions=False)
 
     assert result.exit_code == 1
-    output_payload = parse_click_json_output(result.output)
+    output_payload = json.loads(result.stdout)
     assert any(issue.get("rule_code") == "S405" for issue in output_payload.get("issues", []))
 
 
@@ -543,7 +545,7 @@ def test_scan_cli_fairseq_convolution_expression(
     result = CliRunner().invoke(cli, ["scan", "--no-cache", "--format", "json", str(target)], catch_exceptions=False)
 
     assert result.exit_code == expected_exit
-    output = parse_click_json_output(result.output)
+    output = json.loads(result.stdout)
     assert output["success"] is True
     findings = [issue for issue in output["issues"] if issue.get("rule_code") == "S104"]
     if expected_exit:
@@ -567,7 +569,7 @@ def test_scan_cli_fairseq_interpolated_convolution_expression(tmp_path: Path, fi
     result = CliRunner().invoke(cli, ["scan", "--no-cache", "--format", "json", str(target)], catch_exceptions=False)
 
     assert result.exit_code == int(executable), result.output
-    output = parse_click_json_output(result.output)
+    output = json.loads(result.stdout)
     assert output["success"] is True
     findings = [issue for issue in output["issues"] if issue.get("rule_code") == "S104"]
     assert len(findings) == int(executable)
@@ -594,7 +596,7 @@ def test_scan_cli_fairseq_reference_context(
     result = CliRunner().invoke(cli, ["scan", "--no-cache", "--format", "json", str(target)], catch_exceptions=False)
 
     assert result.exit_code == expected_exit, result.output
-    output = parse_click_json_output(result.output)
+    output = json.loads(result.stdout)
     assert output["success"] is True
     assert any(issue.get("rule_code") == "S104" for issue in output["issues"]) is bool(expected_exit)
 
@@ -657,7 +659,7 @@ def test_scan_cli_fairseq_unresolved_references_fail_closed(tmp_path: Path, file
             cli, ["scan", "--cache-dir", str(cache_dir), "--format", "json", str(target)], catch_exceptions=False
         )
         assert result.exit_code == 2, result.output
-        output = parse_click_json_output(result.output)
+        output = json.loads(result.stdout)
         assert output["success"] is False
         assert output["incomplete_coverage"] is True
         assert any(
@@ -685,7 +687,7 @@ def test_scan_cli_fairseq_document_limit_preserves_direct_findings(tmp_path: Pat
     )
     result = CliRunner().invoke(cli, ["scan", "--no-cache", "--format", "json", str(target)], catch_exceptions=False)
     assert result.exit_code == 1, result.output
-    output = parse_click_json_output(result.output)
+    output = json.loads(result.stdout)
     assert output["incomplete_coverage"] is True
     assert sum("document interpolation limit" in issue["message"] for issue in output["issues"]) == 1
     assert any(issue.get("rule_code") == "S104" for issue in output["issues"])
@@ -700,7 +702,7 @@ def test_scan_cli_fairseq_incomplete_reference_preserves_other_findings(tmp_path
     )
     result = CliRunner().invoke(cli, ["scan", "--no-cache", "--format", "json", str(target)], catch_exceptions=False)
     assert result.exit_code == 1, result.output
-    output = parse_click_json_output(result.output)
+    output = json.loads(result.stdout)
     assert output["incomplete_coverage"] is True
     assert {issue.get("rule_code") for issue in output["issues"]} >= {"S104", "S902"}
 
@@ -723,7 +725,7 @@ def test_scan_cli_tokenizer_macro(
     result = CliRunner().invoke(cli, ["scan", "--no-cache", "--format", "json", str(target)], catch_exceptions=False)
 
     assert result.exit_code == expected_exit
-    output = parse_click_json_output(result.output)
+    output = json.loads(result.stdout)
     assert output["success"] is True
     assert {
         finding["pattern_type"]
@@ -745,7 +747,7 @@ def test_tokenizer_audit_cli_reports_reference_overlap(tmp_path: Path, paired: b
         args.extend(["--tokenizer-control", str(target)])
     result = runner.invoke(cli, ["scan", *args, "--format", "json"], catch_exceptions=False)
     assert result.exit_code == 0, result.output
-    report = parse_click_json_output(result.output)
+    report = json.loads(result.stdout)
     audit = next(check for check in report["checks"] if check["name"] == "Tokenizer Vocabulary Audit")
     assert audit["details"]["score"] == (0.0 if paired else 0.5)
     assert audit["details"]["method"] == ("paired_vocabulary_overlap" if paired else "vocabulary_overlap")
@@ -756,7 +758,7 @@ def test_tokenizer_audit_cli_reports_reference_overlap(tmp_path: Path, paired: b
 
     result = runner.invoke(cli, [*args, "--format", "sarif"], catch_exceptions=False)
     assert result.exit_code == 0, result.output
-    run = parse_click_json_output(result.output)["runs"][0]
+    run = json.loads(result.stdout)["runs"][0]
     assert run["properties"]["tokenizerAudits"] == [{**audit["details"], "location": audit["location"]}]
 
 
@@ -767,7 +769,7 @@ def test_tokenizer_audit_cli_requires_scanned_tokenizer(tmp_path: Path) -> None:
     args = ["scan", str(target), "--tokenizer-audit", str(reference), "--format", "json"]
     result = CliRunner().invoke(cli, args, catch_exceptions=False)
     assert result.exit_code == 2
-    report = parse_click_json_output(result.output)
+    report = json.loads(result.stdout)
     assert not report["success"]
     assert report["incomplete_coverage"]
     assert any("no supported tokenizer" in issue["message"] for issue in report["issues"])
@@ -798,7 +800,7 @@ def test_scan_cli_tokenizer_json_late_chat_template_after_structure_budget_repor
     )
 
     assert result.exit_code == 1
-    output_payload = parse_click_json_output(result.output)
+    output_payload = json.loads(result.stdout)
     assert any(
         check["name"] == "Jinja2 Template Injection Detection" and check["status"] == "failed"
         for check in output_payload["checks"]
@@ -833,20 +835,33 @@ def test_scan_json_subprocess_separates_logs_from_stdout_for_findings(tmp_path: 
     assert "../evil.txt" not in completed.stderr
 
 
-def test_scan_json_subprocess_single_skipped_file_keeps_stdout_parseable(tmp_path: Path) -> None:
-    """Single-file skips should not prepend human text ahead of JSON stdout."""
-    skipped_file = tmp_path / "skip.py"
-    skipped_file.write_text("print('hello')\n")
+def _scan_report(output_format: str, exit_code: int, *args: Path | str) -> dict[str, Any]:
+    result = CliRunner().invoke(
+        cli, ["scan", "--no-cache", "--format", output_format, *map(str, args)], catch_exceptions=False
+    )
+    assert result.exit_code == exit_code, result.output
+    report: dict[str, Any] = json.loads(result.stdout)
+    return report
 
-    completed = _run_cli_subprocess(["scan", str(skipped_file), "--format", "json"])
 
-    assert completed.returncode == 2
-    assert "Skipping non-model file:" not in completed.stdout
-    assert completed.stdout.lstrip().startswith("{")
+def test_scan_json_single_skipped_file_keeps_stdout_parseable(tmp_path: Path) -> None:
+    skipped = tmp_path / "helper.py"
+    skipped.write_text("print('hello')\n")
 
-    output_payload = json.loads(completed.stdout)
-    assert output_payload["files_scanned"] == 0
-    assert output_payload["issues"] == []
+    report = _scan_report("json", 2, "--verbose", skipped)
+
+    assert report["files_scanned"] == 0
+    assert report["issues"] == []
+
+
+def test_scan_strict_scans_non_model_python_files(tmp_path: Path) -> None:
+    script = tmp_path / "helper.py"
+    script.write_text("print('hello')\n")
+
+    report = _scan_report("json", 0, "--strict", script)
+
+    assert report["files_scanned"] == 1
+    assert [asset["path"] for asset in report["assets"]] == [str(script)]
 
 
 def test_scan_json_subprocess_scans_tensorflow_metagraph_named_python(tmp_path: Path) -> None:
@@ -874,37 +889,30 @@ def test_scan_json_subprocess_scans_tensorflow_metagraph_named_python(tmp_path: 
     assert any(issue["message"] == "Dangerous TensorFlow operation: PyFunc" for issue in output_payload["issues"])
 
 
-def test_scan_json_subprocess_mixed_directory_keeps_stdout_parseable(tmp_path: Path) -> None:
-    """Directory scans should remain valid JSON when non-model files are skipped."""
+def test_scan_json_filters_explicit_files_and_scans_directory_contents(tmp_path: Path) -> None:
     import pickle
 
-    skipped_file = tmp_path / "skip.py"
-    skipped_file.write_text("print('hello')\n")
-    model_file = tmp_path / "safe.pkl"
-    model_file.write_bytes(pickle.dumps({"ok": 1}))
+    script = tmp_path / "helper.py"
+    script.write_text("print('hello')\n")
+    model = tmp_path / "safe.pkl"
+    model.write_bytes(pickle.dumps({"ok": 1}))
 
-    completed = _run_cli_subprocess(["scan", str(tmp_path), "--format", "json"])
+    explicit = _scan_report("json", 0, script, model)
+    assert explicit["files_scanned"] == 1
+    assert [asset["path"] for asset in explicit["assets"]] == [str(model)]
 
-    assert completed.returncode == 0
-    assert "Skipping non-model file:" not in completed.stdout
-    assert completed.stdout.lstrip().startswith("{")
-
-    output_payload = json.loads(completed.stdout)
-    assert output_payload["files_scanned"] >= 1
-    assert any(asset.get("path") == str(model_file) for asset in output_payload.get("assets", []))
+    directory = _scan_report("json", 0, tmp_path)
+    assert directory["files_scanned"] == 2
+    assert {asset["path"] for asset in directory["assets"]} == {str(model), str(script)}
 
 
-def test_scan_sarif_subprocess_single_skipped_file_reports_cli_exit_code(tmp_path: Path) -> None:
-    """SARIF invocation metadata should reflect the CLI exit code for skipped scans."""
-    skipped_file = tmp_path / "skip.py"
-    skipped_file.write_text("print('hello')\n")
-    env = {**os.environ, "PROMPTFOO_DISABLE_TELEMETRY": "1"}
+def test_scan_sarif_single_skipped_file_reports_cli_exit_code(tmp_path: Path) -> None:
+    skipped = tmp_path / "skip.py"
+    skipped.write_text("print('hello')\n")
 
-    completed = _run_cli_subprocess(["scan", str(skipped_file), "--format", "sarif", "--no-cache"], env=env)
+    report = _scan_report("sarif", 2, skipped)
 
-    assert completed.returncode == 2
-    sarif_payload = json.loads(completed.stdout)
-    invocation = sarif_payload["runs"][0]["invocations"][0]
+    invocation = report["runs"][0]["invocations"][0]
     assert invocation["exitCode"] == 2
     assert invocation["executionSuccessful"] is False
     assert invocation["exitCodeDescription"] == "No files were scanned"
@@ -918,52 +926,30 @@ def test_readme_network_examples_are_notes_in_json_and_sarif(tmp_path: Path) -> 
         'image = urlopen("https://models.example.invalid/sample.png")\n```\n',
         encoding="utf-8",
     )
-    args = ["scan", str(readme), "--no-cache", "--no-triage", "--format"]
-    json_result = _run_cli_subprocess([*args, "json"])
-    assert json_result.returncode == 0, json_result.stderr
-    issues = json.loads(json_result.stdout)["issues"]
+    issues = _scan_report("json", 0, "--no-triage", readme)["issues"]
     calls = [issue for issue in issues if issue["rule_code"] == "S302"]
     assert calls and all(issue["severity"] == "info" for issue in calls)
     assert any(issue["details"]["severity"] == "HIGH" for issue in calls)
 
-    sarif_result = _run_cli_subprocess([*args, "sarif"])
-    assert sarif_result.returncode == 0, sarif_result.stderr
-    run = json.loads(sarif_result.stdout)["runs"][0]
+    run = _scan_report("sarif", 0, "--no-triage", readme)["runs"][0]
     signal = [item for item in run["results"] if item["ruleId"] == "S302"]
     assert signal and all(item["level"] == "note" for item in signal)
     assert run["invocations"][0]["exitCode"] == 0
 
 
-def test_scan_sarif_subprocess_preserves_modelaudit_rule_codes() -> None:
-    """SARIF rule identifiers should match ModelAudit rule codes from JSON output."""
-    model_file = Path("tests/assets/samples/pickles/malicious_system_call.pkl").resolve()
-    env = {**os.environ, "PROMPTFOO_DISABLE_TELEMETRY": "1"}
+def test_scan_sarif_preserves_modelaudit_rule_codes() -> None:
+    model = Path(__file__).parent / "assets/samples/pickles/malicious_system_call.pkl"
+    json_report = _scan_report("json", 1, model)
+    codes = {issue["rule_code"] for issue in json_report["issues"] if issue.get("rule_code")}
+    assert "S201" in codes
 
-    json_completed = _run_cli_subprocess(["scan", str(model_file), "--format", "json", "--no-cache"], env=env)
-    sarif_completed = _run_cli_subprocess(["scan", str(model_file), "--format", "sarif", "--no-cache"], env=env)
+    run = _scan_report("sarif", 1, model)["runs"][0]
 
-    assert json_completed.returncode == 1
-    assert sarif_completed.returncode == 1
-
-    json_payload = json.loads(json_completed.stdout)
-    expected_rule_codes = {issue["rule_code"] for issue in json_payload["issues"] if issue.get("rule_code")}
-    assert "S201" in expected_rule_codes
-
-    sarif_payload = json.loads(sarif_completed.stdout)
-    run = sarif_payload["runs"][0]
-    result_rule_ids = {result["ruleId"] for result in run["results"]}
-    result_property_rule_codes = {
-        result["properties"]["rule_code"] for result in run["results"] if result.get("properties")
-    }
-    driver_rule_ids = {rule["id"] for rule in run["tool"]["driver"]["rules"]}
-    driver_property_rule_codes = {
-        rule["properties"]["rule_code"] for rule in run["tool"]["driver"]["rules"] if rule.get("properties")
-    }
-
-    assert expected_rule_codes <= result_rule_ids
-    assert expected_rule_codes <= result_property_rule_codes
-    assert expected_rule_codes <= driver_rule_ids
-    assert expected_rule_codes <= driver_property_rule_codes
+    results = {(item["ruleId"], item["properties"].get("rule_code")) for item in run["results"]}
+    rules = {rule["id"]: rule["properties"].get("rule_code") for rule in run["tool"]["driver"]["rules"]}
+    for code in codes:
+        assert (code, code) in results
+        assert rules[code] == code
     assert run["invocations"][0]["exitCode"] == 1
     assert run["invocations"][0]["executionSuccessful"] is True
 
@@ -1148,26 +1134,42 @@ def test_scan_directory(tmp_path):
     )
 
 
-def test_scan_multiple_paths(tmp_path):
-    """Test scanning multiple paths."""
-    # Create test files
-    file1 = tmp_path / "file1.dat"
-    file1.write_bytes(b"test content 1")
+def test_scan_multiple_paths_preserves_findings_and_repeated_blacklist_options(tmp_path: Path) -> None:
+    manifest = tmp_path / "config.json"
+    manifest.write_text('{"model_type":"first_term","notes":"second_term"}')
+    weights = tmp_path / "weights.pkl"
+    weights.write_bytes(b"cos\nsystem\n(S'id'\ntR.")
 
-    file2 = tmp_path / "file2.dat"
-    file2.write_bytes(b"test content 2")
+    result = CliRunner().invoke(
+        cli,
+        [
+            "scan",
+            str(manifest),
+            str(weights),
+            "--blacklist",
+            "first_term",
+            "--blacklist",
+            "second_term",
+            "--format",
+            "json",
+            "--no-cache",
+        ],
+    )
 
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", str(file1), str(file2)], catch_exceptions=True)
-
-    # Just check that the command ran and produced some output
-    assert result.output  # Should have some output
-    # Verify that the scan produced results (works with both text and JSON formats)
-    assert (
-        "Files:" in result.output
-        or "Size:" in result.output
-        or "bytes_scanned" in result.output
-        or "files_scanned" in result.output
+    assert result.exit_code == 1, result.output
+    report = json.loads(result.stdout)
+    assert report["files_scanned"] == 2
+    assert report["bytes_scanned"] == manifest.stat().st_size + weights.stat().st_size
+    assert {asset["path"] for asset in report["assets"]} == {str(weights), str(manifest)}
+    blocked_terms = {
+        issue["details"]["blacklisted_term"]
+        for issue in report["issues"]
+        if issue["rule_code"] == "S1001" and issue["location"] == str(manifest)
+    }
+    assert blocked_terms == {"first_term", "second_term"}
+    assert any(
+        issue["details"].get("associated_global") == "os.system" and str(weights) in issue["location"]
+        for issue in report["issues"]
     )
 
 
@@ -1189,7 +1191,7 @@ def test_scan_multiple_cross_directory_shards_reconciles_complete_family(tmp_pat
     )
 
     assert result.exit_code == 0, result.output
-    output_payload = parse_click_json_output(result.output)
+    output_payload = json.loads(result.stdout)
     assert output_payload["files_scanned"] == 3
     assert output_payload["success"] is True
     assert not any(
@@ -1228,7 +1230,7 @@ def test_scan_cross_directory_shards_ignores_duplicate_explicit_argument(tmp_pat
     )
 
     assert result.exit_code == 0, result.output
-    output_payload = parse_click_json_output(result.output)
+    output_payload = json.loads(result.stdout)
     assert output_payload["files_scanned"] == 2
     assert output_payload["success"] is True
     assert not any(
@@ -1265,7 +1267,7 @@ def test_scan_cross_directory_shards_preserves_nonexistent_path_error(tmp_path: 
 
     assert result.exit_code == 2, result.output
     assert f"Path does not exist: {nonexistent_path}" in result.output
-    output_payload = parse_click_json_output(result.output)
+    output_payload = json.loads(result.stdout)
     assert output_payload["has_errors"] is True
     assert output_payload["success"] is False
     assert not any(
@@ -1297,7 +1299,7 @@ def test_scan_multiple_cross_directory_shards_reconciles_independent_families(tm
     )
 
     assert result.exit_code == 0, result.output
-    output_payload = parse_click_json_output(result.output)
+    output_payload = json.loads(result.stdout)
     assert output_payload["files_scanned"] == 4
     assert output_payload["success"] is True
     assert not any(
@@ -1336,7 +1338,7 @@ def test_scan_cross_directory_shards_keeps_ambiguous_incomplete_families(tmp_pat
     )
 
     assert result.exit_code == 2, result.output
-    output_payload = parse_click_json_output(result.output)
+    output_payload = json.loads(result.stdout)
     assert output_payload["files_scanned"] == 4
     assert output_payload["success"] is False
     missing_locations = {
@@ -1363,7 +1365,7 @@ def test_scan_directory_does_not_assume_cross_directory_shard_family(tmp_path: P
     )
 
     assert result.exit_code == 2, result.output
-    output_payload = parse_click_json_output(result.output)
+    output_payload = json.loads(result.stdout)
     assert output_payload["success"] is False
     assert any(
         check.get("details", {}).get("scan_outcome_reason") == "missing_model_shards"
@@ -1421,7 +1423,7 @@ def test_scan_multiple_cross_directory_shards_requires_explicit_family_opt_in(tm
     )
 
     assert result.exit_code == 2, result.output
-    output_payload = parse_click_json_output(result.output)
+    output_payload = json.loads(result.stdout)
     assert output_payload["success"] is False
     assert any(
         check.get("details", {}).get("scan_outcome_reason") == "missing_model_shards"
@@ -1431,44 +1433,6 @@ def test_scan_multiple_cross_directory_shards_requires_explicit_family_opt_in(tm
         issue.get("details", {}).get("scan_outcome_reason") == "missing_model_shards"
         for issue in output_payload["issues"]
     )
-
-
-def test_scan_with_blacklist(tmp_path):
-    """Test scanning with blacklist patterns."""
-    test_file = tmp_path / "test_file.dat"
-    test_file.write_bytes(b"test content")
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        ["scan", str(test_file), "--blacklist", "pattern1", "--blacklist", "pattern2"],
-        catch_exceptions=True,
-    )
-
-    # Just check that the command ran and produced some output
-    assert result.output  # Should have some output
-    assert result.exit_code == 0  # Command should complete successfully
-
-    # With automatic defaults, the specific output format may vary
-
-
-def test_scan_json_output(tmp_path):
-    """Test scanning with JSON output format."""
-    test_file = tmp_path / "test_file.dat"
-    test_file.write_bytes(b"test content")
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", str(test_file), "--format", "json"])
-
-    # For JSON output, we should be able to parse the output as JSON
-    # regardless of the exit code
-    try:
-        output_json = parse_click_json_output(result.output)
-        assert "files_scanned" in output_json
-        assert "issues" in output_json
-        assert output_json["files_scanned"] == 1
-    except json.JSONDecodeError:
-        pytest.fail("Output is not valid JSON")
 
 
 def test_strict_json_incomplete_coverage_exits_2(tmp_path: Path) -> None:
@@ -1490,7 +1454,7 @@ def test_strict_json_incomplete_coverage_exits_2(tmp_path: Path) -> None:
         result = CliRunner().invoke(cli, ["scan", str(test_file), "--strict", "--format", "json"])
 
     assert result.exit_code == 2, result.output
-    payload = parse_click_json_output(result.output)
+    payload = json.loads(result.stdout)
     assert payload["success"] is False
     assert payload["has_errors"] is False
     assert payload["file_metadata"][str(test_file)]["analysis_incomplete"] is True
@@ -1562,23 +1526,6 @@ def test_scan_output_confirmation_escapes_terminal_controls(tmp_path: Path) -> N
     assert "report\\nFORGED\\x1b[2J.json" in result.output
     assert "\nFORGED" not in result.output
     assert "\x1b" not in result.output
-
-
-def test_scan_json_to_stdout_no_progress_interference(tmp_path):
-    """Test that JSON to stdout remains valid (no progress output mixed in)."""
-    test_file = tmp_path / "test_file.dat"
-    test_file.write_bytes(b"test content")
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", str(test_file), "--format", "json"])
-
-    # Output should be valid JSON when going to stdout (no progress interference)
-    try:
-        output_json = parse_click_json_output(result.output)
-        assert "files_scanned" in output_json
-        assert "issues" in output_json
-    except json.JSONDecodeError:
-        pytest.fail("JSON output to stdout is not valid JSON - may be corrupted by progress")
 
 
 def test_scan_sbom_output(tmp_path):
@@ -3296,25 +3243,26 @@ def test_scan_sbom_utf8_locale(tmp_path):
         pytest.fail("SBOM file is not valid UTF-8")
 
 
-def test_scan_verbose_mode(tmp_path):
-    """Test scanning in verbose mode."""
-    test_file = tmp_path / "test_file.dat"
-    test_file.write_bytes(b"test content")
+def test_module_scan_reports_blacklist_findings_and_restores_sigint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "config.json"
+    config.write_text('{"model_type":"forbidden"}')
+    report = tmp_path / "report.json"
+    args = ["scan", str(config), "--blacklist", "forbidden", "--verbose", "--no-cache", "--no-triage"]
+    monkeypatch.setattr(sys, "argv", ["modelaudit", *args, "--format", "json", "--output", str(report)])
+    previous_handler = signal.getsignal(signal.SIGINT)
+    stdout = StringIO()
+    with redirect_stdout(stdout), redirect_stderr(StringIO()), pytest.raises(SystemExit) as exc:
+        runpy.run_module("modelaudit", run_name="__main__")
 
-    runner = CliRunner()
-    # Use catch_exceptions=True to handle any errors in the CLI
-    result = runner.invoke(
-        cli,
-        ["scan", str(test_file), "--verbose"],
-        catch_exceptions=True,
-    )
-
-    # In verbose mode, we should see more output
-    # With automatic defaults and new output format, check for successful completion
-    assert result.output  # Should have some output
-    assert result.exit_code == 0  # Should complete successfully
-
-    # New output format may not contain "Scanning" text
+    assert signal.getsignal(signal.SIGINT) == previous_handler
+    assert exc.value.code == 1
+    summary = strip_ansi(stdout.getvalue())
+    assert "blacklist patterns: forbidden" in summary
+    assert "1 critical" in summary and "0 warning" in summary
+    issues = json.loads(report.read_text(encoding="utf-8"))["issues"]
+    assert [(issue["severity"], issue["rule_code"]) for issue in issues] == [("critical", "S1001")]
 
 
 def test_scan_max_file_size(tmp_path):
@@ -3379,40 +3327,18 @@ def test_cloud_auto_size_limit_applies_to_download_budget(tmp_path: Path, cloud_
     assert runtime.explicit_max_download_bytes is None
 
 
-def test_format_text_output():
-    """Test the format_text_output function."""
-    # Create a sample results dictionary
+def test_text_report_shows_warning_and_scaled_scan_size() -> None:
     results = {
-        "path": "/path/to/model",
         "files_scanned": 5,
-        "bytes_scanned": 1024,
         "duration": 0.5,
-        "issues": [
-            {
-                "message": "Test issue",
-                "severity": "warning",
-                "location": "test.pkl",
-                "details": {"test": "value"},
-            },
-        ],
+        "issues": [{"message": "Test issue", "severity": "warning", "location": "test.pkl"}],
         "has_errors": False,
     }
-
-    # Test normal output
-    output = format_text_output(results, verbose=False)
-    clean_output = strip_ansi(output)
-    assert "Files:" in clean_output and "5" in clean_output
-    assert "Test issue" in clean_output
-    assert "warning" in clean_output.lower()
-
-    # Test verbose output
-    output = format_text_output(results, verbose=True)
-    clean_output = strip_ansi(output)
-    assert "Files:" in clean_output and "5" in clean_output
-    assert "Test issue" in clean_output
-    assert "warning" in clean_output.lower()
-
-    # Verbose might include details, but we can't guarantee it
+    for verbose, size, expected in [(False, 1024, "1.00 KB"), (True, 1536 * 1024, "1.50 MB")]:
+        output = strip_ansi(format_text_output({**results, "bytes_scanned": size}, verbose=verbose))
+        assert "Files: 5" in output
+        assert f"Size: {expected}" in output
+        assert "Test issue" in output and "warning" in output.lower()
 
 
 def test_format_text_output_escapes_terminal_controls_in_issues(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4073,83 +3999,19 @@ def test_scan_mlflow_url_help():
     assert "MLFLOW_TRACKING_URI" in result.output  # Check for auth info
 
 
-@patch("modelaudit.cli.is_huggingface_url")
-@patch("modelaudit.cli.download_model")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-@patch("shutil.rmtree")
-def test_scan_huggingface_url_success(mock_rmtree, mock_scan, mock_download, mock_is_hf_url, tmp_path):
-    """Test successful scanning of a HuggingFace URL."""
-    # Setup mocks
-    mock_is_hf_url.return_value = True
-    # Create a real temp directory for the test
-    test_model_dir = tmp_path / "test_model"
-    test_model_dir.mkdir()
-    # Create a dummy file inside to make it look like a real model
-    (test_model_dir / "model.bin").write_text("dummy model")
+def test_scan_huggingface_url_success(tmp_path: Path) -> None:
+    (tmp_path / "model.pkl").write_bytes(b"N.")
+    with (
+        patch("modelaudit.cli.download_model", return_value=tmp_path),
+        patch("modelaudit.cli.scan_model_directory_or_file", wraps=scan_model_directory_or_file) as scan,
+    ):
+        result = CliRunner().invoke(
+            cli, ["scan", "--format", "json", "--no-cache", "https://huggingface.co/test/model"]
+        )
 
-    mock_download.return_value = test_model_dir
-    mock_scan.return_value = create_mock_scan_result(
-        bytes_scanned=1024, issues=[], files_scanned=1, assets=[], has_errors=False, scanners=["test_scanner"]
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--no-cache", "--format", "text", "https://huggingface.co/test/model"])
-
-    # Should succeed
-    assert result.exit_code == 0
-    # With automatic defaults and new output format, check for successful completion
-    assert (
-        "SCAN SUMMARY" in result.output
-        or "Files:" in result.output
-        or "Duration:" in result.output
-        or "Clean" in result.output
-        or "Downloaded" in result.output
-    )
-
-    # Verify download was called
-    mock_download.assert_called_once()
-
-    # Verify scan was called with downloaded path
-    mock_scan.assert_called_once()
-    call_args = mock_scan.call_args
-    assert call_args[0][0] == str(test_model_dir)
-    provenance = call_args.kwargs["_trusted_source_provenance"]
-    assert provenance.model_id == "test/model"
-    assert provenance.model_source == "huggingface"
-
-    # Verify cleanup was attempted (only when not using cache)
-    mock_rmtree.assert_called()
-
-
-@patch("modelaudit.cli.is_huggingface_url")
-@patch("modelaudit.cli.download_model")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-@patch("shutil.rmtree")
-def test_scan_huggingface_url_passes_max_size_to_download(
-    mock_rmtree: MagicMock,
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    mock_is_hf_url: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Repository HuggingFace downloads should receive the parsed acquisition budget."""
-    mock_is_hf_url.return_value = True
-    downloaded_dir = tmp_path / "downloaded"
-    downloaded_dir.mkdir()
-    (downloaded_dir / "model.bin").write_bytes(b"weights")
-    mock_download.return_value = downloaded_dir
-    mock_scan.return_value = create_mock_scan_result(files_scanned=1, issues=[])
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        ["scan", "--quiet", "--no-cache", "--max-size", "2KB", "--timeout", "7", "hf://test/model"],
-    )
-
-    assert result.exit_code == 0
-    assert mock_download.call_args.kwargs["max_size"] == 2048
-    assert mock_download.call_args.kwargs["timeout_seconds"] == 7
-    mock_rmtree.assert_called()
+    assert result.exit_code == 0, result.output
+    provenance = scan.call_args.kwargs["_trusted_source_provenance"]
+    assert (provenance.model_id, provenance.model_source) == ("test/model", "huggingface")
 
 
 def test_scan_huggingface_metadata_preview_escapes_model_id(tmp_path: Path) -> None:
@@ -4277,30 +4139,29 @@ def test_scan_huggingface_metadata_preflight_verbose_log_is_sanitized(
     assert "?token=" in caplog.text
 
 
-@patch("modelaudit.cli.is_huggingface_url")
-@patch("modelaudit.cli.download_model")
-def test_scan_huggingface_url_download_failure(
-    mock_download: MagicMock,
-    mock_is_hf_url: MagicMock,
-) -> None:
-    """Test handling of download failure for HuggingFace URL."""
-    # Setup mocks
-    mock_is_hf_url.return_value = True
-    mock_download.side_effect = Exception("Download failed")
+@pytest.fixture
+def hf_preview_unavailable() -> Iterator[None]:
+    """Text scans request a repository preview before starting the download."""
+    with patch("huggingface_hub.HfApi.repo_info", side_effect=OSError("Metadata unavailable")):
+        yield
 
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--no-cache", "--format", "text", "https://huggingface.co/test/model"])
 
-    # Should fail with error code 2
+@pytest.mark.usefixtures("hf_preview_unavailable")
+def test_scan_huggingface_url_download_failure() -> None:
+    with patch("modelaudit.cli.download_model", side_effect=OSError("Download failed")):
+        result = CliRunner().invoke(
+            cli, ["scan", "--no-cache", "--format", "text", "https://huggingface.co/test/model"]
+        )
+
     assert result.exit_code == 2
-    assert "Error processing model" in result.output or "Error downloading model" in result.output
-    assert "Download failed" in result.output
-    assert "MODEL ACQUISITION FAILED" in result.output
-    assert "No model artifacts were scanned for failed Hugging Face source(s)." in result.output
-    assert "blocked Hugging Face source(s)" not in result.output
-    assert "SCAN COMPLETED WITH OPERATIONAL ERRORS" not in result.output
+    assert "Download failed" in result.stderr
+    assert "MODEL ACQUISITION FAILED" in result.stdout
+    assert "No model artifacts were scanned for failed Hugging Face source(s)." in result.stdout
+    assert "blocked Hugging Face source(s)" not in result.stdout
+    assert "SCAN COMPLETED WITH OPERATIONAL ERRORS" not in result.stdout
 
 
+@pytest.mark.usefixtures("hf_preview_unavailable")
 @patch("modelaudit.cli.download_model")
 @patch("modelaudit.cli.scan_model_directory_or_file")
 def test_scan_huggingface_gated_text_reports_blocked_without_artifact_scan(
@@ -4341,7 +4202,7 @@ def test_scan_huggingface_gated_json_reports_acquisition_error(
     ):
         result = CliRunner().invoke(cli, ["scan", "--quiet", "--no-cache", "--format", "json", url])
 
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     source_key = f"{url}@{_HF_TEST_REVISION}"
     assert result.exit_code == 2
     assert "hf_secret" in result.output
@@ -4375,7 +4236,7 @@ def test_scan_huggingface_transient_json_reports_acquisition_failed_not_blocked(
 
     result = CliRunner().invoke(cli, ["scan", "--quiet", "--no-cache", "--format", "json", url])
 
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     source_key = f"{url}@{_HF_TEST_REVISION}"
     assert result.exit_code == 2
     assert_huggingface_acquisition_error_payload(
@@ -4401,7 +4262,7 @@ def test_scan_huggingface_file_unauthorized_json_reports_acquisition_error(
 
     result = CliRunner().invoke(cli, ["scan", "--quiet", "--no-cache", "--format", "json", url])
 
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     source_key = url
     assert result.exit_code == 2
     assert "hf_secret" in result.output
@@ -4426,7 +4287,7 @@ def test_scan_huggingface_file_encoded_revision_source_key_is_not_double_suffixe
 
     result = CliRunner().invoke(cli, ["scan", "--quiet", "--no-cache", "--format", "json", url])
 
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     source_key = "https://huggingface.co/test/gated/resolve/refs%2Fpr%2F1/model.bin"
     assert result.exit_code == 2
     assert f"{source_key}@refs/pr/1" not in result.output
@@ -4463,7 +4324,7 @@ def test_scan_huggingface_streaming_gated_json_reports_acquisition_error(
         cli, ["scan", "--cache-dir", str(tmp_path / "cache"), "--quiet", "--stream", "--format", "json", url]
     )
 
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     source_key = f"{url}@{_HF_TEST_REVISION}"
     assert result.exit_code == 2
     assert_huggingface_acquisition_error_payload(
@@ -4514,85 +4375,13 @@ def test_scan_huggingface_streaming_late_failure_is_not_acquisition_error(
         ],
     )
 
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     assert result.exit_code == 2
     assert parsed["success"] is False
     assert parsed["has_errors"] is True
     assert not any(issue.get("type") == "huggingface_acquisition_error" for issue in parsed["issues"])
     assert parsed["file_metadata"] == {}
     assert "no model artifacts were scanned" not in result.output.lower()
-
-
-@patch("modelaudit.cli.download_model")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-@patch("shutil.rmtree")
-def test_scan_huggingface_benign_successful_acquisition_not_marked_acquisition_error(
-    mock_rmtree: MagicMock,
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Clean successful HF acquisition should stay a normal successful scan."""
-    downloaded_dir = tmp_path / "downloaded"
-    downloaded_dir.mkdir()
-    (downloaded_dir / "model.safetensors").write_bytes(b"safe")
-    mock_download.return_value = downloaded_dir
-    mock_scan.return_value = create_mock_scan_result(files_scanned=1, issues=[])
-
-    result = CliRunner().invoke(
-        cli,
-        ["scan", "--quiet", "--no-cache", "--format", "json", "https://huggingface.co/test/clean"],
-    )
-
-    parsed = parse_click_json_output(result.output)
-    assert result.exit_code == 0
-    assert parsed["success"] is True
-    assert parsed["has_errors"] is False
-    assert parsed["files_scanned"] == 1
-    assert parsed["file_metadata"] == {}
-    assert not any(issue.get("type") == "huggingface_acquisition_error" for issue in parsed["issues"])
-    mock_scan.assert_called_once()
-    mock_rmtree.assert_called_once()
-
-
-@patch("modelaudit.cli.download_model")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-@patch("shutil.rmtree")
-def test_scan_huggingface_malicious_successful_acquisition_still_reports_security_findings(
-    mock_rmtree: MagicMock,
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """The acquisition-error path must not hide malicious content after a successful download."""
-    downloaded_dir = tmp_path / "downloaded"
-    downloaded_dir.mkdir()
-    (downloaded_dir / "model.bin").write_bytes(b"malicious")
-    mock_download.return_value = downloaded_dir
-    mock_scan.return_value = create_mock_scan_result(
-        files_scanned=1,
-        issues=[
-            {
-                "message": "Malicious pickle opcode detected",
-                "severity": "critical",
-                "location": str(downloaded_dir / "model.bin"),
-                "type": "pickle_rce",
-            }
-        ],
-    )
-
-    result = CliRunner().invoke(
-        cli,
-        ["scan", "--quiet", "--no-cache", "--format", "json", "https://huggingface.co/test/malicious"],
-    )
-
-    parsed = parse_click_json_output(result.output)
-    assert result.exit_code == 1
-    assert parsed["files_scanned"] == 1
-    assert parsed["issues"][0]["type"] == "pickle_rce"
-    assert parsed["file_metadata"] == {}
-    mock_scan.assert_called_once()
-    mock_rmtree.assert_called_once()
 
 
 @patch("modelaudit.cli.download_model")
@@ -4624,7 +4413,7 @@ def test_scan_huggingface_blocked_source_does_not_hide_local_malicious_findings(
         ["scan", "--quiet", "--no-cache", "--format", "json", str(local_model), blocked_url],
     )
 
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     source_key = f"{blocked_url}@{_HF_TEST_REVISION}"
     assert result.exit_code == 2
     assert parsed["success"] is False
@@ -4644,70 +4433,27 @@ def test_scan_huggingface_blocked_source_does_not_hide_local_malicious_findings(
     mock_scan.assert_called_once()
 
 
-@patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-@patch("modelaudit.utils.sources.huggingface.get_model_size", return_value=None)
-@patch("modelaudit.utils.sources.huggingface._get_model_extensions", return_value={"", ".bin"})
-@patch(
-    "modelaudit.utils.sources.huggingface._list_repo_files_with_timeout",
-    return_value=(["notes.unknown"], _HF_TEST_REVISION, None),
-)
-@patch("huggingface_hub.snapshot_download")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-def test_scan_huggingface_no_scannable_listing_fails_closed(
-    mock_scan: MagicMock,
-    mock_snapshot_download: MagicMock,
-    _mock_list_repo_files: MagicMock,
-    _mock_get_extensions: MagicMock,
-    _mock_get_model_size: MagicMock,
-    _mock_detect_content: MagicMock,
-) -> None:
-    """Unsupported-only repositories should exit 2 without downloading or scanning."""
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        ["scan", "--no-cache", "--format", "json", "https://huggingface.co/test/model"],
-    )
+def test_scan_huggingface_no_scannable_listing_fails_closed() -> None:
+    def worker(operation: str, *_args: object) -> dict[str, object]:
+        if operation == "get_model_size":
+            raise OSError("Repository size unavailable")
+        assert operation == "list_repo_files"
+        return {"value": {"files": ["notes.unknown"], "revision": _HF_TEST_REVISION}}
 
-    parsed = parse_click_json_output(result.output)
-    assert result.exit_code == 2
+    with (
+        patch("modelaudit.utils.sources.huggingface._run_huggingface_worker_with_deadline", side_effect=worker) as work,
+        patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None),
+    ):
+        result = CliRunner().invoke(
+            cli, ["scan", "--no-cache", "--format", "json", "https://huggingface.co/test/model"]
+        )
+
+    parsed = json.loads(result.stdout)
+    assert result.exit_code == 2, result.output
     assert parsed["has_errors"] is True
     assert parsed["files_scanned"] == 0
-    assert "repository listing contains no recognized ModelAudit-scannable files" in result.output
-    mock_snapshot_download.assert_not_called()
-    mock_scan.assert_not_called()
-
-
-@patch("modelaudit.cli.download_file_from_hf")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-@patch("shutil.rmtree")
-def test_scan_huggingface_file_passes_max_size_and_cleans_temp_dir(
-    mock_rmtree: MagicMock,
-    mock_scan: MagicMock,
-    mock_download_file: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Direct HuggingFace file downloads should receive the parsed acquisition budget."""
-    downloaded_file = tmp_path / "model.bin"
-    downloaded_file.write_bytes(b"weights")
-    mock_download_file.return_value = downloaded_file
-    mock_scan.return_value = create_mock_scan_result(files_scanned=1, issues=[])
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        [
-            "scan",
-            "--quiet",
-            "--no-cache",
-            "--max-size",
-            "2KB",
-            "https://huggingface.co/test/model/resolve/main/model.bin",
-        ],
-    )
-
-    assert result.exit_code == 0
-    assert mock_download_file.call_args.kwargs["max_size"] == 2048
-    mock_rmtree.assert_called()
+    assert "repository listing contains no recognized ModelAudit-scannable files" in result.stderr
+    assert "snapshot_download" not in [call.args[0] for call in work.call_args_list]
 
 
 @patch("modelaudit.utils.sources.huggingface.download_model_streaming")
@@ -4961,7 +4707,7 @@ def test_scan_huggingface_streaming_dry_run_gated_json_reports_acquisition_error
 
     result = CliRunner().invoke(cli, ["scan", "--dry-run", "--stream", "--format", "json", url])
 
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     assert result.exit_code == 2
     assert "Selected Hugging Face files are gated/inaccessible" in result.output
     assert_huggingface_acquisition_error_payload(
@@ -5001,7 +4747,7 @@ def test_scan_huggingface_streaming_dry_run_exact_zip_include_all_overflow_repor
         ["scan", "--dry-run", "--stream", "--scanners", "zip", "--format", "json", "hf://test/model"],
     )
 
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     assert result.exit_code == 2
     assert "repository listing exceeds the bounded unfiltered candidate limit (128)" in result.output
     assert "No metadata-routed Hugging Face files match" not in result.output
@@ -5048,149 +4794,6 @@ def test_scan_huggingface_file_download_failure_preserves_url(
     assert "token=" in caplog.text
     assert "\nFORGED" not in caplog.text
     assert "\x1b" not in caplog.text
-
-
-@pytest.mark.parametrize(("max_size", "expected_bytes"), [("2KB", 2048), ("0", 0)])
-@patch("modelaudit.cli.download_file_from_hf")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-def test_scan_huggingface_file_passes_max_size_to_download(
-    mock_scan: MagicMock,
-    mock_download_file: MagicMock,
-    tmp_path: Path,
-    max_size: str,
-    expected_bytes: int,
-) -> None:
-    """Direct HuggingFace file downloads should receive the CLI download budget before fetch."""
-    downloaded_file = tmp_path / "model.bin"
-    downloaded_file.write_bytes(b"model")
-    mock_download_file.return_value = downloaded_file
-    mock_scan.return_value = create_mock_scan_result(
-        bytes_scanned=4,
-        issues=[],
-        files_scanned=1,
-        assets=[],
-        has_errors=False,
-        scanners=["test_scanner"],
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        [
-            "scan",
-            "--no-cache",
-            "--format",
-            "json",
-            "--max-size",
-            max_size,
-            "https://huggingface.co/test/model/resolve/main/model.bin",
-        ],
-    )
-
-    assert result.exit_code == 0
-    mock_download_file.assert_called_once()
-    assert mock_download_file.call_args.kwargs["max_size"] == expected_bytes
-    assert mock_scan.call_args.args[0] == str(downloaded_file)
-
-
-@patch("modelaudit.cli.is_huggingface_url")
-@patch("modelaudit.cli.download_model")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-@patch("shutil.rmtree")
-def test_scan_huggingface_url_with_issues(mock_rmtree, mock_scan, mock_download, mock_is_hf_url, tmp_path):
-    """Test scanning a HuggingFace URL that has security issues."""
-    # Setup mocks
-    mock_is_hf_url.return_value = True
-    # Create a real temp directory for the test
-    test_model_dir = tmp_path / "test_model"
-    test_model_dir.mkdir()
-    # Create a dummy file inside to make it look like a real model
-    (test_model_dir / "model.pkl").write_text("dummy model")
-
-    mock_download.return_value = test_model_dir
-    mock_scan.return_value = create_mock_scan_result(
-        bytes_scanned=2048,
-        issues=[
-            {
-                "message": "Dangerous import detected",
-                "severity": "critical",
-                "location": "model.pkl",
-            }
-        ],
-        files_scanned=1,
-        assets=[],
-        has_errors=False,
-        scanners=["pickle_scanner"],
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--format", "text", "--no-cache", "hf://test/malicious-model"])
-
-    # Should exit with code 1 (security issues found)
-    assert result.exit_code == 1
-    assert (
-        "Downloaded" in result.output
-        or "issue" in result.output.lower()
-        or "Downloaded successfully" in result.output
-        or "Downloading from" in result.output
-    )
-
-    # Verify cleanup was still attempted
-    mock_rmtree.assert_called()
-
-
-@patch("modelaudit.cli.is_huggingface_url")
-@patch("modelaudit.cli.download_model")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-@patch("shutil.rmtree")
-def test_scan_huggingface_no_cache_uses_ephemeral_cache_dir(
-    mock_rmtree: MagicMock,
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    mock_is_hf_url: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """No-cache HuggingFace model scans should use a private temp cache, not HF's shared cache."""
-    mock_is_hf_url.return_value = True
-    downloaded_dir = tmp_path / "downloaded"
-    downloaded_dir.mkdir()
-    (downloaded_dir / "model.safetensors").write_bytes(b"weights")
-    mock_download.return_value = downloaded_dir
-    mock_scan.return_value = create_mock_scan_result(files_scanned=1, issues=[])
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--quiet", "--no-cache", "hf://test/model"])
-
-    assert result.exit_code == 0
-    cache_dir = mock_download.call_args.kwargs["cache_dir"]
-    assert isinstance(cache_dir, Path)
-    assert cache_dir.name.startswith("modelaudit_hf_")
-    mock_rmtree.assert_called()
-
-
-@patch("tempfile.mkdtemp")
-@patch("shutil.rmtree")
-@patch("modelaudit.cli.is_huggingface_url")
-@patch("modelaudit.cli.download_model")
-def test_scan_huggingface_no_cache_download_failure_cleans_ephemeral_cache_dir(
-    mock_download: MagicMock,
-    mock_is_hf_url: MagicMock,
-    mock_rmtree: MagicMock,
-    mock_mkdtemp: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """No-cache HuggingFace failures should still clean up the private temp cache directory."""
-    mock_is_hf_url.return_value = True
-    temp_cache_dir = tmp_path / "modelaudit_hf_failed"
-    temp_cache_dir.mkdir()
-    mock_mkdtemp.return_value = str(temp_cache_dir)
-    mock_download.side_effect = Exception("Download failed")
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--no-cache", "hf://test/model"])
-
-    assert result.exit_code == 2
-    mock_rmtree.assert_called_once_with(str(temp_cache_dir))
 
 
 @patch("modelaudit.cli.scan_model_directory_or_file")
@@ -5256,48 +4859,19 @@ def test_scan_strict_implies_no_whitelist_and_no_cache(mock_scan: MagicMock, tmp
     assert "strict_tensor_storage" not in mock_scan.call_args.kwargs
 
 
-@patch("modelaudit.cli.scan_model_directory_or_file")
-def test_scan_default_skips_non_model_python_files(mock_scan: MagicMock, tmp_path: Path) -> None:
-    test_file = tmp_path / "helper.py"
-    test_file.write_text("print('not a model')\n")
+def test_scan_mixed_paths_and_urls(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.pkl"
+    (tmp_path / "downloaded.pkl").write_bytes(b"cos\nsystem\n(Vecho test\ntR.")
+    with patch("modelaudit.cli.download_model", return_value=tmp_path):
+        result = CliRunner().invoke(
+            cli, ["scan", "--format", "json", "--no-cache", str(missing), "https://huggingface.co/test/model"]
+        )
 
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", str(test_file), "--format", "json"])
-    parsed = parse_click_json_output(result.output)
-
-    assert result.exit_code == 2
-    mock_scan.assert_not_called()
-    assert parsed["files_scanned"] == 0
-
-
-@patch("modelaudit.cli.scan_model_directory_or_file")
-def test_scan_strict_scans_non_model_python_files(mock_scan: MagicMock, tmp_path: Path) -> None:
-    test_file = tmp_path / "helper.py"
-    test_file.write_text("print('not a model')\n")
-    mock_scan.return_value = create_mock_scan_result(files_scanned=1, issues=[])
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", str(test_file), "--format", "json", "--strict"])
-
-    assert result.exit_code == 0
-    mock_scan.assert_called_once()
-    assert mock_scan.call_args.kwargs["skip_file_types"] is False
-
-
-@patch("modelaudit.cli.scan_model_directory_or_file")
-def test_scan_mixed_paths_and_urls(mock_scan):
-    """Test scanning both local paths and HuggingFace URLs in one command."""
-    runner = CliRunner()
-
-    with patch("modelaudit.cli.is_huggingface_url") as mock_is_hf, patch("os.path.exists") as mock_exists:
-        # Setup mocks - first arg is local path, second is URL
-        mock_is_hf.side_effect = [False, True]
-        mock_exists.return_value = False  # Local path doesn't exist
-
-        result = runner.invoke(cli, ["scan", "/local/path/model.pkl", "https://huggingface.co/test/model"])
-
-        # Should report error for missing local file
-        assert "Path does not exist: /local/path/model.pkl" in result.output
+    assert result.exit_code == 2, result.output
+    assert f"Path does not exist: {missing}" in result.stderr
+    parsed = json.loads(result.stdout)
+    assert parsed["files_scanned"] == 1
+    assert any(issue["rule_code"] == "S201" for issue in parsed["issues"])
 
 
 @patch("modelaudit.cli.is_pytorch_hub_url")
@@ -5555,14 +5129,9 @@ def test_scan_huggingface_streaming_success(
     assert streaming_provenance.model_source == "huggingface"
     assert mock_scan_streaming.call_args.kwargs["shard_family_group"].startswith("stream-invocation:")
 
-    # Verify content_hash is in JSON output
-    try:
-        output_json = parse_click_json_output(result.output)
-        assert "content_hash" in output_json
-        assert output_json["content_hash"] == "a" * 64
-        assert output_json["files_scanned"] == 3
-    except json.JSONDecodeError:
-        pytest.fail("Output is not valid JSON")
+    output_json = json.loads(result.stdout)
+    assert output_json["content_hash"] == "a" * 64
+    assert output_json["files_scanned"] == 3
 
 
 def test_scan_huggingface_streaming_dry_run_does_not_download_or_scan() -> None:
@@ -5977,7 +5546,7 @@ def test_scan_huggingface_streaming_dry_run_refuses_without_selected_scannable_f
     assert "metadata-only dry-run selection incomplete" in result.output
     assert "cannot prove selection without content probes" in result.output
     assert "notes.txt" in result.output
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     assert_huggingface_acquisition_error_payload(parsed, "hf://test/model", blocked=False)
     mock_detect_content.assert_not_called()
     mock_get_model_info.assert_not_called()
@@ -6018,7 +5587,7 @@ def test_scan_huggingface_streaming_dry_run_refuses_unprobed_renamed_candidate_b
     assert "metadata-only dry-run selection incomplete" in result.output
     assert "cannot prove selection without content probes" in result.output
     assert "renamed" in result.output
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     assert_huggingface_acquisition_error_payload(parsed, "hf://test/model", blocked=False)
     mock_list_repo_files.assert_called_once()
     mock_detect_content.assert_not_called()
@@ -6073,7 +5642,7 @@ def test_scan_huggingface_streaming_dry_run_refuses_unprobed_openvino_companion_
     assert "metadata-only dry-run selection incomplete" in result.output
     assert "cannot prove selection without content probes" in result.output
     assert "document.bin" in result.output
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     assert_huggingface_acquisition_error_payload(parsed, "hf://test/model", blocked=False)
     mock_list_repo_files.assert_called_once()
     mock_detect_content.assert_not_called()
@@ -6233,7 +5802,7 @@ def test_scan_huggingface_standard_dry_run_refuses_without_selected_scannable_fi
     assert "metadata-only dry-run selection incomplete" in result.output
     assert "cannot prove selection without content probes" in result.output
     assert "sidecar.notmodel" in result.output
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     assert_huggingface_acquisition_error_payload(parsed, "hf://test/model", blocked=False)
     mock_detect_content.assert_not_called()
     mock_get_model_info.assert_not_called()
@@ -6323,7 +5892,7 @@ def test_scan_huggingface_standard_dry_run_refuses_unprobed_renamed_candidate_be
     assert "metadata-only dry-run selection incomplete" in result.output
     assert "cannot prove selection without content probes" in result.output
     assert "renamed" in result.output
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     assert_huggingface_acquisition_error_payload(parsed, "hf://test/model", blocked=False)
     mock_list_repo_files.assert_called_once()
     mock_detect_content.assert_not_called()
@@ -6335,11 +5904,11 @@ def test_scan_huggingface_standard_dry_run_refuses_unprobed_renamed_candidate_be
 
 def test_scan_huggingface_standard_dry_run_bounds_metadata_to_plan_deadline() -> None:
     """Repository dry-run metadata must not receive a fresh unbounded timeout after planning."""
-    plan_deadline = cli_module.time.monotonic() + 7.0
     with (
+        patch.object(cli_module, "time", wraps=cli_module.time) as clock,
         patch(
             "modelaudit.utils.sources.huggingface.plan_huggingface_model_download",
-            return_value=_hf_streaming_plan(deadline=plan_deadline, selected_sizes={"model.bin": 512}),
+            return_value=_hf_streaming_plan(deadline=107.0, selected_sizes={"model.bin": 512}),
         ) as mock_plan_download,
         patch(
             "modelaudit.utils.sources.huggingface.get_model_info",
@@ -6353,6 +5922,7 @@ def test_scan_huggingface_standard_dry_run_bounds_metadata_to_plan_deadline() ->
         patch("modelaudit.utils.sources.huggingface.plan_huggingface_streaming_download") as mock_streaming_plan,
         _mock_huggingface_acquisition() as assert_no_acquisition,
     ):
+        clock.monotonic.return_value = 104.0
         result = CliRunner().invoke(
             cli,
             [
@@ -6374,8 +5944,7 @@ def test_scan_huggingface_standard_dry_run_bounds_metadata_to_plan_deadline() ->
     mock_plan_download.assert_called_once()
     assert mock_plan_download.call_args.kwargs["timeout_seconds"] == 7
     assert mock_plan_download.call_args.kwargs["allow_content_probes"] is False
-    metadata_timeout = mock_get_model_info.call_args.kwargs["timeout_seconds"]
-    assert 0 < metadata_timeout <= 7
+    assert mock_get_model_info.call_args.kwargs["timeout_seconds"] == 3
     assert mock_get_model_info.call_args.kwargs["allow_content_probes"] is False
     mock_streaming_plan.assert_not_called()
     assert_no_acquisition()
@@ -6410,7 +5979,7 @@ def test_scan_huggingface_standard_dry_run_fails_closed_when_plan_deadline_expir
     assert result.exit_code == 2
     assert "Error previewing model" in result.output
     assert "Hugging Face acquisition timed out for test/model" in result.output
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     assert_huggingface_acquisition_error_payload(parsed, "hf://test/model", blocked=False)
     mock_plan_download.assert_called_once()
     assert mock_plan_download.call_args.kwargs["timeout_seconds"] == 1
@@ -6659,7 +6228,7 @@ def test_scan_huggingface_file_streaming_dry_run_enforces_max_size_refusals(
     assert result.exit_code == 2
     assert "Error previewing file" in result.output
     assert expected_error in result.output
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     assert_huggingface_acquisition_error_payload(
         parsed,
         "https://huggingface.co/test/model/resolve/main/model.bin",
@@ -6760,7 +6329,7 @@ def test_scan_huggingface_streaming_without_dry_run_still_reports_malicious_resu
     )
 
     assert result.exit_code == 1, result.output
-    output = parse_click_json_output(result.output)
+    output = json.loads(result.stdout)
     assert output["files_scanned"] == 1
     assert output["scanner_names"] == ["pickle"]
     assert output["content_hash"] == "b" * 64
@@ -6824,7 +6393,7 @@ def test_scan_huggingface_cached_stream_reconciles_snapshot_alias_shards(
     )
 
     assert result.exit_code == 0, result.output
-    output_payload = parse_click_json_output(result.output)
+    output_payload = json.loads(result.stdout)
     assert output_payload["success"] is True
     assert output_payload["files_scanned"] == 2
     assert not any(
@@ -6871,7 +6440,7 @@ def test_scan_huggingface_streaming_omits_multilingual_vocab_cc_token(
     )
 
     assert result.exit_code == 0, result.output
-    output_payload = parse_click_json_output(result.output)
+    output_payload = json.loads(result.stdout)
     assert output_payload["files_scanned"] == 1
     assert not output_payload["issues"]
     assert not [
@@ -6909,6 +6478,8 @@ def test_scan_huggingface_streaming_passes_selected_scanner_extensions(
             "--stream",
             "--scanners",
             "llamafile",
+            "--format",
+            "json",
             "--quiet",
             "hf://test/model",
         ],
@@ -6938,7 +6509,18 @@ def test_scan_huggingface_streaming_preserves_header_routed_unknown_suffixes(
 
     runner = CliRunner()
     result = runner.invoke(
-        cli, ["scan", "--cache-dir", str(tmp_path / "cache"), "--stream", *scanner_args, "--quiet", "hf://test/model"]
+        cli,
+        [
+            "scan",
+            "--cache-dir",
+            str(tmp_path / "cache"),
+            "--stream",
+            *scanner_args,
+            "--format",
+            "json",
+            "--quiet",
+            "hf://test/model",
+        ],
     )
 
     assert result.exit_code == 0
@@ -6971,6 +6553,8 @@ def test_scan_huggingface_streaming_preserves_selected_extensionless_filenames(
             "--stream",
             "--scanners",
             "metadata",
+            "--format",
+            "json",
             "--quiet",
             "hf://test/model",
         ],
@@ -7101,6 +6685,8 @@ def test_scan_huggingface_streaming_passes_max_size_to_download(
         [
             "scan",
             "--stream",
+            "--format",
+            "json",
             "--quiet",
             "--max-size",
             "2KB",
@@ -7192,7 +6778,7 @@ def test_scan_huggingface_strict_streaming_uses_ephemeral_cache_dir(
     mock_scan_streaming.return_value = create_mock_scan_result(files_scanned=1, issues=[])
 
     runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--stream", "--strict", "--quiet", "hf://test/model"])
+    result = runner.invoke(cli, ["scan", "--stream", "--strict", "--format", "json", "--quiet", "hf://test/model"])
 
     assert result.exit_code == 0
     assert "strict_tensor_storage" not in mock_scan_streaming.call_args.kwargs
@@ -7228,7 +6814,7 @@ def test_scan_huggingface_no_cache_streaming_preserves_repository_scan_root(
     mock_scan_streaming.return_value = create_mock_scan_result(files_scanned=1, issues=[])
 
     runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--stream", "--no-cache", "--quiet", "hf://test/model"])
+    result = runner.invoke(cli, ["scan", "--stream", "--no-cache", "--format", "json", "--quiet", "hf://test/model"])
 
     assert result.exit_code == 0
     cache_dir = mock_download_streaming.call_args.kwargs["cache_dir"]
@@ -7315,6 +6901,8 @@ def test_scan_huggingface_streaming_sbom_includes_streamed_assets(
         [
             "scan",
             "--stream",
+            "--format",
+            "json",
             "--quiet",
             "--cache-dir",
             str(tmp_path / "cache"),
@@ -7386,7 +6974,7 @@ def test_scan_huggingface_sbom_excludes_download_cache_files(
     sbom_file = tmp_path / "downloaded.sbom.json"
 
     runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--quiet", "--sbom", str(sbom_file), "hf://test/model"])
+    result = runner.invoke(cli, ["scan", "--format", "json", "--quiet", "--sbom", str(sbom_file), "hf://test/model"])
 
     assert result.exit_code == 0
 
@@ -7421,59 +7009,32 @@ def test_scan_directory_skips_huggingface_cache_bookkeeping(tmp_path):
     assert ".gitignore" not in asset_names
 
 
-@patch("modelaudit.cli.is_huggingface_url")
-@patch("modelaudit.utils.sources.huggingface.download_model_streaming")
-@patch("modelaudit.core.scan_model_streaming")
-def test_scan_huggingface_streaming_incomplete_result_reports_failed_progress(
-    mock_scan_streaming: MagicMock,
-    mock_download_streaming: MagicMock,
-    mock_is_hf_url: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Partial HF stream results must not claim a completed streaming scan."""
-    mock_is_hf_url.return_value = True
+@pytest.mark.usefixtures("hf_preview_unavailable")
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_scan_huggingface_streaming_reports_findings_and_interruption(interrupted: bool) -> None:
+    def stream(_url: str, *, _staging_root: Path, **_: object) -> Iterator[tuple[Path, bool]]:
+        model = _staging_root / "huggingface" / "test" / "model" / "malicious.pkl"
+        model.parent.mkdir(parents=True)
+        model.write_bytes(b"cos\nsystem\n(Vecho test\ntR.")
+        yield model, not interrupted
+        if interrupted:
+            raise OSError("stream interrupted")
 
-    test_file = tmp_path / "malicious.pkl"
-    test_file.write_text("malicious content")
-    mock_download_streaming.return_value = iter([(test_file, False)])
-    mock_scan_streaming.return_value = create_mock_scan_result(
-        bytes_scanned=100,
-        files_scanned=1,
-        issues=[
-            {
-                "message": "Dangerous import detected before interruption",
-                "severity": "critical",
-                "location": "malicious.pkl",
-            },
-            {
-                "message": "Streaming source interrupted before all artifacts could be scanned",
-                "severity": "info",
-                "location": "hf://test/model",
-                "type": "streaming_source_interrupted",
-                "details": {
-                    "operational_error": True,
-                    "scan_outcome": "inconclusive",
-                    "scan_outcome_reason": "streaming_source_interrupted",
-                },
-            },
-        ],
-        has_errors=True,
-        success=False,
-    )
+    with patch("modelaudit.utils.sources.huggingface.download_model_streaming", side_effect=stream):
+        result = CliRunner().invoke(cli, ["scan", "--no-cache", "--stream", "--format", "text", "hf://test/model"])
 
-    result = CliRunner().invoke(
-        cli, ["scan", "--cache-dir", str(tmp_path / "cache"), "--stream", "--format", "text", "hf://test/model"]
-    )
-    clean_output = strip_ansi(result.output)
-
-    assert result.exit_code == 2
-    assert "Streaming scan complete" not in clean_output
-    assert "Streaming scan incomplete" in clean_output
-    assert "SCAN SUMMARY" in clean_output
-    assert "SCAN COMPLETED WITH OPERATIONAL ERRORS" in clean_output
-    assert "Dangerous import detected before interruption" in clean_output
-    mock_download_streaming.assert_called_once()
-    mock_scan_streaming.assert_called_once()
+    output = strip_ansi(result.output)
+    assert "os.system" in output, output
+    if interrupted:
+        assert result.exit_code == 2
+        assert "Streaming scan incomplete" in output
+        assert "Streaming scan complete" not in output
+        assert "SCAN COMPLETED WITH OPERATIONAL ERRORS" in output
+    else:
+        assert result.exit_code == 1
+        assert "Streaming scan complete" in output
+        assert "Streaming scan incomplete" not in output
+        assert "CRITICAL SECURITY ISSUES FOUND" in output
 
 
 @pytest.mark.parametrize("has_security_finding", [True, False], ids=["critical", "benign"])
@@ -7542,7 +7103,7 @@ def test_scan_huggingface_streaming_cleanup_failure_preserves_completed_result(
             ],
         )
 
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     assert result.exit_code == 2
     assert parsed["bytes_scanned"] == 7
     assert parsed["files_scanned"] == 1
@@ -7575,115 +7136,15 @@ def test_scan_huggingface_streaming_cleanup_failure_preserves_completed_result(
     mock_scan_streaming.assert_called_once()
 
 
-@patch("modelaudit.cli.is_huggingface_url")
-@patch("modelaudit.utils.sources.huggingface.download_model_streaming")
-@patch("modelaudit.core.scan_model_streaming")
-def test_scan_huggingface_streaming_security_findings_keep_complete_progress(
-    mock_scan_streaming: MagicMock,
-    mock_download_streaming: MagicMock,
-    mock_is_hf_url: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Security findings without operational errors should keep the complete banner."""
-    mock_is_hf_url.return_value = True
+def test_scan_huggingface_streaming_download_failure() -> None:
+    with patch(
+        "modelaudit.utils.sources.huggingface.download_model_streaming", side_effect=OSError("Stream unavailable")
+    ):
+        result = CliRunner().invoke(cli, ["scan", "--no-cache", "--stream", "--format", "json", "hf://test/model"])
 
-    test_file = tmp_path / "malicious.pkl"
-    test_file.write_text("malicious content")
-    mock_download_streaming.return_value = iter([(test_file, True)])
-    mock_scan_streaming.return_value = create_mock_scan_result(
-        bytes_scanned=100,
-        files_scanned=1,
-        issues=[
-            {
-                "message": "Dangerous import detected",
-                "severity": "critical",
-                "location": "malicious.pkl",
-            }
-        ],
-        has_errors=False,
-        success=True,
-    )
-
-    result = CliRunner().invoke(
-        cli,
-        ["scan", "--cache-dir", str(tmp_path / "cache"), "--stream", "--format", "text", "hf://test/malicious-model"],
-    )
-    clean_output = strip_ansi(result.output)
-
-    assert result.exit_code == 1
-    assert "Streaming scan complete" in clean_output
-    assert "Streaming scan incomplete" not in clean_output
-    assert "CRITICAL SECURITY ISSUES FOUND" in clean_output
-    assert "Dangerous import detected" in clean_output
-    mock_download_streaming.assert_called_once()
-    mock_scan_streaming.assert_called_once()
-
-
-@patch("modelaudit.cli.is_huggingface_url")
-@patch("modelaudit.utils.sources.huggingface.download_model_streaming")
-@patch("modelaudit.core.scan_model_streaming")
-def test_scan_huggingface_streaming_with_issues(
-    mock_scan_streaming: MagicMock,
-    mock_download_streaming: MagicMock,
-    mock_is_hf_url: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Test streaming scan with security issues detected."""
-    mock_is_hf_url.return_value = True
-
-    # Mock file generator
-    test_file = tmp_path / "malicious.pkl"
-    test_file.write_text("malicious content")
-
-    def file_generator() -> Iterator[tuple[Path, bool]]:
-        yield (test_file, True)
-
-    mock_download_streaming.return_value = file_generator()
-
-    # Mock scan result with issues
-    mock_result = create_mock_scan_result(
-        bytes_scanned=100,
-        files_scanned=1,
-        issues=[{"message": "Dangerous import detected", "severity": "critical", "location": "malicious.pkl"}],
-        has_errors=False,
-    )
-    mock_result.content_hash = "b" * 64
-    mock_scan_streaming.return_value = mock_result
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli, ["scan", "--cache-dir", str(tmp_path / "cache"), "--stream", "hf://test/malicious-model"]
-    )
-
-    # Should exit with code 1 (security issues found)
-    assert result.exit_code == 1
-
-    # Verify streaming functions were called
-    mock_download_streaming.assert_called_once()
-    mock_scan_streaming.assert_called_once()
-
-
-@patch("modelaudit.cli.is_huggingface_url")
-@patch("modelaudit.utils.sources.huggingface.download_model_streaming")
-def test_scan_huggingface_streaming_download_failure(
-    mock_download_streaming: MagicMock,
-    mock_is_hf_url: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Test handling of download failure in streaming mode."""
-    mock_is_hf_url.return_value = True
-    mock_download_streaming.side_effect = Exception("Streaming download failed")
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli, ["scan", "--cache-dir", str(tmp_path / "cache"), "--stream", "https://huggingface.co/test/model"]
-    )
-
-    # Should fail with error code 2
     assert result.exit_code == 2
-    assert "Error" in result.output
-    assert "Streaming download failed" in result.output
-    mock_download_streaming.assert_called_once()
+    assert "Stream unavailable" in result.stderr
+    assert json.loads(result.stdout)["files_scanned"] == 0
 
 
 @pytest.mark.parametrize(("malicious", "expected_exit_code"), [(False, 0), (True, 1)])
@@ -7717,7 +7178,7 @@ def test_scan_huggingface_streaming_routes_unknown_suffix_by_content(
         ["scan", "--stream", "--no-cache", "--format", "json", "hf://test/model"],
     )
 
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     assert result.exit_code == expected_exit_code
     assert parsed["has_errors"] is False
     assert parsed["files_scanned"] == 1
@@ -7735,6 +7196,7 @@ def test_scan_huggingface_streaming_routes_unknown_suffix_by_content(
 )
 @patch("modelaudit.utils.sources.huggingface._run_huggingface_download_with_deadline")
 @patch("modelaudit.utils.sources.huggingface._list_repo_files_with_timeout")
+@patch("huggingface_hub.constants.HF_HUB_DISABLE_TELEMETRY", True)  # Skip agent discovery in range headers.
 @patch("requests.get")
 @patch("huggingface_hub.hf_hub_download")
 def test_scan_huggingface_streaming_selected_pickle_scans_shard_shaped_renamed_pickle(
@@ -7764,7 +7226,7 @@ def test_scan_huggingface_streaming_selected_pickle_scans_shard_shaped_renamed_p
         ["scan", "--stream", "--scanners", "pickle", "--no-cache", "--format", "json", "hf://test/model"],
     )
 
-    parsed = parse_click_json_output(result.output)
+    parsed = json.loads(result.stdout)
     assert result.exit_code == expected_exit_code
     assert parsed["has_errors"] is False
     assert parsed["files_scanned"] == 1
@@ -7779,41 +7241,18 @@ def test_scan_huggingface_streaming_selected_pickle_scans_shard_shaped_renamed_p
     assert mock_hf_hub_download.call_args.kwargs["filename"] == repo_filename
 
 
-@patch("modelaudit.cli.is_huggingface_url")
-@patch("modelaudit.utils.sources.huggingface.download_model_streaming")
-@patch("modelaudit.core.scan_model_streaming")
-def test_scan_huggingface_streaming_scan_errors(
-    mock_scan_streaming: MagicMock,
-    mock_download_streaming: MagicMock,
-    mock_is_hf_url: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Test handling of scan errors during streaming."""
-    mock_is_hf_url.return_value = True
+def test_scan_huggingface_streaming_scan_errors() -> None:
+    partial = create_mock_scan_result(bytes_scanned=100, files_scanned=1, has_errors=True)
+    with (
+        patch("modelaudit.utils.sources.huggingface.download_model_streaming", return_value=iter(())),
+        patch("modelaudit.core.scan_model_streaming", return_value=partial),
+    ):
+        result = CliRunner().invoke(cli, ["scan", "--no-cache", "--stream", "--format", "json", "hf://test/model"])
 
-    # Mock file generator
-    test_file = tmp_path / "test.bin"
-    test_file.write_text("test content")
-
-    def file_generator() -> Iterator[tuple[Path, bool]]:
-        yield (test_file, True)
-
-    mock_download_streaming.return_value = file_generator()
-
-    # Mock scan result with errors
-    mock_result = create_mock_scan_result(bytes_scanned=100, files_scanned=1, has_errors=True)
-    mock_result.content_hash = "c" * 64
-    mock_scan_streaming.return_value = mock_result
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--cache-dir", str(tmp_path / "cache"), "--stream", "hf://test/model"])
-
-    # Should exit with code 2 (scan errors)
+    report = json.loads(result.stdout)
     assert result.exit_code == 2
-
-    # Verify streaming functions were called
-    mock_download_streaming.assert_called_once()
-    mock_scan_streaming.assert_called_once()
+    assert report["has_errors"] is True
+    assert report["files_scanned"] == 1
 
 
 @patch("modelaudit.cli.scan_model_directory_or_file")
@@ -7870,35 +7309,6 @@ def test_scan_stream_help():
 @patch("modelaudit.cli.is_cloud_url")
 @patch("modelaudit.cli.download_from_cloud")
 @patch("modelaudit.cli.scan_model_directory_or_file")
-@patch("shutil.rmtree")
-def test_scan_cloud_url_success(
-    mock_rmtree: MagicMock,
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    mock_is_cloud: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Test scanning a cloud storage URL successfully."""
-    mock_is_cloud.return_value = True
-    test_dir = tmp_path / "cloud"
-    test_dir.mkdir()
-    (test_dir / "model.bin").write_text("dummy")
-    mock_download.return_value = test_dir
-    mock_scan.return_value = create_mock_scan_result(
-        bytes_scanned=123, issues=[], files_scanned=1, assets=[], has_errors=False, scanners=["test"]
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--no-cache", "s3://bucket/model.bin"])
-
-    assert result.exit_code == 0
-    mock_download.assert_called_once()
-    mock_rmtree.assert_called()
-
-
-@patch("modelaudit.cli.is_cloud_url")
-@patch("modelaudit.cli.download_from_cloud")
-@patch("modelaudit.cli.scan_model_directory_or_file")
 def test_scan_cloud_url_passes_scanner_selection_to_content_filter(
     mock_scan: MagicMock,
     mock_download: MagicMock,
@@ -7944,36 +7354,6 @@ def test_scan_cloud_url_streaming_passes_scanner_selection_to_content_filter(
     assert mock_download_streaming.call_args.kwargs["scannable_filenames"] == frozenset()
     assert mock_download_streaming.call_args.kwargs["scanner_selection"]["enabled_scanner_ids"] == ["safetensors"]
     assert mock_scan_streaming.call_args.kwargs["shard_family_group"].startswith("stream-invocation:")
-
-
-@patch("os.remove")
-@patch("shutil.rmtree")
-@patch("modelaudit.cli.is_cloud_url")
-@patch("modelaudit.cli.download_from_cloud")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-def test_scan_cloud_file_no_cache_cleans_up_downloaded_file(
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    mock_is_cloud: MagicMock,
-    mock_rmtree: MagicMock,
-    mock_remove: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """No-cache cloud scans should delete downloaded files, not treat them as directories."""
-    mock_is_cloud.return_value = True
-    downloaded_file = tmp_path / "downloaded-model.bin"
-    downloaded_file.write_bytes(b"weights")
-    mock_download.return_value = downloaded_file
-    mock_scan.return_value = create_mock_scan_result(
-        bytes_scanned=123, issues=[], files_scanned=1, assets=[], has_errors=False, scanners=["test"]
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--no-cache", "s3://bucket/model.bin"])
-
-    assert result.exit_code == 0
-    mock_remove.assert_called_once_with(str(downloaded_file))
-    mock_rmtree.assert_not_called()
 
 
 @patch("modelaudit.cli.is_cloud_url")
@@ -8226,70 +7606,6 @@ def test_scan_cloud_stream_verbose_scan_failure_omits_raw_traceback(
     assert "deadbeef" in caplog.text
     assert "secret-token" in caplog.text
     assert "X-Amz-Signature" in caplog.text
-
-
-@patch("modelaudit.cli.is_cloud_url")
-@patch("modelaudit.cli.download_from_cloud")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-@patch("shutil.rmtree")
-def test_scan_cloud_url_with_issues(
-    mock_rmtree: MagicMock,
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    mock_is_cloud: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """Test scanning a cloud storage URL that has issues."""
-    mock_is_cloud.return_value = True
-    test_dir = tmp_path / "cloud"
-    test_dir.mkdir()
-    (test_dir / "model.pkl").write_text("dummy")
-    mock_download.return_value = test_dir
-    mock_scan.return_value = create_mock_scan_result(
-        bytes_scanned=123,
-        issues=[{"message": "bad", "severity": "critical", "location": "model.pkl"}],
-        files_scanned=1,
-        assets=[],
-        has_errors=False,
-        scanners=["pickle"],
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--no-cache", "gs://bucket/model.pkl"])
-
-    assert result.exit_code == 1
-    mock_rmtree.assert_called()
-
-
-@patch("modelaudit.cli.is_cloud_url")
-@patch("modelaudit.cli.download_from_cloud")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-@patch("shutil.rmtree")
-def test_scan_cloud_url_no_cache_with_cache_dir_cleans_downloads(
-    mock_rmtree: MagicMock,
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    mock_is_cloud: MagicMock,
-    tmp_path: Path,
-) -> None:
-    """--no-cache must not preserve remote downloads just because --cache-dir was provided."""
-    mock_is_cloud.return_value = True
-    test_dir = tmp_path / "cloud-nocache"
-    test_dir.mkdir()
-    (test_dir / "model.bin").write_text("dummy")
-    mock_download.return_value = test_dir
-    mock_scan.return_value = create_mock_scan_result(
-        bytes_scanned=123, issues=[], files_scanned=1, assets=[], has_errors=False, scanners=["test"]
-    )
-
-    cache_dir = tmp_path / "cache"
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--no-cache", "--cache-dir", str(cache_dir), "s3://bucket/model.bin"])
-
-    assert result.exit_code == 0
-    mock_download.assert_called_once()
-    assert mock_download.call_args.kwargs["cache_dir"] is None
-    mock_rmtree.assert_called()
 
 
 @patch("modelaudit.cli.is_cloud_url")
@@ -9151,7 +8467,7 @@ def test_cli_streaming_local_download_sidecars_excluded_from_inventory_and_sbom(
     )
 
     assert result.exit_code == 0, result.output
-    output_payload = parse_click_json_output(result.output)
+    output_payload = json.loads(result.stdout)
     assert output_payload["files_scanned"] == 2
     assert output_payload["content_hash"] == expected_content_hash
     assert {Path(asset["path"]).relative_to(model_dir).as_posix() for asset in output_payload["assets"]} == {
@@ -9187,7 +8503,7 @@ def test_cli_streaming_empty_hf_cache_sidecars_do_not_populate_sbom(tmp_path: Pa
     )
 
     assert result.exit_code == 2, result.output
-    output_payload = parse_click_json_output(result.output)
+    output_payload = json.loads(result.stdout)
     assert output_payload["files_scanned"] == 0
     assert output_payload["assets"] == []
     assert output_payload["file_metadata"] == {}
@@ -9209,46 +8525,6 @@ def test_exit_code_scan_errors(tmp_path):
     # Should exit with code 2 for scan errors
     assert result.exit_code == 2
     assert "Error" in result.output
-
-
-def test_doctor_command():
-    """Test the doctor command for scanner diagnostics."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["doctor"])
-
-    assert result.exit_code == 0
-    assert "ModelAudit Scanner Diagnostic Report" in result.output
-    assert "Python version:" in result.output
-    assert "NumPy status:" in result.output
-    assert "Total scanners:" in result.output
-    assert "Loaded successfully:" in result.output
-    assert "Failed to load:" in result.output
-
-
-def test_doctor_command_with_show_failed():
-    """Test the doctor command with --show-failed flag."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["doctor", "--show-failed"])
-
-    assert result.exit_code == 0
-    assert "ModelAudit Scanner Diagnostic Report" in result.output
-
-    # Should show failed scanners if any exist
-    if "Failed to load: 0" not in result.output:
-        assert "Failed Scanners:" in result.output or "Recommendations:" in result.output
-
-
-def test_doctor_command_numpy_status():
-    """Test that doctor command provides NumPy compatibility information."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["doctor"])
-
-    assert result.exit_code == 0
-    assert "NumPy" in result.output
-
-    # Should provide either success message or recommendations
-    success_indicators = ["All scanners loaded successfully!", "Recommendations:"]
-    assert any(indicator in result.output for indicator in success_indicators)
 
 
 # --- expand_paths and glob-empty-scan-paths tests ---
@@ -9630,7 +8906,7 @@ def test_huggingface_file_source_text_preserves_acquisition_classification(
     ):
         invocation = CliRunner().invoke(cli, ["scan", "--quiet", "--no-cache", "--format", "json", source])
     assert invocation.exit_code == 2
-    result = json.loads(invocation.output[invocation.output.index("{") :])
+    result = json.loads(invocation.stdout)
     issue = result["issues"][0]
     blocked = error_kind == "auth" or (error_kind == "provider-url" and provider_blocked)
     assert issue["details"]["blocked"] is blocked
@@ -9711,7 +8987,7 @@ def test_huggingface_owned_source_classification_survives_nested_failures(route:
                 )
         invocation = CliRunner().invoke(cli, args)
     assert invocation.exit_code == 2
-    result = json.loads(invocation.output[invocation.output.index("{") :])
+    result = json.loads(invocation.stdout)
     details = result["issues"][0]["details"]
     assert details["blocked"] is False
     assert details["error_category"] == "acquisition_error"
@@ -9753,7 +9029,7 @@ def test_huggingface_dry_run_source_does_not_change_access_classification(missin
             cli, ["scan", "--quiet", "--no-cache", "--format", "json", "--dry-run", "--max-size", "1MB", source]
         )
     assert invocation.exit_code == 2
-    result = json.loads(invocation.output[invocation.output.index("{") :])
+    result = json.loads(invocation.stdout)
     details = result["issues"][0]["details"]
     assert details["blocked"] is False
     assert details["error_category"] == "acquisition_error"

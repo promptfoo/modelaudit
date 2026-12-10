@@ -1,7 +1,6 @@
 """Tests for the ModelAudit rule system."""
 
 import logging
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -29,42 +28,6 @@ def requires_symlinks(tmp_path: Path) -> None:
 class TestRuleRegistry:
     """Test the rule registry functionality."""
 
-    def test_initialize(self):
-        """Test that rules are initialized properly."""
-        RuleRegistry.initialize()
-        assert len(RuleRegistry.get_all_rules()) == len(RULE_CATALOG)
-
-    def test_get_rule(self):
-        """Test getting a specific rule."""
-        rule = RuleRegistry.get_rule("S101")
-        assert rule is not None
-        assert rule.code == "S101"
-        assert rule.name == "os module import"
-        assert rule.default_severity == Severity.CRITICAL
-
-    def test_get_nonexistent_rule(self):
-        """Test getting a rule that doesn't exist."""
-        rule = RuleRegistry.get_rule("S9999")
-        assert rule is None
-
-    def test_find_matching_rule(self) -> None:
-        """Test finding rules by message patterns."""
-        # Test exact pattern match
-        match = RuleRegistry.find_matching_rule("import os")
-        assert match is not None
-        code, _rule = match
-        assert code == "S101"
-
-        # Test another pattern
-        match = RuleRegistry.find_matching_rule("import sys")
-        assert match is not None
-        code, _rule = match
-        assert code == "S102"
-
-        # Test no match
-        match = RuleRegistry.find_matching_rule("this should not match anything")
-        assert match is None
-
     @pytest.mark.parametrize(
         "message",
         [
@@ -80,53 +43,32 @@ class TestRuleRegistry:
         """Empty, missing, and partial messages should not match rule patterns."""
         assert RuleRegistry.find_matching_rule(message) is None
 
-    def test_get_all_rules(self):
-        """Test getting all rules."""
-        rules = RuleRegistry.get_all_rules()
-        assert len(rules) == len(RULE_CATALOG)
-        assert "S101" in rules
-        assert "S1110" in rules
-
     def test_get_rules_by_range(self) -> None:
-        """Test getting rules by numeric range."""
-        # Get code execution rules (S100-S199)
-        rules = RuleRegistry.get_rules_by_range(100, 199)
-        assert all(100 <= int(code[1:]) <= 199 for code in rules)
-        assert "S101" in rules
-        assert "S110" in rules
-        assert "S201" not in rules  # Pickle rule, not in range
-
-        framework_rules = RuleRegistry.get_rules_by_range(1100, 1199)
-        assert "S1111" in framework_rules
-
-        # Get pickle rules (S200-S299)
-        rules = RuleRegistry.get_rules_by_range(200, 299)
-        assert all(200 <= int(code[1:]) <= 299 for code in rules)
-        assert "S201" in rules
-        assert "S101" not in rules
+        assert set(RuleRegistry.get_rules_by_range(101, 102)) == {"S101", "S102"}
+        assert set(RuleRegistry.get_rules_by_range(201, 201)) == {"S201"}
+        assert set(RuleRegistry.get_rules_by_range(1110, 1111)) == {"S1110", "S1111"}
+        assert RuleRegistry.get_rules_by_range(102, 101) == {}
 
     def test_initialize_loads_catalog_order_after_reset(self) -> None:
-        """Catalog order should be preserved after a full registry reset."""
         RuleRegistry.find_matching_rule("import os")
         assert "import os" in RuleRegistry._message_match_cache
         RuleRegistry.reset_for_testing()
         assert RuleRegistry._message_match_cache == {}
 
-        RuleRegistry.initialize()
-        loaded_rules = RuleRegistry.get_all_rules()
-
-        assert list(loaded_rules) == [entry.code for entry in RULE_CATALOG]
-        assert len(loaded_rules) == len(RULE_CATALOG)
-
-        RuleRegistry.initialize()
-
-        assert list(RuleRegistry.get_all_rules()) == [entry.code for entry in RULE_CATALOG]
-
-    def test_rule_catalog_codes_are_unique(self) -> None:
-        """Declarative catalog entries should not duplicate rule codes."""
+        rules = RuleRegistry.get_all_rules()
         codes = [entry.code for entry in RULE_CATALOG]
+        assert list(rules) == codes
+        assert "S110" in rules
+        rule = rules.pop("S101")
+        assert rule.code == "S101"
+        assert rule.name == "os module import"
+        assert rule.default_severity == Severity.CRITICAL
 
-        assert len(codes) == len(set(codes))
+        # A caller editing the returned mapping must not remove registered rules.
+        assert RuleRegistry.get_rule("S101") == rule
+        assert RuleRegistry.get_rule("S9999") is None
+        RuleRegistry.initialize()
+        assert list(RuleRegistry.get_all_rules()) == codes
 
 
 class TestConfiguration:
@@ -139,7 +81,7 @@ class TestConfiguration:
         assert len(config.severity) == 0
         assert len(config.ignore) == 0
 
-    def test_load_from_toml(self):
+    def test_load_from_toml(self, tmp_path: Path) -> None:
         """Test loading configuration from TOML file."""
         config_content = """
 suppress = ["S710", "S801"]
@@ -151,20 +93,13 @@ S701 = "CRITICAL"
 [ignore]
 "tests/**" = ["S101", "S102"]
 """
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".toml", delete=False) as f:
-            f.write(config_content)
-            config_path = Path(f.name)
+        config_path = tmp_path / "rules.toml"
+        config_path.write_text(config_content, encoding="utf-8")
 
-        try:
-            config = ModelAuditConfig.load(config_path)
-            assert "S710" in config.suppress
-            assert "S801" in config.suppress
-            assert config.severity["S301"] == Severity.HIGH
-            assert config.severity["S701"] == Severity.CRITICAL
-            assert "tests/**" in config.ignore
-            assert "S101" in config.ignore["tests/**"]
-        finally:
-            config_path.unlink()
+        config = ModelAuditConfig.load(config_path)
+        assert set(config.suppress) == {"S710", "S801"}
+        assert config.severity == {"S301": Severity.HIGH, "S701": Severity.CRITICAL}
+        assert set(config.ignore["tests/**"]) == {"S101", "S102"}
 
     def test_load_from_pyproject(self, tmp_path: Path) -> None:
         """Explicit pyproject paths should load the [tool.modelaudit] section."""

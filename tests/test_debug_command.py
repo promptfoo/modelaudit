@@ -1,337 +1,238 @@
-"""Tests for the debug command."""
+"""CLI diagnostics for a private installation with synthetic credentials and scanner failures."""
 
 import json
-import os
+import platform
+import sys
+from importlib.metadata import version
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 from click.testing import CliRunner
 
+from modelaudit import __version__, scanners
+from modelaudit.auth import config as auth_config
+from modelaudit.cache import cache_manager
 from modelaudit.cli import cli
 
+pytestmark = pytest.mark.unit
 
-@pytest.mark.unit
-class TestDebugCommand:
-    """Tests for the modelaudit debug command."""
 
-    @pytest.fixture(autouse=True)
-    def isolated_debug_environment(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        """Debug tests never inspect the host's credentials, proxies, or config."""
-        for name in tuple(os.environ):
-            if any(
-                marker in name.upper()
-                for marker in ("KEY", "TOKEN", "SECRET", "PASSWORD", "PROXY", "AUTH", "CREDENTIAL")
-            ):
-                monkeypatch.delenv(name, raising=False)
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+@pytest.fixture(autouse=True)
+def private_installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path.resolve() / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(auth_config, "user_config_dir", lambda _: str(home / "shared"))
+    monkeypatch.setattr("modelaudit.cli.config", auth_config.ModelAuditConfig())
+    monkeypatch.setattr(cache_manager, "_global_cache_manager", None)
+    monkeypatch.setenv("PROMPTFOO_DISABLE_TELEMETRY", "1")
+    for name in (
+        "CI",
+        "NO_COLOR",
+        "JFROG_API_TOKEN",
+        "JFROG_ACCESS_TOKEN",
+        "MLFLOW_TRACKING_URI",
+        "MODELAUDIT_API_KEY",
+        "PROMPTFOO_DELEGATED",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    return home
 
-    @pytest.fixture
-    def runner(self) -> CliRunner:
-        """Create a CLI runner."""
-        return CliRunner()
 
-    @pytest.fixture
-    def parsed(self, runner: CliRunner) -> dict[str, Any]:
-        """Invoke JSON diagnostics anew for each requesting test."""
-        result = runner.invoke(cli, ["debug", "--json"])
-        assert result.exit_code == 0
-        parsed: dict[str, Any] = json.loads(result.output)
-        return parsed
+@pytest.fixture(autouse=True)
+def registry(monkeypatch: pytest.MonkeyPatch) -> scanners.ScannerRegistry:
+    selected = scanners.ScannerRegistry()
+    selected._scanners = {"pickle": selected._scanners["pickle"]}
+    monkeypatch.setattr(scanners, "_registry", selected)
+    return selected
 
-    def test_debug_command_success(self, runner: CliRunner) -> None:
-        """Debug command should always succeed."""
-        result = runner.invoke(cli, ["debug"])
-        assert result.exit_code == 0
-        assert "version" in result.output
 
-    def test_debug_json_output_is_valid_json(self, parsed: dict[str, Any]) -> None:
-        """JSON output should be valid and parseable."""
+def _run(*args: str) -> str:
+    result = CliRunner().invoke(cli, list(args), catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    assert "hidden-" not in result.output
+    return result.stdout
 
-        # Should be valid JSON
-        assert isinstance(parsed, dict)
 
-    def test_debug_json_output_has_required_fields(self, parsed: dict[str, Any]) -> None:
-        """JSON output should have all required fields."""
+def _report(*args: str) -> dict[str, Any]:
+    report: dict[str, Any] = json.loads(_run("debug", "--json", *args))
+    return report
 
-        # Check all required top-level fields
-        assert "version" in parsed
-        assert "platform" in parsed
-        assert "install" in parsed
-        assert "dependencies" in parsed
-        assert "env" in parsed
-        assert "auth" in parsed
-        assert "scanners" in parsed
-        assert "cache" in parsed
-        assert "config" in parsed
 
-    def test_debug_platform_info_structure(self, parsed: dict[str, Any]) -> None:
-        """Platform info should have expected structure."""
+def test_debug_loads_the_installed_registry_within_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(scanners, "_registry", scanners.ScannerRegistry())
+    start = perf_counter()
+    inventory = _report()["scanners"]
+    assert perf_counter() - start < 10
+    assert {"pickle", "zip", "gguf"} <= set(inventory["availableList"])
 
-        platform_info = parsed["platform"]
-        assert "os" in platform_info
-        assert "release" in platform_info
-        assert "arch" in platform_info
-        assert "pythonVersion" in platform_info
-        assert "pythonExecutable" in platform_info
-        assert "pythonRecursionLimit" in platform_info
-        assert isinstance(platform_info["pythonRecursionLimit"], int)
-        assert platform_info["pythonRecursionLimit"] > 0
 
-    def test_debug_install_info_structure(self, parsed: dict[str, Any]) -> None:
-        """Install info should have expected structure."""
+def test_debug_identifies_interpreter_packages_and_available_scanner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Loading PyTorch just to report its version can fail during native initialization.
+    metadata = tmp_path / "torch-1.2.3.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: torch\nVersion: 1.2.3\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setitem(sys.modules, "torch", None)
+    report = _report()
+    assert report["version"] == __version__
+    system = report["platform"]
+    assert system["os"] == sys.platform
+    assert system["release"] == platform.release()
+    assert system["arch"] == platform.machine()
+    assert system["pythonVersion"] == platform.python_version()
+    assert system["pythonExecutable"] == sys.executable
+    assert system["pythonRecursionLimit"] == sys.getrecursionlimit()
+    assert "editable" in report["install"]
+    packages = report["dependencies"]
+    assert packages["mlFrameworks"]["torch"] == "1.2.3"
+    assert packages["core"]["click"] == version("click")
+    assert packages["mlFrameworks"]["numpy"] == version("numpy")
+    assert packages["utilities"]["huggingface_hub"] == version("huggingface-hub")
+    assert isinstance(packages["serialization"], dict)
+    inventory = report["scanners"]
+    assert inventory["availableList"] == ["pickle"]
+    assert inventory["available"] == inventory["total"] == 1
+    assert inventory["failed"] == 0
+    assert inventory["successRate"] == 100
+    assert report["auth"]["authenticated"] is False
 
-        install_info = parsed["install"]
-        # editable should always be present
-        assert "editable" in install_info
 
-    def test_debug_env_info_structure(self, parsed: dict[str, Any]) -> None:
-        """Environment info should have expected structure."""
+@pytest.mark.parametrize(
+    ("setting", "field"),
+    [
+        ("CI", "ciEnvironment"),
+        ("NO_COLOR", "noColor"),
+        ("JFROG_ACCESS_TOKEN", "jfrogConfigured"),
+        ("MLFLOW_TRACKING_URI", "mlflowConfigured"),
+    ],
+)
+def test_debug_flags_identify_only_the_configured_service(
+    setting: str, field: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(setting, "1")
+    env = _report()["env"]
+    for flag in ("ciEnvironment", "noColor", "jfrogConfigured", "mlflowConfigured"):
+        assert env[flag] is (flag == field)
 
-        env_info = parsed["env"]
-        assert "telemetryDisabled" in env_info
-        assert "noColor" in env_info
-        assert "ciEnvironment" in env_info
-        assert "jfrogConfigured" in env_info
-        assert "mlflowConfigured" in env_info
 
-    def test_debug_scanner_info_structure(self, parsed: dict[str, Any]) -> None:
-        """Scanner info should have expected structure."""
+def test_debug_displays_raw_proxy_but_only_presence_of_service_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy = "http://user:secret@proxy:8080"
+    monkeypatch.setenv("HTTP_PROXY", proxy)
+    monkeypatch.setenv("https_proxy", "https://proxy:8080")
+    monkeypatch.setenv("MODELAUDIT_API_KEY", "hidden-api-key")
+    monkeypatch.setenv("JFROG_API_TOKEN", "hidden-jfrog-token")
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://hidden-mlflow.example")
+    report = _report()
+    assert report["auth"]["authenticated"] is True
+    assert report["auth"]["authSource"] == "modelaudit-env"
+    assert report["auth"]["delegatedFromPromptfoo"] is False
+    env = report["env"]
+    assert env["telemetryDisabled"] is True
+    assert env["jfrogConfigured"] is True
+    assert env["httpProxy"] == proxy
+    assert env["httpsProxy"] == "https://proxy:8080"
 
-        scanner_info = parsed["scanners"]
-        assert "total" in scanner_info
-        assert "available" in scanner_info
-        assert "failed" in scanner_info
-        assert "successRate" in scanner_info
+    pretty = _run("debug")
+    assert proxy in pretty
+    assert "Inspect this output and remove sensitive values before sharing" in pretty
+    assert "https://github.com/promptfoo/modelaudit/issues" in pretty
+    diagnosis = pretty.split("Quick diagnosis:", 1)[1]
+    assert f"Python {platform.python_version()}" in diagnosis
+    assert "ML frameworks" in diagnosis
+    assert "1/1 scanners available" in diagnosis
+    assert "Authenticated via modelaudit-env" in diagnosis
 
-        # Total should be greater than 0
-        assert scanner_info["total"] > 0
-        # Available should be <= total
-        assert scanner_info["available"] <= scanner_info["total"]
 
-    def test_debug_scanner_has_available_list(self, parsed: dict[str, Any]) -> None:
-        """Scanner info should include list of available scanners."""
+def test_debug_help_warns_before_sharing_raw_configuration() -> None:
+    help_text = " ".join(_run("debug", "--help").split())
+    assert "raw configuration values" in help_text
+    assert "remove sensitive values" in help_text
 
-        scanner_info = parsed["scanners"]
-        assert "availableList" in scanner_info
-        assert isinstance(scanner_info["availableList"], list)
-        # Should have at least some scanners
-        assert len(scanner_info["availableList"]) > 0
 
-    def test_debug_cache_info_structure(self, parsed: dict[str, Any]) -> None:
-        """Cache info should have expected structure."""
-
-        cache_info = parsed["cache"]
-        # Should have either enabled=True with stats, or enabled=False with error
-        if cache_info.get("enabled"):
-            assert "directory" in cache_info
-            assert "entries" in cache_info
-            assert "sizeMb" in cache_info
-        else:
-            assert "error" in cache_info
-
-    def test_debug_config_info_structure(self, parsed: dict[str, Any]) -> None:
-        """Config info should have expected structure."""
-
-        config_info = parsed["config"]
-        # Should have both shared and modelaudit config paths
-        if "error" not in config_info:
-            assert "sharedConfigPath" in config_info
-            assert "sharedConfigExists" in config_info
-            assert "modelauditConfigPath" in config_info
-            assert "modelauditConfigExists" in config_info
-
-    def test_debug_never_exposes_api_keys(self, runner: CliRunner) -> None:
-        """Ensure no API keys or tokens appear in output."""
-        # Set a fake API key in environment
-        with patch.dict(os.environ, {"MODELAUDIT_API_KEY": "secret-test-key-12345"}):
-            result = runner.invoke(cli, ["debug", "--json"])
-
-        assert result.exit_code == 0
-        output_lower = result.output.lower()
-
-        # Should not contain the actual key value
-        assert "secret-test-key-12345" not in result.output
-        # Should not have fields that expose keys
-        assert '"apikey"' not in output_lower
-        assert '"token"' not in output_lower
-        assert '"secret"' not in output_lower
-
-    def test_debug_verbose_includes_more_details(self, runner: CliRunner) -> None:
-        """Verbose mode should include additional details when there are scanner failures."""
-        result = runner.invoke(cli, ["debug", "--verbose", "--json"])
-        assert result.exit_code == 0
-
-        parsed = json.loads(result.output)
-        scanner_info = parsed["scanners"]
-
-        # If there are failed scanners, verbose should include details
-        if scanner_info.get("failed", 0) > 0:
-            assert "failedList" in scanner_info
-            assert "failedDetails" in scanner_info
-
-    def test_debug_pretty_output_has_quick_diagnosis(self, runner: CliRunner) -> None:
-        """Pretty output should include quick diagnosis section."""
-        result = runner.invoke(cli, ["debug"])
-        assert result.exit_code == 0
-
-        # Should have header
-        assert "ModelAudit Debug Information" in result.output
-        # Should have quick diagnosis
-        assert "Quick diagnosis:" in result.output
-        # Should have Python version
-        assert "Python" in result.output
-        # Should mention scanners
-        assert "scanners" in result.output
-
-    def test_debug_pretty_output_requires_review_before_sharing(self, runner: CliRunner) -> None:
-        """Raw diagnostics should explain what to check before filing an issue."""
-        with patch.dict(os.environ, {"HTTP_PROXY": "http://user:secret@proxy:8080"}):
-            result = runner.invoke(cli, ["debug"])
-        assert result.exit_code == 0
-
-        assert "http://user:secret@proxy:8080" in result.output
-        assert "Inspect this output and remove sensitive values before sharing" in result.output
-        assert "https://github.com/promptfoo/modelaudit/issues" in result.output
-
-    def test_debug_handles_missing_cache_gracefully(self, parsed: dict[str, Any]) -> None:
-        """Debug should handle cache errors gracefully."""
-        # Even if cache has issues, debug should not fail
-
-        # Cache section should exist and have either enabled or error
-        assert "cache" in parsed
-        cache_info = parsed["cache"]
-        assert "enabled" in cache_info or "error" in cache_info
-
-    @pytest.mark.parametrize(
-        ("name", "value", "field"),
-        [
-            # Debug should detect CI environment.
-            pytest.param("CI", "true", "ciEnvironment", id="ci"),
-            # Debug should detect NO_COLOR environment variable.
-            pytest.param("NO_COLOR", "1", "noColor", id="no_color"),
-            # Debug should detect JFrog configuration (presence only).
-            pytest.param("JFROG_API_TOKEN", "fake-token", "jfrogConfigured", id="jfrog"),
-            # Debug should detect MLflow configuration.
-            pytest.param("MLFLOW_TRACKING_URI", "http://localhost:5000", "mlflowConfigured", id="mlflow"),
-        ],
+@pytest.mark.parametrize("outside_home", [False, True])
+def test_debug_reports_actual_config_and_cache_without_credential_values(
+    outside_home: bool, private_installation: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = private_installation
+    base = home.parent if outside_home else home
+    shared = base / "shared" / "promptfoo.yaml"
+    shared.parent.mkdir(exist_ok=True)
+    shared.write_text(
+        "id: hidden-id\ncloud:\n  apiKey: hidden-key\n  apiHost: https://hidden-host.example\n  appUrl: https://hidden-app.example\n",
+        encoding="utf-8",
     )
-    def test_debug_env_detection(self, runner: CliRunner, name: str, value: str, field: str) -> None:
-        """Configured environment flags should be JSON booleans."""
-        with patch.dict(os.environ, {name: value}):
-            result = runner.invoke(cli, ["debug", "--json"])
+    monkeypatch.setattr(auth_config, "user_config_dir", lambda _: str(shared.parent))
+    monkeypatch.setattr("modelaudit.cli.config", auth_config.ModelAuditConfig())
+    user_config = home / ".modelaudit" / "user_config.json"
+    user_config.parent.mkdir(exist_ok=True)
+    user_config.write_text('{"email":"hidden-email@example.org"}', encoding="utf-8")
+    manager = cache_manager.CacheManager(str(base / "cache"))
+    manager.cached_scan(str(user_config), lambda _: {"success": True, "scanner": "manifest"})
+    with patch("modelaudit.cache.get_cache_manager", return_value=manager):
+        report = _report()
+    config = report["config"]
+    assert config["sharedConfigPath"] == str(shared)
+    assert config["sharedConfigExists"] is True
+    assert config["modelauditConfigPath"] == str(user_config)
+    assert config["modelauditConfigExists"] is True
+    assert report["auth"]["authSource"] == "modelaudit-config"
+    assert report["cache"]["enabled"] is True
+    assert report["cache"]["directory"] == str(base / "cache")
+    assert report["cache"]["entries"] == 1
+    assert report["cache"]["sizeMb"] >= 0
 
-        assert result.exit_code == 0
-        parsed = json.loads(result.output)
-        assert parsed["env"][field] is True
-        if name == "JFROG_API_TOKEN":
-            # But should not expose the actual token
-            assert value not in result.output
 
-    @pytest.mark.parametrize(
-        "proxy",
-        [
-            # Proxy without credentials should be shown as-is.
-            pytest.param("http://proxy:8080", id="without_credentials"),
-            # Debug reports configured proxy URLs as provided.
-            pytest.param("http://user:secret@proxy:8080", id="preserves_credentials"),
-        ],
-    )
-    def test_debug_proxy_detection(self, runner: CliRunner, proxy: str) -> None:
-        """Debug should detect proxy settings."""
-        with patch.dict(os.environ, {"HTTP_PROXY": proxy}):
-            result = runner.invoke(cli, ["debug", "--json"])
+def test_failed_scanner_names_installable_dependency_when_verbose(
+    registry: scanners.ScannerRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry._scanners["tf_savedmodel"] = scanners.ScannerRegistry()._scanners["tf_savedmodel"]
+    monkeypatch.setitem(sys.modules, "modelaudit.scanners.tf_savedmodel_scanner", None)
+    plain = _report()["scanners"]
+    assert plain["failed"] == 1
+    assert plain["failedList"] == ["tf_savedmodel"]
+    assert plain["successRate"] == 50
+    assert "failedDetails" not in plain
+    detailed = _report("--verbose")["scanners"]
+    install = "pip install modelaudit[tensorflow]"
+    assert install in detailed["failedDetails"]["tf_savedmodel"]
+    assert detailed["dependencyErrors"]["tf_savedmodel"]["install_command"] == install
 
-        assert result.exit_code == 0
-        parsed = json.loads(result.output)
-        assert parsed["env"]["httpProxy"] == proxy
+    diagnosis = _run("debug").split("Quick diagnosis:", 1)[1]
+    assert "1/2 scanners available (1 unavailable)" in diagnosis
+    assert "--verbose" in diagnosis
+    assert "Not authenticated" in diagnosis
 
-    @pytest.mark.parametrize("outside_home", [False, True])
-    def test_debug_paths_preserve_configured_paths(self, runner: CliRunner, tmp_path: Path, outside_home: bool) -> None:
-        """Debug shows actual paths while filesystem checks keep using those paths."""
-        base = tmp_path.parent / "outside-home" if outside_home else tmp_path
-        shared_config_dir = base / "shared-config"
-        cache_dir = base / "cache"
-        with (
-            patch("modelaudit.cli.get_config_directory_path", return_value=str(shared_config_dir)),
-            patch("modelaudit.cache.get_cache_manager") as get_cache_manager,
-        ):
-            manager = get_cache_manager.return_value
-            manager.cache.cache_dir = cache_dir
-            manager.get_stats.return_value = {}
-            result = runner.invoke(cli, ["debug", "--json"])
 
-        assert result.exit_code == 0
-        parsed = json.loads(result.output)
-        config_info = parsed["config"]
-        assert config_info["sharedConfigPath"] == str(shared_config_dir / "promptfoo.yaml")
-        assert config_info["sharedConfigExists"] == (shared_config_dir / "promptfoo.yaml").exists()
-        assert config_info["modelauditConfigPath"] == str(tmp_path / ".modelaudit" / "user_config.json")
-        assert config_info["modelauditConfigExists"] == (tmp_path / ".modelaudit" / "user_config.json").exists()
-        assert parsed["cache"]["directory"] == str(cache_dir)
+def test_failed_cache_and_auth_still_allow_scanner_diagnostics() -> None:
+    with (
+        patch("modelaudit.cache.get_cache_manager", side_effect=OSError("cannot read cache")),
+        patch("modelaudit.cli.config.is_authenticated", side_effect=OSError("invalid config")),
+    ):
+        report = _report()
+    assert report["cache"]["enabled"] is False
+    assert "cannot read cache" in report["cache"]["error"]
+    assert "invalid config" in report["auth"]["error"]
+    assert report["scanners"]["availableList"] == ["pickle"]
 
-    def test_debug_command_is_fast(self, runner: CliRunner) -> None:
-        """Debug command should complete quickly (under 10 seconds)."""
-        import time
 
-        start = time.time()
-        result = runner.invoke(cli, ["debug", "--json"])
-        duration = time.time() - start
-
-        assert result.exit_code == 0
-        # Should be fast - under 10 seconds even with scanner loading
-        # (relaxed from 5s to account for CI variance)
-        assert duration < 10.0, f"Debug command took {duration:.2f}s, expected < 10s"
-
-    def test_debug_auth_info_structure(self, parsed: dict[str, Any]) -> None:
-        """Auth info should have expected structure."""
-
-        auth_info = parsed["auth"]
-        assert "authenticated" in auth_info
-        assert "delegatedFromPromptfoo" in auth_info
-        # Should NOT expose internal URLs
-        assert "apiHost" not in auth_info
-        assert "appUrl" not in auth_info
-
-    def test_debug_help_text(self, runner: CliRunner) -> None:
-        """Debug command should have helpful description."""
-        result = runner.invoke(cli, ["debug", "--help"])
-        assert result.exit_code == 0
-        assert "troubleshooting" in result.output.lower()
-        assert "bug" in result.output.lower() or "issue" in result.output.lower()
-        assert "raw configuration values" in result.output
-        assert "remove sensitive values" in " ".join(result.output.split())
-
-    def test_debug_dependencies_structure(self, parsed: dict[str, Any]) -> None:
-        """Dependencies info should have expected structure."""
-
-        # Dependencies section should exist
-        assert "dependencies" in parsed
-        deps = parsed["dependencies"]
-
-        # Should have categorized dependencies
-        assert "core" in deps
-        assert "mlFrameworks" in deps
-        assert "serialization" in deps
-        assert "utilities" in deps
-
-        # Core dependencies should have at least click (always installed)
-        assert "click" in deps["core"]
-
-    def test_debug_dependencies_has_numpy(self, parsed: dict[str, Any]) -> None:
-        """Dependencies should include numpy version (since it's a core dependency)."""
-
-        deps = parsed.get("dependencies", {})
-        ml_frameworks = deps.get("mlFrameworks", {})
-
-        # NumPy should be listed in ML frameworks
-        assert "numpy" in ml_frameworks
-
-    def test_debug_pretty_output_shows_ml_frameworks(self, runner: CliRunner) -> None:
-        """Pretty output should show ML framework summary."""
-        result = runner.invoke(cli, ["debug"])
-        assert result.exit_code == 0
-
-        # Should mention ML frameworks in quick diagnosis
-        assert "ML frameworks" in result.output or "No ML frameworks" in result.output
+def test_doctor_summarizes_healthy_registry() -> None:
+    output = _run("doctor")
+    assert f"Python version: {sys.version.split()[0]}" in output
+    assert "NumPy status:" in output
+    assert "Total scanners: 1" in output
+    assert "Loaded successfully: 1" in output
+    assert "Failed to load: 0" in output
+    assert "pickle" in output
+    assert "All scanners loaded successfully" in output

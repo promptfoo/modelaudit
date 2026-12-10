@@ -40,7 +40,6 @@ from modelaudit.scanners.gguf_scanner import (
 )
 from modelaudit.utils import _path_hardening
 from tests.cache_lifecycle import IsolatedCacheManager
-from tests.cli_output import parse_click_json_output
 from tests.helpers import create_malicious_pickle, create_mock_gguf
 from tests.helpers.cache import single_file_metadata as _single_file_metadata
 
@@ -358,7 +357,7 @@ def test_gguf_control_vector_overflow_cli(
     path = tmp_path / "control.gguf"
     _write_gguf_with_tensor_type(path, tensor_type, tensor_name=tensor_name, tensor_data_size=data_size)
     run = CliRunner().invoke(cli, ["scan", "--no-cache", "--format", "json", str(path)], catch_exceptions=False)
-    output = parse_click_json_output(run.output)
+    output = json.loads(run.stdout)
 
     assert run.exit_code == expected_exit
     assert output["success"] is True
@@ -706,7 +705,7 @@ def test_gguf_polyglot_cli_blocks_malicious_nested_pickle(tmp_path: Path) -> Non
     result = CliRunner().invoke(cli, ["scan", str(path), "--format", "json", "--no-cache"])
 
     assert result.exit_code == 1
-    payload = parse_click_json_output(result.output)
+    payload = json.loads(result.stdout)
     assert any(issue.get("rule_code") == "S908" for issue in payload["issues"])
     assert any(issue.get("rule_code") == "S201" for issue in payload["issues"])
 
@@ -2060,7 +2059,7 @@ def test_gguf_metadata_curl_short_options_detected_from_archive_cli(tmp_path: Pa
     result = CliRunner().invoke(cli, ["scan", str(archive_path), "--format", "json", "--no-cache"])
 
     assert result.exit_code == 0
-    payload = parse_click_json_output(result.output)
+    payload = json.loads(result.stdout)
     assert any(
         issue.get("rule_code") == "S902" and "download" in issue.get("message", "") for issue in payload["issues"]
     )
