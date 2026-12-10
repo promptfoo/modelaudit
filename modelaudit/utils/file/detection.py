@@ -434,12 +434,30 @@ _HF_TOKENIZER_ROOT_TOKEN_DATA_KEYS = frozenset({"added_tokens"})
 _HF_TOKENIZER_MODEL_TOKEN_DATA_KEYS = frozenset({"merges", "vocab"})
 _HF_TOKENIZER_TEMPLATE_KEYS = frozenset({"chat_template", "template", "jinja_template", "custom_chat_template"})
 _JSON_PROBE_TEMPLATE_INDICATORS = ("{{", "{%", "{#")
-_JSON_PROBE_ESCAPED_TEMPLATE_INDICATOR_RE = re.compile(
+_TEMPLATE_WINDOW = 12  # Both characters can be six-byte Unicode escapes.
+_JSON_PROBE_TEMPLATE_RE = re.compile(
     rb"(?:\{|\\u007b)(?:\{|\\u007b|%|\\u0025|#|\\u0023)",
     re.IGNORECASE,
 )
 _HF_TOKENIZER_JAX_ROUTE_KEYS = frozenset(_JAX_JSON_CHECKPOINT_IDENTITY_KEYS | _JAX_JSON_CHECKPOINT_MARKER_KEYS)
-_HFTokenizerEOFProofKey = tuple[str, int, int, int, int, int, int, int]
+
+
+@dataclass(frozen=True)
+class _HFTokenizerEOFProofKey:
+    path: str
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    device: int
+    inode: int
+    change_token: int
+    budget: int
+
+    @classmethod
+    def capture(cls, path: Path, budget: int) -> "_HFTokenizerEOFProofKey":
+        info = path.stat()
+        token = _hf_tokenizer_file_change_token(str(path), info)
+        return cls(str(path), info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_dev, info.st_ino, token, budget)
 
 
 @dataclass
@@ -752,31 +770,20 @@ def _json_probe_skip_whitespace_reverse(probe: bytes, offset: int) -> int | None
     return offset if offset >= 0 else None
 
 
-def _json_probe_skip_string(probe: bytes, offset: int) -> int | None:
+# Match one run or escape at a time. Repeating the alternatives inside a
+# single regex would retain backtracking state for the entire string.
+_JSON_STRING_PART = re.compile(rb'[^"\\\x00-\x1f]+|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})')
+_MXNET_STRING_PART = re.compile(rb'[^"\\]+|\\.', re.DOTALL)
+
+
+def _json_probe_skip_string(probe: bytes, offset: int, *, strict: bool = True) -> int | None:
     if offset >= len(probe) or probe[offset] != ord('"'):
         return None
     offset += 1
-    while offset < len(probe):
-        byte = probe[offset]
-        if byte == ord('"'):
-            return offset + 1
-        if byte < 0x20:
-            return None
-        if byte == ord("\\"):
-            offset += 1
-            if offset >= len(probe):
-                return None
-            escape = probe[offset]
-            if escape == ord("u"):
-                if offset + 4 >= len(probe):
-                    return None
-                if any(hex_byte not in _JSON_HEX_BYTES for hex_byte in probe[offset + 1 : offset + 5]):
-                    return None
-                offset += 4
-            elif escape not in _JSON_SIMPLE_ESCAPE_BYTES:
-                return None
-        offset += 1
-    return None
+    part = _JSON_STRING_PART if strict else _MXNET_STRING_PART
+    while match := part.match(probe, offset):
+        offset = match.end()
+    return offset + 1 if offset < len(probe) and probe[offset] == ord('"') else None
 
 
 def _json_probe_decode_string(probe: bytes, start: int, end: int) -> str | None:
@@ -1198,8 +1205,6 @@ def _hf_tokenizer_stream_has_structural_route_key(
     read_limit: int | None = None,
 ) -> bool:
     """Return whether a bounded-memory structural scan finds tokenizer route evidence."""
-    indicator_bytes = tuple(indicator.encode("utf-8") for indicator in _JSON_PROBE_TEMPLATE_INDICATORS)
-    indicator_tail_size = max(len(indicator) for indicator in indicator_bytes) - 1
     scan_template_values = bool(keys & _HF_TOKENIZER_TEMPLATE_KEYS) and not require_jax_identity_value
     stack: list[_JSONStreamContext] = []
     in_string = False
@@ -1386,12 +1391,9 @@ def _hf_tokenizer_stream_has_structural_route_key(
                             else:
                                 feed_jax_identity_byte(byte)
                         if scan_template_values and not string_is_key and not string_skip_templates:
-                            combined = string_tail + bytes((byte,))
-                            if any(indicator in combined for indicator in indicator_bytes) or (
-                                _JSON_PROBE_ESCAPED_TEMPLATE_INDICATOR_RE.search(combined) is not None
-                            ):
+                            string_tail = (string_tail + bytes((byte,)))[-_TEMPLATE_WINDOW:]
+                            if _JSON_PROBE_TEMPLATE_RE.search(string_tail):
                                 return True
-                            string_tail = combined[-max(indicator_tail_size, 12) :]
                         if escaped:
                             escaped = False
                             continue
@@ -1818,13 +1820,12 @@ def huggingface_tokenizer_json_eof_proof_scope() -> Iterator[_HFTokenizerEOFProo
 
 
 def _hf_tokenizer_stat_matches_identity(stat_result: os.stat_result, key: _HFTokenizerEOFProofKey) -> bool:
-    _, file_size, mtime_ns, ctime_ns, device, inode, _, _ = key
     return (
-        stat_result.st_size == file_size
-        and stat_result.st_mtime_ns == mtime_ns
-        and stat_result.st_ctime_ns == ctime_ns
-        and stat_result.st_dev == device
-        and stat_result.st_ino == inode
+        stat_result.st_size == key.size
+        and stat_result.st_mtime_ns == key.mtime_ns
+        and stat_result.st_ctime_ns == key.ctime_ns
+        and stat_result.st_dev == key.device
+        and stat_result.st_ino == key.inode
     )
 
 
@@ -1839,16 +1840,15 @@ def _hf_tokenizer_path_matches_identity(file_path: Path, key: _HFTokenizerEOFPro
         file_stat = file_path.stat()
         return (
             _hf_tokenizer_stat_matches_identity(file_stat, key)
-            and _hf_tokenizer_file_change_token(str(file_path), file_stat) == key[6]
+            and _hf_tokenizer_file_change_token(str(file_path), file_stat) == key.change_token
         )
     except OSError:
         return False
 
 
 def _hf_tokenizer_json_digest_matches_identity(key: _HFTokenizerEOFProofKey, expected_digest: bytes) -> bool:
-    file_path = Path(key[0])
-    file_size = key[1]
-    proof_budget = key[7]
+    file_path = Path(key.path)
+    proof_budget = key.budget
     hasher = hashlib.sha256()
     bytes_read = 0
     try:
@@ -1863,7 +1863,7 @@ def _hf_tokenizer_json_digest_matches_identity(key: _HFTokenizerEOFProofKey, exp
                     break
                 hasher.update(chunk)
                 bytes_read += len(chunk)
-            if bytes_read != file_size or bytes_read > proof_budget:
+            if bytes_read != key.size or bytes_read > proof_budget:
                 return False
             if not _hf_tokenizer_stat_matches_identity(os.fstat(stream.fileno()), key):
                 return False
@@ -1886,55 +1886,28 @@ _TEKKEN_FIELDS = {
 def _hf_tokenizer_json_eof_proves_ownership(file_path: Path) -> bool:
     """Return whether bounded streaming JSON proves exact tokenizer ownership."""
     try:
-        expected_stat = file_path.stat()
-        change_token = _hf_tokenizer_file_change_token(str(file_path), expected_stat)
+        key = _HFTokenizerEOFProofKey.capture(file_path, TOKENIZER_JSON_EOF_PROOF_READ_BYTES)
     except OSError:
         return False
-    key: _HFTokenizerEOFProofKey = (
-        str(file_path),
-        expected_stat.st_size,
-        expected_stat.st_mtime_ns,
-        expected_stat.st_ctime_ns,
-        expected_stat.st_dev,
-        expected_stat.st_ino,
-        change_token,
-        TOKENIZER_JSON_EOF_PROOF_READ_BYTES,
-    )
     scope = _HF_TOKENIZER_EOF_PROOF_SCOPE.get()
     if scope is not None and key in scope.memo:
-        result = scope.memo[key]
-        if result:
-            return _hf_tokenizer_path_matches_identity(file_path, key)
-        return False
-    result = _hf_tokenizer_json_eof_proves_ownership_for_identity(*key)
+        return scope.memo[key] and _hf_tokenizer_path_matches_identity(file_path, key)
+    result = _hf_tokenizer_json_eof_proves_ownership_for_identity(key)
     if scope is not None:
         scope.memo[key] = result
     return result
 
 
-def _hf_tokenizer_json_eof_proves_ownership_for_identity(
-    file_path_str: str,
-    file_size: int,
-    mtime_ns: int,
-    ctime_ns: int,
-    device: int,
-    inode: int,
-    change_token: int,
-    proof_budget: int,
-) -> bool:
-    file_path = Path(file_path_str)
+def _hf_tokenizer_json_eof_proves_ownership_for_identity(key: _HFTokenizerEOFProofKey) -> bool:
+    file_path = Path(key.path)
+    proof_budget = key.budget
     try:
         expected_stat = file_path.stat()
         if (
             not file_path.is_file()
-            or expected_stat.st_size != file_size
-            or expected_stat.st_mtime_ns != mtime_ns
-            or expected_stat.st_ctime_ns != ctime_ns
-            or expected_stat.st_dev != device
-            or expected_stat.st_ino != inode
-            or _hf_tokenizer_file_change_token(file_path_str, expected_stat) != change_token
-            or expected_stat.st_size < 4
-            or expected_stat.st_size > proof_budget
+            or not _hf_tokenizer_stat_matches_identity(expected_stat, key)
+            or _hf_tokenizer_file_change_token(key.path, expected_stat) != key.change_token
+            or not 4 <= key.size <= proof_budget
         ):
             return False
     except OSError:
@@ -2195,12 +2168,8 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(
         with file_path.open("rb") as stream:
             opened_stat = os.fstat(stream.fileno())
             if (
-                opened_stat.st_size != file_size
-                or opened_stat.st_mtime_ns != mtime_ns
-                or opened_stat.st_ctime_ns != ctime_ns
-                or opened_stat.st_dev != device
-                or opened_stat.st_ino != inode
-                or _hf_tokenizer_file_change_token(file_path_str, opened_stat) != change_token
+                not _hf_tokenizer_stat_matches_identity(opened_stat, key)
+                or _hf_tokenizer_file_change_token(key.path, opened_stat) != key.change_token
             ):
                 return False
             first_chunk = True
@@ -2214,17 +2183,14 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(
                     if chunk.startswith(_UTF8_BOM):
                         chunk = chunk[len(_UTF8_BOM) :]
                 if in_string and not capture_string and not escaped and unicode_escape_remaining == 0:
-                    boundary = string_tail + chunk[:16]
+                    boundary = string_tail + chunk[:_TEMPLATE_WINDOW]
                     if b'"' not in chunk and b"\\" not in chunk and min(chunk) >= 0x20:
                         if string_scans_templates(string_path) and (
-                            any(
-                                indicator.encode() in chunk or indicator.encode() in boundary
-                                for indicator in _JSON_PROBE_TEMPLATE_INDICATORS
-                            )
-                            or _JSON_PROBE_ESCAPED_TEMPLATE_INDICATOR_RE.search(boundary) is not None
+                            any(indicator.encode() in chunk for indicator in _JSON_PROBE_TEMPLATE_INDICATORS)
+                            or _JSON_PROBE_TEMPLATE_RE.search(boundary)
                         ):
                             raise _JSONProbeInvalid
-                        string_tail = chunk[-16:] if len(chunk) >= 16 else boundary[-16:]
+                        string_tail = (chunk if len(chunk) >= _TEMPLATE_WINDOW else boundary)[-_TEMPLATE_WINDOW:]
                         continue
                 for byte in chunk:
                     if in_string:
@@ -2255,10 +2221,8 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(
                             if len(string_bytes) > _HF_TOKENIZER_STREAM_MAX_KEY_BYTES:
                                 raise _JSONProbeInvalid
                         if string_scans_templates(string_path):
-                            string_tail = (string_tail + bytes((byte,)))[-16:]
-                            if any(
-                                indicator.encode() in string_tail for indicator in _JSON_PROBE_TEMPLATE_INDICATORS
-                            ) or (_JSON_PROBE_ESCAPED_TEMPLATE_INDICATOR_RE.search(string_tail) is not None):
+                            string_tail = (string_tail + bytes((byte,)))[-_TEMPLATE_WINDOW:]
+                            if _JSON_PROBE_TEMPLATE_RE.search(string_tail):
                                 raise _JSONProbeInvalid
                         continue
                     if in_primitive:
@@ -2329,36 +2293,18 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(
                 return False
             opened_after_stat = os.fstat(stream.fileno())
             current_stat = file_path.stat()
-            current_change_token = _hf_tokenizer_file_change_token(file_path_str, current_stat)
+            current_change_token = _hf_tokenizer_file_change_token(key.path, current_stat)
     except (OSError, UnicodeDecodeError, _JSONProbeInvalid):
         return False
 
     owns_tokenizer = (
-        opened_after_stat.st_size == expected_stat.st_size
-        and opened_after_stat.st_mtime_ns == expected_stat.st_mtime_ns
-        and opened_after_stat.st_ctime_ns == expected_stat.st_ctime_ns
-        and opened_after_stat.st_dev == expected_stat.st_dev
-        and opened_after_stat.st_ino == expected_stat.st_ino
-        and current_stat.st_size == expected_stat.st_size
-        and current_stat.st_mtime_ns == expected_stat.st_mtime_ns
-        and current_stat.st_ctime_ns == expected_stat.st_ctime_ns
-        and current_stat.st_dev == expected_stat.st_dev
-        and current_stat.st_ino == expected_stat.st_ino
-        and current_change_token == change_token
+        _hf_tokenizer_stat_matches_identity(opened_after_stat, key)
+        and _hf_tokenizer_stat_matches_identity(current_stat, key)
+        and current_change_token == key.change_token
         and (tekken_vocab_seen if tekken else (root_keys >= _HF_TOKENIZER_ROOT_KEYS | {"model"} and saw_model_schema))
     )
     if not owns_tokenizer:
         return False
-    key: _HFTokenizerEOFProofKey = (
-        file_path_str,
-        file_size,
-        mtime_ns,
-        ctime_ns,
-        device,
-        inode,
-        change_token,
-        proof_budget,
-    )
     digest = content_hasher.digest()
     scope = _HF_TOKENIZER_EOF_PROOF_SCOPE.get()
     if scope is not None:
@@ -2527,24 +2473,16 @@ def _detect_mxnet_symbol_prefix_route(
         )
 
     def skip_whitespace(offset: int) -> int:
-        while offset < len(prefix) and prefix[offset] in b" \t\r\n":
-            offset += 1
-        return offset
+        return _json_probe_skip_whitespace(prefix, offset)
 
     def skip_string(offset: int) -> int:
         if offset >= len(prefix) or prefix[offset] != ord('"'):
             raise InvalidJSON
-        index = offset + 1
-        while index < len(prefix):
-            marker = prefix[index]
-            if marker == ord('"'):
-                return index + 1
-            if marker == ord("\\"):
-                index += 1
-                if index >= len(prefix):
-                    raise IncompleteJSON
-            index += 1
-        raise IncompleteJSON
+        # Malformed values must not mask a later graph. read_key still decodes keys.
+        end = _json_probe_skip_string(prefix, offset, strict=False)
+        if end is None:
+            raise IncompleteJSON
+        return end
 
     def read_key(offset: int) -> tuple[str | None, int]:
         end_offset = skip_string(offset)
