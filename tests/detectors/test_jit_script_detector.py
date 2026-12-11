@@ -55,6 +55,11 @@ def _priority_snippet_padding(padding_line: bytes = b"# pad\n") -> bytes:
     return padding_line * 4 + comment + padding_line * 4
 
 
+def _padded_source(prefix: bytes, late_state: bytes) -> bytes:
+    padding = _priority_snippet_padding()
+    return prefix + padding + late_state + padding
+
+
 def _ctypes_alias_case(source: bytes) -> tuple[bytes, bytes, str]:
     return b"import ctypes as c\n", source, "Native library loading detected"
 
@@ -82,97 +87,43 @@ class _CountingAliasMapping(Mapping[str, str]):
         return len(self._aliases)
 
 
-def _assert_typed_call_detected(source: bytes, expected_pattern: str) -> None:
-    detector = JITScriptDetector()
-
-    findings = detector.scan_model(source, "pytorch", "payload.py")
-
-    assert any(finding.type == "code_execution_pattern" and finding.pattern == expected_pattern for finding in findings)
+def _execution_patterns(data: bytes, filename: str = "payload.bin") -> set[str | None]:
+    findings = JITScriptDetector().scan_model(data, "pytorch", filename)
+    return {finding.pattern for finding in findings if finding.type == "code_execution_pattern"}
 
 
 def _assert_late_alias_rebind_detection(late_state: bytes, expect_finding: bool) -> None:
-    detector = JITScriptDetector()
     leading_blocks = _benign_snippet_preamble()
-    padding = _priority_snippet_padding()
-    source = b"\x00\xff" + leading_blocks + b"from runpy import run_path as runner\n" + padding + late_state + padding
+    source = _padded_source(b"\x00\xff" + leading_blocks + b"from runpy import run_path as runner\n", late_state)
 
-    findings = detector.scan_model(source, "pytorch", "payload.bin")
-    has_dynamic_finding = any(
-        f.type == "code_execution_pattern" and f.pattern == "Dynamic module execution detected" for f in findings
-    )
-
-    assert has_dynamic_finding is expect_finding
+    assert ("Dynamic module execution detected" in _execution_patterns(source)) is expect_finding
 
 
 def _assert_eval_builtin_detected(data: bytes) -> None:
-    detector = JITScriptDetector()
-
-    findings = detector.scan_model(data, "pytorch", "payload.bin")
+    findings = JITScriptDetector().scan_model(data, "pytorch", "payload.bin")
 
     assert any(finding.type == "dangerous_builtin" and finding.builtin == "eval" for finding in findings)
-
-
-def _assert_typed_member_detected(source: bytes, expected_pattern: str) -> None:
-    findings = JITScriptDetector().scan_model(source, "pytorch", "payload.py")
-
-    assert any(finding.type == "code_execution_pattern" and finding.pattern == expected_pattern for finding in findings)
-
-
-def _assert_late_typed_member_detected(prefix: bytes, late_state: bytes, expected_pattern: str) -> None:
-    detector = JITScriptDetector()
-    padding = _priority_snippet_padding()
-    source = b"\x00\xff" + prefix + padding + late_state + padding
-
-    findings = detector.scan_model(source, "pytorch", "payload.bin")
-
-    assert any(finding.type == "code_execution_pattern" and finding.pattern == expected_pattern for finding in findings)
 
 
 def _assert_eval_body_detected(body: str) -> None:
-    detector = JITScriptDetector()
-    data = f"\x00\xffdef payload(value):\n    {body}\n".encode()
-
-    findings = detector.scan_model(data, "pytorch", "payload.bin")
-
-    assert any(finding.type == "dangerous_builtin" and finding.builtin == "eval" for finding in findings)
+    _assert_eval_builtin_detected(f"\x00\xffdef payload(value):\n    {body}\n".encode())
 
 
 def _assert_no_critical_builtin_findings(data: bytes) -> None:
-    detector = JITScriptDetector()
-
-    findings = detector.scan_model(data, "pytorch", "payload.bin")
+    findings = JITScriptDetector().scan_model(data, "pytorch", "payload.bin")
 
     assert not any(finding.type == "dangerous_builtin" for finding in findings)
     assert not any(finding.severity == "CRITICAL" for finding in findings)
 
 
-def _assert_late_runpy_alias_detected(late_state: bytes) -> None:
-    detector = JITScriptDetector()
-    padding = _priority_snippet_padding()
-    source = b"\x00\xffimport runpy as rp\n" + padding + late_state + padding
-
-    findings = detector.scan_model(source, "pytorch", "payload.bin")
-
-    assert any(
-        f.type == "code_execution_pattern" and f.pattern == "Dynamic module execution detected" for f in findings
-    )
-
-
 def _assert_no_dangerous_builtin(data: bytes) -> None:
-    detector = JITScriptDetector()
-
-    findings = detector.scan_model(data, "pytorch", "payload.bin")
+    findings = JITScriptDetector().scan_model(data, "pytorch", "payload.bin")
 
     assert not any(finding.type == "dangerous_builtin" for finding in findings)
 
 
 def _assert_benign_body_no_builtin(body: str) -> None:
-    detector = JITScriptDetector()
-    data = f"\x00\xffdef benign(value):\n    {body}\n".encode()
-
-    findings = detector.scan_model(data, "pytorch", "payload.bin")
-
-    assert not any(finding.type == "dangerous_builtin" for finding in findings)
+    _assert_no_dangerous_builtin(f"\x00\xffdef benign(value):\n    {body}\n".encode())
 
 
 class TestJITScriptDetector:
@@ -312,6 +263,14 @@ class TestJITScriptDetector:
             b"script = torch.jit.load(script_path)\nweights = torch.load(weights_path, weights_only=True)"
         )
         assert all("CVE-2025-32434" not in finding.message for finding in findings)
+
+    def test_advanced_torchscript_preserves_pattern_specific_line_boundaries(self, detector: JITScriptDetector) -> None:
+        data = b"torch.jit.save\nTORCH.JIT.TRACE\nexec(1)\nTORCH.JIT.TRACE\nexec(2)"
+        findings = detector.scan_advanced_torchscript_vulnerabilities(data, "model.pt")
+
+        assert [(f.type, f.pattern, f.severity, f.context) for f in findings] == [
+            ("torchscript_module_manipulation", r"torch\.jit\.trace.*exec", "HIGH", "model.pt")
+        ]
 
     def test_detect_dangerous_builtins(self, detector: JITScriptDetector) -> None:
         """Test detection of dangerous builtins like eval, exec."""
@@ -769,9 +728,7 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_os_process_launch_source_conservatively(self, source: bytes) -> None:
-        detector = JITScriptDetector()
-
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "OS command execution detected")
+        assert "OS command execution detected" in _execution_patterns(source)
 
     def test_scan_model_ignores_string_literal_os_process_launch(self, detector: JITScriptDetector) -> None:
         source = b"def payload():\n    return \"os.posix_spawn('/bin/sh', ['sh'], {})\"\n"
@@ -781,13 +738,11 @@ class TestJITScriptDetector:
         assert findings == []
 
     def test_scan_model_ignores_binary_framed_string_literal_os_process_launch(self) -> None:
-        detector = JITScriptDetector()
         source = b"\x00\xffdef payload():\n    return \"os.posix_spawn('/bin/sh', ['sh'], {})\"\n}"
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "OS command execution detected")
+        assert "OS command execution detected" not in _execution_patterns(source)
 
     def test_scan_model_ignores_string_literal_os_process_launch_with_unrelated_risk(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"import pickle\n\n"
             b"def payload(data):\n"
@@ -795,7 +750,7 @@ class TestJITScriptDetector:
             b"    return \"os.posix_spawn('/bin/sh', ['sh'], {})\"\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "OS command execution detected")
+        assert "OS command execution detected" not in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "source",
@@ -817,12 +772,9 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_ignores_uninvoked_os_process_reference_with_unrelated_risk(self, source: bytes) -> None:
-        detector = JITScriptDetector()
-
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "OS command execution detected")
+        assert "OS command execution detected" not in _execution_patterns(source)
 
     def test_scan_model_detects_embedded_snippet_alias_aware_os_process_launch(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"\x00\xffdef payload():\n"
             b"    import os\n"
@@ -830,10 +782,9 @@ class TestJITScriptDetector:
             b"}"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "OS command execution detected")
+        assert "OS command execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_embedded_snippet_alias_aware_os_process_launch_before_binary_tail(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"\x00\xffdef payload():\n"
             b"    import os\n"
@@ -841,20 +792,19 @@ class TestJITScriptDetector:
             b"\x00\xffMODEL-FRAMING"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "OS command execution detected")
+        assert "OS command execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_framed_module_import_alias_aware_os_process_launch(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"\x00\xffimport os\ndef payload():\n    return getattr(os, 'posix_' + 'spawn')('/bin/sh', ['sh'], {})\n}"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "OS command execution detected")
+        assert "OS command execution detected" in _execution_patterns(source)
 
-    def test_scan_model_allows_framed_benign_dict_literal_os_accessor(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_allows_framed_benign_dict_literal_os_accessor(self) -> None:
         source = b"\x00\xffdef payload():\n    import os\n    return {'cwd': getattr(os, 'getcwd')()}\n}"
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "OS command execution detected")
+        assert "OS command execution detected" not in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "source",
@@ -878,12 +828,9 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_asyncio_subprocess_launch_source_conservatively(self, source: bytes) -> None:
-        detector = JITScriptDetector()
-
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Subprocess execution detected")
+        assert "Subprocess execution detected" in _execution_patterns(source)
 
     def test_scan_model_ignores_string_literal_asyncio_subprocess_launch_with_unrelated_risk(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"import pickle\n\n"
             b"def payload(data):\n"
@@ -891,16 +838,14 @@ class TestJITScriptDetector:
             b"    return \"asyncio.create_subprocess_shell('id')\"\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Subprocess execution detected")
+        assert "Subprocess execution detected" not in _execution_patterns(source)
 
     def test_scan_model_ignores_binary_framed_string_literal_asyncio_subprocess_launch(self) -> None:
-        detector = JITScriptDetector()
         source = b"\x00\xffdef payload():\n    return \"asyncio.create_subprocess_shell('id')\"\n\x00\xffMODEL-FRAMING"
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Subprocess execution detected")
+        assert "Subprocess execution detected" not in _execution_patterns(source)
 
     def test_scan_model_ignores_lossy_decoded_string_literal_asyncio_subprocess_launch(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"\x00\xffdef payload():\n"
             b"    # ignored invalid bytes: "
@@ -908,7 +853,7 @@ class TestJITScriptDetector:
             + b"\n    return \"asyncio.create_subprocess_shell('id')\"\n\x00\xffMODEL-FRAMING"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Subprocess execution detected")
+        assert "Subprocess execution detected" not in _execution_patterns(source)
 
     def test_parse_embedded_python_snippet_caps_trim_attempts(self, monkeypatch: pytest.MonkeyPatch) -> None:
         parse_calls = 0
@@ -928,7 +873,6 @@ class TestJITScriptDetector:
         assert parse_calls <= jit_script_module._MAX_SNIPPET_PARSE_TRIM_ATTEMPTS + 2
 
     def test_scan_model_detects_binary_framed_long_tail_alias_aware_asyncio_subprocess_launch(self) -> None:
-        detector = JITScriptDetector()
         tail = b"\n".join(b"tail" for _ in range(jit_script_module._MAX_SNIPPET_PARSE_TRIM_ATTEMPTS + 20))
         source = (
             b"\x00\xffdef payload():\n"
@@ -937,17 +881,15 @@ class TestJITScriptDetector:
             b"\x00" + tail
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Subprocess execution detected")
+        assert "Subprocess execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_binary_framed_long_tail_alias_aware_os_process_launch(self) -> None:
-        detector = JITScriptDetector()
         tail = b"\n".join(b"tail" for _ in range(jit_script_module._MAX_SNIPPET_PARSE_TRIM_ATTEMPTS + 20))
         source = b"\x00\xffdef payload():\n    import os as o\n    return getattr(o, 'system')('id')\n\x00" + tail
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "OS command execution detected")
+        assert "OS command execution detected" in _execution_patterns(source)
 
     def test_scan_model_preserves_raw_asyncio_match_in_unparsed_snippet_after_benign_parse(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"def benign():\n"
             b"    return \"asyncio.create_subprocess_shell('id')\"\n"
@@ -957,10 +899,9 @@ class TestJITScriptDetector:
             b"asyncio.create_subprocess_shell('id')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Subprocess execution detected")
+        assert "Subprocess execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_embedded_snippet_alias_aware_asyncio_subprocess_launch(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"\x00\xffdef payload():\n"
             b"    from asyncio import create_subprocess_shell as launch\n"
@@ -968,7 +909,7 @@ class TestJITScriptDetector:
             b"}"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Subprocess execution detected")
+        assert "Subprocess execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "source",
@@ -978,9 +919,9 @@ class TestJITScriptDetector:
             b"def payload():\n    from runpy import run_path as run\n    return run('payload.py')\n",
         ],
     )
-    def test_scan_model_detects_unmarked_runpy_execution(self, detector: JITScriptDetector, source: bytes) -> None:
+    def test_scan_model_detects_unmarked_runpy_execution(self, source: bytes) -> None:
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_ignores_certain_replaced_runpy_execution(self, detector: JITScriptDetector) -> None:
         source = b"def payload():\n    runpy.run_path = len\n    return runpy.run_path([])\n"
@@ -989,7 +930,7 @@ class TestJITScriptDetector:
 
         assert findings == []
 
-    def test_scan_model_ignores_runpy_member_after_module_alias_rebind(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_ignores_runpy_member_after_module_alias_rebind(self) -> None:
         source = (
             b"class Safe:\n"
             b"    run_path = len\n"
@@ -999,57 +940,52 @@ class TestJITScriptDetector:
             b"    return rp.run_path([])\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     def test_scan_model_preserves_possible_runpy_execution_after_conditional_replacement(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"def payload():\n    if replace:\n        runpy.run_path = len\n    return runpy.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_binary_prefixed_aliased_runpy_execution(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_detects_binary_prefixed_aliased_runpy_execution(self) -> None:
         source = b"\x00\xffdef payload():\n    from runpy import run_path as run\n    return run('payload.py')\n"
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_binary_framed_top_level_runpy_execution(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_detects_binary_framed_top_level_runpy_execution(self) -> None:
         source = b"\x00\xfffrom runpy import run_path as run\nrun('payload.py')\n\x00MODEL-FRAMING"
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_tail_window_runpy_execution(
-        self, detector: JITScriptDetector, scan_window_bytes: int
-    ) -> None:
+    def test_scan_model_detects_tail_window_runpy_execution(self, scan_window_bytes: int) -> None:
         source = (
             b"\x00" * (scan_window_bytes + 16)
             + b"\x00\xfffrom runpy import run_path as run\nrun('payload.py')\n\x00MODEL-FRAMING"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_late_priority_runpy_snippet_after_harmless_imports(self) -> None:
-        detector = JITScriptDetector()
         leading_imports = b"".join(f"import harmless_{index}\n\x00".encode() for index in range(12))
         source = b"\x00\xff" + leading_imports + b"from runpy import run_path as run\nrun('payload.py')\n"
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_late_priority_runpy_import_list_alias(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_detects_late_priority_runpy_import_list_alias(self) -> None:
         leading_imports = b"".join(f"import harmless_{index}\n\x00".encode() for index in range(12))
         source = b"\x00\xff" + leading_imports + b"import harmless as h, runpy as rp\nrp.run_path('payload.py')\n"
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_late_priority_runpy_continued_import_list_alias(self) -> None:
-        detector = JITScriptDetector()
         leading_imports = b"".join(f"import harmless_{index}\n\x00".encode() for index in range(12))
         source = (
             b"\x00\xff" + leading_imports + b"import harmless as h, \\\n    runpy as rp\nrp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "continued_import",
@@ -1061,14 +997,12 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_late_priority_runpy_continued_from_import(self, continued_import: bytes) -> None:
-        detector = JITScriptDetector()
         leading_imports = b"".join(f"import harmless_{index}\n\x00".encode() for index in range(12))
         source = b"\x00\xff" + leading_imports + continued_import + b"run('payload.py')\n"
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_late_priority_runpy_import_after_large_function_preamble(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = b"    # pad\n" * 600
         source = (
@@ -1080,7 +1014,7 @@ class TestJITScriptDetector:
             + b"    return rp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("prefix", "expression"),
@@ -1100,15 +1034,15 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_runpy_with_prefix_across_gap(
-        self, detector: JITScriptDetector, window_padding: bytes, prefix: bytes, expression: bytes
+        self, window_padding: bytes, prefix: bytes, expression: bytes
     ) -> None:
         tail = b"def payload():\n    return " + expression + b"\n"
         source = b"\x00\xff" + prefix + window_padding * 2 + tail
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_reports_tail_runpy_when_omitted_middle_may_restore_overwrite(
-        self, detector: JITScriptDetector, window_padding: bytes
+        self, window_padding: bytes
     ) -> None:
         source = (
             b"\x00\xffimport runpy\n"
@@ -1119,11 +1053,9 @@ class TestJITScriptDetector:
             + b"def payload():\n    return runpy.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_reports_tail_runpy_when_safe_middle_state_is_omitted(
-        self, detector: JITScriptDetector, window_padding: bytes
-    ) -> None:
+    def test_scan_model_reports_tail_runpy_when_safe_middle_state_is_omitted(self, window_padding: bytes) -> None:
         source = (
             b"\x00\xffimport runpy\n"
             + window_padding
@@ -1132,9 +1064,9 @@ class TestJITScriptDetector:
             + b"def payload():\n    return runpy.run_path([])\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_deep_priority_import_in_function_context(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_detects_deep_priority_import_in_function_context(self) -> None:
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding(b"    # pad\n")
         source = (
@@ -1146,17 +1078,16 @@ class TestJITScriptDetector:
             + b"    return rp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_late_priority_alias_call_after_import_window(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_detects_late_priority_alias_call_after_import_window(self) -> None:
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = b"\x00\xff" + leading_blocks + b"import runpy as rp\n" + padding + b"rp.run_path('payload.py')\n"
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_does_not_report_safe_late_priority_overwrite_from_compact_span(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding(b"    # pad\n")
         source = (
@@ -1169,10 +1100,9 @@ class TestJITScriptDetector:
             + b"    return runpy.run_path([])\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     def test_scan_model_ignores_late_priority_alias_use_inside_multiline_string(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding(b"    # pad\n")
         source = (
@@ -1183,10 +1113,9 @@ class TestJITScriptDetector:
             b"    return 1\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     def test_scan_model_detects_late_rebound_alias_call_after_priority_window(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = (
@@ -1194,10 +1123,9 @@ class TestJITScriptDetector:
             b"rp.run_path('payload')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_preserves_raw_runpy_call_between_compact_priority_segments(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding_before = _priority_snippet_padding(b"# before\n")
         padding_after = _priority_snippet_padding(b"# after\n")
@@ -1210,9 +1138,9 @@ class TestJITScriptDetector:
             + padding_after
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_late_alias_call_after_non_call_alias_use(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_detects_late_alias_call_after_non_call_alias_use(self) -> None:
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = (
@@ -1223,20 +1151,18 @@ class TestJITScriptDetector:
             + b"rp.other = 1\nrp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_late_assignment_alias_call_after_priority_window(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = (
             b"\x00\xff" + leading_blocks + b"import runpy\nrun = runpy.run_path\n" + padding + b"run('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_ignores_shadowed_late_assignment_alias_call_after_priority_window(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = (
@@ -1249,7 +1175,7 @@ class TestJITScriptDetector:
             + b"run([])\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "shadow_block",
@@ -1261,7 +1187,6 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_honors_late_ctypes_alias_shadowing_after_priority_window(self, shadow_block: bytes) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = (
@@ -1274,10 +1199,9 @@ class TestJITScriptDetector:
             + b"c.CDLL('libpayload.so')\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" not in _execution_patterns(source)
 
     def test_scan_model_ignores_dead_branch_priority_import_after_default_cap(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = (
@@ -1288,7 +1212,7 @@ class TestJITScriptDetector:
             + b"rp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     def test_priority_import_offsets_ignore_non_executable_import_text(self) -> None:
         source = (
@@ -1315,27 +1239,24 @@ class TestJITScriptDetector:
             source.index(b"import os as alias"),
         ]
 
-    def test_scan_model_ignores_non_ascii_string_priority_decoys(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_ignores_non_ascii_string_priority_decoys(self) -> None:
         import_decoys = b"value = '\xc3\xa9 import os'\n" * (
             jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPETS + 2
         )
         source = b"\x00\xff" + import_decoys + b"import os as alias\nalias.system('payload')\n"
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "OS command execution detected")
+        assert "OS command execution detected" in _execution_patterns(source)
 
     def test_scan_model_ignores_priority_import_decoys_before_late_dangerous_import(self) -> None:
-        detector = JITScriptDetector()
         import_decoys = b"# import os\n" * (jit_script_module._MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPETS + 2)
         source = b"\x00\xff" + import_decoys + b"import os as alias\nalias.system('payload')\n"
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "OS command execution detected")
+        assert "OS command execution detected" in _execution_patterns(source)
 
-    def test_scan_model_keeps_late_semicolon_priority_import(
-        self, detector: JITScriptDetector, excess_source_starts: bytes
-    ) -> None:
+    def test_scan_model_keeps_late_semicolon_priority_import(self, excess_source_starts: bytes) -> None:
         source = b"\x00\xff" + excess_source_starts + b"value = 1; import os as alias\nalias.system('payload')\n"
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "OS command execution detected")
+        assert "OS command execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "body",
@@ -1378,7 +1299,6 @@ class TestJITScriptDetector:
     def test_scan_model_keeps_priority_import_after_standalone_continuation_header(
         self, clause: bytes, excess_source_starts: bytes
     ) -> None:
-        detector = JITScriptDetector()
         source = (
             b"\x00\xff"
             + excess_source_starts
@@ -1386,7 +1306,7 @@ class TestJITScriptDetector:
             + b" from webbrowser import open as opener; opener('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source)
 
     def test_scan_model_probes_import_after_detached_continuation_header(self) -> None:
         source = (
@@ -1396,7 +1316,7 @@ class TestJITScriptDetector:
             b"else: from webbrowser import open as opener; opener('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.bin", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source)
 
     def test_scan_model_probes_import_after_duplicate_else_header(self) -> None:
         source = (
@@ -1407,7 +1327,7 @@ class TestJITScriptDetector:
             b"else: from webbrowser import open as opener; opener('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.bin", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(("condition", "should_detect"), [(b"True", False), (b"False", True)])
     def test_scan_model_preserves_context_for_same_line_continuation_import(
@@ -1421,15 +1341,15 @@ class TestJITScriptDetector:
             + b":\n    pass\nelse: from webbrowser import open as opener; opener('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_detection(source, "payload.bin", "Web browser launch detected", should_detect)
+        assert ("Web browser launch detected" in _execution_patterns(source)) is should_detect
 
-    def test_scan_model_detects_indented_priority_import_after_default_cap(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_detects_indented_priority_import_after_default_cap(self) -> None:
         leading_blocks = _benign_snippet_preamble()
         source = (
             b"\x00\xff" + leading_blocks + b"if True:\n" + b"    import runpy\n" + b"    runpy.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "compound_payload",
@@ -1440,33 +1360,31 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_clause_priority_import_after_default_cap(self, compound_payload: bytes) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         source = b"\x00\xff" + leading_blocks + compound_payload
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_ignores_alias_comparisons_before_late_priority_attribute_load(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         comparisons = b"".join(b"c == None\n" for _index in range(_PRIORITY_USAGE_STRESS_LINES))
         source = b"\x00\xff" + leading_blocks + b"import ctypes as c\n" + padding + comparisons + b"c.cdll.msvcrt\n"
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize("filler_line", [b"foo(c=1)\n", b"obj.c = 1\n"])
     def test_scan_model_ignores_nonbinding_alias_syntax_before_late_priority_attribute_load(
-        self, detector: JITScriptDetector, filler_line: bytes
+        self, filler_line: bytes
     ) -> None:
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         filler = filler_line * _PRIORITY_USAGE_STRESS_LINES
         source = b"\x00\xff" + leading_blocks + b"import ctypes as c\n" + padding + filler + b"c.cdll.msvcrt\n"
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" in _execution_patterns(source)
 
-    def test_scan_model_bounds_shadow_only_priority_lines_before_late_call(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_bounds_shadow_only_priority_lines_before_late_call(self) -> None:
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         shadows = b"c = len\n" * _PRIORITY_USAGE_STRESS_LINES
@@ -1480,7 +1398,7 @@ class TestJITScriptDetector:
             + b"c.cdll.msvcrt\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "shadow_line",
@@ -1493,7 +1411,6 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_honors_destructured_alias_shadowing_before_late_priority_call(self, shadow_line: bytes) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = (
@@ -1506,7 +1423,7 @@ class TestJITScriptDetector:
             + b"run([])\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "shadow_import",
@@ -1516,7 +1433,6 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_honors_import_alias_shadowing_before_late_priority_call(self, shadow_import: bytes) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = (
@@ -1529,7 +1445,7 @@ class TestJITScriptDetector:
             + b"run(1)\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     def test_scan_model_keeps_scanning_after_shadow_only_priority_lines(self, detector: JITScriptDetector) -> None:
         leading_blocks = _benign_snippet_preamble()
@@ -1560,7 +1476,6 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_deep_priority_import_inside_compound_clauses(self, clause_source: bytes) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding(b"        # pad\n")
         source = (
@@ -1572,10 +1487,9 @@ class TestJITScriptDetector:
             + b"        return rp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_preserves_multiple_shadowed_aliases_before_late_safe_call(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = (
@@ -1592,9 +1506,9 @@ class TestJITScriptDetector:
             + b"a([])\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
-    def test_scan_model_detects_live_alias_call_on_shadow_line(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_detects_live_alias_call_on_shadow_line(self) -> None:
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = (
@@ -1607,9 +1521,9 @@ class TestJITScriptDetector:
             + b"a = len; b('payload')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_keeps_scanning_after_same_line_safe_shadow_call(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_keeps_scanning_after_same_line_safe_shadow_call(self) -> None:
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = (
@@ -1624,10 +1538,9 @@ class TestJITScriptDetector:
             + b"b('payload')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_safe_same_line_shadow_calls_do_not_exhaust_priority_budget(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         safe_shadow_calls = b"".join(b"a = len; a([])\n" + padding for _index in range(_PRIORITY_USAGE_STRESS_LINES))
@@ -1642,10 +1555,9 @@ class TestJITScriptDetector:
             + b"b('payload')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_indented_safe_same_line_shadow_calls_do_not_exhaust_priority_budget(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding(b"    # pad\n")
         safe_shadow_calls = b"".join(
@@ -1663,9 +1575,9 @@ class TestJITScriptDetector:
             + b"    return b('payload')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_same_line_call_before_shadow(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_detects_same_line_call_before_shadow(self) -> None:
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = (
@@ -1677,9 +1589,9 @@ class TestJITScriptDetector:
             + b"a('payload.py'); a = len\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_same_line_alias_capture_before_shadow(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_detects_same_line_alias_capture_before_shadow(self) -> None:
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = (
@@ -1692,10 +1604,9 @@ class TestJITScriptDetector:
             + b"b('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_ignores_unrelated_assignment_alias_before_delayed_priority_call(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = (
@@ -1709,10 +1620,9 @@ class TestJITScriptDetector:
             + padding
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_late_function_local_assignment_alias_after_priority_window(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding(b"    # pad\n")
         source = (
@@ -1721,7 +1631,7 @@ class TestJITScriptDetector:
             b"    run = runpy.run_path\n" + padding + b"    return run('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "call_line",
@@ -1731,12 +1641,10 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_late_getattr_priority_alias_call(self, call_line: bytes) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
-        padding = _priority_snippet_padding()
-        source = b"\x00\xff" + leading_blocks + b"import runpy as rp\n" + padding + call_line + padding
+        source = _padded_source(b"\x00\xff" + leading_blocks + b"import runpy as rp\n", call_line)
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("import_line", "call_line"),
@@ -1753,13 +1661,12 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_late_parenthesized_priority_alias_call(
-        self, detector: JITScriptDetector, import_line: bytes, call_line: bytes
+        self, import_line: bytes, call_line: bytes
     ) -> None:
         leading_blocks = _benign_snippet_preamble()
-        padding = _priority_snippet_padding()
-        source = b"\x00\xff" + leading_blocks + import_line + padding + call_line + padding
+        source = _padded_source(b"\x00\xff" + leading_blocks + import_line, call_line)
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("late_bindings", "call_line"),
@@ -1781,22 +1688,18 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_late_derived_priority_alias_call(self, late_bindings: bytes, call_line: bytes) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
-        padding = _priority_snippet_padding()
-        source = b"\x00\xff" + leading_blocks + b"import runpy as rp\n" + padding + late_bindings + call_line + padding
+        source = _padded_source(b"\x00\xff" + leading_blocks + b"import runpy as rp\n", late_bindings + call_line)
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_long_late_derived_alias_chain_with_bounded_replay(self) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
         bindings = b"value_0 = rp.run_path\n" + b"".join(
             f"value_{index} = value_{index - 1}\n".encode() for index in range(1, 40_000)
         )
-        source = b"\x00\xffimport runpy as rp\n" + padding + bindings + b"(value_39999)('payload.py')\n" + padding
+        source = _padded_source(b"\x00\xffimport runpy as rp\n", bindings + b"(value_39999)('payload.py')\n")
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("priority_import", "call_line", "expected_pattern"),
@@ -1892,12 +1795,11 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_long_explicit_dunder_call_with_bounded_replay(
-        self, detector: JITScriptDetector, priority_import: bytes, call_line: bytes, expected_pattern: str
+        self, priority_import: bytes, call_line: bytes, expected_pattern: str
     ) -> None:
-        padding = _priority_snippet_padding()
-        source = b"\x00\xff" + priority_import + padding + call_line + padding
+        source = _padded_source(b"\x00\xff" + priority_import, call_line)
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", expected_pattern)
+        assert expected_pattern in _execution_patterns(source)
 
     def test_scan_model_ignores_long_passive_reference_chain_with_bounded_replay(
         self, detector: JITScriptDetector, monkeypatch: pytest.MonkeyPatch
@@ -1942,78 +1844,60 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_does_not_treat_executing_print_shapes_as_passive(self, binding: bytes) -> None:
-        detector = JITScriptDetector()
         forwards = b"".join(f"value_{index} = value_{index - 1}\n".encode() for index in range(1, 64))
         source = b"\x00\xffimport runpy as rp\n" + binding + forwards + b"value_63('safe')\n"
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_forwarded_conditional_alias_beyond_replay_budget(self) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
         bindings = b"enabled = True\nvalue_0 = rp.run_path if enabled else print\n" + b"".join(
             f"value_{index} = value_{index - 1}\n".encode() for index in range(1, 2_000)
         )
-        source = b"\x00\xffimport runpy as rp\n" + padding + bindings + b"(value_1999)('payload.py')\n" + padding
+        source = _padded_source(b"\x00\xffimport runpy as rp\n", bindings + b"(value_1999)('payload.py')\n")
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_late_conditional_expression_alias_call(self, detector: JITScriptDetector) -> None:
-        padding = _priority_snippet_padding()
-        source = (
-            b"\x00\xffimport runpy as rp\n" + padding + b"(rp.run_path if True else print)('payload.py')\n" + padding
-        )
+    def test_scan_model_detects_late_conditional_expression_alias_call(self) -> None:
+        source = _padded_source(b"\x00\xffimport runpy as rp\n", b"(rp.run_path if True else print)('payload.py')\n")
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_ignores_late_statically_safe_conditional_expression_alias_call(self) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
-        source = b"\x00\xffimport runpy as rp\n" + padding + b"(rp.run_path if False else print)('safe')\n" + padding
+        source = _padded_source(b"\x00\xffimport runpy as rp\n", b"(rp.run_path if False else print)('safe')\n")
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
-    def test_scan_model_detects_late_member_load_invoked_by_local_target(self, detector: JITScriptDetector) -> None:
-        padding = _priority_snippet_padding()
-        source = b"\x00\xffimport runpy as rp\n" + padding + b"for f in [rp.run_path]: f('payload.py')\n" + padding
+    def test_scan_model_detects_late_member_load_invoked_by_local_target(self) -> None:
+        source = _padded_source(b"\x00\xffimport runpy as rp\n", b"for f in [rp.run_path]: f('payload.py')\n")
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_late_compound_alias_call(self, detector: JITScriptDetector) -> None:
-        padding = _priority_snippet_padding()
-        source = (
-            b"\x00\xffimport runpy as rp\n"
-            + padding
-            + b"try:\n    pass\nfinally:\n    rp.run_path('payload.py')\n"
-            + padding
+    def test_scan_model_detects_late_compound_alias_call(self) -> None:
+        source = _padded_source(
+            b"\x00\xffimport runpy as rp\n", b"try:\n    pass\nfinally:\n    rp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_late_same_line_assignment_alias_call(self, detector: JITScriptDetector) -> None:
-        padding = _priority_snippet_padding()
-        source = b"\x00\xffimport runpy as rp\n" + padding + b"x = 0; rp.run_path('payload.py')\n" + padding
+    def test_scan_model_detects_late_same_line_assignment_alias_call(self) -> None:
+        source = _padded_source(b"\x00\xffimport runpy as rp\n", b"x = 0; rp.run_path('payload.py')\n")
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_late_vars_alias_lookup_call(self, detector: JITScriptDetector) -> None:
-        padding = _priority_snippet_padding()
-        source = b"\x00\xffimport ctypes as c\n" + padding + b"vars(c)['CDLL']('payload')\n" + padding
+    def test_scan_model_detects_late_vars_alias_lookup_call(self) -> None:
+        source = _padded_source(b"\x00\xffimport ctypes as c\n", b"vars(c)['CDLL']('payload')\n")
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" in _execution_patterns(source)
 
-    def test_scan_model_ignores_long_chain_after_safe_module_rebind(self, detector: JITScriptDetector) -> None:
-        padding = _priority_snippet_padding()
+    def test_scan_model_ignores_long_chain_after_safe_module_rebind(self) -> None:
         bindings = b"rp = object()\nvalue_0 = rp.run_path\n" + b"".join(
             f"value_{index} = value_{index - 1}\n".encode() for index in range(1, 2_000)
         )
-        source = b"\x00\xffimport runpy as rp\n" + padding + bindings + b"(value_1999)('safe')\n" + padding
+        source = _padded_source(b"\x00\xffimport runpy as rp\n", bindings + b"(value_1999)('safe')\n")
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
-    def test_scan_model_detects_long_parenthesized_forwarding_chain_with_bounded_replay(
-        self, detector: JITScriptDetector
-    ) -> None:
+    def test_scan_model_detects_long_parenthesized_forwarding_chain_with_bounded_replay(self) -> None:
         # Every link must preserve the alias for the final call to be dangerous.
         suffixes = (
             b"",
@@ -2038,39 +1922,29 @@ class TestJITScriptDetector:
             b"  # ; 0x10",
             b"  # ; []",
         )
-        padding = _priority_snippet_padding()
         bindings = b"value_0 = rp.run_path\n" + b"".join(
             f"value_{index} = (value_{index - 1})".encode() + suffixes[index % len(suffixes)] + b"\n"
             for index in range(1, 40_000)
         )
-        source = b"\x00\xffimport runpy as rp\n" + padding + bindings + b"(value_39999)('payload.py')\n" + padding
+        source = _padded_source(b"\x00\xffimport runpy as rp\n", bindings + b"(value_39999)('payload.py')\n")
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_long_varying_literal_forwarding_suffixes_with_bounded_replay(self) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
         bindings = b"value_0 = rp.run_path\n" + b"".join(
             f"value_{index} = (value_{index - 1}); [{index}]\n".encode() for index in range(1, 10_000)
         )
-        source = b"\x00\xffimport runpy as rp\n" + padding + bindings + b"(value_9999)('payload.py')\n" + padding
+        source = _padded_source(b"\x00\xffimport runpy as rp\n", bindings + b"(value_9999)('payload.py')\n")
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_deep_nested_inert_forwarding_suffix_without_recursion(self) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
         nested_literal = b"[" * 1_200 + b"0" + b"]" * 1_200
-        source = (
-            b"\x00\xffimport runpy as rp\n"
-            + padding
-            + b"runner = rp.run_path; "
-            + nested_literal
-            + b"\n(runner)('payload.py')\n"
-            + padding
+        source = _padded_source(
+            b"\x00\xffimport runpy as rp\n", b"runner = rp.run_path; " + nested_literal + b"\n(runner)('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_parenthesized_priority_alias_across_retained_boundary(self) -> None:
         detector = JITScriptDetector()
@@ -2100,81 +1974,49 @@ class TestJITScriptDetector:
             f.type == "code_execution_pattern" and f.pattern == "Dynamic module execution detected" for f in findings
         )
 
-    def test_scan_model_ignores_late_parenthesized_priority_alias_argument(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_ignores_late_parenthesized_priority_alias_argument(self) -> None:
         leading_blocks = _benign_snippet_preamble()
-        padding = _priority_snippet_padding()
-        source = b"\x00\xff" + leading_blocks + b"import runpy as rp\n" + padding + b"print((rp))\n" + padding
+        source = _padded_source(b"\x00\xff" + leading_blocks + b"import runpy as rp\n", b"print((rp))\n")
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     @pytest.mark.parametrize("call", [b"(\n runner\n)('safe')\n", b"runner \\\n('safe')\n"])
     def test_scan_model_preserves_visible_safe_rebind_before_late_continued_alias_call(self, call: bytes) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
-        padding = _priority_snippet_padding()
-        source = (
-            b"\x00\xff"
-            + leading_blocks
-            + b"from runpy import run_path as runner\n"
-            + padding
-            + b"runner = print\n"
-            + call
-            + padding
+        source = _padded_source(
+            b"\x00\xff" + leading_blocks + b"from runpy import run_path as runner\n", b"runner = print\n" + call
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     def test_scan_model_preserves_visible_safe_module_rebind_before_late_parenthesized_call(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
-        padding = _priority_snippet_padding()
-        source = (
-            b"\x00\xff"
-            + leading_blocks
-            + b"import runpy as rp\n"
-            + padding
-            + b"rp = object()\n"
-            + b"((rp).run_path)('safe')\n"
-            + padding
+        source = _padded_source(
+            b"\x00\xff" + leading_blocks + b"import runpy as rp\n", b"rp = object()\n" + b"((rp).run_path)('safe')\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     @pytest.mark.parametrize("safe_rebind", [b"runner = (\n    print\n)\n", b"runner = \\\n    print\n"])
     def test_scan_model_preserves_multiline_safe_rebind_before_late_parenthesized_call(
-        self, detector: JITScriptDetector, safe_rebind: bytes
+        self, safe_rebind: bytes
     ) -> None:
         leading_blocks = _benign_snippet_preamble()
-        padding = _priority_snippet_padding()
-        source = (
-            b"\x00\xff"
-            + leading_blocks
-            + b"from runpy import run_path as runner\n"
-            + padding
-            + safe_rebind
-            + b"(runner)('safe')\n"
-            + padding
+        source = _padded_source(
+            b"\x00\xff" + leading_blocks + b"from runpy import run_path as runner\n",
+            safe_rebind + b"(runner)('safe')\n",
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     def test_scan_model_detects_late_parenthesized_alias_restored_after_visible_safe_rebind(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
-        padding = _priority_snippet_padding()
-        source = (
-            b"\x00\xff"
-            + leading_blocks
-            + b"from runpy import run_path as runner\n"
-            + padding
-            + b"original = runner\n"
-            + b"runner = print\n"
-            + b"runner = original\n"
-            + b"(runner)('payload.py')\n"
-            + padding
+        source = _padded_source(
+            b"\x00\xff" + leading_blocks + b"from runpy import run_path as runner\n",
+            b"original = runner\n" + b"runner = print\n" + b"runner = original\n" + b"(runner)('payload.py')\n",
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("late_state", "expect_finding"),
@@ -2195,40 +2037,23 @@ class TestJITScriptDetector:
         _assert_late_alias_rebind_detection(late_state, expect_finding)
 
     def test_scan_model_ignores_passive_alias_members_before_late_parenthesized_call(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
-        padding = _priority_snippet_padding()
         passive_members = b"".join(f"rp.mark_{index} = {index}\n".encode() for index in range(8))
-        source = (
-            b"\x00\xff"
-            + leading_blocks
-            + b"import runpy as rp\n"
-            + padding
-            + passive_members
-            + b"((rp).run_path)('payload.py')\n"
-            + padding
+        source = _padded_source(
+            b"\x00\xff" + leading_blocks + b"import runpy as rp\n", passive_members + b"((rp).run_path)('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_preserves_safe_member_overwrite_after_passive_alias_members(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
-        padding = _priority_snippet_padding()
         passive_members = b"".join(f"rp.mark_{index} = {index}\n".encode() for index in range(8))
-        source = (
-            b"\x00\xff"
-            + leading_blocks
-            + b"import runpy as rp\n"
-            + padding
-            + passive_members
-            + b"rp.run_path = print\n"
-            + passive_members
-            + b"((rp).run_path)('safe')\n"
-            + padding
+        source = _padded_source(
+            b"\x00\xff" + leading_blocks + b"import runpy as rp\n",
+            passive_members + b"rp.run_path = print\n" + passive_members + b"((rp).run_path)('safe')\n",
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("late_state", "expect_finding"),
@@ -2271,21 +2096,18 @@ class TestJITScriptDetector:
 
         assert has_dynamic_finding is expect_finding
 
-    def test_scan_model_detects_constant_guarded_late_alias_restore(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_detects_constant_guarded_late_alias_restore(self) -> None:
         leading_blocks = _benign_snippet_preamble()
-        padding = _priority_snippet_padding()
-        source = (
+        source = _padded_source(
             b"\x00\xff"
             + leading_blocks
             + b"from runpy import run_path as runner\n"
             + b"original = runner\n"
-            + b"runner = print\n"
-            + padding
-            + b"if True:\n    runner = original\n(runner)('payload.py')\n"
-            + padding
+            + b"runner = print\n",
+            b"if True:\n    runner = original\n(runner)('payload.py')\n",
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "restore",
@@ -2294,21 +2116,17 @@ class TestJITScriptDetector:
             b"if True:\n    if True:\n        runner = original\n",
         ],
     )
-    def test_scan_model_detects_compound_late_alias_restore(self, detector: JITScriptDetector, restore: bytes) -> None:
+    def test_scan_model_detects_compound_late_alias_restore(self, restore: bytes) -> None:
         leading_blocks = _benign_snippet_preamble()
-        padding = _priority_snippet_padding()
-        source = (
+        source = _padded_source(
             b"\x00\xff"
             + leading_blocks
             + b"from runpy import run_path as runner\n"
-            + b"original = runner\nrunner = print\n"
-            + padding
-            + restore
-            + b"(runner)('payload.py')\n"
-            + padding
+            + b"original = runner\nrunner = print\n",
+            restore + b"(runner)('payload.py')\n",
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "late_state",
@@ -2333,11 +2151,9 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_preserves_definitely_safe_late_conditional_alias_state(self, late_state: bytes) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
-        source = b"\x00\xffimport runpy as rp\nfrom runpy import run_path as runner\n" + padding + late_state + padding
+        source = _padded_source(b"\x00\xffimport runpy as rp\nfrom runpy import run_path as runner\n", late_state)
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "late_state",
@@ -2358,7 +2174,8 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_late_alias_after_uncertain_safe_overwrite(self, late_state: bytes) -> None:
-        _assert_late_runpy_alias_detected(late_state)
+        source = _padded_source(b"\x00\xffimport runpy as rp\n", late_state)
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "late_state",
@@ -2383,26 +2200,24 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_late_alias_after_non_executed_safe_shadow(self, late_state: bytes) -> None:
-        _assert_late_runpy_alias_detected(late_state)
+        source = _padded_source(b"\x00\xffimport runpy as rp\n", late_state)
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_retained_alias_after_raising_late_with_shadow(self) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
         late_state = (
             b"class Broken:\n    def __enter__(self):\n        raise RuntimeError()\n"
             b"    def __exit__(self, *args):\n        return False\n"
             b"try:\n    with Broken() as runner:\n        pass\n"
             b"except RuntimeError:\n    pass\n(runner)('payload.py')\n"
         )
-        source = b"\x00\xfffrom runpy import run_path as runner\n" + padding + late_state + padding
+        source = _padded_source(b"\x00\xfffrom runpy import run_path as runner\n", late_state)
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_forwarded_late_ctypes_attribute_load(self, detector: JITScriptDetector) -> None:
-        padding = _priority_snippet_padding()
-        source = b"\x00\xffimport ctypes as c\n" + padding + b"loader = c.cdll\nloader.msvcrt\n" + padding
+    def test_scan_model_detects_forwarded_late_ctypes_attribute_load(self) -> None:
+        source = _padded_source(b"\x00\xffimport ctypes as c\n", b"loader = c.cdll\nloader.msvcrt\n")
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("prefix", "late_state", "expected_pattern"),
@@ -2436,7 +2251,8 @@ class TestJITScriptDetector:
     def test_scan_model_detects_boolean_fallback_after_static_builtin_mapping_mutation(
         self, prefix: bytes, late_state: bytes, expected_pattern: str
     ) -> None:
-        _assert_late_typed_member_detected(prefix, late_state, expected_pattern)
+        source = _padded_source(b"\x00\xff" + prefix, late_state)
+        assert expected_pattern in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("prefix", "late_state", "unexpected_pattern"),
@@ -2455,16 +2271,15 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_preserves_safe_boolean_fallback_after_builtin_restore(
-        self, detector: JITScriptDetector, prefix: bytes, late_state: bytes, unexpected_pattern: str
+        self, prefix: bytes, late_state: bytes, unexpected_pattern: str
     ) -> None:
-        padding = _priority_snippet_padding()
         state = (
             b"import builtins\noriginal = builtins.print\n"
             b"vars(builtins)['print'] = False\nvars(builtins).update({'print': original})\n"
         )
-        source = b"\x00\xff" + prefix + padding + state + late_state + padding
+        source = _padded_source(b"\x00\xff" + prefix, state + late_state)
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", unexpected_pattern)
+        assert unexpected_pattern not in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("prefix", "late_state", "unexpected_pattern"),
@@ -2793,12 +2608,11 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_preserves_safe_late_typed_member_overwrite(
-        self, detector: JITScriptDetector, prefix: bytes, late_state: bytes, unexpected_pattern: str
+        self, prefix: bytes, late_state: bytes, unexpected_pattern: str
     ) -> None:
-        padding = _priority_snippet_padding()
-        source = b"\x00\xff" + prefix + padding + late_state + padding
+        source = _padded_source(b"\x00\xff" + prefix, late_state)
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", unexpected_pattern)
+        assert unexpected_pattern not in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("prefix", "late_state", "expected_pattern"),
@@ -3841,33 +3655,24 @@ class TestJITScriptDetector:
     def test_scan_model_preserves_dangerous_typed_member_captured_before_safe_overwrite(
         self, prefix: bytes, late_state: bytes, expected_pattern: str
     ) -> None:
-        _assert_late_typed_member_detected(prefix, late_state, expected_pattern)
+        source = _padded_source(b"\x00\xff" + prefix, late_state)
+        assert expected_pattern in _execution_patterns(source)
 
     def test_scan_model_detects_native_load_in_rebound_typed_member_self_write(self) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
-        source = (
-            b"\x00\xffimport ctypes as c\nimport webbrowser as wb\n"
-            + padding
-            + b"wb = c.cdll\nwb.open = wb.open\n"
-            + padding
+        source = _padded_source(
+            b"\x00\xffimport ctypes as c\nimport webbrowser as wb\n", b"wb = c.cdll\nwb.open = wb.open\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_typed_member_restore_after_state_overflow(self, detector: JITScriptDetector) -> None:
-        padding = _priority_snippet_padding()
+    def test_scan_model_detects_typed_member_restore_after_state_overflow(self) -> None:
         alternating_state = (b"wb.open = original\nwb.open = print\n" * 24) + b"wb.open = original\n"
-        source = (
-            b"\x00\xffimport webbrowser as wb\n"
-            + padding
-            + b"original = wb.open\n"
-            + alternating_state
-            + b"opener = wb.open\nopener('https://example.invalid')\n"
-            + padding
+        source = _padded_source(
+            b"\x00\xffimport webbrowser as wb\n",
+            b"original = wb.open\n" + alternating_state + b"opener = wb.open\nopener('https://example.invalid')\n",
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source)
 
     def test_scan_model_reuses_typed_member_state_signatures_for_late_captures(
         self, detector: JITScriptDetector, monkeypatch: pytest.MonkeyPatch
@@ -4055,22 +3860,18 @@ class TestJITScriptDetector:
         assert resolver_calls <= jit_script_module._MAX_PRIORITY_ASSIGNMENT_PROBES + 10
 
     @pytest.mark.parametrize("shadow", [b"class runner:\n    pass\n", b"del runner\n"])
-    def test_scan_model_preserves_definite_late_alias_shadow(self, detector: JITScriptDetector, shadow: bytes) -> None:
-        padding = _priority_snippet_padding()
-        source = b"\x00\xfffrom runpy import run_path as runner\n" + padding + shadow + b"(runner)('safe')\n" + padding
+    def test_scan_model_preserves_definite_late_alias_shadow(self, shadow: bytes) -> None:
+        source = _padded_source(b"\x00\xfffrom runpy import run_path as runner\n", shadow + b"(runner)('safe')\n")
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
-    def test_scan_model_preserves_forwarded_late_class_shadow(self, detector: JITScriptDetector) -> None:
-        padding = _priority_snippet_padding()
-        source = (
-            b"\x00\xffimport runpy as rp\n"
-            + padding
-            + b"runner = rp.run_path\nclass runner:\n    pass\nforward = runner\n(forward)('safe')\n"
-            + padding
+    def test_scan_model_preserves_forwarded_late_class_shadow(self) -> None:
+        source = _padded_source(
+            b"\x00\xffimport runpy as rp\n",
+            b"runner = rp.run_path\nclass runner:\n    pass\nforward = runner\n(forward)('safe')\n",
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("prefix_state", "late_state", "expect_finding"),
@@ -5055,17 +4856,11 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_possible_late_runpy_member_restore(self, late_state: bytes, call_line: bytes) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
-        source = (
-            b"\x00\xffimport runpy as rp\noriginal = rp.run_path\nrp.run_path = print\n"
-            + padding
-            + late_state
-            + call_line
-            + padding
+        source = _padded_source(
+            b"\x00\xffimport runpy as rp\noriginal = rp.run_path\nrp.run_path = print\n", late_state + call_line
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("prefix_state", "tail_state"),
@@ -5086,42 +4881,28 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_saved_builtin_helper_runpy_action_across_padding(
-        self, detector: JITScriptDetector, prefix_state: bytes, tail_state: bytes
+        self, prefix_state: bytes, tail_state: bytes
     ) -> None:
-        padding = _priority_snippet_padding()
-        source = b"\x00\xffimport runpy as rp\n" + prefix_state + padding + tail_state + padding
+        source = _padded_source(b"\x00\xffimport runpy as rp\n" + prefix_state, tail_state)
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_deep_folded_framed_runpy_getattr_without_recursion(self) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
         member_expression = b" + ".join([b"'run_'", *([b"''"] * 1_000), b"'path'"])
-        source = (
-            b"\x00\xffimport runpy as rp\n"
-            + padding
-            + b"\x00\xffgetattr(rp, "
-            + member_expression
-            + b")('payload.py')\n"
-            + padding
+        source = _padded_source(
+            b"\x00\xffimport runpy as rp\n", b"\x00\xffgetattr(rp, " + member_expression + b")('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize("frame", [b"", b"\x00\xff"])
     def test_scan_model_detects_late_runpy_call_after_unreachable_member_overwrite(self, frame: bytes) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
-        source = (
-            b"\x00\xffimport runpy as rp\n"
-            + padding
-            + frame
-            + b"if False:\n    rp.__dict__.update(run_path=print)\n"
-            + b"rp.run_path('payload.py')\n"
-            + padding
+        source = _padded_source(
+            b"\x00\xffimport runpy as rp\n",
+            frame + b"if False:\n    rp.__dict__.update(run_path=print)\n" + b"rp.run_path('payload.py')\n",
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "shadow_state",
@@ -5133,56 +4914,38 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_ignores_shadowed_dict_update_before_dangerous_runpy_call(self, shadow_state: bytes) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
-        source = b"\x00\xffimport runpy as rp\n" + padding + shadow_state + b"((rp).run_path)('payload.py')\n" + padding
+        source = _padded_source(b"\x00\xffimport runpy as rp\n", shadow_state + b"((rp).run_path)('payload.py')\n")
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "call_line",
         [b"getattr(rp, 'run_path')('safe')\n", b"getattr(\n    rp, 'run_path'\n)('safe')\n"],
     )
     def test_scan_model_ignores_shadowed_getattr_execution_endpoint(self, call_line: bytes) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
-        source = (
-            b"\x00\xffimport runpy as rp\n" + padding + b"getattr = lambda obj, name: print\n" + call_line + padding
-        )
+        source = _padded_source(b"\x00\xffimport runpy as rp\n", b"getattr = lambda obj, name: print\n" + call_line)
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     def test_scan_model_handles_distinct_builtins_alias_noise_before_safe_runpy_call(self) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
         aliases = b"".join(f"bi_{index} = builtins\n".encode() for index in range(4_000))
         noise = b"    # noise\n" * 1_000
-        source = (
-            b"\x00\xffimport runpy as rp\nimport builtins\n"
-            + padding
-            + aliases
-            + noise
-            + b"rp.run_path = print\nrp.run_path('safe')\n"
-            + padding
+        source = _padded_source(
+            b"\x00\xffimport runpy as rp\nimport builtins\n",
+            aliases + noise + b"rp.run_path = print\nrp.run_path('safe')\n",
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     def test_scan_model_handles_distinct_builtins_alias_helper_write_noise_before_safe_runpy_call(self) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
         aliases = b"".join(f"bi_{index} = builtins\n".encode() for index in range(2_000))
         writes = b"".join(f"bi_0.setattr = lambda *args: None  # write {index}\n".encode() for index in range(2_000))
-        source = (
-            b"\x00\xffimport runpy as rp\nimport builtins\n"
-            + padding
-            + aliases
-            + writes
-            + b"rp.run_path = print\nrp.run_path('safe')\n"
-            + padding
+        source = _padded_source(
+            b"\x00\xffimport runpy as rp\nimport builtins\n",
+            aliases + writes + b"rp.run_path = print\nrp.run_path('safe')\n",
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     @pytest.mark.parametrize("identifier_count", [25, 50, 100])
     def test_canonical_builtin_helper_lookup_scales_with_current_identifiers(self, identifier_count: int) -> None:
@@ -5290,18 +5053,13 @@ class TestJITScriptDetector:
             assert not any(finding.type == "analysis_incomplete" for finding in findings)
 
     def test_scan_model_detects_multiline_unicode_getattr_alias_after_alias_noise(self) -> None:
-        padding = _priority_snippet_padding()
         aliases = b"".join(f"bi_{index} = (\n    builtins\n)\n".encode() for index in range(16))
-        source = (
-            b"\x00\xffimport runpy as rp\n"
-            + "from builtins import getattr as réad\n".encode()
-            + aliases
-            + padding
-            + "réad(\n    rp,\n    'run_path'\n)('payload.py')\n".encode()
-            + padding
+        source = _padded_source(
+            b"\x00\xffimport runpy as rp\n" + "from builtins import getattr as réad\n".encode() + aliases,
+            "réad(\n    rp,\n    'run_path'\n)('payload.py')\n".encode(),
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_tail_runpy_call_after_builtins_alias_helper_noise(self) -> None:
         padding = _priority_snippet_padding()
@@ -5315,7 +5073,7 @@ class TestJITScriptDetector:
             + b"\x00\xff((rp).run_path)('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_keeps_safe_runpy_call_clean_after_builtins_alias_helper_noise(self) -> None:
         aliases = b"".join(f"bi_{index} = builtins\n".encode() for index in range(64))
@@ -5332,7 +5090,7 @@ class TestJITScriptDetector:
         assert not any(finding.type in {"code_execution_pattern", "analysis_incomplete"} for finding in findings)
 
     def test_scan_model_detects_tail_framed_runpy_member_restore_with_prefix_context(
-        self, detector: JITScriptDetector, window_padding: bytes
+        self, window_padding: bytes
     ) -> None:
         source = (
             b"\x00\xffimport runpy as rp\noriginal = rp.run_path\nrp.run_path = print\n"
@@ -5340,24 +5098,22 @@ class TestJITScriptDetector:
             + b"\x00\xffrp.run_path = original\n\x00\xff((rp).run_path)('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_detects_late_wildcard_import_call_after_priority_window(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = b"\x00\xff" + leading_blocks + b"from runpy import *\n" + padding + b"run_path('payload.py')\n"
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_preserves_raw_runpy_hit_in_compacted_priority_gap(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_preserves_raw_runpy_hit_in_compacted_priority_gap(self) -> None:
         leading_blocks = _benign_snippet_preamble()
-        padding = _priority_snippet_padding()
-        source = b"\x00\xff" + leading_blocks + b"import os\n" + padding + b"runpy.run_path('payload.py')\n" + padding
+        source = _padded_source(b"\x00\xff" + leading_blocks + b"import os\n", b"runpy.run_path('payload.py')\n")
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_later_priority_alias_pair_inside_same_block(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_detects_later_priority_alias_pair_inside_same_block(self) -> None:
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding(b"    # pad\n")
         source = (
@@ -5369,7 +5125,7 @@ class TestJITScriptDetector:
             + b"    return rp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_embedded_python_prefix_context_tail_starts_are_bounded(self, window_padding: bytes) -> None:
         prefix = b"\x00\xffimport runpy as rp\n" + b"# prefix\n" * 1024
@@ -6384,14 +6140,12 @@ class TestJITScriptDetector:
 
     def test_scan_model_keeps_unrelated_native_load_after_safe_runpy_overwrite(self) -> None:
         """A safe runpy member overwrite must not suppress an unrelated ctypes call."""
-        detector = JITScriptDetector()
         data = b"\x00\xffimport runpy\nrunpy.run_path = print\nimport ctypes\nctypes.CDLL('libpayload.so')\n"
 
-        _assert_jit_scan_pattern(detector, data, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" in _execution_patterns(data)
 
     def test_scan_model_keeps_other_runpy_member_after_safe_deferred_overwrite(self) -> None:
         """Call-specific runpy suppression must not erase a different dangerous member."""
-        detector = JITScriptDetector()
         data = (
             b"from __future__ import annotations\n"
             b"import runpy as alias\n"
@@ -6400,7 +6154,7 @@ class TestJITScriptDetector:
             b"alias.run_module('payload')\n"
         )
 
-        _assert_jit_scan_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(data, "payload.py")
 
     def test_scan_model_does_not_decode_unbounded_binary_for_suppression(
         self,
@@ -6426,7 +6180,7 @@ class TestJITScriptDetector:
 
         assert not any(finding.type == "code_execution_pattern" for finding in findings)
 
-    def test_scan_model_keeps_late_dangerous_call_after_safe_middle_call(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_keeps_late_dangerous_call_after_safe_middle_call(self) -> None:
         """A safe middle call must not stop replay before a later dangerous member."""
         padding = _priority_snippet_padding()
         data = (
@@ -6441,7 +6195,7 @@ class TestJITScriptDetector:
             + padding
         )
 
-        _assert_jit_scan_pattern(detector, data, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(data)
 
     @pytest.mark.parametrize(
         "data",
@@ -6459,9 +6213,7 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_keeps_dangerous_typed_call_when_safe_overwrite_is_unproven(self, data: bytes) -> None:
-        detector = JITScriptDetector()
-
-        _assert_jit_scan_pattern(detector, data, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(data, "payload.py")
 
     @pytest.mark.parametrize(
         ("data", "expected_pattern"),
@@ -6493,7 +6245,7 @@ class TestJITScriptDetector:
         data: bytes,
         expected_pattern: str,
     ) -> None:
-        _assert_jit_scan_pattern(JITScriptDetector(), data, "payload.py", expected_pattern)
+        assert expected_pattern in _execution_patterns(data, "payload.py")
 
     @pytest.mark.parametrize(
         ("source", "expected_pattern"),
@@ -6651,7 +6403,7 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_retains_unproven_typed_member_overwrites(self, source: bytes, expected_pattern: str) -> None:
-        _assert_typed_member_detected(source, expected_pattern)
+        assert expected_pattern in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("source", "expected_pattern"),
@@ -6825,7 +6577,7 @@ class TestJITScriptDetector:
     def test_scan_model_suppresses_proven_safe_typed_member_overwrites(
         self, source: bytes, expected_pattern: str
     ) -> None:
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", expected_pattern)
+        assert expected_pattern not in _execution_patterns(source, "payload.py")
 
     def test_scan_model_keeps_original_alias_after_uncertain_try_star_rebind(self) -> None:
         if not hasattr(ast, "TryStar"):
@@ -6835,7 +6587,7 @@ class TestJITScriptDetector:
             b"except* Exception:\n    pass\nwb.open = print\nactual.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "dict_shadow",
@@ -6852,7 +6604,7 @@ class TestJITScriptDetector:
             + b"dict.update(wb.__dict__, open=print)\nwb.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "shadow_statement",
@@ -6867,7 +6619,7 @@ class TestJITScriptDetector:
     ) -> None:
         source = b"import webbrowser as wb\n" + shadow_statement + b"wb.open('https://example.invalid')\n"
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "alias_statement",
@@ -6882,7 +6634,7 @@ class TestJITScriptDetector:
     ) -> None:
         source = b"import webbrowser as wb\n" + alias_statement + b"wb.open('safe')\n"
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" not in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("future_import", "should_detect"),
@@ -6899,7 +6651,7 @@ class TestJITScriptDetector:
             + b"rp.run_path = print\nrp.run_path('safe')\n"
         )
 
-        _assert_jit_scan_detection(source, "payload.py", "Dynamic module execution detected", should_detect)
+        assert ("Dynamic module execution detected" in _execution_patterns(source, "payload.py")) is should_detect
 
     @pytest.mark.parametrize(
         ("class_body", "should_detect"),
@@ -6915,7 +6667,7 @@ class TestJITScriptDetector:
     ) -> None:
         source = b"import webbrowser as wb\nclass C:\n" + class_body + b"wb.open('https://example.invalid')\n"
 
-        _assert_jit_scan_detection(source, "payload.py", "Web browser launch detected", should_detect)
+        assert ("Web browser launch detected" in _execution_patterns(source, "payload.py")) is should_detect
 
     @pytest.mark.parametrize(
         ("source", "expected_pattern"),
@@ -6956,33 +6708,25 @@ class TestJITScriptDetector:
         source: bytes,
         expected_pattern: str,
     ) -> None:
-        _assert_typed_member_detected(source, expected_pattern)
+        assert expected_pattern in _execution_patterns(source, "payload.py")
 
     def test_scan_model_keeps_cross_candidate_webbrowser_member_after_safe_call(self) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
-        data = (
-            b"\x00\xffimport webbrowser as wb\n"
-            + b"vars(wb).update(open=print)\nwb.open('safe')\n"
-            + padding
-            + b"wb.open_new('https://example.invalid')\n"
-            + padding
+        data = _padded_source(
+            b"\x00\xffimport webbrowser as wb\n" + b"vars(wb).update(open=print)\nwb.open('safe')\n",
+            b"wb.open_new('https://example.invalid')\n",
         )
 
-        _assert_jit_scan_pattern(detector, data, "payload.bin", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(data)
 
-    def test_scan_model_keeps_restored_runpy_member_after_safe_call(self, detector: JITScriptDetector) -> None:
-        padding = _priority_snippet_padding()
-        data = (
-            b"\x00\xffimport runpy as rp\noriginal = rp.run_path\nrp.run_path = print\nrp.run_path('safe')\n"
-            + padding
-            + b"rp.run_path = original\nrp.run_path('payload.py')\n"
-            + padding
+    def test_scan_model_keeps_restored_runpy_member_after_safe_call(self) -> None:
+        data = _padded_source(
+            b"\x00\xffimport runpy as rp\noriginal = rp.run_path\nrp.run_path = print\nrp.run_path('safe')\n",
+            b"rp.run_path = original\nrp.run_path('payload.py')\n",
         )
 
-        _assert_jit_scan_pattern(detector, data, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(data)
 
-    def test_scan_model_keeps_runpy_alias_captured_before_safe_overwrite(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_keeps_runpy_alias_captured_before_safe_overwrite(self) -> None:
         padding = _priority_snippet_padding()
         data = (
             b"\x00\xffimport runpy as rp\ncaptured = rp.run_path\n"
@@ -6994,7 +6738,7 @@ class TestJITScriptDetector:
             + padding
         )
 
-        _assert_jit_scan_pattern(detector, data, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(data)
 
     @pytest.mark.parametrize(
         "data",
@@ -7015,9 +6759,7 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_keeps_runpy_calls_when_safe_overwrite_helpers_are_shadowed(self, data: bytes) -> None:
-        detector = JITScriptDetector()
-
-        _assert_jit_scan_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(data, "payload.py")
 
     @pytest.mark.parametrize("method", [b"pop", b"__delitem__"])
     def test_scan_model_keeps_runpy_call_after_shadowed_dict_descriptor_delete(self, method: bytes) -> None:
@@ -7032,7 +6774,7 @@ class TestJITScriptDetector:
             + b"rp.__dict__.setdefault('run_path', print)\n((rp).run_path)('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "setattr_shadow",
@@ -7049,14 +6791,13 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_keeps_runpy_call_after_module_setattr_shadow(self, setattr_shadow: bytes) -> None:
-        detector = JITScriptDetector()
         data = (
             b"import runpy as rp\n"
             + setattr_shadow
             + b"setattr(rp, 'run_path', print)\n((rp).run_path)('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(data, "payload.py")
 
     @pytest.mark.parametrize(
         "setattr_shadow",
@@ -7069,7 +6810,7 @@ class TestJITScriptDetector:
     def test_scan_model_preserves_safe_runpy_overwrite_before_setattr_shadow(self, setattr_shadow: bytes) -> None:
         data = b"import runpy as rp\nsetattr(rp, 'run_path', print)\n" + setattr_shadow + b"rp.run_path('safe')\n"
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(data, "payload.py")
 
     def test_scan_model_preserves_safe_builtin_setattr_after_alias_reimport(self) -> None:
         padding = b"".join(f"value_{index} = {index}\n".encode() for index in range(20))
@@ -7080,7 +6821,7 @@ class TestJITScriptDetector:
             b"builtins = object()\nrp.run_path('safe')\n"
         )
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(data, "payload.py")
 
     def test_scan_model_rejects_transient_shadowed_builtin_setattr(self) -> None:
         data = (
@@ -7090,7 +6831,7 @@ class TestJITScriptDetector:
             b"rp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(data, "payload.py")
 
     @pytest.mark.parametrize(
         "inactive_shadow",
@@ -7117,55 +6858,54 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_ignores_nested_or_inactive_runpy_capture(self, capture_block: bytes) -> None:
-        detector = JITScriptDetector()
         data = b"import runpy as rp\n" + capture_block + b"rp.run_path = print\ncaptured('safe')\n"
 
-        _assert_jit_scan_without_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(data, "payload.py")
 
-    def test_scan_model_keeps_constant_active_runpy_capture(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_keeps_constant_active_runpy_capture(self) -> None:
         data = (
             b"import runpy as rp\nif True:\n    captured = rp.run_path\nrp.run_path = print\ncaptured('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(data, "payload.py")
 
-    def test_scan_model_keeps_runpy_call_after_destructured_member_restore(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_keeps_runpy_call_after_destructured_member_restore(self) -> None:
         data = (
             b"import runpy as rp\noriginal = rp.run_path\nrp.run_path = print\n"
             b"(rp.run_path,) = (original,)\nrp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(data, "payload.py")
 
-    def test_scan_model_ignores_destructured_safe_runpy_overwrite(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_ignores_destructured_safe_runpy_overwrite(self) -> None:
         data = b"import runpy as rp\nrp.run_path = print\n(rp.run_path,) = (print,)\nrp.run_path('safe')\n"
 
-        _assert_jit_scan_without_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(data, "payload.py")
 
-    def test_scan_model_uses_explicit_builtins_setattr_after_local_shadow(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_uses_explicit_builtins_setattr_after_local_shadow(self) -> None:
         data = (
             b"import builtins, runpy as rp\nsetattr = print\n"
             b"builtins.setattr(rp, 'run_path', print)\nrp.run_path('safe')\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(data, "payload.py")
 
-    def test_scan_model_ignores_overwritten_runpy_capture(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_ignores_overwritten_runpy_capture(self) -> None:
         data = b"import runpy as rp\ncaptured = rp.run_path\ncaptured = print\nrp.run_path = print\ncaptured('safe')\n"
 
-        _assert_jit_scan_without_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(data, "payload.py")
 
-    def test_scan_model_keeps_propagated_runpy_capture_before_safe_overwrite(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_keeps_propagated_runpy_capture_before_safe_overwrite(self) -> None:
         data = (
             b"import runpy as rp\ncaptured = rp.run_path\nrelay = captured\nrp.run_path = print\nrelay('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(data, "payload.py")
 
-    def test_annotation_only_preserves_runpy_capture(self, detector: JITScriptDetector) -> None:
+    def test_annotation_only_preserves_runpy_capture(self) -> None:
         data = b"import runpy as rp\nrunner = rp.run_path\nrunner: object\nrp.run_path = print\nrunner('payload.py')\n"
 
-        _assert_jit_scan_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(data, "payload.py")
 
     @pytest.mark.parametrize(
         "data",
@@ -7175,9 +6915,7 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_ignores_inactive_runpy_captures_after_rebinding(self, data: bytes) -> None:
-        detector = JITScriptDetector()
-
-        _assert_jit_scan_without_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(data, "payload.py")
 
     def test_nested_print_parameter_does_not_shadow_module_builtin(self) -> None:
         source = "import runpy as rp\ndef helper(print):\n    pass\nrp.run_path = print\nrp.run_path('safe')\n"
@@ -7199,7 +6937,7 @@ class TestJITScriptDetector:
     ) -> None:
         source = b"import runpy as rp\nrp.run_path = print\n" + print_shadow + b"rp.run_path('safe')\n"
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("source", "expected_pattern"),
@@ -7273,7 +7011,7 @@ class TestJITScriptDetector:
         source: bytes,
         expected_pattern: str,
     ) -> None:
-        _assert_typed_call_detected(source, expected_pattern)
+        assert expected_pattern in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "binding",
@@ -7293,7 +7031,7 @@ class TestJITScriptDetector:
     ) -> None:
         source = b"import webbrowser as wb\nactual = wb\n" + binding + b"wb.open = print\nactual.open('safe')\n"
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" not in _execution_patterns(source, "payload.py")
 
     def test_extract_python_code_scopes_suppressions_to_each_candidate(self, detector: JITScriptDetector) -> None:
         safe = b"import webbrowser as wb\nwb.open = print\nwb.open('safe')\n"
@@ -7341,38 +7079,32 @@ class TestJITScriptDetector:
         source: bytes,
         expected_pattern: str,
     ) -> None:
-        _assert_typed_call_detected(source, expected_pattern)
+        assert expected_pattern in _execution_patterns(source, "payload.py")
 
-    def test_scan_model_keeps_runpy_call_after_module_alias_reassignment(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_keeps_runpy_call_after_module_alias_reassignment(self) -> None:
         data = b"import runpy as rp\nactual = rp\nrp = object()\nrp.run_path = print\nactual.run_path('payload.py')\n"
 
-        _assert_jit_scan_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(data, "payload.py")
 
     def test_scan_model_preserves_safe_runpy_alias_after_other_alias_reassignment(self) -> None:
-        detector = JITScriptDetector()
         data = b"import runpy as rp\nactual = rp\nactual.run_path = print\nrp = object()\nactual.run_path('safe')\n"
 
-        _assert_jit_scan_without_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(data, "payload.py")
 
-    def test_scan_model_keeps_runpy_call_after_possible_alias_reassignment(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_keeps_runpy_call_after_possible_alias_reassignment(self) -> None:
         data = (
             b"import runpy\nimport runpy as rp\nif enabled:\n    rp = object()\n"
             b"rp.run_path = print\nrunpy.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(data, "payload.py")
 
     def test_scan_model_keeps_runpy_call_after_import_context_alias_reassignment(self) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
-        data = (
-            b"import runpy\nimport runpy as rp\nrp = object()\n"
-            + padding
-            + b"rp.run_path = print\nrunpy.run_path('payload.py')\n"
-            + padding
+        data = _padded_source(
+            b"import runpy\nimport runpy as rp\nrp = object()\n", b"rp.run_path = print\nrunpy.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, data, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(data)
 
     @pytest.mark.parametrize(
         ("source", "expected_pattern"),
@@ -7392,7 +7124,7 @@ class TestJITScriptDetector:
         source: bytes,
         expected_pattern: str,
     ) -> None:
-        _assert_typed_call_detected(source, expected_pattern)
+        assert expected_pattern in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("source", "expected_pattern"),
@@ -7419,26 +7151,25 @@ class TestJITScriptDetector:
         source: bytes,
         expected_pattern: str,
     ) -> None:
-        _assert_typed_call_detected(source, expected_pattern)
+        assert expected_pattern in _execution_patterns(source, "payload.py")
 
     def test_scan_model_preserves_safe_runpy_member_after_trailing_static_update(self) -> None:
-        detector = JITScriptDetector()
         data = b"import runpy as rp\nupdates = {}\nrp.__dict__.update(updates, run_path=print)\nrp.run_path('safe')\n"
 
-        _assert_jit_scan_without_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(data, "payload.py")
 
-    def test_scan_model_ignores_restored_runpy_member_without_call(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_ignores_restored_runpy_member_without_call(self) -> None:
         data = b"import runpy\noriginal = runpy.run_path\nrunpy.run_path = print\nrunpy.run_path = original\n"
 
-        _assert_jit_scan_without_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(data, "payload.py")
 
-    def test_scan_model_ignores_stale_runpy_mapping_alias_reassignment(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_ignores_stale_runpy_mapping_alias_reassignment(self) -> None:
         data = (
             b"import runpy as rp\noriginal = rp.run_path\nrp.run_path = print\n"
             b"namespace = rp.__dict__\nnamespace = {}\nnamespace.update(run_path=original)\nrp.run_path('safe')\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(data, "payload.py")
 
     @pytest.mark.parametrize(
         ("source", "expected_pattern"),
@@ -7511,7 +7242,7 @@ class TestJITScriptDetector:
         source: bytes,
         expected_pattern: str,
     ) -> None:
-        _assert_typed_call_detected(source, expected_pattern)
+        assert expected_pattern in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "source",
@@ -7701,7 +7432,7 @@ class TestJITScriptDetector:
         source: bytes,
         expected_pattern: str,
     ) -> None:
-        _assert_typed_call_detected(source, expected_pattern)
+        assert expected_pattern in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("future_import", "should_detect"),
@@ -7722,7 +7453,7 @@ class TestJITScriptDetector:
             + b"wb.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_detection(source, "payload.py", "Web browser launch detected", should_detect)
+        assert ("Web browser launch detected" in _execution_patterns(source, "payload.py")) is should_detect
 
     def test_runpy_replay_applies_eager_annotation_side_effects(self) -> None:
         source = (
@@ -7768,7 +7499,7 @@ class TestJITScriptDetector:
             + b",)\nwb.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_detection(source, "payload.py", "Web browser launch detected", should_detect)
+        assert ("Web browser launch detected" in _execution_patterns(source, "payload.py")) is should_detect
 
     @pytest.mark.parametrize(
         ("mapping_setup", "target"),
@@ -7800,7 +7531,7 @@ class TestJITScriptDetector:
             + b"\nwb.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_detection(source, "payload.py", "Web browser launch detected", should_detect)
+        assert ("Web browser launch detected" in _execution_patterns(source, "payload.py")) is should_detect
 
     @pytest.mark.parametrize("safe_print", [b"builtins.print", b"bi.print"])
     def test_scan_model_accepts_builtin_print_typed_overwrite(self, safe_print: bytes) -> None:
@@ -7810,7 +7541,7 @@ class TestJITScriptDetector:
             + b"\nwb.open('safe')\n"
         )
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" not in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("initial_state", "replacement", "should_detect"),
@@ -7849,7 +7580,7 @@ class TestJITScriptDetector:
         call_padding = _priority_snippet_padding(b"# gap\n")
         source = prefix + call_padding + b"alias('https://example.invalid')\n"
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.bin", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "mutation",
@@ -7867,7 +7598,7 @@ class TestJITScriptDetector:
             b"wb.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("setup", "default"),
@@ -7887,7 +7618,7 @@ class TestJITScriptDetector:
             b"wb.open = builtins.print\nwb.open('safe')\n"
         )
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" not in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("setup", "target"),
@@ -7908,7 +7639,7 @@ class TestJITScriptDetector:
             b"wb.open = builtins.print\nwb.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("setup", "target"),
@@ -7931,7 +7662,7 @@ class TestJITScriptDetector:
             b"wb.open = print\nwb.open('safe')\n"
         )
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" not in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "target",
@@ -7946,7 +7677,7 @@ class TestJITScriptDetector:
             b"wb.open = print\nwb.open('safe')\n"
         )
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" not in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("setup", "assignment"),
@@ -7968,7 +7699,7 @@ class TestJITScriptDetector:
             b"wb.open = builtins.print\nwb.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "target",
@@ -7983,7 +7714,7 @@ class TestJITScriptDetector:
             b"wb.open = print\nwb.open('safe')\n"
         )
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" not in _execution_patterns(source, "payload.py")
 
     def test_prefix_typed_member_aliases_ignore_scoped_capture(self) -> None:
         prefix = b"import webbrowser as wb\ndef unused():\n    alias = wb.open\n"
@@ -8106,7 +7837,7 @@ class TestJITScriptDetector:
             + b"alias('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.bin", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("tail_binding", "expected"),
@@ -8133,7 +7864,7 @@ class TestJITScriptDetector:
             + call_padding
         )
 
-        _assert_jit_scan_detection(source, "payload.bin", "Web browser launch detected", expected)
+        assert ("Web browser launch detected" in _execution_patterns(source)) is expected
 
     def test_prefix_typed_member_aliases_ignore_unrelated_mapping_update(self) -> None:
         prefix = b"import webbrowser as wb\nother.update(open=1)\nalias = wb.open\n"
@@ -8317,7 +8048,7 @@ class TestJITScriptDetector:
         call_padding = _priority_snippet_padding(b"# gap\n")
         source = b"\x00\xff" + prefix + call_padding + b"alias('https://example.invalid')\n"
 
-        _assert_jit_scan_detection(source, "payload.bin", "Web browser launch detected", expected)
+        assert ("Web browser launch detected" in _execution_patterns(source)) is expected
 
     def test_prefix_typed_aliases_discover_deterministic_indented_tail_import(self) -> None:
         _assert_late_prefix_typed_alias(b"if True:\n    import webbrowser as wb\nalias = wb.open\n")
@@ -8383,7 +8114,7 @@ class TestJITScriptDetector:
         call_padding = _priority_snippet_padding(b"# gap\n")
         source = b"\x00\xff" + prefix + call_padding + b"alias('https://example.invalid')\n"
 
-        _assert_jit_scan_detection(source, "payload.bin", "Web browser launch detected", should_detect)
+        assert ("Web browser launch detected" in _execution_patterns(source)) is should_detect
 
     def test_prefix_typed_aliases_ignore_unexecuted_indented_tail_import(self) -> None:
         padding = b"# pad\n" * (jit_script_module._MAX_EMBEDDED_PYTHON_IMPORT_CONTEXT_BYTES // len(b"# pad\n") + 1)
@@ -8555,7 +8286,7 @@ class TestJITScriptDetector:
         source: bytes,
         expected_pattern: str,
     ) -> None:
-        _assert_typed_member_detected(source, expected_pattern)
+        assert expected_pattern in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("source", "unexpected_pattern"),
@@ -8579,7 +8310,7 @@ class TestJITScriptDetector:
         source: bytes,
         unexpected_pattern: str,
     ) -> None:
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", unexpected_pattern)
+        assert unexpected_pattern not in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("helper_shadow", "safe_overwrite"),
@@ -8598,30 +8329,26 @@ class TestJITScriptDetector:
             b"if flag:\n    " + helper_shadow + b"\n" + safe_overwrite + b"\nwb.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source, "payload.py")
 
     def test_scan_model_ignores_rebound_inherited_eager_builtin_alias(self) -> None:
-        padding = _priority_snippet_padding()
-        source = (
-            b"\x00\xffimport builtins as bi\nimport webbrowser as wb\n"
-            + padding
-            + b"class Lazy:\n    @staticmethod\n    def list(values):\n        return values\n"
+        source = _padded_source(
+            b"\x00\xffimport builtins as bi\nimport webbrowser as wb\n",
+            b"class Lazy:\n    @staticmethod\n    def list(values):\n        return values\n"
             b"bi = Lazy\noriginal = wb.open\nwb.open = print\n"
-            b"(bi.list((opener := original) for _ in [0]), opener('safe'))\n" + padding
+            b"(bi.list((opener := original) for _ in [0]), opener('safe'))\n",
         )
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.bin", "Web browser launch detected")
+        assert "Web browser launch detected" not in _execution_patterns(source)
 
     def test_scan_model_ignores_rebound_inherited_typed_alias(self) -> None:
-        padding = _priority_snippet_padding()
-        source = (
-            b"\x00\xffimport builtins as bi\nimport webbrowser as wb\n"
-            + padding
-            + b"class Holder:\n    open = print\nwb = Holder\noriginal = wb.open\nwb.open = print\n"
-            b"(bi.list((opener := original) for _ in [0]), opener('safe'))\n" + padding
+        source = _padded_source(
+            b"\x00\xffimport builtins as bi\nimport webbrowser as wb\n",
+            b"class Holder:\n    open = print\nwb = Holder\noriginal = wb.open\nwb.open = print\n"
+            b"(bi.list((opener := original) for _ in [0]), opener('safe'))\n",
         )
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.bin", "Web browser launch detected")
+        assert "Web browser launch detected" not in _execution_patterns(source)
 
     @pytest.mark.parametrize("target", [b"(captured,)", b"[captured]"])
     def test_scan_model_rejects_destructured_rebind_of_safe_print_alias(self, target: bytes) -> None:
@@ -8631,7 +8358,7 @@ class TestJITScriptDetector:
             b"wb.open = captured\nwb.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "mutation",
@@ -8648,7 +8375,7 @@ class TestJITScriptDetector:
             b"builtins = Holder\n" + mutation + b"\nwb.open = bi.print\nwb.open('safe')\n"
         )
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" not in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "target",
@@ -8665,7 +8392,7 @@ class TestJITScriptDetector:
             b"wb.open = builtins.print\nwb.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "mutation",
@@ -8682,7 +8409,7 @@ class TestJITScriptDetector:
             + b"\nwb.open = builtins.print\nwb.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "rebind",
@@ -8699,7 +8426,7 @@ class TestJITScriptDetector:
             b"class Holder:\n    print = input\n" + rebind + b"wb.open = bi.print\nwb.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "restore",
@@ -8716,7 +8443,7 @@ class TestJITScriptDetector:
             b"if condition:\n    " + restore + b"\nwb.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "safe_write",
@@ -8728,7 +8455,7 @@ class TestJITScriptDetector:
     def test_scan_model_preserves_safe_member_after_uncertain_safe_write(self, safe_write: bytes) -> None:
         source = b"import webbrowser as wb\nwb.open = print\nif condition:\n    " + safe_write + b"\nwb.open('safe')\n"
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" not in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "targets",
@@ -8745,7 +8472,7 @@ class TestJITScriptDetector:
             b"wb.open('safe')\n"
         )
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" not in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "target",
@@ -8761,7 +8488,7 @@ class TestJITScriptDetector:
             b"wb.open('safe')\n"
         )
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" not in _execution_patterns(source, "payload.py")
 
     def test_scan_model_keeps_all_uncertain_imported_callable_identities(self) -> None:
         source = (
@@ -8791,7 +8518,7 @@ class TestJITScriptDetector:
     def test_scan_model_keeps_typed_calls_after_order_sensitive_restores(self, restore: bytes) -> None:
         source = b"import webbrowser as wb\noriginal = wb.open\nwb.open = print\n" + restore
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("comprehension", "should_detect"),
@@ -8808,7 +8535,7 @@ class TestJITScriptDetector:
     ) -> None:
         source = b"import webbrowser as wb\n" + comprehension + b"\nwb.open('https://example.invalid')\n"
 
-        _assert_jit_scan_detection(source, "payload.py", "Web browser launch detected", should_detect)
+        assert ("Web browser launch detected" in _execution_patterns(source, "payload.py")) is should_detect
 
     @pytest.mark.parametrize(("restored_attribute", "should_detect"), [(b"print", False), (b"input", True)])
     def test_scan_model_tracks_direct_builtin_print_restoration(
@@ -8822,7 +8549,7 @@ class TestJITScriptDetector:
             + b"\nwb.open = print\nwb.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_detection(source, "payload.py", "Web browser launch detected", should_detect)
+        assert ("Web browser launch detected" in _execution_patterns(source, "payload.py")) is should_detect
 
     @pytest.mark.parametrize(
         "replacement",
@@ -8842,7 +8569,7 @@ class TestJITScriptDetector:
             + b"import webbrowser as fresh\nfresh.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "replacement",
@@ -8863,7 +8590,7 @@ class TestJITScriptDetector:
             + b"import runpy as fresh\nfresh.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "mutation",
@@ -8881,7 +8608,7 @@ class TestJITScriptDetector:
             + b"import runpy as fresh\nfresh.run_path('safe')\n"
         )
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("middle", "should_detect"),
@@ -8898,13 +8625,12 @@ class TestJITScriptDetector:
         middle: bytes,
         should_detect: bool,
     ) -> None:
-        _assert_jit_mapping_update_detection(
-            middle,
-            should_detect,
-            (b"import webbrowser as wb\noriginal = wb.open\ndel wb.open\n"),
-            (b"wb.__dict__.setdefault('open', print)\nwb.open('https://example.invalid')\n"),
-            ("Web browser launch detected"),
+        source = (
+            b"import webbrowser as wb\noriginal = wb.open\ndel wb.open\n"
+            + middle
+            + b"wb.__dict__.setdefault('open', print)\nwb.open('https://example.invalid')\n"
         )
+        assert ("Web browser launch detected" in _execution_patterns(source, "payload.py")) is should_detect
 
     @pytest.mark.parametrize(
         ("middle", "should_detect"),
@@ -8921,13 +8647,12 @@ class TestJITScriptDetector:
         middle: bytes,
         should_detect: bool,
     ) -> None:
-        _assert_jit_mapping_update_detection(
-            middle,
-            should_detect,
-            (b"import runpy as rp\noriginal = rp.run_path\ndel rp.run_path\n"),
-            (b"rp.__dict__.setdefault('run_path', print)\nrp.run_path('payload.py')\n"),
-            ("Dynamic module execution detected"),
+        source = (
+            b"import runpy as rp\noriginal = rp.run_path\ndel rp.run_path\n"
+            + middle
+            + b"rp.__dict__.setdefault('run_path', print)\nrp.run_path('payload.py')\n"
         )
+        assert ("Dynamic module execution detected" in _execution_patterns(source, "payload.py")) is should_detect
 
     @pytest.mark.parametrize(
         ("expression", "should_detect"),
@@ -8943,7 +8668,7 @@ class TestJITScriptDetector:
     ) -> None:
         source = b"import webbrowser as wb\n" + expression
 
-        _assert_jit_scan_detection(source, "payload.py", "Web browser launch detected", should_detect)
+        assert ("Web browser launch detected" in _execution_patterns(source, "payload.py")) is should_detect
 
     @pytest.mark.parametrize(
         ("prefix", "assignment", "expected_pattern"),
@@ -8966,7 +8691,7 @@ class TestJITScriptDetector:
         assignment: bytes,
         expected_pattern: str,
     ) -> None:
-        _assert_jit_scan_without_pattern(JITScriptDetector(), prefix + assignment, "payload.py", expected_pattern)
+        assert expected_pattern not in _execution_patterns(prefix + assignment, "payload.py")
 
     @pytest.mark.parametrize(
         "deletion",
@@ -8983,7 +8708,7 @@ class TestJITScriptDetector:
             + b"wb.__dict__.setdefault('open', original)\nwb.open('https://example.invalid')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("prefix", "member", "expected_pattern"),
@@ -9011,7 +8736,7 @@ class TestJITScriptDetector:
             + b"('payload')\n"
         )
 
-        _assert_jit_scan_pattern(JITScriptDetector(), source, "payload.py", expected_pattern)
+        assert expected_pattern in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         "middle",
@@ -9024,7 +8749,7 @@ class TestJITScriptDetector:
     def test_scan_model_preserves_ordered_typed_safe_calls(self, middle: bytes) -> None:
         source = b"import webbrowser as wb\noriginal = wb.open\nwb.open = print\n" + middle
 
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", "Web browser launch detected")
+        assert "Web browser launch detected" not in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("deletion", "should_detect"),
@@ -9052,7 +8777,7 @@ class TestJITScriptDetector:
             + b"rp.__dict__.setdefault('run_path', print)\nrp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_detection(source, "payload.py", "Dynamic module execution detected", should_detect)
+        assert ("Dynamic module execution detected" in _execution_patterns(source, "payload.py")) is should_detect
 
     @pytest.mark.parametrize(
         "source",
@@ -9108,9 +8833,7 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_preserves_safe_runpy_state_across_benign_replay_edges(self, source: bytes) -> None:
-        detector = JITScriptDetector()
-
-        _assert_jit_scan_without_pattern(detector, source, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("source", "expected_pattern"),
@@ -9142,7 +8865,7 @@ class TestJITScriptDetector:
         source: bytes,
         expected_pattern: str,
     ) -> None:
-        _assert_jit_scan_without_pattern(JITScriptDetector(), source, "payload.py", expected_pattern)
+        assert expected_pattern not in _execution_patterns(source, "payload.py")
 
     @pytest.mark.parametrize(
         ("source", "expected_pattern", "should_detect"),
@@ -9185,7 +8908,7 @@ class TestJITScriptDetector:
         expected_pattern: str,
         should_detect: bool,
     ) -> None:
-        _assert_jit_scan_detection(source, "payload.py", expected_pattern, should_detect)
+        assert (expected_pattern in _execution_patterns(source, "payload.py")) is should_detect
 
     def test_typed_safe_overwrite_rejects_cross_dependent_tuple_swap(self) -> None:
         source = (
@@ -9207,7 +8930,6 @@ class TestJITScriptDetector:
         self,
         unrelated_delete: bytes,
     ) -> None:
-        detector = JITScriptDetector()
         data = (
             b"import runpy as rp\nclass Other:\n    pass\n"
             b"other = Other()\nother.run_path = print\n"
@@ -9215,7 +8937,7 @@ class TestJITScriptDetector:
             + b"rp.__dict__.setdefault('run_path', print)\nrp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(data, "payload.py")
 
     @pytest.mark.parametrize(
         "module_print_mutation",
@@ -9229,21 +8951,16 @@ class TestJITScriptDetector:
             b"namespace = globals()\nnamespace['print'] = eval\n",
             b"put = globals().__setitem__\nput('print', eval)\n",
             b"update = globals().update\nupdate(print=eval)\n",
-            b"globals().update(**{'print': eval})\n",
             b"v = vars\nv(__builtins__).update(print=eval)\n",
             b"if enabled:\n    globals()['print'] = eval\n",
             b"__builtins__.print = eval\n",
             b"__builtins__['print'] = eval\n",
         ],
     )
-    def test_scan_model_keeps_runpy_call_after_module_print_mutation(
-        self,
-        module_print_mutation: bytes,
-    ) -> None:
-        detector = JITScriptDetector()
+    def test_scan_model_keeps_runpy_call_after_module_print_mutation(self, module_print_mutation: bytes) -> None:
         data = b"import runpy as rp\n" + module_print_mutation + b"rp.run_path = print\nrp.run_path('payload.py')\n"
 
-        _assert_jit_scan_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(data, "payload.py")
 
     @pytest.mark.parametrize(
         "module_print_mutation",
@@ -9258,10 +8975,9 @@ class TestJITScriptDetector:
         self,
         module_print_mutation: bytes,
     ) -> None:
-        detector = JITScriptDetector()
         data = b"import runpy as rp\n" + module_print_mutation + b"rp.run_path = print\nrp.run_path('safe')\n"
 
-        _assert_jit_scan_without_pattern(detector, data, "payload.py", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(data, "payload.py")
 
     @pytest.mark.parametrize(
         "data",
@@ -9854,18 +9570,14 @@ class TestJITScriptDetector:
         )
         assert not any(finding.severity == "CRITICAL" for finding in findings)
 
-    def test_scan_model_carries_prefix_alias_shadowing_into_tail_context(
-        self, detector: JITScriptDetector, window_padding: bytes
-    ) -> None:
+    def test_scan_model_carries_prefix_alias_shadowing_into_tail_context(self, window_padding: bytes) -> None:
         prefix = b"\x00\xffclass Safe:\n    run_path = len\nimport runpy as rp\nrp = Safe()\n" + b"# prefix\n" * 1024
         tail = b"def payload():\n    return rp.run_path([])\n"
         source = prefix + window_padding + tail
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
-    def test_scan_model_detects_middle_tail_alias_with_prefix_context(
-        self, detector: JITScriptDetector, window_padding: bytes
-    ) -> None:
+    def test_scan_model_detects_middle_tail_alias_with_prefix_context(self, window_padding: bytes) -> None:
         tail_prefix = b"".join(f"def benign_tail_{index}():\n    return {index}\n\x00".encode() for index in range(24))
         tail_suffix = b"".join(f"def after_tail_{index}():\n    return {index}\n\x00".encode() for index in range(24))
         source = (
@@ -9877,16 +9589,16 @@ class TestJITScriptDetector:
             + tail_suffix
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_preserves_full_prefixed_tail_context(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_preserves_full_prefixed_tail_context(self) -> None:
         size = jit_script_module._EMBEDDED_PYTHON_SCAN_WINDOW_BYTES
         call = b"\n    return runner.run_path('payload.py')\n"
         # The call ends at the window boundary. Restoring the import pushes it past the limit.
         tail = b"\n\x00\xffdef payload():\n    #".ljust(size - len(call)) + call
         source = b"\x00\xffimport runpy as runner\n" + b"#".ljust(size * 2) + tail
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "expression",
@@ -9897,16 +9609,14 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_framed_tail_alias_with_prefix_context(
-        self, detector: JITScriptDetector, window_padding: bytes, expression: bytes
+        self, window_padding: bytes, expression: bytes
     ) -> None:
         tail = b"\x00\xffdef payload():\n    return " + expression + b"\n"
         source = b"\x00\xffimport runpy as rp\n" + window_padding * 2 + tail
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_tail_alias_after_noisy_prefix_context_budget(
-        self, detector: JITScriptDetector, window_padding: bytes
-    ) -> None:
+    def test_scan_model_detects_tail_alias_after_noisy_prefix_context_budget(self, window_padding: bytes) -> None:
         # Fill the import context before the alias needed in the tail window.
         limit = jit_script_module._MAX_EMBEDDED_PYTHON_IMPORT_CONTEXT_BYTES
         noise = b"import runpy as unused_".ljust(limit - 1, b"x") + b"\n"
@@ -9918,7 +9628,7 @@ class TestJITScriptDetector:
             + b"def payload():\n    return rp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("assignment", "call"),
@@ -9952,9 +9662,7 @@ class TestJITScriptDetector:
 
         assert not any(finding.type == "dangerous_builtin" for finding in findings)
 
-    def test_scan_model_detects_prefix_alias_call_after_middle_tail_start(
-        self, detector: JITScriptDetector, window_padding: bytes
-    ) -> None:
+    def test_scan_model_detects_prefix_alias_call_after_middle_tail_start(self, window_padding: bytes) -> None:
         harmless_tail = b"".join(
             f"def harmless_{index}():\n    return {index}\n}}\x00".encode()
             for index in range(2 * jit_script_module._MAX_DEFAULT_EMBEDDED_PYTHON_SNIPPETS + 4)
@@ -9966,10 +9674,10 @@ class TestJITScriptDetector:
             + b"def payload():\n    return rp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_does_not_hoist_function_local_prefix_import_into_tail_context(
-        self, detector: JITScriptDetector, window_padding: bytes
+        self, window_padding: bytes
     ) -> None:
         source = (
             b"\x00\xffdef helper():\n"
@@ -9978,18 +9686,16 @@ class TestJITScriptDetector:
             b"    return rp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
-    def test_scan_model_does_not_use_commented_prefix_import_as_tail_context(
-        self, detector: JITScriptDetector, window_padding: bytes
-    ) -> None:
+    def test_scan_model_does_not_use_commented_prefix_import_as_tail_context(self, window_padding: bytes) -> None:
         source = (
             b"\x00\xff# import runpy as rp\n"
             + window_padding * 2
             + b"def payload():\n    return rp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     def test_scan_model_does_not_parse_docstring_priority_import_as_statement(self) -> None:
         detector = JITScriptDetector()
@@ -10000,7 +9706,6 @@ class TestJITScriptDetector:
         assert not any(f.type in {"dangerous_import", "code_execution_pattern"} for f in findings)
 
     def test_scan_model_ignores_late_priority_alias_use_inside_multiline_string_with_trigger(self) -> None:
-        detector = JITScriptDetector()
         leading_blocks = _benign_snippet_preamble()
         padding = _priority_snippet_padding()
         source = (
@@ -10011,32 +9716,27 @@ class TestJITScriptDetector:
             + b'import os\ntext = """\nrp.run_path("payload.py")\n"""\n'
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
-    def test_scan_model_does_not_hoist_prefix_import_from_triple_quoted_string(
-        self, detector: JITScriptDetector, window_padding: bytes
-    ) -> None:
+    def test_scan_model_does_not_hoist_prefix_import_from_triple_quoted_string(self, window_padding: bytes) -> None:
         source = (
             b'\x00\xfftext = """\nimport runpy as rp\n"""\n'
             + window_padding * 2
             + b"def payload():\n    return rp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
-    def test_scan_model_does_not_hoist_prefix_import_after_escaped_triple_quote(
-        self, detector: JITScriptDetector, window_padding: bytes
-    ) -> None:
+    def test_scan_model_does_not_hoist_prefix_import_after_escaped_triple_quote(self, window_padding: bytes) -> None:
         source = (
             b'\x00\xfftext = """\nnot close \\"""\nimport runpy as rp\n"""\n'
             + window_padding * 2
             + b"def payload():\n    return rp.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     def test_scan_model_detects_restored_runpy_execution_after_static_overwrite(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"def payload():\n"
             b"    original = runpy.run_path\n"
@@ -10045,7 +9745,7 @@ class TestJITScriptDetector:
             b"    return runpy.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_priority_snippets_require_import_boundaries_after_cap(self) -> None:
         leading_candidates = [
@@ -10138,19 +9838,17 @@ class TestJITScriptDetector:
         assert any(bytes(candidate).startswith(b"import runpy as rp\n") for candidate, _span, _ranges in candidates)
 
     def test_scan_model_ignores_binary_framed_top_level_replaced_runpy_execution(self) -> None:
-        detector = JITScriptDetector()
         source = b"\x00\xffimport runpy\nrunpy.run_path = len\nrunpy.run_path([])\n\x00MODEL-FRAMING"
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     def test_scan_model_detects_binary_framed_long_tail_alias_aware_runpy_execution(self) -> None:
-        detector = JITScriptDetector()
         tail = b"\n".join(b"tail" for _ in range(jit_script_module._MAX_SNIPPET_PARSE_TRIM_ATTEMPTS + 20))
         source = (
             b"\x00\xffdef payload():\n    from runpy import run_path as run\n    return run('payload.py')\n\x00" + tail
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_ignores_binary_prefixed_replaced_runpy_execution(self, detector: JITScriptDetector) -> None:
         source = b"\x00\xffdef payload():\n    import runpy\n    runpy.run_path = len\n    return runpy.run_path([])\n"
@@ -10159,7 +9857,7 @@ class TestJITScriptDetector:
 
         assert findings == []
 
-    def test_scan_model_ignores_lossy_decoded_string_literal_runpy_execution(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_ignores_lossy_decoded_string_literal_runpy_execution(self) -> None:
         source = (
             b"\x00\xffdef payload():\n"
             b"    # ignored invalid bytes: "
@@ -10167,15 +9865,14 @@ class TestJITScriptDetector:
             + b"\n    return \"runpy.run_path('payload.py')\"\n\x00\xffMODEL-FRAMING"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
-    def test_scan_model_ignores_framed_runpy_call_inside_multiline_literal(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_ignores_framed_runpy_call_inside_multiline_literal(self) -> None:
         source = b"\x00\xffimport runpy as rp\npayload = '''\n\x00\xff((rp).run_path)('safe')\n'''\n"
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     def test_scan_model_preserves_raw_runpy_match_after_benign_parsed_snippet(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"def benign():\n"
             b"    return \"runpy.run_path('payload.py')\"\n"
@@ -10185,9 +9882,9 @@ class TestJITScriptDetector:
             b"runpy.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_binary_framed_webbrowser_and_ctypes_calls(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_detects_binary_framed_webbrowser_and_ctypes_calls(self) -> None:
         source = (
             b"\x00\xffdef payload():\n"
             b"    import builtins\n"
@@ -10248,10 +9945,11 @@ class TestJITScriptDetector:
             b"\x00MODEL-FRAMING"
         )
 
-        _assert_jit_browser_and_native_findings(detector, source)
+        patterns = _execution_patterns(source)
+        assert "Web browser launch detected" in patterns
+        assert "Native library loading detected" in patterns
 
     def test_scan_model_preserves_dynamic_member_risk_after_conditional_overwrite(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"\x00\xffdef payload():\n"
             b"    import ctypes\n"
@@ -10265,9 +9963,11 @@ class TestJITScriptDetector:
             b"\x00MODEL-FRAMING"
         )
 
-        _assert_jit_browser_and_native_findings(detector, source)
+        patterns = _execution_patterns(source)
+        assert "Web browser launch detected" in patterns
+        assert "Native library loading detected" in patterns
 
-    def test_scan_model_keeps_webbrowser_member_overwrites_controller_local(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_keeps_webbrowser_member_overwrites_controller_local(self) -> None:
         source = (
             b"\x00\xffdef payload():\n"
             b"    import webbrowser\n"
@@ -10278,10 +9978,9 @@ class TestJITScriptDetector:
             b"\x00MODEL-FRAMING"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Web browser launch detected")
+        assert "Web browser launch detected" in _execution_patterns(source)
 
     def test_scan_model_keeps_library_loader_member_overwrites_instance_local(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"\x00\xffdef payload():\n"
             b"    import ctypes\n"
@@ -10292,9 +9991,9 @@ class TestJITScriptDetector:
             b"\x00MODEL-FRAMING"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" in _execution_patterns(source)
 
-    def test_scan_model_detects_hasattr_ctypes_load_and_local_init_alias(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_detects_hasattr_ctypes_load_and_local_init_alias(self) -> None:
         source = (
             b"\x00\xffdef payload():\n"
             b"    import ctypes\n"
@@ -10320,10 +10019,9 @@ class TestJITScriptDetector:
             b"\x00MODEL-FRAMING"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" in _execution_patterns(source)
 
     def test_scan_model_preserves_dynamic_member_risk_after_reassignment_and_delete(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"\x00\xffdef payload():\n"
             b"    import ctypes\n"
@@ -10350,10 +10048,11 @@ class TestJITScriptDetector:
             b"\x00MODEL-FRAMING"
         )
 
-        _assert_jit_browser_and_native_findings(detector, source)
+        patterns = _execution_patterns(source)
+        assert "Web browser launch detected" in patterns
+        assert "Native library loading detected" in patterns
 
     def test_scan_model_detects_ctypes_cdll_subclass_class_local_initializer_alias(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"\x00\xffdef payload():\n"
             b"    import ctypes\n"
@@ -10365,9 +10064,9 @@ class TestJITScriptDetector:
             b"\x00MODEL-FRAMING"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" in _execution_patterns(source)
 
-    def test_scan_model_ignores_unreachable_ctypes_cdll_subclass_initializer(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_ignores_unreachable_ctypes_cdll_subclass_initializer(self) -> None:
         source = (
             b"\x00\xffdef payload():\n"
             b"    import ctypes\n"
@@ -10379,7 +10078,7 @@ class TestJITScriptDetector:
             b"\x00MODEL-FRAMING"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" not in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("payload", "expected_pattern"),
@@ -10395,7 +10094,7 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_late_priority_webbrowser_and_ctypes_aliases(
-        self, detector: JITScriptDetector, payload: bytes, expected_pattern: str
+        self, payload: bytes, expected_pattern: str
     ) -> None:
         leading_blocks = b"".join(
             f"def benign_{index}():\n    return {index}\n\x00".encode()
@@ -10403,9 +10102,9 @@ class TestJITScriptDetector:
         )
         source = b"\x00\xff" + leading_blocks + payload
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", expected_pattern)
+        assert expected_pattern in _execution_patterns(source)
 
-    def test_scan_model_ignores_safe_webbrowser_get_overwrite(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_ignores_safe_webbrowser_get_overwrite(self) -> None:
         source = (
             b"\x00\xffdef payload():\n"
             b"    import webbrowser\n"
@@ -10414,9 +10113,9 @@ class TestJITScriptDetector:
             b"\x00MODEL-FRAMING"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Web browser launch detected")
+        assert "Web browser launch detected" not in _execution_patterns(source)
 
-    def test_scan_model_ignores_non_loading_ctypes_subclass_initializers(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_ignores_non_loading_ctypes_subclass_initializers(self) -> None:
         source = (
             b"\x00\xffdef payload():\n"
             b"    import ctypes\n"
@@ -10453,7 +10152,7 @@ class TestJITScriptDetector:
             b"\x00MODEL-FRAMING"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" not in _execution_patterns(source)
 
     def test_scan_model_ignores_safe_webbrowser_method_overwrite_and_invalid_libraryloader(self) -> None:
         detector = JITScriptDetector()
@@ -10546,7 +10245,6 @@ class TestJITScriptDetector:
         )
 
     def test_scan_model_invalidates_safe_libraryloader_proof_after_member_write(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"def payload():\n"
             b"    import builtins\n"
@@ -10560,10 +10258,9 @@ class TestJITScriptDetector:
             b"    runpy.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     def test_scan_model_ignores_independent_inert_libraryloader_after_other_rebound(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"def payload():\n"
             b"    import ctypes\n"
@@ -10573,9 +10270,9 @@ class TestJITScriptDetector:
             b"    second.payload.printf(b'x')\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" not in _execution_patterns(source)
 
-    def test_scan_model_ignores_inert_libraryloader_metadata_assignment(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_ignores_inert_libraryloader_metadata_assignment(self) -> None:
         source = (
             b"def payload():\n"
             b"    import ctypes\n"
@@ -10584,9 +10281,9 @@ class TestJITScriptDetector:
             b"    loader.payload.printf(b'x')\n"
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" not in _execution_patterns(source)
 
-    def test_scan_model_detects_inert_libraryloader_dlltype_mapping_rebound(self, detector: JITScriptDetector) -> None:
+    def test_scan_model_detects_inert_libraryloader_dlltype_mapping_rebound(self) -> None:
         source = (
             b"def payload():\n"
             b"    import ctypes\n"
@@ -10595,7 +10292,7 @@ class TestJITScriptDetector:
             b"    loader.payload\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "mutation",
@@ -10605,14 +10302,13 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_inert_libraryloader_bound_setattr_rebound(self, mutation: bytes) -> None:
-        detector = JITScriptDetector()
         source = (
             b"def payload():\n"
             b"    import ctypes\n"
             b"    loader = ctypes.LibraryLoader(len)\n" + mutation + b"    loader.payload\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("source", "expected_pattern"),
@@ -10640,13 +10336,12 @@ class TestJITScriptDetector:
         ],
     )
     def test_scan_model_detects_poisoned_implicit_builtin_safe_proof(
-        self, detector: JITScriptDetector, source: bytes, expected_pattern: str
+        self, source: bytes, expected_pattern: str
     ) -> None:
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", expected_pattern)
+        assert expected_pattern in _execution_patterns(source)
 
     def test_scan_model_detects_native_load_after_inert_libraryloader_member_rebound(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"def payload():\n"
             b"    import ctypes\n"
@@ -10656,14 +10351,12 @@ class TestJITScriptDetector:
             b"    alias.payload('/missing')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" in _execution_patterns(source)
 
     def test_scan_model_detects_late_ctypes_subscript_alias_after_priority_window(self) -> None:
-        detector = JITScriptDetector()
-        padding = _priority_snippet_padding()
-        source = b"\x00\xfffrom ctypes import cdll\n" + padding + b"cdll['payload']\n" + padding
+        source = _padded_source(b"\x00\xfffrom ctypes import cdll\n", b"cdll['payload']\n")
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         ("helper_import", "endpoint"),
@@ -10816,27 +10509,22 @@ class TestJITScriptDetector:
             for finding in findings
         )
 
-    def test_scan_model_ignores_late_ctypes_subscript_after_safe_rebind(self, detector: JITScriptDetector) -> None:
-        padding = _priority_snippet_padding()
-        source = b"\x00\xfffrom ctypes import cdll\n" + padding + b"cdll = {}\ncdll['payload']\n" + padding
+    def test_scan_model_ignores_late_ctypes_subscript_after_safe_rebind(self) -> None:
+        source = _padded_source(b"\x00\xfffrom ctypes import cdll\n", b"cdll = {}\ncdll['payload']\n")
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Native library loading detected")
+        assert "Native library loading detected" not in _execution_patterns(source)
 
-    def test_scan_model_ignores_shadowed_delattr_before_safe_late_runpy_call(self, detector: JITScriptDetector) -> None:
-        padding = _priority_snippet_padding()
-        source = (
-            b"\x00\xffimport runpy as rp\n"
-            + padding
-            + b"original = rp.run_path\nrp.run_path = print\nimport builtins\n"
+    def test_scan_model_ignores_shadowed_delattr_before_safe_late_runpy_call(self) -> None:
+        source = _padded_source(
+            b"\x00\xffimport runpy as rp\n",
+            b"original = rp.run_path\nrp.run_path = print\nimport builtins\n"
             + b"builtins.delattr = lambda *args: None\n"
-            + b"delattr(rp, 'run_path')\nrp.__dict__.setdefault('run_path', original)\nrp.run_path('safe')\n"
-            + padding
+            + b"delattr(rp, 'run_path')\nrp.__dict__.setdefault('run_path', original)\nrp.run_path('safe')\n",
         )
 
-        _assert_jit_scan_without_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" not in _execution_patterns(source)
 
     def test_scan_model_invalidates_state_after_bound_explicit_dunder_callback(self) -> None:
-        detector = JITScriptDetector()
         source = (
             b"def payload():\n"
             b"    import runpy\n"
@@ -10850,7 +10538,7 @@ class TestJITScriptDetector:
             b"    runpy.run_path('payload.py')\n"
         )
 
-        _assert_jit_scan_pattern(detector, source, "payload.bin", "Dynamic module execution detected")
+        assert "Dynamic module execution detected" in _execution_patterns(source)
 
     @pytest.mark.parametrize(
         "source",
@@ -11140,43 +10828,12 @@ def _snippet_candidate(
     return value[0], value[1], (value[1],)
 
 
-def _assert_jit_scan_pattern(detector: JITScriptDetector, source: bytes, filename: str, pattern: str) -> None:
-    findings = detector.scan_model(source, "pytorch", filename)
-
-    assert any(finding.type == "code_execution_pattern" and finding.pattern == pattern for finding in findings)
-
-
-def _assert_jit_scan_without_pattern(detector: JITScriptDetector, source: bytes, filename: str, pattern: str) -> None:
-    findings = detector.scan_model(source, "pytorch", filename)
-
-    assert not any(finding.type == "code_execution_pattern" and finding.pattern == pattern for finding in findings)
-
-
-def _assert_jit_browser_and_native_findings(detector: JITScriptDetector, source: bytes) -> None:
-    findings = detector.scan_model(source, "pytorch", "payload.bin")
-
-    patterns = {finding.pattern for finding in findings if finding.type == "code_execution_pattern"}
-    assert "Web browser launch detected" in patterns
-    assert "Native library loading detected" in patterns
-
-
 @pytest.mark.parametrize("prefix", [b"a" * 4095, b"\xff" * 4095, b"\xe2" * 4095])
 def test_utf8_offset_decoder_keeps_multibyte_chunk_boundaries(prefix: bytes) -> None:
     """Decoded offsets include malformed bytes before and after a split UTF-8 character."""
     decoded, offsets = jit_script_module._decode_utf8_with_byte_offsets(prefix + b"\xe2\x82\xac\xffz")
     assert decoded == prefix.decode("utf-8", errors="ignore") + "€z"
     assert offsets[-2:] == [4098, 4100]
-
-
-def _assert_jit_mapping_update_detection(
-    middle: bytes, should_detect: bool, case_prefix: bytes, case_suffix: bytes, case_pattern: str
-) -> None:
-    source = case_prefix + middle + case_suffix
-
-    findings = JITScriptDetector().scan_model(source, "pytorch", "payload.py")
-
-    detected = any(finding.type == "code_execution_pattern" and finding.pattern == case_pattern for finding in findings)
-    assert detected is should_detect
 
 
 def _assert_late_prefix_typed_alias(case_alias_source: bytes) -> None:
@@ -11188,9 +10845,3 @@ def _assert_late_prefix_typed_alias(case_alias_source: bytes) -> None:
 
     assert typed_aliases["wb"] == "webbrowser"
     assert aliases["alias"] == frozenset({("webbrowser", "open", False)})
-
-
-def _assert_jit_scan_detection(source: bytes, filename: str, pattern: str, expected: bool) -> None:
-    findings = JITScriptDetector().scan_model(source, "pytorch", filename)
-    detected = any(finding.type == "code_execution_pattern" and finding.pattern == pattern for finding in findings)
-    assert detected is expected

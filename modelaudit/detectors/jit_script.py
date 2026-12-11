@@ -17108,224 +17108,154 @@ class JITScriptDetector:
         except Exception:
             text_data = str(data)
 
-        # 1. TorchScript serialization injection attacks
-        serialization_injection_patterns = [
-            (r"torch\.jit\.save.*exec\s*\(", "TorchScript save with exec injection"),
-            (r"torch\.jit\.load.*eval\s*\(", "TorchScript load with eval injection"),
-            (r"torch\.save.*__reduce__", "PyTorch save with reduce injection"),
-            (r"torch\.load.*weights_only\s*=\s*False", "Unsafe torch.load without weights_only protection"),
-            (r"pickle\.loads.*torch", "Unsafe pickle deserialization with torch"),
-        ]
-
-        for pattern, description in serialization_injection_patterns:
-            matches = re.findall(pattern, text_data, re.IGNORECASE)
-            if matches:
-                findings.append(
-                    create_jit_finding(
-                        type="torchscript_serialization_injection",
-                        severity="CRITICAL",
-                        pattern=pattern,
-                        message=f"TorchScript serialization vulnerability: {description}",
-                        context=context,
-                        recommendation="Use safe serialization methods and validate all model sources",
-                        confidence=0.9,
-                        framework="TorchScript",
-                        code_snippet=None,
-                        operation=None,
-                        builtin=None,
-                        import_=None,
+        def scan(
+            patterns: tuple[tuple[str, str], ...],
+            *,
+            kind: str,
+            heading: str,
+            severity: str,
+            confidence: float,
+            recommendation: str,
+            flags: int = 0,
+            **fields: None,
+        ) -> None:
+            for pattern, description in patterns:
+                if re.search(pattern, text_data, re.IGNORECASE | flags):
+                    findings.append(
+                        create_jit_finding(
+                            type=kind,
+                            message=f"{heading}: {description}",
+                            pattern=pattern,
+                            severity=severity,
+                            confidence=confidence,
+                            recommendation=recommendation,
+                            context=context,
+                            framework="TorchScript",
+                            code_snippet=None,
+                            operation=None,
+                            **fields,
+                        )
                     )
-                )
 
-        # 2. TorchScript module manipulation attacks
-        module_manipulation_patterns = [
-            (r"torch\.jit\.script\s*\(\s*lambda", "Lambda script compilation"),
-            (r"torch\.jit\.trace.*exec", "Trace with exec injection"),
-            (r"torch\.nn\.Module.*__getattr__.*exec", "Module attribute injection"),
-            (r"torch\.jit\.CompilationUnit.*exec", "Compilation unit injection"),
-            (r"torch\.jit\.script_method.*eval", "Script method with eval"),
-            (r"torch\.jit\.unused.*__import__", "Unused decorator bypass"),
-        ]
-
-        for pattern, description in module_manipulation_patterns:
-            matches = re.findall(pattern, text_data, re.IGNORECASE | re.DOTALL)
-            if matches:
-                findings.append(
-                    create_jit_finding(
-                        type="torchscript_module_manipulation",
-                        severity="HIGH",
-                        pattern=pattern,
-                        message=f"TorchScript module manipulation: {description}",
-                        context=context,
-                        recommendation="Review model architecture for unauthorized module modifications",
-                        confidence=0.8,
-                        framework="TorchScript",
-                        code_snippet=None,
-                        operation=None,
-                        builtin=None,
-                        import_=None,
-                    )
-                )
-
-        # 3. TorchScript graph manipulation
-        graph_manipulation_patterns = [
-            (r"torch\.jit\.freeze.*add_module", "Graph freeze with module injection"),
-            (r"torch\.jit\.optimize_for_inference.*exec", "Inference optimization with exec"),
-            (r"torch\.fx\.symbolic_trace.*eval", "FX tracing with eval injection"),
-            (r"torch\.fx\.replace_pattern.*__import__", "FX pattern replacement with import"),
-            (r"torch\.jit\.fuse.*system", "JIT fusion with system call"),
-        ]
-
-        for pattern, description in graph_manipulation_patterns:
-            matches = re.findall(pattern, text_data, re.IGNORECASE | re.DOTALL)
-            if matches:
-                findings.append(
-                    create_jit_finding(
-                        type="torchscript_graph_manipulation",
-                        severity="HIGH",
-                        message=f"TorchScript graph manipulation: {description}",
-                        pattern=pattern,
-                        context=context,
-                        recommendation="Validate model graph integrity and compilation process",
-                        confidence=0.8,
-                        framework="TorchScript",
-                        code_snippet=None,
-                        operation=None,
-                    )
-                )
-
-        # 4. TorchScript bytecode injection
-        bytecode_injection_patterns = [
-            (r"torch\.jit\.get_jit_operator.*exec", "JIT operator with exec"),
-            (r"torch\.ops\.aten\..*exec", "ATEN operator with exec"),
-            (r"torch\.ops\.torchscript\..*eval", "TorchScript op with eval"),
-            (r"torch\.jit\.ScriptFunction.*compile", "Script function with compile"),
-            (r"torch\.jit\.mobile\..*exec", "Mobile JIT with exec"),
-        ]
-
-        for pattern, description in bytecode_injection_patterns:
-            matches = re.findall(pattern, text_data, re.IGNORECASE)
-            if matches:
-                findings.append(
-                    create_jit_finding(
-                        type="torchscript_bytecode_injection",
-                        severity="CRITICAL",
-                        message=f"TorchScript bytecode injection: {description}",
-                        pattern=pattern,
-                        context=context,
-                        recommendation="This indicates potential code injection at the bytecode level",
-                        confidence=0.9,
-                        framework="TorchScript",
-                        code_snippet=None,
-                        operation=None,
-                    )
-                )
-
-        # 5. TorchScript CUDA/backend exploitation
-        backend_exploitation_patterns = [
-            (r"torch\.cuda\..*exec", "CUDA operations with exec"),
-            (r"torch\.backends\..*eval", "Backend configuration with eval"),
-            (r"torch\.distributed\..*system", "Distributed operations with system calls"),
-            (r"torch\.multiprocessing\..*exec", "Multiprocessing with exec"),
-            (r"torch\.profiler\..*eval", "Profiler with eval injection"),
-        ]
-
-        for pattern, description in backend_exploitation_patterns:
-            matches = re.findall(pattern, text_data, re.IGNORECASE)
-            if matches:
-                findings.append(
-                    create_jit_finding(
-                        type="torchscript_backend_exploitation",
-                        severity="HIGH",
-                        message=f"TorchScript backend exploitation: {description}",
-                        pattern=pattern,
-                        context=context,
-                        recommendation="Review backend operations for security vulnerabilities",
-                        confidence=0.8,
-                        framework="TorchScript",
-                        code_snippet=None,
-                        operation=None,
-                    )
-                )
-
-        # 6. TorchScript hook and callback injection
-        hook_injection_patterns = [
-            (r"torch\.nn\.utils\.hooks\..*exec", "Hook with exec injection"),
-            (r"register_.*_hook.*eval", "Hook registration with eval"),
-            (r"register_forward_hook.*__import__", "Forward hook with import"),
-            (r"register_backward_hook.*system", "Backward hook with system call"),
-            (r"register_module_.*_hook.*exec", "Module hook with exec"),
-        ]
-
-        for pattern, description in hook_injection_patterns:
-            matches = re.findall(pattern, text_data, re.IGNORECASE | re.DOTALL)
-            if matches:
-                findings.append(
-                    create_jit_finding(
-                        type="torchscript_hook_injection",
-                        severity="CRITICAL",
-                        message=f"TorchScript hook injection: {description}",
-                        pattern=pattern,
-                        context=context,
-                        recommendation="Hooks can execute arbitrary code - review all hook registrations",
-                        confidence=0.9,
-                        framework="TorchScript",
-                        code_snippet=None,
-                        operation=None,
-                    )
-                )
-
-        # 7. Check for obfuscated TorchScript code
-        obfuscation_patterns = [
-            (r"\\x[0-9a-fA-F]{2}.*torch", "Hex-encoded TorchScript references"),
-            (r"base64.*decode.*torch", "Base64-encoded TorchScript code"),
-            (r"chr\(.*\).*torch", "Character-encoded TorchScript strings"),
-            (r"eval\(.*compile.*torch", "Double-encoded TorchScript execution"),
-        ]
-
-        for pattern, description in obfuscation_patterns:
-            matches = re.findall(pattern, text_data, re.IGNORECASE | re.DOTALL)
-            if matches:
-                findings.append(
-                    create_jit_finding(
-                        type="torchscript_obfuscation",
-                        severity="WARNING",
-                        message=f"Obfuscated TorchScript code: {description}",
-                        pattern=pattern,
-                        context=context,
-                        recommendation="Obfuscated code may hide malicious functionality",
-                        confidence=0.7,
-                        framework="TorchScript",
-                        code_snippet=None,
-                        operation=None,
-                    )
-                )
-
-        # 8. TorchScript version-specific vulnerability patterns
-        version_vulnerabilities = [
-            (r"torch\.load.*map_location.*exec", "Map location with code execution"),
-            (r"torch\.serialization\..*exec", "Serialization with exec pattern"),
-            (r"torch\._C\..*eval", "Internal C++ interface with eval"),
-        ]
-
-        for pattern, description in version_vulnerabilities:
-            matches = re.findall(pattern, text_data, re.IGNORECASE | re.DOTALL)
-            if matches:
-                findings.append(
-                    create_jit_finding(
-                        type="torchscript_version_vulnerability",
-                        severity="CRITICAL",
-                        message=f"Version-specific vulnerability: {description}",
-                        pattern=pattern,
-                        context=context,
-                        recommendation="Update PyTorch version and review loading patterns",
-                        confidence=0.9,
-                        framework="TorchScript",
-                        code_snippet=None,
-                        operation=None,
-                    )
-                )
-
+        scan(
+            (
+                (r"torch\.jit\.save.*exec\s*\(", "TorchScript save with exec injection"),
+                (r"torch\.jit\.load.*eval\s*\(", "TorchScript load with eval injection"),
+                (r"torch\.save.*__reduce__", "PyTorch save with reduce injection"),
+                (r"torch\.load.*weights_only\s*=\s*False", "Unsafe torch.load without weights_only protection"),
+                (r"pickle\.loads.*torch", "Unsafe pickle deserialization with torch"),
+            ),
+            kind="torchscript_serialization_injection",
+            heading="TorchScript serialization vulnerability",
+            severity="CRITICAL",
+            confidence=0.9,
+            recommendation="Use safe serialization methods and validate all model sources",
+            builtin=None,
+            import_=None,
+        )
+        scan(
+            (
+                (r"torch\.jit\.script\s*\(\s*lambda", "Lambda script compilation"),
+                (r"torch\.jit\.trace.*exec", "Trace with exec injection"),
+                (r"torch\.nn\.Module.*__getattr__.*exec", "Module attribute injection"),
+                (r"torch\.jit\.CompilationUnit.*exec", "Compilation unit injection"),
+                (r"torch\.jit\.script_method.*eval", "Script method with eval"),
+                (r"torch\.jit\.unused.*__import__", "Unused decorator bypass"),
+            ),
+            kind="torchscript_module_manipulation",
+            heading="TorchScript module manipulation",
+            severity="HIGH",
+            confidence=0.8,
+            recommendation="Review model architecture for unauthorized module modifications",
+            flags=re.DOTALL,
+            builtin=None,
+            import_=None,
+        )
+        scan(
+            (
+                (r"torch\.jit\.freeze.*add_module", "Graph freeze with module injection"),
+                (r"torch\.jit\.optimize_for_inference.*exec", "Inference optimization with exec"),
+                (r"torch\.fx\.symbolic_trace.*eval", "FX tracing with eval injection"),
+                (r"torch\.fx\.replace_pattern.*__import__", "FX pattern replacement with import"),
+                (r"torch\.jit\.fuse.*system", "JIT fusion with system call"),
+            ),
+            kind="torchscript_graph_manipulation",
+            heading="TorchScript graph manipulation",
+            severity="HIGH",
+            confidence=0.8,
+            recommendation="Validate model graph integrity and compilation process",
+            flags=re.DOTALL,
+        )
+        scan(
+            (
+                (r"torch\.jit\.get_jit_operator.*exec", "JIT operator with exec"),
+                (r"torch\.ops\.aten\..*exec", "ATEN operator with exec"),
+                (r"torch\.ops\.torchscript\..*eval", "TorchScript op with eval"),
+                (r"torch\.jit\.ScriptFunction.*compile", "Script function with compile"),
+                (r"torch\.jit\.mobile\..*exec", "Mobile JIT with exec"),
+            ),
+            kind="torchscript_bytecode_injection",
+            heading="TorchScript bytecode injection",
+            severity="CRITICAL",
+            confidence=0.9,
+            recommendation="This indicates potential code injection at the bytecode level",
+        )
+        scan(
+            (
+                (r"torch\.cuda\..*exec", "CUDA operations with exec"),
+                (r"torch\.backends\..*eval", "Backend configuration with eval"),
+                (r"torch\.distributed\..*system", "Distributed operations with system calls"),
+                (r"torch\.multiprocessing\..*exec", "Multiprocessing with exec"),
+                (r"torch\.profiler\..*eval", "Profiler with eval injection"),
+            ),
+            kind="torchscript_backend_exploitation",
+            heading="TorchScript backend exploitation",
+            severity="HIGH",
+            confidence=0.8,
+            recommendation="Review backend operations for security vulnerabilities",
+        )
+        scan(
+            (
+                (r"torch\.nn\.utils\.hooks\..*exec", "Hook with exec injection"),
+                (r"register_.*_hook.*eval", "Hook registration with eval"),
+                (r"register_forward_hook.*__import__", "Forward hook with import"),
+                (r"register_backward_hook.*system", "Backward hook with system call"),
+                (r"register_module_.*_hook.*exec", "Module hook with exec"),
+            ),
+            kind="torchscript_hook_injection",
+            heading="TorchScript hook injection",
+            severity="CRITICAL",
+            confidence=0.9,
+            recommendation="Hooks can execute arbitrary code - review all hook registrations",
+            flags=re.DOTALL,
+        )
+        scan(
+            (
+                (r"\\x[0-9a-fA-F]{2}.*torch", "Hex-encoded TorchScript references"),
+                (r"base64.*decode.*torch", "Base64-encoded TorchScript code"),
+                (r"chr\(.*\).*torch", "Character-encoded TorchScript strings"),
+                (r"eval\(.*compile.*torch", "Double-encoded TorchScript execution"),
+            ),
+            kind="torchscript_obfuscation",
+            heading="Obfuscated TorchScript code",
+            severity="WARNING",
+            confidence=0.7,
+            recommendation="Obfuscated code may hide malicious functionality",
+            flags=re.DOTALL,
+        )
+        scan(
+            (
+                (r"torch\.load.*map_location.*exec", "Map location with code execution"),
+                (r"torch\.serialization\..*exec", "Serialization with exec pattern"),
+                (r"torch\._C\..*eval", "Internal C++ interface with eval"),
+            ),
+            kind="torchscript_version_vulnerability",
+            heading="Version-specific vulnerability",
+            severity="CRITICAL",
+            confidence=0.9,
+            recommendation="Update PyTorch version and review loading patterns",
+            flags=re.DOTALL,
+        )
         return findings
 
     def scan_model(self, data: bytes, model_type: str = "unknown", context: str = "") -> list["JITScriptFinding"]:
