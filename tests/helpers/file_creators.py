@@ -642,27 +642,6 @@ def write_sparse_safetensors_framing(path: Path, header_len: int) -> None:
         handle.truncate(8 + header_len + 1)
 
 
-def download_onnx_fixture(
-    payload: bytes, sidecar_bytes: bytes, /, *, filename: str, local_dir: str | None = None, **_kwargs: object
-) -> str:
-    assert local_dir is not None
-    path = Path(local_dir) / filename
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(payload if filename == "onnx/model.onnx" else sidecar_bytes)
-    return str(path)
-
-
-def download_onnx_only_fixture(
-    payload: bytes, /, *, filename: str, local_dir: str | None = None, **_kwargs: object
-) -> str:
-    assert filename == "onnx/model.onnx"
-    assert local_dir is not None
-    path = Path(local_dir) / filename
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(payload)
-    return str(path)
-
-
 def download_payload_fixture(tmp_path: Path, payload: bytes, /, *, filename: str, **_kwargs: object) -> str:
     path = tmp_path / filename
     path.write_bytes(payload)
