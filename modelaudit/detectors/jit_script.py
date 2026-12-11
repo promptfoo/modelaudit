@@ -17,7 +17,7 @@ import re
 import textwrap
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from modelaudit.detectors._jit_builtins import (
     _BUILTINS_MODULE_NAMES,
@@ -1160,71 +1160,10 @@ def _unsafe_typed_member_aliases(
             for element in target.elts:
                 delete_target(element)
 
-    def clear_module_helper_target(target: ast.AST) -> None:
-        if isinstance(target, ast.Name):
-            sys_aliases.discard(target.id)
-            sys_modules_aliases.discard(target.id)
-            sys_modules_pop_aliases.discard(target.id)
-            sys_modules_clear_aliases.discard(target.id)
-        elif isinstance(target, ast.Starred):
-            clear_module_helper_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for element in target.elts:
-                clear_module_helper_target(element)
-
-    def bind_module_helper_target(
-        target: ast.AST,
-        value: ast.AST,
-        sys_before: Collection[str],
-        modules_before: Collection[str],
-        pop_before: Collection[str],
-        clear_before: Collection[str],
-    ) -> None:
-        if isinstance(target, ast.Name):
-            clear_module_helper_target(target)
-            if isinstance(value, ast.Name):
-                if value.id in sys_before:
-                    sys_aliases.add(target.id)
-                elif value.id in modules_before:
-                    sys_modules_aliases.add(target.id)
-                elif value.id in pop_before:
-                    sys_modules_pop_aliases.add(target.id)
-                elif value.id in clear_before:
-                    sys_modules_clear_aliases.add(target.id)
-            elif (
-                isinstance(value, ast.Attribute)
-                and value.attr == "modules"
-                and isinstance(value.value, ast.Name)
-                and value.value.id in sys_before
-            ):
-                sys_modules_aliases.add(target.id)
-            elif isinstance(value, ast.Attribute) and value.attr in {"pop", "__delitem__", "clear"}:
-                is_modules_mapping = (isinstance(value.value, ast.Name) and value.value.id in modules_before) or (
-                    isinstance(value.value, ast.Attribute)
-                    and value.value.attr == "modules"
-                    and isinstance(value.value.value, ast.Name)
-                    and value.value.value.id in sys_before
-                )
-                if is_modules_mapping:
-                    if value.attr == "clear":
-                        sys_modules_clear_aliases.add(target.id)
-                    else:
-                        sys_modules_pop_aliases.add(target.id)
-        elif isinstance(target, ast.Starred):
-            clear_module_helper_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_module_helper_target(
-                        target_item,
-                        value_item,
-                        sys_before,
-                        modules_before,
-                        pop_before,
-                        clear_before,
-                    )
-            else:
-                clear_module_helper_target(target)
+    module_aliases = _ModuleAliases(
+        sys_aliases, sys_modules_aliases, sys_modules_pop_aliases, sys_modules_clear_aliases, set()
+    )
+    clear_module_helper_target = _module_alias_clearer(*module_aliases)
 
     def invalidate_cached_typed_identity(module_name: str | None) -> None:
         if module_name == "*":
@@ -1372,10 +1311,7 @@ def _unsafe_typed_member_aliases(
         print_is_builtin, setattr_is_builtin = snapshot[7:9]
 
     def replay_statement(statement: ast.stmt) -> None:
-        sys_aliases_before = frozenset(sys_aliases)
-        sys_modules_aliases_before = frozenset(sys_modules_aliases)
-        sys_modules_pop_aliases_before = frozenset(sys_modules_pop_aliases)
-        sys_modules_clear_aliases_before = frozenset(sys_modules_clear_aliases)
+        module_aliases_before = module_aliases.snapshot()
         for expression in _deterministically_evaluated_statement_expressions(
             statement,
             evaluate_annotations=False,
@@ -1411,25 +1347,11 @@ def _unsafe_typed_member_aliases(
         elif isinstance(statement, ast.Assign):
             for target in statement.targets:
                 bind_target(target, statement.value)
-                bind_module_helper_target(
-                    target,
-                    statement.value,
-                    sys_aliases_before,
-                    sys_modules_aliases_before,
-                    sys_modules_pop_aliases_before,
-                    sys_modules_clear_aliases_before,
-                )
+                module_aliases.bind(target, statement.value, module_aliases_before)
         elif isinstance(statement, ast.AnnAssign):
             bind_target(statement.target, statement.value)
             if statement.value is not None:
-                bind_module_helper_target(
-                    statement.target,
-                    statement.value,
-                    sys_aliases_before,
-                    sys_modules_aliases_before,
-                    sys_modules_pop_aliases_before,
-                    sys_modules_clear_aliases_before,
-                )
+                module_aliases.bind(statement.target, statement.value, module_aliases_before)
         elif isinstance(statement, (ast.AugAssign, ast.For, ast.AsyncFor)):
             bind_target(statement.target, None)
             clear_module_helper_target(statement.target)
@@ -9215,71 +9137,66 @@ def _name_aliases_before_call(
     return aliases
 
 
+class _ModuleAliases(NamedTuple):
+    sys: set[str]
+    modules: set[str]
+    pop: set[str]
+    clear: set[str]
+    importlib: set[str]
+
+    def snapshot(self) -> "_ModuleAliases":
+        return _ModuleAliases(*(names.copy() for names in self))
+
+    def bind(
+        self,
+        target: ast.AST,
+        value: ast.AST,
+        before: "_ModuleAliases",
+        *,
+        dotted_importlib: bool = False,
+    ) -> None:
+        if isinstance(target, ast.Name):
+            reference = _simple_reference_name(value) if dotted_importlib else None
+            for names in self:
+                names.discard(target.id)
+            if isinstance(value, ast.Name):
+                for previous, names in zip(before, self, strict=True):
+                    if value.id in previous:
+                        names.add(target.id)
+                        break
+            elif _is_sys_modules_mapping(value, before.sys, before.modules):
+                self.modules.add(target.id)
+            elif isinstance(value, ast.Attribute) and value.attr in {"pop", "__delitem__", "clear"}:
+                if _is_sys_modules_mapping(value.value, before.sys, before.modules):
+                    names = self.clear if value.attr == "clear" else self.pop
+                    names.add(target.id)
+            elif reference in before.importlib:
+                self.importlib.add(target.id)
+        elif (
+            isinstance(target, (ast.Tuple, ast.List))
+            and isinstance(value, (ast.Tuple, ast.List))
+            and len(target.elts) == len(value.elts)
+        ):
+            for target_item, value_item in zip(target.elts, value.elts, strict=True):
+                self.bind(target_item, value_item, before, dotted_importlib=dotted_importlib)
+        else:
+            _module_alias_clearer(*self)(target)
+
+
 def _module_helper_aliases_before_call(
     expression: ast.AST,
     call: ast.Call,
-    sys_before: frozenset[str],
-    modules_before: frozenset[str],
-    pop_before: frozenset[str],
-    clear_before: frozenset[str],
-    importlib_before: frozenset[str],
+    before: _ModuleAliases,
     *,
     eager_generator_consumers: dict[str, str] | None = None,
-) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
-    sys_aliases = set(sys_before)
-    modules_aliases = set(modules_before)
-    pop_aliases = set(pop_before)
-    clear_aliases = set(clear_before)
-    importlib_aliases = set(importlib_before)
+) -> _ModuleAliases:
+    active = before.snapshot()
     for named_expression in _prior_deterministic_named_expressions(
-        expression,
-        call,
-        eager_generator_consumers=eager_generator_consumers,
+        expression, call, eager_generator_consumers=eager_generator_consumers
     ):
-        target_name = named_expression.target.id
-        sys_aliases.discard(target_name)
-        modules_aliases.discard(target_name)
-        pop_aliases.discard(target_name)
-        clear_aliases.discard(target_name)
-        importlib_aliases.discard(target_name)
-        value = named_expression.value
-        if isinstance(value, ast.Name):
-            if value.id in sys_aliases:
-                sys_aliases.add(target_name)
-            elif value.id in modules_aliases:
-                modules_aliases.add(target_name)
-            elif value.id in pop_aliases:
-                pop_aliases.add(target_name)
-            elif value.id in clear_aliases:
-                clear_aliases.add(target_name)
-            elif value.id in importlib_aliases:
-                importlib_aliases.add(target_name)
-        elif (
-            isinstance(value, ast.Attribute)
-            and value.attr == "modules"
-            and isinstance(value.value, ast.Name)
-            and value.value.id in sys_aliases
-        ):
-            modules_aliases.add(target_name)
-        elif isinstance(value, ast.Attribute) and value.attr in {"pop", "__delitem__", "clear"}:
-            is_modules_mapping = (isinstance(value.value, ast.Name) and value.value.id in modules_aliases) or (
-                isinstance(value.value, ast.Attribute)
-                and value.value.attr == "modules"
-                and isinstance(value.value.value, ast.Name)
-                and value.value.value.id in sys_aliases
-            )
-            if is_modules_mapping:
-                if value.attr == "clear":
-                    clear_aliases.add(target_name)
-                else:
-                    pop_aliases.add(target_name)
-    return (
-        frozenset(sys_aliases),
-        frozenset(modules_aliases),
-        frozenset(pop_aliases),
-        frozenset(clear_aliases),
-        frozenset(importlib_aliases),
-    )
+        # Each walrus resolves against the live aliases after clearing its target.
+        active.bind(named_expression.target, named_expression.value, active)
+    return active
 
 
 def _line_calls_priority_alias(code_line: bytes, aliases: frozenset[bytes]) -> bool:
@@ -11871,14 +11788,14 @@ def _module_alias_clearer(*aliases: set[str]) -> Callable[[ast.AST], None]:
 
 def _reload_target_handlers(
     reload_aliases: set[str],
-) -> tuple[Callable[[ast.AST], None], Callable[[ast.AST, ast.AST, frozenset[str], frozenset[str]], None]]:
+) -> tuple[Callable[[ast.AST], None], Callable[[ast.AST, ast.AST, frozenset[str], Collection[str]], None]]:
     clear_reload_target = _module_alias_clearer(reload_aliases)
 
     def bind_reload_target(
         target: ast.AST,
         value: ast.AST,
         aliases_before: frozenset[str],
-        importlib_before: frozenset[str],
+        importlib_before: Collection[str],
     ) -> None:
         if isinstance(target, ast.Name):
             reference = _simple_reference_name(value)
@@ -11931,70 +11848,10 @@ def _compact_snippet_runpy_print_overwrite_calls(
 
     clear_reload_target, bind_reload_target = _reload_target_handlers(reload_aliases)
 
-    clear_module_helper_target = _module_alias_clearer(
+    module_aliases = _ModuleAliases(
         sys_aliases, sys_modules_aliases, sys_modules_pop_aliases, sys_modules_clear_aliases, importlib_aliases
     )
-
-    def bind_module_helper_target(
-        target: ast.AST,
-        value: ast.AST,
-        sys_before: frozenset[str],
-        modules_before: frozenset[str],
-        pop_before: frozenset[str],
-        clear_before: frozenset[str],
-        importlib_before: frozenset[str],
-    ) -> None:
-        if isinstance(target, ast.Name):
-            reference = _simple_reference_name(value)
-            clear_module_helper_target(target)
-            if isinstance(value, ast.Name):
-                if value.id in sys_before:
-                    sys_aliases.add(target.id)
-                elif value.id in modules_before:
-                    sys_modules_aliases.add(target.id)
-                elif value.id in pop_before:
-                    sys_modules_pop_aliases.add(target.id)
-                elif value.id in clear_before:
-                    sys_modules_clear_aliases.add(target.id)
-                elif value.id in importlib_before:
-                    importlib_aliases.add(target.id)
-            elif (
-                isinstance(value, ast.Attribute)
-                and value.attr == "modules"
-                and isinstance(value.value, ast.Name)
-                and value.value.id in sys_before
-            ):
-                sys_modules_aliases.add(target.id)
-            elif isinstance(value, ast.Attribute) and value.attr in {"pop", "__delitem__", "clear"}:
-                is_modules_mapping = (isinstance(value.value, ast.Name) and value.value.id in modules_before) or (
-                    isinstance(value.value, ast.Attribute)
-                    and value.value.attr == "modules"
-                    and isinstance(value.value.value, ast.Name)
-                    and value.value.value.id in sys_before
-                )
-                if is_modules_mapping:
-                    if value.attr == "clear":
-                        sys_modules_clear_aliases.add(target.id)
-                    else:
-                        sys_modules_pop_aliases.add(target.id)
-            elif reference in importlib_before:
-                importlib_aliases.add(target.id)
-        elif isinstance(target, ast.Starred):
-            clear_module_helper_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_module_helper_target(
-                        target_item,
-                        value_item,
-                        sys_before,
-                        modules_before,
-                        pop_before,
-                        clear_before,
-                        importlib_before,
-                    )
-            else:
-                clear_module_helper_target(target)
+    clear_module_helper_target = _module_alias_clearer(*module_aliases)
 
     def runpy_mapping_id(
         node: ast.AST,
@@ -12184,11 +12041,7 @@ def _compact_snippet_runpy_print_overwrite_calls(
         runpy_alias_ids_before = dict(runpy_alias_ids)
         mapping_aliases_before = dict(mapping_aliases)
         reload_aliases_before = frozenset(reload_aliases)
-        importlib_aliases_before = frozenset(importlib_aliases)
-        sys_aliases_before = frozenset(sys_aliases)
-        sys_modules_aliases_before = frozenset(sys_modules_aliases)
-        sys_modules_pop_aliases_before = frozenset(sys_modules_pop_aliases)
-        sys_modules_clear_aliases_before = frozenset(sys_modules_clear_aliases)
+        module_aliases_before = module_aliases.snapshot()
         if isinstance(statement, ast.Import):
             for alias in statement.names:
                 local_name = alias.asname or alias.name.split(".", maxsplit=1)[0]
@@ -12216,41 +12069,25 @@ def _compact_snippet_runpy_print_overwrite_calls(
             for target in statement.targets:
                 bind_runpy_target(target, statement.value, runpy_alias_ids_before)
                 bind_mapping_target(target, statement.value, mapping_aliases_before)
-                bind_module_helper_target(
-                    target,
-                    statement.value,
-                    sys_aliases_before,
-                    sys_modules_aliases_before,
-                    sys_modules_pop_aliases_before,
-                    sys_modules_clear_aliases_before,
-                    importlib_aliases_before,
-                )
-                bind_reload_target(target, statement.value, reload_aliases_before, importlib_aliases_before)
+                module_aliases.bind(target, statement.value, module_aliases_before, dotted_importlib=True)
+                bind_reload_target(target, statement.value, reload_aliases_before, module_aliases_before.importlib)
                 record_assignment_target(target, statement.value)
-                invalidate_cached_runpy_assignment(target, sys_aliases_before, sys_modules_aliases_before)
+                invalidate_cached_runpy_assignment(target, module_aliases_before.sys, module_aliases_before.modules)
         elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
             bind_runpy_target(statement.target, statement.value, runpy_alias_ids_before)
             bind_mapping_target(statement.target, statement.value, mapping_aliases_before)
-            bind_module_helper_target(
-                statement.target,
-                statement.value,
-                sys_aliases_before,
-                sys_modules_aliases_before,
-                sys_modules_pop_aliases_before,
-                sys_modules_clear_aliases_before,
-                importlib_aliases_before,
-            )
+            module_aliases.bind(statement.target, statement.value, module_aliases_before, dotted_importlib=True)
             bind_reload_target(
                 statement.target,
                 statement.value,
                 reload_aliases_before,
-                importlib_aliases_before,
+                module_aliases_before.importlib,
             )
             record_assignment_target(statement.target, statement.value)
             invalidate_cached_runpy_assignment(
                 statement.target,
-                sys_aliases_before,
-                sys_modules_aliases_before,
+                module_aliases_before.sys,
+                module_aliases_before.modules,
             )
         elif isinstance(statement, ast.Delete):
             for target in statement.targets:
@@ -12286,7 +12123,7 @@ def _compact_snippet_runpy_print_overwrite_calls(
                 if statement.module == "importlib" and alias.name == "reload":
                     reload_aliases.add(local_name)
         elif isinstance(statement, ast.AugAssign) and isinstance(statement.op, ast.BitOr):
-            if _is_sys_modules_mapping(statement.target, sys_aliases_before, sys_modules_aliases_before):
+            if _is_sys_modules_mapping(statement.target, module_aliases_before.sys, module_aliases_before.modules):
                 _replay_static_update_items(
                     statement.value,
                     lambda key, _value: invalidate_cached_runpy_name(_static_getattr_member_name(key)),
@@ -12341,11 +12178,7 @@ def _compact_snippet_runpy_print_overwrite_calls(
                 ) = _module_helper_aliases_before_call(
                     value,
                     node,
-                    sys_aliases_before,
-                    sys_modules_aliases_before,
-                    sys_modules_pop_aliases_before,
-                    sys_modules_clear_aliases_before,
-                    importlib_aliases_before,
+                    module_aliases_before,
                 )
                 active_reload_aliases = _reload_aliases_before_call(
                     value,
@@ -12445,20 +12278,14 @@ def _compact_snippet_runpy_print_overwrite_calls(
                     elif node.func.attr in _RUNPY_PRIORITY_MEMBER_NAMES:
                         unsafe_called_members.add(node.func.attr)
             for named_expression in _deterministic_named_expressions(value):
-                bind_module_helper_target(
-                    named_expression.target,
-                    named_expression.value,
-                    sys_aliases_before,
-                    sys_modules_aliases_before,
-                    sys_modules_pop_aliases_before,
-                    sys_modules_clear_aliases_before,
-                    importlib_aliases_before,
+                module_aliases.bind(
+                    named_expression.target, named_expression.value, module_aliases_before, dotted_importlib=True
                 )
                 bind_reload_target(
                     named_expression.target,
                     named_expression.value,
                     reload_aliases_before,
-                    importlib_aliases_before,
+                    module_aliases_before.importlib,
                 )
         _update_compact_runpy_aliases(statement, runpy_aliases, for_suppression=True)
         for alias_name in tuple(runpy_alias_ids):
@@ -13005,6 +12832,14 @@ def _compact_snippet_replay_proven_rule_codes(code_str: str) -> frozenset[str]:
     return proved_rule_codes
 
 
+class _ReplayScope(NamedTuple):
+    typed: dict[str, tuple[str, int]]
+    mappings: dict[str, tuple[str, int]]
+    members: dict[str, _TypedMemberCallableValue]
+    possible: list[set[str]]
+    definite: list[set[str]]
+
+
 def _compact_snippet_typed_print_overwrite_replay(
     code_str: str,
     inherited_builtins_aliases: frozenset[str] = frozenset(),
@@ -13095,52 +12930,20 @@ def _compact_snippet_typed_print_overwrite_replay(
     class_scope_depth = 0
     active_print_builtins_aliases = set(inherited_active_builtins_aliases)
     eager_builtins_aliases = set(inherited_active_builtins_aliases)
-    local_setattr_shadowed = False
-    builtins_setattr_shadowed = False
-    local_vars_shadowed = False
-    builtins_vars_shadowed = False
-    local_dict_shadowed = False
-    builtins_dict_shadowed = False
-    uncertain_helper_shadows: set[str] = set()
+    helper_aliases = {"vars": vars_helper_aliases, "setattr": setattr_helper_aliases, "dict": dict_helper_aliases}
+    definite_helper_shadows: set[str] = set()
+    possible_helper_shadows: set[str] = set()
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
 
-    def helper_shadowed(helper: str) -> bool:
-        return {
-            "local_setattr": local_setattr_shadowed,
-            "builtins_setattr": builtins_setattr_shadowed,
-            "local_vars": local_vars_shadowed,
-            "builtins_vars": builtins_vars_shadowed,
-            "local_dict": local_dict_shadowed,
-            "builtins_dict": builtins_dict_shadowed,
-        }[helper]
-
     def set_helper_shadowed(helper: str, shadowed: bool, *, conditional: bool = False) -> None:
-        nonlocal local_setattr_shadowed, builtins_setattr_shadowed
-        nonlocal local_vars_shadowed, builtins_vars_shadowed
-        nonlocal local_dict_shadowed, builtins_dict_shadowed
-        current_definite = helper_shadowed(helper)
-        current_possible = current_definite or helper in uncertain_helper_shadows
-        if conditional:
-            definite = current_definite and shadowed
-            possible = current_possible or shadowed
+        if shadowed:
+            possible_helper_shadows.add(helper)
+            if not conditional:
+                definite_helper_shadows.add(helper)
         else:
-            definite = shadowed
-            possible = shadowed
-        if helper == "local_setattr":
-            local_setattr_shadowed = definite
-        elif helper == "builtins_setattr":
-            builtins_setattr_shadowed = definite
-        elif helper == "local_vars":
-            local_vars_shadowed = definite
-        elif helper == "builtins_vars":
-            builtins_vars_shadowed = definite
-        elif helper == "local_dict":
-            local_dict_shadowed = definite
-        else:
-            builtins_dict_shadowed = definite
-        uncertain_helper_shadows.discard(helper)
-        if possible and not definite:
-            uncertain_helper_shadows.add(helper)
+            definite_helper_shadows.discard(helper)
+            if not conditional:
+                possible_helper_shadows.discard(helper)
 
     def active_eager_generator_consumer_aliases(
         aliases: Collection[str] | None = None,
@@ -13243,122 +13046,32 @@ def _compact_snippet_typed_print_overwrite_replay(
 
     _clear_reload_target, bind_reload_target = _reload_target_handlers(reload_aliases)
 
-    clear_module_helper_target = _module_alias_clearer(
+    module_aliases = _ModuleAliases(
         sys_aliases, sys_modules_aliases, sys_modules_pop_aliases, sys_modules_clear_aliases, importlib_aliases
     )
+    clear_module_helper_target = _module_alias_clearer(*module_aliases)
 
-    def bind_module_helper_target(
-        target: ast.AST,
-        value: ast.AST,
-        sys_before: frozenset[str],
-        modules_before: frozenset[str],
-        pop_before: frozenset[str],
-        clear_before: frozenset[str],
-        importlib_before: frozenset[str],
-    ) -> None:
-        if isinstance(target, ast.Name):
-            clear_module_helper_target(target)
-            if isinstance(value, ast.Name):
-                if value.id in sys_before:
-                    sys_aliases.add(target.id)
-                elif value.id in modules_before:
-                    sys_modules_aliases.add(target.id)
-                elif value.id in pop_before:
-                    sys_modules_pop_aliases.add(target.id)
-                elif value.id in clear_before:
-                    sys_modules_clear_aliases.add(target.id)
-                elif value.id in importlib_before:
-                    importlib_aliases.add(target.id)
-            elif (
-                isinstance(value, ast.Attribute)
-                and value.attr == "modules"
-                and isinstance(value.value, ast.Name)
-                and value.value.id in sys_before
-            ):
-                sys_modules_aliases.add(target.id)
-            elif isinstance(value, ast.Attribute) and value.attr in {"pop", "__delitem__", "clear"}:
-                is_modules_mapping = (isinstance(value.value, ast.Name) and value.value.id in modules_before) or (
-                    isinstance(value.value, ast.Attribute)
-                    and value.value.attr == "modules"
-                    and isinstance(value.value.value, ast.Name)
-                    and value.value.value.id in sys_before
-                )
-                if is_modules_mapping:
-                    if value.attr == "clear":
-                        sys_modules_clear_aliases.add(target.id)
-                    else:
-                        sys_modules_pop_aliases.add(target.id)
-        elif isinstance(target, ast.Starred):
-            clear_module_helper_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_module_helper_target(
-                        target_item,
-                        value_item,
-                        sys_before,
-                        modules_before,
-                        pop_before,
-                        clear_before,
-                        importlib_before,
-                    )
-            else:
-                clear_module_helper_target(target)
+    def helper_shadow_keys(helper: str, reference: str | None) -> tuple[str, ...]:
+        if reference == helper:
+            return f"local_{helper}", f"builtins_{helper}"
+        if reference and reference.endswith(f".{helper}"):
+            owner = reference.removesuffix(f".{helper}")
+            if owner == "builtins" or owner in builtins_aliases:
+                return (f"builtins_{helper}",)
+        return ()
 
-    def active_setattr_reference(reference: str | None) -> bool:
-        if reference in setattr_helper_aliases:
+    def active_helper_reference(helper: str, reference: str | None) -> bool:
+        if reference in helper_aliases[helper]:
             return True
-        if reference == "setattr":
-            return not local_setattr_shadowed and not builtins_setattr_shadowed
-        if reference == "builtins.setattr":
-            return not builtins_setattr_shadowed
-        return bool(
-            reference is not None
-            and reference.endswith(".setattr")
-            and reference.removesuffix(".setattr") in builtins_aliases
-            and not builtins_setattr_shadowed
-        )
+        keys = helper_shadow_keys(helper, reference)
+        return bool(keys) and definite_helper_shadows.isdisjoint(keys)
 
-    def uncertain_setattr_reference(reference: str | None) -> bool:
-        if reference in setattr_helper_aliases:
+    def uncertain_helper_reference(helper: str, reference: str | None) -> bool:
+        if reference in helper_aliases[helper]:
             return False
-        if reference == "setattr":
-            return bool({"local_setattr", "builtins_setattr"}.intersection(uncertain_helper_shadows))
-        if reference == "builtins.setattr":
-            return "builtins_setattr" in uncertain_helper_shadows
-        return bool(
-            reference is not None
-            and reference.endswith(".setattr")
-            and reference.removesuffix(".setattr") in builtins_aliases
-            and "builtins_setattr" in uncertain_helper_shadows
-        )
-
-    def active_vars_reference(reference: str | None) -> bool:
-        if reference in vars_helper_aliases:
-            return True
-        if reference == "vars":
-            return not local_vars_shadowed and not builtins_vars_shadowed
-        if reference == "builtins.vars":
-            return not builtins_vars_shadowed
-        return bool(
-            reference is not None
-            and reference.endswith(".vars")
-            and reference.removesuffix(".vars") in builtins_aliases
-            and not builtins_vars_shadowed
-        )
-
-    def uncertain_vars_reference(reference: str | None) -> bool:
-        if reference in vars_helper_aliases:
-            return False
-        if reference == "vars":
-            return bool({"local_vars", "builtins_vars"}.intersection(uncertain_helper_shadows))
-        if reference == "builtins.vars":
-            return "builtins_vars" in uncertain_helper_shadows
-        return bool(
-            reference is not None
-            and reference.endswith(".vars")
-            and reference.removesuffix(".vars") in builtins_aliases
-            and "builtins_vars" in uncertain_helper_shadows
+        return any(
+            key in possible_helper_shadows and key not in definite_helper_shadows
+            for key in helper_shadow_keys(helper, reference)
         )
 
     def active_getattr_reference(reference: str | None) -> bool:
@@ -13372,40 +13085,12 @@ def _compact_snippet_typed_print_overwrite_replay(
             and reference.removesuffix(".getattr") in builtins_aliases
         )
 
-    def active_dict_reference(reference: str | None) -> bool:
-        if reference in dict_helper_aliases:
-            return True
-        if reference == "dict":
-            return not local_dict_shadowed and not builtins_dict_shadowed
-        if reference == "builtins.dict":
-            return not builtins_dict_shadowed
-        return bool(
-            reference is not None
-            and reference.endswith(".dict")
-            and reference.removesuffix(".dict") in builtins_aliases
-            and not builtins_dict_shadowed
-        )
-
-    def uncertain_dict_reference(reference: str | None) -> bool:
-        if reference in dict_helper_aliases:
-            return False
-        if reference == "dict":
-            return bool({"local_dict", "builtins_dict"}.intersection(uncertain_helper_shadows))
-        if reference == "builtins.dict":
-            return "builtins_dict" in uncertain_helper_shadows
-        return bool(
-            reference is not None
-            and reference.endswith(".dict")
-            and reference.removesuffix(".dict") in builtins_aliases
-            and "builtins_dict" in uncertain_helper_shadows
-        )
-
     def uncertain_dict_mutator_reference(reference: str | None) -> bool:
         if reference is None:
             return False
         for suffix in (".update", ".__ior__", ".__setitem__", ".setdefault", ".pop", ".__delitem__"):
             if reference.endswith(suffix):
-                return uncertain_dict_reference(reference.removesuffix(suffix))
+                return uncertain_helper_reference("dict", reference.removesuffix(suffix))
         return False
 
     def active_dict_update_reference(reference: str | None) -> bool:
@@ -13415,7 +13100,7 @@ def _compact_snippet_typed_print_overwrite_replay(
             return False
         for suffix in (".update", ".__ior__"):
             if reference.endswith(suffix):
-                return active_dict_reference(reference.removesuffix(suffix))
+                return active_helper_reference("dict", reference.removesuffix(suffix))
         return False
 
     def active_dict_setitem_reference(reference: str | None) -> bool:
@@ -13423,14 +13108,14 @@ def _compact_snippet_typed_print_overwrite_replay(
             return True
         if reference is None or not reference.endswith(".__setitem__"):
             return False
-        return active_dict_reference(reference.removesuffix(".__setitem__"))
+        return active_helper_reference("dict", reference.removesuffix(".__setitem__"))
 
     def active_dict_setdefault_reference(reference: str | None) -> bool:
         if reference in dict_setdefault_aliases:
             return True
         if reference is None or not reference.endswith(".setdefault"):
             return False
-        return active_dict_reference(reference.removesuffix(".setdefault"))
+        return active_helper_reference("dict", reference.removesuffix(".setdefault"))
 
     def active_dict_delete_reference(reference: str | None) -> bool:
         if reference in dict_delete_aliases:
@@ -13439,7 +13124,7 @@ def _compact_snippet_typed_print_overwrite_replay(
             return False
         for suffix in (".pop", ".__delitem__"):
             if reference.endswith(suffix):
-                return active_dict_reference(reference.removesuffix(suffix))
+                return active_helper_reference("dict", reference.removesuffix(suffix))
         return False
 
     def owner_name(
@@ -13462,7 +13147,7 @@ def _compact_snippet_typed_print_overwrite_replay(
             return current_typed_ids[node.value.id]
         if (
             isinstance(node, ast.Call)
-            and active_vars_reference(_simple_reference_name(node.func))
+            and active_helper_reference("vars", _simple_reference_name(node.func))
             and len(node.args) == 1
             and isinstance(node.args[0], ast.Name)
             and node.args[0].id in current_typed_ids
@@ -13498,7 +13183,7 @@ def _compact_snippet_typed_print_overwrite_replay(
         if not isinstance(node, ast.Call):
             return False
         return (
-            active_vars_reference(_simple_reference_name(node.func))
+            active_helper_reference("vars", _simple_reference_name(node.func))
             and len(node.args) == 1
             and isinstance(node.args[0], ast.Name)
             and node.args[0].id in module_aliases
@@ -13516,7 +13201,7 @@ def _compact_snippet_typed_print_overwrite_replay(
             return mapping_expression_is_uncertain(node.value)
         return bool(
             isinstance(node, ast.Call)
-            and uncertain_vars_reference(_simple_reference_name(node.func))
+            and uncertain_helper_reference("vars", _simple_reference_name(node.func))
             and len(node.args) == 1
         )
 
@@ -13862,22 +13547,10 @@ def _compact_snippet_typed_print_overwrite_replay(
                 dynamic_builtins_print_shadow_state = (
                     dynamic_builtins_print_shadow_state or print_is_shadowed if conditional else print_is_shadowed
                 )
-        elif member_name == "setattr":
+        elif member_name in helper_aliases:
             set_helper_shadowed(
-                "builtins_setattr",
-                not active_setattr_reference(value_reference),
-                conditional=conditional,
-            )
-        elif member_name == "vars":
-            set_helper_shadowed(
-                "builtins_vars",
-                not active_vars_reference(value_reference),
-                conditional=conditional,
-            )
-        elif member_name == "dict":
-            set_helper_shadowed(
-                "builtins_dict",
-                not active_dict_reference(value_reference),
+                f"builtins_{member_name}",
+                not active_helper_reference(member_name, value_reference),
                 conditional=conditional,
             )
 
@@ -13887,52 +13560,15 @@ def _compact_snippet_typed_print_overwrite_replay(
             definitely_deleted_builtins_members.clear()
             invalidate_builtins_mapping_helpers()
             return
-        deleted_builtins_members.add(member_name)
-        definitely_deleted_builtins_members.add(member_name)
         record_builtins_helper_assignment(member_name, ast.Constant(value=None))
         deleted_builtins_members.add(member_name)
         definitely_deleted_builtins_members.add(member_name)
 
     def record_builtins_setdefault(member_name: str | None, value: ast.AST) -> None:
-        nonlocal builtins_print_is_shadowed, dynamic_builtins_print_shadow_state
-        if member_name is None or member_name not in deleted_builtins_members:
-            return
-        if member_name in definitely_deleted_builtins_members:
-            record_builtins_helper_assignment(member_name, value)
-            return
-
-        deleted_builtins_members.discard(member_name)
-        definitely_deleted_builtins_members.discard(member_name)
-        value_reference = _simple_reference_name(value)
-        if member_name == "print":
-            current_shadowed = (
-                builtins_print_is_shadowed
-                if dynamic_builtins_print_shadow_state is None
-                else dynamic_builtins_print_shadow_state
-            )
-            joined_shadowed = current_shadowed or not is_safe_print_value(value)
-            if dynamic_builtins_print_shadow_state is None:
-                builtins_print_is_shadowed = joined_shadowed
-            else:
-                dynamic_builtins_print_shadow_state = joined_shadowed
-        elif member_name == "setattr":
-            set_helper_shadowed(
-                "builtins_setattr",
-                not active_setattr_reference(value_reference),
-                conditional=True,
-            )
-        elif member_name == "vars":
-            set_helper_shadowed(
-                "builtins_vars",
-                not active_vars_reference(value_reference),
-                conditional=True,
-            )
-        elif member_name == "dict":
-            set_helper_shadowed(
-                "builtins_dict",
-                not active_dict_reference(value_reference),
-                conditional=True,
-            )
+        if member_name is not None and member_name in deleted_builtins_members:
+            conditional = member_name not in definitely_deleted_builtins_members
+            deleted_builtins_members.discard(member_name)
+            record_builtins_helper_assignment(member_name, value, conditional=conditional)
 
     def record_builtins_update(call: ast.Call, *, conditional: bool = False) -> None:
         def record_item(key_node: ast.AST, value_node: ast.AST) -> None:
@@ -14025,10 +13661,12 @@ def _compact_snippet_typed_print_overwrite_replay(
 
     def bind_local_helper_alias(name: str, value: ast.AST) -> None:
         value_reference = _simple_reference_name(value)
+        for helper, aliases in helper_aliases.items():
+            if active_helper_reference(helper, value_reference):
+                aliases.add(name)
+            else:
+                aliases.discard(name)
         helper_bindings = (
-            (vars_helper_aliases, active_vars_reference),
-            (setattr_helper_aliases, active_setattr_reference),
-            (dict_helper_aliases, active_dict_reference),
             (dict_update_aliases, active_dict_update_reference),
             (dict_setitem_aliases, active_dict_setitem_reference),
             (dict_setdefault_aliases, active_dict_setdefault_reference),
@@ -14268,53 +13906,24 @@ def _compact_snippet_typed_print_overwrite_replay(
             if preserves_safe_member and member_key is not None:
                 safe_members.add(member_key)
 
-    def record_setattr_shadow(target: ast.AST, value: ast.AST) -> None:
+    def record_helper_shadow(target: ast.AST, value: ast.AST) -> None:
         if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
             for target_item, value_item in zip(target.elts, value.elts, strict=False):
-                record_setattr_shadow(target_item, value_item)
+                record_helper_shadow(target_item, value_item)
             return
-        value_reference = _simple_reference_name(value)
-        if isinstance(target, ast.Name) and target.id == "setattr":
-            set_helper_shadowed("local_setattr", not active_setattr_reference(value_reference))
+        reference = _simple_reference_name(value)
+        if isinstance(target, ast.Name) and target.id in helper_aliases:
+            helper, scope = target.id, "local"
         elif (
             isinstance(target, ast.Attribute)
-            and target.attr == "setattr"
+            and target.attr in helper_aliases
             and isinstance(target.value, ast.Name)
             and target.value.id in active_print_builtins_aliases
         ):
-            set_helper_shadowed("builtins_setattr", not active_setattr_reference(value_reference))
-
-    def record_vars_shadow(target: ast.AST, value: ast.AST) -> None:
-        if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
-            for target_item, value_item in zip(target.elts, value.elts, strict=False):
-                record_vars_shadow(target_item, value_item)
+            helper, scope = target.attr, "builtins"
+        else:
             return
-        value_reference = _simple_reference_name(value)
-        if isinstance(target, ast.Name) and target.id == "vars":
-            set_helper_shadowed("local_vars", not active_vars_reference(value_reference))
-        elif (
-            isinstance(target, ast.Attribute)
-            and target.attr == "vars"
-            and isinstance(target.value, ast.Name)
-            and target.value.id in active_print_builtins_aliases
-        ):
-            set_helper_shadowed("builtins_vars", not active_vars_reference(value_reference))
-
-    def record_dict_shadow(target: ast.AST, value: ast.AST) -> None:
-        if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
-            for target_item, value_item in zip(target.elts, value.elts, strict=False):
-                record_dict_shadow(target_item, value_item)
-            return
-        value_reference = _simple_reference_name(value)
-        if isinstance(target, ast.Name) and target.id == "dict":
-            set_helper_shadowed("local_dict", not active_dict_reference(value_reference))
-        elif (
-            isinstance(target, ast.Attribute)
-            and target.attr == "dict"
-            and isinstance(target.value, ast.Name)
-            and target.value.id in active_print_builtins_aliases
-        ):
-            set_helper_shadowed("builtins_dict", not active_dict_reference(value_reference))
+        set_helper_shadowed(f"{scope}_{helper}", not active_helper_reference(helper, reference))
 
     def invalidate_rebound_target(target: ast.AST) -> None:
         nonlocal builtins_print_is_shadowed
@@ -14336,12 +13945,8 @@ def _compact_snippet_typed_print_overwrite_replay(
             clear_module_helper_target(target)
             reload_aliases.discard(target.id)
             clear_local_helper_alias(target.id)
-            if target.id == "vars":
-                set_helper_shadowed("local_vars", True)
-            elif target.id == "setattr":
-                set_helper_shadowed("local_setattr", True)
-            elif target.id == "dict":
-                set_helper_shadowed("local_dict", True)
+            if target.id in helper_aliases:
+                set_helper_shadowed(f"local_{target.id}", True)
         elif isinstance(target, ast.Attribute):
             if isinstance(target.value, ast.Name):
                 owner = typed_aliases.get(target.value.id)
@@ -14350,12 +13955,8 @@ def _compact_snippet_typed_print_overwrite_replay(
                 if target.value.id in active_print_builtins_aliases:
                     if target.attr == "print":
                         builtins_print_is_shadowed = True
-                    elif target.attr == "vars":
-                        set_helper_shadowed("builtins_vars", True)
-                    elif target.attr == "setattr":
-                        set_helper_shadowed("builtins_setattr", True)
-                    elif target.attr == "dict":
-                        set_helper_shadowed("builtins_dict", True)
+                    elif target.attr in helper_aliases:
+                        set_helper_shadowed(f"builtins_{target.attr}", True)
         elif isinstance(target, ast.Subscript):
             owner = owner_name(target.value)
             member_name = _static_getattr_member_name(target.slice)
@@ -14570,11 +14171,15 @@ def _compact_snippet_typed_print_overwrite_replay(
                     and len(node.args) >= 2
                 ):
                     record_builtins_setdefault(_static_getattr_member_name(node.args[0]), node.args[1])
-                elif active_setattr_reference(reference) and len(node.args) >= 3 and is_builtins_object(node.args[0]):
+                elif (
+                    active_helper_reference("setattr", reference)
+                    and len(node.args) >= 3
+                    and is_builtins_object(node.args[0])
+                ):
                     record_builtins_helper_assignment(
                         _static_getattr_member_name(node.args[1]),
                         node.args[2],
-                        conditional=uncertain_setattr_reference(reference),
+                        conditional=uncertain_helper_reference("setattr", reference),
                     )
                 elif (
                     reference in {"delattr", "builtins.delattr", "__builtins__.delattr"}
@@ -14648,128 +14253,65 @@ def _compact_snippet_typed_print_overwrite_replay(
 
         BindingVisitor().visit(statement)
 
-    def lexical_scope_snapshot() -> tuple[Any, ...]:
-        return (
-            dict(typed_aliases),
-            set(builtins_aliases),
-            set(active_print_builtins_aliases),
-            set(vars_helper_aliases),
-            set(setattr_helper_aliases),
-            set(dict_helper_aliases),
-            set(dict_update_aliases),
-            set(dict_setitem_aliases),
-            set(dict_setdefault_aliases),
-            set(builtins_mapping_aliases),
-            set(builtins_mapping_update_aliases),
-            set(builtins_mapping_setitem_aliases),
-            dict(mapping_aliases),
-            dict(typed_member_callable_aliases),
-            set(importlib_aliases),
-            set(reload_aliases),
-            set(sys_aliases),
-            set(sys_modules_aliases),
-            set(sys_modules_pop_aliases),
-            set(sys_modules_clear_aliases),
-            set(safe_print_aliases),
-            local_setattr_shadowed,
-            local_vars_shadowed,
-            local_dict_shadowed,
-            builtins_setattr_shadowed,
-            builtins_vars_shadowed,
-            builtins_dict_shadowed,
-            set(deleted_builtins_members),
-            set(dict_delete_aliases),
-            set(builtins_mapping_delete_aliases),
-            set(definitely_deleted_builtins_members),
-            set(eager_builtins_aliases),
-            set(uncertain_helper_shadows),
+    # A possible alias survives either branch. A definite one must survive both.
+    possible_sets = (
+        builtins_aliases,
+        *helper_aliases.values(),
+        dict_update_aliases,
+        dict_setitem_aliases,
+        dict_setdefault_aliases,
+        dict_delete_aliases,
+        builtins_mapping_aliases,
+        builtins_mapping_update_aliases,
+        builtins_mapping_setitem_aliases,
+        builtins_mapping_delete_aliases,
+        *module_aliases,
+        reload_aliases,
+        deleted_builtins_members,
+        possible_helper_shadows,
+    )
+    definite_sets = (
+        active_print_builtins_aliases,
+        safe_print_aliases,
+        definitely_deleted_builtins_members,
+        eager_builtins_aliases,
+        definite_helper_shadows,
+    )
+
+    def lexical_scope_snapshot() -> _ReplayScope:
+        return _ReplayScope(
+            typed_aliases.copy(),
+            mapping_aliases.copy(),
+            typed_member_callable_aliases.copy(),
+            [names.copy() for names in possible_sets],
+            [names.copy() for names in definite_sets],
         )
 
-    def restore_lexical_scope(snapshot: tuple[Any, ...]) -> None:
-        nonlocal local_setattr_shadowed, local_vars_shadowed, local_dict_shadowed
-        nonlocal builtins_setattr_shadowed, builtins_vars_shadowed, builtins_dict_shadowed
-        sets = (
-            builtins_aliases,
-            active_print_builtins_aliases,
-            vars_helper_aliases,
-            setattr_helper_aliases,
-            dict_helper_aliases,
-            dict_update_aliases,
-            dict_setitem_aliases,
-            dict_setdefault_aliases,
-            builtins_mapping_aliases,
-            builtins_mapping_update_aliases,
-            builtins_mapping_setitem_aliases,
-            importlib_aliases,
-            reload_aliases,
-            sys_aliases,
-            sys_modules_aliases,
-            sys_modules_pop_aliases,
-            sys_modules_clear_aliases,
-            safe_print_aliases,
-        )
-        for mapping, saved in (
-            (typed_aliases, snapshot[0]),
-            (mapping_aliases, snapshot[12]),
-            (typed_member_callable_aliases, snapshot[13]),
+    def restore_lexical_scope(snapshot: _ReplayScope) -> None:
+        typed_aliases.clear()
+        typed_aliases.update(snapshot.typed)
+        mapping_aliases.clear()
+        mapping_aliases.update(snapshot.mappings)
+        typed_member_callable_aliases.clear()
+        typed_member_callable_aliases.update(snapshot.members)
+        for current, saved in zip(
+            (*possible_sets, *definite_sets), (*snapshot.possible, *snapshot.definite), strict=True
         ):
-            mapping.clear()
-            mapping.update(saved)
-        for current, saved in zip(sets, (*snapshot[1:12], *snapshot[14:21]), strict=True):
             current.clear()
             current.update(saved)
-        local_setattr_shadowed, local_vars_shadowed, local_dict_shadowed = snapshot[21:24]
-        builtins_setattr_shadowed, builtins_vars_shadowed, builtins_dict_shadowed = snapshot[24:27]
-        deleted_builtins_members.clear()
-        deleted_builtins_members.update(snapshot[27])
-        dict_delete_aliases.clear()
-        dict_delete_aliases.update(snapshot[28])
-        builtins_mapping_delete_aliases.clear()
-        builtins_mapping_delete_aliases.update(snapshot[29])
-        definitely_deleted_builtins_members.clear()
-        definitely_deleted_builtins_members.update(snapshot[30])
-        eager_builtins_aliases.clear()
-        eager_builtins_aliases.update(snapshot[31])
-        uncertain_helper_shadows.clear()
-        uncertain_helper_shadows.update(snapshot[32])
 
-    def merge_lexical_branch_scopes(body: tuple[Any, ...], otherwise: tuple[Any, ...]) -> tuple[Any, ...]:
-        merged_typed_aliases = {name: value for name, value in body[0].items() if otherwise[0].get(name) == value}
-
-        merged_mapping_aliases = {name: value for name, value in body[12].items() if otherwise[12].get(name) == value}
-        merged_member_aliases: dict[str, _TypedMemberCallableValue] = {}
-        for name in body[13].keys() | otherwise[13].keys():
-            values = [scope[name] for scope in (body[13], otherwise[13]) if name in scope]
-            merged_member_aliases[name] = merge_typed_member_callable_values(*values)
-
-        union_set_indexes = {1, *range(3, 12), *range(14, 20), 27, 28, 29}
-        intersection_set_indexes = {2, 20, 30, 31}
-        merged: list[Any] = [None] * 33
-        merged[0] = merged_typed_aliases
-        merged[12] = merged_mapping_aliases
-        merged[13] = merged_member_aliases
-        for index in union_set_indexes:
-            merged[index] = set(body[index]).union(otherwise[index])
-        for index in intersection_set_indexes:
-            merged[index] = set(body[index]).intersection(otherwise[index])
-        helper_names = (
-            "local_setattr",
-            "local_vars",
-            "local_dict",
-            "builtins_setattr",
-            "builtins_vars",
-            "builtins_dict",
+    def merge_lexical_branch_scopes(body: _ReplayScope, otherwise: _ReplayScope) -> _ReplayScope:
+        members: dict[str, _TypedMemberCallableValue] = {}
+        for name in body.members.keys() | otherwise.members.keys():
+            values = [scope.members[name] for scope in (body, otherwise) if name in scope.members]
+            members[name] = merge_typed_member_callable_values(*values)
+        return _ReplayScope(
+            {name: value for name, value in body.typed.items() if otherwise.typed.get(name) == value},
+            {name: value for name, value in body.mappings.items() if otherwise.mappings.get(name) == value},
+            members,
+            [left | right for left, right in zip(body.possible, otherwise.possible, strict=True)],
+            [left & right for left, right in zip(body.definite, otherwise.definite, strict=True)],
         )
-        merged_uncertain_helpers: set[str] = set()
-        for index, helper_name in zip(range(21, 27), helper_names, strict=True):
-            merged[index] = bool(body[index] and otherwise[index])
-            helper_is_possible = bool(
-                body[index] or otherwise[index] or helper_name in body[32] or helper_name in otherwise[32]
-            )
-            if helper_is_possible and not merged[index]:
-                merged_uncertain_helpers.add(helper_name)
-        merged[32] = merged_uncertain_helpers
-        return tuple(merged)
 
     executed_statement_ids = {id(statement) for statement in executed_statements}
     shadowed_print_statement_ids = _compact_snippet_shadowed_print_statement_ids(executed_statements)
@@ -14780,7 +14322,7 @@ def _compact_snippet_typed_print_overwrite_replay(
         (index for index, statement in enumerate(executed_statements) if id(statement) in shadowed_print_statement_ids),
         len(executed_statements),
     )
-    class_scope_stack: list[tuple[ast.ClassDef, tuple[Any, ...]]] = []
+    class_scope_stack: list[tuple[ast.ClassDef, _ReplayScope]] = []
     for statement_index, statement in enumerate(executed_statements):
         statement_scope = class_scope_path(statement)
         common_scope_length = 0
@@ -14799,11 +14341,7 @@ def _compact_snippet_typed_print_overwrite_replay(
         typed_member_callable_aliases_before = dict(typed_member_callable_aliases)
         mapping_aliases_before = dict(mapping_aliases)
         reload_aliases_before = frozenset(reload_aliases)
-        importlib_aliases_before = frozenset(importlib_aliases)
-        sys_aliases_before = frozenset(sys_aliases)
-        sys_modules_aliases_before = frozenset(sys_modules_aliases)
-        sys_modules_pop_aliases_before = frozenset(sys_modules_pop_aliases)
-        sys_modules_clear_aliases_before = frozenset(sys_modules_clear_aliases)
+        module_aliases_before = module_aliases.snapshot()
         uncertain_if = isinstance(statement, ast.If) and not isinstance(statement.test, ast.Constant)
         uncertain_try = statement.__class__.__name__ == "TryStar" or (
             isinstance(statement, ast.Try)
@@ -14878,9 +14416,7 @@ def _compact_snippet_typed_print_overwrite_replay(
                     typed_member_callable_aliases_before,
                     typed_aliases_before,
                 )
-                record_setattr_shadow(target, statement.value)
-                record_vars_shadow(target, statement.value)
-                record_dict_shadow(target, statement.value)
+                record_helper_shadow(target, statement.value)
                 record_assignment_target(
                     target,
                     statement.value,
@@ -14892,20 +14428,12 @@ def _compact_snippet_typed_print_overwrite_replay(
                     value_builtins_mapping_aliases,
                 )
                 bind_safe_print_alias(target, statement.value)
-                invalidate_sys_modules_assignment(target, sys_aliases_before, sys_modules_aliases_before)
+                invalidate_sys_modules_assignment(target, module_aliases_before.sys, module_aliases_before.modules)
                 if isinstance(target, ast.Name):
                     bind_local_helper_alias(target.id, statement.value)
                     bind_builtins_mapping_alias(target.id, statement.value)
-                bind_module_helper_target(
-                    target,
-                    statement.value,
-                    sys_aliases_before,
-                    sys_modules_aliases_before,
-                    sys_modules_pop_aliases_before,
-                    sys_modules_clear_aliases_before,
-                    importlib_aliases_before,
-                )
-                bind_reload_target(target, statement.value, reload_aliases_before, importlib_aliases_before)
+                module_aliases.bind(target, statement.value, module_aliases_before)
+                bind_reload_target(target, statement.value, reload_aliases_before, module_aliases_before.importlib)
                 bind_mapping_alias(target, statement.value, mapping_aliases_before)
         elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
             bind_typed_alias(statement.target, statement.value, typed_aliases_before)
@@ -14915,9 +14443,7 @@ def _compact_snippet_typed_print_overwrite_replay(
                 typed_member_callable_aliases_before,
                 typed_aliases_before,
             )
-            record_setattr_shadow(statement.target, statement.value)
-            record_vars_shadow(statement.target, statement.value)
-            record_dict_shadow(statement.target, statement.value)
+            record_helper_shadow(statement.target, statement.value)
             record_assignment_target(
                 statement.target,
                 statement.value,
@@ -14927,26 +14453,18 @@ def _compact_snippet_typed_print_overwrite_replay(
             bind_safe_print_alias(statement.target, statement.value)
             invalidate_sys_modules_assignment(
                 statement.target,
-                sys_aliases_before,
-                sys_modules_aliases_before,
+                module_aliases_before.sys,
+                module_aliases_before.modules,
             )
             if isinstance(statement.target, ast.Name):
                 bind_local_helper_alias(statement.target.id, statement.value)
                 bind_builtins_mapping_alias(statement.target.id, statement.value)
-            bind_module_helper_target(
-                statement.target,
-                statement.value,
-                sys_aliases_before,
-                sys_modules_aliases_before,
-                sys_modules_pop_aliases_before,
-                sys_modules_clear_aliases_before,
-                importlib_aliases_before,
-            )
+            module_aliases.bind(statement.target, statement.value, module_aliases_before)
             bind_reload_target(
                 statement.target,
                 statement.value,
                 reload_aliases_before,
-                importlib_aliases_before,
+                module_aliases_before.importlib,
             )
             bind_mapping_alias(statement.target, statement.value)
         elif isinstance(statement, ast.Delete):
@@ -14988,7 +14506,7 @@ def _compact_snippet_typed_print_overwrite_replay(
                 ):
                     cached_typed_identities.pop(module_name, None)
         elif isinstance(statement, ast.AugAssign) and isinstance(statement.op, ast.BitOr):
-            if _is_sys_modules_mapping(statement.target, sys_aliases_before, sys_modules_aliases_before):
+            if _is_sys_modules_mapping(statement.target, module_aliases_before.sys, module_aliases_before.modules):
                 _replay_static_update_items(
                     statement.value,
                     lambda key, _value: invalidate_cached_module_name(_static_getattr_member_name(key)),
@@ -15071,11 +14589,7 @@ def _compact_snippet_typed_print_overwrite_replay(
                 ) = _module_helper_aliases_before_call(
                     value,
                     node,
-                    sys_aliases_before,
-                    sys_modules_aliases_before,
-                    sys_modules_pop_aliases_before,
-                    sys_modules_clear_aliases_before,
-                    importlib_aliases_before,
+                    module_aliases_before,
                     eager_generator_consumers=eager_generator_consumers,
                 )
                 active_reload_aliases = _reload_aliases_before_call(
@@ -15202,11 +14716,15 @@ def _compact_snippet_typed_print_overwrite_replay(
                 ):
                     record_builtins_setdefault(_static_getattr_member_name(node.args[0]), node.args[1])
                     continue
-                if active_setattr_reference(reference) and len(node.args) >= 3 and is_builtins_object(node.args[0]):
+                if (
+                    active_helper_reference("setattr", reference)
+                    and len(node.args) >= 3
+                    and is_builtins_object(node.args[0])
+                ):
                     record_builtins_helper_assignment(
                         _static_getattr_member_name(node.args[1]),
                         node.args[2],
-                        conditional=uncertain_setattr_reference(reference),
+                        conditional=uncertain_helper_reference("setattr", reference),
                     )
                     continue
                 if (
@@ -15218,7 +14736,7 @@ def _compact_snippet_typed_print_overwrite_replay(
                     record_builtins_helper_delete(_static_getattr_member_name(node.args[1]))
                     continue
                 if (
-                    active_setattr_reference(reference)
+                    active_helper_reference("setattr", reference)
                     and len(node.args) >= 3
                     and isinstance(node.args[0], ast.Name)
                     and node.args[0].id in active_typed_aliases
@@ -15228,7 +14746,8 @@ def _compact_snippet_typed_print_overwrite_replay(
                         _static_getattr_member_name(node.args[1]),
                         node.args[2],
                         conditional=(
-                            is_conditionally_evaluated_typed_call(node) or uncertain_setattr_reference(reference)
+                            is_conditionally_evaluated_typed_call(node)
+                            or uncertain_helper_reference("setattr", reference)
                         ),
                     )
                     continue
@@ -15477,26 +14996,16 @@ def _compact_snippet_typed_print_overwrite_replay(
                 active_print_builtins_aliases.discard(target_name)
                 if aliases_active_builtins:
                     active_print_builtins_aliases.add(target_name)
-                record_setattr_shadow(named_expression.target, named_expression.value)
-                record_vars_shadow(named_expression.target, named_expression.value)
-                record_dict_shadow(named_expression.target, named_expression.value)
+                record_helper_shadow(named_expression.target, named_expression.value)
                 bind_local_helper_alias(target_name, named_expression.value)
                 bind_builtins_mapping_alias(target_name, named_expression.value)
                 bind_mapping_alias(named_expression.target, named_expression.value, expression_mapping_aliases)
-                bind_module_helper_target(
-                    named_expression.target,
-                    named_expression.value,
-                    sys_aliases_before,
-                    sys_modules_aliases_before,
-                    sys_modules_pop_aliases_before,
-                    sys_modules_clear_aliases_before,
-                    importlib_aliases_before,
-                )
+                module_aliases.bind(named_expression.target, named_expression.value, module_aliases_before)
                 bind_reload_target(
                     named_expression.target,
                     named_expression.value,
                     reload_aliases_before,
-                    importlib_aliases_before,
+                    module_aliases_before.importlib,
                 )
         _update_compact_builtins_aliases(statement, active_print_builtins_aliases)
         _update_compact_builtins_aliases(statement, eager_builtins_aliases)
