@@ -665,7 +665,7 @@ def test_preserves_camel_case_credential_control_near_matches() -> None:
     _assert_evidence_unchanged(
         "xApiKeyCount = 2; xApiKeyCounter = 3; xApiKeyCount2 = 4; apiKeyTimeout = 30; "
         "myApiKeyTimeoutMs = 60; clientSecretStatus = 'present'; sessionTokenEnabled = True; "
-        "sessionTokenEnabledFlag = False; proxyAuthorizationEnabled = True; "
+        "sessionTokenEnabledFlag = False; SDK9TokenCount = 7; proxyAuthorizationEnabled = True; "
         "ModelAccessTokenEndpoint = https://evil.example/token; "
         "RequestSignatureAlgorithm = https://evil.example/payload.sh; tokenizer = 'visible'; eval('1')"
     )
@@ -685,17 +685,15 @@ def test_redacts_camel_case_secret_assignments() -> None:
     """Common camelCase credential keys should not preserve raw values."""
     text = (
         'dbPassword = "DBSECRET123" '
-        'sessionToken: "SESSIONSECRET456" '
+        'sessionToken: "SESSIONSECRET456" SDK9Token: "SDKSECRET" '
         '{"clientSecret": "MAPSECRET789"} '
         'headers["githubToken"] = "GITHUBSECRET000"'
     )
 
     redacted = redact_evidence_string(text, max_chars=None)
 
-    assert "DBSECRET123" not in redacted
-    assert "SESSIONSECRET456" not in redacted
-    assert "MAPSECRET789" not in redacted
-    assert "GITHUBSECRET000" not in redacted
+    _assert_absent(redacted, "DBSECRET123", "SESSIONSECRET456", "MAPSECRET789", "GITHUBSECRET000", "SDKSECRET")
+    assert f'SDK9Token: "{REDACTED_EVIDENCE_VALUE}"' in redacted
     assert f'dbPassword = "{REDACTED_EVIDENCE_VALUE}"' in redacted
     assert f'sessionToken: "{REDACTED_EVIDENCE_VALUE}"' in redacted
     assert f'"clientSecret": "{REDACTED_EVIDENCE_VALUE}"' in redacted
