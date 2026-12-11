@@ -7,11 +7,10 @@ from pathlib import Path
 import pytest
 
 from modelaudit import core
-from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, CheckStatus, IssueSeverity
 from modelaudit.scanners.torch7_scanner import Torch7Scanner
-from tests.cache_lifecycle import IsolatedCacheManager
 from tests.helpers.assertions import _assert_absent
+from tests.helpers.cache import assert_inconclusive_not_cached
 from tests.helpers.file_creators import write_binary_fixture
 
 
@@ -397,8 +396,7 @@ def test_scan_read_failure_is_inconclusive_not_security_finding(
     def raise_os_error(*_args: object, **_kwargs: object) -> None:
         raise OSError("simulated Torch7 read failure")
 
-    monkeypatch.setattr(Torch7Scanner, "can_handle", classmethod(lambda _cls, _path: True))
-    monkeypatch.setattr("modelaudit.scanners.torch7_scanner.open", raise_os_error, raising=False)
+    monkeypatch.setattr("modelaudit.scanners._string_extraction.open", raise_os_error, raising=False)
 
     direct = Torch7Scanner().scan(str(path))
     read_checks = [check for check in direct.checks if check.name == "Torch7 File Read"]
@@ -409,29 +407,7 @@ def test_scan_read_failure_is_inconclusive_not_security_finding(
     assert direct.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "torch7_read_failed" in direct.metadata["scan_outcome_reasons"]
 
-    cache_dir = tmp_path / "cache"
-    with IsolatedCacheManager(reset_cache_manager):
-        first = core.scan_model_directory_or_file(
-            str(path),
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-        second = core.scan_model_directory_or_file(
-            str(path),
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-
-        for aggregate in (first, second):
-            metadata = aggregate.file_metadata[str(path)]
-            assert "torch7_read_failed" in metadata["scan_outcome_reasons"]
-            assert not [
-                issue for issue in aggregate.issues if issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
-            ]
-            assert core.determine_exit_code(aggregate) == 2
-        assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
+    assert_inconclusive_not_cached(path, "torch7_read_failed", tmp_path / "cache")
 
 
 def test_scan_string_extraction_limit_marks_late_torch7_payload_inconclusive(tmp_path: Path) -> None:
@@ -452,27 +428,9 @@ def test_scan_string_extraction_limit_marks_late_torch7_payload_inconclusive(tmp
     assert "stopped at the configured extraction limit" in budget_checks[0].message
     assert budget_checks[0].details["analysis_incomplete"] is True
 
-    cache_dir = tmp_path / "cache"
-    with IsolatedCacheManager(reset_cache_manager):
-        first = core.scan_model_directory_or_file(
-            str(path),
-            torch7_max_extracted_strings=2,
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-        second = core.scan_model_directory_or_file(
-            str(path),
-            torch7_max_extracted_strings=2,
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-
-        for aggregate in (first, second):
-            assert aggregate.file_metadata[str(path)]["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-            assert core.determine_exit_code(aggregate) == 2
-        assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
+    assert_inconclusive_not_cached(
+        path, "torch7_string_extraction_limit_exceeded", tmp_path / "cache", torch7_max_extracted_strings=2
+    )
 
 
 def test_scan_string_extraction_exact_limit_preserves_clean_torch7_result(tmp_path: Path) -> None:

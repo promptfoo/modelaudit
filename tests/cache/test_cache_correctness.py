@@ -2393,28 +2393,20 @@ def test_darwin_path_monitor_does_not_double_close_when_stack_transfer_fails(
     assert sorted(closed_descriptors) == opened_descriptors
 
 
-def test_cache_path_component_rejects_windows_reparse_point(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    file_path = _make_cacheable_file(tmp_path)
-    cache = ScanResultsCache(str(tmp_path / "cache"))
+def test_cache_path_component_rejects_windows_reparse_point(tmp_path: Path) -> None:
+    file_path = tmp_path / "model.bin"
+    file_path.touch()
     original_lstat = os.lstat
 
     def lstat_with_reparse_point(path: os.PathLike[str] | str, *args: Any, **kwargs: Any) -> Any:
         result = original_lstat(path, *args, **kwargs)
-        if Path(path) != file_path.parent:
-            return result
+        if Path(path) == tmp_path:
+            return SimpleNamespace(st_mode=result.st_mode, st_file_attributes=0x400)
+        return result
 
-        class ReparseStat:
-            st_mode = result.st_mode
-            st_file_attributes = 0x400
-
-        return ReparseStat()
-
-    monkeypatch.setattr(os, "lstat", lstat_with_reparse_point)
-
-    assert cache._path_has_symlink_component(str(file_path)) is True
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "lstat", lstat_with_reparse_point)
+        assert ScanResultsCache._path_has_symlink_component(str(file_path)) is True
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows sharing semantics")
@@ -4705,56 +4697,55 @@ def test_scan_cache_private_metadata_cannot_override_cache_bookkeeping(tmp_path:
     assert "unrecognized" not in cache_entry["cache_metadata"]
 
 
-def _assert_dict_result_cacheability(
-    tmp_path: Path,
-    result_for_scan: Callable[[int], dict[str, Any]],
-    *,
-    cacheable: bool,
-    count_key: str = "scan_count",
-) -> None:
-    """Exercise dictionary-result caching without changing the supplied payload."""
+def _assert_dict_result_cacheability(tmp_path: Path, payload: dict[str, Any], *, cacheable: bool) -> None:
     file_path = _make_cacheable_file(tmp_path)
-    cache_dir = tmp_path / "cache"
-    config = {"cache_enabled": True, "cache_dir": str(cache_dir)}
-    calls = {"count": 0}
+    cache_dir = str(tmp_path / "cache")
+    config = {"cache_enabled": True, "cache_dir": cache_dir}
+    calls = 0
 
     @cached_scan()
     def scan(path: str, config: dict[str, Any] | None = None) -> dict[str, Any]:
-        calls["count"] += 1
-        return result_for_scan(calls["count"])
+        nonlocal calls
+        calls += 1
+        return {"checks": [], "issues": [], **payload, "scan_count": calls}
 
     first = scan(str(file_path), config)
     second = scan(str(file_path), config)
 
-    expected_calls = 1 if cacheable else 2
-    assert first[count_key] == 1
-    assert second[count_key] == expected_calls
-    assert calls["count"] == expected_calls
-    assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == int(cacheable)
+    assert first["scan_count"] == 1
+    assert second["scan_count"] == calls == (1 if cacheable else 2)
+    assert get_cache_manager(cache_dir, enabled=True).get_stats()["total_entries"] == int(cacheable)
     if cacheable:
         assert second == first
 
 
-def test_cached_scan_skips_persisting_operational_failures(tmp_path: Path) -> None:
-    def result_for_scan(scan_count: int) -> dict[str, Any]:
-        return {
-            "checks": [],
-            "issues": [{"message": "Scan timeout after 1 seconds", "severity": "warning"}],
-            "timeout_count": scan_count,
-        }
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Scan timeout after 1 seconds",
+        "No such file or directory while opening sidecar",
+        "Scanning error: failed to read shard 0",
+        "Associated .bin weights file not found",
+    ],
+    ids=["timeout", "missing-sidecar", "read-error", "missing-weights"],
+)
+def test_cached_scan_skips_operational_issues(tmp_path: Path, message: str) -> None:
+    _assert_dict_result_cacheability(
+        tmp_path, {"issues": [{"message": message, "severity": "warning"}]}, cacheable=False
+    )
 
-    _assert_dict_result_cacheability(tmp_path, result_for_scan, cacheable=False, count_key="timeout_count")
 
-
-def test_cached_scan_skips_persisting_operational_failures_from_checks(tmp_path: Path) -> None:
-    def result_for_scan(scan_count: int) -> dict[str, Any]:
-        return {
-            "checks": [{"message": "Scan timeout after 1 seconds", "status": "failed"}],
-            "issues": [],
-            "timeout_count": scan_count,
-        }
-
-    _assert_dict_result_cacheability(tmp_path, result_for_scan, cacheable=False, count_key="timeout_count")
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Scan timeout after 1 seconds",
+        "paddlepaddle package not installed. Install with 'pip install paddlepaddle'",
+        "Memory-mapped scan error: invalid mapping",
+    ],
+    ids=["timeout", "missing-package", "mapping-error"],
+)
+def test_cached_scan_skips_operational_checks(tmp_path: Path, message: str) -> None:
+    _assert_dict_result_cacheability(tmp_path, {"checks": [{"message": message, "status": "failed"}]}, cacheable=False)
 
 
 @pytest.mark.parametrize(
@@ -4767,19 +4758,8 @@ def test_cached_scan_skips_persisting_operational_failures_from_checks(tmp_path:
         {"operational_error": True},
     ],
 )
-def test_cached_scan_skips_persisting_incomplete_metadata(
-    tmp_path: Path,
-    metadata: dict[str, Any],
-) -> None:
-    def result_for_scan(scan_count: int) -> dict[str, Any]:
-        return {
-            "checks": [],
-            "issues": [],
-            "metadata": metadata,
-            "scan_count": scan_count,
-        }
-
-    _assert_dict_result_cacheability(tmp_path, result_for_scan, cacheable=False)
+def test_cached_scan_skips_persisting_incomplete_metadata(tmp_path: Path, metadata: dict[str, Any]) -> None:
+    _assert_dict_result_cacheability(tmp_path, {"metadata": metadata}, cacheable=False)
 
 
 @pytest.mark.parametrize("collection_name", ["issues", "checks"])
@@ -4801,160 +4781,63 @@ def test_cached_scan_skips_persisting_incomplete_metadata(
     ],
 )
 def test_cached_scan_skips_persisting_incomplete_record_details(
-    tmp_path: Path,
-    collection_name: str,
-    details: dict[str, Any],
+    tmp_path: Path, collection_name: str, details: dict[str, Any]
 ) -> None:
-    """Issue/check-only incomplete coverage must be rescanned instead of replayed."""
-
-    def result_for_scan(scan_count: int) -> dict[str, Any]:
-        record = {
-            "message": "Incomplete coverage retained only in record details",
-            "status": "failed",
-            "details": details,
-        }
-        result: dict[str, Any] = {
-            "checks": [],
-            "issues": [],
-            "success": True,
-            "scan_count": scan_count,
-        }
-        result[collection_name] = [record]
-        return result
-
-    _assert_dict_result_cacheability(tmp_path, result_for_scan, cacheable=False)
+    record = {"message": "Incomplete coverage retained only in record details", "status": "failed", "details": details}
+    _assert_dict_result_cacheability(tmp_path, {"success": True, collection_name: [record]}, cacheable=False)
 
 
 @pytest.mark.parametrize("collection_name", ["issues", "checks"])
 def test_cached_scan_skips_persisting_skipped_bare_analysis_incomplete_record_details(
-    tmp_path: Path,
-    collection_name: str,
+    tmp_path: Path, collection_name: str
 ) -> None:
-    """Skipped bare incomplete coverage records must be rescanned unless they are runtime skips."""
-
-    def result_for_scan(scan_count: int) -> dict[str, Any]:
-        record = {
-            "message": "Scanner skipped before completing coverage",
-            "status": "skipped",
-            "details": {"analysis_incomplete": True},
-        }
-        result: dict[str, Any] = {
-            "checks": [],
-            "issues": [],
-            "success": True,
-            "scan_count": scan_count,
-        }
-        result[collection_name] = [record]
-        return result
-
-    _assert_dict_result_cacheability(tmp_path, result_for_scan, cacheable=False)
+    record = {
+        "message": "Scanner skipped before completing coverage",
+        "status": "skipped",
+        "details": {"analysis_incomplete": True},
+    }
+    _assert_dict_result_cacheability(tmp_path, {"success": True, collection_name: [record]}, cacheable=False)
 
 
-def test_cached_scan_persists_clean_runtime_version_skipped_check(tmp_path: Path) -> None:
-    """Clean runtime-version applicability skipped checks are stable enough to cache."""
-
-    def result_for_scan(scan_count: int) -> dict[str, Any]:
-        return {
-            "checks": [
-                {
-                    "message": "PyTorch runtime version not available; CVE applicability unknown",
-                    "status": "skipped",
-                    "details": {
-                        "analysis_incomplete": True,
-                        "runtime_version_known": False,
-                        "runtime_cve_applicability": "unknown",
-                        "runtime_cve_version_gate": "local_environment_only",
-                    },
-                }
-            ],
-            "issues": [],
-            "metadata": {},
-            "scan_count": scan_count,
-            "success": True,
-        }
-
-    _assert_dict_result_cacheability(tmp_path, result_for_scan, cacheable=True)
-
-
-def test_cached_scan_skips_issue_with_runtime_version_skip_details(tmp_path: Path) -> None:
-    """Runtime-version skip metadata only exempts skipped checks, not issue records."""
-
-    def result_for_scan(scan_count: int) -> dict[str, Any]:
-        return {
-            "checks": [],
-            "issues": [
-                {
-                    "message": "PyTorch runtime version not available; CVE applicability unknown",
-                    "status": "skipped",
-                    "details": {
-                        "analysis_incomplete": True,
-                        "runtime_version_known": False,
-                        "runtime_cve_applicability": "unknown",
-                        "runtime_cve_version_gate": "local_environment_only",
-                    },
-                }
-            ],
-            "metadata": {},
-            "scan_count": scan_count,
-            "success": True,
-        }
-
-    _assert_dict_result_cacheability(tmp_path, result_for_scan, cacheable=False)
+@pytest.mark.parametrize(("collection", "cacheable"), [("checks", True), ("issues", False)])
+def test_cached_scan_persists_runtime_version_skip_only_for_checks(
+    tmp_path: Path, collection: str, cacheable: bool
+) -> None:
+    record = {
+        "message": "PyTorch runtime version not available; CVE applicability unknown",
+        "status": "skipped",
+        "details": {
+            "analysis_incomplete": True,
+            "runtime_version_known": False,
+            "runtime_cve_applicability": "unknown",
+            "runtime_cve_version_gate": "local_environment_only",
+        },
+    }
+    _assert_dict_result_cacheability(
+        tmp_path, {"success": True, "metadata": {}, collection: [record]}, cacheable=cacheable
+    )
 
 
 def test_cached_scan_skips_skipped_check_with_explicit_incomplete_reason(tmp_path: Path) -> None:
-    """Skipped checks with explicit outcome markers must still bypass cache."""
-
-    def result_for_scan(scan_count: int) -> dict[str, Any]:
-        return {
-            "checks": [
-                {
-                    "message": "PyTorch runtime version is unknown",
-                    "status": "skipped",
-                    "details": {
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": "pytorch_runtime_version_unknown",
-                    },
-                }
-            ],
-            "issues": [],
-            "metadata": {},
-            "scan_count": scan_count,
-            "success": True,
-        }
-
-    _assert_dict_result_cacheability(tmp_path, result_for_scan, cacheable=False)
+    check = {
+        "message": "PyTorch runtime version is unknown",
+        "status": "skipped",
+        "details": {"analysis_incomplete": True, "scan_outcome_reason": "pytorch_runtime_version_unknown"},
+    }
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "metadata": {}, "checks": [check]}, cacheable=False)
 
 
 def test_cached_scan_persists_clean_result_with_benign_details(tmp_path: Path) -> None:
-    def result_for_scan(scan_count: int) -> dict[str, Any]:
-        return {
-            "checks": [
-                {
-                    "message": "Synthetic clean coverage check",
-                    "status": "passed",
-                    "details": {"scan_outcome_reason": "", "scan_outcome_reasons": []},
-                }
-            ],
-            "issues": [],
-            "metadata": {},
-            "scan_count": scan_count,
-            "success": True,
-        }
-
-    _assert_dict_result_cacheability(tmp_path, result_for_scan, cacheable=True)
+    check = {
+        "message": "Synthetic clean coverage check",
+        "status": "passed",
+        "details": {"scan_outcome_reason": "", "scan_outcome_reasons": []},
+    }
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "metadata": {}, "checks": [check]}, cacheable=True)
 
 
 def test_cached_scan_skips_persisting_bare_unsuccessful_results(tmp_path: Path) -> None:
-    def result_for_scan(scan_count: int) -> dict[str, Any]:
-        return {
-            "checks": [],
-            "issues": [],
-            "success": False,
-            "scan_count": scan_count,
-        }
-
-    _assert_dict_result_cacheability(tmp_path, result_for_scan, cacheable=False)
+    _assert_dict_result_cacheability(tmp_path, {"success": False}, cacheable=False)
 
 
 def test_cached_scan_normalizes_and_skips_persisting_bare_unsuccessful_scan_result(tmp_path: Path) -> None:
@@ -5073,37 +4956,9 @@ def test_cached_scan_skips_persisting_scan_timed_out_messages(
     assert release_calls[0] == 2
 
 
-def test_cached_scan_skips_persisting_package_not_installed_messages(tmp_path: Path) -> None:
-    _assert_uncached_missing_package(
-        tmp_path, "paddlepaddle package not installed. Install with 'pip install paddlepaddle'"
-    )
-
-
-def test_cached_scan_skips_persisting_os_level_errors(tmp_path: Path) -> None:
-    _assert_uncached_os_error(tmp_path, "No such file or directory while opening sidecar")
-
-
-def test_cached_scan_skips_persisting_scanning_error_messages(tmp_path: Path) -> None:
-    _assert_uncached_os_error(tmp_path, "Scanning error: failed to read shard 0")
-
-
-def test_cached_scan_skips_persisting_memory_mapped_scan_errors(tmp_path: Path) -> None:
-    _assert_uncached_missing_package(tmp_path, "Memory-mapped scan error: invalid mapping")
-
-
 def test_cached_scan_persists_deterministic_validation_findings(tmp_path: Path) -> None:
-    def result_for_scan(scan_count: int) -> dict[str, Any]:
-        return {
-            "checks": [],
-            "issues": [{"message": "Not a valid zip file: /tmp/example.zip", "severity": "warning"}],
-            "scan_count": scan_count,
-        }
-
-    _assert_dict_result_cacheability(tmp_path, result_for_scan, cacheable=True)
-
-
-def test_cached_scan_does_not_persist_missing_associated_weights(tmp_path: Path) -> None:
-    _assert_uncached_os_error(tmp_path, "Associated .bin weights file not found")
+    issue = {"message": "Not a valid zip file: /tmp/example.zip", "severity": "warning"}
+    _assert_dict_result_cacheability(tmp_path, {"issues": [issue]}, cacheable=True)
 
 
 def test_configuration_extractor_rebuilds_cached_config_after_mutation() -> None:
@@ -5846,33 +5701,6 @@ def _count_scan(calls: dict[str, int], path: str, config: dict[str, Any] | None 
     assert config is not None
     calls["count"] += 1
     return {"call_count": calls["count"], "timeout": config["timeout"]}
-
-
-def _assert_uncached_os_error(tmp_path: Path, case_message: str) -> None:
-    def result_for_scan(scan_count: int) -> dict[str, Any]:
-        return {
-            "checks": [],
-            "issues": [{"message": case_message, "severity": "warning"}],
-            "scan_count": scan_count,
-        }
-
-    _assert_dict_result_cacheability(tmp_path, result_for_scan, cacheable=False)
-
-
-def _assert_uncached_missing_package(tmp_path: Path, case_message: str) -> None:
-    def result_for_scan(scan_count: int) -> dict[str, Any]:
-        return {
-            "checks": [
-                {
-                    "message": case_message,
-                    "status": "failed",
-                }
-            ],
-            "issues": [],
-            "scan_count": scan_count,
-        }
-
-    _assert_dict_result_cacheability(tmp_path, result_for_scan, cacheable=False)
 
 
 def test_darwin_read_attribute_queue_tracks_new_descriptor_after_capture_retry(

@@ -2,12 +2,10 @@ from pathlib import Path
 
 import pytest
 
-from modelaudit.cache import get_cache_manager, reset_cache_manager
-from modelaudit.core import determine_exit_code, scan_model_directory_or_file
-from modelaudit.models import ModelAuditResultModel
+from modelaudit.core import determine_exit_code
 from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, CheckStatus, IssueSeverity, ScanResult
 from modelaudit.scanners.cntk_scanner import DISCOVERY_ASSUMPTIONS, CntkScanner
-from tests.cache_lifecycle import IsolatedCacheManager
+from tests.helpers.cache import assert_inconclusive_not_cached
 from tests.helpers.cache import scan_without_cache as _scan_without_cache
 
 
@@ -22,11 +20,7 @@ def _write_cntkv2(path: Path, payload: bytes = b"", include_structure: bool = Tr
     path.write_bytes(prefix + structure + payload)
 
 
-def _assert_cntk_read_failure(
-    direct: ScanResult,
-    aggregate: ModelAuditResultModel,
-    path: Path,
-) -> None:
+def _assert_cntk_direct_read_failure(direct: ScanResult) -> None:
     read_checks = [check for check in direct.checks if check.name == "CNTK File Read"]
     assert len(read_checks) == 1
     assert read_checks[0].severity == IssueSeverity.INFO
@@ -37,6 +31,10 @@ def _assert_cntk_read_failure(
     assert direct.metadata["operational_error"] is True
     assert direct.metadata["operational_error_reason"] == "cntk_read_failed"
 
+
+def _assert_cntk_read_failure_without_cache(path: Path) -> None:
+    _assert_cntk_direct_read_failure(CntkScanner().scan(str(path)))
+    aggregate = _scan_without_cache(path)
     metadata = aggregate.file_metadata[str(path)]
     assert "cntk_read_failed" in metadata["scan_outcome_reasons"]
     assert not [
@@ -208,25 +206,7 @@ def test_cntk_scanner_marks_bounded_prefix_analysis_inconclusive(
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "cntk_bounded_read_incomplete" in result.metadata["scan_outcome_reasons"]
 
-    cache_dir = tmp_path / "cache"
-    with IsolatedCacheManager(reset_cache_manager):
-        first = scan_model_directory_or_file(
-            str(path),
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-        second = scan_model_directory_or_file(
-            str(path),
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-
-        for aggregate in (first, second):
-            assert "cntk_bounded_read_incomplete" in aggregate.file_metadata[str(path)]["scan_outcome_reasons"]
-            assert determine_exit_code(aggregate) == 2
-        assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
+    assert_inconclusive_not_cached(path, "cntk_bounded_read_incomplete", tmp_path / "cache")
 
 
 def test_cntk_scanner_file_read_failure_is_inconclusive_not_security_finding(
@@ -243,24 +223,8 @@ def test_cntk_scanner_file_read_failure_is_inconclusive_not_security_finding(
 
     direct = CntkScanner().scan(str(path))
 
-    cache_dir = tmp_path / "cache"
-    with IsolatedCacheManager(reset_cache_manager):
-        first = scan_model_directory_or_file(
-            str(path),
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-        second = scan_model_directory_or_file(
-            str(path),
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-
-        for aggregate in (first, second):
-            _assert_cntk_read_failure(direct, aggregate, path)
-        assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
+    _assert_cntk_direct_read_failure(direct)
+    assert_inconclusive_not_cached(path, "cntk_read_failed", tmp_path / "cache")
 
 
 def test_cntk_scanner_signature_read_failure_is_inconclusive(
@@ -277,24 +241,8 @@ def test_cntk_scanner_signature_read_failure_is_inconclusive(
 
     result = CntkScanner().scan(str(path))
 
-    cache_dir = tmp_path / "cache"
-    with IsolatedCacheManager(reset_cache_manager):
-        first = scan_model_directory_or_file(
-            str(path),
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-        second = scan_model_directory_or_file(
-            str(path),
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-
-        for aggregate in (first, second):
-            _assert_cntk_read_failure(result, aggregate, path)
-        assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
+    _assert_cntk_direct_read_failure(result)
+    assert_inconclusive_not_cached(path, "cntk_read_failed", tmp_path / "cache")
 
 
 def test_cntk_scanner_marks_late_string_payload_inconclusive(
@@ -319,25 +267,7 @@ def test_cntk_scanner_marks_late_string_payload_inconclusive(
     assert "stopped at the configured extraction limit" in budget_checks[0].message
     assert budget_checks[0].details["analysis_incomplete"] is True
 
-    cache_dir = tmp_path / "cache"
-    with IsolatedCacheManager(reset_cache_manager):
-        first = scan_model_directory_or_file(
-            str(path),
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-        second = scan_model_directory_or_file(
-            str(path),
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-
-        for aggregate in (first, second):
-            assert aggregate.file_metadata[str(path)]["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-            assert determine_exit_code(aggregate) == 2
-        assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
+    assert_inconclusive_not_cached(path, "cntk_string_extraction_limit_exceeded", tmp_path / "cache")
 
 
 def test_cntk_scanner_inconclusive_warning_signal_is_not_successful(
@@ -387,10 +317,7 @@ def test_cntk_read_failure_is_inconclusive_not_security_finding(
 
     monkeypatch.setattr("modelaudit.scanners.cntk_scanner._read_bounded", raise_os_error)
 
-    direct = CntkScanner().scan(str(path))
-    aggregate = _scan_without_cache(path)
-
-    _assert_cntk_read_failure(direct, aggregate, path)
+    _assert_cntk_read_failure_without_cache(path)
 
 
 def test_cntk_signature_read_failure_still_routes_to_inconclusive_scan(
@@ -434,10 +361,7 @@ def test_cntk_unreadable_path_preflight_is_inconclusive_not_security_finding(
     monkeypatch.setattr("modelaudit.scanners.zipfile.is_zipfile", raise_os_error)
     monkeypatch.setattr("modelaudit.scanners.cntk_scanner._read_prefix", raise_os_error)
 
-    direct = CntkScanner().scan(str(path))
-    aggregate = _scan_without_cache(path)
-
-    _assert_cntk_read_failure(direct, aggregate, path)
+    _assert_cntk_read_failure_without_cache(path)
 
 
 def test_cntk_scanner_records_scope_assumptions(tmp_path: Path) -> None:
