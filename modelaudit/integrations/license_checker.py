@@ -391,61 +391,38 @@ def detect_unlicensed_datasets(
     license_info_by_path: Mapping[str, object] | None = None,
     known_non_dataset_paths: Container[str] = (),
 ) -> list[str]:
-    """
-    Detect dataset files that may lack proper licensing.
-
-    Args:
-        file_paths: List of file paths to check
-
-    Returns:
-        List of file paths that appear to be unlicensed datasets
-    """
+    """Find dataset candidates without a license declaration or sibling license file."""
     unlicensed = []
-
-    # Check if this looks like an ML model directory
     is_ml_model_dir = _is_ml_model_directory(file_paths)
-    sibling_filenames_by_directory: dict[Path, frozenset[str]] = {}
+    has_license: dict[Path, bool] = {}
 
     for file_path in file_paths:
-        ext = Path(file_path).suffix.lower()
-        filename = Path(file_path).name.lower()
+        path = Path(file_path)
+        ext = path.suffix.lower()
+        if ext not in DATASET_EXTENSIONS:
+            continue
+        if ext == ".json" and (file_path in known_non_dataset_paths or is_model_repository_metadata(path)):
+            continue
+        if is_ml_model_dir and (ext in MODEL_EXTENSIONS or _is_ml_config_file(path.name.lower())):
+            continue
 
-        if ext in DATASET_EXTENSIONS:
-            if ext == ".json" and (
-                file_path in known_non_dataset_paths or is_model_repository_metadata(Path(file_path))
-            ):
-                continue
+        directory = path.parent
+        if directory not in has_license:
+            try:
+                names = {f.name.lower() for f in directory.iterdir() if f.is_file()}
+                has_license[directory] = not LICENSE_FILES.isdisjoint(names)
+            except OSError:
+                has_license[directory] = False
+        if has_license[directory]:
+            continue
 
-            # Skip model files in ML model directories
-            if is_ml_model_dir and ext in MODEL_EXTENSIONS:
-                continue
-
-            # Skip common ML configuration files in ML model directories
-            if is_ml_model_dir and _is_ml_config_file(filename):
-                continue
-
-            # Check if there's a nearby license file
-            dir_path = Path(file_path).parent
-            existing_files = sibling_filenames_by_directory.get(dir_path)
-            if existing_files is None:
-                try:
-                    existing_files = frozenset(f.name.lower() for f in dir_path.iterdir() if f.is_file())
-                except OSError:
-                    existing_files = frozenset()
-                sibling_filenames_by_directory[dir_path] = existing_files
-            has_license = bool(LICENSE_FILES & existing_files)
-
-            if not has_license:
-                # Reuse metadata gathered during the scan when available.
-                if license_info_by_path is not None and file_path in license_info_by_path:
-                    if not license_info_by_path[file_path]:
-                        unlicensed.append(file_path)
-                    continue
-
-                licenses = scan_for_license_headers(file_path, max_lines=10)
-                if not licenses:
-                    unlicensed.append(file_path)
-
+        # An empty license list is a completed header scan.
+        if license_info_by_path is not None and file_path in license_info_by_path:
+            licenses = license_info_by_path[file_path]
+        else:
+            licenses = scan_for_license_headers(file_path, max_lines=10)
+        if not licenses:
+            unlicensed.append(file_path)
     return unlicensed
 
 
@@ -471,7 +448,7 @@ def _is_ml_config_file(filename: str) -> bool:
     Returns:
         True if this appears to be an ML configuration file
     """
-    ml_config_patterns = {
+    return filename in {
         "config.json",
         "model.json",
         "tokenizer_config.json",
@@ -492,8 +469,6 @@ def _is_ml_config_file(filename: str) -> bool:
         "modules.json",
     }
 
-    return filename in ml_config_patterns
-
 
 def _is_ml_model_directory(file_paths: list[str]) -> bool:
     """
@@ -505,13 +480,6 @@ def _is_ml_model_directory(file_paths: list[str]) -> bool:
     Returns:
         True if this appears to be an ML model directory
     """
-    if not file_paths:
-        return False
-
-    # Get all filenames
-    filenames = [Path(fp).name.lower() for fp in file_paths]
-
-    # Common ML model directory indicators
     ml_indicators = {
         "config.json",
         "model.json",
@@ -524,45 +492,43 @@ def _is_ml_model_directory(file_paths: list[str]) -> bool:
         "saved_model.pb",
     }
 
-    # Check if we have typical ML model files
-    has_ml_files = any(filename in ml_indicators for filename in filenames)
+    has_weights = has_config = False
+    for path in file_paths:
+        name = Path(path).name.lower()
+        if name in ml_indicators:
+            return True
+        if "model" in name and any(ext in name for ext in (".bin", ".h5", ".safetensors")):
+            has_weights = True
+        if "config" in name and name.endswith(".json"):
+            has_config = True
+    return has_weights and has_config
 
-    # Check for model weight files with typical patterns
-    has_weight_files = any(
-        "model" in filename and any(ext in filename for ext in [".bin", ".h5", ".safetensors"])
-        for filename in filenames
-    )
 
-    # Check for config files
-    has_config_files = any("config" in filename and filename.endswith(".json") for filename in filenames)
-
-    return has_ml_files or (has_weight_files and has_config_files)
+def _license_field(license_info: Any, field: str) -> object:
+    return license_info.get(field) if isinstance(license_info, dict) else getattr(license_info, field, None)
 
 
 def _spdx_id(license_info: Any) -> str | None:
-    spdx_id = license_info.get("spdx_id") if isinstance(license_info, dict) else getattr(license_info, "spdx_id", None)
+    spdx_id = _license_field(license_info, "spdx_id")
     return spdx_id if isinstance(spdx_id, str) else None
 
 
 def detect_agpl_components(scan_results: dict[str, Any] | Any) -> list[str]:
-    """
-    Detect components that use AGPL licensing.
+    """Find files that declare AGPL, counting each file once."""
+    return [
+        path
+        for path, metadata in scan_results.get("file_metadata", {}).items()
+        if any("AGPL" in (_spdx_id(info) or "") for info in metadata.get("license_info", []))
+    ]
 
-    Args:
-        scan_results: Scan results dictionary
 
-    Returns:
-        List of file paths with AGPL licensing
-    """
-    agpl_files = []
-
-    file_metadata = scan_results.get("file_metadata", {})
-    for file_path, metadata in file_metadata.items():
-        licenses = metadata.get("license_info", [])
-        if any("AGPL" in (_spdx_id(license_info) or "") for license_info in licenses):
-            agpl_files.append(file_path)
-
-    return agpl_files
+def _license_warning(files: list[str], severity: str, message: str, **details: str) -> dict[str, Any]:
+    return {
+        "type": "license_warning",
+        "severity": severity,
+        "message": message,
+        "details": {"files": files[:5], "total_count": len(files), **details},
+    }
 
 
 def check_spdx_license_issues(scan_results: dict[str, Any], strict: bool = False) -> list[dict[str, Any]]:
@@ -578,12 +544,11 @@ def check_spdx_license_issues(scan_results: dict[str, Any], strict: bool = False
     if not deprecated_files:
         return []
     return [
-        {
-            "type": "license_warning",
-            "severity": "error" if strict else "warning",
-            "message": f"Deprecated licenses detected ({len(deprecated_files)} files).",
-            "details": {"files": deprecated_files[:5], "total_count": len(deprecated_files)},
-        }
+        _license_warning(
+            deprecated_files,
+            "error" if strict else "warning",
+            f"Deprecated licenses detected ({len(deprecated_files)} files).",
+        )
     ]
 
 
@@ -604,18 +569,14 @@ def check_commercial_use_warnings(scan_results: dict[str, Any] | Any, *, strict:
     agpl_files = detect_agpl_components(scan_results)
     if agpl_files:
         warnings.append(
-            {
-                "type": "license_warning",
-                "severity": "warning",
-                "message": f"AGPL-licensed components detected ({len(agpl_files)} files). Review network use "
-                f"restrictions for SaaS deployment.",
-                "details": {
-                    "files": agpl_files[:5],  # Show first 5 files
-                    "total_count": len(agpl_files),
-                    "license_type": "AGPL",
-                    "impact": "Requires source code disclosure for network services",
-                },
-            },
+            _license_warning(
+                agpl_files,
+                "warning",
+                f"AGPL-licensed components detected ({len(agpl_files)} files). Review network use "
+                "restrictions for SaaS deployment.",
+                license_type="AGPL",
+                impact="Requires source code disclosure for network services",
+            )
         )
 
     # Check for datasets with unspecified licenses
@@ -657,71 +618,44 @@ def check_commercial_use_warnings(scan_results: dict[str, Any] | Any, *, strict:
             continue
         file_count = "1 file" if len(files) == 1 else f"{len(files)} files"
         warnings.append(
-            {
-                "type": "license_warning",
-                "severity": "info",
-                "message": f"{kind} with unspecified licenses detected ({file_count}). {guidance}",
-                "details": {
-                    "files": files[:5],
-                    "total_count": len(files),
-                    "impact": "May restrict commercial use or redistribution",
-                },
-            },
+            _license_warning(
+                files,
+                "info",
+                f"{kind} with unspecified licenses detected ({file_count}). {guidance}",
+                impact="May restrict commercial use or redistribution",
+            )
         )
 
-    # Check for non-commercial licenses
-    nc_files = []
-    for file_path, metadata in file_metadata.items():
-        licenses = metadata.get("license_info", [])
-        for license_info in licenses:
-            commercial_allowed = None
-            if isinstance(license_info, dict):
-                commercial_allowed = license_info.get("commercial_allowed")
-            elif hasattr(license_info, "commercial_allowed"):
-                commercial_allowed = license_info.commercial_allowed
-
-            if commercial_allowed is False:
-                nc_files.append(file_path)
-                break
-
+    nc_files = [
+        path
+        for path, metadata in file_metadata.items()
+        if any(_license_field(info, "commercial_allowed") is False for info in metadata.get("license_info", []))
+    ]
     if nc_files:
         warnings.append(
-            {
-                "type": "license_warning",
-                "severity": "error" if strict else "warning",
-                "message": f"Non-commercial licensed components detected ({len(nc_files)} files). These cannot "
-                f"be used commercially.",
-                "details": {
-                    "files": nc_files[:5],
-                    "total_count": len(nc_files),
-                    "impact": "Prohibited for commercial use",
-                },
-            },
+            _license_warning(
+                nc_files,
+                "error" if strict else "warning",
+                f"Non-commercial licensed components detected ({len(nc_files)} files). "
+                "These cannot be used commercially.",
+                impact="Prohibited for commercial use",
+            )
         )
 
-    # Check for strong copyleft licenses mixed with proprietary code
-    copyleft_files = []
-    for file_path, metadata in file_metadata.items():
-        licenses = metadata.get("license_info", [])
-        for license_info in licenses:
-            spdx_id = _spdx_id(license_info)
-            if spdx_id and any(gpl in spdx_id for gpl in ["GPL-", "AGPL-"]):
-                copyleft_files.append(file_path)
-                break
-
+    copyleft_files = [
+        path
+        for path, metadata in file_metadata.items()
+        if any("GPL-" in (_spdx_id(info) or "") for info in metadata.get("license_info", []))
+    ]
     if copyleft_files:
         warnings.append(
-            {
-                "type": "license_warning",
-                "severity": "info",
-                "message": f"Strong copyleft licensed components detected ({len(copyleft_files)} files). May "
-                f"require derivative works to be open-sourced.",
-                "details": {
-                    "files": copyleft_files[:5],
-                    "total_count": len(copyleft_files),
-                    "impact": "May require making derivative works available under the same license",
-                },
-            },
+            _license_warning(
+                copyleft_files,
+                "info",
+                f"Strong copyleft licensed components detected ({len(copyleft_files)} files). May "
+                "require derivative works to be open-sourced.",
+                impact="May require making derivative works available under the same license",
+            )
         )
 
     # Append SPDX license warnings
