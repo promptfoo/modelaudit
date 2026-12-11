@@ -1603,9 +1603,14 @@ def test_detect_file_format_routes_renamed_mxnet_after_leading_whitespace(tmp_pa
             MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT,
         ),
         ('{"metadata":"nodes op name arg_nodes heads ' + "x" * 129 + '"}', MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT),
+        (
+            r'{"note":"bad\q\"value","nodes":[{"op":"Custom","name":"load"}],"arg_nodes":[0],"heads":[[0,0,0]]}'
+            + " " * 129,
+            "mxnet",
+        ),
         ('{"nodes":[],"op":"Custom","name":"load"}' + " " * 129, "unknown"),
     ],
-    ids=["late-node", "not-a-node", "keys-in-string", "complete-with-whitespace"],
+    ids=["late-node", "not-a-node", "keys-in-string", "bad-escape-before-graph", "complete-with-whitespace"],
 )
 def test_detect_oversized_renamed_mxnet_requires_top_level_graph_contract(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: str, expected: str
@@ -1759,6 +1764,17 @@ def test_hf_tokenizer_json_nested_template_evidence_is_not_claimed(
 
     assert is_huggingface_tokenizer_json_file(tokenizer_path) is False
     assert detect_file_format(str(tokenizer_path)) == "unknown"
+
+
+@pytest.mark.parametrize(("marker", "template"), [(r"\u007B\u0025", True), (r"\u007b\u0024", False)])
+def test_tokenizer_stream_recognizes_split_template_escapes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker: str, template: bool
+) -> None:
+    monkeypatch.setattr(file_detection, "_HF_TOKENIZER_STREAM_CHUNK_BYTES", 7)
+    path = _write_ordered_hf_tokenizer_json(tmp_path / "tokenizer.json", late_fields=f',"description":"{marker}"')
+
+    assert file_detection._hf_tokenizer_stream_has_structural_route_key(path, frozenset({"template"})) is template
+    assert file_detection._hf_tokenizer_json_eof_proves_ownership(path) is not template
 
 
 def test_hf_tokenizer_json_decodes_escaped_template_route_evidence(tmp_path: Path) -> None:
@@ -4713,17 +4729,7 @@ def test_hf_tokenizer_json_digest_verifier_bounds_concurrent_growth(
 ) -> None:
     proof_budget = 256
     tokenizer_path = _write_ordered_hf_tokenizer_json(tmp_path / "tokenizer.json")
-    file_stat = tokenizer_path.stat()
-    key: file_detection._HFTokenizerEOFProofKey = (
-        str(tokenizer_path),
-        file_stat.st_size,
-        file_stat.st_mtime_ns,
-        file_stat.st_ctime_ns,
-        file_stat.st_dev,
-        file_stat.st_ino,
-        file_detection._hf_tokenizer_file_change_token(str(tokenizer_path), file_stat),
-        proof_budget,
-    )
+    key = file_detection._HFTokenizerEOFProofKey.capture(tokenizer_path, proof_budget)
     original_open = Path.open
     bytes_returned = 0
 
@@ -4773,16 +4779,8 @@ def test_hf_tokenizer_json_digest_verifier_rejects_windows_like_eof_rewrite(
     clean_stat = tokenizer_path.stat()
     assert len(conflict_bytes) == len(clean_bytes)
     generation = 1
-    key: file_detection._HFTokenizerEOFProofKey = (
-        str(tokenizer_path),
-        clean_stat.st_size,
-        clean_stat.st_mtime_ns,
-        clean_stat.st_ctime_ns,
-        clean_stat.st_dev,
-        clean_stat.st_ino,
-        generation,
-        4096,
-    )
+    monkeypatch.setattr(file_detection, "_hf_tokenizer_file_change_token", lambda *args: generation)
+    key = file_detection._HFTokenizerEOFProofKey.capture(tokenizer_path, 4096)
     original_open = Path.open
 
     class EOFRewriteReader:
@@ -4816,7 +4814,6 @@ def test_hf_tokenizer_json_digest_verifier_rejects_windows_like_eof_rewrite(
 
     monkeypatch.setattr(Path, "open", tracking_open)
     monkeypatch.setattr(file_detection, "_hf_tokenizer_stat_matches_identity", lambda *args: True)
-    monkeypatch.setattr(file_detection, "_hf_tokenizer_file_change_token", lambda *args: generation)
 
     assert file_detection._hf_tokenizer_json_digest_matches_identity(key, hashlib.sha256(clean_bytes).digest()) is False
 
