@@ -2,9 +2,11 @@
 
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from modelaudit.cli import cli
@@ -61,7 +63,7 @@ def assert_no_unexpected_asset_scan_errors(results: ModelAuditResultModel, scan_
         if norm(path) == expected_path and results_have_operational_error(results):
             for key in ("operational_error", "operational_error_reason", "scan_outcome_reason", "scan_outcome_reasons"):
                 payload.pop(key, None)
-        assert not has_operational_marker(payload), failure
+        assert not has_operational_marker(payload), f"{failure}: {path}: {payload!r}"
 
     def is_agpl_candidate(diagnostic: Issue | Check) -> bool:
         return diagnostic.rule_code == "S204" and (
@@ -186,7 +188,13 @@ def test_cli_identifies_the_payload_in_the_mixed_security_scenario() -> None:
 
 def test_asset_tree_discovery_within_time_budget() -> None:
     start = time.perf_counter()
-    result = scan_model_directory_or_file(str(ASSETS), cache_enabled=False)
+    # Retain installed frameworks without observing other workers' mutable import directories.
+    runtime_paths = [
+        entry for entry in sys.path if any(Path(entry).is_relative_to(root) for root in (sys.prefix, sys.base_prefix))
+    ]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "path", runtime_paths)
+        result = scan_model_directory_or_file(str(ASSETS), cache_enabled=False)
     elapsed = time.perf_counter() - start
 
     assert_no_unexpected_asset_scan_errors(result, "Assets directory scan")
