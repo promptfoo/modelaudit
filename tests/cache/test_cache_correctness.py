@@ -64,7 +64,11 @@ from modelaudit.scanner_results import INCONCLUSIVE_SCAN_OUTCOME, ScanResult
 from modelaudit.utils.helpers.cache_decorator import cached_scan
 from modelaudit.utils.repository_context import REPOSITORY_SCAN_ROOT_CONFIG_KEY
 from tests.helpers.cache import scope_cache_ancestor_identity_to_tree
-from tests.helpers.pickle_framework import _replace_source_after_fstat, _replace_source_on_read
+from tests.helpers.pickle_framework import (
+    _isolated_runtime_import_path,
+    _replace_source_after_fstat,
+    _replace_source_on_read,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -2444,12 +2448,16 @@ def test_cached_scan_persists_miss_and_hits_on_second_call(tmp_path: Path) -> No
     assert cache_manager.get_stats()["total_entries"] == 1
 
 
-def test_cached_scan_restores_private_metadata_for_internal_scan_results(tmp_path: Path) -> None:
+def test_cached_scan_restores_private_metadata_for_internal_scan_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     file_path = _make_cacheable_file(tmp_path)
     cache_dir = tmp_path / "cache"
+    cache = get_cache_manager(str(cache_dir), enabled=True).cache
+    assert cache is not None
+    scope_cache_ancestor_identity_to_tree(cache, tmp_path, monkeypatch)
     config = {"cache_enabled": True, "cache_dir": str(cache_dir)}
     calls = {"count": 0}
-    fingerprint_metadata = _call_graph_fingerprint_metadata()
 
     @cached_scan()
     def scan(path: str, config: dict[str, Any] | None = None) -> ScanResult:
@@ -2460,8 +2468,10 @@ def test_cached_scan_restores_private_metadata_for_internal_scan_results(tmp_pat
         result.finish()
         return result
 
-    first = scan(str(file_path), config)
-    second = scan(str(file_path), config)
+    with _isolated_runtime_import_path():
+        fingerprint_metadata = _call_graph_fingerprint_metadata()
+        first = scan(str(file_path), config)
+        second = scan(str(file_path), config)
 
     assert calls["count"] == 1
     assert first._private_metadata["call_graph_source_fingerprints"] == fingerprint_metadata
@@ -4549,11 +4559,13 @@ def test_scan_cache_rejects_source_independent_marker_with_source_inputs(
 )
 def test_scan_cache_requires_all_critical_source_inputs_to_be_covered(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     check_module: str,
     check_name: str,
     expected_hit: bool,
 ) -> None:
     file_path, cache, version_context = _pickle_cache_context(tmp_path)
+    scope_cache_ancestor_identity_to_tree(cache, tmp_path, monkeypatch)
     scan_result = {
         "checks": [
             {

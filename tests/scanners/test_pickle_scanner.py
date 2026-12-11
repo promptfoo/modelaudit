@@ -9,8 +9,6 @@ import pickle
 import pickletools
 import py_compile
 import sys
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import replace
 from importlib.metadata import PathDistribution
 from importlib.util import cache_from_source
@@ -62,6 +60,7 @@ from tests.helpers.file_creators import pickle_binunicode as _binunicode
 from tests.helpers.file_creators import pickle_short_binunicode as _short_binunicode
 from tests.helpers.file_creators import trust_joblib_array_references as _trust_joblib_test_references
 from tests.helpers.pickle_framework import (
+    _isolated_runtime_import_path,
     _make_dup_heavy_pickle,
     _make_memo_expansion_pickle,
     _make_pre_memoized_post_budget_stack_global_payload,
@@ -290,15 +289,6 @@ def _make_legacy_pytorch_container(
     return _make_legacy_pytorch_container_with_object_stream(
         storage_payload, object_stream, storage_keys=storage_keys, declared_storage_size=declared_storage_size
     )
-
-
-@contextmanager
-def _isolated_runtime_import_path() -> Iterator[None]:
-    # Synthetic containers need no installed frameworks or mutable checkout import paths.
-    runtime_paths = [entry for entry in sys.path if Path(entry).is_relative_to(sys.base_prefix)]
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(sys, "path", runtime_paths)
-        yield
 
 
 def _persistent_id_issues(result: ScanResult, *, opcode: str | None = None) -> list[Any]:
