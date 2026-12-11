@@ -8,18 +8,7 @@ import pytest
 from modelaudit.scanner_results import INCONCLUSIVE_SCAN_OUTCOME, Issue, IssueSeverity, ScanResult
 from modelaudit.scanners import pickle_scanner
 from modelaudit.scanners.pickle_scanner import PickleScanner
-
-
-class _RebuildTensorProbe:
-    def __init__(self) -> None:
-        self.values: dict[object, object] = {}
-
-    def __setitem__(self, key: object, value: object) -> None:
-        self.values[key] = value
-
-
-def _rebuild_tensor_probe() -> _RebuildTensorProbe:
-    return _RebuildTensorProbe()
+from tests._pickle_binunicode8_probe import _RebuildTensorProbe
 
 
 def _binunicode8(value: str) -> bytes:
@@ -32,7 +21,8 @@ def _stack_global(module: str, name: str) -> bytes:
 
 
 CVE = "CVE-2026-24747"
-REBUILD_GLOBAL = _stack_global(__name__, "_rebuild_tensor_probe")
+PROBE_MODULE = _RebuildTensorProbe.__module__
+REBUILD_GLOBAL = _stack_global(PROBE_MODULE, "_rebuild_tensor_probe")
 REBUILD_RESULT = REBUILD_GLOBAL + b")R"
 SYSTEM_GLOBAL = _stack_global("os", "system")
 SYSTEM_RESULT = SYSTEM_GLOBAL + b")R"
@@ -113,7 +103,7 @@ def test_setitem_mutates_rebuild_result(tmp_path: Path, update: bytes, key: str 
     "payload",
     [
         b"\x80\x02(" + REBUILD_GLOBAL + b"o" + SETITEM + b".",
-        b"\x80\x02(i" + __name__.encode() + b"\n_rebuild_tensor_probe\n" + SETITEM + b".",
+        b"\x80\x02(i" + PROBE_MODULE.encode() + b"\n_rebuild_tensor_probe\n" + SETITEM + b".",
         b"\x80\x05" + REBUILD_RESULT + b"Popaque\n" + VALUE + b"s.",
         b"\x80\x05" + REBUILD_RESULT + b"\x82\x01" + VALUE + b"s.",
         b"\x80\x05" + REBUILD_RESULT + b"\x97" + VALUE + b"s.",
@@ -245,10 +235,10 @@ def test_incomplete_later_stream_with_discarded_root_fails_closed(tmp_path: Path
     "target",
     [
         _stack_global("notos", "systematic") + b")R",
-        _stack_global(__name__, "not_rebuild_tensor_probe") + b")R",
+        _stack_global(PROBE_MODULE, "not_rebuild_tensor_probe") + b")R",
         _binunicode8("_rebuild_tensor documentation label"),
         REBUILD_GLOBAL,
-        b"c" + __name__.encode() + b"\n_rebuild_tensor_probe\n",
+        b"c" + PROBE_MODULE.encode() + b"\n_rebuild_tensor_probe\n",
     ],
     ids=["system-substring", "rebuild-substring", "literal-target", "stack-global", "global"],
 )

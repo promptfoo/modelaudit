@@ -1343,236 +1343,6 @@ def _untracked_str_add_payload(left: str, right: str) -> bytes:
     return b"".join(parts)
 
 
-def _builtins_type_del_finalizer_payload(marker: Path, *, drop_instance: bool) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"type"), b"\x93"]
-    parts += [b"(", _text_operand("DerivedPath")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(type(marker).__name__.encode()), b"\x93"]
-    parts += [b"\x85", b"}", _text_operand("__del__")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(b"Path.touch"), b"\x93"]
-    parts += [b"s", b"tR\x940"]
-    parts += [b"h\x00", _text_operand(str(marker)), b"\x85R"]
-    if drop_instance:
-        parts += [b"0N"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
-def _builtins_type_dynamic_del_finalizer_payload(marker: Path, *, drop_instance: bool) -> bytes:
-    return _type_finalizer_payload(marker, drop_instance=drop_instance, constructor_name=b"type")
-
-
-def _builtins_type_dynamic_del_finalizer_overflow_payload(marker: Path, *, drop_instance: bool) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"type"), b"\x93"]
-    parts += [b"(", _text_operand("DerivedPath")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(type(marker).__name__.encode()), b"\x93"]
-    parts += [b"\x85", b"}"]
-    for index in range(16):
-        parts += [_untracked_str_add_payload("pad", str(index)), _int_operand(0), b"s"]
-    parts += [_untracked_str_add_payload("__de", "l__")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(b"Path.touch"), b"\x93"]
-    parts += [b"s", b"tR\x940"]
-    parts += [b"h\x00", _text_operand(str(marker)), b"\x85R"]
-    if drop_instance:
-        parts += [b"0N"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
-def _builtins_type_new_dynamic_del_finalizer_payload(
-    marker: Path,
-    *,
-    drop_instance: bool,
-    type_value_name: bytes = b"type",
-) -> bytes:
-    return _type_constructor_finalizer_payload(
-        marker, drop_instance=drop_instance, type_value_name=type_value_name, constructor_name=b"type.__new__"
-    )
-
-
-def _builtins_type_call_dynamic_del_finalizer_payload(
-    marker: Path,
-    *,
-    drop_instance: bool,
-    type_value_name: bytes = b"type",
-) -> bytes:
-    return _type_constructor_finalizer_payload(
-        marker, drop_instance=drop_instance, type_value_name=type_value_name, constructor_name=b"type.__call__"
-    )
-
-
-def _builtins_type_dict_constructor_dynamic_del_finalizer_payload(marker: Path, *, drop_instance: bool) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"type"), b"\x93"]
-    parts += [b"(", _text_operand("DerivedPath")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(type(marker).__name__.encode()), b"\x93"]
-    parts += [b"\x85"]
-    pair = _tuple_payload_operands(
-        [
-            _dynamic_dunder_name_payload("del"),
-            _short_binunicode(b"pathlib") + _short_binunicode(b"Path.touch") + b"\x93",
-        ]
-    )
-    pair_iterable = _tuple_payload_operands([pair])
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"dict"), b"\x93"]
-    parts += [_tuple_payload_operands([pair_iterable]), b"R"]
-    parts += [b"tR\x940"]
-    parts += [b"h\x00", _text_operand(str(marker)), b"\x85R"]
-    if drop_instance:
-        parts += [b"0N"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
-def _builtins_type_mutated_namespace_dynamic_del_finalizer_payload(
-    marker: Path,
-    *,
-    drop_instance: bool,
-    mutator_module: bytes,
-    mutator_name: bytes,
-) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"type"), b"\x93"]
-    parts += [b"}\x940"]
-    parts += [_short_binunicode(mutator_module), _short_binunicode(mutator_name), b"\x93"]
-    parts += [
-        b"h\x00",
-        _dynamic_dunder_name_payload("del"),
-        _short_binunicode(b"pathlib"),
-        _short_binunicode(b"Path.touch"),
-        b"\x93",
-        b"\x87R0",
-    ]
-    parts += [b"(", _text_operand("DerivedPath")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(type(marker).__name__.encode()), b"\x93"]
-    parts += [b"\x85", b"h\x00", b"tR\x94"]
-    parts += [b"0", b"h\x01", _text_operand(str(marker)), b"\x85R"]
-    if drop_instance:
-        parts += [b"0N"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
-def _builtins_type_update_mutated_namespace_dynamic_del_finalizer_payload(
-    marker: Path,
-    *,
-    drop_instance: bool,
-    mutator_module: bytes,
-    mutator_name: bytes,
-    tracked_source: bool = False,
-) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"type"), b"\x93"]
-    parts += [b"}\x940"]
-    pair = _tuple_payload_operands(
-        [
-            _dynamic_dunder_name_payload("del"),
-            _short_binunicode(b"pathlib") + _short_binunicode(b"Path.touch") + b"\x93",
-        ]
-    )
-    pair_iterable = _tuple_payload_operands([pair])
-    if tracked_source:
-        source_dict = (
-            b"}\x94"
-            + _dynamic_dunder_name_payload("del")
-            + _short_binunicode(b"pathlib")
-            + _short_binunicode(b"Path.touch")
-            + b"\x93s"
-        )
-    else:
-        source_dict = (
-            _short_binunicode(b"builtins")
-            + _short_binunicode(b"dict")
-            + b"\x93"
-            + _tuple_payload_operands([pair_iterable])
-            + b"R"
-        )
-    parts += [_short_binunicode(mutator_module), _short_binunicode(mutator_name), b"\x93"]
-    parts += [b"h\x00", source_dict, b"\x86R0"]
-    parts += [b"(", _text_operand("DerivedPath")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(type(marker).__name__.encode()), b"\x93"]
-    parts += [b"\x85", b"h\x00", b"tR\x94"]
-    class_memo_get = b"h\x02" if tracked_source else b"h\x01"
-    parts += [b"0", class_memo_get, _text_operand(str(marker)), b"\x85R"]
-    if drop_instance:
-        parts += [b"0N"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
-def _builtins_type_dict_copy_mutated_namespace_dynamic_del_finalizer_payload(
-    marker: Path,
-    *,
-    drop_instance: bool,
-) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"type"), b"\x93"]
-    parts += [b"}\x940"]
-    parts += [_short_binunicode(b"operator"), _short_binunicode(b"setitem"), b"\x93"]
-    parts += [
-        b"h\x00",
-        _dynamic_dunder_name_payload("del"),
-        _short_binunicode(b"pathlib"),
-        _short_binunicode(b"Path.touch"),
-        b"\x93",
-        b"\x87R0",
-    ]
-    parts += [b"(", _text_operand("DerivedPath")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(type(marker).__name__.encode()), b"\x93"]
-    parts += [b"\x85"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"dict"), b"\x93"]
-    parts += [b"h\x00", b"\x85R", b"tR\x940"]
-    parts += [b"h\x01", _text_operand(str(marker)), b"\x85R"]
-    if drop_instance:
-        parts += [b"0N"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
-def _builtins_type_dup_alias_mutated_namespace_dynamic_del_finalizer_payload(
-    marker: Path,
-    *,
-    drop_instance: bool,
-) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"type"), b"\x93"]
-    parts += [b"}2"]
-    parts += [_dynamic_dunder_name_payload("del")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(b"Path.touch"), b"\x93"]
-    parts += [b"s0\x940"]
-    parts += [b"(", _text_operand("DerivedPath")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(type(marker).__name__.encode()), b"\x93"]
-    parts += [b"\x85", b"h\x00", b"tR\x940"]
-    parts += [b"h\x01", _text_operand(str(marker)), b"\x85R"]
-    if drop_instance:
-        parts += [b"0N"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
-def _builtins_object_class_dynamic_del_finalizer_payload(marker: Path, *, drop_instance: bool) -> bytes:
-    return _type_finalizer_payload(marker, drop_instance=drop_instance, constructor_name=b"object.__class__")
-
-
-def _builtins_type_setattr_dynamic_del_finalizer_payload(marker: Path, *, drop_instance: bool) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"type"), b"\x93"]
-    parts += [b"(", _text_operand("DerivedPath")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(type(marker).__name__.encode()), b"\x93"]
-    parts += [b"\x85", b"}", b"tR\x940"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(b"type.__setattr__"), b"\x93"]
-    parts += [b"("]
-    parts += [b"h\x00", _dynamic_dunder_name_payload("del")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(b"Path.touch"), b"\x93"]
-    parts += [b"tR0"]
-    parts += [b"h\x00", _text_operand(str(marker)), b"\x85R"]
-    if drop_instance:
-        parts += [b"0N"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
 def _builtins_type_presentation_protocol_payload(
     marker: Path,
     *,
@@ -4218,466 +3988,153 @@ def test_scan_bytes_blocks_builtins_hasattr_descriptor_rce(tmp_path: Path) -> No
     assert marker.exists()
 
 
-def test_scan_bytes_blocks_builtins_type_del_finalizer_rce(tmp_path: Path) -> None:
-    marker = tmp_path / "builtins_type_del_finalizer_rce_marker"
-    control_payload = _builtins_type_del_finalizer_payload(marker, drop_instance=False)
-    payload = _builtins_type_del_finalizer_payload(marker, drop_instance=True)
-
-    control_report = scan_bytes(control_payload, source="builtins-type-del-finalizer-control.pkl")
-    _assert_suspicious_magic_method(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-    type(control_result).__del__ = _noop_del
-
-    report = scan_bytes(payload, source="builtins-type-del-finalizer-rce.pkl")
-
-    _assert_suspicious_magic_method(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
-
-
-def test_scan_bytes_blocks_builtins_type_dynamic_del_finalizer_rce(tmp_path: Path) -> None:
-    marker = tmp_path / "builtins_type_dynamic_del_finalizer_rce_marker"
-    control_payload = _builtins_type_dynamic_del_finalizer_payload(marker, drop_instance=False)
-    payload = _builtins_type_dynamic_del_finalizer_payload(marker, drop_instance=True)
-
-    control_report = scan_bytes(
-        control_payload,
-        source="builtins-type-dynamic-del-finalizer-control.pkl",
+def _build_path_type(marker: Path, namespace: bytes) -> bytes:
+    # Complete the marked arguments (name, bases, namespace), construct the
+    # class, then MEMOIZE and POP it. Earlier memo entries vary by test.
+    return (
+        _text_operand("DerivedPath")
+        + _global_operand("pathlib", type(marker).__name__)
+        + b"\x85"
+        + namespace
+        + b"tR\x940"
     )
-    _assert_suspicious_callable_attribute(control_report)
 
+
+def _computed_del_binding() -> bytes:
+    return _dynamic_dunder_name_payload("del") + _global_operand("pathlib", "Path.touch")
+
+
+def _del_namespace_from_pairs() -> bytes:
+    pair = _tuple_payload_operands([_dynamic_dunder_name_payload("del"), _global_operand("pathlib", "Path.touch")])
+    pairs = _tuple_payload_operands([pair])
+    return _global_operand("builtins", "dict") + _tuple_payload_operands([pairs]) + b"R"
+
+
+def _assert_path_finalizer(marker: Path, load_class: bytes, check: Callable[[PickleReport], None]) -> None:
+    instance = b"\x80\x04" + load_class + _text_operand(str(marker)) + b"\x85R"
+
+    control = instance + b"."
+    check(scan_bytes(control, source="finalizer-control.pkl"))
     assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
+    retained = pickle.loads(control)
+    assert type(retained).__name__ == "DerivedPath"
     assert not marker.exists()
-    type(control_result).__del__ = _noop_del
+    type(retained).__del__ = _noop_del  # Prevent the control from touching the marker during cleanup.
 
-    report = scan_bytes(payload, source="builtins-type-dynamic-del-finalizer-rce.pkl")
-
-    _assert_suspicious_callable_attribute(report)
-
+    # POP drops the last reference during deserialization. Only the real
+    # unpickler may execute __del__; the scanner must warn in both cases.
+    dropped = instance + b"0N."
+    check(scan_bytes(dropped, source="finalizer-drop.pkl"))
     assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
+    assert pickle.loads(dropped) is None
     assert marker.exists()
+
+
+def test_scan_bytes_blocks_builtins_type_del_finalizer_rce(tmp_path: Path) -> None:
+    marker = tmp_path / "touched"
+    namespace = b"}" + _dict_setitem("__del__", _global_operand("pathlib", "Path.touch"))
+    load_class = _global_operand("builtins", "type") + b"(" + _build_path_type(marker, namespace) + b"h\x00"
+    _assert_path_finalizer(marker, load_class, _assert_suspicious_magic_method)
+
+
+@pytest.mark.parametrize(
+    ("constructor", "type_argument"),
+    [
+        ("type", None),
+        ("object.__class__", None),
+        ("type.__new__", "type"),
+        ("type.__new__", "type.__class__"),
+        ("type.__call__", "type"),
+        ("type.__call__", "type.__class__"),
+    ],
+)
+def test_scan_bytes_blocks_computed_del_finalizer(tmp_path: Path, constructor: str, type_argument: str | None) -> None:
+    marker = tmp_path / "touched"
+    load_class = _global_operand("builtins", constructor) + b"("
+    if type_argument is not None:
+        load_class += _global_operand("builtins", type_argument)
+    namespace = b"}" + _computed_del_binding() + b"s"
+    load_class += _build_path_type(marker, namespace) + b"h\x00"
+    _assert_path_finalizer(marker, load_class, _assert_suspicious_callable_attribute)
 
 
 def test_scan_bytes_fails_closed_on_dynamic_type_unknown_key_overflow(tmp_path: Path) -> None:
-    marker = tmp_path / "builtins_type_dynamic_del_overflow_marker"
-    control_payload = _builtins_type_dynamic_del_finalizer_overflow_payload(marker, drop_instance=False)
-    payload = _builtins_type_dynamic_del_finalizer_overflow_payload(marker, drop_instance=True)
-
-    control_report = scan_bytes(
-        control_payload,
-        source="builtins-type-dynamic-del-overflow-control.pkl",
-    )
-    _assert_suspicious_unknown_key_overflow(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-    type(control_result).__del__ = _noop_del
-
-    report = scan_bytes(payload, source="builtins-type-dynamic-del-overflow-rce.pkl")
-
-    _assert_suspicious_unknown_key_overflow(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
-
-
-def test_scan_bytes_blocks_type_new_dynamic_del_finalizer_rce(tmp_path: Path) -> None:
-    marker = tmp_path / "builtins_type_new_dynamic_del_finalizer_rce_marker"
-    control_payload = _builtins_type_new_dynamic_del_finalizer_payload(marker, drop_instance=False)
-    payload = _builtins_type_new_dynamic_del_finalizer_payload(marker, drop_instance=True)
-
-    control_report = scan_bytes(
-        control_payload,
-        source="builtins-type-new-dynamic-del-finalizer-control.pkl",
-    )
-    _assert_suspicious_callable_attribute(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-    type(control_result).__del__ = _noop_del
-
-    report = scan_bytes(payload, source="builtins-type-new-dynamic-del-finalizer-rce.pkl")
-
-    _assert_suspicious_callable_attribute(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
-
-
-def test_scan_bytes_blocks_type_call_dynamic_del_finalizer_rce(tmp_path: Path) -> None:
-    marker = tmp_path / "builtins_type_call_dynamic_del_finalizer_rce_marker"
-    control_payload = _builtins_type_call_dynamic_del_finalizer_payload(marker, drop_instance=False)
-    payload = _builtins_type_call_dynamic_del_finalizer_payload(marker, drop_instance=True)
-
-    control_report = scan_bytes(
-        control_payload,
-        source="builtins-type-call-dynamic-del-finalizer-control.pkl",
-    )
-    _assert_suspicious_callable_attribute(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-    type(control_result).__del__ = _noop_del
-
-    report = scan_bytes(payload, source="builtins-type-call-dynamic-del-finalizer-rce.pkl")
-
-    _assert_suspicious_callable_attribute(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
+    marker = tmp_path / "touched"
+    namespace = b"}"
+    for index in range(16):
+        namespace += _untracked_str_add_payload("pad", str(index)) + _int_operand(0) + b"s"
+    namespace += _untracked_str_add_payload("__de", "l__") + _global_operand("pathlib", "Path.touch") + b"s"
+    load_class = _global_operand("builtins", "type") + b"(" + _build_path_type(marker, namespace) + b"h\x00"
+    _assert_path_finalizer(marker, load_class, _assert_suspicious_unknown_key_overflow)
 
 
 def test_scan_bytes_blocks_dict_constructor_dynamic_type_namespace_rce(tmp_path: Path) -> None:
-    marker = tmp_path / "builtins_type_dict_constructor_dynamic_del_marker"
-    control_payload = _builtins_type_dict_constructor_dynamic_del_finalizer_payload(marker, drop_instance=False)
-    payload = _builtins_type_dict_constructor_dynamic_del_finalizer_payload(marker, drop_instance=True)
+    marker = tmp_path / "touched"
+    args = _build_path_type(marker, _del_namespace_from_pairs())
+    load_class = _global_operand("builtins", "type") + b"(" + args + b"h\x00"
+    _assert_path_finalizer(marker, load_class, _assert_suspicious_unknown_key_overflow)
 
-    control_report = scan_bytes(
-        control_payload,
-        source="builtins-type-dict-constructor-dynamic-del-control.pkl",
-    )
-    _assert_suspicious_unknown_key_overflow(control_report)
 
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-    type(control_result).__del__ = _noop_del
-
-    report = scan_bytes(payload, source="builtins-type-dict-constructor-dynamic-del-rce.pkl")
-
-    _assert_suspicious_unknown_key_overflow(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
+def _mutate_del_namespace(module: str, name: str) -> bytes:
+    # Save the empty namespace in memo 0 and mutate it through that alias.
+    return b"}\x940" + _global_operand(module, name) + b"h\x00" + _computed_del_binding() + b"\x87R0"
 
 
 @pytest.mark.parametrize(
-    ("mutator_module", "mutator_name"),
-    [
-        (b"operator", b"setitem"),
-        (b"builtins", b"dict.__setitem__"),
-        (b"builtins", b"dict.setdefault"),
-    ],
+    ("module", "name"),
+    [("operator", "setitem"), ("builtins", "dict.__setitem__"), ("builtins", "dict.setdefault")],
 )
-def test_scan_bytes_blocks_mutated_dynamic_type_namespace_rce(
-    tmp_path: Path,
-    mutator_module: bytes,
-    mutator_name: bytes,
-) -> None:
-    marker = tmp_path / f"{mutator_module.decode()}_{mutator_name.decode().replace('.', '_')}_dynamic_del_marker"
-    control_payload = _builtins_type_mutated_namespace_dynamic_del_finalizer_payload(
-        marker,
-        drop_instance=False,
-        mutator_module=mutator_module,
-        mutator_name=mutator_name,
-    )
-    payload = _builtins_type_mutated_namespace_dynamic_del_finalizer_payload(
-        marker,
-        drop_instance=True,
-        mutator_module=mutator_module,
-        mutator_name=mutator_name,
-    )
-
-    control_report = scan_bytes(
-        control_payload,
-        source=f"{mutator_module.decode()}-{mutator_name.decode()}-dynamic-del-control.pkl",
-    )
-    _assert_suspicious_callable_attribute(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-    type(control_result).__del__ = _noop_del
-
-    report = scan_bytes(
-        payload,
-        source=f"{mutator_module.decode()}-{mutator_name.decode()}-dynamic-del-rce.pkl",
-    )
-
-    _assert_suspicious_callable_attribute(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
+def test_scan_bytes_blocks_mutated_dynamic_type_namespace_rce(tmp_path: Path, module: str, name: str) -> None:
+    marker = tmp_path / "touched"
+    setup = _global_operand("builtins", "type") + _mutate_del_namespace(module, name)
+    load_class = setup + b"(" + _build_path_type(marker, b"h\x00") + b"h\x01"
+    _assert_path_finalizer(marker, load_class, _assert_suspicious_callable_attribute)
 
 
 @pytest.mark.parametrize(
-    ("mutator_module", "mutator_name"),
-    [
-        (b"builtins", b"dict.__init__"),
-        (b"builtins", b"dict.update"),
-        (b"builtins", b"dict.__ior__"),
-        (b"operator", b"ior"),
-    ],
+    ("module", "name"),
+    [("builtins", "dict.__init__"), ("builtins", "dict.update"), ("builtins", "dict.__ior__"), ("operator", "ior")],
 )
+@pytest.mark.parametrize("tracked", [True, False], ids=["tracked", "untracked"])
 def test_scan_bytes_blocks_update_mutated_dynamic_type_namespace_rce(
-    tmp_path: Path,
-    mutator_module: bytes,
-    mutator_name: bytes,
+    tmp_path: Path, module: str, name: str, tracked: bool
 ) -> None:
-    marker = tmp_path / f"{mutator_module.decode()}_{mutator_name.decode().replace('.', '_')}_dynamic_del_marker"
-    control_payload = _builtins_type_update_mutated_namespace_dynamic_del_finalizer_payload(
-        marker,
-        drop_instance=False,
-        mutator_module=mutator_module,
-        mutator_name=mutator_name,
-        tracked_source=True,
-    )
-    payload = _builtins_type_update_mutated_namespace_dynamic_del_finalizer_payload(
-        marker,
-        drop_instance=True,
-        mutator_module=mutator_module,
-        mutator_name=mutator_name,
-        tracked_source=True,
-    )
-
-    control_report = scan_bytes(
-        control_payload,
-        source=f"{mutator_module.decode()}-{mutator_name.decode()}-dynamic-del-control.pkl",
-    )
-    _assert_suspicious_callable_attribute(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-    type(control_result).__del__ = _noop_del
-
-    report = scan_bytes(
-        payload,
-        source=f"{mutator_module.decode()}-{mutator_name.decode()}-dynamic-del-rce.pkl",
-    )
-
-    _assert_suspicious_callable_attribute(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
-
-
-@pytest.mark.parametrize(
-    ("mutator_module", "mutator_name"),
-    [
-        (b"builtins", b"dict.__init__"),
-        (b"builtins", b"dict.update"),
-        (b"builtins", b"dict.__ior__"),
-        (b"operator", b"ior"),
-    ],
-)
-def test_scan_bytes_fails_closed_on_untracked_update_mutated_dynamic_type_namespace_rce(
-    tmp_path: Path,
-    mutator_module: bytes,
-    mutator_name: bytes,
-) -> None:
-    marker = tmp_path / f"{mutator_module.decode()}_{mutator_name.decode().replace('.', '_')}_untracked_update"
-    control_payload = _builtins_type_update_mutated_namespace_dynamic_del_finalizer_payload(
-        marker,
-        drop_instance=False,
-        mutator_module=mutator_module,
-        mutator_name=mutator_name,
-    )
-    payload = _builtins_type_update_mutated_namespace_dynamic_del_finalizer_payload(
-        marker,
-        drop_instance=True,
-        mutator_module=mutator_module,
-        mutator_name=mutator_name,
-    )
-
-    control_report = scan_bytes(
-        control_payload,
-        source=f"{mutator_module.decode()}-{mutator_name.decode()}-untracked-update-control.pkl",
-    )
-    _assert_suspicious_unknown_key_overflow(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-    type(control_result).__del__ = _noop_del
-
-    report = scan_bytes(
-        payload,
-        source=f"{mutator_module.decode()}-{mutator_name.decode()}-untracked-update-rce.pkl",
-    )
-
-    _assert_suspicious_unknown_key_overflow(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
+    marker = tmp_path / "touched"
+    setup = _global_operand("builtins", "type") + b"}\x940" + _global_operand(module, name)
+    if tracked:
+        source = b"}\x94" + _computed_del_binding() + b"s"
+        class_ref = b"h\x02"  # The source dictionary occupies memo 1.
+        check = _assert_suspicious_callable_attribute
+    else:
+        source = _del_namespace_from_pairs()
+        class_ref = b"h\x01"
+        check = _assert_suspicious_unknown_key_overflow
+    setup += b"h\x00" + source + b"\x86R0"
+    load_class = setup + b"(" + _build_path_type(marker, b"h\x00") + class_ref
+    _assert_path_finalizer(marker, load_class, check)
 
 
 def test_scan_bytes_blocks_dict_copy_of_mutated_dynamic_type_namespace_rce(tmp_path: Path) -> None:
-    marker = tmp_path / "builtins_type_dict_copy_mutated_dynamic_del_marker"
-    control_payload = _builtins_type_dict_copy_mutated_namespace_dynamic_del_finalizer_payload(
-        marker,
-        drop_instance=False,
-    )
-    payload = _builtins_type_dict_copy_mutated_namespace_dynamic_del_finalizer_payload(
-        marker,
-        drop_instance=True,
-    )
-
-    control_report = scan_bytes(control_payload, source="builtins-type-dict-copy-dynamic-del-control.pkl")
-    _assert_suspicious_callable_attribute(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-    type(control_result).__del__ = _noop_del
-
-    report = scan_bytes(payload, source="builtins-type-dict-copy-dynamic-del-rce.pkl")
-
-    _assert_suspicious_callable_attribute(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
+    marker = tmp_path / "touched"
+    setup = _global_operand("builtins", "type") + _mutate_del_namespace("operator", "setitem")
+    copied = _global_operand("builtins", "dict") + b"h\x00\x85R"
+    load_class = setup + b"(" + _build_path_type(marker, copied) + b"h\x01"
+    _assert_path_finalizer(marker, load_class, _assert_suspicious_callable_attribute)
 
 
 def test_scan_bytes_blocks_dup_alias_mutated_dynamic_type_namespace_rce(tmp_path: Path) -> None:
-    marker = tmp_path / "builtins_type_dup_alias_mutated_dynamic_del_marker"
-    control_payload = _builtins_type_dup_alias_mutated_namespace_dynamic_del_finalizer_payload(
-        marker,
-        drop_instance=False,
-    )
-    payload = _builtins_type_dup_alias_mutated_namespace_dynamic_del_finalizer_payload(
-        marker,
-        drop_instance=True,
-    )
-
-    control_report = scan_bytes(control_payload, source="builtins-type-dup-alias-dynamic-del-control.pkl")
-    _assert_suspicious_callable_attribute(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-    type(control_result).__del__ = _noop_del
-
-    report = scan_bytes(payload, source="builtins-type-dup-alias-dynamic-del-rce.pkl")
-
-    _assert_suspicious_callable_attribute(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
-
-
-def test_scan_bytes_blocks_object_class_type_constructor_alias_rce(tmp_path: Path) -> None:
-    marker = tmp_path / "builtins_object_class_type_constructor_alias_marker"
-    control_payload = _builtins_object_class_dynamic_del_finalizer_payload(marker, drop_instance=False)
-    payload = _builtins_object_class_dynamic_del_finalizer_payload(marker, drop_instance=True)
-
-    control_report = scan_bytes(control_payload, source="builtins-object-class-type-constructor-control.pkl")
-    _assert_suspicious_callable_attribute(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-    type(control_result).__del__ = _noop_del
-
-    report = scan_bytes(payload, source="builtins-object-class-type-constructor-rce.pkl")
-
-    _assert_suspicious_callable_attribute(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
+    marker = tmp_path / "touched"
+    # Mutate the DUP, POP it and memoize the original dictionary.
+    setup = _global_operand("builtins", "type") + b"}2" + _computed_del_binding() + b"s0\x940"
+    load_class = setup + b"(" + _build_path_type(marker, b"h\x00") + b"h\x01"
+    _assert_path_finalizer(marker, load_class, _assert_suspicious_callable_attribute)
 
 
 def test_scan_bytes_blocks_type_setattr_dynamic_del_finalizer_rce(tmp_path: Path) -> None:
-    marker = tmp_path / "builtins_type_setattr_dynamic_del_finalizer_marker"
-    control_payload = _builtins_type_setattr_dynamic_del_finalizer_payload(marker, drop_instance=False)
-    payload = _builtins_type_setattr_dynamic_del_finalizer_payload(marker, drop_instance=True)
-
-    control_report = scan_bytes(control_payload, source="builtins-type-setattr-dynamic-del-control.pkl")
-    _assert_suspicious_callable_attribute(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-    type(control_result).__del__ = _noop_del
-
-    report = scan_bytes(payload, source="builtins-type-setattr-dynamic-del-rce.pkl")
-
-    _assert_suspicious_callable_attribute(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
-
-
-@pytest.mark.parametrize(
-    ("constructor_name", "payload_factory"),
-    [
-        ("type.__new__", _builtins_type_new_dynamic_del_finalizer_payload),
-        ("type.__call__", _builtins_type_call_dynamic_del_finalizer_payload),
-    ],
-)
-def test_scan_bytes_blocks_type_constructor_type_class_alias_rce(
-    tmp_path: Path,
-    constructor_name: str,
-    payload_factory: Callable[..., bytes],
-) -> None:
-    marker = tmp_path / f"builtins_{constructor_name.replace('.', '_')}_type_class_alias_marker"
-    control_payload = payload_factory(marker, drop_instance=False, type_value_name=b"type.__class__")
-    payload = payload_factory(marker, drop_instance=True, type_value_name=b"type.__class__")
-
-    control_report = scan_bytes(control_payload, source=f"builtins-{constructor_name}-type-class-control.pkl")
-    _assert_suspicious_callable_attribute(control_report)
-
-    assert not marker.exists()
-    control_result = pickle.loads(control_payload)
-    assert type(control_result).__name__ == "DerivedPath"
-    assert not marker.exists()
-    type(control_result).__del__ = _noop_del
-
-    report = scan_bytes(payload, source=f"builtins-{constructor_name}-type-class-rce.pkl")
-
-    _assert_suspicious_callable_attribute(report)
-
-    assert not marker.exists()
-    result = pickle.loads(payload)
-    assert result is None
-    assert marker.exists()
+    marker = tmp_path / "touched"
+    setup = _global_operand("builtins", "type") + b"(" + _build_path_type(marker, b"}")
+    mutate = _global_operand("builtins", "type.__setattr__") + b"(h\x00" + _computed_del_binding() + b"tR0"
+    _assert_path_finalizer(marker, setup + mutate + b"h\x00", _assert_suspicious_callable_attribute)
 
 
 def _derived_path_instance(marker: Path, method: str) -> bytes:
@@ -5780,38 +5237,4 @@ def _touch_callback_payload(marker: Path, *, module_name: bytes, callback_name: 
     ]
     parts.extend(_short_binunicode(part.encode()) for part in marker.parts)
     parts += [b"tR", b"\x86R."]
-    return b"".join(parts)
-
-
-def _type_constructor_finalizer_payload(
-    marker: Path, *, drop_instance: bool, type_value_name: bytes = b"type", constructor_name: bytes
-) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(constructor_name), b"\x93"]
-    parts += [b"("]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(type_value_name), b"\x93"]
-    parts += [_text_operand("DerivedPath")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(type(marker).__name__.encode()), b"\x93"]
-    parts += [b"\x85", b"}", _dynamic_dunder_name_payload("del")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(b"Path.touch"), b"\x93"]
-    parts += [b"s", b"tR\x940"]
-    parts += [b"h\x00", _text_operand(str(marker)), b"\x85R"]
-    if drop_instance:
-        parts += [b"0N"]
-    parts += [b"."]
-    return b"".join(parts)
-
-
-def _type_finalizer_payload(marker: Path, *, drop_instance: bool, constructor_name: bytes) -> bytes:
-    parts = [b"\x80\x04"]
-    parts += [_short_binunicode(b"builtins"), _short_binunicode(constructor_name), b"\x93"]
-    parts += [b"(", _text_operand("DerivedPath")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(type(marker).__name__.encode()), b"\x93"]
-    parts += [b"\x85", b"}", _dynamic_dunder_name_payload("del")]
-    parts += [_short_binunicode(b"pathlib"), _short_binunicode(b"Path.touch"), b"\x93"]
-    parts += [b"s", b"tR\x940"]
-    parts += [b"h\x00", _text_operand(str(marker)), b"\x85R"]
-    if drop_instance:
-        parts += [b"0N"]
-    parts += [b"."]
     return b"".join(parts)
