@@ -12,6 +12,7 @@ import decimal
 import faulthandler
 import functools
 import io
+import itertools
 import json
 import logging
 import marshal
@@ -3303,6 +3304,23 @@ def test_scan_file_bounds_expanded_probes_for_complete_proto_prefixes(
     _assert_critical_system_finding(expanded)
 
 
+def test_trusted_scalar_prefix_keeps_priority_when_members_compete_for_probe_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A small window lets the ordinary short probe recognize the entire scalar run.
+    monkeypatch.setattr(package_api, "_TRUSTED_STORAGE_PICKLE_PROBE_BYTES", 64)
+    monkeypatch.setattr(package_api, "_MAX_PYTORCH_ZIP_PICKLE_DISCOVERY_PROBE_BYTES", 512)
+    archive_path = tmp_path / "model.pt"
+    blob = (b"N." * 32) + b"cposix\nsystem\n(S'echo hidden'\ntR."
+    _write_float_storage_zip(archive_path, blob + b" " * (-len(blob) % 4))
+    with zipfile.ZipFile(archive_path, "a") as archive:
+        archive.writestr("archive/extra", b"N" * 512)
+
+    report = scan_file(archive_path, enrich_call_graph=False)
+    assert any(n.code == "pytorch_zip_pickle_discovery_probe_budget" for n in report.notices)
+    _assert_malicious_storage_report(report, archive_path)
+
+
 def test_scan_file_preserves_short_probe_budget_before_expanding_trusted_storage(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -5421,9 +5439,27 @@ def test_scan_file_scans_pickle_after_repeated_trivial_streams(tmp_path: Path) -
     _assert_storage_pickle_detected(archive_path, storage_blob)
 
 
+def _bound_scalar_decoding(monkeypatch: pytest.MonkeyPatch, opcode: str) -> None:
+    # Allow bounded lookahead, but fail early if discovery decodes a long run stream by stream.
+    genops = package_api.pickletools.genops
+    decoded = 0
+
+    def bounded_genops(sample: Any) -> collections.abc.Iterator[Any]:
+        nonlocal decoded
+        for op in genops(sample):
+            if op[0].name == opcode:
+                decoded += 1
+                if decoded > 32:
+                    pytest.fail(f"Storage discovery decoded too many individual {opcode} streams")
+            yield op
+
+    monkeypatch.setattr(package_api.pickletools, "genops", bounded_genops)
+
+
 def test_scan_file_scans_pickle_after_repeated_trivial_streams_past_trusted_probe(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _bound_scalar_decoding(monkeypatch, "NONE")
     archive_path = tmp_path / "model.pt"
     storage_blob = (b"N." * 2048) + b"cposix\nsystem\n(S'echo hidden'\ntR."
     _assert_storage_pickle_detected(archive_path, storage_blob)
@@ -6395,22 +6431,34 @@ def test_scan_file_marks_repeated_trivial_streams_filling_expanded_probe_inconcl
     )
 
 
-def test_scan_file_bounds_repeated_trivial_streams_after_nul_padding(tmp_path: Path) -> None:
+def test_scan_file_bounds_repeated_trivial_streams_after_nul_padding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     archive_path = tmp_path / "model.pt"
-    storage_blob = b"N." + (b"\x00" * (256 * 1024 - len(b"N."))) + (b"I1\n." * (768 * 1024 // 4))
-    storage_blob += b" " * (-len(storage_blob) % 4)
+    storage_blob = b"N.".ljust(256 * 1024, b"\x00") + b"I1\n." * (768 * 1024 // 4)
     _write_float_storage_zip(archive_path, storage_blob)
 
-    start = time.monotonic()
-    report = scan_file(
-        archive_path,
-        options=ScanOptions(timeout_s=1),
-        enrich_call_graph=False,
-    )
-    elapsed = time.monotonic() - start
+    _bound_scalar_decoding(monkeypatch, "INT")
+    report = scan_file(archive_path, enrich_call_graph=False)
 
-    assert elapsed < 2.0
-    assert report.status == ScanStatus.INCONCLUSIVE
+    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.UNKNOWN)
+    assert any(
+        notice.code == "pytorch_zip_member_probe_failed"
+        and notice.location == f"{archive_path}:archive/data/0"
+        and "padding probe limit" in notice.message
+        for notice in report.notices
+    )
+
+
+def test_scan_file_reports_pytorch_zip_timeout(tmp_path: Path) -> None:
+    archive_path = tmp_path / "model.pt"
+    _write_float_storage_zip(archive_path, b"\x00" * 4)
+    with patch.object(package_api, "time") as clock:
+        clock.monotonic.side_effect = itertools.chain([0.0], itertools.repeat(1.01))
+        report = scan_file(archive_path, options=ScanOptions(timeout_s=1), enrich_call_graph=False)
+
+    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.UNKNOWN)
+    assert any(notice.code == "pytorch_zip_scan_timeout" for notice in report.notices)
 
 
 def test_trailing_candidate_consumes_repeated_trivial_streams_before_suffix_parse(

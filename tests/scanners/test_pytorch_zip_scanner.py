@@ -75,6 +75,7 @@ from tests.helpers.pickle_framework import (
     _force_framework_metadata_unresolved,
     _frame_first_large_malicious_eval_pickle_payload,
     _frame_first_raw_storage_bytes,
+    _isolated_runtime_import_path,
     _large_proto0_system_payload,
     _pickle_binint,
     _pickle_int_tuple,
@@ -2254,10 +2255,7 @@ def test_pytorch_zip_discovery_inspects_impossible_length_operand(
 ) -> None:
     storage_blob = prefix + (b"c" if has_global else b"!") + b"os\nsystem\n."
 
-    # Synthetic storage probes do not need mutable checkout or framework import paths.
-    runtime_paths = [entry for entry in sys.path if Path(entry).is_relative_to(sys.base_prefix)]
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(sys, "path", runtime_paths)
+    with _isolated_runtime_import_path():
         result = _scan_referenced_float_storage_blob(tmp_path, "overlapping_length_operand.pt", storage_blob)
 
     assert result.success is not has_global, result.to_dict(include_private_metadata=True)
@@ -5199,7 +5197,8 @@ def test_pytorch_zip_exhausted_candidates_preserve_direct_stack_global_operands(
             )
             is security_signal
         )
-    _assert_storage_probe(tmp_path, b"X\xff\xff\xff\x7f" + value, incomplete=security_signal, pad_with=b" ")
+    with _isolated_runtime_import_path():
+        _assert_storage_probe(tmp_path, b"X\xff\xff\xff\x7f" + value, incomplete=security_signal, pad_with=b" ")
 
 
 @pytest.mark.parametrize("memo_key", [0, 1])

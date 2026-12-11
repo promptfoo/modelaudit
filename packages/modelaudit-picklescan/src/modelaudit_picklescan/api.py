@@ -15,7 +15,7 @@ import tempfile
 import time
 import zipfile
 from _collections import OrderedDict as _CANONICAL_COLLECTIONS_ORDERED_DICT
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
@@ -873,6 +873,10 @@ def _discover_pytorch_zip_pickle_entries(
     deferred_padding_probe_entries: list[zipfile.ZipInfo] = []
     probed_member_count = 0
     entry_groups = (candidates, deferred_expanded_probe_entries, deferred_padding_probe_entries)
+    # Early expansion must leave room for every other member. Each phase may read
+    # a prefix and a sample. Padding verification can charge one more full read.
+    max_reads = 2 * len(entry_groups) + 1
+    can_expand_all = max_reads * sum(entry.file_size for entry in candidates) <= probe_bytes_remaining[0]
     budget_exhausted = False
     for phase, probe_entries in enumerate(entry_groups):
         for entry_index, entry in enumerate(probe_entries):
@@ -898,6 +902,7 @@ def _discover_pytorch_zip_pickle_entries(
                         deadline,
                         nul_padding_verify_bytes_remaining=nul_padding_verify_bytes_remaining,
                         max_probe_bytes=storage_probe_bytes,
+                        can_expand_all=can_expand_all,
                         defer_expanded_probe=needs_deferred_expanded_probe if phase == 0 else None,
                         defer_padding_probe=needs_deferred_padding_probe if phase < 2 else None,
                     )
@@ -1316,6 +1321,7 @@ def _trusted_storage_zip_entry_looks_like_pickle(
     *,
     nul_padding_verify_bytes_remaining: list[int] | None = None,
     max_probe_bytes: int = _TRUSTED_STORAGE_PICKLE_PROBE_BYTES,
+    can_expand_all: bool = False,
     defer_expanded_probe: list[bool] | None = None,
     defer_padding_probe: list[bool] | None = None,
 ) -> bool:
@@ -1396,17 +1402,20 @@ def _trusted_storage_zip_entry_looks_like_pickle(
             probe_bytes_remaining,
             deadline,
         )
+    # Widening a probe can flip sample_is_prefix. Recheck the short view in
+    # this frame so the recursive text proof has the same stack budget as before.
+    expanded = max_probe_bytes > _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
+    short_sample = sample[:_TRUSTED_STORAGE_PICKLE_PROBE_BYTES]
     if is_binary_pickle_candidate:
         return (
             _binary_pickle_probe_should_scan(sample, sample_is_prefix=entry.file_size > len(sample))
-            or _expanded_probe_preserves_trusted_scan(entry, sample, max_probe_bytes, _binary_pickle_probe_should_scan)
             or (
-                max_probe_bytes > _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
-                and _looks_like_binary_pickle_prefix(sample, sample_is_prefix=entry.file_size > len(sample))
+                expanded
+                and _binary_pickle_probe_should_scan(short_sample, sample_is_prefix=entry.file_size > len(short_sample))
             )
+            or (expanded and _looks_like_binary_pickle_prefix(sample, sample_is_prefix=entry.file_size > len(sample)))
         )
     if is_headerless_binary_pickle_candidate:
-        short_sample = sample[:_TRUSTED_STORAGE_PICKLE_PROBE_BYTES]
         should_scan = (
             _raw_nested_binary_candidate_should_scan(
                 sample,
@@ -1429,16 +1438,26 @@ def _trusted_storage_zip_entry_looks_like_pickle(
         ):
             defer_padding_probe[0] = True
         if (
-            max_probe_bytes > _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
+            expanded
             and entry.file_size > len(sample)
             and _complete_headerless_byte_literal_prefix_has_only_padding(sample)
         ):
             raise ValueError("trusted PyTorch storage padding probe limit reached")
         return False
+    # A full window of NONE/STOP pairs has no operands to inspect. Defer directly
+    # when the expanded probe can cover the entire member, including its unread tail.
+    if (
+        defer_expanded_probe is not None
+        and max_probe_bytes == len(sample) == _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
+        and len(sample) < entry.file_size <= _PICKLE_DISCOVERY_LONG_PROBE_BYTES
+        and can_expand_all
+        and sample.count(b"N.") * 2 == len(sample)
+    ):
+        defer_expanded_probe[0] = True
+        return False
     if is_frame_first_candidate:
         if _frame_first_trusted_storage_probe_should_scan(sample) or (
-            max_probe_bytes > _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
-            and _frame_first_trusted_storage_probe_should_scan(sample[:_TRUSTED_STORAGE_PICKLE_PROBE_BYTES])
+            expanded and _frame_first_trusted_storage_probe_should_scan(short_sample)
         ):
             return True
     elif _proto0_or_1_trusted_storage_probe_should_scan(sample, sample_is_prefix=entry.file_size > len(sample)):
@@ -1453,13 +1472,17 @@ def _trusted_storage_zip_entry_looks_like_pickle(
             defer_padding_probe[0] = True
         else:
             defer_expanded_probe[0] = True
-    if not is_frame_first_candidate and _expanded_probe_preserves_trusted_scan(
-        entry, sample, max_probe_bytes, _proto0_or_1_trusted_storage_probe_should_scan
+    if (
+        not is_frame_first_candidate
+        and expanded
+        and _proto0_or_1_trusted_storage_probe_should_scan(
+            short_sample, sample_is_prefix=entry.file_size > len(short_sample)
+        )
     ):
         return True
     if (
         not is_frame_first_candidate
-        and max_probe_bytes > _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
+        and expanded
         and _has_security_relevant_pickle_opcode(sample)
         and _looks_like_proto0_or_1_pickle(sample, sample_is_prefix=entry.file_size > len(sample))
     ):
@@ -1575,25 +1598,6 @@ def _verified_nul_padding_storage_probe_sample(
     if retained_chunks:
         return sample + b"".join(retained_chunks)
     return sample
-
-
-def _expanded_probe_preserves_trusted_scan(
-    entry: zipfile.ZipInfo,
-    sample: bytes,
-    max_probe_bytes: int,
-    predicate: Callable[..., bool],
-) -> bool:
-    """Return whether the shorter trusted probe would have scanned this member.
-
-    ``sample_is_prefix`` is derived from how much of the member the probe read, so widening the
-    probe can flip it from True to False and silently drop a member that the 4 KiB trusted probe
-    scanned. Members between the two probe sizes are exactly the window affected. Re-checking the
-    shorter view keeps a wider probe strictly additive for coverage.
-    """
-    if max_probe_bytes <= _TRUSTED_STORAGE_PICKLE_PROBE_BYTES:
-        return False
-    short_sample = sample[:_TRUSTED_STORAGE_PICKLE_PROBE_BYTES]
-    return predicate(short_sample, sample_is_prefix=entry.file_size > len(short_sample))
 
 
 def _binary_pickle_probe_should_scan(sample: bytes, *, sample_is_prefix: bool) -> bool:

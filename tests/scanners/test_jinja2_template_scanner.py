@@ -262,6 +262,13 @@ def test_low_sensitivity_does_not_downgrade_command_execution(tmp_path: Path) ->
     )
 
 
+def _scan_benign_template(path: Path) -> ScanResult:
+    # Allow for sandbox worker scheduling delays when checking for false positives.
+    result = Jinja2TemplateScanner({"sandbox_render_timeout_seconds": 5}).scan(str(path))
+    assert result.success, result.issues
+    return result
+
+
 class TestJinja2TemplateScannerFalsePositives:
     """Test that benign patterns don't cause false positives."""
 
@@ -270,8 +277,7 @@ class TestJinja2TemplateScannerFalsePositives:
         config = {"tokenizer_class": "GPT2Tokenizer", "chat_template": template}
         path = tmp_path / "data.json"
         path.write_text(json.dumps(config), encoding="utf-8")
-        result = Jinja2TemplateScanner().scan(str(path))
-        assert result.success
+        result = _scan_benign_template(path)
         assert any(c.details.get("templates_analyzed") == 1 for c in result.checks)
         assert not any(i.severity == IssueSeverity.CRITICAL for i in result.issues)
 
@@ -302,8 +308,8 @@ class TestJinja2TemplateScannerFalsePositives:
         tokenizer_file = huggingface_dir / "tokenizer_config.json"
         tokenizer_file.write_text(json.dumps(config))
 
-        result = Jinja2TemplateScanner().scan(str(tokenizer_file))
-        assert result.success and result.metadata["ml_context"]["framework"] == "huggingface"
+        result = _scan_benign_template(tokenizer_file)
+        assert result.metadata["ml_context"]["framework"] == "huggingface"
         assert any(c.details.get("templates_analyzed") == 1 for c in result.checks)
         assert not any(i.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for i in result.issues)
 
@@ -312,8 +318,7 @@ class TestJinja2TemplateScannerFalsePositives:
         template_file = tmp_path / "simple.jinja"
         template_file.write_text("Hello, {{ name }}! Welcome to {{ site }}.")
 
-        scanner = Jinja2TemplateScanner()
-        result = scanner.scan(str(template_file))
+        result = _scan_benign_template(template_file)
 
         failed_checks = [c for c in result.checks if c.status == CheckStatus.FAILED]
         assert len(failed_checks) == 0
