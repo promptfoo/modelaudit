@@ -23,7 +23,7 @@ from typing import Any, ClassVar, cast
 import numpy as np
 from modelaudit_picklescan.call_graph import import_only_reference_is_proven_trusted
 
-from ..detectors.cve_patterns import analyze_cve_patterns, enhance_scan_result_with_cve
+from ..detectors.cve_patterns import _record_cve_attributions, analyze_cve_patterns
 from ..scanner_results import mark_inconclusive_scan_result
 from ..scanner_selection import add_scanner_selection_skip_check, embedded_pickle_scanner
 from ..utils.file.detection import _LZ4_FRAME_MAGIC, read_magic_bytes
@@ -1211,42 +1211,30 @@ class JoblibScanner(BaseScanner):
 
     def _detect_cve_patterns(self, data: bytes, result: ScanResult, context: str) -> None:
         """Detect CVE-specific patterns in joblib file data."""
-        # Convert bytes to string for pattern analysis (ignore decode errors)
-        try:
-            content_str = data.decode("utf-8", errors="ignore")
-        except UnicodeDecodeError:
-            content_str = ""
+        cve_attributions = analyze_cve_patterns(data.decode("utf-8", errors="ignore"), data)
+        _record_cve_attributions(result, cve_attributions)
+        for attr in cve_attributions:
+            severity = IssueSeverity.CRITICAL if attr.severity == "CRITICAL" else IssueSeverity.WARNING
 
-        # Analyze for CVE patterns
-        cve_attributions = analyze_cve_patterns(content_str, data)
-
-        if cve_attributions:
-            # Add CVE information to result
-            enhance_scan_result_with_cve(result, [content_str], data)
-
-            # Add specific checks for each CVE found
-            for attr in cve_attributions:
-                severity = IssueSeverity.CRITICAL if attr.severity == "CRITICAL" else IssueSeverity.WARNING
-
-                result.add_check(
-                    name=f"CVE Detection: {attr.cve_id}",
-                    passed=False,
-                    message=f"Detected {attr.cve_id}: {attr.description}",
-                    severity=severity,
-                    location=f"{context}",
-                    details={
-                        "cve_id": attr.cve_id,
-                        "cvss": attr.cvss,
-                        "cwe": attr.cwe,
-                        "affected_versions": attr.affected_versions,
-                        "confidence": attr.confidence,
-                        "patterns_matched": attr.patterns_matched,
-                        "remediation": attr.remediation,
-                    },
-                    why=f"This file contains patterns associated with {attr.cve_id}, "
-                    f"a {attr.severity.lower()} vulnerability affecting {attr.affected_versions}. "
-                    f"Remediation: {attr.remediation}",
-                )
+            result.add_check(
+                name=f"CVE Detection: {attr.cve_id}",
+                passed=False,
+                message=f"Detected {attr.cve_id}: {attr.description}",
+                severity=severity,
+                location=f"{context}",
+                details={
+                    "cve_id": attr.cve_id,
+                    "cvss": attr.cvss,
+                    "cwe": attr.cwe,
+                    "affected_versions": attr.affected_versions,
+                    "confidence": attr.confidence,
+                    "patterns_matched": attr.patterns_matched.copy(),
+                    "remediation": attr.remediation,
+                },
+                why=f"This file contains patterns associated with {attr.cve_id}, "
+                f"a {attr.severity.lower()} vulnerability affecting {attr.affected_versions}. "
+                f"Remediation: {attr.remediation}",
+            )
 
     def _scan_for_joblib_specific_threats(self, data: bytes, result: ScanResult, context: str) -> None:
         """Scan for joblib-specific security threats beyond general pickle issues."""
