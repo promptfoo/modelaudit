@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ..core_results import mark_operational_scan_error
-from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, mark_inconclusive_scan_result
+from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, _add_inconclusive_format_check, mark_inconclusive_scan_result
 from ..scanner_selection import add_scanner_selection_skip_check, policy_from_config
 from ..utils.file.detection import (
     _JAX_JSON_CHECKPOINT_PREFIX_UNAVAILABLE,
@@ -705,26 +705,22 @@ class JaxCheckpointScanner(BaseScanner):
         if restore_fn is not None:
             self._add_orbax_restore_fn_check(restore_fn, path, result)
         if first_skipped is not None:
-            mark_inconclusive_scan_result(result, self._METADATA_TRAVERSAL_LIMIT_REASON)
             first_path = str(first_skipped)
-            result.add_check(
+            _add_inconclusive_format_check(
+                result,
+                path,
                 name=f"{kind} Metadata Traversal Depth Limit",
-                passed=False,
+                reason=self._METADATA_TRAVERSAL_LIMIT_REASON,
                 message=(
                     "Reached the maximum JAX metadata traversal depth. "
                     f"Skipped {limited_paths} {'path' if limited_paths == 1 else 'paths'} starting at {first_path}."
                 ),
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
+                context={
                     "context": first_path,
                     "limited_paths": limited_paths,
                     "max_metadata_traversal_depth": self._MAX_METADATA_TRAVERSAL_DEPTH,
                     "traversal_depth_cap_reached": True,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": self._METADATA_TRAVERSAL_LIMIT_REASON,
                 },
-                rule_code="S902",
             )
 
     @staticmethod
@@ -1275,20 +1271,13 @@ class JaxCheckpointScanner(BaseScanner):
     ) -> None:
         """Record incomplete Orbax metadata coverage without treating it as a security finding."""
         error_message = str(error)
-        mark_inconclusive_scan_result(result, "jax_orbax_metadata_read_failed")
-        result.add_check(
+        _add_inconclusive_format_check(
+            result,
+            str(metadata_path),
             name="Orbax Metadata Read Check",
-            passed=False,
+            reason="jax_orbax_metadata_read_failed",
             message=f"Error reading Orbax metadata: {error_message}",
-            severity=IssueSeverity.INFO,
-            location=str(metadata_path),
-            rule_code="S902",
-            details={
-                "error": error_message,
-                "file": metadata_file,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": "jax_orbax_metadata_read_failed",
-            },
+            context={"error": error_message, "file": metadata_file},
         )
 
     def _add_uninspected_orbax_checkpoint_entry(
@@ -1299,20 +1288,13 @@ class JaxCheckpointScanner(BaseScanner):
         entry_type: str,
     ) -> None:
         """Fail closed when a recognized checkpoint entry is not a regular file."""
-        mark_inconclusive_scan_result(result, self._ORBAX_CHECKPOINT_ENTRY_UNINSPECTED_REASON)
-        result.add_check(
+        _add_inconclusive_format_check(
+            result,
+            str(entry_path),
             name="Orbax Checkpoint Entry Coverage",
-            passed=False,
+            reason=self._ORBAX_CHECKPOINT_ENTRY_UNINSPECTED_REASON,
             message="Recognized Orbax/JAX checkpoint entry is not a regular file and was not inspected",
-            severity=IssueSeverity.INFO,
-            location=str(entry_path),
-            rule_code="S902",
-            details={
-                "entry": entry_path.name,
-                "entry_type": entry_type,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": self._ORBAX_CHECKPOINT_ENTRY_UNINSPECTED_REASON,
-            },
+            context={"entry": entry_path.name, "entry_type": entry_type},
         )
 
     def _handle_oversized_orbax_metadata(
@@ -1324,20 +1306,16 @@ class JaxCheckpointScanner(BaseScanner):
         result: ScanResult,
     ) -> None:
         """Fail closed on oversized Orbax metadata while scanning a bounded visible prefix."""
-        mark_inconclusive_scan_result(result, self._ORBAX_METADATA_ANALYSIS_SIZE_LIMIT_REASON)
-        result.add_check(
+        _add_inconclusive_format_check(
+            result,
+            str(metadata_path),
             name="Orbax Metadata Analysis Limit",
-            passed=False,
+            reason=self._ORBAX_METADATA_ANALYSIS_SIZE_LIMIT_REASON,
             message="Orbax metadata analysis incomplete because the file exceeds the bounded parsing limit",
-            severity=IssueSeverity.INFO,
-            location=str(metadata_path),
-            rule_code="S902",
-            details={
+            context={
                 "file": metadata_file,
                 "file_size": file_size,
                 "max_json_analysis_bytes": JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": self._ORBAX_METADATA_ANALYSIS_SIZE_LIMIT_REASON,
             },
         )
         try:
@@ -1411,20 +1389,13 @@ class JaxCheckpointScanner(BaseScanner):
                 self._analyze_orbax_metadata(metadata, str(metadata_path), result)
 
             except json.JSONDecodeError as e:
-                mark_inconclusive_scan_result(result, "jax_orbax_metadata_parse_failed")
-                result.add_check(
+                _add_inconclusive_format_check(
+                    result,
+                    str(metadata_path),
                     name="Orbax Metadata JSON Validation",
-                    passed=False,
+                    reason="jax_orbax_metadata_parse_failed",
                     message=f"Invalid JSON in Orbax metadata: {e}",
-                    severity=IssueSeverity.INFO,
-                    location=str(metadata_path),
-                    rule_code="S902",
-                    details={
-                        "error": str(e),
-                        "file": metadata_file,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": "jax_orbax_metadata_parse_failed",
-                    },
+                    context={"error": str(e), "file": metadata_file},
                 )
             except Exception as e:
                 self._add_orbax_metadata_read_failure(
@@ -1441,22 +1412,16 @@ class JaxCheckpointScanner(BaseScanner):
         for checkpoint_file in path_obj.iterdir():
             directory_entries_seen += 1
             if directory_entries_seen > self.max_orbax_directory_entries:
-                mark_inconclusive_scan_result(result, self._ORBAX_DIRECTORY_ENTRY_COUNT_LIMIT_REASON)
-                result.add_check(
+                _add_inconclusive_format_check(
+                    result,
+                    path,
                     name="Orbax Directory Entry Count Limit",
-                    passed=False,
+                    reason=self._ORBAX_DIRECTORY_ENTRY_COUNT_LIMIT_REASON,
                     message=(
                         "Reached the maximum number of Orbax directory entries to inspect; "
                         "additional entries were skipped"
                     ),
-                    severity=IssueSeverity.INFO,
-                    location=path,
-                    details={
-                        "max_orbax_directory_entries": self.max_orbax_directory_entries,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": self._ORBAX_DIRECTORY_ENTRY_COUNT_LIMIT_REASON,
-                    },
-                    rule_code="S902",
+                    context={"max_orbax_directory_entries": self.max_orbax_directory_entries},
                 )
                 break
             if not self._is_orbax_checkpoint_entry_name(checkpoint_file.name):
@@ -1479,22 +1444,16 @@ class JaxCheckpointScanner(BaseScanner):
                 continue
             checkpoint_files_seen += 1
             if checkpoint_files_seen > self.max_orbax_checkpoint_files:
-                mark_inconclusive_scan_result(result, self._ORBAX_CHECKPOINT_FILE_COUNT_LIMIT_REASON)
-                result.add_check(
+                _add_inconclusive_format_check(
+                    result,
+                    path,
                     name="Orbax Checkpoint File Count Limit",
-                    passed=False,
+                    reason=self._ORBAX_CHECKPOINT_FILE_COUNT_LIMIT_REASON,
                     message=(
                         "Reached the maximum number of Orbax checkpoint files to inspect; "
                         "additional checkpoint entries were skipped"
                     ),
-                    severity=IssueSeverity.INFO,
-                    location=path,
-                    details={
-                        "max_orbax_checkpoint_files": self.max_orbax_checkpoint_files,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": self._ORBAX_CHECKPOINT_FILE_COUNT_LIMIT_REASON,
-                    },
-                    rule_code="S902",
+                    context={"max_orbax_checkpoint_files": self.max_orbax_checkpoint_files},
                 )
                 break
             with suppress(OSError):
@@ -1595,20 +1554,13 @@ class JaxCheckpointScanner(BaseScanner):
                 )
 
         except Exception as e:
-            mark_inconclusive_scan_result(result, "jax_checkpoint_file_scan_failed")
-            result.add_check(
+            _add_inconclusive_format_check(
+                result,
+                path,
                 name="Checkpoint File Scan",
-                passed=False,
+                reason="jax_checkpoint_file_scan_failed",
                 message=f"Error scanning checkpoint file: {e}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "error": str(e),
-                    "error_type": type(e).__name__,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "jax_checkpoint_file_scan_failed",
-                },
-                rule_code="S902",
+                context={"error": str(e), "error_type": type(e).__name__},
             )
 
     def _scan_pickle_checkpoint(self, path: str, result: ScanResult) -> None:
@@ -1621,22 +1573,16 @@ class JaxCheckpointScanner(BaseScanner):
             if len(data) > self.max_pickle_scan_bytes:
                 data = data[: self.max_pickle_scan_bytes]
                 pickle_prefix_truncated = True
-                mark_inconclusive_scan_result(result, self._PICKLE_SCAN_LIMIT_REASON)
-                result.add_check(
+                _add_inconclusive_format_check(
+                    result,
+                    path,
                     name="Pickle Checkpoint Prefix Scan Limit",
-                    passed=False,
+                    reason=self._PICKLE_SCAN_LIMIT_REASON,
                     message=(
                         f"Only the first {self.max_pickle_scan_bytes} bytes of the pickle checkpoint were "
                         "inspected for opcode patterns"
                     ),
-                    severity=IssueSeverity.INFO,
-                    location=path,
-                    details={
-                        "max_pickle_scan_bytes": self.max_pickle_scan_bytes,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": self._PICKLE_SCAN_LIMIT_REASON,
-                    },
-                    rule_code="S902",
+                    context={"max_pickle_scan_bytes": self.max_pickle_scan_bytes},
                 )
 
             pickle_stack: list[Any] = []
@@ -1854,38 +1800,25 @@ class JaxCheckpointScanner(BaseScanner):
             result.merge(self.scan_pickle_pattern_text(path, data.decode("utf-8", errors="ignore")))
 
         except Exception as e:
-            mark_inconclusive_scan_result(result, "jax_pickle_scan_failed")
-            result.add_check(
+            _add_inconclusive_format_check(
+                result,
+                path,
                 name="Pickle Checkpoint Scan",
-                passed=False,
+                reason="jax_pickle_scan_failed",
                 message=f"Error scanning pickle checkpoint: {e}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "error": str(e),
-                    "error_type": type(e).__name__,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "jax_pickle_scan_failed",
-                },
-                rule_code="S902",
+                context={"error": str(e), "error_type": type(e).__name__},
             )
 
     def _scan_numpy_checkpoint(self, path: str, result: ScanResult) -> None:
         """Scan NumPy-based JAX checkpoint."""
         if not HAS_NUMPY:
-            mark_inconclusive_scan_result(result, "jax_numpy_analysis_unavailable")
-            result.add_check(
+            _add_inconclusive_format_check(
+                result,
+                path,
                 name="NumPy Library Check",
-                passed=False,
+                reason="jax_numpy_analysis_unavailable",
                 message="NumPy not available for checkpoint analysis",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "required_library": "numpy",
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "jax_numpy_analysis_unavailable",
-                },
-                rule_code="S902",
+                context={"required_library": "numpy"},
             )
             return
 
@@ -1918,40 +1851,26 @@ class JaxCheckpointScanner(BaseScanner):
                 )
 
         except Exception as e:
-            mark_inconclusive_scan_result(result, "jax_numpy_load_failed")
-            result.add_check(
+            _add_inconclusive_format_check(
+                result,
+                path,
                 name="NumPy Checkpoint Load",
-                passed=False,
+                reason="jax_numpy_load_failed",
                 message=f"Error loading NumPy checkpoint: {e}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "error": str(e),
-                    "error_type": type(e).__name__,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "jax_numpy_load_failed",
-                },
-                rule_code="S902",
+                context={"error": str(e), "error_type": type(e).__name__},
             )
 
     def _scan_json_checkpoint(self, path: str, result: ScanResult) -> None:
         """Scan JSON-based checkpoint metadata."""
         file_size = os.path.getsize(path)
         if file_size > JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES:
-            mark_inconclusive_scan_result(result, self._JSON_ANALYSIS_SIZE_LIMIT_REASON)
-            result.add_check(
+            _add_inconclusive_format_check(
+                result,
+                path,
                 name="JSON Checkpoint Analysis Limit",
-                passed=False,
+                reason=self._JSON_ANALYSIS_SIZE_LIMIT_REASON,
                 message="JSON checkpoint analysis incomplete because the file exceeds the bounded parsing limit",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "file_size": file_size,
-                    "max_json_analysis_bytes": JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": self._JSON_ANALYSIS_SIZE_LIMIT_REASON,
-                },
-                rule_code="S902",
+                context={"file_size": file_size, "max_json_analysis_bytes": JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES},
             )
             try:
                 self._scan_bounded_json_prefix_patterns(path, result)
@@ -1996,35 +1915,22 @@ class JaxCheckpointScanner(BaseScanner):
             self._check_metadata_patterns(values, path, result)
 
         except json.JSONDecodeError as e:
-            mark_inconclusive_scan_result(result, "jax_json_parse_failed")
-            result.add_check(
+            _add_inconclusive_format_check(
+                result,
+                path,
                 name="JSON Checkpoint Validation",
-                passed=False,
+                reason="jax_json_parse_failed",
                 message=f"Invalid JSON in checkpoint: {e}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "error": str(e),
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "jax_json_parse_failed",
-                },
-                rule_code="S902",
+                context={"error": str(e)},
             )
         except Exception as e:
-            mark_inconclusive_scan_result(result, "jax_json_scan_failed")
-            result.add_check(
+            _add_inconclusive_format_check(
+                result,
+                path,
                 name="JSON Checkpoint Scan",
-                passed=False,
+                reason="jax_json_scan_failed",
                 message=f"Error scanning JSON checkpoint: {e}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "error": str(e),
-                    "error_type": type(e).__name__,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "jax_json_scan_failed",
-                },
-                rule_code="S902",
+                context={"error": str(e), "error_type": type(e).__name__},
             )
         self._scan_jinja_json_overlap(path, result)
         self._scan_xgboost_json_overlap(path, result)
