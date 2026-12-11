@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 from urllib.parse import urlparse
 
-from ..scanner_results import mark_inconclusive_scan_result
+from ..scanner_results import _add_inconclusive_format_check, mark_inconclusive_scan_result
 from ..utils import is_absolute_archive_path, is_critical_system_path, is_within_directory, sanitize_archive_path
 from ..utils.file.detection import (
     detect_file_format,
@@ -29,6 +29,10 @@ try:
     HAS_YAML = True
 except Exception:
     HAS_YAML = False
+
+_DECOMPRESSION_CHECK = "Layer Decompression Budget Check"
+_EXTRACTION_CHECK = "Layer Extraction Budget Check"
+_TAR_STRUCTURE_CHECK = "Layer TAR Structure Check"
 
 CRITICAL_SYSTEM_PATHS = [
     "/etc",
@@ -301,6 +305,20 @@ class _LayerLinkResolutionState:
         return True
 
 
+def _member_extraction_failed(
+    result: ScanResult, manifest_path: str, layer_ref: str, name: str
+) -> _LayerPayloadScanOutcome:
+    _add_inconclusive_format_check(
+        result,
+        f"{manifest_path}:{layer_ref}:{name}",
+        name="Layer Member Extraction",
+        reason="oci_member_extraction_failed",
+        message=f"Layer member {name} was not extracted from {layer_ref}",
+        context={"layer": layer_ref, "member": name},
+    )
+    return _LayerPayloadScanOutcome(success=False)
+
+
 class OciLayerScanner(BaseScanner):
     """Scanner for OCI/Artifactory manifest files with .tar.gz layers."""
 
@@ -341,17 +359,12 @@ class OciLayerScanner(BaseScanner):
     _REMOTE_LAYER_REF_SCHEMES: ClassVar[frozenset[str]] = frozenset({"http", "https", "s3", "gs", "oci"})
 
     @staticmethod
-    def _mark_incomplete_coverage(result: ScanResult, reason: str) -> None:
-        """Record OCI content that could not be inspected without reporting a security finding."""
-        mark_inconclusive_scan_result(result, reason)
-
-    @classmethod
-    def _merge_nested_result(cls, result: ScanResult, nested_result: ScanResult, *member_path_segments: str) -> None:
+    def _merge_nested_result(result: ScanResult, nested_result: ScanResult, *member_path_segments: str) -> None:
         """Merge embedded analysis without replacing manifest identity or incomplete coverage."""
         existing_reasons = list(result.metadata.get("scan_outcome_reasons", []))
         result.merge_member_result(nested_result, *member_path_segments)
         for reason in existing_reasons:
-            cls._mark_incomplete_coverage(result, reason)
+            mark_inconclusive_scan_result(result, reason)
 
     def __init__(self, config: dict[str, Any] | None = None):
         super().__init__(config)
@@ -404,84 +417,6 @@ class OciLayerScanner(BaseScanner):
         except (OverflowError, TypeError, ValueError):
             return default
         return normalized_value if math.isfinite(normalized_value) else default
-
-    def _add_layer_budget_check(
-        self,
-        result: ScanResult,
-        *,
-        manifest_path: str,
-        layer_ref: str,
-        reason: str,
-        message: str,
-        details: dict[str, Any],
-    ) -> None:
-        self._mark_incomplete_coverage(result, reason)
-        result.add_check(
-            name="Layer Decompression Budget Check",
-            passed=False,
-            message=message,
-            severity=IssueSeverity.INFO,
-            location=f"{manifest_path}:{layer_ref}",
-            details={
-                "layer": layer_ref,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": reason,
-                **details,
-            },
-            rule_code="S902",
-        )
-
-    def _add_layer_extraction_budget_check(
-        self,
-        result: ScanResult,
-        *,
-        manifest_path: str,
-        layer_ref: str,
-        reason: str,
-        message: str,
-        details: dict[str, Any],
-    ) -> None:
-        self._mark_incomplete_coverage(result, reason)
-        result.add_check(
-            name="Layer Extraction Budget Check",
-            passed=False,
-            message=message,
-            severity=IssueSeverity.INFO,
-            location=f"{manifest_path}:{layer_ref}",
-            details={
-                "layer": layer_ref,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": reason,
-                **details,
-            },
-            rule_code="S902",
-        )
-
-    def _add_layer_tar_structure_check(
-        self,
-        result: ScanResult,
-        *,
-        manifest_path: str,
-        layer_ref: str,
-        reason: str,
-        message: str,
-        details: dict[str, Any],
-    ) -> None:
-        self._mark_incomplete_coverage(result, reason)
-        result.add_check(
-            name="Layer TAR Structure Check",
-            passed=False,
-            message=message,
-            severity=IssueSeverity.INFO,
-            location=f"{manifest_path}:{layer_ref}",
-            details={
-                "layer": layer_ref,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": reason,
-                **details,
-            },
-            rule_code="S902",
-        )
 
     def _gzip_stream_metrics(
         self,
@@ -1015,53 +950,32 @@ class OciLayerScanner(BaseScanner):
         """Extract and scan one validated member payload under the display member's identity."""
         name = display_member.name
         if payload_member is None:
-            self._mark_incomplete_coverage(result, "oci_member_extraction_failed")
-            result.add_check(
-                name="Layer Member Extraction",
-                passed=False,
-                message=f"Layer member {name} was not extracted from {layer_ref}",
-                severity=IssueSeverity.INFO,
-                location=f"{manifest_path}:{layer_ref}:{name}",
-                details={
-                    "layer": layer_ref,
-                    "member": name,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "oci_member_extraction_failed",
-                },
-                rule_code="S902",
-            )
-            return _LayerPayloadScanOutcome(success=False)
+            return _member_extraction_failed(result, manifest_path, layer_ref, name)
 
         payload_size = max(0, payload_member.size)
         if self.max_layer_file_size > 0 and payload_size > self.max_layer_file_size:
-            self._mark_incomplete_coverage(result, "oci_member_size_limit_exceeded")
-            details: dict[str, Any] = {
-                "layer": layer_ref,
-                "member": name,
-                "size": payload_size,
-                "max_file_size": self.max_layer_file_size,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": "oci_member_size_limit_exceeded",
-            }
-            if payload_member is not display_member:
-                details["target_member"] = payload_member.name
-            result.add_check(
+            _add_inconclusive_format_check(
+                result,
+                f"{manifest_path}:{layer_ref}:{name}",
                 name="Layer Member Size Check",
-                passed=False,
+                reason="oci_member_size_limit_exceeded",
                 message=(
                     f"Layer member {name} resolves to a payload that is too large to scan: "
                     f"{payload_size} bytes (max: {self.max_layer_file_size})"
                 ),
-                severity=IssueSeverity.INFO,
-                location=f"{manifest_path}:{layer_ref}:{name}",
-                details=details,
-                rule_code="S902",
+                context={
+                    "layer": layer_ref,
+                    "member": name,
+                    "size": payload_size,
+                    "max_file_size": self.max_layer_file_size,
+                },
+                details={"target_member": payload_member.name} if payload_member is not display_member else None,
             )
             return _LayerPayloadScanOutcome(success=False)
 
         projected_extracted_bytes = extracted_member_bytes + payload_size
         if self.max_layer_extracted_bytes > 0 and projected_extracted_bytes > self.max_layer_extracted_bytes:
-            details = {
+            details: dict[str, Any] = {
                 "member": name,
                 "member_size": payload_size,
                 "extracted_bytes": projected_extracted_bytes,
@@ -1070,10 +984,11 @@ class OciLayerScanner(BaseScanner):
             }
             if payload_member is not display_member:
                 details["target_member"] = payload_member.name
-            self._add_layer_extraction_budget_check(
+            _add_inconclusive_format_check(
                 result,
-                manifest_path=manifest_path,
-                layer_ref=layer_ref,
+                f"{manifest_path}:{layer_ref}",
+                name=_EXTRACTION_CHECK,
+                context={"layer": layer_ref},
                 reason="oci_layer_extracted_size_exceeded",
                 message=(
                     f"Layer {self._normalize_layer_ref(layer_ref)} extracted member bytes exceed limit "
@@ -1094,10 +1009,11 @@ class OciLayerScanner(BaseScanner):
             }
             if payload_member is not display_member:
                 details["target_member"] = payload_member.name
-            self._add_layer_extraction_budget_check(
+            _add_inconclusive_format_check(
                 result,
-                manifest_path=manifest_path,
-                layer_ref=layer_ref,
+                f"{manifest_path}:{layer_ref}",
+                name=_EXTRACTION_CHECK,
+                context={"layer": layer_ref},
                 reason="oci_total_extracted_size_exceeded",
                 message=(
                     "OCI manifest extracted member bytes exceed total limit "
@@ -1112,22 +1028,7 @@ class OciLayerScanner(BaseScanner):
         except (KeyError, OSError, tarfile.TarError):
             fileobj = None
         if fileobj is None:
-            self._mark_incomplete_coverage(result, "oci_member_extraction_failed")
-            result.add_check(
-                name="Layer Member Extraction",
-                passed=False,
-                message=f"Layer member {name} was not extracted from {layer_ref}",
-                severity=IssueSeverity.INFO,
-                location=f"{manifest_path}:{layer_ref}:{name}",
-                details={
-                    "layer": layer_ref,
-                    "member": name,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "oci_member_extraction_failed",
-                },
-                rule_code="S902",
-            )
-            return _LayerPayloadScanOutcome(success=False)
+            return _member_extraction_failed(result, manifest_path, layer_ref, name)
 
         header_prefix = b""
         tmp_path: str | None = None
@@ -1301,19 +1202,13 @@ class OciLayerScanner(BaseScanner):
                 else:
                     raise
         except Exception as e:
-            self._mark_incomplete_coverage(result, "oci_manifest_parse_failed")
-            result.add_check(
+            _add_inconclusive_format_check(
+                result,
+                path,
                 name="OCI Manifest Parse",
-                passed=False,
+                reason="oci_manifest_parse_failed",
                 message=f"Error parsing manifest: {e}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "exception_type": type(e).__name__,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "oci_manifest_parse_failed",
-                },
-                rule_code="S902",
+                context={"exception_type": type(e).__name__},
             )
             result.finish(success=False)
             return result
@@ -1326,6 +1221,7 @@ class OciLayerScanner(BaseScanner):
         total_extraction_budget_exhausted = False
 
         for layer_ref in layer_paths:
+            layer_location = f"{path}:{layer_ref}"
             normalized_layer_ref = self._normalize_layer_ref(layer_ref)
             layer_path, is_safe = sanitize_archive_path(layer_ref, manifest_dir)
 
@@ -1336,7 +1232,7 @@ class OciLayerScanner(BaseScanner):
                     passed=False,
                     message=f"Layer reference {layer_ref} attempted path traversal outside manifest directory",
                     severity=IssueSeverity.CRITICAL,
-                    location=f"{path}:{layer_ref}",
+                    location=layer_location,
                     details={"layer": layer_ref, "resolved_path": layer_path},
                     rule_code="S405",
                 )
@@ -1345,36 +1241,23 @@ class OciLayerScanner(BaseScanner):
             if not os.path.exists(layer_path):
                 if self._is_remote_layer_ref(layer_ref):
                     scan_complete = False
-                    self._mark_incomplete_coverage(result, "oci_remote_layer_unavailable")
-                    result.add_check(
+                    _add_inconclusive_format_check(
+                        result,
+                        layer_location,
                         name="Remote Layer Resolution Check",
-                        passed=False,
+                        reason="oci_remote_layer_unavailable",
                         message=f"Remote layer was not scanned because it is not available locally: {layer_ref}",
-                        severity=IssueSeverity.INFO,
-                        location=f"{path}:{layer_ref}",
-                        details={
-                            "layer": layer_ref,
-                            "resolved_path": layer_path,
-                            "analysis_incomplete": True,
-                            "scan_outcome_reason": "oci_remote_layer_unavailable",
-                        },
-                        rule_code="S902",
+                        context={"layer": layer_ref, "resolved_path": layer_path},
                     )
                     continue
                 scan_complete = False
-                self._mark_incomplete_coverage(result, "oci_layer_missing")
-                result.add_check(
+                _add_inconclusive_format_check(
+                    result,
+                    layer_location,
                     name="Layer File Existence Check",
-                    passed=False,
+                    reason="oci_layer_missing",
                     message=f"Layer not found: {layer_ref}",
-                    severity=IssueSeverity.INFO,
-                    location=f"{path}:{layer_ref}",
-                    details={
-                        "layer": layer_ref,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": "oci_layer_missing",
-                    },
-                    rule_code="S902",
+                    context={"layer": layer_ref},
                 )
                 continue
             try:
@@ -1383,25 +1266,21 @@ class OciLayerScanner(BaseScanner):
                 layer_size = os.path.getsize(layer_path)
                 if self.max_layer_file_size > 0 and layer_size > self.max_layer_file_size:
                     scan_complete = False
-                    self._mark_incomplete_coverage(result, "oci_layer_size_limit_exceeded")
-                    result.add_check(
+                    _add_inconclusive_format_check(
+                        result,
+                        layer_location,
                         name="Layer File Size Check",
-                        passed=False,
+                        reason="oci_layer_size_limit_exceeded",
                         message=(
                             f"Layer {normalized_layer_ref} is too large to scan: "
                             f"{layer_size} bytes (max: {self.max_layer_file_size})"
                         ),
-                        severity=IssueSeverity.INFO,
-                        location=f"{path}:{layer_ref}",
-                        details={
+                        context={
                             "layer": layer_ref,
                             "normalized_layer": normalized_layer_ref,
                             "size": layer_size,
                             "max_file_size": self.max_layer_file_size,
-                            "analysis_incomplete": True,
-                            "scan_outcome_reason": "oci_layer_size_limit_exceeded",
                         },
-                        rule_code="S902",
                     )
                     continue
 
@@ -1414,10 +1293,11 @@ class OciLayerScanner(BaseScanner):
                 }
                 if gzip_metrics.failure in gzip_structure_budget_failures:
                     scan_complete = False
-                    self._add_layer_budget_check(
+                    _add_inconclusive_format_check(
                         result,
-                        manifest_path=path,
-                        layer_ref=layer_ref,
+                        layer_location,
+                        name=_DECOMPRESSION_CHECK,
+                        context={"layer": layer_ref},
                         reason="oci_layer_gzip_structure_limit_exceeded",
                         message=(
                             f"Layer {normalized_layer_ref} gzip structure exceeded safety limits: "
@@ -1436,10 +1316,11 @@ class OciLayerScanner(BaseScanner):
                 preflight_member_limit: int | None = None
                 if tar_metrics is not None and tar_metrics.pax_size_override_seen:
                     scan_complete = False
-                    self._add_layer_tar_structure_check(
+                    _add_inconclusive_format_check(
                         result,
-                        manifest_path=path,
-                        layer_ref=layer_ref,
+                        layer_location,
+                        name=_TAR_STRUCTURE_CHECK,
+                        context={"layer": layer_ref},
                         reason="oci_layer_tar_size_override_unsupported",
                         message=(
                             f"Layer {normalized_layer_ref} uses a PAX size override that cannot be "
@@ -1455,10 +1336,11 @@ class OciLayerScanner(BaseScanner):
                         continue
                 if tar_metrics is not None and tar_metrics.metadata_limit_exceeded:
                     scan_complete = False
-                    self._add_layer_budget_check(
+                    _add_inconclusive_format_check(
                         result,
-                        manifest_path=path,
-                        layer_ref=layer_ref,
+                        layer_location,
+                        name=_DECOMPRESSION_CHECK,
+                        context={"layer": layer_ref},
                         reason="oci_layer_tar_metadata_limit_exceeded",
                         message=(
                             f"Layer {normalized_layer_ref} TAR metadata exceeded limit "
@@ -1482,10 +1364,11 @@ class OciLayerScanner(BaseScanner):
                 compressed_budget_size = gzip_metrics.compressed_size or layer_size
                 if gzip_metrics.size_exceeded:
                     scan_complete = False
-                    self._add_layer_budget_check(
+                    _add_inconclusive_format_check(
                         result,
-                        manifest_path=path,
-                        layer_ref=layer_ref,
+                        layer_location,
+                        name=_DECOMPRESSION_CHECK,
+                        context={"layer": layer_ref},
                         reason="oci_layer_decompressed_size_exceeded",
                         message=(
                             f"Layer {normalized_layer_ref} decompressed size exceeded limit "
@@ -1504,10 +1387,11 @@ class OciLayerScanner(BaseScanner):
                 if gzip_metrics.ratio_exceeded:
                     scan_complete = False
                     ratio = gzip_metrics.ratio_decompressed_size / gzip_metrics.ratio_compressed_size
-                    self._add_layer_budget_check(
+                    _add_inconclusive_format_check(
                         result,
-                        manifest_path=path,
-                        layer_ref=layer_ref,
+                        layer_location,
+                        name=_DECOMPRESSION_CHECK,
+                        context={"layer": layer_ref},
                         reason="oci_layer_decompression_ratio_exceeded",
                         message=(
                             f"Layer {normalized_layer_ref} decompression ratio exceeded limit "
@@ -1533,10 +1417,11 @@ class OciLayerScanner(BaseScanner):
                     and not tar_metrics.is_complete
                 ):
                     scan_complete = False
-                    self._add_layer_tar_structure_check(
+                    _add_inconclusive_format_check(
                         result,
-                        manifest_path=path,
-                        layer_ref=layer_ref,
+                        layer_location,
+                        name=_TAR_STRUCTURE_CHECK,
+                        context={"layer": layer_ref},
                         reason="oci_layer_tar_structure_incomplete",
                         message=(
                             f"Layer {normalized_layer_ref} bounded TAR preflight ended with "
@@ -1565,10 +1450,11 @@ class OciLayerScanner(BaseScanner):
                 if raw_entries_exceeded_limit or hidden_entry_hard_limit_exceeded:
                     assert tar_metrics is not None
                     scan_complete = False
-                    self._add_layer_budget_check(
+                    _add_inconclusive_format_check(
                         result,
-                        manifest_path=path,
-                        layer_ref=layer_ref,
+                        layer_location,
+                        name=_DECOMPRESSION_CHECK,
+                        context={"layer": layer_ref},
                         reason="oci_layer_entry_count_exceeded",
                         message=(
                             f"Layer {normalized_layer_ref} contains too many entries/raw TAR entries "
@@ -1611,13 +1497,14 @@ class OciLayerScanner(BaseScanner):
                         layer_entry_count += 1
                         if layer_entry_count > self.max_layer_entries:
                             scan_complete = False
-                            self._add_layer_budget_check(
+                            _add_inconclusive_format_check(
                                 result,
-                                manifest_path=path,
-                                layer_ref=layer_ref,
+                                layer_location,
+                                name=_DECOMPRESSION_CHECK,
+                                context={"layer": layer_ref},
                                 reason="oci_layer_entry_count_exceeded",
                                 message=(
-                                    f"Layer {self._normalize_layer_ref(layer_ref)} contains too many entries "
+                                    f"Layer {normalized_layer_ref} contains too many entries "
                                     f"({layer_entry_count} > {self.max_layer_entries})"
                                 ),
                                 details={"entries": layer_entry_count, "max_entries": self.max_layer_entries},
@@ -1684,26 +1571,21 @@ class OciLayerScanner(BaseScanner):
                             )
                             if link_resolution_state.exhausted:
                                 scan_complete = False
-                                reason = "oci_link_resolution_limit_exceeded"
-                                self._mark_incomplete_coverage(result, reason)
-                                result.add_check(
+                                _add_inconclusive_format_check(
+                                    result,
+                                    f"{layer_location}:{link_member.name}",
                                     name="Layer Link Resolution Budget Check",
-                                    passed=False,
+                                    reason="oci_link_resolution_limit_exceeded",
                                     message=(
-                                        f"Layer {self._normalize_layer_ref(layer_ref)} link resolution exceeded "
+                                        f"Layer {normalized_layer_ref} link resolution exceeded "
                                         f"the bounded work limit ({link_resolution_state.max_steps} steps)"
                                     ),
-                                    severity=IssueSeverity.INFO,
-                                    location=f"{path}:{layer_ref}:{link_member.name}",
-                                    details={
+                                    context={
                                         "layer": layer_ref,
                                         "member": link_member.name,
                                         "resolution_steps": link_resolution_state.steps,
                                         "max_resolution_steps": link_resolution_state.max_steps,
-                                        "analysis_incomplete": True,
-                                        "scan_outcome_reason": reason,
                                     },
-                                    rule_code="S902",
                                 )
                                 break
                             payload_key = (
@@ -1735,19 +1617,13 @@ class OciLayerScanner(BaseScanner):
                                 break
             except Exception as e:
                 scan_complete = False
-                self._mark_incomplete_coverage(result, "oci_layer_processing_failed")
-                result.add_check(
+                _add_inconclusive_format_check(
+                    result,
+                    layer_location,
                     name="Layer Processing",
-                    passed=False,
+                    reason="oci_layer_processing_failed",
                     message=f"Error processing layer {layer_ref}: {e}",
-                    severity=IssueSeverity.INFO,
-                    location=f"{path}:{layer_ref}",
-                    details={
-                        "exception_type": type(e).__name__,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": "oci_layer_processing_failed",
-                    },
-                    rule_code="S902",
+                    context={"exception_type": type(e).__name__},
                 )
             if total_extraction_budget_exhausted:
                 break

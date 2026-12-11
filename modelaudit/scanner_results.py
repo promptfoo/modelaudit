@@ -272,6 +272,29 @@ def mark_inconclusive_scan_result(scan_result: "ScanResult", reason: str) -> Non
     scan_result._refresh_metadata_dependent_state()
 
 
+def _add_inconclusive_format_check(
+    result: "ScanResult",
+    location: str,
+    *,
+    name: str,
+    reason: str,
+    message: str,
+    context: dict[str, Any],
+    details: dict[str, Any] | None = None,
+) -> None:
+    """Mark the scan inconclusive and explain the coverage gap in an informational S902 check."""
+    mark_inconclusive_scan_result(result, reason)
+    result.add_check(
+        name=name,
+        passed=False,
+        message=message,
+        severity=IssueSeverity.INFO,
+        location=location,
+        details={**context, "analysis_incomplete": True, "scan_outcome_reason": reason, **(details or {})},
+        rule_code="S902",
+    )
+
+
 def normalize_unclassified_scan_failure(scan_result: "ScanResult") -> None:
     """Fail closed when a scanner reports success=False without explicit outcome metadata."""
     if scan_result.success:
