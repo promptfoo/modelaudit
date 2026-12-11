@@ -3439,7 +3439,7 @@ class TestNetworkCommDetector:
         "request_source",
         [
             "image_url: str = 'https://huggingface.co/org/model/resolve/main/sample.png'\n"
-            "requests.get(image_url, stream=True)",
+            + "requests.get(image_url, stream=True)",
             "requests.get('https://huggingface.co/org/model/resolve/main/sample.png', stream=True)",
         ],
     )
