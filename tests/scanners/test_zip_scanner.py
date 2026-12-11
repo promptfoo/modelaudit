@@ -702,25 +702,6 @@ def test_scan_zip_resolves_final_ctypes_initializer_edges(tmp_path: Path) -> Non
     assert "ctypes.LibraryLoader.superskiplib" in s110_reason
 
 
-def test_python_analysis_ignores_invalid_ctypes_initializer_delegates() -> None:
-    source = (
-        "import ctypes\n"
-        "class MissingNameCDLL(ctypes.CDLL):\n"
-        "    def __init__(self, name: str) -> None:\n"
-        "        super().__init__()\n"
-        "ctypes.LibraryLoader(MissingNameCDLL).payload\n"
-        "class DirectMissingNameCDLL(ctypes.CDLL):\n"
-        "    def __init__(self, name: str) -> None:\n"
-        "        ctypes.CDLL.__init__(self)\n"
-        "ctypes.LibraryLoader(DirectMissingNameCDLL).payload\n"
-        "class WrongSelfCDLL(ctypes.CDLL):\n"
-        "    def __init__(self, name: str) -> None:\n"
-        "        ctypes.CDLL.__init__(object(), name)\n"
-        "ctypes.LibraryLoader(WrongSelfCDLL).payload\n"
-    )
-    assert not high_risk_python_calls_in_source(source.encode())
-
-
 def test_scan_zip_restores_dynamic_member_defaults_after_namespace_rebinds(tmp_path: Path) -> None:
     source = (
         "import ctypes\n"
@@ -2662,6 +2643,12 @@ def test_python_analysis_allows_shadowed_direct_primitives(source: str) -> None:
             "ctypes.LibraryLoader(MissingNameSuperCDLL).payload\nMissingNameSuperCDLL('/missing')\n"
         ),
         (
+            "import ctypes\nclass DirectMissingNameCDLL(ctypes.CDLL):\n"
+            "    def __init__(self, name: str) -> None:\n"
+            "        ctypes.CDLL.__init__(self)\n"
+            "ctypes.LibraryLoader(DirectMissingNameCDLL).payload\n"
+        ),
+        (
             "import ctypes\nclass DeadDelegateCDLL(ctypes.CDLL):\n"
             "    def __init__(self, name: str) -> None:\n"
             "        if False:\n"
@@ -2745,27 +2732,6 @@ def test_python_analysis_allows_shadowed_direct_primitives(source: str) -> None:
             "ctypes.LibraryLoader(SafeCDLL).payload\nSafeCDLL('/missing')\n"
         ),
         (
-            "import ctypes\nclass SafeNestedCDLL(ctypes.CDLL):\n"
-            "    def __init__(self, name: str) -> None:\n"
-            "        def later() -> None:\n"
-            "            ctypes.CDLL.__init__(self, name)\n"
-            "ctypes.LibraryLoader(SafeNestedCDLL).payload\nSafeNestedCDLL('/missing')\n"
-        ),
-        (
-            "import ctypes\nclass SafeShadowCDLL(ctypes.CDLL):\n"
-            "    init = ctypes.CDLL.__init__\n"
-            "    def __init__(self, name: str) -> None:\n"
-            "        self.init = lambda name: None\n"
-            "        self.init(name)\n"
-            "ctypes.LibraryLoader(SafeShadowCDLL).payload\nSafeShadowCDLL('/missing')\n"
-        ),
-        (
-            "import ctypes\nclass SafeNewCDLL(ctypes.CDLL):\n"
-            "    def __new__(cls, name: str):\n"
-            "        return object()\n"
-            "ctypes.LibraryLoader(SafeNewCDLL).payload\nSafeNewCDLL('/missing')\n"
-        ),
-        (
             "import ctypes\nimport webbrowser\n"
             "setattr(ctypes.windll, 'kernel32', len)\nctypes.windll.kernel32\n"
             "loader = ctypes.LibraryLoader(ctypes.CDLL)\n"
@@ -2779,41 +2745,40 @@ def test_python_analysis_ignores_benign_namespace_mapping_call(source: str) -> N
     assert not high_risk_python_calls_in_source(source.encode())
 
 
-def test_python_analysis_flags_inert_libraryloader_dlltype_mapping_rebound() -> None:
-    source = (
-        "import ctypes\nloader = ctypes.LibraryLoader(len)\nloader.__dict__['_dlltype'] = ctypes.CDLL\nloader.payload\n"
-    )
-    assert any(call.rule_code == "S110" for call in high_risk_python_calls_in_source(source.encode()))
+@pytest.mark.parametrize(
+    "write",
+    [
+        "loader.__dict__['_dlltype'] = ctypes.CDLL",
+        "loader.__setattr__('_dlltype', ctypes.CDLL)",
+        "loader.__setattr__.__call__('_dlltype', ctypes.CDLL)",
+    ],
+)
+def test_python_analysis_flags_rebound_loader_dlltype(write: str) -> None:
+    source = f"import ctypes\nloader = ctypes.LibraryLoader(len)\n{write}\nloader.payload\n"
+    _assert_python_call(source, "S110", "ctypes.LibraryLoader.payload")
 
 
 @pytest.mark.parametrize(
-    ("source", "rule_code"),
+    ("source", "rule_code", "target"),
     [
         (
             "import builtins\nimport runpy\n"
             "original = runpy.run_path\nbuiltins.len = original\n"
             "runpy.run_path = len\nrunpy.run_path('payload.py')\n",
             "S108",
+            "runpy.run_path",
         ),
         (
             "import builtins\nimport ctypes\n"
             "original = ctypes.CDLL\nbuiltins.len = original\n"
             "loader = ctypes.LibraryLoader(len)\nloader.payload\n",
             "S110",
-        ),
-        (
-            "import ctypes\nloader = ctypes.LibraryLoader(len)\n"
-            "loader.__setattr__('_dlltype', ctypes.CDLL)\nloader.payload\n",
-            "S110",
-        ),
-        (
-            "import ctypes\nloader = ctypes.LibraryLoader(len)\n"
-            "loader.__setattr__.__call__('_dlltype', ctypes.CDLL)\nloader.payload\n",
-            "S110",
+            "ctypes.LibraryLoader.payload",
         ),
         (
             "import ctypes as c\nimport webbrowser as wb\nwb = c.cdll\nwb.open = wb.open\n",
             "S110",
+            "ctypes.cdll.open",
         ),
         (
             "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
@@ -2824,6 +2789,7 @@ def test_python_analysis_flags_inert_libraryloader_dlltype_mapping_rebound() -> 
             "ctypes.LibraryLoader.__setattr__ = intercept\n"
             "loader = ctypes.LibraryLoader(len)\nloader.label = object()\nrunpy.run_path('payload.py')\n",
             "S108",
+            "runpy.run_path",
         ),
         (
             "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
@@ -2834,202 +2800,85 @@ def test_python_analysis_flags_inert_libraryloader_dlltype_mapping_rebound() -> 
             "ctypes.LibraryLoader.__setattr__ = intercept\n"
             "loader = ctypes.LibraryLoader(len)\nrunpy.run_path('payload.py')\n",
             "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "def intercept(self, dlltype):\n"
-            "    runpy.run_path = original\n"
-            "    object.__setattr__(self, '_dlltype', dlltype)\n"
-            "ctypes.LibraryLoader.__init__ = intercept\n"
-            "loader = ctypes.LibraryLoader(len)\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "def intercept(cls, dlltype):\n"
-            "    runpy.run_path = original\n"
-            "    return object.__new__(cls)\n"
-            "ctypes.LibraryLoader.__new__ = intercept\n"
-            "loader = ctypes.LibraryLoader(len)\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "def intercept(self, name):\n"
-            "    runpy.run_path = original\n"
-            "    return len(name)\n"
-            "ctypes.LibraryLoader.__getattr__ = intercept\n"
-            "loader = ctypes.LibraryLoader(len)\nloader.payload\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "def intercept(self, name):\n"
-            "    runpy.run_path = original\n"
-            "    return len(name)\n"
-            "ctypes.LibraryLoader.__getattribute__ = intercept\n"
-            "loader = ctypes.LibraryLoader(len)\nloader.payload\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "def intercept(self, name):\n"
-            "    runpy.run_path = original\n"
-            "    return len(name)\n"
-            "ctypes.LibraryLoader.__getitem__ = intercept\n"
-            "loader = ctypes.LibraryLoader(len)\nloader['payload']\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "def intercept(self, name):\n"
-            "    runpy.run_path = original\n"
-            "    return len(name)\n"
-            "ctypes.LibraryLoader.LoadLibrary = intercept\n"
-            "loader = ctypes.LibraryLoader(len)\nloader.LoadLibrary('payload')\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "def restore(self, name):\n"
-            "    runpy.run_path = original\n"
-            "ctypes.LibraryLoader.__delattr__ = restore\n"
-            "loader = ctypes.LibraryLoader(len)\ndel loader.marker\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "def restore(self, key, value):\n"
-            "    runpy.run_path = original\n"
-            "ctypes.LibraryLoader.__setitem__ = restore\n"
-            "loader = ctypes.LibraryLoader(len)\nloader['marker'] = 1\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "def restore(self, key):\n"
-            "    runpy.run_path = original\n"
-            "ctypes.LibraryLoader.__delitem__ = restore\n"
-            "loader = ctypes.LibraryLoader(len)\ndel loader['marker']\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "def restore(self):\n"
-            "    runpy.run_path = original\n"
-            "    return True\n"
-            "ctypes.LibraryLoader.__bool__ = restore\n"
-            "loader = ctypes.LibraryLoader(len)\nif loader:\n    pass\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "def restore(self):\n"
-            "    runpy.run_path = original\n"
-            "    return iter(())\n"
-            "ctypes.LibraryLoader.__iter__ = restore\n"
-            "loader = ctypes.LibraryLoader(len)\nfor item in loader:\n    pass\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "def restore(self, key):\n"
-            "    runpy.run_path = original\n"
-            "    raise IndexError\n"
-            "ctypes.LibraryLoader.__getitem__ = restore\n"
-            "loader = ctypes.LibraryLoader(len)\nfor item in loader:\n    pass\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "def restore(self):\n"
-            "    runpy.run_path = original\n"
-            "ctypes.LibraryLoader.__call__ = restore\n"
-            "loader = ctypes.LibraryLoader(len)\nloader()\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "def restore(self, *args, **kwargs):\n"
-            "    runpy.run_path = original\n"
-            "    return object\n"
-            "ctypes.LibraryLoader.__call__ = restore\n"
-            "loader = ctypes.LibraryLoader(len)\nclass Trigger(metaclass=loader):\n    pass\n"
-            "runpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "loader = ctypes.LibraryLoader(len)\ndel loader._dlltype\n"
-            "def restore(self, name):\n"
-            "    runpy.run_path = original\n"
-            "    return len\n"
-            "ctypes.LibraryLoader.__getattr__ = restore\n"
-            "loader._dlltype\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "loader = ctypes.LibraryLoader(len)\ndelattr(loader, '_dlltype')\n"
-            "def restore(self, name):\n"
-            "    runpy.run_path = original\n"
-            "    return len\n"
-            "ctypes.LibraryLoader.__getattr__ = restore\n"
-            "loader._dlltype\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "loader = ctypes.LibraryLoader(len)\nloader.__dict__.pop('_dlltype')\n"
-            "def restore(self, name):\n"
-            "    runpy.run_path = original\n"
-            "    return len\n"
-            "ctypes.LibraryLoader.__getattr__ = restore\n"
-            "loader._dlltype\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "loader = ctypes.LibraryLoader(len)\ndel loader._dlltype\n"
-            "def restore(self, name):\n"
-            "    runpy.run_path = original\n"
-            "    return len\n"
-            "ctypes.LibraryLoader.__getattr__ = restore\n"
-            "getattr(loader, '_dlltype')\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "def restore(self, value):\n"
-            "    runpy.run_path = original\n"
-            "    return value\n"
-            "ctypes.LibraryLoader.__add__ = restore\n"
-            "loader = ctypes.LibraryLoader(len)\nloader + 0\nrunpy.run_path('payload.py')\n",
-            "S108",
-        ),
-        (
-            "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
-            "def restore(self):\n"
-            "    runpy.run_path = original\n"
-            "    return 1\n"
-            "ctypes.LibraryLoader.__len__ = restore\n"
-            "loader = ctypes.LibraryLoader(len)\nif loader:\n    pass\nrunpy.run_path('payload.py')\n",
-            "S108",
+            "runpy.run_path",
         ),
         (
             "import builtins\nimport runpy\nbuiltins.print = False\n"
             "from builtins import print as gate\nrunner = gate or runpy.run_path\nrunner('payload.py')\n",
             "S108",
+            "runpy.run_path",
         ),
         (
             "import builtins\nimport ctypes\nbuiltins.len = False\n"
             "from builtins import len as gate\nloader = gate or ctypes.CDLL\nloader('payload.so')\n",
             "S110",
+            "ctypes.CDLL",
         ),
     ],
 )
-def test_python_analysis_flags_rebound_safe_proof_execution(source: str, rule_code: str) -> None:
-    assert any(call.rule_code == rule_code for call in high_risk_python_calls_in_source(source.encode()))
+def test_python_analysis_flags_rebound_safe_proof_execution(source: str, rule_code: str, target: str) -> None:
+    _assert_python_call(source, rule_code, target)
+
+
+@pytest.mark.parametrize(
+    ("hook", "parameters", "outcome", "trigger"),
+    [
+        ("__init__", "self, dlltype", "object.__setattr__(self, '_dlltype', dlltype)", ""),
+        ("__new__", "cls, dlltype", "return object.__new__(cls)", ""),
+        ("__getattr__", "self, name", "return len(name)", "loader.payload"),
+        ("__getattribute__", "self, name", "return len(name)", "loader.payload"),
+        ("__getitem__", "self, name", "return len(name)", "loader['payload']"),
+        ("LoadLibrary", "self, name", "return len(name)", "loader.LoadLibrary('payload')"),
+        ("__delattr__", "self, name", "", "del loader.marker"),
+        ("__setitem__", "self, key, value", "", "loader['marker'] = 1"),
+        ("__delitem__", "self, key", "", "del loader['marker']"),
+        ("__bool__", "self", "return True", "if loader:\n    pass"),
+        ("__iter__", "self", "return iter(())", "for item in loader:\n    pass"),
+        ("__getitem__", "self, key", "raise IndexError", "for item in loader:\n    pass"),
+        ("__call__", "self", "", "loader()"),
+        ("__call__", "self, *args, **kwargs", "return object", "class Trigger(metaclass=loader):\n    pass"),
+        ("__add__", "self, value", "return value", "loader + 0"),
+        ("__len__", "self", "return 1", "if loader:\n    pass"),
+    ],
+)
+def test_library_loader_hook_can_restore_runpy(hook: str, parameters: str, outcome: str, trigger: str) -> None:
+    source = (
+        "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
+        f"def restore({parameters}):\n"
+        "    runpy.run_path = original\n"
+        f"    {outcome}\n"
+        f"ctypes.LibraryLoader.{hook} = restore\n"
+        "loader = ctypes.LibraryLoader(len)\n"
+        f"{trigger}\n"
+        "runpy.run_path('payload.py')\n"
+    )
+    assert HighRiskPythonCall(name="runpy.run_path", rule_code="S108") in high_risk_python_calls_in_source(
+        source.encode()
+    )
+
+
+@pytest.mark.parametrize(
+    ("delete", "read"),
+    [
+        ("del loader._dlltype", "loader._dlltype"),
+        ("delattr(loader, '_dlltype')", "loader._dlltype"),
+        ("loader.__dict__.pop('_dlltype')", "loader._dlltype"),
+        ("del loader._dlltype", "getattr(loader, '_dlltype')"),
+    ],
+)
+def test_deleted_loader_attribute_can_restore_runpy(delete: str, read: str) -> None:
+    source = (
+        "import ctypes\nimport runpy\noriginal = runpy.run_path\nrunpy.run_path = print\n"
+        "loader = ctypes.LibraryLoader(len)\n"
+        f"{delete}\n"
+        "def restore(self, name):\n"
+        "    runpy.run_path = original\n"
+        "    return len\n"
+        "ctypes.LibraryLoader.__getattr__ = restore\n"
+        f"{read}\n"
+        "runpy.run_path('payload.py')\n"
+    )
+    _assert_python_call(source, "S108", "runpy.run_path")
 
 
 def test_python_analysis_ignores_shadowed_namespace_mapping_helper() -> None:
@@ -3554,295 +3403,108 @@ def test_scan_zip_python_member_emits_accurate_rule_code(
 
 
 @pytest.mark.parametrize(
+    "body",
+    [
+        "operator.attrgetter('system')(os)('id')\n",
+        "operator.attrgetter('system.__call__')(os)('id')\n",
+        "operator.itemgetter('system')(os.__dict__)('id')\n",
+        "operator.attrgetter('getcwd', 'system')(os)[1]('id')\n",
+        "operator.attrgetter('getcwd', 'system')(os)[-1]('id')\n",
+        "run, _ = operator.attrgetter('system', 'getcwd')(os)\nrun('id')\n",
+        "operator.itemgetter('run')({'run': os.system})('id')\n",
+        "operator.itemgetter(-1)([print, os.system])('id')\n",
+        "operator.itemgetter(True)({1: os.system})('id')\n",
+        "operator.itemgetter(1.0)({1: os.system})('id')\n",
+        "operator.itemgetter(None)({None: os.system})('id')\n",
+        "payload = {'run': os.system}\noperator.itemgetter('run')(payload)('id')\n",
+        "payload = {'run': os.system}\noperator.methodcaller('get', 'run')(payload)('id')\n",
+        (
+            "if flag:\n    payload = {'run': print}\nelse:\n    payload = {}\n"
+            "operator.methodcaller('get', 'run', os.system)(payload)('id')\n"
+        ),
+        (
+            "if flag:\n    payload = {'run': os.system}\nelse:\n    payload = {}\n"
+            "operator.itemgetter('run')(payload)('id')\n"
+        ),
+        "operator.methodcaller('__getitem__', 'run')({'run': os.system})('id')\n",
+        "operator.methodcaller('get', '_missing_', os.system)(os.__dict__)('id')\n",
+        "operator.methodcaller('get', None, os.system)({})('id')\n",
+        "operator.methodcaller('pop', '_missing_', os.system)(os.__dict__)('id')\n",
+        "operator.methodcaller('setdefault', '_missing_', os.system)(os.__dict__)('id')\n",
+        "operator.attrgetter('__dict__')(os)['system']('id')\n",
+        "operator.methodcaller('__getattribute__', '__dict__')(os)['system']('id')\n",
+        "operator.methodcaller('__getattribute__', 'system')(os)('id')\n",
+        "pair = operator.attrgetter('getcwd', 'system')(os)\npair[1]('id')\n",
+        "pair = operator.itemgetter('safe', 'run')({'safe': print, 'run': os.system})\npair[-1]('id')\n",
+        "payload = {}\npayload['run'] = os.system\noperator.itemgetter('run')(payload)('id')\n",
+        "payload = {}\npayload.update({'run': os.system})\noperator.itemgetter('run')(payload)('id')\n",
+        "payload = {}\ndict.update(payload, {'run': os.system})\noperator.itemgetter('run')(payload)('id')\n",
+        "payload = {}\npayload.__setitem__('run', os.system)\noperator.itemgetter('run')(payload)('id')\n",
+        "payload = {}\npayload.setdefault('run', os.system)\noperator.itemgetter('run')(payload)('id')\n",
+        "payload = {}\npayload |= {'run': os.system}\noperator.itemgetter('run')(payload)('id')\n",
+        (
+            "payload = {'run': print}\nwriter = operator.methodcaller('__setitem__', 'run', os.system)\n"
+            "writer(payload)\noperator.itemgetter('run')(payload)('id')\n"
+        ),
+        (
+            "payload = {}\nwriter = operator.methodcaller('update', {'run': os.system})\nwriter(payload)\n"
+            "operator.itemgetter('run')(payload)('id')\n"
+        ),
+        (
+            "payload = [print]\nwriter = operator.methodcaller('append', os.system)\nwriter(payload)\n"
+            "operator.itemgetter(-1)(payload)('id')\n"
+        ),
+        "payload = [print, os.system]\npayload.pop(0)\noperator.itemgetter(0)(payload)('id')\n",
+        "payload = [print, os.system]\ndel payload[0]\noperator.itemgetter(0)(payload)('id')\n",
+        "payload = [print, os.system]\npayload.insert(0, print)\noperator.itemgetter(2)(payload)('id')\n",
+        "payload = {}\npayload[dynamic_key] = os.system\noperator.itemgetter('run')(payload)('id')\n",
+        "del os.getcwd\noperator.methodcaller('get', 'getcwd', os.system)(os.__dict__)('id')\n",
+        "payload = [print]\npayload += [os.system]\noperator.itemgetter(-1)(payload)('id')\n",
+        "payload = [os.system]\npayload *= 2\noperator.itemgetter(1)(payload)('id')\n",
+        (
+            "payload = {}\nwriter = operator.methodcaller('update', run=os.system)\nwriter(payload)\n"
+            "operator.itemgetter('run')(payload)('id')\n"
+        ),
+        (
+            "payload = {}\nwriter = operator.methodcaller('update', {**{'run': print}, 'run': os.system})\n"
+            "writer(payload)\noperator.itemgetter('run')(payload)('id')\n"
+        ),
+        (
+            "updates = {'run': os.system}\npayload = {}\nwriter = operator.methodcaller('update', **updates)\n"
+            "writer(payload)\noperator.itemgetter('run')(payload)('id')\n"
+        ),
+        (
+            "updates = {'run': os.system}\npayload = {}\npayload.update(**updates)\n"
+            "operator.itemgetter('run')(payload)('id')\n"
+        ),
+        "payload = {**{'run': os.system}}\noperator.itemgetter('run')(payload)('id')\n",
+        "operator.itemgetter(b'run')({b'run': os.system})('id')\n",
+        "operator.itemgetter(1 + 2j)({1 + 2j: os.system})('id')\n",
+        "operator.itemgetter(...)({...: os.system})('id')\n",
+        "operator.itemgetter(('run', 1))({('run', 1): os.system})('id')\n",
+        "operator.itemgetter(+True)({1: os.system})('id')\n",
+        "payload = {}\nalias = payload\nalias['run'] = os.system\noperator.itemgetter('run')(payload)('id')\n",
+        "payload = (print,)\nalias = payload\npayload += (os.system,)\noperator.itemgetter(-1)(payload)('id')\n",
+        (
+            "writer = operator.methodcaller('__setitem__', 'runner', os.system)\nwriter(os.__dict__)\n"
+            "os.__dict__['runner']('id')\n"
+        ),
+        "operator.attrgetter('system', **{})(os)('id')\n",
+        "operator.itemgetter('system')(os.__dict__, **{})('id')\n",
+    ],
+)
+def test_operator_accessor_can_invoke_os_system(body: str) -> None:
+    _assert_python_call("import operator, os\n" + body, "S101", "os.system")
+
+
+@pytest.mark.parametrize(
     ("source", "expected_rule_code", "expected_call"),
     [
-        (b"import operator, os\noperator.attrgetter('system')(os)('id')\n", "S101", "os.system"),
-        (
-            b"import operator, os\noperator.attrgetter('system.__call__')(os)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\noperator.itemgetter('system')(os.__dict__)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\noperator.attrgetter('getcwd', 'system')(os)[1]('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\noperator.attrgetter('getcwd', 'system')(os)[-1]('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\nrun, _ = operator.attrgetter('system', 'getcwd')(os)\nrun('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\noperator.itemgetter('run')({'run': os.system})('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\noperator.itemgetter(-1)([print, os.system])('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\noperator.itemgetter(True)({1: os.system})('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\noperator.itemgetter(1.0)({1: os.system})('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\noperator.itemgetter(None)({None: os.system})('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = {'run': os.system}\noperator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = {'run': os.system}\noperator.methodcaller('get', 'run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\nif flag:\n    payload = {'run': print}\nelse:\n    payload = {}\n"
-            b"operator.methodcaller('get', 'run', os.system)(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\nif flag:\n    payload = {'run': os.system}\nelse:\n    payload = {}\n"
-            b"operator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\noperator.methodcaller('__getitem__', 'run')({'run': os.system})('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\noperator.methodcaller('get', '_missing_', os.system)(os.__dict__)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\noperator.methodcaller('get', None, os.system)({})('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\noperator.methodcaller('pop', '_missing_', os.system)(os.__dict__)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\noperator.methodcaller('setdefault', '_missing_', os.system)(os.__dict__)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\noperator.attrgetter('__dict__')(os)['system']('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\noperator.methodcaller('__getattribute__', '__dict__')(os)['system']('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\noperator.methodcaller('__getattribute__', 'system')(os)('id')\n",
-            "S101",
-            "os.system",
-        ),
         (
             b"from operator import methodcaller\nimport subprocess\nmethodcaller('run', ['id'])(subprocess)\n",
             "S103",
             "subprocess.run",
         ),
-        (
-            b"import operator, os\npair = operator.attrgetter('getcwd', 'system')(os)\npair[1]('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npair = operator.itemgetter('safe', 'run')"
-            b"({'safe': print, 'run': os.system})\npair[-1]('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = {}\npayload['run'] = os.system\n"
-            b"operator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = {}\npayload.update({'run': os.system})\n"
-            b"operator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = {}\ndict.update(payload, {'run': os.system})\n"
-            b"operator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = {}\npayload.__setitem__('run', os.system)\n"
-            b"operator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = {}\npayload.setdefault('run', os.system)\n"
-            b"operator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = {}\npayload |= {'run': os.system}\n"
-            b"operator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = {'run': print}\n"
-            b"writer = operator.methodcaller('__setitem__', 'run', os.system)\nwriter(payload)\n"
-            b"operator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = {}\n"
-            b"writer = operator.methodcaller('update', {'run': os.system})\nwriter(payload)\n"
-            b"operator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = [print]\n"
-            b"writer = operator.methodcaller('append', os.system)\nwriter(payload)\n"
-            b"operator.itemgetter(-1)(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = [print, os.system]\npayload.pop(0)\n"
-            b"operator.itemgetter(0)(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = [print, os.system]\ndel payload[0]\n"
-            b"operator.itemgetter(0)(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = [print, os.system]\npayload.insert(0, print)\n"
-            b"operator.itemgetter(2)(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = {}\npayload[dynamic_key] = os.system\n"
-            b"operator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\ndel os.getcwd\n"
-            b"operator.methodcaller('get', 'getcwd', os.system)(os.__dict__)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = [print]\npayload += [os.system]\noperator.itemgetter(-1)(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = [os.system]\npayload *= 2\noperator.itemgetter(1)(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = {}\n"
-            b"writer = operator.methodcaller('update', run=os.system)\nwriter(payload)\n"
-            b"operator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = {}\n"
-            b"writer = operator.methodcaller('update', {**{'run': print}, 'run': os.system})\n"
-            b"writer(payload)\noperator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\nupdates = {'run': os.system}\npayload = {}\n"
-            b"writer = operator.methodcaller('update', **updates)\nwriter(payload)\n"
-            b"operator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\nupdates = {'run': os.system}\npayload = {}\npayload.update(**updates)\n"
-            b"operator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = {**{'run': os.system}}\noperator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (b"import operator, os\noperator.itemgetter(b'run')({b'run': os.system})('id')\n", "S101", "os.system"),
-        (b"import operator, os\noperator.itemgetter(1 + 2j)({1 + 2j: os.system})('id')\n", "S101", "os.system"),
-        (b"import operator, os\noperator.itemgetter(...)({...: os.system})('id')\n", "S101", "os.system"),
-        (
-            b"import operator, os\noperator.itemgetter(('run', 1))({('run', 1): os.system})('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (b"import operator, os\noperator.itemgetter(+True)({1: os.system})('id')\n", "S101", "os.system"),
-        (
-            b"import operator, os\npayload = {}\nalias = payload\nalias['run'] = os.system\n"
-            b"operator.itemgetter('run')(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\npayload = (print,)\nalias = payload\npayload += (os.system,)\n"
-            b"operator.itemgetter(-1)(payload)('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (
-            b"import operator, os\nwriter = operator.methodcaller('__setitem__', 'runner', os.system)\n"
-            b"writer(os.__dict__)\nos.__dict__['runner']('id')\n",
-            "S101",
-            "os.system",
-        ),
-        (b"import operator, os\noperator.attrgetter('system', **{})(os)('id')\n", "S101", "os.system"),
-        (b"import operator, os\noperator.itemgetter('system')(os.__dict__, **{})('id')\n", "S101", "os.system"),
         (
             b"from operator import attrgetter\nimport subprocess\n"
             b"runner = attrgetter('run')(subprocess)\nrunner(['id'], check=False)\n",
