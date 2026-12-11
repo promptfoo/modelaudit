@@ -118,12 +118,15 @@ def _decode_json_key(raw_key: bytes, key_overflow: bool) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _json_file_has_xgboost_markers(path: str, max_bytes: int) -> bool:
-    """Return True if a bounded stream finds top-level XGBoost JSON markers."""
+def _json_file_has_xgboost_markers(path: str, max_bytes: int, *, mxnet_overlap: bool) -> bool:
+    """Probe bounded JSON for a top-level version and learner.
+
+    Normally the version must be an array with at least two items. For possible
+    MXNet overlaps, accept any version but require a strong key directly in the learner.
+    """
     found_version = False
     found_learner = False
     bytes_read = 0
-    started = False
     stack: list[int] = []
     in_string = False
     escaped = False
@@ -132,22 +135,11 @@ def _json_file_has_xgboost_markers(path: str, max_bytes: int) -> bool:
     raw_key = bytearray()
     expecting_key = False
     awaiting_colon = False
-    pending_key: str | None = None
+    learner_depth: int | None = None
     awaiting_value_for: str | None = None
     version_array_depth: int | None = None
     version_array_items = 0
     version_array_expects_value = False
-
-    def record_value_marker(byte: int, key: str) -> bool:
-        nonlocal found_learner, version_array_depth, version_array_items, version_array_expects_value
-        if key == "version" and byte == ord("["):
-            version_array_depth = len(stack) + 1
-            version_array_items = 0
-            version_array_expects_value = True
-            return True
-        if key == "learner" and byte == ord("{"):
-            found_learner = True
-        return False
 
     with open(path, "rb") as f:
         initial = f.read(3)
@@ -159,6 +151,8 @@ def _json_file_has_xgboost_markers(path: str, max_bytes: int) -> bool:
             if not chunk:
                 break
             bytes_read += len(chunk)
+            if in_string and not collecting_key and not escaped and b'"' not in chunk and b"\\" not in chunk:
+                continue
 
             for byte in chunk:
                 if in_string:
@@ -175,19 +169,18 @@ def _json_file_has_xgboost_markers(path: str, max_bytes: int) -> bool:
                     elif byte == ord('"'):
                         in_string = False
                         if collecting_key:
-                            pending_key = _decode_json_key(bytes(raw_key), key_overflow)
+                            awaiting_value_for = _decode_json_key(bytes(raw_key), key_overflow)
                             awaiting_colon = True
                             collecting_key = False
                             key_overflow = False
                             expecting_key = False
                     continue
 
-                if not started:
+                if not stack:
                     if byte in _JSON_WHITESPACE_BYTES:
                         continue
                     if byte != ord("{"):
                         return False
-                    started = True
                     stack.append(ord("}"))
                     expecting_key = True
                     continue
@@ -195,25 +188,37 @@ def _json_file_has_xgboost_markers(path: str, max_bytes: int) -> bool:
                 if awaiting_colon:
                     if byte in _JSON_WHITESPACE_BYTES:
                         continue
-                    if byte != ord(":"):
+                    # Strict recognition skips undecodable keys. Overlap recognition
+                    # must stop if it cannot classify a key.
+                    if byte != ord(":") or (mxnet_overlap and awaiting_value_for is None):
                         return False
-                    awaiting_value_for = pending_key
-                    pending_key = None
                     awaiting_colon = False
-                    expecting_key = False
                     continue
 
                 if awaiting_value_for is not None:
                     if byte in _JSON_WHITESPACE_BYTES:
                         continue
-                    started_version_array = record_value_marker(byte, awaiting_value_for)
+                    if len(stack) == learner_depth:
+                        if awaiting_value_for in _XGBOOST_OVERLAP_STRONG_LEARNER_KEYS:
+                            found_learner = True
+                    elif awaiting_value_for == "learner" and byte == ord("{"):
+                        if mxnet_overlap:
+                            learner_depth = len(stack) + 1
+                            expecting_key = True
+                        else:
+                            found_learner = True
+                    elif awaiting_value_for == "version":
+                        if mxnet_overlap:
+                            found_version = True
+                        elif byte == ord("["):
+                            version_array_depth = len(stack) + 1
+                            version_array_items = 0
+                            version_array_expects_value = True
                     awaiting_value_for = None
                     if found_version and found_learner:
                         return True
-                else:
-                    started_version_array = False
 
-                if version_array_depth is not None and not started_version_array and len(stack) == version_array_depth:
+                if version_array_depth is not None and len(stack) == version_array_depth:
                     if byte in _JSON_WHITESPACE_BYTES:
                         continue
                     if byte == ord("]"):
@@ -229,7 +234,7 @@ def _json_file_has_xgboost_markers(path: str, max_bytes: int) -> bool:
                         return True
 
                 if byte == ord('"'):
-                    if len(stack) == 1 and expecting_key:
+                    if expecting_key and (len(stack) == 1 or len(stack) == learner_depth):
                         collecting_key = True
                         raw_key = bytearray(b'"')
                     in_string = True
@@ -245,152 +250,17 @@ def _json_file_has_xgboost_markers(path: str, max_bytes: int) -> bool:
                         return False
                     stack.append(ord("]"))
                 elif byte in {ord("}"), ord("]")}:
-                    if not stack or stack[-1] != byte:
+                    if stack[-1] != byte:
                         return False
+                    if len(stack) == learner_depth:
+                        learner_depth = None
                     if len(stack) == 1:
-                        return found_version and found_learner
+                        return False
                     stack.pop()
-                elif byte == ord(",") and len(stack) == 1:
+                elif byte == ord(",") and (len(stack) == 1 or len(stack) == learner_depth):
                     expecting_key = True
 
     return False
-
-
-def _json_file_has_probable_xgboost_overlap_markers(path: str, max_bytes: int) -> bool:
-    """Find malformed XGBoost overlap markers without matching nested MXNet metadata."""
-    found_version = False
-    found_learner = False
-    found_strong_learner_key = False
-    bytes_read = 0
-    started = False
-    stack: list[int] = []
-    in_string = False
-    escaped = False
-    collecting_key = False
-    collecting_key_depth: int | None = None
-    key_overflow = False
-    raw_key = bytearray()
-    expecting_key = False
-    awaiting_colon = False
-    pending_key: str | None = None
-    pending_key_depth: int | None = None
-    awaiting_value_for: tuple[str, int] | None = None
-    learner_depth: int | None = None
-
-    with open(path, "rb") as f:
-        initial = f.read(3)
-        if initial != b"\xef\xbb\xbf":
-            f.seek(0)
-
-        while bytes_read < max_bytes:
-            chunk = f.read(min(XGBOOST_JSON_ROUTING_CHUNK_BYTES, max_bytes - bytes_read))
-            if not chunk:
-                break
-            bytes_read += len(chunk)
-
-            for byte in chunk:
-                opened_learner_object = False
-                if in_string:
-                    if collecting_key:
-                        if len(raw_key) < _JSON_KEY_MAX_BYTES:
-                            raw_key.append(byte)
-                        else:
-                            key_overflow = True
-
-                    if escaped:
-                        escaped = False
-                    elif byte == ord("\\"):
-                        escaped = True
-                    elif byte == ord('"'):
-                        in_string = False
-                        if collecting_key:
-                            pending_key = _decode_json_key(bytes(raw_key), key_overflow)
-                            pending_key_depth = collecting_key_depth
-                            awaiting_colon = True
-                            collecting_key = False
-                            collecting_key_depth = None
-                            key_overflow = False
-                            expecting_key = False
-                    continue
-
-                if not started:
-                    if byte in _JSON_WHITESPACE_BYTES:
-                        continue
-                    if byte != ord("{"):
-                        return False
-                    started = True
-                    stack.append(ord("}"))
-                    expecting_key = True
-                    continue
-
-                if awaiting_colon:
-                    if byte in _JSON_WHITESPACE_BYTES:
-                        continue
-                    if byte != ord(":") or pending_key is None or pending_key_depth is None:
-                        return False
-                    awaiting_value_for = (pending_key, pending_key_depth)
-                    pending_key = None
-                    pending_key_depth = None
-                    awaiting_colon = False
-                    expecting_key = False
-                    continue
-
-                if awaiting_value_for is not None:
-                    if byte in _JSON_WHITESPACE_BYTES:
-                        continue
-                    key, key_depth = awaiting_value_for
-                    if key_depth == 1:
-                        if key == "version":
-                            found_version = True
-                        elif key == "learner" and byte == ord("{"):
-                            found_learner = True
-                            learner_depth = len(stack) + 1
-                            opened_learner_object = True
-                    elif (
-                        learner_depth is not None
-                        and key_depth == learner_depth
-                        and key in _XGBOOST_OVERLAP_STRONG_LEARNER_KEYS
-                    ):
-                        found_strong_learner_key = True
-                    awaiting_value_for = None
-                    if found_version and found_learner and found_strong_learner_key:
-                        return True
-
-                if byte == ord('"'):
-                    if expecting_key and (
-                        len(stack) == 1 or (learner_depth is not None and len(stack) == learner_depth)
-                    ):
-                        collecting_key = True
-                        collecting_key_depth = len(stack)
-                        raw_key = bytearray(b'"')
-                    in_string = True
-                    escaped = False
-                    continue
-
-                if byte == ord("{"):
-                    if len(stack) >= _JSON_ROUTING_MAX_DEPTH:
-                        return False
-                    stack.append(ord("}"))
-                    if opened_learner_object:
-                        expecting_key = True
-                elif byte == ord("["):
-                    if len(stack) >= _JSON_ROUTING_MAX_DEPTH:
-                        return False
-                    stack.append(ord("]"))
-                elif byte in {ord("}"), ord("]")}:
-                    if not stack or stack[-1] != byte:
-                        return False
-                    if learner_depth is not None and len(stack) == learner_depth:
-                        learner_depth = None
-                    if len(stack) == 1:
-                        return found_version and found_learner and found_strong_learner_key
-                    stack.pop()
-                elif byte == ord(",") and (
-                    len(stack) == 1 or (learner_depth is not None and len(stack) == learner_depth)
-                ):
-                    expecting_key = True
-
-    return found_version and found_learner and found_strong_learner_key
 
 
 class XGBoostScanner(BaseScanner):
@@ -596,10 +466,7 @@ class XGBoostScanner(BaseScanner):
     def _is_probable_mxnet_overlap_candidate(cls, path: str, *, max_bytes: int | None = None) -> bool:
         """Recognize probable XGBoost ownership using only top-level overlap fields."""
         try:
-            return _json_file_has_probable_xgboost_overlap_markers(
-                path,
-                max_bytes or cls._JSON_PROBE_READ_BYTES,
-            )
+            return _json_file_has_xgboost_markers(path, max_bytes or cls._JSON_PROBE_READ_BYTES, mxnet_overlap=True)
         except OSError:
             return False
 
@@ -629,7 +496,9 @@ class XGBoostScanner(BaseScanner):
         This matches what _validate_xgboost_json_schema() checks.
         """
         try:
-            return _json_file_has_xgboost_markers(path, max_bytes or cls.default_max_file_read_size)
+            return _json_file_has_xgboost_markers(
+                path, max_bytes or cls.default_max_file_read_size, mxnet_overlap=False
+            )
         except OSError:
             return False
 
