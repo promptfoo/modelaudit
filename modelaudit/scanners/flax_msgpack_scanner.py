@@ -178,6 +178,31 @@ class _MsgpackStreamCursor:
     def read_int(self, size: int) -> int:
         return int.from_bytes(self._read_exact(size), "big", signed=True)
 
+    def read_data_length(self, marker: int) -> int:
+        if 0xA0 <= marker <= 0xBF:
+            return marker & 0x1F
+        if marker in _MSGPACK_FIXEXT_BYTES:
+            return _MSGPACK_FIXEXT_BYTES[marker]
+        return self.read_uint(_MSGPACK_LENGTH_BYTES[marker])
+
+    def read_integer(self, marker: int) -> int | None:
+        if marker <= 0x7F:
+            return marker
+        if marker >= 0xE0:
+            return marker - 256
+        if 0xCC <= marker <= 0xCF:
+            return self.read_uint(_MSGPACK_MARKER_HEADER_BYTES[marker] - 1)
+        if 0xD0 <= marker <= 0xD3:
+            return self.read_int(_MSGPACK_MARKER_HEADER_BYTES[marker] - 1)
+        return None
+
+    def read_number(self, marker: int) -> int | float | None:
+        if marker == 0xCA:
+            return struct.unpack(">f", self._read_exact(4))[0]
+        if marker == 0xCB:
+            return struct.unpack(">d", self._read_exact(8))[0]
+        return self.read_integer(marker)
+
     def skip(self, size: int) -> None:
         if size < 0:
             raise _MsgpackStreamFormatError("negative MessagePack skip length")
@@ -309,13 +334,25 @@ class _FlaxStreamSummary:
     bounded_text_chars: int = 0
 
 
+_MSGPACK_LENGTH_BYTES = {
+    # bin8, bin16, bin32
+    0xC4: 1,
+    0xC5: 2,
+    0xC6: 4,
+    # ext8, ext16, ext32
+    0xC7: 1,
+    0xC8: 2,
+    0xC9: 4,
+    # str8, str16, str32
+    0xD9: 1,
+    0xDA: 2,
+    0xDB: 4,
+}
+_MSGPACK_FIXEXT_BYTES = {0xD4: 1, 0xD5: 2, 0xD6: 4, 0xD7: 8, 0xD8: 16}
 _MSGPACK_MARKER_HEADER_BYTES = {
-    0xC4: 2,
-    0xC5: 3,
-    0xC6: 5,
-    0xC7: 3,
-    0xC8: 4,
-    0xC9: 6,
+    # Extension headers include a type byte as well as the marker.
+    **{marker: width + (2 if 0xC7 <= marker <= 0xC9 else 1) for marker, width in _MSGPACK_LENGTH_BYTES.items()},
+    **dict.fromkeys(_MSGPACK_FIXEXT_BYTES, 2),
     0xCA: 5,
     0xCB: 9,
     0xCC: 2,
@@ -326,14 +363,6 @@ _MSGPACK_MARKER_HEADER_BYTES = {
     0xD1: 3,
     0xD2: 5,
     0xD3: 9,
-    0xD4: 2,
-    0xD5: 2,
-    0xD6: 2,
-    0xD7: 2,
-    0xD8: 2,
-    0xD9: 2,
-    0xDA: 3,
-    0xDB: 5,
     0xDC: 3,
     0xDD: 5,
     0xDE: 3,
@@ -344,13 +373,10 @@ _MSGPACK_MARKER_HEADER_BYTES = {
 def _msgpack_declared_data_bytes(marker: int, prefix: bytes) -> int | None:
     if 0xA0 <= marker <= 0xBF:
         return marker & 0x1F
-    if marker in {0xC4, 0xC7, 0xD9} and len(prefix) >= 2:
-        return prefix[1]
-    if marker in {0xC5, 0xC8, 0xDA} and len(prefix) >= 3:
-        return int.from_bytes(prefix[1:3], "big")
-    if marker in {0xC6, 0xC9, 0xDB} and len(prefix) >= 5:
-        return int.from_bytes(prefix[1:5], "big")
-    return {0xD4: 1, 0xD5: 2, 0xD6: 4, 0xD7: 8, 0xD8: 16}.get(marker)
+    width = _MSGPACK_LENGTH_BYTES.get(marker)
+    if width is not None and len(prefix) > width:
+        return int.from_bytes(prefix[1 : 1 + width], "big")
+    return _MSGPACK_FIXEXT_BYTES.get(marker)
 
 
 def _matching_jax_transforms(key_str: str, value_str: str) -> list[str]:
@@ -2317,40 +2343,16 @@ class FlaxMsgpackScanner(BaseScanner):
 
     def _read_stream_metadata_int(self, cursor: _MsgpackStreamCursor) -> int:
         marker = cursor.read_marker()
-        if marker <= 0x7F:
-            return marker
-        if marker >= 0xE0:
-            return marker - 256
-        if marker == 0xCC:
-            return cursor.read_uint(1)
-        if marker == 0xCD:
-            return cursor.read_uint(2)
-        if marker == 0xCE:
-            return cursor.read_uint(4)
-        if marker == 0xCF:
-            return cursor.read_uint(8)
-        if marker == 0xD0:
-            return cursor.read_int(1)
-        if marker == 0xD1:
-            return cursor.read_int(2)
-        if marker == 0xD2:
-            return cursor.read_int(4)
-        if marker == 0xD3:
-            return cursor.read_int(8)
-        raise _MsgpackStreamFormatError(f"expected integer metadata, found marker 0x{marker:02x}")
+        value = cursor.read_integer(marker)
+        if value is None:
+            raise _MsgpackStreamFormatError(f"expected integer metadata, found marker 0x{marker:02x}")
+        return value
 
     def _read_stream_metadata_string(self, cursor: _MsgpackStreamCursor) -> str:
         marker = cursor.read_marker()
-        if 0xA0 <= marker <= 0xBF:
-            length = marker & 0x1F
-        elif marker == 0xD9:
-            length = cursor.read_uint(1)
-        elif marker == 0xDA:
-            length = cursor.read_uint(2)
-        elif marker == 0xDB:
-            length = cursor.read_uint(4)
-        else:
+        if not (0xA0 <= marker <= 0xBF or 0xD9 <= marker <= 0xDB):
             raise _MsgpackStreamFormatError(f"expected string metadata, found marker 0x{marker:02x}")
+        length = cursor.read_data_length(marker)
         if length > self.max_stream_key_length:
             raise _MsgpackStreamFormatError("string metadata exceeds max_msgpack_key_length")
         return cursor._read_exact(length).decode("utf-8")
@@ -2358,13 +2360,9 @@ class FlaxMsgpackScanner(BaseScanner):
     @staticmethod
     def _read_stream_binary_header(cursor: _MsgpackStreamCursor) -> int:
         marker = cursor.read_marker()
-        if marker == 0xC4:
-            return cursor.read_uint(1)
-        if marker == 0xC5:
-            return cursor.read_uint(2)
-        if marker == 0xC6:
-            return cursor.read_uint(4)
-        raise _MsgpackStreamFormatError(f"expected binary tensor payload, found marker 0x{marker:02x}")
+        if not 0xC4 <= marker <= 0xC6:
+            raise _MsgpackStreamFormatError(f"expected binary tensor payload, found marker 0x{marker:02x}")
+        return cursor.read_data_length(marker)
 
     @staticmethod
     def _flax_ndarray_dtype_item_size(dtype: str) -> int:
@@ -2412,31 +2410,10 @@ class FlaxMsgpackScanner(BaseScanner):
 
     def _read_stream_complex_component(self, cursor: _MsgpackStreamCursor) -> int | float:
         marker = cursor.read_marker()
-        if marker <= 0x7F:
-            return marker
-        if marker >= 0xE0:
-            return marker - 256
-        if marker == 0xCA:
-            return struct.unpack(">f", cursor._read_exact(4))[0]
-        if marker == 0xCB:
-            return struct.unpack(">d", cursor._read_exact(8))[0]
-        if marker == 0xCC:
-            return cursor.read_uint(1)
-        if marker == 0xCD:
-            return cursor.read_uint(2)
-        if marker == 0xCE:
-            return cursor.read_uint(4)
-        if marker == 0xCF:
-            return cursor.read_uint(8)
-        if marker == 0xD0:
-            return cursor.read_int(1)
-        if marker == 0xD1:
-            return cursor.read_int(2)
-        if marker == 0xD2:
-            return cursor.read_int(4)
-        if marker == 0xD3:
-            return cursor.read_int(8)
-        raise _MsgpackStreamFormatError(f"expected Flax complex numeric component, found marker 0x{marker:02x}")
+        value = cursor.read_number(marker)
+        if value is None:
+            raise _MsgpackStreamFormatError(f"expected Flax complex numeric component, found marker 0x{marker:02x}")
+        return value
 
     def _check_stream_shape_values(self, shape_values: list[int], location: str, result: ScanResult) -> None:
         shape_summary = _StreamSequenceSummary(
@@ -2669,18 +2646,16 @@ class FlaxMsgpackScanner(BaseScanner):
         analyze_scalar: bool,
     ) -> _StreamValue:
         marker = cursor.read_marker()
+        # Handle fixints inline to avoid two calls per element of dense integer arrays.
         if marker <= 0x7F:
-            value: Any = marker
+            value: int | float | None = marker
         elif marker >= 0xE0:
             value = marker - 256
-        elif 0xA0 <= marker <= 0xBF:
+        elif 0xCA <= marker <= 0xD3:
+            value = cursor.read_number(marker)
+        elif 0xA0 <= marker <= 0xBF or 0xD9 <= marker <= 0xDB:
             return self._read_stream_string_scalar(
-                cursor,
-                marker & 0x1F,
-                location,
-                result,
-                summary,
-                analyze_scalar=analyze_scalar,
+                cursor, cursor.read_data_length(marker), location, result, summary, analyze_scalar=analyze_scalar
             )
         elif marker == 0xC0:
             value = None
@@ -2688,10 +2663,10 @@ class FlaxMsgpackScanner(BaseScanner):
             value = False
         elif marker == 0xC3:
             value = True
-        elif marker == 0xC4:
+        elif 0xC4 <= marker <= 0xC6:
             return self._read_stream_binary_scalar(
                 cursor,
-                cursor.read_uint(1),
+                cursor.read_data_length(marker),
                 location,
                 result,
                 summary,
@@ -2699,130 +2674,11 @@ class FlaxMsgpackScanner(BaseScanner):
                 path=path,
                 analyze_scalar=analyze_scalar,
             )
-        elif marker == 0xC5:
-            return self._read_stream_binary_scalar(
-                cursor,
-                cursor.read_uint(2),
-                location,
-                result,
-                summary,
-                state,
-                path=path,
-                analyze_scalar=analyze_scalar,
-            )
-        elif marker == 0xC6:
-            return self._read_stream_binary_scalar(
-                cursor,
-                cursor.read_uint(4),
-                location,
-                result,
-                summary,
-                state,
-                path=path,
-                analyze_scalar=analyze_scalar,
-            )
-        elif marker == 0xC7:
-            length = cursor.read_uint(1)
+        elif 0xC7 <= marker <= 0xC9 or marker in _MSGPACK_FIXEXT_BYTES:
+            length = cursor.read_data_length(marker)
             code = cursor.read_int(1)
             return self._read_stream_ext_scalar(
-                cursor,
-                length,
-                code,
-                location,
-                result,
-                summary,
-                state,
-                path=path,
-                analyze_scalar=analyze_scalar,
-            )
-        elif marker == 0xC8:
-            length = cursor.read_uint(2)
-            code = cursor.read_int(1)
-            return self._read_stream_ext_scalar(
-                cursor,
-                length,
-                code,
-                location,
-                result,
-                summary,
-                state,
-                path=path,
-                analyze_scalar=analyze_scalar,
-            )
-        elif marker == 0xC9:
-            length = cursor.read_uint(4)
-            code = cursor.read_int(1)
-            return self._read_stream_ext_scalar(
-                cursor,
-                length,
-                code,
-                location,
-                result,
-                summary,
-                state,
-                path=path,
-                analyze_scalar=analyze_scalar,
-            )
-        elif marker == 0xCA:
-            value = struct.unpack(">f", cursor._read_exact(4))[0]
-        elif marker == 0xCB:
-            value = struct.unpack(">d", cursor._read_exact(8))[0]
-        elif marker == 0xCC:
-            value = cursor.read_uint(1)
-        elif marker == 0xCD:
-            value = cursor.read_uint(2)
-        elif marker == 0xCE:
-            value = cursor.read_uint(4)
-        elif marker == 0xCF:
-            value = cursor.read_uint(8)
-        elif marker == 0xD0:
-            value = cursor.read_int(1)
-        elif marker == 0xD1:
-            value = cursor.read_int(2)
-        elif marker == 0xD2:
-            value = cursor.read_int(4)
-        elif marker == 0xD3:
-            value = cursor.read_int(8)
-        elif marker in {0xD4, 0xD5, 0xD6, 0xD7, 0xD8}:
-            length = {0xD4: 1, 0xD5: 2, 0xD6: 4, 0xD7: 8, 0xD8: 16}[marker]
-            code = cursor.read_int(1)
-            return self._read_stream_ext_scalar(
-                cursor,
-                length,
-                code,
-                location,
-                result,
-                summary,
-                state,
-                path=path,
-                analyze_scalar=analyze_scalar,
-            )
-        elif marker == 0xD9:
-            return self._read_stream_string_scalar(
-                cursor,
-                cursor.read_uint(1),
-                location,
-                result,
-                summary,
-                analyze_scalar=analyze_scalar,
-            )
-        elif marker == 0xDA:
-            return self._read_stream_string_scalar(
-                cursor,
-                cursor.read_uint(2),
-                location,
-                result,
-                summary,
-                analyze_scalar=analyze_scalar,
-            )
-        elif marker == 0xDB:
-            return self._read_stream_string_scalar(
-                cursor,
-                cursor.read_uint(4),
-                location,
-                result,
-                summary,
-                analyze_scalar=analyze_scalar,
+                cursor, length, code, location, result, summary, state, path=path, analyze_scalar=analyze_scalar
             )
         elif marker == 0xC1:
             raise _MsgpackStreamFormatError("reserved MessagePack marker 0xc1")
