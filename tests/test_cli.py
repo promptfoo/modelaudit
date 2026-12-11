@@ -5680,6 +5680,7 @@ def test_scan_huggingface_streaming_dry_run_metadata_selection_ignores_unselecte
         return {"README": 100, "model_card": 101}, _HF_TEST_REVISION
 
     with (
+        patch("modelaudit.cli.time.monotonic", return_value=100.0),
         patch("huggingface_hub.HfApi", return_value=api),
         patch(
             "modelaudit.utils.sources.huggingface._list_repo_files_with_timeout",

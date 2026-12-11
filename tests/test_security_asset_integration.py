@@ -63,7 +63,10 @@ def assert_no_unexpected_asset_scan_errors(results: ModelAuditResultModel, scan_
         if norm(path) == expected_path and results_have_operational_error(results):
             for key in ("operational_error", "operational_error_reason", "scan_outcome_reason", "scan_outcome_reasons"):
                 payload.pop(key, None)
-        assert not has_operational_marker(payload), f"{failure}: {path}: {payload!r}"
+        assert not has_operational_marker(payload), (
+            f"{failure}: {path}: {payload!r}; issue details: "
+            f"{[issue.details for issue in results.issues if norm(issue.details.get('pickle_source')) == norm(path)]!r}"
+        )
 
     def is_agpl_candidate(diagnostic: Issue | Check) -> bool:
         return diagnostic.rule_code == "S204" and (
