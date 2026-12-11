@@ -10,13 +10,13 @@ from pathlib import Path
 import pytest
 
 from modelaudit.analysis.unified_context import UnifiedMLContext
-from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.core import determine_exit_code, scan_model_directory_or_file
 from modelaudit.integrations.sarif_formatter import format_sarif_output
 from modelaudit.scanners import get_scanner_for_file
 from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, CheckStatus, IssueSeverity, ScanResult
 from modelaudit.scanners.catboost_scanner import CatBoostScanner, _format_evidence_for_display
 from modelaudit.utils.file.detection import detect_file_format, detect_file_format_from_magic
+from tests.helpers.cache import assert_inconclusive_not_cached
 
 
 def _build_cbm(core_strings: list[str], trailing_strings: list[str] | None = None) -> bytes:
@@ -203,33 +203,9 @@ def test_scan_string_extraction_exact_limit_preserves_clean_result(tmp_path: Pat
 def test_scan_string_extraction_limit_aggregate_is_inconclusive_and_uncached(tmp_path: Path) -> None:
     model_path = tmp_path / "bounded-strings.cbm"
     model_path.write_bytes(_build_cbm(["safe_fragment_one", "safe_fragment_two"]))
-    cache_dir = tmp_path / "cache"
-
-    reset_cache_manager()
-    try:
-        first = scan_model_directory_or_file(
-            str(model_path),
-            catboost_max_extracted_strings=1,
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-        second = scan_model_directory_or_file(
-            str(model_path),
-            catboost_max_extracted_strings=1,
-            cache_enabled=True,
-            cache_dir=str(cache_dir),
-            min_cache_file_size=0,
-        )
-
-        for result in (first, second):
-            metadata = result.file_metadata[str(model_path)]
-            assert metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-            assert "catboost_string_extraction_limit_exceeded" in metadata["scan_outcome_reasons"]
-            assert determine_exit_code(result) == 2
-        assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
-    finally:
-        reset_cache_manager()
+    assert_inconclusive_not_cached(
+        model_path, "catboost_string_extraction_limit_exceeded", tmp_path / "cache", catboost_max_extracted_strings=1
+    )
 
 
 def test_catboost_correlates_command_with_raw_credential_url(tmp_path: Path) -> None:

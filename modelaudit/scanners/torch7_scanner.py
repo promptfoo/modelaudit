@@ -6,7 +6,7 @@ import os
 import re
 from typing import Any, ClassVar
 
-from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, mark_inconclusive_scan_result
+from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME
 from ..utils.file.detection import _is_torch7_signature as is_torch7_signature
 from ._evidence_redaction import (
     REDACTED_EVIDENCE_VALUE,
@@ -14,7 +14,7 @@ from ._evidence_redaction import (
     is_sensitive_evidence_key,
     redact_evidence_string,
 )
-from ._string_extraction import extract_bounded_printable_strings
+from ._string_extraction import extract_bounded_printable_strings, read_binary_prefix, record_string_budget
 from .base import BaseScanner, IssueSeverity, ScanResult
 
 TORCH7_SIGNATURE_READ_BYTES = 4096
@@ -103,64 +103,19 @@ class Torch7Scanner(BaseScanner):
         return is_torch7_signature(prefix)
 
     def scan(self, path: str) -> ScanResult:
-        path_check = self._check_path(path)
-        if path_check:
-            return path_check
-
-        size_check = self._check_size_limit(path)
-        if size_check:
-            return size_check
+        preflight = self._run_preflight_checks(path)
+        if preflight:
+            return preflight
 
         result = self._create_result()
         self.current_file_path = path
         self.add_file_integrity_check(path, result)
         result.metadata["file_size"] = self.get_file_size(path)
-        result.metadata["max_scan_bytes"] = self.max_scan_bytes
 
-        try:
-            with open(path, "rb") as file_obj:
-                data = file_obj.read(self.max_scan_bytes + 1)
-        except OSError as exc:
-            mark_inconclusive_scan_result(result, "torch7_read_failed")
-            result.add_check(
-                name="Torch7 File Read",
-                passed=False,
-                message=f"Failed to read Torch7 file: {exc!s}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "exception": str(exc),
-                    "exception_type": type(exc).__name__,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "torch7_read_failed",
-                },
-            )
+        payload = read_binary_prefix(result, path, "Torch7", self.max_scan_bytes)
+        if payload is None:
             result.finish(success=False)
             return result
-
-        truncated = len(data) > self.max_scan_bytes
-        payload = data[: self.max_scan_bytes]
-        result.bytes_scanned = len(payload)
-        result.metadata["scan_truncated"] = truncated
-
-        if truncated:
-            mark_inconclusive_scan_result(result, "torch7_bounded_read_incomplete")
-            result.add_check(
-                name="Torch7 Bounded Read",
-                passed=False,
-                message=f"Torch7 scan truncated after {self.max_scan_bytes} bytes (bounded read limit)",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={"max_scan_bytes": self.max_scan_bytes},
-            )
-        else:
-            result.add_check(
-                name="Torch7 Bounded Read",
-                passed=True,
-                message="Torch7 file read within bounded scan budget",
-                location=path,
-                details={"bytes_scanned": len(payload)},
-            )
 
         if not is_torch7_signature(payload[:TORCH7_SIGNATURE_READ_BYTES]):
             result.add_check(
@@ -193,25 +148,8 @@ class Torch7Scanner(BaseScanner):
             return result
 
         extracted_strings, strings_truncated = self._extract_strings(payload)
-        result.metadata["extracted_string_count"] = len(extracted_strings)
-        result.metadata["string_extraction_truncated"] = strings_truncated
-
-        if strings_truncated:
-            mark_inconclusive_scan_result(result, "torch7_string_extraction_limit_exceeded")
-        result.add_check(
-            name="Torch7 Text Fragment Budget",
-            passed=not strings_truncated,
-            message=(
-                "Torch7 text fragment analysis stopped at the configured extraction limit"
-                if strings_truncated
-                else "Torch7 text fragment analysis completed within the configured extraction limit"
-            ),
-            severity=IssueSeverity.INFO if strings_truncated else None,
-            location=path,
-            details={
-                "max_extracted_strings": self.max_extracted_strings,
-                "analysis_incomplete": strings_truncated,
-            },
+        record_string_budget(
+            result, path, "Torch7", len(extracted_strings), strings_truncated, self.max_extracted_strings
         )
 
         self._analyze_execution_primitives(path, extracted_strings, result)

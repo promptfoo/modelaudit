@@ -8,6 +8,7 @@ from typing import ClassVar
 
 from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, mark_inconclusive_scan_result
 from ._read_errors import ReadFailure
+from ._string_extraction import record_string_budget
 from .base import BaseScanner, IssueSeverity, ScanResult
 
 # Discovery assumptions captured from upstream CNTK sources:
@@ -334,25 +335,7 @@ class CntkScanner(BaseScanner):
             return result
 
         extracted_strings, strings_truncated = _extract_candidate_strings(data)
-        result.metadata["extracted_string_count"] = len(extracted_strings)
-        result.metadata["string_extraction_truncated"] = strings_truncated
-        if strings_truncated:
-            mark_inconclusive_scan_result(result, "cntk_string_extraction_limit_exceeded")
-        result.add_check(
-            name="CNTK Text Fragment Budget",
-            passed=not strings_truncated,
-            message=(
-                "CNTK text fragment analysis stopped at the configured extraction limit"
-                if strings_truncated
-                else "CNTK text fragment analysis completed within the configured extraction limit"
-            ),
-            severity=IssueSeverity.INFO if strings_truncated else None,
-            location=path,
-            details={
-                "max_extracted_strings": _MAX_EXTRACTED_STRINGS,
-                "analysis_incomplete": strings_truncated,
-            },
-        )
+        record_string_budget(result, path, "CNTK", len(extracted_strings), strings_truncated, _MAX_EXTRACTED_STRINGS)
         evidence = _collect_security_evidence(extracted_strings)
 
         signal_count = sum(1 for snippets in evidence.values() if snippets)
