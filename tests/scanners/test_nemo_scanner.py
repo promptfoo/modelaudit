@@ -5058,6 +5058,8 @@ class TestCVE202523304HydraTarget:
             "ctypes.LibraryLoader",
             "tempfile.SpooledTemporaryFile",
             "glob.iglob",
+            "nt.chroot",
+            "posix.startfile",
             "os.walk",
             "pathlib.Path.glob",
             "custom_package.requests_get_factory.SafeBuilder",
