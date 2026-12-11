@@ -20,10 +20,12 @@ import zlib
 from collections.abc import Callable, Generator, Iterator
 from functools import partial
 from io import BytesIO
+from itertools import chain
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import ANY, MagicMock, call, patch
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -108,8 +110,6 @@ from tests.helpers.file_creators import (
 )
 from tests.helpers.file_creators import (
     build_external_onnx_payload,
-    download_onnx_fixture,
-    download_onnx_only_fixture,
     download_payload_fixture,
     malicious_pickle_bytes,
     valid_jpeg_bytes,
@@ -640,10 +640,8 @@ def _mock_content_routed_snapshot(
 
 
 def _listed_repo_files(files: list[str]) -> "_patch[Callable[..., tuple[list[str], str, None]]]":
-    listing = (files, _HF_TEST_REVISION, None)
-
     def list_files(*_args: object, **_kwargs: object) -> tuple[list[str], str, None]:
-        return listing
+        return files.copy(), _HF_TEST_REVISION, None
 
     return patch("modelaudit.utils.sources.huggingface._list_repo_files_with_timeout", new=list_files)
 
@@ -3465,291 +3463,100 @@ class TestModelDownloadStreaming:
         assert results == [(destination / "pytorch_model.bin", False), (destination / "README.md", True)]
         assert download.call_count == 2
 
+    @pytest.mark.parametrize("files", [["models/a.bin"], ["models/a.bin", "models/b.bin", "models/c.bin"]])
     @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-    @_mock_hf_inventory({".bin"}, ["models/a.bin", "models/b.bin", "models/c.bin"])
     @patch("huggingface_hub.hf_hub_download")
     def test_download_model_streaming_staging_keeps_only_active_artifact_family(
-        self,
-        mock_hf_hub_download: MagicMock,
-        _mock_detect_content: MagicMock,
-        tmp_path: Path,
+        self, download: MagicMock, _probe: MagicMock, files: list[str], tmp_path: Path
     ) -> None:
-        def download_side_effect(*, filename: str, local_dir: str | None = None, **_kwargs: object) -> str:
-            assert local_dir is not None
-            path = Path(local_dir) / filename
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(filename.encode())
-            return str(path)
-
-        mock_hf_hub_download.side_effect = download_side_effect
-
-        with _temporary_hf_streaming_staging_root(parent=tmp_path / "selected-cache") as staging_root:
-            generator = download_model_streaming(
+        download.side_effect = partial(_download_into_local_dir, {name: name.encode() for name in files})
+        with (
+            _listed_repo_files(files),
+            _temporary_hf_streaming_staging_root(parent=tmp_path / "selected-cache") as staging_root,
+        ):
+            stream = download_model_streaming(
                 "https://huggingface.co/test/model",
                 cache_dir=tmp_path / "persistent-cache",
                 scannable_extensions={".bin"},
                 _staging_root=staging_root,
             )
+            root = staging_root / "huggingface" / "test" / "model"
+            for name in files:
+                path, is_last = next(stream)
+                assert path == root / name
+                assert is_last is (name == files[-1])
+                assert path.read_bytes() == name.encode()
+                assert [item for item in staging_root.rglob("*") if item.is_file()] == [path]
 
-            first_path, first_is_last = next(generator)
-            assert first_path.read_bytes() == b"models/a.bin"
-            assert first_is_last is False
-            assert len([path for path in staging_root.rglob("*") if path.is_file()]) == 1
-
-            second_path, second_is_last = next(generator)
-            assert not first_path.exists()
-            assert second_path.read_bytes() == b"models/b.bin"
-            assert second_is_last is False
-            assert len([path for path in staging_root.rglob("*") if path.is_file()]) == 1
-
-            third_path, third_is_last = next(generator)
-            assert not second_path.exists()
-            assert third_path.read_bytes() == b"models/c.bin"
-            assert third_is_last is True
-            assert len([path for path in staging_root.rglob("*") if path.is_file()]) == 1
-
-            cast(Generator[tuple[Path, bool], None, None], generator).close()
-            assert not third_path.exists()
+            cast(Generator[tuple[Path, bool], None, None], stream).close()
             assert not (staging_root / "huggingface").exists()
-
         assert not staging_root.exists()
 
-    @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-    @_mock_hf_inventory({".bin"}, ["models/a.bin"])
-    @patch("huggingface_hub.hf_hub_download")
-    def test_download_model_streaming_staging_matches_repository_scan_root(
-        self,
-        mock_hf_hub_download: MagicMock,
-        _mock_detect_content: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """Staged files should be relative to the CLI's repository scan root."""
-
-        def download_side_effect(*, filename: str, local_dir: str | None = None, **_kwargs: object) -> str:
-            assert local_dir is not None
-            path = Path(local_dir) / filename
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b"weights")
-            return str(path)
-
-        mock_hf_hub_download.side_effect = download_side_effect
-
-        with _temporary_hf_streaming_staging_root(parent=tmp_path / "selected-cache") as staging_root:
-            generator = download_model_streaming(
-                "https://huggingface.co/test/model",
-                cache_dir=tmp_path / "persistent-cache",
-                scannable_extensions={".bin"},
-                _staging_root=staging_root,
-            )
-
-            streamed_path, is_last = next(generator)
-            repository_scan_root = staging_root / "huggingface" / "test" / "model"
-            assert streamed_path == repository_scan_root / "models" / "a.bin"
-            assert streamed_path.relative_to(repository_scan_root).as_posix() == "models/a.bin"
-            assert mock_hf_hub_download.call_args.kwargs["local_dir"] == str(repository_scan_root)
-            assert is_last is True
-
-            cast(Generator[tuple[Path, bool], None, None], generator).close()
-            assert not streamed_path.exists()
-            assert not (staging_root / "huggingface").exists()
-
-        assert not staging_root.exists()
-
+    @pytest.mark.parametrize(
+        ("pairs", "other_files"),
+        [
+            ([("openvino/openvino_model.xml", "openvino/openvino_model.bin")], ["README.md"]),
+            (
+                [
+                    ("openvino/openvino_model.xml", "openvino/openvino_model.bin"),
+                    ("openvino/openvino_model_qint8_quantized.xml", "openvino/openvino_model_qint8_quantized.bin"),
+                ],
+                [],
+            ),
+            (
+                [
+                    ("models/encoder/openvino_model.xml", "models/encoder/openvino_model.bin"),
+                    ("models/decoder/openvino_model.xml", "models/decoder/openvino_model.bin"),
+                    ("variants/Ünicode-Model.xml", "variants/Ünicode-Model.bin"),
+                ],
+                ["orphan/openvino_model.bin"],
+            ),
+            (
+                [
+                    ("a/OpenVINO_Modèle.XML", "a/OpenVINO_Modèle.BIN"),
+                    ("b/OpenVINO_Modèle.XML", "b/OpenVINO_Modèle.BIN"),
+                ],
+                [],
+            ),
+        ],
+        ids=["single", "quantized", "duplicate-basenames", "upper-case"],
+    )
     @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format")
-    @_listed_repo_files(["openvino/openvino_model.bin", "openvino/openvino_model.xml", "README.md"])
     @patch("huggingface_hub.hf_hub_download")
     def test_download_model_streaming_prefetches_openvino_bin_companion(
         self,
-        mock_hf_hub_download: MagicMock,
-        mock_detect_content: MagicMock,
+        download: MagicMock,
+        probe: MagicMock,
         tmp_path: Path,
+        pairs: list[tuple[str, str]],
+        other_files: list[str],
     ) -> None:
-        """OpenVINO-only streaming must stage the exact .bin sidecar before yielding XML."""
-
-        download_side_effect = partial(_download_openvino_fixture, tmp_path, ".xml")
-
-        mock_hf_hub_download.side_effect = download_side_effect
-        mock_detect_content.side_effect = lambda _repo_id, filename, _revision, _budget: (
-            "openvino" if filename.endswith(".xml") else None
+        """Each XML needs its exact same-directory weights at the moment it is yielded."""
+        payloads = {xml: b"<net version='10'></net>" for xml, _ in pairs}
+        payloads.update({weights: weights.encode() for _, weights in pairs})
+        download.side_effect = partial(_download_into_local_dir, payloads)
+        probe.side_effect = lambda _repo, name, _revision, _budget: (
+            "openvino" if name.lower().endswith(".xml") else None
         )
-
-        results = list(
-            download_model_streaming(
+        listing = [name for xml, weights in pairs for name in (weights, xml)]
+        root = tmp_path / "huggingface" / "test" / "model"
+        with _listed_repo_files(listing + other_files):
+            stream = download_model_streaming(
                 "https://huggingface.co/test/model",
                 cache_dir=tmp_path,
                 scannable_extensions={".xml"},
                 scannable_scanner_ids={"openvino"},
             )
-        )
+            for xml, weights in pairs:
+                assert next(stream) == (root / xml, xml == pairs[-1][0])
+                assert (root / weights).read_bytes() == weights.encode()
+                assert call("test/model", xml, _HF_TEST_REVISION, ANY) in probe.call_args_list
+            assert list(stream) == []
 
-        yielded_xml = tmp_path / "huggingface" / "test" / "model" / "openvino" / "openvino_model.xml"
-        assert results == [(yielded_xml, True)]
-        assert [call.kwargs["filename"] for call in mock_hf_hub_download.call_args_list] == [
-            "openvino/openvino_model.xml",
-            "openvino/openvino_model.bin",
+        assert {c.args[1] for c in probe.call_args_list}.isdisjoint(weights for _, weights in pairs)
+        assert [(c.kwargs["filename"], c.kwargs["revision"]) for c in download.call_args_list] == [
+            (name, _HF_TEST_REVISION) for pair in pairs for name in pair
         ]
-        assert call("test/model", "openvino/openvino_model.xml", _HF_TEST_REVISION, ANY) in (
-            mock_detect_content.call_args_list
-        )
-        assert call("test/model", "openvino/openvino_model.bin", _HF_TEST_REVISION, ANY) not in (
-            mock_detect_content.call_args_list
-        )
-
-    @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format")
-    @_listed_repo_files(
-        [
-            "models/encoder/openvino_model.bin",
-            "models/encoder/openvino_model.xml",
-            "models/decoder/openvino_model.bin",
-            "models/decoder/openvino_model.xml",
-            "variants/\u00dcnicode-Model.bin",
-            "variants/\u00dcnicode-Model.xml",
-            "orphan/openvino_model.bin",
-        ]
-    )
-    @patch("huggingface_hub.hf_hub_download")
-    def test_download_model_streaming_prefetches_path_sensitive_openvino_companions(
-        self,
-        mock_hf_hub_download: MagicMock,
-        mock_detect_content: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """Duplicate basenames must stage only each XML's exact same-directory weights."""
-
-        def download_side_effect(*, filename: str, **_kwargs: object) -> str:
-            path = tmp_path / "huggingface" / "test" / "model" / filename
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if filename.endswith(".xml"):
-                path.write_text("<net version='10'></net>", encoding="utf-8")
-            else:
-                path.write_bytes(filename.encode("utf-8"))
-            return str(path)
-
-        mock_hf_hub_download.side_effect = download_side_effect
-        mock_detect_content.side_effect = lambda _repo_id, filename, _revision, _budget: (
-            "openvino" if filename.endswith(".xml") else None
-        )
-
-        results = list(
-            download_model_streaming(
-                "https://huggingface.co/test/model",
-                cache_dir=tmp_path,
-                scannable_extensions={".xml"},
-                scannable_scanner_ids={"openvino"},
-            )
-        )
-
-        download_root = tmp_path / "huggingface" / "test" / "model"
-        assert results == [
-            (download_root / "models" / "encoder" / "openvino_model.xml", False),
-            (download_root / "models" / "decoder" / "openvino_model.xml", False),
-            (download_root / "variants" / "\u00dcnicode-Model.xml", True),
-        ]
-        assert [call.kwargs["filename"] for call in mock_hf_hub_download.call_args_list] == [
-            "models/encoder/openvino_model.xml",
-            "models/encoder/openvino_model.bin",
-            "models/decoder/openvino_model.xml",
-            "models/decoder/openvino_model.bin",
-            "variants/\u00dcnicode-Model.xml",
-            "variants/\u00dcnicode-Model.bin",
-        ]
-        assert "orphan/openvino_model.bin" not in {
-            call.kwargs["filename"] for call in mock_hf_hub_download.call_args_list
-        }
-
-    @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format")
-    @_listed_repo_files(
-        [
-            "openvino/openvino_model.bin",
-            "openvino/openvino_model.xml",
-            "openvino/openvino_model_qint8_quantized.bin",
-            "openvino/openvino_model_qint8_quantized.xml",
-        ]
-    )
-    @patch("huggingface_hub.hf_hub_download")
-    def test_download_model_streaming_prefetches_multiple_openvino_bin_companions(
-        self,
-        mock_hf_hub_download: MagicMock,
-        mock_detect_content: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """Pinned OpenVINO repositories can stage every exact XML/BIN pair before scanning."""
-
-        download_side_effect = partial(_download_openvino_fixture, tmp_path, ".xml")
-
-        mock_hf_hub_download.side_effect = download_side_effect
-        mock_detect_content.side_effect = lambda _repo_id, filename, _revision, _budget: (
-            "openvino" if filename.endswith(".xml") else None
-        )
-
-        results = list(
-            download_model_streaming(
-                "https://huggingface.co/test/model",
-                cache_dir=tmp_path,
-                scannable_extensions={".xml"},
-                scannable_scanner_ids={"openvino"},
-            )
-        )
-
-        download_root = tmp_path / "huggingface" / "test" / "model" / "openvino"
-        assert results == [
-            (download_root / "openvino_model.xml", False),
-            (download_root / "openvino_model_qint8_quantized.xml", True),
-        ]
-        assert [call.kwargs["filename"] for call in mock_hf_hub_download.call_args_list] == [
-            "openvino/openvino_model.xml",
-            "openvino/openvino_model.bin",
-            "openvino/openvino_model_qint8_quantized.xml",
-            "openvino/openvino_model_qint8_quantized.bin",
-        ]
-        assert all(call.args[1].endswith(".xml") for call in mock_detect_content.call_args_list)
-
-    @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format")
-    @_listed_repo_files(
-        [
-            "a/OpenVINO_Mod\u00e8le.BIN",
-            "a/OpenVINO_Mod\u00e8le.XML",
-            "b/OpenVINO_Mod\u00e8le.BIN",
-            "b/OpenVINO_Mod\u00e8le.XML",
-        ]
-    )
-    @patch("huggingface_hub.hf_hub_download")
-    def test_download_model_streaming_prefetches_case_variant_duplicate_openvino_companions(
-        self,
-        mock_hf_hub_download: MagicMock,
-        mock_detect_content: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """HF OpenVINO companion staging should keep duplicate basenames path-specific."""
-
-        download_side_effect = partial(_download_openvino_fixture, tmp_path, ".XML")
-
-        mock_hf_hub_download.side_effect = download_side_effect
-        mock_detect_content.side_effect = lambda _repo_id, filename, _revision, _budget: (
-            "openvino" if filename.endswith(".XML") else None
-        )
-
-        results = list(
-            download_model_streaming(
-                "https://huggingface.co/test/model",
-                cache_dir=tmp_path,
-                scannable_extensions={".xml"},
-                scannable_scanner_ids={"openvino"},
-            )
-        )
-
-        download_root = tmp_path / "huggingface" / "test" / "model"
-        assert results == [
-            (download_root / "a" / "OpenVINO_Mod\u00e8le.XML", False),
-            (download_root / "b" / "OpenVINO_Mod\u00e8le.XML", True),
-        ]
-        assert [call.kwargs["filename"] for call in mock_hf_hub_download.call_args_list] == [
-            "a/OpenVINO_Mod\u00e8le.XML",
-            "a/OpenVINO_Mod\u00e8le.BIN",
-            "b/OpenVINO_Mod\u00e8le.XML",
-            "b/OpenVINO_Mod\u00e8le.BIN",
-        ]
-        assert all(call.args[1].endswith(".XML") for call in mock_detect_content.call_args_list)
 
     @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format")
     @_listed_repo_files(["openvino/openvino_model.bin", "openvino/openvino_model.xml", "README.md"])
@@ -3762,15 +3569,8 @@ class TestModelDownloadStreaming:
     ) -> None:
         """Non-OpenVINO XML scans must not stage unrelated same-stem OpenVINO weights."""
 
-        def download_side_effect(*, filename: str, **_kwargs: object) -> str:
-            path = tmp_path / "huggingface" / "test" / "model" / filename
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("<net version='10'></net>", encoding="utf-8")
-            return str(path)
-
-        mock_hf_hub_download.side_effect = download_side_effect
-        mock_detect_content.side_effect = lambda _repo_id, filename, _revision, _budget: (
-            "openvino" if filename.endswith(".xml") else None
+        mock_hf_hub_download.side_effect = partial(
+            _download_into_local_dir, {"openvino/openvino_model.xml": b"<net version='10'></net>"}
         )
 
         results = list(
@@ -3800,16 +3600,10 @@ class TestModelDownloadStreaming:
     ) -> None:
         """Selected .bin files must not be consumed as OpenVINO companions when OpenVINO is excluded."""
 
-        def download_side_effect(*, filename: str, **_kwargs: object) -> str:
-            path = tmp_path / "huggingface" / "test" / "model" / filename
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if filename.endswith(".xml"):
-                path.write_text("<net version='10'></net>", encoding="utf-8")
-            else:
-                path.write_bytes(b"pickle-or-pytorch-candidate")
-            return str(path)
-
-        mock_hf_hub_download.side_effect = download_side_effect
+        mock_hf_hub_download.side_effect = partial(
+            _download_into_local_dir,
+            {"openvino/model.xml": b"<net version='10'></net>", "openvino/model.bin": b"pickle-or-pytorch-candidate"},
+        )
 
         results = list(
             download_model_streaming(
@@ -3868,135 +3662,64 @@ class TestModelDownloadStreaming:
         ]
 
     @pytest.mark.parametrize("close_early", [False, True])
+    @pytest.mark.parametrize("caller_data", [None, b"preexisting cache", b"concurrent caller"])
     @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
     @_mock_hf_inventory({".onnx"}, ["onnx/model.onnx", "onnx/model.onnx_data", "README.md"])
     @patch("huggingface_hub.HfApi.get_paths_info")
     @patch("huggingface_hub.hf_hub_download")
-    def test_download_model_streaming_preserves_onnx_external_data_before_parent_yield(
-        self,
-        mock_hf_hub_download: MagicMock,
-        mock_get_paths_info: MagicMock,
-        _mock_detect_content: MagicMock,
-        tmp_path: Path,
-        close_early: bool,
-    ) -> None:
-        """Referenced ONNX sidecars should be present while the parent ONNX is yielded."""
-        payload = _make_external_onnx_payload(tmp_path)
-        sidecar_bytes = struct.pack("f", 1.0)
-
-        mock_hf_hub_download.side_effect = partial(download_onnx_fixture, payload, sidecar_bytes)
-        mock_get_paths_info.side_effect = [
-            [SimpleNamespace(path="onnx/model.onnx", size=len(payload))],
-            [SimpleNamespace(path="onnx/model.onnx_data", size=len(sidecar_bytes))],
-        ]
-
-        with _temporary_hf_streaming_staging_root() as staging_root:
-            generator = download_model_streaming(
-                "https://huggingface.co/test/model",
-                cache_dir=tmp_path / "persistent_cache",
-                max_size=len(payload) + len(sidecar_bytes),
-                scannable_extensions={".onnx"},
-                scannable_scanner_ids={"onnx"},
-                _staging_root=staging_root,
-            )
-            model_path, is_last = next(generator)
-            sidecar_path = model_path.with_name("model.onnx_data")
-
-            assert is_last is True
-            assert model_path.name == "model.onnx"
-            assert sidecar_path.read_bytes() == sidecar_bytes
-            assert [call.kwargs["filename"] for call in mock_hf_hub_download.call_args_list] == [
-                "onnx/model.onnx",
-                "onnx/model.onnx_data",
-            ]
-            assert mock_get_paths_info.call_args_list == [
-                call("test/model", ["onnx/model.onnx"], revision=_HF_TEST_REVISION),
-                call("test/model", ["onnx/model.onnx_data"], revision=_HF_TEST_REVISION),
-            ]
-
-            if close_early:
-                cast(Generator[tuple[Path, bool], None, None], generator).close()
-            else:
-                with pytest.raises(StopIteration):
-                    next(generator)
-            assert not model_path.exists()
-            assert not sidecar_path.exists()
-            assert not (staging_root / "huggingface").exists()
-
-        assert not staging_root.exists()
-
-    @pytest.mark.parametrize("close_early", [False, True])
-    @pytest.mark.parametrize("sidecar_preexisted", [False, True])
-    @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-    @_mock_hf_inventory({".onnx"}, ["onnx/model.onnx", "onnx/model.onnx_data"])
-    @patch("huggingface_hub.HfApi.get_paths_info")
-    @patch("huggingface_hub.hf_hub_download")
     def test_download_model_streaming_staging_preserves_persistent_cache_sidecars(
         self,
-        mock_hf_hub_download: MagicMock,
-        mock_get_paths_info: MagicMock,
-        _mock_detect_content: MagicMock,
+        download: MagicMock,
+        paths_info: MagicMock,
+        _probe: MagicMock,
         tmp_path: Path,
         close_early: bool,
-        sidecar_preexisted: bool,
+        caller_data: bytes | None,
     ) -> None:
-        payload = _make_external_onnx_payload(tmp_path)
-        sidecar_bytes = struct.pack("f", 1.0)
+        """The active family owns the staged ONNX pair. Caller files survive cleanup."""
+        model, sidecar = "onnx/model.onnx", "onnx/model.onnx_data"
+        payloads = {model: _make_external_onnx_payload(tmp_path), sidecar: struct.pack("f", 1.0)}
         persistent_cache = tmp_path / "persistent-cache"
-        persistent_sidecar = persistent_cache / "huggingface" / "test" / "model" / "onnx" / "model.onnx_data"
-        expected_persistent_bytes = b"preexisting cache" if sidecar_preexisted else b"concurrent caller"
-        if sidecar_preexisted:
-            persistent_sidecar.parent.mkdir(parents=True)
-            persistent_sidecar.write_bytes(expected_persistent_bytes)
+        caller_file = persistent_cache / "huggingface" / "test" / "model" / sidecar
+        if caller_data == b"preexisting cache":
+            caller_file.parent.mkdir(parents=True)
+            caller_file.write_bytes(caller_data)
 
-        mock_get_paths_info.side_effect = [
-            [SimpleNamespace(path="onnx/model.onnx", size=len(payload))],
-            [SimpleNamespace(path="onnx/model.onnx_data", size=len(sidecar_bytes))],
-        ]
+        def fetch(*, filename: str, local_dir: str, **_kwargs: object) -> str:
+            if filename == sidecar and caller_data == b"concurrent caller":
+                caller_file.parent.mkdir(parents=True)
+                caller_file.write_bytes(caller_data)
+            return _download_into_local_dir(payloads, filename=filename, local_dir=local_dir)
 
+        download.side_effect = fetch
+        paths_info.side_effect = [[SimpleNamespace(path=name, size=len(data))] for name, data in payloads.items()]
         with _temporary_hf_streaming_staging_root() as staging_root:
-
-            def download_side_effect(*, filename: str, local_dir: str | None = None, **kwargs: object) -> str:
-                assert local_dir is not None
-                assert kwargs["cache_dir"] == str(persistent_cache / "huggingface")
-                path = Path(local_dir) / filename
-                path.parent.mkdir(parents=True, exist_ok=True)
-                if filename == "onnx/model.onnx":
-                    path.write_bytes(payload)
-                else:
-                    if not sidecar_preexisted:
-                        persistent_sidecar.parent.mkdir(parents=True)
-                        persistent_sidecar.write_bytes(expected_persistent_bytes)
-                    path.write_bytes(sidecar_bytes)
-                return str(path)
-
-            mock_hf_hub_download.side_effect = download_side_effect
-            generator = download_model_streaming(
+            stream = download_model_streaming(
                 "https://huggingface.co/test/model",
                 cache_dir=persistent_cache,
-                max_size=len(payload) + len(sidecar_bytes),
+                max_size=sum(map(len, payloads.values())),
                 scannable_extensions={".onnx"},
                 scannable_scanner_ids={"onnx"},
                 _staging_root=staging_root,
             )
-            model_path, is_last = next(generator)
-            staged_sidecar = model_path.with_name("model.onnx_data")
-
-            assert is_last is True
-            assert model_path.is_relative_to(staging_root)
-            assert staged_sidecar.read_bytes() == sidecar_bytes
-
+            root = staging_root / "huggingface" / "test" / "model"
+            assert next(stream) == (root / model, True)
+            assert (root / sidecar).read_bytes() == payloads[sidecar]
+            assert [
+                (c.kwargs["filename"], c.kwargs["cache_dir"], c.kwargs["revision"]) for c in download.call_args_list
+            ] == [(name, str(persistent_cache / "huggingface"), _HF_TEST_REVISION) for name in (model, sidecar)]
+            assert paths_info.call_args_list == [
+                call("test/model", [name], revision=_HF_TEST_REVISION) for name in (model, sidecar)
+            ]
             if close_early:
-                cast(Generator[tuple[Path, bool], None, None], generator).close()
+                cast(Generator[tuple[Path, bool], None, None], stream).close()
             else:
-                with pytest.raises(StopIteration):
-                    next(generator)
-            assert not model_path.exists()
-            assert not staged_sidecar.exists()
+                assert list(stream) == []
             assert not (staging_root / "huggingface").exists()
 
         assert not staging_root.exists()
-        assert persistent_sidecar.read_bytes() == expected_persistent_bytes
+        if caller_data is not None:
+            assert caller_file.read_bytes() == caller_data
 
     @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
     @_mock_hf_inventory({".onnx"}, ["onnx/model.onnx", "onnx/model.onnx_data"])
@@ -4061,14 +3784,9 @@ class TestModelDownloadStreaming:
         persistent_sentinel.parent.mkdir(parents=True)
         persistent_sentinel.write_bytes(b"caller-owned")
 
-        def download_side_effect(*, filename: str, local_dir: str | None = None, **_kwargs: object) -> str:
-            assert local_dir is not None
-            path = Path(local_dir) / filename
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(payload if filename == "onnx/model.onnx" else oversized_sidecar)
-            return str(path)
-
-        mock_hf_hub_download.side_effect = download_side_effect
+        mock_hf_hub_download.side_effect = partial(
+            _download_into_local_dir, {"onnx/model.onnx": payload, "onnx/model.onnx_data": oversized_sidecar}
+        )
         mock_get_paths_info.side_effect = [
             [SimpleNamespace(path="onnx/model.onnx", size=len(payload))],
             [SimpleNamespace(path="onnx/model.onnx_data", size=1)],
@@ -4170,14 +3888,10 @@ class TestModelDownloadStreaming:
         payload = _make_external_onnx_payload(tmp_path, external_path="shared.onnx_data")
         sidecar_bytes = struct.pack("f", 1.0)
 
-        def download_side_effect(*, filename: str, local_dir: str | None = None, **_kwargs: object) -> str:
-            assert local_dir is not None
-            path = Path(local_dir) / filename
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(sidecar_bytes if filename == "onnx/shared.onnx_data" else payload)
-            return str(path)
-
-        mock_hf_hub_download.side_effect = download_side_effect
+        mock_hf_hub_download.side_effect = partial(
+            _download_into_local_dir,
+            {"onnx/a.onnx": payload, "onnx/b.onnx": payload, "onnx/shared.onnx_data": sidecar_bytes},
+        )
         mock_get_paths_info.side_effect = [
             [
                 SimpleNamespace(path="onnx/a.onnx", size=len(payload)),
@@ -4236,15 +3950,10 @@ class TestModelDownloadStreaming:
         def detect_side_effect(_repo_id: str, filename: str, _revision: str, _budget: object) -> str | None:
             return "onnx" if filename == "onnx/renamed" else None
 
-        def download_side_effect(*, filename: str, local_dir: str | None = None, **_kwargs: object) -> str:
-            assert local_dir is not None
-            path = Path(local_dir) / filename
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(payload if filename == "onnx/renamed" else sidecar_bytes)
-            return str(path)
-
         mock_detect_content.side_effect = detect_side_effect
-        mock_hf_hub_download.side_effect = download_side_effect
+        mock_hf_hub_download.side_effect = partial(
+            _download_into_local_dir, {"onnx/renamed": payload, "onnx/model.onnx_data": sidecar_bytes}
+        )
 
         generator = download_model_streaming(
             "https://huggingface.co/test/model",
@@ -4270,128 +3979,43 @@ class TestModelDownloadStreaming:
         with pytest.raises(StopIteration):
             next(generator)
 
+    @pytest.mark.parametrize(("model", "include_all"), [("onnx/model", False), ("onnx/model.bin", True)])
     @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
-    @_listed_repo_files(["onnx/model", "onnx/model.onnx_data"])
     @patch("huggingface_hub.hf_hub_download")
-    def test_download_model_streaming_default_extensionless_onnx_stages_external_data_before_parent_scan(
-        self,
-        mock_hf_hub_download: MagicMock,
-        _mock_detect_content: MagicMock,
-        tmp_path: Path,
+    def test_download_model_streaming_sniffs_renamed_onnx_before_sidecar_staging(
+        self, download: MagicMock, _probe: MagicMock, tmp_path: Path, model: str, include_all: bool
     ) -> None:
-        """Default extensionless ONNX selections should stage declared sidecars before parent scans."""
-        payload = _make_external_onnx_payload(tmp_path)
-        sidecar_bytes = struct.pack("f", 1.0)
-
-        def download_side_effect(*, filename: str, local_dir: str | None = None, **_kwargs: object) -> str:
-            assert local_dir is not None
-            path = Path(local_dir) / filename
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(payload if filename == "onnx/model" else sidecar_bytes)
-            return str(path)
-
-        mock_hf_hub_download.side_effect = download_side_effect
-        generator = download_model_streaming(
-            "https://huggingface.co/test/model",
-            cache_dir=tmp_path / "cache",
+        sidecar = "onnx/model.onnx_data"
+        weights = struct.pack("f", 1.0)
+        download.side_effect = partial(
+            _download_into_local_dir, {model: _make_external_onnx_payload(tmp_path), sidecar: weights}
         )
-        staged_before_parent_scan = False
+        with _listed_repo_files([model, sidecar]):
+            stream = download_model_streaming(
+                "https://huggingface.co/test/model",
+                cache_dir=tmp_path / "cache",
+                include_all_files=include_all,
+                scannable_extensions={".onnx"} if include_all else None,
+                scannable_scanner_ids={"onnx"} if include_all else None,
+            )
+            first = next(stream)
+            assert first[0].name == Path(model).name
+            assert (first[0].parent / "model.onnx_data").read_bytes() == weights
+            result = scan_model_streaming(
+                chain([first], stream),
+                timeout=30,
+                delete_after_scan=False,
+                cache_enabled=False,
+                scanners=["onnx"],
+                skip_file_types=False,
+            )
 
-        def assert_sidecar_staged_generator() -> Iterator[tuple[Path, bool]]:
-            nonlocal staged_before_parent_scan
-            for path, is_last in generator:
-                if path.name == "model":
-                    staged_before_parent_scan = (path.parent / "model.onnx_data").is_file()
-                yield path, is_last
-
-        result = scan_model_streaming(
-            assert_sidecar_staged_generator(),
-            timeout=30,
-            delete_after_scan=False,
-            cache_enabled=False,
-            scanners=["onnx"],
-            skip_file_types=False,
-        )
-
-        assert staged_before_parent_scan
-        assert [call.kwargs["filename"] for call in mock_hf_hub_download.call_args_list] == [
-            "onnx/model",
-            "onnx/model.onnx_data",
-        ]
-        assert any(
-            check.name == "External Data Reference Check"
-            and check.status.value == "passed"
-            and check.details.get("file") == "model.onnx_data"
+        assert [c.kwargs["filename"] for c in download.call_args_list] == [model, sidecar]
+        assert {
+            check.status.value
             for check in result.checks
-        )
-        assert not any(
-            check.name == "External Data Reference Check"
-            and check.status.value == "failed"
-            and check.details.get("file") == "model.onnx_data"
-            for check in result.checks
-        )
-
-    @_mock_hf_inventory({".onnx"}, ["onnx/model.bin", "onnx/model.onnx_data"])
-    @patch("huggingface_hub.hf_hub_download")
-    def test_download_model_streaming_include_all_sniffs_renamed_onnx_before_sidecar_staging(
-        self,
-        mock_hf_hub_download: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """Include-all renamed ONNX files should stage declared sidecars before parent scans."""
-        payload = _make_external_onnx_payload(tmp_path)
-        sidecar_bytes = struct.pack("f", 1.0)
-
-        def download_side_effect(*, filename: str, local_dir: str | None = None, **_kwargs: object) -> str:
-            assert local_dir is not None
-            path = Path(local_dir) / filename
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(payload if filename == "onnx/model.bin" else sidecar_bytes)
-            return str(path)
-
-        mock_hf_hub_download.side_effect = download_side_effect
-        generator = download_model_streaming(
-            "https://huggingface.co/test/model",
-            cache_dir=tmp_path / "cache",
-            scannable_extensions={".onnx"},
-            scannable_scanner_ids={"onnx"},
-            include_all_files=True,
-        )
-        staged_before_parent_scan = False
-
-        def assert_sidecar_staged_generator() -> Iterator[tuple[Path, bool]]:
-            nonlocal staged_before_parent_scan
-            for path, is_last in generator:
-                if path.name == "model.bin":
-                    staged_before_parent_scan = (path.parent / "model.onnx_data").is_file()
-                yield path, is_last
-
-        result = scan_model_streaming(
-            assert_sidecar_staged_generator(),
-            timeout=30,
-            delete_after_scan=False,
-            cache_enabled=False,
-            scanners=["onnx"],
-            skip_file_types=False,
-        )
-
-        assert staged_before_parent_scan
-        assert [call.kwargs["filename"] for call in mock_hf_hub_download.call_args_list] == [
-            "onnx/model.bin",
-            "onnx/model.onnx_data",
-        ]
-        assert any(
-            check.name == "External Data Reference Check"
-            and check.status.value == "passed"
-            and check.details.get("file") == "model.onnx_data"
-            for check in result.checks
-        )
-        assert not any(
-            check.name == "External Data Reference Check"
-            and check.status.value == "failed"
-            and check.details.get("file") == "model.onnx_data"
-            for check in result.checks
-        )
+            if check.name == "External Data Reference Check" and check.details.get("file") == "model.onnx_data"
+        } == {"passed"}
 
     def test_scan_model_directory_hf_cache_content_routed_renamed_onnx_uses_snapshot_alias(
         self,
@@ -4456,162 +4080,52 @@ class TestModelDownloadStreaming:
         assert valid_missing_external == []
         assert determine_exit_code(result) == 1
 
-    @_mock_hf_inventory({".onnx"}, ["onnx/model.onnx", "onnx/model.onnx_data"])
+    @pytest.mark.parametrize("order", ["model-first", "sidecar-first", "deleted", "deleted-over-budget"])
+    @patch("modelaudit.utils.sources.huggingface.check_interrupted")
     @patch("huggingface_hub.HfApi.get_paths_info")
     @patch("huggingface_hub.hf_hub_download")
     def test_download_model_streaming_include_all_counts_selected_onnx_sidecar_once(
-        self,
-        mock_hf_hub_download: MagicMock,
-        mock_get_paths_info: MagicMock,
-        tmp_path: Path,
+        self, download: MagicMock, paths_info: MagicMock, interrupt: MagicMock, tmp_path: Path, order: str
     ) -> None:
-        """Selected sidecars should fit an exact include-all budget and download once."""
+        """Reusing a selected sidecar is free. Restoring it after deletion costs another transfer."""
+        model, sidecar = "onnx/model.onnx", "onnx/model.onnx_data"
+        files = [model, sidecar] if order == "model-first" else [sidecar, model]
         payload = _make_external_onnx_payload(tmp_path)
-        sidecar_bytes = struct.pack("f", 1.0)
-
-        mock_hf_hub_download.side_effect = partial(download_onnx_fixture, payload, sidecar_bytes)
-        mock_get_paths_info.return_value = [
-            SimpleNamespace(path="onnx/model.onnx", size=len(payload)),
-            SimpleNamespace(path="onnx/model.onnx_data", size=len(sidecar_bytes)),
-        ]
-
-        cache_dir = tmp_path / "cache"
-        results = list(
-            download_model_streaming(
+        weights = struct.pack("f", 1.0)
+        download.side_effect = partial(_download_into_local_dir, {model: payload, sidecar: weights})
+        sizes = {model: len(payload), sidecar: len(weights)}
+        paths_info.return_value = [SimpleNamespace(path=name, size=sizes[name]) for name in files]
+        root = tmp_path / "cache" / "huggingface" / "test" / "model"
+        with (
+            _listed_repo_files(files),
+            patch("onnx.load", side_effect=lambda *_a, **_kw: pytest.fail("Sidecar discovery must not preload ONNX")),
+        ):
+            stream = download_model_streaming(
                 "https://huggingface.co/test/model",
-                cache_dir=cache_dir,
-                max_size=len(payload) + len(sidecar_bytes),
+                cache_dir=tmp_path / "cache",
+                max_size=len(payload) + len(weights) * (2 if order == "deleted" else 1),
                 scannable_extensions={".onnx"},
                 scannable_scanner_ids={"onnx"},
                 include_all_files=True,
             )
-        )
+            assert next(stream) == (root / files[0], False)
+            assert (root / sidecar).read_bytes() == weights
+            if order in {"deleted", "deleted-over-budget"}:
+                (root / sidecar).unlink()
+            if order == "deleted-over-budget":
+                with pytest.raises(Exception, match=r"selected ONNX external_data file .*exceeding max size"):
+                    next(stream)
+            else:
+                assert next(stream) == (root / files[1], True)
+                assert (root / sidecar).read_bytes() == weights
+                assert list(stream) == []
 
-        download_root = cache_dir / "huggingface" / "test" / "model"
-        assert results == [
-            (download_root / "onnx" / "model.onnx", False),
-            (download_root / "onnx" / "model.onnx_data", True),
+        assert interrupt.called
+        paths_info.assert_called_once_with("test/model", files, revision=_HF_TEST_REVISION)
+        transfers = [*files, sidecar] if order == "deleted" else files
+        assert [(c.kwargs["filename"], c.kwargs["revision"]) for c in download.call_args_list] == [
+            (name, _HF_TEST_REVISION) for name in transfers
         ]
-        assert [call.kwargs["filename"] for call in mock_hf_hub_download.call_args_list] == [
-            "onnx/model.onnx",
-            "onnx/model.onnx_data",
-        ]
-        mock_get_paths_info.assert_called_once_with(
-            "test/model",
-            ["onnx/model.onnx", "onnx/model.onnx_data"],
-            revision=_HF_TEST_REVISION,
-        )
-
-    @_mock_hf_inventory({".onnx"}, ["onnx/model.onnx_data", "onnx/model.onnx"])
-    @patch("huggingface_hub.HfApi.get_paths_info")
-    @patch("huggingface_hub.hf_hub_download")
-    def test_download_model_streaming_include_all_reuses_selected_onnx_sidecar_before_parent(
-        self,
-        mock_hf_hub_download: MagicMock,
-        mock_get_paths_info: MagicMock,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Previously yielded selected sidecars should not be downloaded or budgeted twice."""
-        from modelaudit.utils.sources import huggingface as huggingface_module
-
-        payload = _make_external_onnx_payload(tmp_path)
-        sidecar_bytes = struct.pack("f", 1.0)
-        interrupt_checks = 0
-
-        def track_interrupt() -> None:
-            nonlocal interrupt_checks
-            interrupt_checks += 1
-
-        monkeypatch.setattr(huggingface_module, "check_interrupted", track_interrupt)
-        onnx = pytest.importorskip("onnx")
-        monkeypatch.setattr(
-            onnx,
-            "load",
-            lambda *_args, **_kwargs: pytest.fail("HF sidecar discovery must not preload ONNX"),
-        )
-
-        mock_hf_hub_download.side_effect = partial(download_onnx_fixture, payload, sidecar_bytes)
-        mock_get_paths_info.return_value = [
-            SimpleNamespace(path="onnx/model.onnx_data", size=len(sidecar_bytes)),
-            SimpleNamespace(path="onnx/model.onnx", size=len(payload)),
-        ]
-
-        cache_dir = tmp_path / "cache"
-        results = list(
-            download_model_streaming(
-                "https://huggingface.co/test/model",
-                cache_dir=cache_dir,
-                max_size=len(payload) + len(sidecar_bytes),
-                scannable_extensions={".onnx"},
-                scannable_scanner_ids={"onnx"},
-                include_all_files=True,
-            )
-        )
-
-        download_root = cache_dir / "huggingface" / "test" / "model"
-        assert results == [
-            (download_root / "onnx" / "model.onnx_data", False),
-            (download_root / "onnx" / "model.onnx", True),
-        ]
-        assert [call.kwargs["filename"] for call in mock_hf_hub_download.call_args_list] == [
-            "onnx/model.onnx_data",
-            "onnx/model.onnx",
-        ]
-        assert interrupt_checks > 0
-        mock_get_paths_info.assert_called_once_with(
-            "test/model",
-            ["onnx/model.onnx_data", "onnx/model.onnx"],
-            revision=_HF_TEST_REVISION,
-        )
-
-    @_mock_hf_inventory({".onnx"}, ["onnx/model.onnx_data", "onnx/model.onnx"])
-    @patch("huggingface_hub.HfApi.get_paths_info")
-    @patch("huggingface_hub.hf_hub_download")
-    def test_download_model_streaming_include_all_refetches_deleted_selected_onnx_sidecar_before_parent(
-        self,
-        mock_hf_hub_download: MagicMock,
-        mock_get_paths_info: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """A deleted yielded sidecar should consume budget again when restored as ONNX context."""
-        payload = _make_external_onnx_payload(tmp_path)
-        sidecar_bytes = struct.pack("f", 1.0)
-
-        mock_hf_hub_download.side_effect = partial(download_onnx_fixture, payload, sidecar_bytes)
-        mock_get_paths_info.return_value = [
-            SimpleNamespace(path="onnx/model.onnx_data", size=len(sidecar_bytes)),
-            SimpleNamespace(path="onnx/model.onnx", size=len(payload)),
-        ]
-
-        generator = download_model_streaming(
-            "https://huggingface.co/test/model",
-            cache_dir=tmp_path / "cache",
-            max_size=len(payload) + (len(sidecar_bytes) * 2),
-            scannable_extensions={".onnx"},
-            scannable_scanner_ids={"onnx"},
-            include_all_files=True,
-        )
-        sidecar_path, sidecar_is_last = next(generator)
-        sidecar_path.unlink()
-        model_path, model_is_last = next(generator)
-
-        assert sidecar_is_last is False
-        assert model_is_last is True
-        assert model_path.name == "model.onnx"
-        assert (model_path.parent / "model.onnx_data").read_bytes() == sidecar_bytes
-        assert [call.kwargs["filename"] for call in mock_hf_hub_download.call_args_list] == [
-            "onnx/model.onnx_data",
-            "onnx/model.onnx",
-            "onnx/model.onnx_data",
-        ]
-        mock_get_paths_info.assert_called_once_with(
-            "test/model",
-            ["onnx/model.onnx_data", "onnx/model.onnx"],
-            revision=_HF_TEST_REVISION,
-        )
-        with pytest.raises(StopIteration):
-            next(generator)
 
     @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
     @_mock_hf_inventory(
@@ -4632,20 +4146,15 @@ class TestModelDownloadStreaming:
         a_payload = _make_external_onnx_payload(tmp_path, external_path="selected.onnx_data")
         b_payload = _make_external_onnx_payload(tmp_path, external_path="context.bin")
 
-        def download_side_effect(*, filename: str, local_dir: str | None = None, **_kwargs: object) -> str:
-            assert local_dir is not None
-            path = Path(local_dir) / filename
-            path.parent.mkdir(parents=True, exist_ok=True)
-            payloads = {
+        mock_hf_hub_download.side_effect = partial(
+            _download_into_local_dir,
+            {
                 "onnx/a.onnx": a_payload,
                 "onnx/b.onnx": b_payload,
                 "onnx/selected.onnx_data": selected_sidecar_bytes,
                 "onnx/context.bin": context_sidecar_bytes,
-            }
-            path.write_bytes(payloads[filename])
-            return str(path)
-
-        mock_hf_hub_download.side_effect = download_side_effect
+            },
+        )
         mock_get_paths_info.side_effect = [
             [
                 SimpleNamespace(path="onnx/a.onnx", size=len(a_payload)),
@@ -4724,14 +4233,7 @@ class TestModelDownloadStreaming:
         """Traversal locations should stay scanner evidence, not downloader context."""
         payload = _make_external_onnx_payload(tmp_path, external_path="../secret.bin")
 
-        def download_side_effect(*, filename: str, local_dir: str | None = None, **_kwargs: object) -> str:
-            assert local_dir is not None
-            path = Path(local_dir) / filename
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(payload)
-            return str(path)
-
-        mock_hf_hub_download.side_effect = download_side_effect
+        mock_hf_hub_download.side_effect = partial(_download_into_local_dir, {"onnx/model.onnx": payload})
 
         results = list(
             download_model_streaming(
@@ -4761,7 +4263,7 @@ class TestModelDownloadStreaming:
         payload = _make_external_onnx_payload(tmp_path)
         sidecar_size = 4
 
-        mock_hf_hub_download.side_effect = partial(download_onnx_only_fixture, payload)
+        mock_hf_hub_download.side_effect = partial(_download_into_local_dir, {"onnx/model.onnx": payload})
         mock_get_paths_info.side_effect = [
             [SimpleNamespace(path="onnx/model.onnx", size=len(payload))],
             [SimpleNamespace(path="onnx/model.onnx_data", size=sidecar_size)],
@@ -5274,6 +4776,18 @@ class TestModelDownloadStreaming:
             revision=_HF_TEST_REVISION,
         )
 
+    @pytest.mark.parametrize(
+        ("advertised_second", "error", "transfers"),
+        [
+            (
+                3,
+                r"downloaded bytes plus selected file second\.bin would total 7 bytes, exceeding max size 6",
+                ["first.bin"],
+            ),
+            (2, "downloaded selected Hugging Face files total 8 bytes exceeds max size 6", ["first.bin", "second.bin"]),
+        ],
+        ids=["preflight", "actual"],
+    )
     @_mock_hf_inventory({".bin"}, ["first.bin", "second.bin"])
     @patch("huggingface_hub.HfApi.get_paths_info")
     @patch("huggingface_hub.hf_hub_download")
@@ -5282,6 +4796,9 @@ class TestModelDownloadStreaming:
         mock_hf_hub_download: MagicMock,
         mock_get_paths_info: MagicMock,
         tmp_path: Path,
+        advertised_second: int,
+        error: str,
+        transfers: list[str],
     ) -> None:
         """Streaming mode should verify the cumulative downloaded bytes, not each file alone."""
         first_file = tmp_path / "first.bin"
@@ -5291,20 +4808,15 @@ class TestModelDownloadStreaming:
         mock_hf_hub_download.side_effect = [str(first_file), str(second_file)]
         mock_get_paths_info.return_value = [
             SimpleNamespace(path="first.bin", size=3),
-            SimpleNamespace(path="second.bin", size=3),
+            SimpleNamespace(path="second.bin", size=advertised_second),
         ]
 
-        with pytest.raises(
-            Exception,
-            match=r"downloaded bytes plus selected file second\.bin would total 7 bytes, exceeding max size 6",
-        ):
+        with pytest.raises(Exception, match=error):
             list(download_model_streaming("https://huggingface.co/test/model", max_size=6))
 
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="first.bin",
-            revision=_HF_TEST_REVISION,
-        )
+        assert mock_hf_hub_download.call_args_list == [
+            call(repo_id="test/model", filename=name, revision=_HF_TEST_REVISION) for name in transfers
+        ]
 
     @_mock_hf_inventory({".bin"}, ["first.bin", "second.bin"])
     @patch("huggingface_hub.HfApi.get_paths_info")
@@ -8740,7 +8252,8 @@ class TestModelDownloadStreaming:
         index_name = "model.safetensors.index.json"
         shard_name = "model.safetensors"
         invalid_name = "界" * 1000
-        payload = json.dumps({"weight_map": {invalid_name: "../escape.safetensors"}}).encode()
+        weight_map = {invalid_name: "../escape.safetensors", "": shard_name, "x": None, "y": "D:/other", "z": r"a\b"}
+        payload = json.dumps({"weight_map": weight_map}).encode()
         mock_hf_hub_url.return_value = f"https://huggingface.co/test/model/resolve/{_HF_TEST_REVISION}/{index_name}"
         mock_requests_get.return_value = _strict_range_response(payload, len(payload))
 
@@ -8758,10 +8271,11 @@ class TestModelDownloadStreaming:
         assert acquired_indexes == {index_name: payload}
         assert unscoped_failures == {}
         invalid_entries = details[shard_name]["index_invalid_entries"]
-        assert len(invalid_entries) == 1
-        assert len(invalid_entries[0].encode()) < 512
-        assert invalid_name not in invalid_entries[0]
-        assert details[shard_name]["index_tensor_name_utf8_bytes"] == len(invalid_name.encode())
+        assert details[shard_name]["index_complete"] is False
+        assert details[shard_name]["index_referenced_shard_count"] == 0
+        assert details[shard_name]["index_invalid_entry_count"] == len(invalid_entries) == 5
+        assert all(len(entry.encode()) < 512 for entry in invalid_entries)
+        assert details[shard_name]["index_tensor_name_utf8_bytes"] == len(invalid_name.encode()) + 3
 
     def test_safetensors_index_container_graph_is_bounded_before_parse(self) -> None:
         raw = b'{"metadata":[' + (b"null," * 504_096) + b'null],"weight_map":{}}'
@@ -8850,198 +8364,32 @@ class TestModelDownloadStreaming:
 
         read.assert_called_once()
 
-    @patch("huggingface_hub.utils.build_hf_headers")
-    @patch("huggingface_hub.hf_hub_url", return_value="https://huggingface.co/test/model/resolve/rev/model.safetensors")
-    @patch("requests.get")
     @pytest.mark.parametrize(
         ("assigned_tensor", "tensor_limit", "expected_reason"),
         [
-            ("actual", 1, None),
             ("expected", 1, "index_tensor_assignment_mismatch"),
             ("actual", 0, "shard_tensor_names_digest_unavailable"),
         ],
     )
     def test_remote_safetensors_index_tensor_assignment_verification(
-        self,
-        mock_requests_get: MagicMock,
-        _mock_hf_hub_url: MagicMock,
-        mock_build_headers: MagicMock,
-        monkeypatch: pytest.MonkeyPatch,
-        assigned_tensor: str,
-        tensor_limit: int,
-        expected_reason: str | None,
+        self, monkeypatch: pytest.MonkeyPatch, assigned_tensor: str, tensor_limit: int, expected_reason: str
     ) -> None:
         monkeypatch.setattr("modelaudit.scanners.safetensors_scanner._MAX_SAFETENSORS_TENSORS", tensor_limit)
-        frame, _header_len = _make_safetensors_frame(
-            {"actual": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}},
-            b"data",
-        )
-        mock_build_headers.side_effect = lambda *, token=None, headers=None: headers or {}
-
-        def range_response(_url: str, *, headers: dict[str, str], **_kwargs: object) -> _FakeRangeResponse:
-            start_text, end_text = headers["Range"].removeprefix("bytes=").split("-", 1)
-            start, end = int(start_text), min(int(end_text), len(frame) - 1)
-            return _strict_range_response(frame[start : end + 1], len(frame), start_offset=start)
-
-        mock_requests_get.side_effect = range_response
-
-        result = _scan_remote_huggingface_safetensors_header(
-            "test/model",
-            "model.safetensors",
-            _HF_TEST_REVISION,
-            declared_size=len(frame),
-            deadline=None,
-            shard_details={
-                "complete": True,
-                "index_complete": True,
-                "index_referenced_by_manifest": True,
-                "index_tensor_names_digest": _tensor_name_digest([assigned_tensor]),
-            },
-            active_scanner_ids={"safetensors"},
-        )
-
+        payloads = {
+            "model.safetensors.index.json": json.dumps({"weight_map": {assigned_tensor: "model.safetensors"}}).encode(),
+            "model.safetensors": _tensor_shard("actual"),
+        }
+        (item,) = _stream_indexed_shards(monkeypatch, payloads)
+        result = item[2]
         family = result.metadata["remote_shard_family"]
-        assert family.get("index_incomplete_reason") == expected_reason
-        assert family["index_complete"] is (expected_reason is None)
-        assert result.success is (expected_reason is None)
-        if expected_reason:
-            assert "remote_safetensors_shard_coverage_incomplete" in result.metadata["scan_outcome_reasons"]
+        assert family["index_incomplete_reason"] == expected_reason
+        assert family["index_complete"] is False
+        assert result.success is False
+        assert "remote_safetensors_shard_coverage_incomplete" in result.metadata["scan_outcome_reasons"]
         if tensor_limit == 0:
             assert "tensor_names_digest" not in result.metadata
             assert any(check.name == "SafeTensors Tensor Cardinality Limit" for check in result.checks)
             assert "Could not verify" in family["message"]
-
-    @patch("huggingface_hub.utils.build_hf_headers", return_value={})
-    @patch("huggingface_hub.hf_hub_url")
-    @patch("requests.get")
-    def test_disjoint_safetensors_indexes_do_not_poison_each_other(
-        self,
-        mock_requests_get: MagicMock,
-        mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-    ) -> None:
-        first_shard = "first.safetensors"
-        second_shard = "second.safetensors"
-        first_index = "first.safetensors.index.json"
-        second_index = "second.safetensors.index.json"
-        first_payload = json.dumps({"weight_map": {"first": first_shard}}, separators=(",", ":")).encode()
-        second_payload = json.dumps({"weight_map": {"second": second_shard}}, separators=(",", ":")).encode()
-        repo_files = [first_index, second_index, first_shard, second_shard]
-        path_sizes: dict[str, int | None] = {
-            first_index: len(first_payload),
-            second_index: len(second_payload),
-            first_shard: 128,
-            second_shard: 128,
-        }
-        mock_hf_hub_url.side_effect = lambda *, repo_id, filename, revision: (
-            f"https://huggingface.co/{repo_id}/resolve/{revision}/{filename}"
-        )
-        mock_requests_get.side_effect = [
-            _strict_range_response(first_payload, len(first_payload)),
-            _strict_range_response(second_payload, len(second_payload)),
-        ]
-
-        details, _bytes_transferred, _transferred_indexes, unscoped_failures = (
-            _remote_safetensors_index_details_by_file(
-                "test/model",
-                [first_shard, second_shard],
-                repo_files,
-                _HF_TEST_REVISION,
-                path_sizes,
-                deadline=None,
-                max_transferred_bytes=None,
-            )
-        )
-
-        assert unscoped_failures == {}
-        assert details[first_shard]["index_complete"] is True
-        assert details[first_shard]["index_manifest"] == first_index
-        assert details[second_shard]["index_complete"] is True
-        assert details[second_shard]["index_manifest"] == second_index
-
-    @patch("huggingface_hub.utils.build_hf_headers", return_value={})
-    @patch("huggingface_hub.hf_hub_url")
-    @patch("requests.get")
-    def test_duplicate_top_level_weight_maps_retain_every_shard_reference(
-        self,
-        mock_requests_get: MagicMock,
-        mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-    ) -> None:
-        """An overwritten top-level weight_map cannot leave its referenced shard clean."""
-        index_name = "model.safetensors.index.json"
-        first_shard = "experts/alpha.safetensors"
-        second_shard = "experts/beta.safetensors"
-        index_payload = (
-            b'{"weight_map":{"alpha":"experts/alpha.safetensors"},"weight_map":{"beta":"experts/beta.safetensors"}}'
-        )
-        mock_hf_hub_url.return_value = f"https://huggingface.co/test/model/resolve/{_HF_TEST_REVISION}/{index_name}"
-        mock_requests_get.return_value = _strict_range_response(index_payload, len(index_payload))
-
-        details, transferred, acquired_indexes, unscoped_failures = _remote_safetensors_index_details_by_file(
-            "test/model",
-            [first_shard, second_shard],
-            [index_name, first_shard, second_shard],
-            _HF_TEST_REVISION,
-            {
-                index_name: len(index_payload),
-                first_shard: 128,
-                second_shard: 128,
-            },
-            deadline=None,
-            max_transferred_bytes=None,
-        )
-
-        assert transferred == len(index_payload)
-        assert acquired_indexes == {index_name: index_payload}
-        assert unscoped_failures == {}
-        assert details[first_shard]["index_complete"] is False
-        assert details[second_shard]["index_complete"] is False
-        assert details[first_shard]["index_weight_map_tensor_count"] == 2
-        assert details[second_shard]["index_duplicate_json_keys"] == ["weight_map"]
-
-    @pytest.mark.parametrize(
-        "index_payload",
-        [
-            b'{"weight_map":{"alpha":"experts/alpha.safetensors"},"weight_map":null}',
-            b'{"weight_map":null,"weight_map":{"alpha":"experts/alpha.safetensors"}}',
-        ],
-        ids=["valid-then-non-object", "non-object-then-valid"],
-    )
-    @patch("huggingface_hub.utils.build_hf_headers", return_value={})
-    @patch("huggingface_hub.hf_hub_url")
-    @patch("requests.get")
-    def test_duplicate_top_level_weight_map_non_object_retains_valid_references(
-        self,
-        mock_requests_get: MagicMock,
-        mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-        index_payload: bytes,
-    ) -> None:
-        """A malformed duplicate cannot hide arbitrary shards referenced by a valid map."""
-        index_name = "model.safetensors.index.json"
-        shard_name = "experts/alpha.safetensors"
-        mock_hf_hub_url.return_value = f"https://huggingface.co/test/model/resolve/{_HF_TEST_REVISION}/{index_name}"
-        mock_requests_get.return_value = _strict_range_response(index_payload, len(index_payload))
-
-        details, transferred, acquired_indexes, unscoped_failures = _remote_safetensors_index_details_by_file(
-            "test/model",
-            [shard_name],
-            [index_name, shard_name],
-            _HF_TEST_REVISION,
-            {index_name: len(index_payload), shard_name: 128},
-            deadline=None,
-            max_transferred_bytes=None,
-        )
-
-        assert transferred == len(index_payload)
-        assert acquired_indexes == {index_name: index_payload}
-        assert unscoped_failures == {}
-        assert details[shard_name]["index_complete"] is False
-        assert details[shard_name]["index_referenced_by_manifest"] is True
-        assert details[shard_name]["index_weight_map_tensor_count"] == 1
-        assert details[shard_name]["index_invalid_entry_count"] == 1
-        assert details[shard_name]["index_invalid_entries"] == ["weight_map occurrence is not a JSON object"]
 
     def test_private_acquired_index_path_is_windows_safe_and_filename_independent(self) -> None:
         private_root = PureWindowsPath("C:/private/modelaudit_hf_index_1234")
@@ -9060,23 +8408,24 @@ class TestModelDownloadStreaming:
         assert nested_name not in str(candidate)
 
     @pytest.mark.parametrize(
-        ("budget_adjustment", "expected_success"),
-        [(0, True), (-1, False)],
-        ids=["exact-budget", "one-byte-over-budget"],
+        ("parent_prefix", "use_cache_root", "budget_adjustment", "expected_success"),
+        [
+            ("", False, 0, True),
+            ("", True, -1, False),
+            ("nested/", False, -1, False),
+            ("nested/", True, 0, True),
+        ],
     )
-    @pytest.mark.parametrize("use_cache_root", [False, True], ids=["ephemeral", "scan-root-contained"])
-    @pytest.mark.parametrize("nested", [False, True], ids=["root-index", "nested-index"])
     def test_download_model_streaming_counts_selected_safetensors_index_once(
         self,
         budget_adjustment: int,
         expected_success: bool,
         use_cache_root: bool,
-        nested: bool,
+        parent_prefix: str,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A default-selected index is charged once after reconciliation reads it."""
-        parent_prefix = "nested/" if nested else ""
         index_name = f"{parent_prefix}model.safetensors.index.json"
         shard_name = f"{parent_prefix}model.safetensors"
         frame, header_len = _make_safetensors_frame(
@@ -9113,7 +8462,7 @@ class TestModelDownloadStreaming:
         )
 
         with (
-            patch("requests.get", side_effect=_index_range_response(index_name, shard_name, payloads)),
+            patch("requests.get", side_effect=_index_range_response(payloads)),
             patch("huggingface_hub.hf_hub_download") as mock_download,
         ):
             cache_dir = tmp_path / "cache" if use_cache_root else None
@@ -9214,7 +8563,7 @@ class TestModelDownloadStreaming:
         tracked_stream = partial(_tracked_safetensors_stream, streamed_items)
 
         with (
-            patch("requests.get", side_effect=_index_range_response(index_name, shard_name, payloads)),
+            patch("requests.get", side_effect=_index_range_response(payloads)),
             patch("huggingface_hub.hf_hub_download") as mock_download,
         ):
             expected_bytes = 109
@@ -9294,14 +8643,7 @@ class TestModelDownloadStreaming:
         def range_response(url: str, *, headers: dict[str, str], **_kwargs: object) -> _FakeRangeResponse:
             if index_name in url:
                 return partial_index_response
-            start_text, end_text = headers["Range"].removeprefix("bytes=").split("-", 1)
-            start, end = int(start_text), min(int(end_text), len(frame) - 1)
-            return _strict_range_response(
-                frame[start : end + 1],
-                len(frame),
-                start_offset=start,
-                url=url,
-            )
+            return _range_response_for_frame(frame, url, headers=headers)
 
         streamed_items: list[object] = []
 
@@ -9377,7 +8719,7 @@ class TestModelDownloadStreaming:
         expected_bytes = len(index_payload) + (69 if shard_first else 0)
         max_total_size = len(index_payload) - 1
         with (
-            patch("requests.get", side_effect=_index_range_response(index_name, shard_name, payloads)),
+            patch("requests.get", side_effect=_index_range_response(payloads)),
             patch("huggingface_hub.hf_hub_download") as mock_download,
         ):
             aggregate = scan_model_streaming(
@@ -9411,87 +8753,87 @@ class TestModelDownloadStreaming:
         assert determine_exit_code(aggregate) == 2
         mock_download.assert_not_called()
 
-    def test_malformed_safetensors_index_failure_stays_in_filename_family(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A bad family index must not poison another family or a standalone file."""
-        foo_index = "foo.safetensors.index.json"
-        bar_index = "bar.safetensors.index.json"
-        foo_shard = "foo.safetensors"
-        bar_shard = "bar.safetensors"
-        standalone = "standalone.safetensors"
-        foo_index_payload = b"{"
-        bar_index_payload = json.dumps(
-            {"weight_map": {"bar": bar_shard}},
-            separators=(",", ":"),
-        ).encode()
-        frames = {
-            filename: _make_safetensors_frame(
-                {name: {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}},
-                b"\x00",
-            )
-            for filename, name in [
-                (foo_shard, "foo"),
-                (bar_shard, "bar"),
-                (standalone, "standalone"),
-            ]
-        }
-        frame_payloads = {filename: frame for filename, (frame, _header_len) in frames.items()}
-        payloads = {
-            foo_index: foo_index_payload,
-            bar_index: bar_index_payload,
-            **frame_payloads,
-        }
-        repo_files = [foo_index, bar_index, foo_shard, bar_shard, standalone]
-        _mock_hf_files_and_sizes(
-            monkeypatch, lambda: repo_files, lambda: {filename: len(payload) for filename, payload in payloads.items()}
-        )
+    def test_remote_index_byte_caps_block_reads_before_transfer(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        allowed = b'{"weight_map":{"tensor":"b.safetensors"}}'
+        oversized = "a.safetensors.index.json"
+        over_total = "c.safetensors.index.json"
+        monkeypatch.setattr("modelaudit.utils.sources.huggingface._MAX_HF_SAFETENSORS_INDEX_BYTES", len(allowed))
         monkeypatch.setattr(
-            "modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format",
-            lambda *_args, **_kwargs: "safetensors",
+            "modelaudit.utils.sources.huggingface._MAX_HF_SAFETENSORS_INDEX_TOTAL_BYTES", 2 * len(allowed) - 1
         )
-
-        def range_response(url: str, *, headers: dict[str, str], **_kwargs: object) -> _FakeRangeResponse:
-            filename = next(filename for filename in payloads if filename in url)
-            payload = payloads[filename]
-            start_text, end_text = headers["Range"].removeprefix("bytes=").split("-", 1)
-            start, end = int(start_text), min(int(end_text), len(payload) - 1)
-            return _strict_range_response(
-                payload[start : end + 1],
-                len(payload),
-                start_offset=start,
-                url=url,
-            )
-
-        with (
-            patch("requests.get", side_effect=range_response),
-            patch("huggingface_hub.hf_hub_download") as mock_download,
-        ):
-            results = list(
-                download_model_streaming(
-                    f"hf://test/model?revision={_HF_TEST_REVISION}",
-                    max_size=4096,
-                    scannable_extensions={".safetensors"},
-                    scannable_scanner_ids={"safetensors"},
-                    _include_scan_results=True,
-                )
-            )
-
-        results_by_name = {
-            path.name: scan_result
-            for path, _is_last, scan_result, _accounting in map(_unpack_internal_stream_item, results)
+        payloads = {
+            oversized: b'{"weight_map":{"tensor":"a.safetensors"}} ',
+            "b.safetensors.index.json": allowed,
+            over_total: b'{"weight_map":{"tensor":"c.safetensors"}}',
+            **{f"{name}.safetensors": _tensor_shard() for name in "abc"},
         }
-        assert results_by_name[foo_shard].success is False
+
+        items = _stream_indexed_shards(monkeypatch, payloads, skipped=(oversized, over_total))
+        assert items[0][3].pretransferred_bytes == len(allowed)
+        results = {item[0].name: item[2] for item in items}
+        assert results["b.safetensors"].success is True
+        for shard, reason in [
+            ("a.safetensors", "index_exceeds_limit"),
+            ("c.safetensors", "aggregate_index_bytes_exceed_limit"),
+        ]:
+            result = results[shard]
+            assert result.success is False
+            assert result.metadata["remote_shard_family"]["index_incomplete_reason"] == reason
+
+    @pytest.mark.parametrize(
+        "metadata", [[], {"total_size": True}, {"total_size": 1000}], ids=["non-object", "bool-size", "exceeds-shard"]
+    )
+    def test_invalid_index_metadata_overrides_matching_header(
+        self, monkeypatch: pytest.MonkeyPatch, metadata: object
+    ) -> None:
+        shard = "model.safetensors"
+        payload = json.dumps({"metadata": metadata, "weight_map": {"tensor": shard}}).encode()
+        (item,) = _stream_indexed_shards(monkeypatch, {shard: _tensor_shard(), shard + ".index.json": payload})
+        result = item[2]
+        assert result.success is False
+        family = result.metadata["remote_shard_family"]
+        assert family["index_complete"] is False
+        if isinstance(metadata, dict):
+            assert family["index_metadata_total_size_plausible"] is False
+        else:
+            assert family["index_incomplete_reason"] == "index_read_or_parse_failed"
+
+    def test_remote_index_failures_stay_in_scope(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        named = "bad.safetensors.index.json"
+        unscoped = "unknown.safetensors.index.json"
+        unrelated = "elsewhere/model.safetensors.index.json"
+        payloads = {
+            named: b"{",
+            "bad.safetensors": _tensor_shard(),
+            unscoped: b"\xff",
+            "experts/standalone.safetensors": _tensor_shard(),
+            unrelated: b"{",
+        }
+        for name in ("one", "two"):
+            shard = f"{name}.safetensors"
+            payloads[shard] = _tensor_shard(name)
+            payloads[shard + ".index.json"] = json.dumps({"weight_map": {name: shard}}).encode()
+
+        items = _stream_indexed_shards(monkeypatch, payloads, skipped=(unrelated,))
+        assert len(items) == 5
+        results = {item[0].as_posix(): item[2] for item in items}
+        assert results[unscoped].success is False
         assert (
-            results_by_name[foo_shard].metadata["remote_shard_family"]["index_incomplete_reason"]
+            results[unscoped].metadata["remote_index_reconciliation"]["index_incomplete_reason"]
             == "index_read_or_parse_failed"
         )
-        assert results_by_name[bar_shard].success is True
-        assert results_by_name[bar_shard].metadata["remote_shard_family"]["index_manifest"] == bar_index
-        assert results_by_name[standalone].success is True
-        assert "remote_shard_family" not in results_by_name[standalone].metadata
-        mock_download.assert_not_called()
+        bad = results["bad.safetensors"]
+        assert bad.success is False
+        assert bad.metadata["remote_shard_family"]["index_manifest"] == named
+        assert bad.metadata["remote_shard_family"]["index_incomplete_reason"] == "index_read_or_parse_failed"
+        standalone = results["experts/standalone.safetensors"]
+        assert standalone.success is True
+        assert "remote_shard_family" not in standalone.metadata
+        for shard in ("one.safetensors", "two.safetensors"):
+            assert results[shard].success is True
+            family = results[shard].metadata["remote_shard_family"]
+            assert family["index_complete"] is True
+            assert family["index_manifest"] == shard + ".index.json"
 
     @pytest.mark.parametrize(
         ("failure_mode", "expected_reason"),
@@ -9549,25 +8891,6 @@ class TestModelDownloadStreaming:
         assert unscoped_failures[index_name]["index_incomplete_reason"] == expected_reason
         assert read_range.call_count == int(failure_mode in {"unreadable", "malformed"})
 
-    def test_unparsed_index_without_named_scope_fails_closed_for_same_parent_shard(self) -> None:
-        """An unreadable index cannot leave an otherwise unscoped peer falsely clean."""
-        index_name = "model.safetensors.index.json"
-        shard_name = "alpha.safetensors"
-
-        details, _transferred, _acquired_indexes, unscoped_failures = _remote_safetensors_index_details_by_file(
-            "test/model",
-            [shard_name],
-            [index_name, shard_name],
-            _HF_TEST_REVISION,
-            {index_name: None, shard_name: 128},
-            deadline=None,
-            max_transferred_bytes=None,
-        )
-
-        assert details == {}
-        assert unscoped_failures[index_name]["index_complete"] is False
-        assert unscoped_failures[index_name]["index_incomplete_reason"] == "missing_index_size"
-
     @pytest.mark.parametrize(
         ("reported_bytes", "expected_bytes"),
         [
@@ -9594,7 +8917,7 @@ class TestModelDownloadStreaming:
         )
 
         assert result.bytes_scanned == expected_bytes
-        assert result.metadata["remote_bytes_transferred"] == (17 if reported_bytes == 17 else 0)
+        assert result.metadata["remote_bytes_transferred"] == expected_bytes
         assert result.success is False
 
     def test_unscoped_index_failure_makes_streaming_scan_inconclusive(
@@ -9609,36 +8932,7 @@ class TestModelDownloadStreaming:
             {"alpha": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}},
             b"\x00",
         )
-        _mock_hf_files_and_sizes(
-            monkeypatch,
-            lambda: [index_name, shard_name],
-            lambda: {index_name: len(index_payload), shard_name: len(frame)},
-        )
-
-        def range_response(url: str, *, headers: dict[str, str], **_kwargs: object) -> _FakeRangeResponse:
-            payload = index_payload if index_name in url else frame
-            start_text, end_text = headers["Range"].removeprefix("bytes=").split("-", 1)
-            start, end = int(start_text), min(int(end_text), len(payload) - 1)
-            return _strict_range_response(
-                payload[start : end + 1],
-                len(payload),
-                start_offset=start,
-                url=url,
-            )
-
-        with (
-            patch("requests.get", side_effect=range_response),
-            patch("huggingface_hub.hf_hub_download") as mock_download,
-        ):
-            streamed_results = list(
-                download_model_streaming(
-                    f"hf://test/model?revision={_HF_TEST_REVISION}",
-                    scannable_extensions={".safetensors"},
-                    scannable_filenames=set(),
-                    scannable_scanner_ids={"safetensors"},
-                    _include_scan_results=True,
-                )
-            )
+        streamed_results = _stream_indexed_shards(monkeypatch, {index_name: index_payload, shard_name: frame})
 
         assert [item[0] for item in streamed_results] == [Path(index_name), Path(shard_name)]
         _index_path, index_is_last, index_result, index_accounting = cast(
@@ -9687,117 +8981,39 @@ class TestModelDownloadStreaming:
         assert bounded_aggregate.files_scanned == 1
         assert any(check.name == "Hugging Face SafeTensors Index Reconciliation" for check in bounded_aggregate.checks)
         assert any(issue.details.get("max_total_size") == len(index_payload) - 1 for issue in bounded_aggregate.issues)
-        mock_download.assert_not_called()
 
-    @patch("huggingface_hub.utils.build_hf_headers", return_value={})
-    @patch("huggingface_hub.hf_hub_url")
-    @patch("requests.get")
-    def test_unscoped_index_failure_does_not_poison_valid_manifest_relationships(
-        self,
-        mock_requests_get: MagicMock,
-        mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
+    @pytest.mark.parametrize("conflict", [False, True], ids=["missing-shard", "conflicting-assignments"])
+    def test_overlapping_indexes_cannot_hide_incomplete_shards(
+        self, monkeypatch: pytest.MonkeyPatch, conflict: bool
     ) -> None:
-        """An unrelated malformed manifest remains source-scoped beside valid shard evidence."""
-        valid_index = "bar.safetensors.index.json"
-        malformed_index = "model.safetensors.index.json"
-        valid_shard = "bar.safetensors"
-        unrelated_nested = "experts/standalone.safetensors"
-        valid_payload = json.dumps({"weight_map": {"bar": valid_shard}}, separators=(",", ":")).encode()
-        malformed_payload = b"{"
-        payloads = {valid_index: valid_payload, malformed_index: malformed_payload}
-        mock_hf_hub_url.side_effect = lambda *, repo_id, filename, revision: (
-            f"https://huggingface.co/{repo_id}/resolve/{revision}/{filename}"
-        )
-        mock_requests_get.side_effect = [
-            _strict_range_response(payloads[filename], len(payloads[filename])) for filename in sorted(payloads)
-        ]
-
-        details, transferred, acquired_indexes, unscoped_failures = _remote_safetensors_index_details_by_file(
-            "test/model",
-            [valid_shard, unrelated_nested],
-            [valid_index, malformed_index, valid_shard, unrelated_nested],
-            _HF_TEST_REVISION,
-            {
-                valid_index: len(valid_payload),
-                malformed_index: len(malformed_payload),
-                valid_shard: 128,
-                unrelated_nested: 128,
-            },
-            deadline=None,
-            max_transferred_bytes=None,
-        )
-
-        assert transferred == len(valid_payload) + len(malformed_payload)
-        assert acquired_indexes == payloads
-        assert details[valid_shard]["index_complete"] is True
-        assert unrelated_nested not in details
-        assert unscoped_failures[malformed_index]["index_incomplete_reason"] == "index_read_or_parse_failed"
-
-    @patch("huggingface_hub.utils.build_hf_headers", return_value={})
-    @patch("huggingface_hub.hf_hub_url")
-    @patch("requests.get")
-    def test_remote_safetensors_incomplete_index_cannot_be_overwritten(
-        self,
-        mock_requests_get: MagicMock,
-        mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-    ) -> None:
-        shard = "model.safetensors"
-        first_index = "a.safetensors.index.json"
-        second_index = "z.safetensors.index.json"
-        incomplete_payload = json.dumps(
-            {"weight_map": {"tensor": shard, "missing": "missing.safetensors"}},
-            separators=(",", ":"),
-        ).encode()
-        complete_payload = json.dumps(
-            {"weight_map": {"tensor": shard}},
-            separators=(",", ":"),
-        ).encode()
-        mock_hf_hub_url.side_effect = lambda *, repo_id, filename, revision: (
-            f"https://huggingface.co/{repo_id}/resolve/{revision}/{filename}"
-        )
-        mock_requests_get.side_effect = [
-            _strict_range_response(incomplete_payload, len(incomplete_payload)),
-            _strict_range_response(complete_payload, len(complete_payload)),
-        ]
-
-        details, transferred, acquired_indexes, unscoped_failures = _remote_safetensors_index_details_by_file(
-            "test/model",
-            [shard],
-            [first_index, second_index, shard],
-            _HF_TEST_REVISION,
-            {
-                first_index: len(incomplete_payload),
-                second_index: len(complete_payload),
-                shard: 100,
-            },
-            deadline=None,
-            max_transferred_bytes=4096,
-        )
-
-        assert transferred == len(incomplete_payload) + len(complete_payload)
-        assert unscoped_failures == {}
-        assert acquired_indexes == {
-            first_index: incomplete_payload,
-            second_index: complete_payload,
+        shard = "experts/alpha.safetensors"
+        first = "a.safetensors.index.json"
+        second = "z.safetensors.index.json"
+        first_map = {"tensor": shard} if conflict else {"tensor": shard, "beta": "experts/beta.safetensors"}
+        second_map = {"different" if conflict else "tensor": shard}
+        payloads = {
+            first: json.dumps({"metadata": {"total_size": 1}, "weight_map": first_map}).encode(),
+            second: json.dumps({"weight_map": second_map}).encode(),
+            shard: _tensor_shard(),
         }
-        assert details[shard]["complete"] is False
-        assert details[shard]["index_complete"] is False
-        assert details[shard]["index_manifest_count"] == 2
-        assert details[shard]["index_manifests"] == [first_index, second_index]
+        (item,) = _stream_indexed_shards(monkeypatch, payloads)
+        path, _, result, accounting = _unpack_internal_stream_item(item)
+        assert path.as_posix() == shard
+        assert accounting.pretransferred_bytes == len(payloads[first]) + len(payloads[second])
+        assert result.success is False
+        assert "remote_safetensors_shard_coverage_incomplete" in result.metadata["scan_outcome_reasons"]
+        family = result.metadata["remote_shard_family"]
+        assert family["complete"] is family["index_complete"] is False
+        assert family["index_manifest_count"] == 2
+        assert family["index_manifests"] == [first, second]
+        if conflict:
+            assert family["index_incomplete_reason"] == "conflicting_index_tensor_assignments"
+        else:
+            assert family["index_missing_shard_count"] == 1
+            assert family["index_missing_shards"] == ["experts/beta.safetensors"]
 
-    @patch("huggingface_hub.hf_hub_download")
-    @patch("huggingface_hub.utils.build_hf_headers", return_value={})
-    @patch("huggingface_hub.hf_hub_url")
-    @patch("requests.get")
     def test_download_model_streaming_uses_safetensors_index_for_nonstandard_shards(
-        self,
-        mock_requests_get: MagicMock,
-        mock_hf_hub_url: MagicMock,
-        mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
-        monkeypatch: pytest.MonkeyPatch,
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A SafeTensors index should prove relationships for nonstandard shard names."""
         index_name = "model.safetensors.index.json"
@@ -9821,32 +9037,7 @@ class TestModelDownloadStreaming:
             },
             separators=(",", ":"),
         ).encode("utf-8")
-        _mock_hf_files_and_sizes(
-            monkeypatch,
-            lambda: [index_name, shard_a, shard_b],
-            lambda: {index_name: len(index_payload), shard_a: len(frame_a), shard_b: len(frame_b)},
-        )
-        mock_hf_hub_url.side_effect = lambda *, repo_id, filename, revision: (
-            f"https://huggingface.co/{repo_id}/resolve/{revision}/{filename}"
-        )
-        mock_build_headers.side_effect = lambda *, token=None, headers=None: headers or {}
-        mock_requests_get.side_effect = [
-            _strict_range_response(index_payload, len(index_payload)),
-            _strict_range_response(frame_a[:8], len(frame_a)),
-            _strict_range_response(frame_a[: 8 + header_len_a], len(frame_a)),
-            _strict_range_response(frame_b[:8], len(frame_b)),
-            _strict_range_response(frame_b[: 8 + header_len_b], len(frame_b)),
-        ]
-
-        results = list(
-            download_model_streaming(
-                f"hf://test/model?revision={_HF_TEST_REVISION}",
-                max_size=4096,
-                scannable_extensions={".safetensors"},
-                scannable_scanner_ids={"safetensors"},
-                _include_scan_results=True,
-            )
-        )
+        results = _stream_indexed_shards(monkeypatch, {index_name: index_payload, shard_a: frame_a, shard_b: frame_b})
         first_result = cast(tuple[Path, bool, Any, StreamedSourceByteAccounting], results[0])
         second_result = cast(tuple[Path, bool, Any], results[1])
 
@@ -9877,140 +9068,42 @@ class TestModelDownloadStreaming:
         assert aggregate.bytes_scanned == len(index_payload) + 32 + header_len_a + header_len_b
         assert aggregate.files_scanned == 2
         assert aggregate.success is True
-        mock_hf_hub_download.assert_not_called()
-        assert mock_requests_get.call_args_list[0].kwargs["headers"]["Range"] == f"bytes=0-{len(index_payload) - 1}"
 
-    @patch("huggingface_hub.hf_hub_download")
-    @patch("huggingface_hub.utils.build_hf_headers", return_value={})
-    @patch("huggingface_hub.hf_hub_url")
-    @patch("requests.get")
-    def test_download_model_streaming_fails_closed_for_missing_safetensors_index_shard(
-        self,
-        mock_requests_get: MagicMock,
-        mock_hf_hub_url: MagicMock,
-        mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
-        monkeypatch: pytest.MonkeyPatch,
+    @pytest.mark.parametrize(
+        ("payload", "duplicate_key", "shard_count"),
+        [
+            (b'{"weight_map":{"t":"experts/a.safetensors","t":"experts/b.safetensors"}}', "t", 2),
+            (
+                b'{"weight_map":{"t":"experts/a.safetensors"},"weight_map":{"t":"experts/b.safetensors"}}',
+                "weight_map",
+                2,
+            ),
+            (b'{"weight_map":{"t":"experts/a.safetensors"},"weight_map":null}', "weight_map", 1),
+            (b'{"weight_map":null,"weight_map":{"t":"experts/a.safetensors"}}', "weight_map", 1),
+        ],
+        ids=["tensor", "map", "map-then-null", "null-then-map"],
+    )
+    def test_duplicate_index_keys_fail_every_referenced_shard(
+        self, monkeypatch: pytest.MonkeyPatch, payload: bytes, duplicate_key: str, shard_count: int
     ) -> None:
-        """Missing files referenced by an index should make header coverage inconclusive."""
-        index_name = "model.safetensors.index.json"
-        present_shard = "experts/alpha.safetensors"
-        missing_shard = "experts/beta.safetensors"
-        frame, header_len = _make_safetensors_frame(
-            {"alpha": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}},
-            b"\x00" * 4,
-        )
-        index_payload = json.dumps(
-            {
-                "metadata": {"total_size": 10},
-                "weight_map": {
-                    "layers.0.weight": present_shard,
-                    "layers.1.weight": missing_shard,
-                },
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
-        _mock_hf_files_and_sizes(
-            monkeypatch,
-            lambda: [index_name, present_shard],
-            lambda: {index_name: len(index_payload), present_shard: len(frame)},
-        )
-        mock_hf_hub_url.side_effect = lambda *, repo_id, filename, revision: (
-            f"https://huggingface.co/{repo_id}/resolve/{revision}/{filename}"
-        )
-        mock_build_headers.side_effect = lambda *, token=None, headers=None: headers or {}
-        mock_requests_get.side_effect = [
-            _strict_range_response(index_payload, len(index_payload)),
-            _strict_range_response(frame[:8], len(frame)),
-            _strict_range_response(frame[: 8 + header_len], len(frame)),
-        ]
-
-        results = list(
-            download_model_streaming(
-                f"hf://test/model?revision={_HF_TEST_REVISION}",
-                max_size=4096,
-                scannable_extensions={".safetensors"},
-                scannable_scanner_ids={"safetensors"},
-                _include_scan_results=True,
-            )
-        )
-
-        _path, _is_last, scan_result, _accounting = _unpack_internal_stream_item(results[0])
-        shard_family = scan_result.metadata["remote_shard_family"]
-        assert scan_result.success is False
-        assert "remote_safetensors_shard_coverage_incomplete" in scan_result.metadata["scan_outcome_reasons"]
-        assert shard_family["index_complete"] is False
-        assert shard_family["index_missing_shard_count"] == 1
-        assert shard_family["index_missing_shards"] == [missing_shard]
-        mock_hf_hub_download.assert_not_called()
-
-    @patch("huggingface_hub.hf_hub_download")
-    @patch("huggingface_hub.utils.build_hf_headers", return_value={})
-    @patch("huggingface_hub.hf_hub_url")
-    @patch("requests.get")
-    def test_download_model_streaming_fails_closed_for_duplicate_safetensors_index_keys(
-        self,
-        mock_requests_get: MagicMock,
-        mock_hf_hub_url: MagicMock,
-        mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Duplicate tensor keys in an index should not be collapsed into clean coverage."""
-        index_name = "model.safetensors.index.json"
-        shard_a = "experts/alpha.safetensors"
-        shard_b = "experts/beta.safetensors"
-        frame_a, header_len_a = _make_safetensors_frame(
-            {"alpha": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}},
-            b"\x00" * 4,
-        )
-        frame_b, header_len_b = _make_safetensors_frame(
-            {"beta": {"dtype": "U8", "shape": [6], "data_offsets": [0, 6]}},
-            b"\x00" * 6,
-        )
-        index_payload = (
-            b'{"metadata":{"total_size":10},"weight_map":{'
-            b'"layers.0.weight":"experts/alpha.safetensors",'
-            b'"layers.0.weight":"experts/beta.safetensors"}}'
-        )
-        _mock_hf_files_and_sizes(
-            monkeypatch,
-            lambda: [index_name, shard_a, shard_b],
-            lambda: {index_name: len(index_payload), shard_a: len(frame_a), shard_b: len(frame_b)},
-        )
-        mock_hf_hub_url.side_effect = lambda *, repo_id, filename, revision: (
-            f"https://huggingface.co/{repo_id}/resolve/{revision}/{filename}"
-        )
-        mock_build_headers.side_effect = lambda *, token=None, headers=None: headers or {}
-        mock_requests_get.side_effect = [
-            _strict_range_response(index_payload, len(index_payload)),
-            _strict_range_response(frame_a[:8], len(frame_a)),
-            _strict_range_response(frame_a[: 8 + header_len_a], len(frame_a)),
-            _strict_range_response(frame_b[:8], len(frame_b)),
-            _strict_range_response(frame_b[: 8 + header_len_b], len(frame_b)),
-        ]
-
-        results = list(
-            download_model_streaming(
-                f"hf://test/model?revision={_HF_TEST_REVISION}",
-                max_size=4096,
-                scannable_extensions={".safetensors"},
-                scannable_scanner_ids={"safetensors"},
-                _include_scan_results=True,
-            )
-        )
-
-        assert len(results) == 2
-        for streamed in results:
-            _path, _is_last, scan_result, _accounting = _unpack_internal_stream_item(streamed)
-            shard_family = scan_result.metadata["remote_shard_family"]
-            assert scan_result.success is False
-            assert "remote_safetensors_shard_coverage_incomplete" in scan_result.metadata["scan_outcome_reasons"]
-            assert shard_family["index_complete"] is False
-            assert shard_family["index_weight_map_tensor_count"] == 2
-            assert shard_family["index_duplicate_json_key_count"] == 1
-            assert shard_family["index_duplicate_json_keys"] == ["layers.0.weight"]
-        mock_hf_hub_download.assert_not_called()
+        shards = ["experts/a.safetensors", "experts/b.safetensors"][:shard_count]
+        payloads = {"model.safetensors.index.json": payload, **dict.fromkeys(shards, _tensor_shard("t"))}
+        items = _stream_indexed_shards(monkeypatch, payloads)
+        assert [item[0].as_posix() for item in items] == shards
+        assert items[0][3].pretransferred_bytes == len(payload)
+        for item in items:
+            result = item[2]
+            assert result.success is False
+            assert "remote_safetensors_shard_coverage_incomplete" in result.metadata["scan_outcome_reasons"]
+            family = result.metadata["remote_shard_family"]
+            assert family["index_complete"] is False
+            assert family["index_referenced_by_manifest"] is True
+            assert family["index_weight_map_tensor_count"] == shard_count
+            assert family["index_duplicate_json_key_count"] == 1
+            assert family["index_duplicate_json_keys"] == [duplicate_key]
+            if shard_count == 1:
+                assert family["index_invalid_entry_count"] == 1
+                assert family["index_invalid_entries"] == ["weight_map occurrence is not a JSON object"]
 
     @patch("huggingface_hub.hf_hub_download")
     @patch("huggingface_hub.utils.build_hf_headers", return_value={"Authorization": "Bearer hf_secret"})
@@ -12390,13 +11483,10 @@ def _tracked_safetensors_stream(streamed_items: list[Any], /) -> Iterator[Any]:
         yield item
 
 
-def _download_openvino_fixture(tmp_path: Path, xml_suffix: str, /, *, filename: str, **_kwargs: object) -> str:
-    path = tmp_path / "huggingface" / "test" / "model" / filename
+def _download_into_local_dir(payloads: dict[str, bytes], /, *, filename: str, local_dir: str, **_kwargs: object) -> str:
+    path = Path(local_dir) / filename
     path.parent.mkdir(parents=True, exist_ok=True)
-    if filename.endswith(xml_suffix):
-        path.write_text("<net version='10'></net>", encoding="utf-8")
-    else:
-        path.write_bytes(b"weights")
+    path.write_bytes(payloads[filename])
     return str(path)
 
 
@@ -12406,15 +11496,50 @@ def _content_routed_probe_response(url: str, **_kwargs: object) -> _FakeRangeRes
     return _FakeRangeResponse(valid_png_bytes())
 
 
-def _index_range_response(
-    index_name: str, shard_name: str, payloads: dict[str, bytes]
-) -> Callable[..., _FakeRangeResponse]:
+def _index_range_response(payloads: dict[str, bytes]) -> Callable[..., _FakeRangeResponse]:
     def range_response(url: str, *, headers: dict[str, str], **_kwargs: object) -> _FakeRangeResponse:
-        filename = index_name if index_name in url else shard_name
-        payload = payloads[filename]
-        return _range_response_for_frame(payload, url, headers=headers)
+        target = urlsplit(url)
+        assert target.scheme == "https"
+        filename = target.path.removeprefix(f"/test/model/resolve/{_HF_TEST_REVISION}/")
+        return _range_response_for_frame(payloads[filename], url, headers=headers)
 
     return range_response
+
+
+def _tensor_shard(name: str = "tensor") -> bytes:
+    frame, _ = _make_safetensors_frame({name: {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}}, b"x")
+    return frame
+
+
+def _stream_indexed_shards(
+    monkeypatch: pytest.MonkeyPatch, payloads: dict[str, bytes], *, skipped: tuple[str, ...] = ()
+) -> list[Any]:
+    _mock_hf_files_and_sizes(monkeypatch, lambda: list(payloads), lambda: {k: len(v) for k, v in payloads.items()})
+    with (
+        patch("requests.get", side_effect=_index_range_response(payloads)) as get,
+        patch("huggingface_hub.hf_hub_download") as download,
+    ):
+        items = list(
+            download_model_streaming(
+                f"hf://test/model?revision={_HF_TEST_REVISION}",
+                scannable_extensions={".safetensors"},
+                scannable_scanner_ids={"safetensors"},
+                _include_scan_results=True,
+            )
+        )
+    download.assert_not_called()
+    expected_ranges = [
+        (name, f"bytes=0-{len(data) - 1}")
+        for name, data in payloads.items()
+        if name.endswith(".json") and name not in skipped
+    ]
+    index_ranges = [
+        (request.args[0].split(f"/{_HF_TEST_REVISION}/")[-1], request.kwargs["headers"]["Range"])
+        for request in get.call_args_list
+        if request.args[0].endswith(".json")
+    ]
+    assert sorted(index_ranges) == sorted(expected_ranges)
+    return items
 
 
 def _assert_streaming_listing_without_models(

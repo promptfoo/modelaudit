@@ -5833,15 +5833,19 @@ def download_model_streaming(
             if openvino_companion_suppression_enabled
             else {}
         )
-        openvino_xml_by_companion = {companion: xml for xml, companion in openvino_companion_by_xml.items()}
+        openvino_companions = set(openvino_companion_by_xml.values())
+        # Only BIN companions can be consumed by another item. Locate the final
+        # standalone item once instead of repeatedly slicing the remaining listing.
+        last_primary_index = next(
+            (i for i in reversed(range(len(model_files))) if model_files[i] not in openvino_companions), -1
+        )
 
         # Download each file one at a time. OpenVINO XML/BIN pairs are staged
         # together, then only the XML is yielded so the scanner owns the logical
         # model and the weights sidecar is not routed as standalone PyTorch.
         downloaded_total_size = content_probe_bytes_transferred + remote_index_bytes_transferred
-        prefetched_selected_paths: dict[str, Path] = {}
         downloaded_selected_paths: dict[str, Path] = {}
-        downloaded_context_paths: dict[str, Path] = {}
+        sidecar_paths: dict[str, Path] = {}
         context_path_sizes: dict[str, int] = {}
         acquired_index_temp_dirs: list[tempfile.TemporaryDirectory[str]] = []
         consumed_filenames: set[str] = set()
@@ -5866,9 +5870,8 @@ def download_model_streaming(
                 try:
                     yield
                 finally:
-                    prefetched_selected_paths.clear()
                     downloaded_selected_paths.clear()
-                    downloaded_context_paths.clear()
+                    sidecar_paths.clear()
                     download_path = None
 
         def make_streamed_item(
@@ -5914,24 +5917,6 @@ def download_model_streaming(
                 return (path, is_last, precomputed_result)
             return (path, is_last)
 
-        def emit_file(
-            filename: str,
-            path: Path,
-            is_last: bool,
-        ) -> Iterator[
-            tuple[Path, bool] | tuple[Path, bool, Any] | tuple[Path, bool, Any | None, StreamedSourceByteAccounting]
-        ]:
-            yield make_streamed_item(filename, path, is_last)
-
-        def has_future_yield(current_index: int) -> bool:
-            for future_filename in model_files[current_index + 1 :]:
-                if future_filename in consumed_filenames:
-                    continue
-                if future_filename in openvino_xml_by_companion:
-                    continue
-                return True
-            return False
-
         def scan_remote_safetensors(filename: str) -> Any:
             nonlocal downloaded_total_size
             declared_size = selected_sizes[filename]
@@ -5964,7 +5949,24 @@ def download_model_streaming(
             downloaded_total_size += transferred_bytes
             return scan_result
 
-        def download_stream_file(filename: str) -> Path:
+        def checked_download_total(filename: str, size: int, source: str | None) -> int:
+            total = downloaded_total_size + size
+            if size_limit is not None and total > size_limit:
+                if source is None:
+                    raise ValueError(
+                        f"Cannot download {repo_id}: downloaded selected Hugging Face files total "
+                        f"{total} bytes exceeds max size {size_limit} bytes"
+                    )
+                raise ValueError(
+                    f"Cannot download {repo_id}: downloaded bytes plus {source} file {filename} "
+                    f"would total {total} bytes, exceeding max size {size_limit} bytes"
+                )
+            return total
+
+        def download_stream_file(filename: str, sizes: dict[str, int], *, sidecar: str | None = None) -> Path:
+            nonlocal downloaded_total_size
+            if size_limit is not None:
+                checked_download_total(filename, sizes[filename], sidecar or "selected")
             download_kwargs: dict[str, Any] = {
                 "repo_id": repo_id,
                 "filename": filename,
@@ -5986,6 +5988,9 @@ def download_model_streaming(
                 intended_path = Path(os.path.abspath(download_path.joinpath(*PurePosixPath(filename).parts)))
                 if _hf_download_path_for_comparison(downloaded_path) != _hf_download_path_for_comparison(intended_path):
                     raise ValueError(f"Downloaded Hugging Face file {filename} returned an unexpected local path")
+            if size_limit is not None:
+                size = _get_downloaded_huggingface_file_size(repo_id, downloaded_path, filename)
+                downloaded_total_size = checked_download_total(filename, size, sidecar)
             return downloaded_path
 
         def materialize_acquired_index(filename: str) -> Path | None:
@@ -6023,7 +6028,6 @@ def download_model_streaming(
             return temp_path
 
         def download_selected_file(filename: str) -> Path:
-            nonlocal downloaded_total_size
             downloaded_file = downloaded_selected_paths.get(filename)
             if downloaded_file is not None and downloaded_file.is_file():
                 return downloaded_file
@@ -6032,145 +6036,73 @@ def download_model_streaming(
                 raise TimeoutError(f"Hugging Face acquisition timed out for {repo_id}")
 
             # Download single file
-            downloaded_file = prefetched_selected_paths.pop(filename, None)
+            downloaded_file = sidecar_paths.pop(filename, None)
             if downloaded_file is None or not downloaded_file.is_file():
                 downloaded_file = materialize_acquired_index(filename)
             if downloaded_file is None or not downloaded_file.is_file():
-                if size_limit is not None:
-                    advertised_size = selected_sizes[filename]
-                    projected_total = downloaded_total_size + advertised_size
-                    if projected_total > size_limit:
-                        raise ValueError(
-                            f"Cannot download {repo_id}: downloaded bytes plus selected file {filename} "
-                            f"would total {projected_total} bytes, exceeding max size {size_limit} bytes"
-                        )
-                downloaded_file = download_stream_file(filename)
-                if size_limit is not None:
-                    downloaded_file_size = _get_downloaded_huggingface_file_size(repo_id, downloaded_file, filename)
-                    downloaded_total_size += downloaded_file_size
-                    if downloaded_total_size > size_limit:
-                        raise ValueError(
-                            f"Cannot download {repo_id}: downloaded selected Hugging Face files total "
-                            f"{downloaded_total_size} bytes exceeds max size {size_limit} bytes"
-                        )
+                downloaded_file = download_stream_file(filename, selected_sizes)
             downloaded_selected_paths[filename] = downloaded_file
             return downloaded_file
 
         def prepare_stream_yield(filename: str) -> Path:
-            nonlocal downloaded_total_size
             downloaded_file = download_selected_file(filename)
 
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError(f"Hugging Face acquisition timed out for {repo_id}")
 
-            content_route_format = selection.content_route_formats.get(filename)
-            if (
-                onnx_external_data_enabled
-                and content_route_format is None
-                and PurePosixPath(filename).suffix.lower() != ".onnx"
-            ):
-                try:
-                    detected_format = detect_file_format_for_skip_filter(str(downloaded_file))
-                except Exception:
-                    logger.debug(
-                        "Unable to sniff selected Hugging Face file %s for ONNX sidecars", filename, exc_info=True
+            if not onnx_external_data_enabled:
+                return downloaded_file
+            if PurePosixPath(filename).suffix.lower() != ".onnx":
+                route = selection.content_route_formats.get(filename)
+                if route is None:
+                    try:
+                        route = detect_file_format_for_skip_filter(str(downloaded_file))
+                    except Exception:
+                        logger.debug(
+                            "Unable to sniff selected Hugging Face file %s for ONNX sidecars", filename, exc_info=True
+                        )
+                    if route == "onnx":
+                        selection.content_route_formats[filename] = route
+                if route != "onnx":
+                    return downloaded_file
+
+            external_data_files = _discover_hf_onnx_external_data_files(
+                downloaded_file, filename, repo_file_set, lambda: _check_hf_acquisition_interrupted(repo_id, deadline)
+            )
+            external_data_sizes: dict[str, int] = {}
+            if size_limit is not None:
+                missing_context = [
+                    name
+                    for name in external_data_files
+                    if name not in selected_file_set
+                    and (name not in sidecar_paths or not sidecar_paths[name].is_file())
+                ]
+                uncached = [name for name in missing_context if name not in context_path_sizes]
+                if uncached:
+                    context_path_sizes.update(
+                        _get_hf_onnx_external_data_sizes(
+                            repo_id, uncached, revision=download_revision, deadline=deadline
+                        )
                     )
-                else:
-                    if detected_format == "onnx":
-                        content_route_format = detected_format
-                        selection.content_route_formats[filename] = detected_format
-            # Check selected remote ONNX candidates for required sidecars.
-            if onnx_external_data_enabled and (
-                PurePosixPath(filename).suffix.lower() == ".onnx" or content_route_format == "onnx"
-            ):
-
-                def check_onnx_sidecar_discovery_interrupted() -> None:
-                    _check_hf_acquisition_interrupted(repo_id, deadline)
-
-                external_data_files = _discover_hf_onnx_external_data_files(
-                    downloaded_file,
-                    filename,
-                    repo_file_set,
-                    check_onnx_sidecar_discovery_interrupted,
-                )
-                if external_data_files:
-                    external_context_files = [
-                        external_filename
-                        for external_filename in external_data_files
-                        if external_filename not in selected_file_set
-                        and not (
-                            (downloaded_context_path := downloaded_context_paths.get(external_filename)) is not None
-                            and downloaded_context_path.is_file()
-                        )
-                    ]
-                    external_data_sizes: dict[str, int] = {}
-                    if size_limit is not None and external_context_files:
-                        uncached_context_files = [
-                            external_filename
-                            for external_filename in external_context_files
-                            if external_filename not in context_path_sizes
-                        ]
-                        if uncached_context_files:
-                            context_path_sizes.update(
-                                _get_hf_onnx_external_data_sizes(
-                                    repo_id,
-                                    uncached_context_files,
-                                    revision=download_revision,
-                                    deadline=deadline,
-                                )
-                            )
-                        external_data_sizes = {
-                            external_filename: context_path_sizes[external_filename]
-                            for external_filename in external_context_files
-                        }
-                    for external_filename in external_data_files:
-                        if deadline is not None and time.monotonic() >= deadline:
-                            raise TimeoutError(f"Hugging Face acquisition timed out for {repo_id}")
-                        selected_external = external_filename in selected_file_set
-                        downloaded_selected_path = (
-                            downloaded_selected_paths.get(external_filename) if selected_external else None
-                        )
-                        if downloaded_selected_path is not None and downloaded_selected_path.is_file():
-                            continue
-                        external_paths = prefetched_selected_paths if selected_external else downloaded_context_paths
-                        external_path = external_paths.get(external_filename)
-                        if external_path is None or not external_path.is_file():
-                            source_label = "selected ONNX" if selected_external else "ONNX"
-                            if size_limit is not None:
-                                advertised_sizes = selected_sizes if selected_external else external_data_sizes
-                                projected_total = downloaded_total_size + advertised_sizes[external_filename]
-                                if projected_total > size_limit:
-                                    raise ValueError(
-                                        f"Cannot download {repo_id}: downloaded bytes plus {source_label} "
-                                        f"external_data file {external_filename} would total {projected_total} "
-                                        f"bytes, exceeding max size {size_limit} bytes"
-                                    )
-                            external_path = download_stream_file(external_filename)
-                            if size_limit is not None:
-                                external_file_size = _get_downloaded_huggingface_file_size(
-                                    repo_id,
-                                    external_path,
-                                    external_filename,
-                                )
-                                projected_total = downloaded_total_size + external_file_size
-                                if projected_total > size_limit:
-                                    raise ValueError(
-                                        f"Cannot download {repo_id}: downloaded bytes plus {source_label} "
-                                        f"external_data file {external_filename} would total {projected_total} "
-                                        f"bytes, exceeding max size {size_limit} bytes"
-                                    )
-                                downloaded_total_size = projected_total
-                            if downloaded_selected_path is None:
-                                external_paths[external_filename] = external_path
-                        if downloaded_selected_path is not None:
-                            downloaded_selected_paths[external_filename] = external_path
+                external_data_sizes = {name: context_path_sizes[name] for name in missing_context}
+            for name in external_data_files:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError(f"Hugging Face acquisition timed out for {repo_id}")
+                # A sidecar can itself be selected. Once yielded it lives in
+                # downloaded_selected_paths and may need restoring after deletion.
+                paths = downloaded_selected_paths if name in downloaded_selected_paths else sidecar_paths
+                if name not in paths or not paths[name].is_file():
+                    if name in selected_file_set:
+                        paths[name] = download_stream_file(name, selected_sizes, sidecar="selected ONNX external_data")
+                    else:
+                        paths[name] = download_stream_file(name, external_data_sizes, sidecar="ONNX external_data")
 
             return downloaded_file
 
         try:
             for failure_index, (index_filename, failure_result) in enumerate(retained_index_failure_results):
                 is_last_failure = failure_index == len(retained_index_failure_results) - 1 and (
-                    index_result_budget_exhausted or not has_future_yield(-1)
+                    index_result_budget_exhausted or last_primary_index < 0
                 )
                 yield make_streamed_item(
                     index_filename,
@@ -6212,14 +6144,14 @@ def download_model_streaming(
                     yield make_streamed_item(
                         filename,
                         Path(filename),
-                        result_budget_exhausted or not has_future_yield(idx),
+                        result_budget_exhausted or idx >= last_primary_index,
                         scan_result,
                     )
                     if result_budget_exhausted:
                         return
                     continue
 
-                if filename in openvino_xml_by_companion:
+                if filename in openvino_companions:
                     # Wait for the XML so we can prove it is an OpenVINO model
                     # before suppressing standalone analysis of the same-stem .bin.
                     continue
@@ -6236,15 +6168,11 @@ def download_model_streaming(
                         else:
                             companion_path = prepare_stream_yield(companion)
                             consumed_filenames.add(companion)
-                            yield from emit_file(filename, downloaded_file, False)
-                            yield from emit_file(
-                                companion,
-                                companion_path,
-                                not has_future_yield(idx),
-                            )
+                            yield make_streamed_item(filename, downloaded_file, False)
+                            yield make_streamed_item(companion, companion_path, idx >= last_primary_index)
                             continue
 
-                    yield from emit_file(filename, downloaded_file, not has_future_yield(idx))
+                    yield make_streamed_item(filename, downloaded_file, idx >= last_primary_index)
             if pending_pretransferred_bytes:
                 raise ValueError("Remote pretransfer bytes were not attached to a streamed item")
         finally:
