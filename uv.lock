@@ -3138,7 +3138,7 @@ wheels = [
 
 [[package]]
 name = "modelaudit"
-version = "0.2.61"
+version = "0.2.62"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
@@ -3389,7 +3389,7 @@ lint = [{ name = "ruff", specifier = ">=0.17.0,<0.18.0" }]
 
 [[package]]
 name = "modelaudit-picklescan"
-version = "0.1.17"
+version = "0.1.18"
 source = { editable = "packages/modelaudit-picklescan" }
 
 [[package]]

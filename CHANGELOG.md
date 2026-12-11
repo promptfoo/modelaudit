@@ -4,22 +4,37 @@ All notable changes to this project will be documented in this file.
 
 Features and fixes increment the patch version. Breaking changes increment the minor version during 0.x. See the [version policy](docs/agents/release-process.md#version-scheme-0ver).
 
+## [Unreleased]
+
+[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/v0.2.62...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit` from the repository root.
+
 ## [0.2.62](https://github.com/promptfoo/modelaudit/compare/v0.2.61...v0.2.62) (2026-12-11)
 
+<!-- release-note-source: a668b185b39b525ab04394e726c271a009179261 -->
+
+<!-- release-note-entries: 0 -->
+
+### Changes
+
+- bound trusted pickle probe work and isolate scanner tests ([#2177](https://github.com/promptfoo/modelaudit/issues/2177)) ([a668b18](https://github.com/promptfoo/modelaudit/commit/a668b185b39b525ab04394e726c271a009179261))
+- avoid repeated acronym backtracking in evidence parsing ([#2172](https://github.com/promptfoo/modelaudit/issues/2172)) ([2a72bc3](https://github.com/promptfoo/modelaudit/commit/2a72bc3cc3f766ca13cc26491df8ece17827f9b4))
+- reuse instruction paths for the original ZIP reader ([#2150](https://github.com/promptfoo/modelaudit/issues/2150)) ([f886a92](https://github.com/promptfoo/modelaudit/commit/f886a929a971570c1fa8c8fe9e14fdba34495b27))
+
+<details>
+<summary>All changes</summary>
 
 ### Bug Fixes
 
-* bound trusted pickle probe work and isolate scanner tests ([#2177](https://github.com/promptfoo/modelaudit/issues/2177)) ([a668b18](https://github.com/promptfoo/modelaudit/commit/a668b185b39b525ab04394e726c271a009179261))
-
+- bound trusted pickle probe work and isolate scanner tests ([#2177](https://github.com/promptfoo/modelaudit/issues/2177)) ([a668b18](https://github.com/promptfoo/modelaudit/commit/a668b185b39b525ab04394e726c271a009179261))
 
 ### Performance Improvements
 
-* avoid repeated acronym backtracking in evidence parsing ([#2172](https://github.com/promptfoo/modelaudit/issues/2172)) ([2a72bc3](https://github.com/promptfoo/modelaudit/commit/2a72bc3cc3f766ca13cc26491df8ece17827f9b4))
-* reuse instruction paths for the original ZIP reader ([#2150](https://github.com/promptfoo/modelaudit/issues/2150)) ([f886a92](https://github.com/promptfoo/modelaudit/commit/f886a929a971570c1fa8c8fe9e14fdba34495b27))
+- avoid repeated acronym backtracking in evidence parsing ([#2172](https://github.com/promptfoo/modelaudit/issues/2172)) ([2a72bc3](https://github.com/promptfoo/modelaudit/commit/2a72bc3cc3f766ca13cc26491df8ece17827f9b4))
+- reuse instruction paths for the original ZIP reader ([#2150](https://github.com/promptfoo/modelaudit/issues/2150)) ([f886a92](https://github.com/promptfoo/modelaudit/commit/f886a929a971570c1fa8c8fe9e14fdba34495b27))
 
-## [Unreleased]
+[Full comparison](https://github.com/promptfoo/modelaudit/compare/v0.2.61...v0.2.62)
 
-[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/v0.2.61...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit` from the repository root.
+</details>
 
 ## [0.2.61](https://github.com/promptfoo/modelaudit/compare/v0.2.60...v0.2.61) (2026-12-10)
 
