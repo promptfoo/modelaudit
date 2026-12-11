@@ -102,7 +102,7 @@ from modelaudit.scanners.safetensors_scanner import MAX_HEADER_BYTES as SAFETENS
 from modelaudit.scanners.xgboost_scanner import (
     XGBOOST_CONTENT_ROUTED_UBJSON_CONFIG_KEY,
 )
-from modelaudit.telemetry import record_file_type_detected, record_issue_found, record_scanner_used
+from modelaudit.telemetry import record_file_type_detected, record_scanner_used
 from modelaudit.utils import (
     DVC_ANALYSIS_INCOMPLETE_REASON,
     DvcResolution,
@@ -156,6 +156,7 @@ from modelaudit.utils.file.handlers import (
     MAX_RECORDED_MISSING_SHARD_INDICES,
     ShardedModelDetector,
     ValidatedShardTargets,
+    _grouped_shard_boundary_error,
     _pinned_shard_scan_path,
     _preserve_findings_with_shard_boundary_failure,
     _ShardPinUnavailableError,
@@ -256,7 +257,6 @@ _results_have_operational_error = core_results.results_have_operational_error
 _results_should_be_unsuccessful = core_results.results_should_be_unsuccessful
 _scan_result_has_operational_error = core_results.scan_result_has_operational_error
 _serialize_streamed_records = core_results.serialize_streamed_records
-_to_telemetry_severity = core_results.to_telemetry_severity
 _normalize_unclassified_scan_failure = core_results.normalize_unclassified_scan_failure
 determine_exit_code = core_results.determine_exit_code
 merge_scan_result = core_results.merge_scan_result
@@ -2015,88 +2015,6 @@ def _validated_shard_targets_from_config(config: dict[str, Any]) -> ValidatedSha
                 target[key] = value
         targets[source_path] = target
     return targets or None
-
-
-def _grouped_shard_boundary_error(
-    path: str,
-    allowed_paths: list[str],
-    allowed_targets: ValidatedShardTargets | None = None,
-) -> dict[str, Any] | None:
-    """Return details when a grouped shard no longer matches its validated family."""
-    if ShardedModelDetector.match_shard_filename(Path(path).name) is None:
-        return None
-
-    allowed_path_set = {
-        os.path.normcase(os.path.normpath(os.path.abspath(allowed_path))) for allowed_path in allowed_paths
-    }
-    try:
-        resolved_path = Path(path).resolve(strict=True)
-        resolved_stat = os.stat(resolved_path, follow_symlinks=False)
-    except (OSError, RuntimeError) as e:
-        return {"path": path, "error": str(e), "reason": "shard_target_unavailable"}
-
-    normalized_resolved_path = os.path.normcase(os.path.normpath(str(resolved_path)))
-    expected_target: dict[str, int | str] | None = None
-    if allowed_targets is not None:
-        normalized_source_path = os.path.normcase(os.path.normpath(os.path.abspath(path)))
-        expected_target = next(
-            (
-                target
-                for source_path, target in allowed_targets.items()
-                if os.path.normcase(os.path.normpath(os.path.abspath(source_path))) == normalized_source_path
-            ),
-            None,
-        )
-        if expected_target is None:
-            return {"path": path, "reason": "shard_path_outside_validated_family"}
-        expected_path = expected_target.get("resolved_path")
-        if not isinstance(expected_path, str) or normalized_resolved_path != os.path.normcase(
-            os.path.normpath(expected_path)
-        ):
-            return {
-                "path": path,
-                "resolved_path": str(resolved_path),
-                "reason": "shard_target_changed",
-            }
-    elif normalized_resolved_path not in allowed_path_set:
-        return {
-            "path": path,
-            "resolved_path": str(resolved_path),
-            "reason": "shard_target_outside_validated_family",
-        }
-    if not stat.S_ISREG(resolved_stat.st_mode):
-        return {
-            "path": path,
-            "resolved_path": str(resolved_path),
-            "reason": "shard_target_not_regular_file",
-        }
-    if expected_target is not None:
-        expected_device = expected_target.get("device")
-        expected_inode = expected_target.get("inode")
-        if (
-            isinstance(expected_device, int)
-            and isinstance(expected_inode, int)
-            and expected_inode
-            and (resolved_stat.st_dev, resolved_stat.st_ino) != (expected_device, expected_inode)
-        ):
-            return {
-                "path": path,
-                "resolved_path": str(resolved_path),
-                "reason": "shard_target_identity_changed",
-            }
-        for key, current_value in (
-            ("size", resolved_stat.st_size),
-            ("mtime_ns", resolved_stat.st_mtime_ns),
-            ("ctime_ns", resolved_stat.st_ctime_ns),
-        ):
-            expected_value = expected_target.get(key)
-            if isinstance(expected_value, int) and current_value != expected_value:
-                return {
-                    "path": path,
-                    "resolved_path": str(resolved_path),
-                    "reason": "shard_target_content_changed",
-                }
-    return None
 
 
 def _allowed_hf_shard_alias_paths(shard_path: str, base_dir: Path, hf_cache_root: Path) -> list[str]:
@@ -5069,55 +4987,9 @@ def scan_model_directory_or_file(
                         if scanner_name and scanner_name not in results.scanner_names and scanner_name != "unknown":
                             results.scanner_names.append(scanner_name)
 
-                        # Add issues from this path-specific scan using Pydantic models
-                        for issue in file_result.issues:
-                            issue_dict = issue.to_dict() if hasattr(issue, "to_dict") else issue
-                            if isinstance(issue_dict, dict):
-                                issue_details = issue_dict.get("details")
-                                issue_details = issue_details if isinstance(issue_details, dict) else {}
-                                record_issue_found(
-                                    issue_type=str(issue_dict.get("type") or "unknown_issue"),
-                                    severity=_to_telemetry_severity(issue_dict.get("severity", "unknown")),
-                                    scanner=file_result.scanner_name,
-                                    file_path=representative_file,
-                                    rule_code=(
-                                        issue_dict.get("rule_code")
-                                        if isinstance(issue_dict.get("rule_code"), str)
-                                        else None
-                                    ),
-                                    cve_id=(
-                                        issue_details.get("cve_id")
-                                        if isinstance(issue_details.get("cve_id"), str)
-                                        else None
-                                    ),
-                                    issue_message=(
-                                        issue_dict.get("message")
-                                        if isinstance(issue_dict.get("message"), str)
-                                        else None
-                                    ),
-                                )
-                                if not issue_dict.get("location"):
-                                    issue_dict["location"] = representative_file
-
-                                # Ensure timestamp is present
-                                if "timestamp" not in issue_dict:
-                                    issue_dict["timestamp"] = time.time()
-
-                                results.issues.append(Issue(**issue_dict))
-
-                        # Add checks from this path-specific scan using Pydantic models
-                        if hasattr(file_result, "checks"):
-                            for check in file_result.checks:
-                                check_dict = check.to_dict() if hasattr(check, "to_dict") else check
-                                if isinstance(check_dict, dict):
-                                    if not check_dict.get("location"):
-                                        check_dict["location"] = representative_file
-
-                                    # Ensure timestamp is present
-                                    if "timestamp" not in check_dict:
-                                        check_dict["timestamp"] = time.time()
-
-                                    results.checks.append(Check(**check_dict))
+                        core_results.append_scan_records(
+                            results, file_result, representative_file, fill_directory_defaults=True
+                        )
 
                         # Add metadata for this path using Pydantic models
                         from .models import FileMetadataModel
@@ -6691,22 +6563,16 @@ def _scan_file_internal(path: str, config: dict[str, Any] | None = None) -> Scan
             tar_ownership=hdf5_tar_prefix_ownership,
         )
 
-    if (
-        preferred_scanner
-        and scanner_id
-        and (
-            scanner_id == trusted_flax_overlap_scanner_id
-            or (scanner_id == "keras_h5" and hdf5_tar_prefix_ownership in {"scan_limit", "incomplete", "inconclusive"})
-            or _preferred_scanner_can_handle(preferred_scanner, scanner_id, header_format, path, config)
-        )
-    ):
-        logger.debug(
-            f"Using {preferred_scanner.name} scanner for {path} based on header",
-        )
-        scanner = preferred_scanner(config=config)
+    def run_scanner(
+        scanner_class: type[BaseScanner],
+        scanner_config: dict[str, Any],
+        *,
+        preferred_id: str | None = None,
+        userblock: bool = False,
+    ) -> ScanResult:
+        scanner = scanner_class(config=scanner_config)
 
         try:
-            # Record scanner usage telemetry
             scan_start = time.time()
 
             if use_extreme_handler:
@@ -6723,21 +6589,21 @@ def _scan_file_internal(path: str, config: dict[str, Any] | None = None) -> Scan
                 logger.debug(f"File size optimization: {path} ({file_size:,} bytes)")
                 result = scan_large_file(path, scanner, progress_callback, timeout)
             elif (
-                is_xgboost_pickle_spoof
+                unavailable_preferred_scanner_id is not None
+                or is_xgboost_pickle_spoof
                 or bypass_cache_for_pytorch_read_limit
                 or validated_hdf5_nemo_overlap
-                or (scanner_id == "nemo" and gzip_tar_trailing_status is not None)
+                or userblock
+                or ((preferred_id or scanner_class.name) == "nemo" and gzip_tar_trailing_status is not None)
             ):
                 result = scanner.scan(path)
             else:
                 result = scanner.scan_with_cache(path)
 
-            # Record scanner usage telemetry
             scan_duration = time.time() - scan_start
-            record_scanner_used(preferred_scanner.name, detected_format, scan_duration)
+            record_scanner_used(scanner_class.name, detected_format, scan_duration)
         except TimeoutError as e:
-            # Handle timeout gracefully
-            result = ScanResult(scanner_name=preferred_scanner.name)
+            result = ScanResult(scanner_name=scanner_class.name)
             result.add_check(
                 name="Scan Timeout Check",
                 passed=False,
@@ -6748,6 +6614,21 @@ def _scan_file_internal(path: str, config: dict[str, Any] | None = None) -> Scan
             )
             _mark_operational_scan_error(result, "scan_timeout")
             result.finish(success=False)
+        return result
+
+    if (
+        preferred_scanner
+        and scanner_id
+        and (
+            scanner_id == trusted_flax_overlap_scanner_id
+            or (scanner_id == "keras_h5" and hdf5_tar_prefix_ownership in {"scan_limit", "incomplete", "inconclusive"})
+            or _preferred_scanner_can_handle(preferred_scanner, scanner_id, header_format, path, config)
+        )
+    ):
+        logger.debug(
+            f"Using {preferred_scanner.name} scanner for {path} based on header",
+        )
+        result = run_scanner(preferred_scanner, config, preferred_id=scanner_id)
     else:
         # Use registry's lazy loading method to avoid loading all scanners
         scanner_class = None
@@ -6789,53 +6670,7 @@ def _scan_file_internal(path: str, config: dict[str, Any] | None = None) -> Scan
             if unavailable_preferred_scanner_id is not None:
                 scanner_config = dict(config)
                 scanner_config["cache_enabled"] = False
-            scanner = scanner_class(config=scanner_config)
-
-            try:
-                # Record scanner usage telemetry
-                scan_start = time.time()
-
-                if use_extreme_handler:
-                    logger.debug(f"Large file optimization enabled: {path}")
-                    result = scan_advanced_large_file(
-                        path,
-                        scanner,
-                        progress_callback,
-                        timeout * 2,
-                        allowed_shard_paths=allowed_shard_paths,
-                        allowed_shard_targets=allowed_shard_targets,
-                    )  # Double timeout for extreme files
-                elif use_large_handler:
-                    logger.debug(f"File size optimization: {path} ({file_size:,} bytes)")
-                    result = scan_large_file(path, scanner, progress_callback, timeout)
-                elif (
-                    unavailable_preferred_scanner_id is not None
-                    or is_xgboost_pickle_spoof
-                    or bypass_cache_for_pytorch_read_limit
-                    or validated_hdf5_nemo_overlap
-                    or selected_hdf5_userblock_scanner
-                    or (scanner_class.name == "nemo" and gzip_tar_trailing_status is not None)
-                ):
-                    result = scanner.scan(path)
-                else:
-                    result = scanner.scan_with_cache(path)
-
-                # Record scanner usage telemetry
-                scan_duration = time.time() - scan_start
-                record_scanner_used(scanner_class.name, detected_format, scan_duration)
-            except TimeoutError as e:
-                # Handle timeout gracefully
-                result = ScanResult(scanner_name=scanner_class.name)
-                result.add_check(
-                    name="Scan Timeout Check",
-                    passed=False,
-                    message=f"Scan timeout: {e}",
-                    severity=IssueSeverity.INFO,
-                    location=path,
-                    details={"timeout": config.get("timeout", 3600), "error": str(e)},
-                )
-                _mark_operational_scan_error(result, "scan_timeout")
-                result.finish(success=False)
+            result = run_scanner(scanner_class, scanner_config, userblock=selected_hdf5_userblock_scanner)
             if unavailable_preferred_scanner_id is not None:
                 result.merge(
                     _make_unavailable_recognized_format_result(
@@ -7261,6 +7096,35 @@ def scan_model_streaming(
             raise ValueError("Streamed scan bytes must be a non-negative integer")
         return max(bytes_scanned - source_bytes_preaccounted, 0)
 
+    def aggregate_streamed_file(
+        scan: ScanResult,
+        report_path: str,
+        resolved_path: str,
+        metadata: dict[str, Any],
+        *,
+        bytes_scanned: int,
+        has_errors: bool,
+        precomputed: bool = False,
+    ) -> None:
+        results.aggregate_scan_result(
+            {
+                "bytes_scanned": bytes_scanned,
+                "files_scanned": 1,
+                "has_errors": has_errors,
+                "success": scan.success,
+                "issues": _serialize_streamed_records(list(scan.issues or []), report_path, resolved_path),
+                "checks": _serialize_streamed_records(list(scan.checks or []), report_path, resolved_path),
+                "scanners": [scan.scanner_name] if scan.scanner_name else [],
+                "file_metadata": {report_path: metadata},
+            }
+        )
+        asset = asset_from_scan_result(report_path, scan, metadata=metadata)
+        if asset:
+            asset["is_streamed"] = True
+            if precomputed:
+                asset["is_remote_header_only"] = bool(metadata.get("remote_header_only"))
+            results.assets.extend(convert_assets_to_models([asset]))
+
     def record_max_total_size_failure(location: str) -> bool:
         """Record the shared streaming size failure after any accounting contribution."""
         nonlocal aggregate_hash_complete, preserve_shard_reconciliation_errors
@@ -7645,33 +7509,17 @@ def scan_model_streaming(
                     if operational_scan_failure:
                         preserve_shard_reconciliation_errors = True
                     aggregate_hash_complete = False
-                    scan_result_dict = {
-                        "bytes_scanned": adjusted_streamed_bytes(
-                            precomputed_result.bytes_scanned,
-                            source_bytes_preaccounted,
+                    aggregate_streamed_file(
+                        precomputed_result,
+                        report_path,
+                        resolved_report_path,
+                        metadata_dict,
+                        bytes_scanned=adjusted_streamed_bytes(
+                            precomputed_result.bytes_scanned, source_bytes_preaccounted
                         ),
-                        "files_scanned": 1,
-                        "has_errors": operational_scan_failure,
-                        "success": precomputed_result.success,
-                        "issues": _serialize_streamed_records(
-                            list(precomputed_result.issues or []),
-                            report_path,
-                            resolved_report_path,
-                        ),
-                        "checks": _serialize_streamed_records(
-                            list(precomputed_result.checks or []),
-                            report_path,
-                            resolved_report_path,
-                        ),
-                        "scanners": [precomputed_result.scanner_name] if precomputed_result.scanner_name else [],
-                        "file_metadata": {report_path: metadata_dict},
-                    }
-                    results.aggregate_scan_result(scan_result_dict)
-                    asset = asset_from_scan_result(report_path, precomputed_result, metadata=metadata_dict)
-                    if asset:
-                        asset["is_streamed"] = True
-                        asset["is_remote_header_only"] = bool(metadata_dict.get("remote_header_only"))
-                        results.assets.extend(convert_assets_to_models([asset]))
+                        has_errors=operational_scan_failure,
+                        precomputed=True,
+                    )
                     files_processed += 1
                     if record_max_total_size_failure(report_path):
                         break
@@ -8084,37 +7932,14 @@ def scan_model_streaming(
                         else:
                             metadata_dict["file_hashes"] = {"sha256": file_hash}
 
-                    # Use dict-based aggregation to avoid import issues
-                    scan_result_dict = {
-                        "bytes_scanned": adjusted_streamed_bytes(
-                            scan_result.bytes_scanned,
-                            source_bytes_preaccounted,
-                        ),
-                        "files_scanned": 1,  # Each scan_result represents one file
-                        # Bare success=False results were normalized above so
-                        # they fail closed as inconclusive instead of exiting 0.
-                        "has_errors": operational_scan_failure,
-                        "success": scan_result.success,
-                        "issues": _serialize_streamed_records(
-                            list(scan_result.issues or []),
-                            report_path,
-                            resolved_report_path,
-                        ),
-                        "checks": _serialize_streamed_records(
-                            list(scan_result.checks or []),
-                            report_path,
-                            resolved_report_path,
-                        ),
-                        "scanners": [scan_result.scanner_name] if scan_result.scanner_name else [],
-                        "file_metadata": {report_path: metadata_dict},
-                    }
-                    results.aggregate_scan_result(scan_result_dict)
-
-                    # Add asset
-                    asset = asset_from_scan_result(report_path, scan_result, metadata=metadata_dict)
-                    if asset:
-                        asset["is_streamed"] = True
-                        results.assets.extend(convert_assets_to_models([asset]))
+                    aggregate_streamed_file(
+                        scan_result,
+                        report_path,
+                        resolved_report_path,
+                        metadata_dict,
+                        bytes_scanned=adjusted_streamed_bytes(scan_result.bytes_scanned, source_bytes_preaccounted),
+                        has_errors=operational_scan_failure,
+                    )
 
                 if independent_openvino_sidecar_result is not None and independent_openvino_sidecar_path is not None:
                     _normalize_unclassified_scan_failure(independent_openvino_sidecar_result)
@@ -8124,38 +7949,14 @@ def scan_model_streaming(
                     sidecar_report_path = str(independent_openvino_sidecar_path)
                     sidecar_metadata = dict(independent_openvino_sidecar_result.metadata or {})
                     sidecar_metadata.setdefault("file_size", independent_openvino_sidecar_path.stat().st_size)
-                    results.aggregate_scan_result(
-                        {
-                            "bytes_scanned": independent_openvino_sidecar_result.bytes_scanned,
-                            "files_scanned": 1,
-                            "has_errors": operational_scan_failure,
-                            "success": independent_openvino_sidecar_result.success,
-                            "issues": _serialize_streamed_records(
-                                list(independent_openvino_sidecar_result.issues or []),
-                                sidecar_report_path,
-                                sidecar_report_path,
-                            ),
-                            "checks": _serialize_streamed_records(
-                                list(independent_openvino_sidecar_result.checks or []),
-                                sidecar_report_path,
-                                sidecar_report_path,
-                            ),
-                            "scanners": (
-                                [independent_openvino_sidecar_result.scanner_name]
-                                if independent_openvino_sidecar_result.scanner_name
-                                else []
-                            ),
-                            "file_metadata": {sidecar_report_path: sidecar_metadata},
-                        }
-                    )
-                    asset = asset_from_scan_result(
-                        sidecar_report_path,
+                    aggregate_streamed_file(
                         independent_openvino_sidecar_result,
-                        metadata=sidecar_metadata,
+                        sidecar_report_path,
+                        sidecar_report_path,
+                        sidecar_metadata,
+                        bytes_scanned=independent_openvino_sidecar_result.bytes_scanned,
+                        has_errors=operational_scan_failure,
                     )
-                    if asset:
-                        asset["is_streamed"] = True
-                        results.assets.extend(convert_assets_to_models([asset]))
 
                 files_processed += 1
                 if record_max_total_size_failure(report_path):

@@ -917,7 +917,7 @@ def test_directory_scan_fails_closed_when_orbax_owner_raises(
     assert result.file_metadata[str(model_dir)]["directory_owner_scan"] is True
     assert result.file_metadata[str(model_dir)]["scan_outcome"] == "inconclusive"
     assert result.file_metadata[str(model_dir)]["operational_error"] is True
-    assert any(check.name == "Directory Owner Scan" and check.status == CheckStatus.FAILED for check in result.checks)
+    assert "Directory Owner Scan" in _failed_check_names(result)
     assert determine_exit_code(result) == 2
 
 
@@ -2839,6 +2839,10 @@ def _mark_zip_entries_encrypted(path: Path) -> None:
     path.write_bytes(archive_bytes)
 
 
+def _failed_check_names(result: ScanResult | ModelAuditResultModel) -> list[str]:
+    return [check.name for check in result.checks if check.status == CheckStatus.FAILED]
+
+
 def _assert_system_pickle_detected(result: ScanResult, entry_name: str) -> None:
     assert any(
         issue.rule_code == "S201"
@@ -4158,21 +4162,38 @@ def test_generic_zip_with_misleading_suffix_reports_system_call(tmp_path: Path, 
     _assert_system_pickle_detected(result, "payload.pkl")
 
 
+@pytest.mark.parametrize(
+    ("filename", "entries", "scanner"),
+    [
+        ("over_entry.zip", {"one.txt": b"one", "two.txt": b"two"}, None),
+        ("over-entry.keras", {"config.json": b"{}", "metadata.json": b"{}"}, "keras_zip"),
+        ("over-entry.pt", {"archive/data.pkl": b"data", "archive/version": b"1"}, "weight_distribution"),
+        ("over-entry.npz", {"one.npy": b"first", "two.npy": b"second"}, "numpy"),
+    ],
+    ids=["zip", "selected-keras", "selected-weights", "selected-numpy"],
+)
 def test_scan_file_rejects_over_entry_zip_before_routing_opens_zipfile(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+    entries: dict[str, bytes],
+    scanner: str | None,
 ) -> None:
-    archive_path = tmp_path / "over_entry.zip"
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr("one.txt", "one")
-        archive.writestr("two.txt", "two")
+    archive_path = tmp_path / filename
+    _create_misnamed_zip(archive_path, entries)
 
-    def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("routing and preflight must reject before ZipFile construction")
+    def reject_loading(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("entry preflight must reject before opening the archive or loading weights")
 
-    monkeypatch.setattr("modelaudit.scanners.zip_scanner.zipfile.ZipFile", fail_zipfile_open)
-
-    result = scan_file(str(archive_path), config={"max_zip_entries": 1})
+    if scanner == "numpy":
+        monkeypatch.setattr("modelaudit.scanners.numpy_scanner.NumPyScanner.scan", reject_loading)
+    if scanner == "weight_distribution":
+        monkeypatch.setattr(WeightDistributionScanner, "scan", reject_loading)
+    monkeypatch.setattr(zipfile, "ZipFile", reject_loading)
+    config: dict[str, Any] = {"max_zip_entries": 1}
+    if scanner:
+        config.update(scanners=[scanner], cache_enabled=False)
+    result = scan_file(str(archive_path), config=config)
 
     assert result.scanner_name == "zip"
     assert result.success is False
@@ -4253,30 +4274,6 @@ def test_scan_file_keeps_within_limit_appended_zip_on_offset_zero_hdf5_route(tmp
     assert not any(check.rule_code == "S410" for check in result.checks)
 
 
-def test_scan_file_selected_keras_still_enforces_zip_entry_preflight(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    archive_path = tmp_path / "over-entry.keras"
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr("config.json", "{}")
-        archive.writestr("metadata.json", "{}")
-
-    def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("selected ZIP-backed scanners must not bypass the container cap")
-
-    monkeypatch.setattr("modelaudit.scanners.zip_scanner.zipfile.ZipFile", fail_zipfile_open)
-
-    result = scan_file(
-        str(archive_path),
-        config={"scanners": ["keras_zip"], "max_zip_entries": 1, "cache_enabled": False},
-    )
-
-    assert result.scanner_name == "zip"
-    assert result.success is False
-    assert any(check.name == "Entry Count Limit Check" for check in result.checks)
-
-
 def test_scan_file_selected_keras_rechecks_replaced_archive_on_open_handle(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4327,38 +4324,6 @@ def test_scan_file_selected_keras_rechecks_replaced_archive_on_open_handle(
     )
 
 
-def test_scan_file_selected_weight_distribution_enforces_zip_entry_preflight(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    archive_path = tmp_path / "over-entry.pt"
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr("archive/data.pkl", b"data")
-        archive.writestr("archive/version", b"1")
-
-    def fail_weight_scan(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("ZIP entry preflight must reject before weight extraction")
-
-    monkeypatch.setattr(
-        "modelaudit.scanners.weight_distribution_scanner.WeightDistributionScanner.scan",
-        fail_weight_scan,
-    )
-
-    result = scan_file(
-        str(archive_path),
-        config={"scanners": ["weight_distribution"], "max_zip_entries": 1, "cache_enabled": False},
-    )
-
-    assert result.scanner_name == "zip"
-    assert result.success is False
-    assert any(
-        check.name == "Entry Count Limit Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["entry_count_source"] == "central_directory_preflight"
-        for check in result.checks
-    )
-
-
 def test_scan_file_selected_weight_distribution_routes_within_entry_limit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4389,39 +4354,6 @@ def test_scan_file_selected_weight_distribution_routes_within_entry_limit(
     assert not any(check.name == "Entry Count Limit Check" for check in result.checks)
 
 
-def test_scan_file_selected_numpy_enforces_npz_entry_preflight(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    archive_path = tmp_path / "over-entry.npz"
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr("one.npy", b"first")
-        archive.writestr("two.npy", b"second")
-
-    def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("NPZ entry preflight must reject before ZipFile construction")
-
-    def fail_numpy_scan(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("NPZ entry preflight must reject before NumPy loading")
-
-    monkeypatch.setattr("modelaudit.scanners.zip_scanner.zipfile.ZipFile", fail_zipfile_open)
-    monkeypatch.setattr("modelaudit.scanners.numpy_scanner.NumPyScanner.scan", fail_numpy_scan)
-
-    result = scan_file(
-        str(archive_path),
-        config={"scanners": ["numpy"], "max_zip_entries": 1, "cache_enabled": False},
-    )
-
-    assert result.scanner_name == "zip"
-    assert result.success is False
-    assert any(
-        check.name == "Entry Count Limit Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["entry_count_source"] == "central_directory_preflight"
-        for check in result.checks
-    )
-
-
 def test_scan_file_selected_numpy_preserves_within_limit_npz_selection(tmp_path: Path) -> None:
     archive_path = tmp_path / "within-entry-limit.npz"
     with zipfile.ZipFile(archive_path, "w") as archive:
@@ -4438,29 +4370,29 @@ def test_scan_file_selected_numpy_preserves_within_limit_npz_selection(tmp_path:
     assert not any(check.name == "Entry Count Limit Check" for check in result.checks)
 
 
-def test_scan_file_selected_numpy_honors_selection_before_plain_zip_preflight(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "selection", [{"scanners": ["numpy"]}, {"exclude_scanners": ["zip"]}], ids=["numpy-only", "zip-excluded"]
+)
+def test_scan_file_honors_selection_before_plain_zip_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: dict[str, list[str]]
 ) -> None:
     archive_path = tmp_path / "not-numpy.zip"
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr("one.txt", "one")
-        archive.writestr("two.txt", "two")
+    _create_misnamed_zip(archive_path, {"one.txt": b"one", "two.txt": b"two"})
 
-    def fail_zip_preflight(*_args: Any, **_kwargs: Any) -> bool:
-        raise AssertionError("unselected plain ZIP routes must not be preflighted")
+    def reject_preflight(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("unselected plain ZIP routes must not be preflighted")
 
-    monkeypatch.setattr("modelaudit.scanners.zip_scanner.ZipScanner.requires_preflight_result", fail_zip_preflight)
-
-    result = scan_file(
-        str(archive_path),
-        config={"scanners": ["numpy"], "max_zip_entries": 1, "cache_enabled": False},
-    )
+    monkeypatch.setattr(ZipScanner, "requires_preflight_result", reject_preflight)
+    result = scan_file(str(archive_path), config={**selection, "max_zip_entries": 1, "cache_enabled": False})
 
     assert result.scanner_name == "scanner_selection"
     assert result.success is True
     assert result.metadata["skipped_scanner_id"] == "zip"
     assert not any(check.name == "Entry Count Limit Check" for check in result.checks)
+    assert any(
+        check.name == "Scanner Selection" and check.details.get("skipped_scanner_id") == "zip"
+        for check in result.checks
+    )
 
 
 def test_scan_file_hf_bookkeeping_skip_precedes_zip_preflight(
@@ -4507,7 +4439,7 @@ def test_scan_file_size_limit_precedes_zip_preflight(
 
     assert result.scanner_name == "size_check"
     assert result.success is False
-    assert any(check.name == "File Size Limit Check" and check.status == CheckStatus.FAILED for check in result.checks)
+    assert "File Size Limit Check" in _failed_check_names(result)
 
 
 def test_scan_file_selected_pickle_honors_selection_before_zip_preflight(tmp_path: Path) -> None:
@@ -4519,33 +4451,6 @@ def test_scan_file_selected_pickle_honors_selection_before_zip_preflight(tmp_pat
     result = scan_file(
         str(archive_path),
         config={"scanners": ["pickle"], "max_zip_entries": 1, "cache_enabled": False},
-    )
-
-    assert result.scanner_name == "scanner_selection"
-    assert not any(check.name == "Entry Count Limit Check" for check in result.checks)
-    assert any(
-        check.name == "Scanner Selection" and check.details.get("skipped_scanner_id") == "zip"
-        for check in result.checks
-    )
-
-
-def test_scan_file_excluded_zip_honors_selection_before_zip_preflight(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    archive_path = tmp_path / "excluded.zip"
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr("one.txt", "one")
-        archive.writestr("two.txt", "two")
-
-    def fail_zip_preflight(*_args: Any, **_kwargs: Any) -> bool:
-        raise AssertionError("explicitly excluded ZIP routes must not be preflighted")
-
-    monkeypatch.setattr("modelaudit.scanners.zip_scanner.ZipScanner.requires_preflight_result", fail_zip_preflight)
-
-    result = scan_file(
-        str(archive_path),
-        config={"exclude_scanners": ["zip"], "max_zip_entries": 1, "cache_enabled": False},
     )
 
     assert result.scanner_name == "scanner_selection"
@@ -5171,10 +5076,7 @@ def test_scan_file_merges_torch7_and_safetensors_overlap_findings(tmp_path: Path
     assert result.scanner_name == "safetensors"
     assert result.metadata["supplemental_scanners"] == ["torch7"]
     assert any(check.name == "SafeTensors XSS/HTML Injection Detection" for check in result.checks)
-    assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Torch7 Lua Execution Primitive Analysis" in _failed_check_names(result)
     assert result.success is False
 
 
@@ -5215,10 +5117,7 @@ def test_outer_safetensors_analysis_not_suppressed_by_child_metadata(tmp_path: P
     result = scan_file(str(outer), config={"cache_enabled": False})
 
     assert result.scanner_name == "compressed"
-    assert any(
-        check.name == "SafeTensors XSS/HTML Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "SafeTensors XSS/HTML Injection Detection" in _failed_check_names(result)
     assert result.success is False
 
     aggregate = scan_model_directory_or_file(str(outer), cache_enabled=False)
@@ -5252,10 +5151,7 @@ def test_nested_scan_merges_torch7_and_safetensors_overlap_findings(tmp_path: Pa
     assert result.scanner_name == "safetensors"
     assert result.metadata["supplemental_scanners"] == ["torch7"]
     assert any(check.name == "SafeTensors XSS/HTML Injection Detection" for check in result.checks)
-    assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Torch7 Lua Execution Primitive Analysis" in _failed_check_names(result)
     assert result.success is False
 
 
@@ -5590,10 +5486,7 @@ def test_scan_file_routes_malicious_lightgbm_with_misleading_extension(tmp_path:
     result = scan_file(str(disguised_lightgbm))
 
     assert result.scanner_name == "lightgbm"
-    assert any(
-        check.name == "Command/Network Correlation Check" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Command/Network Correlation Check" in _failed_check_names(result)
 
 
 def test_scan_file_routes_malicious_lightgbm_with_binary_prelude(tmp_path: Path) -> None:
@@ -5604,10 +5497,7 @@ def test_scan_file_routes_malicious_lightgbm_with_binary_prelude(tmp_path: Path)
     result = scan_file(str(disguised_lightgbm))
 
     assert result.scanner_name == "lightgbm"
-    assert any(
-        check.name == "Command/Network Correlation Check" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Command/Network Correlation Check" in _failed_check_names(result)
 
 
 @pytest.mark.parametrize("flax_prefix", [b"\x81\xa6params\xc1\x00", b"\x82\xa6params\x80\xc1\x00"])
@@ -5624,10 +5514,7 @@ def test_scan_file_does_not_let_invalid_flax_prefix_mask_malicious_lightgbm(
     result = scan_file(str(disguised_lightgbm))
 
     assert result.scanner_name == "lightgbm"
-    assert any(
-        check.name == "Command/Network Correlation Check" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Command/Network Correlation Check" in _failed_check_names(result)
 
 
 @pytest.mark.parametrize("suffix", [".flax", ".orbax", ".jax", ".msgpack"])
@@ -5640,10 +5527,7 @@ def test_scan_file_routes_native_flax_suffix_lightgbm_content(tmp_path: Path, su
     result = scan_file(str(disguised_lightgbm), config={"cache_scan_results": False})
 
     assert result.scanner_name == "lightgbm"
-    assert any(
-        check.name == "Command/Network Correlation Check" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Command/Network Correlation Check" in _failed_check_names(result)
 
 
 def test_scan_file_does_not_route_native_flax_suffix_lightgbm_near_match(tmp_path: Path) -> None:
@@ -5874,10 +5758,7 @@ def test_scan_file_preserves_foreign_findings_in_nested_flax_content_overlap(tmp
     result = scan_file(str(archive), config={"cache_scan_results": False})
 
     assert result.scanner_name == "zip"
-    assert any(
-        check.name == "Command/Network Correlation Check" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Command/Network Correlation Check" in _failed_check_names(result)
 
 
 @pytest.mark.parametrize(
@@ -5898,10 +5779,7 @@ def test_scan_file_preserves_selected_lightgbm_findings_in_flax_content_overlap(
     result = scan_file(str(payload), config={**scanner_config, "cache_scan_results": False})
 
     assert result.scanner_name == "lightgbm"
-    assert any(
-        check.name == "Command/Network Correlation Check" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Command/Network Correlation Check" in _failed_check_names(result)
     assert any(
         check.name == "Scanner Selection"
         and check.details.get("kind") == "preferred"
@@ -5925,10 +5803,7 @@ def test_scan_file_preserves_selected_nested_lightgbm_findings_in_flax_content_o
     )
 
     assert result.scanner_name == "zip"
-    assert any(
-        check.name == "Command/Network Correlation Check" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Command/Network Correlation Check" in _failed_check_names(result)
 
 
 def test_scan_file_does_not_route_cntk_or_lightgbm_near_matches(tmp_path: Path) -> None:
@@ -6938,10 +6813,7 @@ def test_scan_file_prefers_hdf5_and_preserves_executable_zip_userblock(
             assert result.success is False
             assert "keras_h5_h5py_unavailable" in result.metadata["scan_outcome_reasons"]
             _assert_system_pickle_detected(result, "data.pkl")
-            assert any(
-                check.name == "CVE-2025-54412 Detection" and check.status == CheckStatus.FAILED
-                for check in result.checks
-            )
+            assert "CVE-2025-54412 Detection" in _failed_check_names(result)
 
         assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
 
@@ -7704,9 +7576,7 @@ def test_scan_file_preserves_keras_finding_for_ratio_limited_tar_inside_valid_hd
         assert result.success is False
         assert "tar" in result.metadata["supplemental_scanners"]
         assert "tar_decompression_ratio_limit_exceeded" in result.metadata["scan_outcome_reasons"]
-        assert any(
-            check.name == "Lambda Layer Code Analysis" and check.status == CheckStatus.FAILED for check in result.checks
-        )
+        assert "Lambda Layer Code Analysis" in _failed_check_names(result)
         assert any(
             issue.message == "Lambda layer contains dangerous Python code" and issue.severity == IssueSeverity.CRITICAL
             for issue in result.issues
@@ -8842,9 +8712,7 @@ def test_scan_file_preserves_skops_cve_findings_in_llamafile_polyglot(tmp_path: 
     result = scan_file(str(polyglot), config={"cache_scan_results": False})
 
     assert result.scanner_name == "llamafile"
-    assert any(
-        check.name == "CVE-2025-54412 Detection" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert "CVE-2025-54412 Detection" in _failed_check_names(result)
 
 
 def test_scan_file_keeps_unreadable_skops_member_inconclusive_in_llamafile_polyglot(
@@ -8902,9 +8770,7 @@ def test_scan_file_preserves_skops_cve_findings_in_out_of_window_executable_zip(
     result = scan_file(str(polyglot), config={"cache_scan_results": False})
 
     assert result.scanner_name == "zip"
-    assert any(
-        check.name == "CVE-2025-54412 Detection" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert "CVE-2025-54412 Detection" in _failed_check_names(result)
 
 
 def test_scan_file_benign_llamafile_zip_polyglot_has_no_high_severity(tmp_path: Path) -> None:
@@ -9717,13 +9583,8 @@ def test_scan_file_routes_malicious_renamed_jax_json_without_routing_ajax_near_m
 
     assert result.scanner_name == "jax_checkpoint"
     assert native_result.scanner_name == "jax_checkpoint"
-    assert any(
-        check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
-    assert any(
-        check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED
-        for check in native_result.checks
-    )
+    assert "JSON Pattern Security Check" in _failed_check_names(result)
+    assert "JSON Pattern Security Check" in _failed_check_names(native_result)
     assert near_match_result.scanner_name == "unknown"
     assert near_match_result.success is True
 
@@ -9751,9 +9612,7 @@ def test_scan_file_routes_confirmed_jax_state_json(tmp_path: Path, config: dict[
     result = scan_file(str(model_path), config=config)
 
     assert result.scanner_name == "jax_checkpoint"
-    assert any(
-        check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert "JSON Pattern Security Check" in _failed_check_names(result)
 
 
 def test_directory_scan_routes_confirmed_jax_state_json(tmp_path: Path) -> None:
@@ -9868,9 +9727,7 @@ def test_scan_file_composes_jax_analysis_for_mxnet_shaped_json(tmp_path: Path) -
 
     assert result.scanner_name == "mxnet"
     assert result.success is False
-    assert any(
-        check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert "JSON Pattern Security Check" in _failed_check_names(result)
 
 
 def test_scan_file_composes_jax_analysis_for_xgboost_shaped_json(tmp_path: Path) -> None:
@@ -9891,9 +9748,7 @@ def test_scan_file_composes_jax_analysis_for_xgboost_shaped_json(tmp_path: Path)
 
     assert result.scanner_name == "xgboost"
     assert result.success is False
-    assert any(
-        check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert "JSON Pattern Security Check" in _failed_check_names(result)
 
 
 @pytest.mark.parametrize("foreign_owner", ["mxnet", "xgboost"])
@@ -9978,9 +9833,7 @@ def test_scan_file_routes_jax_json_on_pickle_owned_suffixes_through_jax_analysis
 
     assert result.scanner_name == "jax_checkpoint"
     assert result.metadata["scanner_dependency_ids"] == ["jax_checkpoint"]
-    assert any(
-        check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert "JSON Pattern Security Check" in _failed_check_names(result)
 
 
 @pytest.mark.parametrize("suffix", [".ckpt", ".pickle"])
@@ -10748,7 +10601,7 @@ def test_scan_file_large_safetensors_index_keeps_manifest_checks(
     )
     overlap = scan_file(str(index_path), config=config)
 
-    assert any(check.name == "MXNet Symbol Routing" and check.status == CheckStatus.FAILED for check in overlap.checks)
+    assert "MXNet Symbol Routing" in _failed_check_names(overlap)
     assert any(check.status == CheckStatus.FAILED and "Jinja2" in check.name for check in overlap.checks)
 
 
@@ -11013,9 +10866,7 @@ def test_scan_file_inconclusive_mxnet_route_composes_jax_analysis(
 
     assert result.scanner_name == "unknown"
     assert "mxnet_symbol_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert "JSON Pattern Security Check" in _failed_check_names(result)
     aggregate = scan_model_directory_or_file(str(model_path), cache_scan_results=False)
     assert any("Suspicious pattern in JSON checkpoint" in issue.message for issue in aggregate.issues)
     assert core_module.determine_exit_code(aggregate) == 1
@@ -11043,9 +10894,7 @@ def test_scan_file_inconclusive_mxnet_route_composes_escaped_suffix_owned_jax_pa
 
     assert result.scanner_name == "unknown"
     assert "mxnet_symbol_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert "JSON Pattern Security Check" in _failed_check_names(result)
 
 
 def test_scan_file_inconclusive_mxnet_route_does_not_compose_ambiguous_large_foreign_json(
@@ -11730,10 +11579,7 @@ def test_scan_file_inconclusive_mxnet_config_preserves_jinja_analysis(
 
     assert result.success is False
     assert "mxnet_symbol_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_inconclusive_mxnet_tokenizer_config_preserves_direct_jinja_analysis(
@@ -11753,10 +11599,7 @@ def test_scan_file_inconclusive_mxnet_tokenizer_config_preserves_direct_jinja_an
 
     assert result.success is False
     assert "mxnet_symbol_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_valid_over_64m_hf_tokenizer_json_does_not_fail_closed_as_mxnet(tmp_path: Path) -> None:
@@ -11804,7 +11647,7 @@ def test_scan_file_tokenizer_over_eof_cap_with_hidden_late_conflict_fails_closed
     assert result.success is False
     assert result.scanner_name == "unknown"
     assert result.metadata["scan_outcome_reasons"] == ["tokenizer_json_ownership_incomplete"]
-    assert any(check.name == "Tokenizer JSON Routing" and check.status == CheckStatus.FAILED for check in result.checks)
+    assert "Tokenizer JSON Routing" in _failed_check_names(result)
     assert "mxnet_symbol_routing_incomplete" not in result.metadata["scan_outcome_reasons"]
     assert magic_probe_calls == 0
 
@@ -11900,9 +11743,7 @@ def test_scan_file_fails_closed_when_tokenizer_proof_scope_changes(
 
     assert result.success is False
     assert "tokenizer_json_changed_during_scan" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "Tokenizer JSON Identity Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert "Tokenizer JSON Identity Check" in _failed_check_names(result)
 
 
 @pytest.mark.parametrize("scanners", [None, ["jinja2_template"], ["mxnet"], ["jax_checkpoint"]])
@@ -11962,10 +11803,7 @@ def test_scan_file_oversized_tokenizer_json_late_chat_template_preserves_jinja_d
     result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
 
     assert result.scanner_name == "jinja2_template"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 @pytest.mark.parametrize(
@@ -11992,58 +11830,32 @@ def test_scan_file_tokenizer_template_after_vocab_or_merges_reaches_jinja(
     assert file_detection.huggingface_tokenizer_json_has_template_route_evidence(path)
     assert file_detection.detect_file_format(str(path)) == "unknown"
     assert result.scanner_name == "jinja2_template"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
-def test_scan_file_tokenizer_json_root_template_between_probe_and_suffix_preserves_jinja(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "field",
+    [
+        '"chat_template":"{{ \'\'.__class__.__mro__[1].__subclasses__() }}"',
+        '"metadata":"\\u007b\\u007b \'\'.__class__.__mro__[1].__subclasses__() \\u007d\\u007d"',
+    ],
+    ids=["chat-template", "escaped-jinja"],
+)
+def test_scan_file_tokenizer_template_between_probe_and_suffix_preserves_jinja(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
 ) -> None:
     monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_READ_BYTES", 128)
     monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES", 128)
     monkeypatch.setattr(file_detection, "_STRUCTURED_JSON_TRAILING_READ_BYTES", 64)
-    tokenizer_path = _write_ordered_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        late_fields=',"chat_template":"{{ \'\'.__class__.__mro__[1].__subclasses__() }}","tail":"' + ("y" * 256) + '"',
-        padding_size=256,
+    path = _write_ordered_hf_tokenizer_json(
+        tmp_path / "tokenizer.json", late_fields=f',{field},"tail":"{"y" * 256}"', padding_size=256
     )
 
-    result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
+    result = scan_file(str(path), config={"cache_scan_results": False})
 
-    assert tokenizer_path.stat().st_size > file_detection.TOKENIZER_JSON_ROUTING_READ_BYTES
+    assert path.stat().st_size > file_detection.TOKENIZER_JSON_ROUTING_READ_BYTES
     assert result.scanner_name == "jinja2_template"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
-
-
-def test_scan_file_tokenizer_json_escaped_jinja_string_between_probe_and_suffix_preserves_jinja(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_READ_BYTES", 128)
-    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES", 128)
-    monkeypatch.setattr(file_detection, "_STRUCTURED_JSON_TRAILING_READ_BYTES", 64)
-    tokenizer_path = _write_ordered_hf_tokenizer_json(
-        tmp_path / "tokenizer.json",
-        late_fields=(
-            ',"metadata":"\\u007b\\u007b \'\'.__class__.__mro__[1].__subclasses__() \\u007d\\u007d",'
-            '"tail":"' + ("y" * 256) + '"'
-        ),
-        padding_size=256,
-    )
-
-    result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
-
-    assert result.scanner_name == "jinja2_template"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_tokenizer_json_escaped_chat_template_preserves_jinja_detection(tmp_path: Path) -> None:
@@ -12061,10 +11873,7 @@ def test_scan_file_tokenizer_json_escaped_chat_template_preserves_jinja_detectio
     result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
 
     assert result.scanner_name == "jinja2_template"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 @pytest.mark.parametrize("filename", ["tokenizer", "tokenizer.txt", "tokenizer.bin"])
@@ -12080,10 +11889,7 @@ def test_scan_file_tokenizer_named_json_template_evidence_without_json_suffix_pr
     result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
 
     assert result.scanner_name == "jinja2_template"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_extensionless_tokenizer_template_preempts_selected_jax(tmp_path: Path) -> None:
@@ -12099,10 +11905,7 @@ def test_scan_file_extensionless_tokenizer_template_preempts_selected_jax(tmp_pa
     result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
 
     assert result.scanner_name == "jinja2_template"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 @pytest.mark.parametrize(
@@ -12133,10 +11936,7 @@ def test_scan_file_tokenizer_named_vocab_template_tokens_without_json_suffix_sta
 
     assert result.success is True
     assert result.scanner_name == expected_scanner
-    assert not any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" not in _failed_check_names(result)
 
 
 def test_scan_file_tokenizer_json_mxnet_root_preempts_template_evidence(tmp_path: Path) -> None:
@@ -12183,10 +11983,7 @@ def test_scan_file_oversized_tokenizer_template_preempts_selected_jax(
     )
 
     assert result.scanner_name == "jinja2_template"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_tokenizer_model_vocab_after_structure_probe_is_eof_claimed(
@@ -12249,10 +12046,7 @@ def test_scan_file_tokenizer_route_key_after_value_ending_at_probe_boundary_pres
     result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
 
     assert result.scanner_name == "jinja2_template"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_hf_tokenizer_route_probe_fails_closed_after_stream_budget_without_eof(
@@ -12308,9 +12102,7 @@ def test_scan_file_tokenizer_template_preserves_explicit_jax_selection(tmp_path:
     )
 
     assert result.scanner_name == "jax_checkpoint"
-    assert any(
-        check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert "JSON Pattern Security Check" in _failed_check_names(result)
 
 
 def test_scan_file_default_json_routing_requires_positive_jax_evidence(tmp_path: Path) -> None:
@@ -12388,9 +12180,7 @@ def test_scan_file_oversized_tokenizer_json_late_jax_root_preserves_selected_jax
     result = scan_file(str(tokenizer_path), config={"cache_scan_results": False, "scanners": ["jax_checkpoint"]})
 
     assert result.scanner_name == "jax_checkpoint"
-    assert any(
-        check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert "JSON Pattern Security Check" in _failed_check_names(result)
 
 
 def test_scan_file_tokenizer_json_vocab_template_token_does_not_route_unrelated_scanners(tmp_path: Path) -> None:
@@ -12465,10 +12255,7 @@ def test_scan_file_tokenizer_json_nested_template_preserves_jinja_detection(tmp_
     result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
 
     assert result.scanner_name == "jinja2_template"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_tokenizer_json_benign_nested_template_has_no_ssti_finding(tmp_path: Path) -> None:
@@ -12489,10 +12276,7 @@ def test_scan_file_tokenizer_json_benign_nested_template_has_no_ssti_finding(tmp
 
     assert result.success is True
     assert result.scanner_name == "jinja2_template"
-    assert not any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" not in _failed_check_names(result)
 
 
 def test_scan_file_tokenizer_json_late_chat_template_preserves_jinja_detection(tmp_path: Path) -> None:
@@ -12504,10 +12288,7 @@ def test_scan_file_tokenizer_json_late_chat_template_preserves_jinja_detection(t
     result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
 
     assert result.scanner_name == "jinja2_template"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_tokenizer_json_late_xgboost_markers_preserve_xgboost_detection(tmp_path: Path) -> None:
@@ -12523,7 +12304,7 @@ def test_scan_file_tokenizer_json_late_xgboost_markers_preserve_xgboost_detectio
 
     assert result.scanner_name == "xgboost"
     assert result.success is False
-    assert any(check.name == "JSON Content Analysis" and check.status == CheckStatus.FAILED for check in result.checks)
+    assert "JSON Content Analysis" in _failed_check_names(result)
 
 
 def test_scan_file_tokenizer_json_late_mxnet_markers_preserve_mxnet_detection(tmp_path: Path) -> None:
@@ -12557,10 +12338,7 @@ def test_scan_directory_tokenizer_json_late_chat_template_after_structure_budget
 
     assert result.files_scanned == 1
     assert "jinja2_template" in result.scanner_names
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_tokenizer_json_late_xgboost_after_structure_budget_preserves_xgboost(
@@ -12579,7 +12357,7 @@ def test_scan_file_tokenizer_json_late_xgboost_after_structure_budget_preserves_
 
     assert result.scanner_name == "xgboost"
     assert result.success is False
-    assert any(check.name == "JSON Content Analysis" and check.status == CheckStatus.FAILED for check in result.checks)
+    assert "JSON Content Analysis" in _failed_check_names(result)
 
 
 def test_scan_file_tokenizer_json_late_mxnet_after_structure_budget_preserves_mxnet(
@@ -12648,13 +12426,9 @@ def test_scan_file_tokenizer_json_late_xgboost_jax_overlap_after_structure_budge
     assert result.scanner_name == "xgboost"
     assert result.success is False
     assert set(result.metadata["scanner_dependency_ids"]) >= {"jax_checkpoint", "xgboost"}
-    assert any(
-        check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
-    assert (
-        sum(check.name == "JSON Content Analysis" and check.status == CheckStatus.FAILED for check in result.checks)
-        == 1
-    )
+    failed = _failed_check_names(result)
+    assert "JSON Pattern Security Check" in failed
+    assert failed.count("JSON Content Analysis") == 1
 
 
 def test_scan_file_tokenizer_json_jax_identity_preserves_jax_checkpoint_analysis(tmp_path: Path) -> None:
@@ -12666,9 +12440,7 @@ def test_scan_file_tokenizer_json_jax_identity_preserves_jax_checkpoint_analysis
     result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
 
     assert result.scanner_name == "jax_checkpoint"
-    assert any(
-        check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert "JSON Pattern Security Check" in _failed_check_names(result)
     assert not any(check.name == "Template Extraction" for check in result.checks)
 
 
@@ -12717,9 +12489,7 @@ def test_scan_file_tokenizer_json_library_jax_identity_composes_jinja_template_a
 
     assert result.scanner_name == "jinja2_template"
     assert set(result.metadata["scanner_dependency_ids"]) >= {"jinja2_template", "jax_checkpoint"}
-    assert any(
-        check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert "JSON Pattern Security Check" in _failed_check_names(result)
 
 
 def test_scan_file_tokenizer_json_jax_identity_composes_jinja_template_analysis(tmp_path: Path) -> None:
@@ -12760,13 +12530,9 @@ def test_scan_file_tokenizer_json_escaped_long_jax_identity_value_composes_jinja
 
     assert result.scanner_name == "jinja2_template"
     assert set(result.metadata["scanner_dependency_ids"]) >= {"jinja2_template", "jax_checkpoint"}
-    assert any(
-        check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    failed = _failed_check_names(result)
+    assert "JSON Pattern Security Check" in failed
+    assert "Jinja2 Template Injection Detection" in failed
 
 
 def test_scan_file_extensionless_tokenizer_jax_identity_composes_jinja_template_analysis(tmp_path: Path) -> None:
@@ -12810,13 +12576,9 @@ def test_scan_file_tokenizer_config_template_jax_identity_composes_jax_analysis(
 
     assert result.scanner_name == "jinja2_template"
     assert set(result.metadata["scanner_dependency_ids"]) >= {"jinja2_template", "jax_checkpoint"}
-    assert any(
-        check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    failed = _failed_check_names(result)
+    assert "JSON Pattern Security Check" in failed
+    assert "Jinja2 Template Injection Detection" in failed
 
 
 def test_scan_file_tokenizer_json_jax_without_template_does_not_self_merge_jinja(tmp_path: Path) -> None:
@@ -12829,13 +12591,7 @@ def test_scan_file_tokenizer_json_jax_without_template_does_not_self_merge_jinja
 
     assert result.scanner_name == "jax_checkpoint"
     assert not any(check.name == "Jinja2 Template Injection Detection" for check in result.checks)
-    assert (
-        sum(
-            check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED
-            for check in result.checks
-        )
-        == 1
-    )
+    assert _failed_check_names(result).count("JSON Pattern Security Check") == 1
 
 
 @pytest.mark.parametrize("framework_json", ['"jax"', r'"\u006a\u0061\u0078"'])
@@ -12885,13 +12641,7 @@ def test_scan_file_tokenizer_json_xgboost_jax_jinja_overlap_does_not_recurse(tmp
         "jax_checkpoint",
         "xgboost",
     }
-    assert (
-        sum(
-            check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED
-            for check in result.checks
-        )
-        == 1
-    )
+    assert _failed_check_names(result).count("JSON Pattern Security Check") == 1
     assert (
         sum(
             check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
@@ -12899,17 +12649,9 @@ def test_scan_file_tokenizer_json_xgboost_jax_jinja_overlap_does_not_recurse(tmp
         )
         >= 1
     )
-    assert (
-        sum(
-            check.name == "Jinja2 SSTI Analysis Summary" and check.status == CheckStatus.FAILED
-            for check in result.checks
-        )
-        == 1
-    )
-    assert (
-        sum(check.name == "JSON Content Analysis" and check.status == CheckStatus.FAILED for check in result.checks)
-        == 1
-    )
+    failed = _failed_check_names(result)
+    assert failed.count("Jinja2 SSTI Analysis Summary") == 1
+    assert failed.count("JSON Content Analysis") == 1
 
 
 def _write_malformed_overlapping_tokenizer(tmp_path: Path) -> Path:
@@ -12940,13 +12682,9 @@ def test_scan_file_malformed_tokenizer_xgboost_jax_jinja_overlap_preserves_jax(
     assert {"jinja2_template", "jax_checkpoint", "xgboost"} <= set(result.metadata["scanner_dependency_ids"])
     assert "xgboost_json_parse_failed" in result.metadata["scan_outcome_reasons"]
     assert "jax_json_parse_failed" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
-    assert any(
-        check.name == "JSON Checkpoint Validation" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    failed = _failed_check_names(result)
+    assert "Jinja2 Template Injection Detection" in failed
+    assert "JSON Checkpoint Validation" in failed
 
 
 def test_scan_file_malformed_tokenizer_xgboost_jax_selection_preserves_jax_without_jinja(
@@ -12964,9 +12702,7 @@ def test_scan_file_malformed_tokenizer_xgboost_jax_selection_preserves_jax_witho
     assert "jinja2_template" not in result.metadata["scanner_dependency_ids"]
     assert "xgboost_json_parse_failed" in result.metadata["scan_outcome_reasons"]
     assert "jax_json_parse_failed" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "JSON Checkpoint Validation" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert "JSON Checkpoint Validation" in _failed_check_names(result)
     assert not any(check.name == "Jinja2 Template Injection Detection" for check in result.checks)
     assert "jinja2_template" in result.metadata["skipped_scanner_ids"]
     assert any(
@@ -13079,10 +12815,7 @@ def test_scan_file_tokenizer_json_excessive_items_late_chat_template_preserves_j
     result = scan_file(str(tokenizer_path), config={"cache_scan_results": False})
 
     assert result.scanner_name == "jinja2_template"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_config_json_with_tokenizer_schema_still_runs_manifest_controls(tmp_path: Path) -> None:
@@ -13106,16 +12839,14 @@ def test_scan_file_config_json_with_tokenizer_schema_still_runs_manifest_control
     result = scan_file(str(config_path), config={"blacklist_patterns": ["blocked"], "cache_scan_results": False})
 
     assert result.scanner_name == "manifest"
-    assert any(
-        check.name == "Blacklist Pattern Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert "Blacklist Pattern Check" in _failed_check_names(result)
     assert any(
         check.name == "Remote Configuration Reference"
         and check.status == CheckStatus.FAILED
         and check.details["key_path"] == "download_url"
         for check in result.checks
     )
-    assert any(check.name == "Weak Hash Detection" and check.status == CheckStatus.FAILED for check in result.checks)
+    assert "Weak Hash Detection" in _failed_check_names(result)
 
 
 def test_scan_file_inconclusive_mxnet_generation_config_runs_selected_jinja_when_manifest_excluded(
@@ -13139,10 +12870,7 @@ def test_scan_file_inconclusive_mxnet_generation_config_runs_selected_jinja_when
     assert result.success is False
     assert "mxnet_symbol_routing_incomplete" in result.metadata["scan_outcome_reasons"]
     assert "manifest" in result.metadata["skipped_scanner_ids"]
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_inconclusive_mxnet_malformed_generation_config_runs_jinja_after_manifest_parse_failure(
@@ -13165,10 +12893,7 @@ def test_scan_file_inconclusive_mxnet_malformed_generation_config_runs_jinja_aft
     assert result.success is False
     assert "mxnet_symbol_routing_incomplete" in result.metadata["scan_outcome_reasons"]
     assert "manifest_parse_failed" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_routes_misnamed_ggml_by_header(tmp_path: Path) -> None:
@@ -13191,10 +12916,7 @@ def test_scan_file_routes_gguf_chat_templates_through_jinja_analysis(tmp_path: P
     result = scan_file(str(gguf_path), config={"cache_scan_results": False})
 
     assert result.scanner_name == "gguf"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_does_not_route_gguf_magic_near_match_to_gguf(tmp_path: Path) -> None:
@@ -13682,7 +13404,7 @@ def test_scan_file_keeps_s901_for_truncated_pt_onnx(tmp_path: Path) -> None:
 
     assert result.scanner_name == "onnx"
     assert "validated_format" not in result.metadata
-    assert any(check.name == "Tensor Size Validation" and check.status == CheckStatus.FAILED for check in result.checks)
+    assert "Tensor Size Validation" in _failed_check_names(result)
     assert format_check.severity == IssueSeverity.WARNING
     assert format_check.rule_code == "S901"
     assert _actionable_s901_issues(result)
@@ -15404,10 +15126,7 @@ def test_scan_file_routes_manifest_owned_chat_templates_through_jinja_analysis(t
     result = scan_file(str(manifest_path), config={"cache_scan_results": False})
 
     assert result.scanner_name == "manifest"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_mxnet_shaped_manifest_preserves_jinja_analysis(tmp_path: Path) -> None:
@@ -15429,10 +15148,7 @@ def test_scan_file_mxnet_shaped_manifest_preserves_jinja_analysis(tmp_path: Path
 
     assert result.scanner_name == "mxnet"
     assert any(issue.details.get("attribute") == "library" for issue in result.issues)
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_mxnet_shaped_manifest_honors_excluded_jinja_selection(tmp_path: Path) -> None:
@@ -15477,10 +15193,7 @@ def test_scan_file_mxnet_shaped_tokenizer_config_preserves_direct_jinja_analysis
 
     assert result.scanner_name == "mxnet"
     assert any(issue.details.get("attribute") == "library" for issue in result.issues)
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_mxnet_routed_tokenizer_duplicate_override_preserves_direct_jinja_analysis(tmp_path: Path) -> None:
@@ -15498,10 +15211,7 @@ def test_scan_file_mxnet_routed_tokenizer_duplicate_override_preserves_direct_ji
 
     assert result.scanner_name == "mxnet"
     assert "mxnet_symbol_invalid_structure" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_xgboost_shaped_manifest_preserves_jinja_analysis(tmp_path: Path) -> None:
@@ -15520,10 +15230,7 @@ def test_scan_file_xgboost_shaped_manifest_preserves_jinja_analysis(tmp_path: Pa
     result = scan_file(str(manifest_path), config={"cache_scan_results": False})
 
     assert result.scanner_name == "xgboost"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_xgboost_shaped_manifest_honors_excluded_jinja_selection(tmp_path: Path) -> None:
@@ -15565,10 +15272,7 @@ def test_scan_file_xgboost_shaped_chat_template_preserves_direct_jinja_analysis(
     result = scan_file(str(template_path), config={"cache_scan_results": False})
 
     assert result.scanner_name == "xgboost"
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_malformed_xgboost_chat_template_preserves_direct_jinja_analysis(tmp_path: Path) -> None:
@@ -15586,10 +15290,7 @@ def test_scan_file_malformed_xgboost_chat_template_preserves_direct_jinja_analys
 
     assert result.scanner_name == "xgboost"
     assert "xgboost_json_parse_failed" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def test_scan_file_xgboost_generation_config_runs_selected_jinja_when_manifest_excluded(tmp_path: Path) -> None:
@@ -15612,10 +15313,7 @@ def test_scan_file_xgboost_generation_config_runs_selected_jinja_when_manifest_e
 
     assert result.scanner_name == "xgboost"
     assert "manifest" in result.metadata["skipped_scanner_ids"]
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert "Jinja2 Template Injection Detection" in _failed_check_names(result)
 
 
 def _record_directory_owner_scans(monkeypatch: pytest.MonkeyPatch, scanner_class: type[BaseScanner]) -> list[Path]:
@@ -15661,13 +15359,9 @@ def _assert_tokenizer_jax_template_composition(tmp_path: Path, case_filename: st
 
     assert result.scanner_name == "jinja2_template"
     assert set(result.metadata["scanner_dependency_ids"]) >= {"jinja2_template", "jax_checkpoint"}
-    assert any(
-        check.name == "JSON Pattern Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    failed = _failed_check_names(result)
+    assert "JSON Pattern Security Check" in failed
+    assert "Jinja2 Template Injection Detection" in failed
 
 
 def _assert_late_pickle_stop_in_msgpack(
@@ -15806,7 +15500,7 @@ def test_onnx_weight_hash_resolves_only_inconclusive_flax_route(
 
     limited = scan_model_directory_or_file(str(target), cache_enabled=False, max_file_read_size=64)
     assert not limited.success
-    assert any(check.name == "File Size Limit" and check.status == CheckStatus.FAILED for check in limited.checks)
+    assert "File Size Limit" in _failed_check_names(limited)
 
 
 @pytest.mark.parametrize("key_encoding", [b"\xa6params", b"\xd9\x06params", b"\xc4\x06params"])
