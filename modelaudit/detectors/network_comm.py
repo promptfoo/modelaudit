@@ -2460,6 +2460,16 @@ def _remote_code_mapping_is_proven_safe(
         return False
 
 
+def _is_image_open_call(value: ast.expr | None) -> bool:
+    return (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Attribute)
+        and value.func.attr == "open"
+        and isinstance(value.func.value, ast.Name)
+        and value.func.value.id == "Image"
+    )
+
+
 def _is_valid_official_readme_sample_image_example(
     example: bytes,
     *,
@@ -2504,15 +2514,7 @@ def _is_valid_official_readme_sample_image_example(
             or parent.func is not node
         ):
             return False
-    for node in nodes:
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "requests"
-            and node.func.attr == "get"
-        ):
-            requests_calls.append(node)
+        requests_calls.append(parent)
     if not requests_calls:
         return False
     if any(imports[0].lineno >= call.lineno for call in requests_calls):
@@ -2584,14 +2586,7 @@ def _is_valid_official_readme_sample_image_example(
         for target, response_value in response_bindings:
             if not isinstance(target, ast.Name) or response_value is None:
                 continue
-            is_documented_image_open = (
-                isinstance(response_value, ast.Call)
-                and isinstance(response_value.func, ast.Attribute)
-                and isinstance(response_value.func.value, ast.Name)
-                and response_value.func.value.id == "Image"
-                and response_value.func.attr == "open"
-            )
-            if not is_documented_image_open and any(
+            if not _is_image_open_call(response_value) and any(
                 child in requests_calls
                 or (
                     isinstance(child, ast.Name)
@@ -2674,12 +2669,9 @@ def _is_valid_official_readme_sample_image_example(
         if target_names and (len(target_names) > 1 or source_name is not None):
             mapping_alias_target_names.update(target_names)
             mapping_alias_groups.append((binding_node, tuple(dict.fromkeys(target_names)), source_name))
-    for candidates in mapping_bindings.values():
-        candidates.sort(key=lambda item: (getattr(item[0], "lineno", 0), getattr(item[0], "col_offset", 0)))
-    for candidates in single_name_bindings.values():
-        candidates.sort(key=lambda item: (getattr(item[0], "lineno", 0), getattr(item[0], "col_offset", 0)))
-    for candidates in name_value_bindings.values():
-        candidates.sort(key=lambda item: (getattr(item[0], "lineno", 0), getattr(item[0], "col_offset", 0)))
+    for bindings_by_name in (mapping_bindings, single_name_bindings, name_value_bindings):
+        for candidates in bindings_by_name.values():
+            candidates.sort(key=lambda item: (getattr(item[0], "lineno", 0), getattr(item[0], "col_offset", 0)))
 
     named_callable_call_count = sum(
         isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id not in documented_builtin_names
@@ -2875,9 +2867,6 @@ def _is_valid_official_readme_sample_image_example(
             return reference_position
         return binding_position
 
-    def mapping_binding_position_at_call(binding: ast.AST, call: ast.Call) -> int:
-        return binding_position_at_reference(binding, call)
-
     def exhaustive_mapping_branch_bindings_precede_call(
         mapping_name: str,
         candidates: list[tuple[ast.AST, ast.expr]],
@@ -2962,26 +2951,29 @@ def _is_valid_official_readme_sample_image_example(
         reference_index = top_level_statement_indices.get(id(reference))
         return operation_index is None or reference_index is None or operation_index <= reference_index
 
-    def operation_definitely_follows_reference(operation: ast.AST, reference: ast.AST) -> bool:
+    def binding_is_proven_after_eager_reference(binding: ast.AST, reference: ast.AST) -> bool:
         if execution_may_be_deferred(reference):
             return False
-        operation_line = getattr(operation, "lineno", None)
-        reference_line = getattr(reference, "lineno", None)
-        if operation_line is not None and operation_line == reference_line:
+        binding_position = top_level_statement_indices.get(id(binding))
+        reference_position = top_level_statement_indices.get(id(reference))
+        if binding_position is None or reference_position is None:
             return False
-        operation_index = top_level_statement_indices.get(id(operation))
-        reference_index = top_level_statement_indices.get(id(reference))
-        if operation_index is None or reference_index is None:
-            return False
-        if operation_index != reference_index:
-            return operation_index > reference_index
-        operation_membership = direct_statement_membership(operation)
+        if binding_position != reference_position:
+            return binding_position > reference_position
+        binding_membership = direct_statement_membership(binding)
         reference_membership = direct_statement_membership(reference)
-        if operation_membership is None or reference_membership is None:
+        if binding_membership is None or reference_membership is None:
             return False
-        operation_statement = operation_membership[3]
-        reference_statement = reference_membership[3]
-        return binding_precedes_reference_in_supported_body(reference_statement, operation_statement)
+        return binding_precedes_reference_in_supported_body(
+            reference_membership[3],
+            binding_membership[3],
+        )
+
+    def operation_definitely_follows_reference(operation: ast.AST, reference: ast.AST) -> bool:
+        operation_line = getattr(operation, "lineno", None)
+        if operation_line is not None and operation_line == getattr(reference, "lineno", None):
+            return False
+        return binding_is_proven_after_eager_reference(operation, reference)
 
     def mapping_operation_may_affect_call(operation: ast.AST, call: ast.Call) -> bool:
         if is_supported_direct_eager_call(call) and operation_definitely_follows_reference(operation, call):
@@ -3209,6 +3201,31 @@ def _is_valid_official_readme_sample_image_example(
     }
     mapping_transfer_alias_sources: dict[int, frozenset[str]] = {}
 
+    def write_intervenes(write: ast.AST, start: ast.AST, end: ast.AST) -> bool:
+        return (
+            operation_definitely_follows_reference(write, start)
+            and operation_definitely_follows_reference(end, write)
+            and node_is_proven_executed_before(write, end)
+        )
+
+    def alias_was_rebound(
+        binding: ast.AST,
+        first_name: str,
+        second_name: str,
+        reference: ast.AST,
+        *,
+        include_reference: bool = False,
+    ) -> bool:
+        for name in (first_name, second_name):
+            for write in name_write_nodes.get(name, []):
+                if node_is_within(write, binding) or mapping_write_preserves_alias_identity(write):
+                    continue
+                if include_reference and node_is_within(write, reference):
+                    return True
+                if write_intervenes(write, binding, reference):
+                    return True
+        return False
+
     def alias_state_after_edge(
         binding_node: ast.AST,
         first_name: str,
@@ -3219,12 +3236,9 @@ def _is_valid_official_readme_sample_image_example(
     ) -> tuple[str, ast.AST, ast.AST | None] | None:
         alias_name = second_name if current_name == first_name else first_name
         target_names = mapping_alias_targets.get(id(binding_node), frozenset())
+        alias_version = binding_node if alias_name in target_names else None
         if binding_node is reference:
-            return (
-                alias_name,
-                reference,
-                binding_node if alias_name in target_names else None,
-            )
+            return alias_name, reference, alias_version
         if operation_definitely_follows_reference(binding_node, reference):
             binding_value = binding_node.value if isinstance(binding_node, (ast.Assign, ast.AnnAssign)) else None
             binding_source_names = (
@@ -3234,82 +3248,19 @@ def _is_valid_official_readme_sample_image_example(
             )
             if current_name not in binding_source_names:
                 return None
-            for write_node in name_write_nodes.get(current_name, []):
-                if node_is_within(write_node, reference) or node_is_within(write_node, binding_node):
+            for write in name_write_nodes.get(current_name, []):
+                if node_is_within(write, reference) or node_is_within(write, binding_node):
                     continue
-                if mapping_write_preserves_alias_identity(write_node):
-                    continue
-                if (
-                    operation_definitely_follows_reference(
-                        write_node,
-                        reference,
-                    )
-                    and operation_definitely_follows_reference(
-                        binding_node,
-                        write_node,
-                    )
-                    and node_is_proven_executed_before(write_node, binding_node)
+                if not mapping_write_preserves_alias_identity(write) and write_intervenes(
+                    write, reference, binding_node
                 ):
                     return None
-            return (
-                alias_name,
-                binding_node,
-                binding_node if alias_name in target_names else None,
-            )
-        reference_is_post_binding = version_binding is reference
-        for endpoint_name in (first_name, second_name):
-            for write_node in name_write_nodes.get(endpoint_name, []):
-                if node_is_within(write_node, binding_node):
-                    continue
-                if mapping_write_preserves_alias_identity(write_node):
-                    continue
-                if reference_is_post_binding and node_is_within(write_node, reference):
-                    return None
-                if (
-                    operation_definitely_follows_reference(
-                        write_node,
-                        binding_node,
-                    )
-                    and operation_definitely_follows_reference(
-                        reference,
-                        write_node,
-                    )
-                    and node_is_proven_executed_before(write_node, reference)
-                ):
-                    return None
-        return (
-            alias_name,
-            reference,
-            binding_node if alias_name in target_names else None,
-        )
-
-    def alias_edge_survives_until_reference(
-        binding_node: ast.AST,
-        first_name: str,
-        second_name: str,
-        reference: ast.AST,
-    ) -> bool:
-        if not operation_definitely_follows_reference(reference, binding_node):
-            return False
-        for endpoint_name in (first_name, second_name):
-            for write_node in name_write_nodes.get(endpoint_name, []):
-                if node_is_within(write_node, binding_node):
-                    continue
-                if mapping_write_preserves_alias_identity(write_node):
-                    continue
-                if (
-                    operation_definitely_follows_reference(
-                        write_node,
-                        binding_node,
-                    )
-                    and operation_definitely_follows_reference(
-                        reference,
-                        write_node,
-                    )
-                    and node_is_proven_executed_before(write_node, reference)
-                ):
-                    return False
-        return True
+            return alias_name, binding_node, alias_version
+        if alias_was_rebound(
+            binding_node, first_name, second_name, reference, include_reference=version_binding is reference
+        ):
+            return None
+        return alias_name, reference, alias_version
 
     def expand_mapping_alias_groups(
         alias_groups: list[tuple[ast.AST, tuple[str, ...], str | None]],
@@ -3328,11 +3279,10 @@ def _is_valid_official_readme_sample_image_example(
                     if remaining_steps <= 0:
                         return None
                     remaining_steps -= 1
-                    if current_name not in {first_name, second_name} or not alias_edge_survives_until_reference(
-                        prior_binding,
-                        first_name,
-                        second_name,
-                        binding_node,
+                    if (
+                        current_name not in {first_name, second_name}
+                        or not operation_definitely_follows_reference(binding_node, prior_binding)
+                        or alias_was_rebound(prior_binding, first_name, second_name, binding_node)
                     ):
                         continue
                     alias_name = second_name if current_name == first_name else first_name
@@ -3473,9 +3423,7 @@ def _is_valid_official_readme_sample_image_example(
                     logical_write_count = 1
             relevant_bindings[name] = [
                 (
-                    call_position - 1
-                    if exhaustive_branch_join
-                    else mapping_binding_position_at_call(binding_node, call),
+                    call_position - 1 if exhaustive_branch_join else binding_position_at_reference(binding_node, call),
                     binding_value,
                 )
                 for binding_node, binding_value in logical_candidates
@@ -3796,6 +3744,26 @@ def _is_valid_official_readme_sample_image_example(
             and name_writes_match_binding_chain(prior_writes, binding_chain)
         )
 
+    def single_prior_value(name: str, reference: ast.AST) -> ast.expr | None:
+        candidates = [
+            (binding, value)
+            for binding, value in single_name_bindings.get(name, [])
+            if operation_may_affect_reference(binding, reference)
+        ]
+        if len(candidates) != 1:
+            return None
+        writes = sum(operation_may_affect_reference(write, reference) for write in name_write_nodes.get(name, []))
+        binding, value = candidates[0]
+        position = top_level_statement_indices.get(id(reference))
+        if (
+            writes != 1
+            or position is None
+            or binding_position_at_reference(binding, reference) >= position
+            or not is_single_name_binding(binding, value, name)
+        ):
+            return None
+        return value
+
     def mapping_device_is_proven_safe(value: ast.expr, binding_node: ast.AST) -> bool:
         if is_allowed_local_device(value):
             return True
@@ -3807,25 +3775,8 @@ def _is_valid_official_readme_sample_image_example(
             ) or proven_transformers_instance_chain_precedes_reference(value.value.id, binding_node)
         if not isinstance(value, ast.Name):
             return False
-        device_bindings = [
-            (device_binding, device_value)
-            for device_binding, device_value in single_name_bindings.get(value.id, [])
-            if operation_may_affect_reference(device_binding, binding_node)
-        ]
-        relevant_write_count = sum(
-            operation_may_affect_reference(write_node, binding_node)
-            for write_node in name_write_nodes.get(value.id, [])
-        )
-        if len(device_bindings) != 1 or relevant_write_count != 1:
-            return False
-        device_binding, device_value = device_bindings[0]
-        reference_position = top_level_statement_indices.get(id(binding_node))
-        return (
-            reference_position is not None
-            and binding_position_at_reference(device_binding, binding_node) < reference_position
-            and is_single_name_binding(device_binding, device_value, value.id)
-            and is_allowed_local_device(device_value)
-        )
+        device = single_prior_value(value.id, binding_node)
+        return device is not None and is_allowed_local_device(device)
 
     def unwrap_safe_local_device_transfers(
         value: ast.expr,
@@ -3913,6 +3864,25 @@ def _is_valid_official_readme_sample_image_example(
             return None
         return (*prior_chain, id(binding_node))
 
+    def is_proven_mapping_transfer(value: ast.Name, call: ast.Call, transfers: tuple[ast.Call, ...]) -> bool:
+        call_position = top_level_statement_indices[id(call)]
+        prior_bindings = [
+            binding
+            for binding, _ in mapping_bindings.get(value.id, [])
+            if binding_position_at_reference(binding, call) < call_position
+        ]
+        if not prior_bindings or id(prior_bindings[-1]) not in proven_mapping_binding_chains:
+            return False
+        return remote_code_mapping_is_proven_safe_at_call(
+            value,
+            call,
+            proven_mapping_call_ids=frozenset(proven_mapping_call_id_set),
+            proven_mapping_binding_chains=proven_mapping_binding_chains,
+            proven_mapping_transfer_call_ids=frozenset(
+                proven_mapping_transfer_call_id_set | {id(t) for t in transfers}
+            ),
+        )
+
     def renamed_mapping_transfer_binding_chain(
         binding_node: ast.AST,
         binding_name: str,
@@ -3932,11 +3902,6 @@ def _is_valid_official_readme_sample_image_example(
         binding_position = top_level_statement_indices.get(id(binding_node))
         if call_position is None or binding_position is None:
             return None
-        source_bindings = [
-            source_binding
-            for source_binding, _source_value in mapping_bindings.get(unwrapped_value.id, [])
-            if mapping_binding_position_at_call(source_binding, transfer_reference) < call_position
-        ]
         destination_bindings = [
             destination_binding
             for destination_binding, _destination_value in mapping_bindings.get(binding_name, [])
@@ -3948,22 +3913,9 @@ def _is_valid_official_readme_sample_image_example(
             if top_level_statement_indices.get(id(write_node), len(tree.body)) <= binding_position
         ]
         if (
-            not source_bindings
-            or id(source_bindings[-1]) not in proven_mapping_binding_chains
-            or destination_bindings != [binding_node]
+            destination_bindings != [binding_node]
             or not name_writes_match_binding_chain(destination_writes, (id(binding_node),))
-        ):
-            return None
-
-        candidate_transfer_call_ids = frozenset(
-            proven_mapping_transfer_call_id_set | {id(transfer_call) for transfer_call in transfer_calls}
-        )
-        if not remote_code_mapping_is_proven_safe_at_call(
-            unwrapped_value,
-            transfer_reference,
-            proven_mapping_call_ids=frozenset(proven_mapping_call_id_set),
-            proven_mapping_binding_chains=proven_mapping_binding_chains,
-            proven_mapping_transfer_call_ids=candidate_transfer_call_ids,
+            or not is_proven_mapping_transfer(unwrapped_value, transfer_reference, transfer_calls)
         ):
             return None
 
@@ -4010,28 +3962,7 @@ def _is_valid_official_readme_sample_image_example(
             or not isinstance(right.value, str)
         ):
             return False
-        image_name = left.value.id
-        image_bindings = [
-            (image_binding, image_value)
-            for image_binding, image_value in single_name_bindings.get(image_name, [])
-            if operation_may_affect_reference(image_binding, binding_node)
-        ]
-        relevant_write_count = sum(
-            operation_may_affect_reference(write_node, binding_node)
-            for write_node in name_write_nodes.get(image_name, [])
-        )
-        if len(image_bindings) != 1 or relevant_write_count != 1:
-            return False
-        image_binding, image_value = image_bindings[0]
-        return (
-            binding_position_at_reference(image_binding, binding_node) < top_level_statement_indices[id(binding_node)]
-            and is_single_name_binding(image_binding, image_value, image_name)
-            and isinstance(image_value, ast.Call)
-            and isinstance(image_value.func, ast.Attribute)
-            and image_value.func.attr == "open"
-            and isinstance(image_value.func.value, ast.Name)
-            and image_value.func.value.id == "Image"
-        )
+        return _is_image_open_call(single_prior_value(left.value.id, binding_node))
 
     def proven_conditional_mapping_factory_calls(
         binding_node: ast.AST,
@@ -4144,15 +4075,6 @@ def _is_valid_official_readme_sample_image_example(
         proven_mapping_call_id_set.add(id(binding_value))
         proven_mapping_transfer_call_id_set.update(id(transfer_call) for transfer_call in transfer_calls)
 
-    def proven_mapping_binding_precedes_call(mapping_name: str, call: ast.Call) -> bool:
-        call_position = top_level_statement_indices[id(call)]
-        prior_bindings = [
-            binding_node
-            for binding_node, _binding_value in mapping_bindings.get(mapping_name, [])
-            if mapping_binding_position_at_call(binding_node, call) < call_position
-        ]
-        return bool(prior_bindings) and id(prior_bindings[-1]) in proven_mapping_binding_chains
-
     standalone_transfer_calls = sorted(
         (node.value for node in nodes if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)),
         key=lambda call: top_level_statement_indices.get(id(call), len(tree.body)),
@@ -4166,18 +4088,7 @@ def _is_valid_official_readme_sample_image_example(
         mapping_value, transfer_calls = unwrapped_mapping
         if not transfer_calls or not isinstance(mapping_value, ast.Name):
             continue
-        if not proven_mapping_binding_precedes_call(mapping_value.id, transfer_call):
-            continue
-        candidate_transfer_call_ids = frozenset(
-            proven_mapping_transfer_call_id_set | {id(candidate) for candidate in transfer_calls}
-        )
-        if not remote_code_mapping_is_proven_safe_at_call(
-            mapping_value,
-            transfer_call,
-            proven_mapping_call_ids=frozenset(proven_mapping_call_id_set),
-            proven_mapping_binding_chains=proven_mapping_binding_chains,
-            proven_mapping_transfer_call_ids=candidate_transfer_call_ids,
-        ):
+        if not is_proven_mapping_transfer(mapping_value, transfer_call, transfer_calls):
             continue
         proven_mapping_transfer_call_id_set.update(id(candidate) for candidate in transfer_calls)
 
@@ -4198,19 +4109,7 @@ def _is_valid_official_readme_sample_image_example(
             mapping_value, transfer_calls = unwrapped_mapping
             mapping_is_proven_safe = trusted_mapping_factory_call_is_proven_safe(generate_call, mapping_value)
             if not mapping_is_proven_safe and transfer_calls and isinstance(mapping_value, ast.Name):
-                candidate_transfer_call_ids = frozenset(
-                    proven_mapping_transfer_call_id_set | {id(candidate) for candidate in transfer_calls}
-                )
-                mapping_is_proven_safe = proven_mapping_binding_precedes_call(
-                    mapping_value.id,
-                    generate_call,
-                ) and remote_code_mapping_is_proven_safe_at_call(
-                    mapping_value,
-                    generate_call,
-                    proven_mapping_call_ids=frozenset(proven_mapping_call_id_set),
-                    proven_mapping_binding_chains=proven_mapping_binding_chains,
-                    proven_mapping_transfer_call_ids=candidate_transfer_call_ids,
-                )
+                mapping_is_proven_safe = is_proven_mapping_transfer(mapping_value, generate_call, transfer_calls)
             if not mapping_is_proven_safe:
                 continue
             proven_mapping_call_id_set.add(id(keyword.value))
@@ -4241,24 +4140,6 @@ def _is_valid_official_readme_sample_image_example(
             )
         )
         named_callable_write_events[candidate_name] = tuple(write_events)
-
-    def binding_is_proven_after_eager_reference(binding: ast.AST, reference: ast.AST) -> bool:
-        if execution_may_be_deferred(reference):
-            return False
-        binding_position = top_level_statement_indices.get(id(binding))
-        reference_position = top_level_statement_indices.get(id(reference))
-        if binding_position is None or reference_position is None:
-            return False
-        if binding_position != reference_position:
-            return binding_position > reference_position
-        binding_membership = direct_statement_membership(binding)
-        reference_membership = direct_statement_membership(reference)
-        if binding_membership is None or reference_membership is None:
-            return False
-        return binding_precedes_reference_in_supported_body(
-            reference_membership[3],
-            binding_membership[3],
-        )
 
     def named_sensitive_callable_resolution(
         name: str,
@@ -4425,7 +4306,7 @@ def _is_valid_official_readme_sample_image_example(
         ]
         return bool(prior_bindings) and isinstance(prior_bindings[-1], ast.Dict)
 
-    def named_sensitive_call_has_safe_options(call: ast.Call, callable_kinds: frozenset[str]) -> bool:
+    def call_has_safe_options(call: ast.Call, callable_kinds: frozenset[str]) -> bool:
         safety_keywords = (
             _FROM_PRETRAINED_SAFETY_KEYWORDS if "from_pretrained" in callable_kinds else _REMOTE_CODE_KEYWORDS
         )
@@ -4440,8 +4321,10 @@ def _is_valid_official_readme_sample_image_example(
             or not _generate_positional_remote_code_is_disabled(call.args)
         ):
             return False
+        # Sensitive calls require proof for every ** argument. Other methods check literal dicts.
         return all(
             keyword.arg is not None
+            or (not callable_kinds and not isinstance(keyword.value, ast.Dict))
             or remote_code_mapping_is_proven_safe_at_call(
                 keyword.value,
                 call,
@@ -4520,41 +4403,13 @@ def _is_valid_official_readme_sample_image_example(
                 return False
             if node.func.id not in callable_assignments | documented_builtin_names and not callable_kinds:
                 return False
-            if callable_kinds and not named_sensitive_call_has_safe_options(node, callable_kinds):
+            if callable_kinds and not call_has_safe_options(node, callable_kinds):
                 return False
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             if node not in requests_calls and node.func.attr not in documented_attribute_calls:
                 return False
-            safety_keywords = (
-                _FROM_PRETRAINED_SAFETY_KEYWORDS if node.func.attr == "from_pretrained" else _REMOTE_CODE_KEYWORDS
-            )
-            if any(
-                keyword.arg in safety_keywords
-                and not remote_code_option_is_proven_disabled_at_call(keyword.arg, keyword.value, node)
-                for keyword in node.keywords
-            ):
+            if not call_has_safe_options(node, sensitive_callable_attributes.intersection((node.func.attr,))):
                 return False
-            if node.func.attr == "generate":
-                if any(isinstance(argument, ast.Starred) for argument in node.args):
-                    return False
-                if not _generate_positional_remote_code_is_disabled(node.args):
-                    return False
-            for keyword in node.keywords:
-                if keyword.arg is not None:
-                    continue
-                requires_proof = node.func.attr in {"from_pretrained", "generate"} or isinstance(
-                    keyword.value,
-                    ast.Dict,
-                )
-                if requires_proof and not remote_code_mapping_is_proven_safe_at_call(
-                    keyword.value,
-                    node,
-                    proven_mapping_call_ids=proven_mapping_call_ids,
-                    proven_mapping_binding_chains=proven_mapping_binding_chains,
-                    proven_mapping_transfer_call_ids=proven_mapping_transfer_call_ids,
-                    safety_keywords=safety_keywords,
-                ):
-                    return False
             attribute_root = node.func.value
             while isinstance(attribute_root, (ast.Attribute, ast.Subscript, ast.Call)):
                 if isinstance(attribute_root, ast.Call) and attribute_root in requests_calls:
@@ -4564,16 +4419,11 @@ def _is_valid_official_readme_sample_image_example(
                 requests_response_names | documented_builtin_names
             ):
                 return False
-            if (
-                node.func.attr == "open"
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "Image"
-                and not (
-                    len(node.args) == 1
-                    and isinstance(node.args[0], ast.Attribute)
-                    and node.args[0].attr == "raw"
-                    and node.args[0].value in requests_calls
-                )
+            if _is_image_open_call(node) and not (
+                len(node.args) == 1
+                and isinstance(node.args[0], ast.Attribute)
+                and node.args[0].attr == "raw"
+                and node.args[0].value in requests_calls
             ):
                 return False
         if isinstance(node, ast.Call) and not isinstance(node.func, (ast.Attribute, ast.Name)):
