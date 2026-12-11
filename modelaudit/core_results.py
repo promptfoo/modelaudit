@@ -395,6 +395,49 @@ def add_error_asset_to_results(results: ModelAuditResultModel, file_path: str) -
     results.assets.append(asset)
 
 
+def append_scan_records(
+    results: ModelAuditResultModel,
+    file_result: ScanResult,
+    file_path: str,
+    *,
+    fill_directory_defaults: bool = False,
+) -> None:
+    """Append findings, supplying the representative file and missing timestamps for directory entries."""
+
+    def apply_defaults(record: dict[str, Any]) -> None:
+        if not record.get("location"):
+            record["location"] = file_path
+        if "timestamp" not in record:
+            record["timestamp"] = time.time()
+
+    for issue in file_result.issues:
+        issue_dict = issue.to_dict() if hasattr(issue, "to_dict") else issue
+        if isinstance(issue_dict, dict):
+            issue_details = issue_dict.get("details")
+            issue_details = issue_details if isinstance(issue_details, dict) else {}
+            record_issue_found(
+                issue_type=str(issue_dict.get("type") or "unknown_issue"),
+                severity=to_telemetry_severity(issue_dict.get("severity", "unknown")),
+                scanner=file_result.scanner_name,
+                file_path=file_path,
+                rule_code=issue_dict.get("rule_code") if isinstance(issue_dict.get("rule_code"), str) else None,
+                cve_id=issue_details.get("cve_id") if isinstance(issue_details.get("cve_id"), str) else None,
+                issue_message=issue_dict.get("message") if isinstance(issue_dict.get("message"), str) else None,
+            )
+            if fill_directory_defaults:
+                apply_defaults(issue_dict)
+            results.issues.append(Issue(**issue_dict))
+
+    if fill_directory_defaults and not hasattr(file_result, "checks"):
+        return
+    for check in file_result.checks:
+        check_dict = check.to_dict() if hasattr(check, "to_dict") else check
+        if isinstance(check_dict, dict):
+            if fill_directory_defaults:
+                apply_defaults(check_dict)
+            results.checks.append(Check(**check_dict))
+
+
 def add_scan_result_to_model(
     results: ModelAuditResultModel, scan_metadata: dict[str, Any], file_result: ScanResult, file_path: str
 ) -> None:
@@ -413,26 +456,7 @@ def add_scan_result_to_model(
     if scan_result_has_operational_error(file_result):
         scan_metadata["has_operational_errors"] = True
 
-    for issue in file_result.issues:
-        issue_dict = issue.to_dict() if hasattr(issue, "to_dict") else issue
-        if isinstance(issue_dict, dict):
-            issue_details = issue_dict.get("details")
-            issue_details = issue_details if isinstance(issue_details, dict) else {}
-            record_issue_found(
-                issue_type=str(issue_dict.get("type") or "unknown_issue"),
-                severity=to_telemetry_severity(issue_dict.get("severity", "unknown")),
-                scanner=file_result.scanner_name,
-                file_path=file_path,
-                rule_code=issue_dict.get("rule_code") if isinstance(issue_dict.get("rule_code"), str) else None,
-                cve_id=issue_details.get("cve_id") if isinstance(issue_details.get("cve_id"), str) else None,
-                issue_message=issue_dict.get("message") if isinstance(issue_dict.get("message"), str) else None,
-            )
-            results.issues.append(Issue(**issue_dict))
-
-    for check in file_result.checks:
-        check_dict = check.to_dict() if hasattr(check, "to_dict") else check
-        if isinstance(check_dict, dict):
-            results.checks.append(Check(**check_dict))
+    append_scan_records(results, file_result, file_path)
 
     if hasattr(file_result, "metadata") and file_result.metadata:
         metadata_dict = file_result.metadata.copy()
