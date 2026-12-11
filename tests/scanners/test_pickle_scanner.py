@@ -9,6 +9,8 @@ import pickle
 import pickletools
 import py_compile
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from importlib.metadata import PathDistribution
 from importlib.util import cache_from_source
@@ -288,6 +290,15 @@ def _make_legacy_pytorch_container(
     return _make_legacy_pytorch_container_with_object_stream(
         storage_payload, object_stream, storage_keys=storage_keys, declared_storage_size=declared_storage_size
     )
+
+
+@contextmanager
+def _isolated_runtime_import_path() -> Iterator[None]:
+    # Synthetic containers need no installed frameworks or mutable checkout import paths.
+    runtime_paths = [entry for entry in sys.path if Path(entry).is_relative_to(sys.base_prefix)]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "path", runtime_paths)
+        yield
 
 
 def _persistent_id_issues(result: ScanResult, *, opcode: str | None = None) -> list[Any]:
@@ -2737,12 +2748,13 @@ def test_legacy_pytorch_container_does_not_report_known_stream_truncated(tmp_pat
     path = tmp_path / "legacy-known-size.bin"
     path.write_bytes(payload)
 
-    result = PickleScanner(
-        config={
-            "max_known_stream_read_bytes": 256,
-            "pickle_root_raw_scan_limit_bytes": len(payload),
-        }
-    ).scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner(
+            config={
+                "max_known_stream_read_bytes": 256,
+                "pickle_root_raw_scan_limit_bytes": len(payload),
+            }
+        ).scan(str(path))
 
     assert result.success is True
     assert "known_stream_truncated" not in result.metadata.get("scan_outcome_reasons", [])
@@ -3411,9 +3423,11 @@ def test_large_legacy_pytorch_container_defers_file_size_limit(tmp_path: Path) -
     path = tmp_path / "legacy-large.bin"
     path.write_bytes(payload)
 
-    result = PickleScanner(config={"max_file_read_size": 256}).scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner(config={"max_file_read_size": 256}).scan(str(path))
 
     assert result.success is False
+    assert "legacy_pytorch_container" in result.metadata, result.to_dict(include_private_metadata=True)
     assert result.metadata["legacy_pytorch_container"] is True
     assert result.metadata["legacy_pytorch_storage_start"] == pickle_end
     assert result.metadata["legacy_pytorch_storage_payload_skipped"] is True
@@ -3924,7 +3938,8 @@ def test_large_legacy_pytorch_malicious_control_still_fails(tmp_path: Path) -> N
     path = tmp_path / "legacy-large-malicious.pt"
     path.write_bytes(payload)
 
-    result = PickleScanner(config={"max_file_read_size": 256}).scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner(config={"max_file_read_size": 256}).scan(str(path))
 
     assert result.success is False
     assert result.metadata["legacy_pytorch_bounded_analysis"] is True
@@ -3951,12 +3966,13 @@ def test_regular_scan_defers_oversized_raw_legacy_pytorch_content_hash(
 
     monkeypatch.setattr(core, "_calculate_file_hash", fail_hash)
 
-    result = scan_model_directory_or_file(
-        str(path),
-        max_file_size=10_000,
-        max_file_read_size=256,
-        cache_enabled=False,
-    )
+    with _isolated_runtime_import_path():
+        result = scan_model_directory_or_file(
+            str(path),
+            max_file_size=10_000,
+            max_file_read_size=256,
+            cache_enabled=False,
+        )
 
     metadata = result.file_metadata[str(path)].model_dump(mode="python")
 
@@ -4112,11 +4128,12 @@ def test_large_seekable_legacy_pytorch_stream_defers_file_size_limit() -> None:
     payload, pickle_end = _make_legacy_pytorch_container(b"A" * 512)
     stream = io.BytesIO(payload)
 
-    result = PickleScanner(config={"max_file_read_size": 256}).scan_stream(
-        stream,
-        len(payload),
-        source="legacy-large-stream.pt",
-    )
+    with _isolated_runtime_import_path():
+        result = PickleScanner(config={"max_file_read_size": 256}).scan_stream(
+            stream,
+            len(payload),
+            source="legacy-large-stream.pt",
+        )
 
     assert result.success is False
     assert result.metadata["legacy_pytorch_container"] is True
@@ -4173,16 +4190,17 @@ def test_large_non_seekable_legacy_pytorch_stream_uses_stream_budget_not_file_ca
 
     assert pickle_end > max_file_read_size
 
-    result = PickleScanner(
-        config={
-            "max_file_read_size": max_file_read_size,
-            "max_known_stream_read_bytes": len(payload),
-        }
-    ).scan_stream(
-        NonSeekableBytesIO(payload),
-        len(payload),
-        source="legacy-large-nonseekable.pt",
-    )
+    with _isolated_runtime_import_path():
+        result = PickleScanner(
+            config={
+                "max_file_read_size": max_file_read_size,
+                "max_known_stream_read_bytes": len(payload),
+            }
+        ).scan_stream(
+            NonSeekableBytesIO(payload),
+            len(payload),
+            source="legacy-large-nonseekable.pt",
+        )
 
     assert result.success is False
     assert result.metadata["legacy_pytorch_container"] is True
@@ -4213,16 +4231,17 @@ def test_large_non_seekable_legacy_pytorch_stream_detects_large_malicious_contro
     max_file_read_size = 256
     assert pickle_end > max_file_read_size
 
-    result = PickleScanner(
-        config={
-            "max_file_read_size": max_file_read_size,
-            "max_known_stream_read_bytes": len(payload),
-        }
-    ).scan_stream(
-        NonSeekableBytesIO(payload),
-        len(payload),
-        source="legacy-large-malicious-control.pt",
-    )
+    with _isolated_runtime_import_path():
+        result = PickleScanner(
+            config={
+                "max_file_read_size": max_file_read_size,
+                "max_known_stream_read_bytes": len(payload),
+            }
+        ).scan_stream(
+            NonSeekableBytesIO(payload),
+            len(payload),
+            source="legacy-large-malicious-control.pt",
+        )
 
     assert result.success is False
     assert result.metadata["legacy_pytorch_bounded_analysis"] is True
@@ -4368,16 +4387,17 @@ def test_large_non_seekable_legacy_pytorch_short_read_is_inconclusive() -> None:
     payload, pickle_end = _make_legacy_pytorch_container(b"A" * 512)
     truncated_payload = payload[: pickle_end + 8]
 
-    result = PickleScanner(
-        config={
-            "max_file_read_size": pickle_end,
-            "max_known_stream_read_bytes": len(payload),
-        }
-    ).scan_stream(
-        NonSeekableBytesIO(truncated_payload),
-        len(payload),
-        source="legacy-large-short-read.pt",
-    )
+    with _isolated_runtime_import_path():
+        result = PickleScanner(
+            config={
+                "max_file_read_size": pickle_end,
+                "max_known_stream_read_bytes": len(payload),
+            }
+        ).scan_stream(
+            NonSeekableBytesIO(truncated_payload),
+            len(payload),
+            source="legacy-large-short-read.pt",
+        )
 
     assert result.success is False
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
@@ -4434,7 +4454,8 @@ def test_sparse_multigib_legacy_pytorch_file_uses_prefix_hash(tmp_path: Path) ->
     with path.open("r+b") as handle:
         handle.truncate(file_size)
 
-    result = PickleScanner(config={"pickle_root_raw_scan_limit_bytes": 4096}).scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner(config={"pickle_root_raw_scan_limit_bytes": 4096}).scan(str(path))
 
     assert result.success is False
     assert result.metadata["legacy_pytorch_container"] is True
@@ -4469,12 +4490,13 @@ def test_sparse_legacy_pytorch_multi_storage_header_beyond_control_probe(tmp_pat
         handle.write(first_header)
         handle.truncate(file_size)
 
-    result = PickleScanner(
-        config={
-            "max_file_read_size": 256,
-            "pickle_root_raw_scan_limit_bytes": 4096,
-        }
-    ).scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner(
+            config={
+                "max_file_read_size": 256,
+                "pickle_root_raw_scan_limit_bytes": 4096,
+            }
+        ).scan(str(path))
 
     assert result.success is False
     assert result.metadata["legacy_pytorch_container"] is True
@@ -4493,7 +4515,8 @@ def test_legacy_pytorch_container_accepts_historical_big_endian_storage_header(t
     path = tmp_path / "legacy-big-endian-header.pt"
     path.write_bytes(big_endian_payload)
 
-    result = PickleScanner().scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner().scan(str(path))
 
     assert result.success is True
     assert result.metadata["legacy_pytorch_container"] is True
@@ -4505,7 +4528,8 @@ def test_legacy_pytorch_container_trusts_canonical_storage_binpersid(tmp_path: P
     path = tmp_path / "legacy-storage.pt"
     path.write_bytes(payload)
 
-    result = PickleScanner().scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner().scan(str(path))
 
     trusted_checks = _trusted_legacy_storage_pid_checks(result)
     assert result.success is True
@@ -4569,7 +4593,8 @@ def test_legacy_pytorch_storage_layout_uses_control_coverage(
         return original_adapter(report, **kwargs)
 
     monkeypatch.setattr(pickle_scanner, "pickle_report_to_scan_result", with_report_status)
-    result = PickleScanner().scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner().scan(str(path))
 
     assert result.success is not inconclusive
     assert result.metadata["pickle_report_status"] == ("inconclusive" if inconclusive else "complete")
@@ -4597,7 +4622,8 @@ def test_legacy_pytorch_bin_extension_uses_framing_not_suffix_for_storage_trust(
     path = tmp_path / "pytorch_model.bin"
     path.write_bytes(payload)
 
-    result = PickleScanner().scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner().scan(str(path))
 
     assert result.success is True
     assert result.metadata["legacy_pytorch_container"] is True
@@ -4762,12 +4788,13 @@ def test_legacy_pytorch_seekable_stream_uses_control_stream_boundary() -> None:
     payload, pickle_end = _make_legacy_pytorch_container(b"A" * 512)
     stream = io.BytesIO(payload)
 
-    result = PickleScanner(
-        config={
-            "max_known_stream_read_bytes": 256,
-            "pickle_root_raw_scan_limit_bytes": len(payload),
-        }
-    ).scan_stream(stream, len(payload), source="legacy-stream.bin")
+    with _isolated_runtime_import_path():
+        result = PickleScanner(
+            config={
+                "max_known_stream_read_bytes": 256,
+                "pickle_root_raw_scan_limit_bytes": len(payload),
+            }
+        ).scan_stream(stream, len(payload), source="legacy-stream.bin")
 
     assert result.success is True
     assert "known_stream_truncated" not in result.metadata.get("scan_outcome_reasons", [])
@@ -4800,7 +4827,8 @@ def test_legacy_pytorch_storage_is_not_treated_as_binary_tail(
     path.write_bytes(payload)
     monkeypatch.setattr(pickle_scanner, "_BINARY_TAIL_SCAN_BYTES", 100)
 
-    result = PickleScanner().scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner().scan(str(path))
 
     assert result.success is True
     assert not any(check.name == "Pickle Binary Tail Coverage" for check in result.checks)
@@ -4831,11 +4859,12 @@ def test_storageless_legacy_pytorch_container_scans_appended_binary_tail(tmp_pat
 def test_non_seekable_legacy_pytorch_stream_omits_only_raw_storage() -> None:
     payload, pickle_end = _make_legacy_pytorch_container(b"\x7fELF" + (b"A" * 512))
 
-    result = PickleScanner(config={"max_known_stream_read_bytes": 256}).scan_stream(
-        NonSeekableBytesIO(payload),
-        len(payload),
-        source="legacy-storage.pt",
-    )
+    with _isolated_runtime_import_path():
+        result = PickleScanner(config={"max_known_stream_read_bytes": 256}).scan_stream(
+            NonSeekableBytesIO(payload),
+            len(payload),
+            source="legacy-storage.pt",
+        )
 
     assert result.success is False
     assert result.metadata["legacy_pytorch_storage_start"] == pickle_end
@@ -4858,11 +4887,12 @@ def test_non_seekable_legacy_pytorch_stream_keeps_unread_suffix_inconclusive() -
     appended_pickle = pickle.dumps(SystemCommandPayload("id", lambda: os.system), protocol=4)
     combined_payload = payload + appended_pickle
 
-    result = PickleScanner(config={"max_known_stream_read_bytes": 256}).scan_stream(
-        NonSeekableBytesIO(combined_payload),
-        len(combined_payload),
-        source="legacy-unread-suffix.pt",
-    )
+    with _isolated_runtime_import_path():
+        result = PickleScanner(config={"max_known_stream_read_bytes": 256}).scan_stream(
+            NonSeekableBytesIO(combined_payload),
+            len(combined_payload),
+            source="legacy-unread-suffix.pt",
+        )
 
     assert result.success is False
     assert result.metadata["legacy_pytorch_storage_end"] == storage_end
@@ -4878,11 +4908,12 @@ def test_non_seekable_legacy_pytorch_stream_scans_malicious_control_pickle() -> 
         malicious_object=True,
     )
 
-    result = PickleScanner(config={"max_known_stream_read_bytes": 256}).scan_stream(
-        NonSeekableBytesIO(payload),
-        len(payload),
-        source="legacy-malicious-storage.pt",
-    )
+    with _isolated_runtime_import_path():
+        result = PickleScanner(config={"max_known_stream_read_bytes": 256}).scan_stream(
+            NonSeekableBytesIO(payload),
+            len(payload),
+            source="legacy-malicious-storage.pt",
+        )
 
     assert result.success is False
     assert result.metadata["legacy_pytorch_storage_scan_bounded"] is True
@@ -4898,11 +4929,13 @@ def test_seekable_legacy_pytorch_stream_preserves_wrapped_positions() -> None:
         b"A" * 64,
         malicious_object=True,
     )
-    bare_result = PickleScanner().scan_stream(io.BytesIO(payload), len(payload), source="bare.pt")
+    with _isolated_runtime_import_path():
+        bare_result = PickleScanner().scan_stream(io.BytesIO(payload), len(payload), source="bare.pt")
     wrapped_stream = io.BytesIO(prefix + payload)
     wrapped_stream.seek(len(prefix))
 
-    wrapped_result = PickleScanner().scan_stream(wrapped_stream, len(payload), source="wrapped.pt")
+    with _isolated_runtime_import_path():
+        wrapped_result = PickleScanner().scan_stream(wrapped_stream, len(payload), source="wrapped.pt")
 
     assert wrapped_result.metadata["first_pickle_end_pos"] == (
         bare_result.metadata["first_pickle_end_pos"] + len(prefix)
@@ -4970,11 +5003,12 @@ def test_seekable_legacy_pytorch_stream_scans_suffix_beyond_storage_window() -> 
     wrapped_stream = io.BytesIO(prefix + payload + appended_pickle)
     wrapped_stream.seek(len(prefix))
 
-    result = PickleScanner(config={"pickle_root_raw_scan_limit_bytes": pickle_end}).scan_stream(
-        wrapped_stream,
-        len(payload) + len(appended_pickle),
-        source="wrapped-suffix.pt",
-    )
+    with _isolated_runtime_import_path():
+        result = PickleScanner(config={"pickle_root_raw_scan_limit_bytes": pickle_end}).scan_stream(
+            wrapped_stream,
+            len(payload) + len(appended_pickle),
+            source="wrapped-suffix.pt",
+        )
 
     reference = next(
         reference
@@ -4995,7 +5029,8 @@ def test_legacy_pytorch_storage_bytes_are_not_counted_as_pickle_cve_streams(tmp_
     path = tmp_path / "legacy-opcode-shaped-storage.bin"
     path.write_bytes(payload)
 
-    result = PickleScanner(config={"pickle_root_raw_scan_limit_bytes": len(payload)}).scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner(config={"pickle_root_raw_scan_limit_bytes": len(payload)}).scan(str(path))
 
     assert result.success is True
     assert result.metadata["pickle_cve_streams_analyzed"] == 5
@@ -5007,7 +5042,8 @@ def test_legacy_pytorch_storage_bytes_do_not_report_extension_opcodes(tmp_path: 
     path = tmp_path / "legacy-extension-shaped-storage.bin"
     path.write_bytes(payload)
 
-    result = PickleScanner(config={"pickle_root_raw_scan_limit_bytes": len(payload)}).scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner(config={"pickle_root_raw_scan_limit_bytes": len(payload)}).scan(str(path))
 
     assert result.success is True
     assert not any(issue.details.get("opcode") in {"EXT1", "EXT2"} for issue in result.issues)
@@ -5019,7 +5055,8 @@ def test_legacy_pytorch_storage_bytes_do_not_trigger_pickle_cve_patterns(tmp_pat
     path = tmp_path / "legacy-cve-shaped-storage.pt"
     path.write_bytes(payload)
 
-    result = PickleScanner(config={"pickle_root_raw_scan_limit_bytes": len(payload)}).scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner(config={"pickle_root_raw_scan_limit_bytes": len(payload)}).scan(str(path))
 
     assert result.success is True
     assert result.metadata["legacy_pytorch_storage_end"] == len(payload)
@@ -5043,7 +5080,8 @@ def test_legacy_pytorch_container_scans_pickle_after_large_storage(tmp_path: Pat
     path = tmp_path / "legacy-storage-appended-pickle.pt"
     path.write_bytes(payload + appended_pickle)
 
-    result = PickleScanner(config={"pickle_root_raw_scan_limit_bytes": pickle_end + 16}).scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner(config={"pickle_root_raw_scan_limit_bytes": pickle_end + 16}).scan(str(path))
 
     reference = next(
         reference
@@ -5109,7 +5147,8 @@ def test_legacy_pytorch_complete_suffix_pickles_are_not_retreated_as_binary_tail
     path = tmp_path / "legacy-benign-large-suffix.pt"
     path.write_bytes(payload + appended_pickle)
 
-    result = PickleScanner().scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner().scan(str(path))
 
     assert result.success is True
     assert result.metadata["legacy_pytorch_storage_end"] == storage_end
@@ -5126,7 +5165,8 @@ def test_legacy_pytorch_container_scans_malicious_object_stream(tmp_path: Path) 
     path = tmp_path / "legacy-malicious-object.bin"
     path.write_bytes(payload)
 
-    result = PickleScanner().scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner().scan(str(path))
 
     assert result.success is True
     assert result.metadata["legacy_pytorch_container"] is True
@@ -5156,7 +5196,8 @@ def test_legacy_pytorch_invalid_storage_header_fails_closed(tmp_path: Path) -> N
     path = tmp_path / "legacy-invalid-storage-header.pt"
     path.write_bytes(malformed_payload)
 
-    result = PickleScanner().scan(str(path))
+    with _isolated_runtime_import_path():
+        result = PickleScanner().scan(str(path))
     result.metadata["file_path"] = str(path)
     aggregate_result = create_initial_audit_result()
     merge_scan_result(aggregate_result, result)
