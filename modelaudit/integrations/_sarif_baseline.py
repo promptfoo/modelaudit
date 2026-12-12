@@ -3,14 +3,12 @@
 import hashlib
 import json
 import math
-import os
 import re
-import stat
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from modelaudit.utils._path_hardening import _file_stat_matches
-from modelaudit.utils.helpers.json_limits import validate_json_structural_limits
+from modelaudit.utils._path_hardening import read_metadata_bytes
+from modelaudit.utils.helpers.json_limits import unique_keys, validate_json_structural_limits
 
 _MAX_BYTES = 16 * 1024 * 1024
 
@@ -25,19 +23,9 @@ def _digest(value: object) -> bytes:
 
 def result_key(result: dict[str, Any]) -> ResultKey:
     content = {k: v for k, v in result.items() if k not in {"baselineState", "ruleIndex"}}
-    return _digest(content), (
-        result["ruleId"],
-        _digest(result["locations"]),
-        result["level"],
-        result["partialFingerprints"]["primaryLocationLineHash"],
-    )
-
-
-def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError("Duplicate JSON key in SARIF baseline")
-    return obj
+    fingerprint = result["partialFingerprints"]["primaryLocationLineHash"]
+    identity = (result["ruleId"], _digest(result["locations"]), result["level"], fingerprint)
+    return _digest(content), identity
 
 
 def _integer(text: str) -> int:
@@ -78,25 +66,11 @@ def load_sarif_baseline(path: Path) -> SarifBaseline:
     """Read one bounded report without resolving any of its artifact references."""
     if PureWindowsPath(path).drive.startswith("\\\\"):
         raise ValueError("Expected a local SARIF baseline path")
-    expected = path.lstat()
-    if not stat.S_ISREG(expected.st_mode) or expected.st_size > _MAX_BYTES:
-        raise ValueError("SARIF baseline must be a regular file of at most 16 MiB")
-
-    def opener(name: str, flags: int) -> int:
-        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
-
-    with open(path, "rb", opener=opener) as stream:
-        before = os.fstat(stream.fileno())
-        if not _file_stat_matches(before, expected, cross_view=True):
-            raise ValueError("SARIF baseline changed before read")
-        raw = stream.read(before.st_size + 1)
-        if len(raw) != before.st_size or not _file_stat_matches(before, os.fstat(stream.fileno())):
-            raise ValueError("SARIF baseline changed during read")
-
+    raw = read_metadata_bytes(path, _MAX_BYTES, follow_symlinks=False, label="SARIF baseline")
     validate_json_structural_limits(raw, 1_000_000, "SARIF baseline", field_weight=2)
     report = json.loads(
         raw.decode(),
-        object_pairs_hook=_unique_keys,
+        object_pairs_hook=lambda pairs: unique_keys(pairs, "Duplicate JSON key in SARIF baseline"),
         parse_int=_integer,
         parse_float=_finite_number,
         parse_constant=_finite_number,

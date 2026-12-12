@@ -36,7 +36,7 @@ from modelaudit.integrations.source_serialization import (
     serialize_source_values,
 )
 from modelaudit.models import ModelAuditResultModel
-from modelaudit.scanner_results import CheckStatus, IssueSeverity
+from modelaudit.scanner_results import CheckStatus, Issue, IssueSeverity
 from modelaudit.utils.tokenizer_audit import TOKENIZER_AUDIT_CHECK
 
 _JSON_VALUE_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
@@ -360,7 +360,7 @@ def _create_results(
     return results
 
 
-def _fingerprint(issue: Any, identity: Any, severity: IssueSeverity) -> str:
+def _fingerprint(issue: Issue, identity: Issue, severity: IssueSeverity) -> str:
     location = _identity_location(identity.location or "")
     evidence = _identity_text(str(identity.details.get("evidence_fingerprint", ""))) if issue.details else ""
     if evidence:
@@ -373,21 +373,20 @@ def _fingerprint(issue: Any, identity: Any, severity: IssueSeverity) -> str:
     return hashlib.sha256(material.encode()).hexdigest()[:16]
 
 
-def _annotate_baseline(results: list[dict[str, Any]], issues: list, baseline: SarifBaseline) -> None:
+def _annotate_baseline(results: list[dict[str, Any]], issues: list[Issue], baseline: SarifBaseline) -> None:
     """Reserve identical occurrences before pairing remaining results as updates."""
     exact = Counter(baseline)
-    remaining = Counter(identity for _, identity in baseline)
     pending = []
     for result, issue in zip(results, issues, strict=True):
         key = result_key(_JSON_VALUE_ADAPTER.dump_python(result, mode="json"))
         if exact[key]:
             result["baselineState"] = "unchanged"
             exact[key] -= 1
-            remaining[key[1]] -= 1
         else:
             pending.append((result, issue, key[1]))
 
-    prior_levels = {key[:3] for key in remaining if remaining[key]}
+    remaining = Counter(identity for _, identity in exact.elements())
+    prior_levels = {key[:3] for key in remaining}
     for result, issue, identity in pending:
         rule, locations, level, _ = identity
         if not remaining[identity]:

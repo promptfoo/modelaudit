@@ -2179,21 +2179,14 @@ def test_baseline_pairs_exact_occurrences_before_updates(tmp_path: Path) -> None
         issue,
         issue,
     ]
-    baseline = load_sarif_baseline(prior)
-    run = json.loads(format_sarif_output(audit, ["model.pkl"], baseline=baseline))["runs"][0]
+    compared = format_sarif_output(audit, ["model.pkl"], baseline=load_sarif_baseline(prior))
+    run = json.loads(compared)["runs"][0]
     assert run["invocations"][0]["executionSuccessful"] is False
-    assert [r["baselineState"] for r in run["results"]] == [
-        "new",
-        "new",
-        "new",
-        "updated",
-        "new",
-        "unchanged",
-        "unchanged",
-    ]
+    states = [r["baselineState"] for r in run["results"]]
+    assert states == ["new", "new", "new", "updated", "new", "unchanged", "unchanged"]
 
     # Reuse a compared report. Its old state and rule order are not identity.
-    prior.write_text(format_sarif_output(audit, ["model.pkl"], baseline=baseline), encoding="utf-8")
+    prior.write_text(compared, encoding="utf-8")
     audit.issues = [issue, issue, issue, Issue(message="Other")]
     run = json.loads(format_sarif_output(audit, ["model.pkl"], baseline=load_sarif_baseline(prior)))["runs"][0]
     assert [r["baselineState"] for r in run["results"]] == ["unchanged", "unchanged", "updated", "new"]
@@ -2211,13 +2204,13 @@ def test_baseline_cli_retains_security_exit_and_findings(tmp_path: Path) -> None
     results = json.loads(original.stdout)["runs"][0]["results"]
     assert results and all(r["baselineState"] == "new" for r in results)
 
-    compared = runner.invoke(cli, ["scan", *args, "--sarif-baseline", str(prior)], catch_exceptions=False)
+    args.extend(["--sarif-baseline", str(prior)])
+    compared = runner.invoke(cli, ["scan", *args], catch_exceptions=False)
     assert compared.exit_code == 1, compared.output
     assert json.loads(compared.stdout)["runs"][0]["results"] == [{**r, "baselineState": "unchanged"} for r in results]
 
-    changed = runner.invoke(
-        cli, [*args, "--sarif-baseline", str(prior), "--severity", "S201=MEDIUM"], catch_exceptions=False
-    )
+    changed = runner.invoke(cli, [*args, "--severity", "S201=MEDIUM"], catch_exceptions=False)
+    assert changed.exit_code == 1, changed.output
     findings = json.loads(changed.stdout)["runs"][0]["results"]
     assert any(r["ruleId"] == "S201" and r["level"] == "warning" and r["baselineState"] == "updated" for r in findings)
 

@@ -2,15 +2,13 @@
 
 import json
 import math
-import os
 import re
-import stat
 from pathlib import Path
 from typing import Any
 
-from ..utils._path_hardening import _file_stat_matches
+from ..utils._path_hardening import read_metadata_bytes
 from ..utils.file.safetensors_index import INDEX_PROBE_BYTES, is_plain_safetensors_index
-from ..utils.helpers.json_limits import validate_json_structural_limits
+from ..utils.helpers.json_limits import unique_keys, validate_json_structural_limits
 
 _MAX_METADATA_BYTES = 8 * 1024 * 1024
 _MAX_METADATA_TOKENS = 200_000
@@ -59,40 +57,13 @@ _PROCESSOR_FLAGS = {
 }
 
 
-def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate JSON key")
-    return result
-
-
 def _reject_json_constant(value: str) -> None:
     raise ValueError(f"Invalid JSON constant: {value}")
 
 
 def _read_metadata_bytes(path: Path, size_limit: int, *, follow_symlinks: bool = True) -> bytes | None:
-    def open_nonblocking(name: str, flags: int) -> int:
-        if not follow_symlinks:
-            flags |= getattr(os, "O_NOFOLLOW", 0)
-        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
-
     try:
-        expected = None if follow_symlinks else path.lstat()
-        if expected is not None and not stat.S_ISREG(expected.st_mode):
-            return None
-        with open(path, "rb", opener=open_nonblocking) as source:
-            info = os.fstat(source.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > size_limit:
-                return None
-            if expected is not None and not _file_stat_matches(expected, info, cross_view=True):
-                return None
-            raw = source.read(info.st_size + 1)
-            if expected is not None and (
-                not _file_stat_matches(info, os.fstat(source.fileno()))
-                or not _file_stat_matches(info, path.lstat(), cross_view=True)
-            ):
-                return None
-        return raw if len(raw) == info.st_size else None
+        return read_metadata_bytes(path, size_limit, follow_symlinks=follow_symlinks)
     except (OSError, ValueError):
         return None
 
@@ -273,7 +244,7 @@ def _has_causal_lm_companion(descriptor: Path) -> bool:
         return False
     try:
         validate_json_structural_limits(raw, _MAX_METADATA_TOKENS, "Transformers configuration")
-        config = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_reject_json_constant)
+        config = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys, parse_constant=_reject_json_constant)
     except (ValueError, RecursionError):
         return False
     if not isinstance(config, dict):
@@ -327,7 +298,7 @@ def is_model_repository_metadata(path: Path) -> bool:
         # A compact weight map can hit the generic token limit before the byte limit.
         return is_safetensors_index and is_plain_safetensors_index(raw)
     try:
-        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys)
     except (ValueError, RecursionError):
         return False
     if name == "sparse_attention_config.json":
