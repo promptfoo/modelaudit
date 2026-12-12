@@ -75,6 +75,7 @@ from tests.helpers.pickle_framework import (
     _force_framework_metadata_unresolved,
     _frame_first_large_malicious_eval_pickle_payload,
     _frame_first_raw_storage_bytes,
+    _isolated_runtime_import_path,
     _large_proto0_system_payload,
     _pickle_binint,
     _pickle_int_tuple,
@@ -2254,10 +2255,7 @@ def test_pytorch_zip_discovery_inspects_impossible_length_operand(
 ) -> None:
     storage_blob = prefix + (b"c" if has_global else b"!") + b"os\nsystem\n."
 
-    # Synthetic storage probes do not need mutable checkout or framework import paths.
-    runtime_paths = [entry for entry in sys.path if Path(entry).is_relative_to(sys.base_prefix)]
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(sys, "path", runtime_paths)
+    with _isolated_runtime_import_path():
         result = _scan_referenced_float_storage_blob(tmp_path, "overlapping_length_operand.pt", storage_blob)
 
     assert result.success is not has_global, result.to_dict(include_private_metadata=True)
@@ -5199,7 +5197,8 @@ def test_pytorch_zip_exhausted_candidates_preserve_direct_stack_global_operands(
             )
             is security_signal
         )
-    _assert_storage_probe(tmp_path, b"X\xff\xff\xff\x7f" + value, incomplete=security_signal, pad_with=b" ")
+    with _isolated_runtime_import_path():
+        _assert_storage_probe(tmp_path, b"X\xff\xff\xff\x7f" + value, incomplete=security_signal, pad_with=b" ")
 
 
 @pytest.mark.parametrize("memo_key", [0, 1])
@@ -5803,11 +5802,7 @@ def test_pytorch_zip_storage_numeric_operands_preserve_following_security_stream
     suffix = b"0cos\nsystem\n)R." if hidden_pickle else b"."
     storage = b"X\xff\xff\xff\x7f" + decoys + padding + numeric + suffix + b"!" * 9000
 
-    runtime_paths = [
-        entry for entry in sys.path if any(Path(entry).is_relative_to(root) for root in (sys.prefix, sys.base_prefix))
-    ]
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(sys, "path", runtime_paths)
+    with _isolated_runtime_import_path():
         result = _scan_referenced_float_storage_blob(tmp_path, "numeric-operand.pt", storage)
 
     if hidden_pickle:
@@ -13871,11 +13866,7 @@ def test_pytorch_zip_fallback_names_keep_original_operand_bytes(
         is security_signal
     )
     # These synthetic bytes do not depend on other workers' mutable import directories.
-    runtime_paths = [
-        entry for entry in sys.path if any(Path(entry).is_relative_to(root) for root in (sys.prefix, sys.base_prefix))
-    ]
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(sys, "path", runtime_paths)
+    with _isolated_runtime_import_path():
         result = _scan_referenced_float_storage_blob(tmp_path, "original-name-bytes.pt", b"X\xff\xff\xff\x7f" + value)
     if security_signal:
         assert result.success is False
@@ -20617,13 +20608,10 @@ def test_archive_declaration_covers_missing_generated_source(tmp_path: Path) -> 
     path = tmp_path / "generated.ot"
     members = _legacy_torchscript_archive_members(1)
     _write_legacy_torchscript_archive(path, members)
-    runtime_paths = [
-        entry for entry in sys.path if any(Path(entry).is_relative_to(root) for root in (sys.prefix, sys.base_prefix))
-    ]
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(sys, "path", runtime_paths)
+    with _isolated_runtime_import_path():
         result = PyTorchZipScanner().scan(str(path))
-    assert any(check.name == "PyTorch Tensor Storage" for check in result.checks)
+    assert result.success, result.to_dict(include_private_metadata=True)
+    assert any(check.name == "PyTorch Tensor Storage" and check.status == CheckStatus.PASSED for check in result.checks)
     assert any(
         check.name == "TorchScript Source Resolution"
         and check.status == CheckStatus.PASSED

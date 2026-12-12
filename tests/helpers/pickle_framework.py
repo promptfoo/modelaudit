@@ -1,6 +1,8 @@
 """Typed bridge to the standalone package's test-only framework fixtures."""
 
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -15,6 +17,7 @@ __all__ = [
     "_force_framework_metadata_unresolved",
     "_frame_first_large_malicious_eval_pickle_payload",
     "_frame_first_raw_storage_bytes",
+    "_isolated_runtime_import_path",
     "_large_proto0_system_payload",
     "_make_dup_heavy_pickle",
     "_make_memo_expansion_pickle",
@@ -49,6 +52,15 @@ _SPEC = spec_from_file_location("modelaudit_test_framework_fixtures", _SOURCE)
 assert _SPEC is not None and _SPEC.loader is not None
 _fixtures = module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_fixtures)
+
+
+@contextmanager
+def _isolated_runtime_import_path() -> Iterator[None]:
+    """Keep unrelated checkout and framework changes out of synthetic source fingerprints."""
+    runtime_paths = [entry for entry in sys.path if Path(entry).is_relative_to(sys.base_prefix)]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "path", runtime_paths)
+        yield
 
 
 class _UnpickleOracle(Protocol):

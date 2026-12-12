@@ -85,6 +85,7 @@ from tests.helpers import (
     prefix_mock_onnx_with_unknown_field,
     prefix_mock_onnx_with_unknown_group,
 )
+from tests.helpers.cache import scope_cache_ancestor_identity_to_tree
 from tests.helpers.file_creators import (
     SystemCommandPayload,
     legacy_pytorch_container_from_object_stream,
@@ -14255,16 +14256,19 @@ def test_scan_file_unavailable_recognized_format_result_is_not_cached(
 
 
 def _warm_read_failure_cache(
-    monkeypatch: pytest.MonkeyPatch, model_path: Path, cache_dir: Path
+    monkeypatch: pytest.MonkeyPatch, model_path: Path, cache_dir: Path, *, scan_directory: bool = False
 ) -> ModelAuditResultModel:
     with monkeypatch.context() as cache_setup:
+        cache = get_cache_manager(str(cache_dir), enabled=True).cache
+        assert cache is not None
+        scope_cache_ancestor_identity_to_tree(cache, cache_dir.parent, cache_setup)
         cache_setup.setattr(
             cache_decorator,
             "should_bypass_cache_for_read_failure_aware_file",
-            lambda _path: False,
+            lambda path: Path(path) != model_path,
         )
         result = core_module.scan_model_directory_or_file(
-            str(model_path),
+            str(model_path.parent if scan_directory else model_path),
             cache_enabled=True,
             cache_dir=str(cache_dir),
             min_cache_file_size=0,
@@ -14315,6 +14319,8 @@ def _install_cached_read_failure(monkeypatch: pytest.MonkeyPatch, model_path: Pa
             raise OSError(f"simulated transient {reason} read")
         return real_open(candidate, *args, **kwargs)
 
+    # Cache verification must still be able to hash the file for a stale hit to mask the scanner error.
+    monkeypatch.setattr("modelaudit.utils.helpers.secure_hasher.open", real_open, raising=False)
     monkeypatch.setattr("builtins.open", fail_cached_binary_read)
     if filename == "saved_model.pb":
         real_bound_open = tf_savedmodel_scanner._open_bound_regular_file
@@ -14618,16 +14624,18 @@ def test_directory_scan_bypasses_stale_cache_when_read_failure_aware_owner_read_
     cached_clean = model_dir / filename
     writer(cached_clean)
     malicious = model_dir / "malicious.pkl"
-    malicious.write_bytes(_build_malicious_pickle())
+    # Keep the repository inventory identical across scans so the clean entry remains eligible.
+    malicious.touch()
     cache_dir = tmp_path / "cache"
 
     with IsolatedCacheManager(reset_cache_manager):
-        warm = _warm_read_failure_cache(monkeypatch, cached_clean, cache_dir)
+        warm = _warm_read_failure_cache(monkeypatch, cached_clean, cache_dir, scan_directory=True)
         assert core_module.determine_exit_code(warm) == 0
         assert warm.success is True
         cached_entries = get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"]
         assert cached_entries > 0
 
+        malicious.write_bytes(_build_malicious_pickle())
         _install_cached_read_failure(monkeypatch, cached_clean, filename, reason)
 
         result = core_module.scan_model_directory_or_file(

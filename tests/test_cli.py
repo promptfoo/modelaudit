@@ -5666,18 +5666,6 @@ def test_scan_huggingface_streaming_dry_run_metadata_selection_ignores_unselecte
             types.SimpleNamespace(rfilename=file_name, size=100 + index) for index, file_name in enumerate(repo_files)
         ],
     )
-    path_size_deadlines: list[float | None] = []
-
-    def path_sizes_side_effect(
-        repo_id: str,
-        filenames: list[str],
-        **kwargs: object,
-    ) -> tuple[dict[str, int | None], str]:
-        assert repo_id == "test/model"
-        assert filenames == ["README", "model_card"]
-        deadline = kwargs.get("deadline")
-        path_size_deadlines.append(deadline if isinstance(deadline, float) else None)
-        return {"README": 100, "model_card": 101}, _HF_TEST_REVISION
 
     with (
         patch("modelaudit.cli.time.monotonic", return_value=100.0),
@@ -5691,7 +5679,7 @@ def test_scan_huggingface_streaming_dry_run_metadata_selection_ignores_unselecte
         ) as mock_detect_content,
         patch(
             "modelaudit.utils.sources.huggingface._get_huggingface_path_sizes",
-            side_effect=path_sizes_side_effect,
+            return_value=({"README": 100, "model_card": 101}, _HF_TEST_REVISION),
         ) as mock_path_sizes,
         _mock_huggingface_acquisition() as assert_no_acquisition,
     ):
@@ -5720,11 +5708,13 @@ def test_scan_huggingface_streaming_dry_run_metadata_selection_ignores_unselecte
     assert preview["file_count"] == 2
     assert preview["total_size_bytes"] == 201
     assert preview["scanner_selection"]["requested_scanner_ids"] == ["metadata"]
-    assert 0 < api.repo_info.call_args.kwargs["timeout"] <= 7
-    assert path_size_deadlines and path_size_deadlines[0] is not None
+    assert api.repo_info.call_args.kwargs["timeout"] == 7
     mock_list_repo_files.assert_called_once()
     mock_detect_content.assert_not_called()
     mock_path_sizes.assert_called_once()
+    assert mock_list_repo_files.call_args.kwargs["deadline"] == 107.0
+    assert mock_path_sizes.call_args.args[:2] == ("test/model", ["README", "model_card"])
+    assert mock_path_sizes.call_args.kwargs["deadline"] == 107.0
     assert_no_acquisition()
 
 
