@@ -571,7 +571,7 @@ def test_metadata_job_accepts_only_review_comments_from_writers(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Release metadata runs on Ubuntu")
-@pytest.mark.parametrize("mutation", ["manifest", "dependency", "root", "fragment", "symlink"])
+@pytest.mark.parametrize("mutation", ["manifest", "downgrade", "dependency", "root", "fragment", "symlink"])
 def test_release_metadata_rejects_unexpected_candidate_inputs(repository: Path, mutation: str) -> None:
     root = repository
     write_project_versions(root, "0.2.1", "0.1.1", ">=0.1.1,<0.2.0")
@@ -580,6 +580,9 @@ def test_release_metadata_rejects_unexpected_candidate_inputs(repository: Path, 
     write_project_versions(root, "0.2.2", "0.1.1", ">=0.1.1,<0.2.0")
     if mutation == "manifest":
         write_manifest(root, "unexpected version", "0.1.1")
+    elif mutation == "downgrade":
+        write_manifest(root, "0.1.99", "0.1.2")
+        write_project_versions(root, "0.1.99", "0.1.2", ">=0.1.1,<0.2.0")
     elif mutation == "dependency":
         (root / SIBLING / "Cargo.toml").write_text('[package]\nversion = "0.1.1"\n[dependencies]\n')
     elif mutation == "root":
@@ -600,6 +603,7 @@ def test_release_metadata_rejects_unexpected_candidate_inputs(repository: Path, 
     assert result.returncode != 0
     assert {
         "manifest": "Invalid release version",
+        "downgrade": "Release version decreased",
         "dependency": "Unexpected release configuration change",
         "root": "Unexpected release configuration change in pyproject.toml",
         "fragment": "Release candidate fragments differ",

@@ -59,7 +59,10 @@ def release_projects(base: str, head: str) -> dict[str, bytes]:
         raise ValueError("Unexpected packages in the release manifest")
     if not all(isinstance(version, str) and VERSION.fullmatch(version) for version in current.values()):
         raise ValueError("Invalid release version")
-    paired = all(version_parts(current[package]) > version_parts(previous[package]) for package in projects)
+    for package, version in current.items():
+        if version_parts(version) < version_parts(previous[package]):
+            raise ValueError(f"Release version decreased for {package} from {previous[package]} to {version}")
+    paired = all(current[package] != previous[package] for package in projects)
     files = {MANIFEST: candidate}
     for package, paths in projects.items():
         version = current[package]

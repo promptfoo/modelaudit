@@ -515,7 +515,10 @@ jobs:
 
       - name: Verify distribution artifacts and version consistency
         env: &version-reader-env
+          JOINT_RELEASE: ${{ needs.release-please.outputs.picklescan_release_created == 'true' && !inputs.root_version }}
+          EXPECTED_PICKLESCAN_VERSION: ${{ needs.release-please.outputs.picklescan_version }}
           ARTIFACT_VERSION_READER: |
+            import os
             import sys
             import tarfile
             import zipfile
@@ -544,6 +547,33 @@ jobs:
                     metadata_text = stream.read().decode("utf-8", errors="replace")
             else:
                 raise SystemExit(f"Unsupported artifact type: {path}")
+
+            if root and os.environ["JOINT_RELEASE"] == "true":
+                from email.parser import Parser
+                from packaging.requirements import Requirement
+                from packaging.utils import canonicalize_name
+
+                expected = os.environ["EXPECTED_PICKLESCAN_VERSION"]
+                metadata = Parser().parsestr(metadata_text, headersonly=True)
+                if any(field.strip().lower() == "requires-dist" for field in metadata.get_all("Dynamic", [])):
+                    raise SystemExit(f"{label} must declare a static modelaudit-picklescan requirement")
+                requirements = map(Requirement, metadata.get_all("Requires-Dist", []))
+                sibling = [r for r in requirements if canonicalize_name(r.name) == "modelaudit-picklescan"]
+                if len(sibling) != 1:
+                    raise SystemExit(f"{label} must declare exactly one modelaudit-picklescan requirement")
+                requirement = sibling[0]
+                bounds = {spec.operator: spec.version for spec in requirement.specifier}
+                if (
+                    requirement.marker is not None
+                    or len(requirement.specifier) != 2
+                    or bounds.get(">=") != expected
+                    or "<" not in bounds
+                    or expected not in requirement.specifier
+                ):
+                    raise SystemExit(
+                        f"{label} must require modelaudit-picklescan>={expected} on all installs "
+                        f"with a compatible upper bound, got {requirement}"
+                    )
 
             for line in metadata_text.splitlines():
                 if line.startswith("Version: "):
@@ -579,9 +609,8 @@ jobs:
           SDIST_FILE="$(basename "${SDIST_PATH}")"
 
           # Extract versions from package metadata, not filenames.
-          WHEEL_VERSION="$(python - "${WHEEL_PATH}" root <<< "$ARTIFACT_VERSION_READER")"
-
-          SDIST_VERSION="$(python - "${SDIST_PATH}" root <<< "$ARTIFACT_VERSION_READER")"
+          WHEEL_VERSION="$(uv run --no-sync python -I - "${WHEEL_PATH}" root <<< "$ARTIFACT_VERSION_READER")"
+          SDIST_VERSION="$(uv run --no-sync python -I - "${SDIST_PATH}" root <<< "$ARTIFACT_VERSION_READER")"
 
           if [[ "$WHEEL_VERSION" != "$EXPECTED_VERSION" || "$SDIST_VERSION" != "$EXPECTED_VERSION" ]]; then
             echo "ERROR: Artifact versions do not match expected release version"
