@@ -9671,6 +9671,59 @@ def _resolve_inconclusive_flax_foreign_overlap(file_path: Path) -> str | None:
     return next(iter(_detect_trusted_flax_foreign_content_routes(file_path, size)), None)
 
 
+def _resolve_flax_content_route(
+    file_path: Path, file_size: int, magic16: bytes, tensorflow_format: str, coreml_status: bool | None
+) -> str:
+    foreign_format = _resolve_inconclusive_flax_foreign_overlap(file_path)
+    if foreign_format is not None:
+        return foreign_format
+    if tensorflow_format == "inconclusive":
+        return _resolve_inconclusive_tensorflow_flax_overlap(file_path, file_size)
+    if (
+        coreml_status is None
+        and _starts_with_coreml_specification_version(magic16)
+        and _preserve_inconclusive_protobuf_model_routing(file_path, file_size)
+        and _probe_flax_msgpack_checkpoint_file(file_path) is not True
+    ):
+        return PROTOBUF_MODEL_CANDIDATE_FORMAT
+    return "flax_msgpack"
+
+
+def _detect_serialized_file_route(
+    file_path: Path, size: int, magic4: bytes, magic8: bytes, magic16: bytes
+) -> str | None:
+    """Resolve overlapping serialized formats before considering weaker signatures."""
+    safetensors_route = _detect_safetensors_content_route(file_path, magic8, size)
+    if safetensors_route == "safetensors":
+        return _resolve_safetensors_flax_overlap(file_path) or _resolve_safetensors_tensorflow_overlap(file_path, size)
+    if safetensors_route is not None:
+        return safetensors_route
+    if _has_structural_torch7_content_route(file_path, size, magic4):
+        return "torch7"
+    media_route = _detect_bounded_media_route(file_path, size)
+    if media_route == VALID_MEDIA_ROUTING_FORMAT:
+        return "unknown"
+    if media_route is not None:
+        return media_route
+
+    # A Flax candidate can look like a pickle. Only proven Flax structure
+    # can settle an inconclusive pickle probe.
+    could_be_flax = None
+    if _looks_like_binary_pickle_protocol(magic4):
+        could_be_flax = _could_be_content_routed_flax_msgpack(file_path)
+        if not could_be_flax:
+            return "pickle"
+    sample = _read_pickle_probe_sample(file_path, size, magic16)
+    state = _has_bounded_protocolless_binary_pickle_security_signal(file_path, size, sample)
+    if state is False and not _looks_like_proto0_or_1_pickle(sample, sample_is_prefix=size > len(sample)):
+        return None
+    if could_be_flax is None:
+        could_be_flax = _could_be_content_routed_flax_msgpack(file_path)
+    if state is None and (not could_be_flax or _probe_flax_msgpack_checkpoint_file(file_path) is not True):
+        return PICKLE_ROUTING_INCONCLUSIVE_FORMAT
+    return None if could_be_flax else "pickle"
+
+
 def detect_format_from_magic_bytes(
     magic4: MagicBytes,
     magic8: MagicBytes,
@@ -9691,7 +9744,6 @@ def detect_format_from_magic_bytes(
         compression_format,
     ):
         return compression_format
-    structural_torch7_route = _has_structural_torch7_content_route(file_path, file_size, magic4)
 
     # Use pattern matching for cleaner magic byte detection
     match magic4:
@@ -9732,38 +9784,14 @@ def detect_format_from_magic_bytes(
     if _looks_like_renamed_r_serialized_header(magic16):
         return "r_serialized"
 
-    onnx_route_status: bool | None = False
-    if file_path is not None:
-        mxnet_route = _detect_content_routed_mxnet_symbol(file_path, magic16)
-        if mxnet_route is not None:
-            return mxnet_route
-        if include_onnx_structure:
-            onnx_route_status = _looks_like_onnx_model_file(file_path, file_size)
-            if onnx_route_status is True:
-                return "onnx"
-
-    safetensors_route = _detect_safetensors_content_route(file_path, magic8, file_size)
-    if safetensors_route is not None:
-        if safetensors_route == "safetensors" and file_path is not None:
-            flax_overlap_route = _resolve_safetensors_flax_overlap(file_path)
-            if flax_overlap_route is not None:
-                return flax_overlap_route
-            return _resolve_safetensors_tensorflow_overlap(file_path, file_size)
-        return safetensors_route
-    if structural_torch7_route:
-        return "torch7"
-    if file_path is not None:
-        media_route = _detect_bounded_media_route(file_path, file_size)
-        if media_route == VALID_MEDIA_ROUTING_FORMAT:
-            return "unknown"
-        if media_route is not None:
-            return media_route
-    if _looks_like_binary_pickle_protocol(magic4) and (
-        file_path is None or not _could_be_content_routed_flax_msgpack(file_path)
-    ):
-        return "pickle"
-
     if file_path is None:
+        safetensors_route = _detect_safetensors_content_route(None, magic8, file_size)
+        if safetensors_route is not None:
+            return safetensors_route
+        if _has_structural_torch7_content_route(None, file_size, magic4):
+            return "torch7"
+        if _looks_like_binary_pickle_protocol(magic4):
+            return "pickle"
         protocol_less_sample = magic16 if pickle_probe_sample is None else pickle_probe_sample
         sample_is_prefix = (
             file_size > len(protocol_less_sample) if pickle_probe_is_prefix is None else pickle_probe_is_prefix
@@ -9777,101 +9805,71 @@ def detect_format_from_magic_bytes(
         if protocol_less_state is None:
             return PICKLE_ROUTING_INCONCLUSIVE_FORMAT
 
-    if file_path is not None:
-        pickle_probe_sample = _read_pickle_probe_sample(file_path, file_size, magic16)
-        protocol_less_state = _has_bounded_protocolless_binary_pickle_security_signal(
-            file_path,
-            file_size,
-            pickle_probe_sample,
-        )
-        if protocol_less_state is True and not _could_be_content_routed_flax_msgpack(file_path):
-            return "pickle"
-        if protocol_less_state is None and (
-            not _could_be_content_routed_flax_msgpack(file_path)
-            or _probe_flax_msgpack_checkpoint_file(file_path) is not True
-        ):
-            return PICKLE_ROUTING_INCONCLUSIVE_FORMAT
-        if _looks_like_proto0_or_1_pickle(
-            pickle_probe_sample,
-            sample_is_prefix=file_size > len(pickle_probe_sample),
-        ) and not _could_be_content_routed_flax_msgpack(file_path):
-            return "pickle"
+        return "unknown"
 
-    if file_path is not None and _is_confirmed_content_routed_jax_json_checkpoint(file_path):
+    mxnet_route = _detect_content_routed_mxnet_symbol(file_path, magic16)
+    if mxnet_route is not None:
+        return mxnet_route
+    onnx_route_status = _looks_like_onnx_model_file(file_path, file_size) if include_onnx_structure else False
+    if onnx_route_status is True:
+        return "onnx"
+
+    route = _detect_serialized_file_route(file_path, file_size, magic4, magic8, magic16)
+    if route is not None:
+        return route
+    if _is_confirmed_content_routed_jax_json_checkpoint(file_path):
         return "jax_checkpoint"
 
-    if file_path is not None and not file_path.suffix:
+    if not file_path.suffix:
         xgboost_route = _detect_extensionless_xgboost_ubjson_route(
             read_magic_bytes(str(file_path), min(file_size, _XGBOOST_UBJSON_ROUTE_READ_BYTES))
         )
         if xgboost_route is not None:
             return xgboost_route
 
-    if file_path is not None and _should_fail_closed_malformed_sentencepiece_model_proto_file(file_path):
+    if _should_fail_closed_malformed_sentencepiece_model_proto_file(file_path):
         return SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT
 
-    if file_path is not None and _has_declared_sentencepiece_model_proto_route(file_path):
+    if _has_declared_sentencepiece_model_proto_route(file_path):
         return "sentencepiece"
 
-    renamed_tensorflow_format = "unknown"
-    if file_path is not None:
-        renamed_tensorflow_format = _detect_renamed_tensorflow_protobuf(
-            file_path,
-            file_size,
-            fail_closed_on_inconclusive=False,
+    renamed_tensorflow_format = _detect_renamed_tensorflow_protobuf(
+        file_path,
+        file_size,
+        fail_closed_on_inconclusive=False,
+    )
+    if renamed_tensorflow_format == "oversized":
+        return "tf_metagraph"
+    if renamed_tensorflow_format == "oversized_candidate":
+        return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
+    if renamed_tensorflow_format not in {"unknown", "inconclusive"}:
+        return renamed_tensorflow_format
+
+    if not _could_be_xml_prefix(magic16) and _could_be_content_routed_flax_msgpack(file_path):
+        return _resolve_flax_content_route(
+            file_path, file_size, magic16, renamed_tensorflow_format, coreml_route_status
         )
-        if renamed_tensorflow_format == "oversized":
-            return "tf_metagraph"
-        if renamed_tensorflow_format == "oversized_candidate":
-            return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
-        if renamed_tensorflow_format not in {"unknown", "inconclusive"}:
-            return renamed_tensorflow_format
 
-    if file_path is not None and not _could_be_xml_prefix(magic16) and _could_be_content_routed_flax_msgpack(file_path):
-        foreign_overlap_format = _resolve_inconclusive_flax_foreign_overlap(file_path)
-        if foreign_overlap_format is not None:
-            return foreign_overlap_format
-        if renamed_tensorflow_format == "inconclusive":
-            return _resolve_inconclusive_tensorflow_flax_overlap(file_path, file_size)
-        if (
-            coreml_route_status is None
-            and _starts_with_coreml_specification_version(magic16)
-            and _preserve_inconclusive_protobuf_model_routing(file_path, file_size)
-            and _probe_flax_msgpack_checkpoint_file(file_path) is not True
-        ):
-            return PROTOBUF_MODEL_CANDIDATE_FORMAT
-        return "flax_msgpack"
-
-    if file_path is not None and _could_be_content_routed_jax_json_checkpoint(file_path):
+    if _could_be_content_routed_jax_json_checkpoint(file_path):
         return "jax_checkpoint"
 
     if renamed_tensorflow_format == "inconclusive":
-        if file_path is not None and _has_extensionless_sentencepiece_model_proto_route(file_path):
+        if _has_extensionless_sentencepiece_model_proto_route(file_path):
             return "sentencepiece"
         return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
 
-    if file_path is not None and file_path.suffix.lower() == ".mlmodel" and coreml_route_status is None:
+    if file_path.suffix.lower() == ".mlmodel" and coreml_route_status is None:
         return "coreml"
 
-    if (
-        coreml_route_status is None
-        and file_path is not None
-        and _preserve_inconclusive_protobuf_model_routing(file_path, file_size)
+    if (coreml_route_status is None or onnx_route_status is None) and _preserve_inconclusive_protobuf_model_routing(
+        file_path, file_size
     ):
         return PROTOBUF_MODEL_CANDIDATE_FORMAT
-
-    if (
-        file_path is not None
-        and onnx_route_status is None
-        and _preserve_inconclusive_protobuf_model_routing(file_path, file_size)
-    ):
-        return PROTOBUF_MODEL_CANDIDATE_FORMAT
-
     return "unknown"
 
 
 def detect_file_format_from_magic(path: str) -> str:
-    """Detect file format solely from magic bytes."""
+    """Detect content using bounded probes and format-specific filename hints."""
     file_path = Path(path)
     if file_path.is_dir():
         if (file_path / "saved_model.pb").exists():
@@ -9896,132 +9894,9 @@ def detect_file_format_from_magic(path: str) -> str:
 
         with file_path.open("rb") as f:
             header = f.read(min(size, _TAR_EMPTY_ARCHIVE_PROBE_BYTES))
-
-            empty_tar_route = _classify_empty_tar_prefix(file_path, header, size)
-            if empty_tar_route is not None:
-                if empty_tar_route != "tar":
-                    return empty_tar_route
-                return (
-                    _detect_tar_route(
-                        path,
-                        allow_incomplete_generic_tar_route=_path_claims_tar_container(file_path),
-                    )
-                    or "tar"
-                )
-
-            if _looks_like_uncompressed_tar_header(header):
-                return (
-                    _detect_tar_route(
-                        path,
-                        allow_incomplete_generic_tar_route=_path_claims_tar_container(file_path),
-                    )
-                    or "tar"
-                )
-
-            magic4 = header[:4]
-            magic8 = header[:8]
-            magic16 = header[:16]
-
-            if get_extension_format_map().get(file_path.suffix.lower()) == "r_serialized" and (
-                any(magic16.startswith(marker) for marker in R_SERIALIZATION_MARKERS)
-                or any(magic16.startswith(header) for header in R_WORKSPACE_HEADERS)
-            ):
-                return "r_serialized"
-
-            llamafile_format = _detect_llamafile_route_format(file_path, magic4)
-            if llamafile_format is not None:
-                return llamafile_format
-
-            # Try the new pattern matching approach first
-            format_result = detect_format_from_magic_bytes(
-                magic4,
-                magic8,
-                magic16,
-                size,
-                file_path,
-            )
-            if format_result == "zip" and file_path.suffix.lower() == ".mar" and is_torchserve_mar_archive(path):
-                return "torchserve_mar"
-            if format_result in {"gzip", "bzip2", "xz"}:
-                tar_route = _detect_tar_route(
-                    path,
-                    allow_incomplete_generic_tar_route=_path_claims_tar_container(file_path),
-                )
-                if tar_route is not None:
-                    return tar_route
-            if format_result != "unknown":
-                return format_result
-
-            media_route = _detect_bounded_media_route(file_path, size)
-            if media_route == VALID_MEDIA_ROUTING_FORMAT:
-                return "unknown"
-            if media_route is not None:
-                return media_route
-
-            # Protocol 0/1 pickle payloads can evade short magic-byte checks.
-            # Probe a bounded prefix and require a valid opcode stream.
-            pickle_probe_sample = _read_pickle_probe_sample(file_path, size, magic16)
-            if _looks_like_proto0_or_1_pickle(
-                pickle_probe_sample,
-                sample_is_prefix=size > len(pickle_probe_sample),
-            ):
-                return "pickle"
-
-            f.seek(0)
-            torch7_prefix = f.read(_TORCH7_SIGNATURE_READ_BYTES)
-            if _allows_renamed_binary_content_route(file_path) and _is_torch7_signature(torch7_prefix):
-                return "torch7"
-
-            # CNTKv2 has protobuf-style serialization without a fixed first-8-byte magic.
-            # Use bounded signature markers for deterministic identification after serialized formats.
-            f.seek(0)
-            cntk_prefix = f.read(_CNTK_SIGNATURE_READ_BYTES)
-            if file_path.suffix.lower() != ".model" and _is_cntk_signature(cntk_prefix):
-                return "cntk"
-
-            f.seek(0)
-            lightgbm_prefix = f.read(_LIGHTGBM_SIGNATURE_READ_BYTES)
-            if _is_content_routed_lightgbm_signature(lightgbm_prefix):
-                return "lightgbm"
-
-            if not file_path.suffix:
-                f.seek(0)
-                xgboost_route = _detect_extensionless_xgboost_ubjson_route(
-                    f.read(min(size, _XGBOOST_UBJSON_ROUTE_READ_BYTES))
-                )
-                if xgboost_route is not None:
-                    return xgboost_route
-
-            if _should_fail_closed_malformed_sentencepiece_model_proto_file(file_path):
-                return SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT
-
-            if (
-                _allows_renamed_binary_content_route(file_path)
-                and _detect_executorch_content_route(file_path, magic8) == "executorch"
-            ):
-                return "executorch"
-            if file_path.suffix.lower() not in _TFLITE_CONTENT_ROUTE_BLOCKED_EXTENSIONS and _looks_like_tflite_header(
-                magic8
-            ):
-                return "tflite"
-
-            # Check for XML-based formats (OpenVINO and PMML) using the first
-            # structural root tag rather than a short raw-byte substring.
-            if _could_be_xml_prefix(header):
-                f.seek(0)
-                xml_prefix = f.read(min(size, _XML_MODEL_SIGNATURE_READ_BYTES))
-                xml_format = _detect_xml_model_format(
-                    xml_prefix,
-                    sample_is_prefix=size > len(xml_prefix),
-                )
-                if xml_format != "unknown":
-                    return xml_format
-            if _could_be_content_routed_flax_msgpack(file_path):
-                return "flax_msgpack"
-
-            if _has_extensionless_sentencepiece_model_proto_route(file_path):
-                return "sentencepiece"
-
+            route = _detect_stream_format(file_path, size, f, header, skip_filter=False)
+            if route is not None:
+                return route
             renamed_tensorflow_format = _detect_renamed_tensorflow_protobuf(file_path, size)
             if renamed_tensorflow_format != "unknown":
                 return renamed_tensorflow_format
@@ -10029,26 +9904,9 @@ def detect_file_format_from_magic(path: str) -> str:
     except OSError:
         return "unknown"
 
-    # Fallback: use strict safetensors framing; plain JSON must not be routed as safetensors.
-    magic4 = header[:4]
-    magic8 = header[:8]
-
-    if _is_safetensors_routing_candidate(file_path, magic8, size):
+    if _is_safetensors_routing_candidate(file_path, header[:8], size):
         return "safetensors"
-
-    coreml_route_status = _looks_like_coreml_model_candidate_file(file_path, size, magic4)
-    if coreml_route_status is True:
-        return "coreml"
-    if coreml_route_status is None and _preserve_inconclusive_protobuf_model_routing(file_path, size):
-        return PROTOBUF_MODEL_CANDIDATE_FORMAT
-    if file_path.suffix.lower() not in _TFLITE_CONTENT_ROUTE_BLOCKED_EXTENSIONS and _looks_like_tflite_header(magic8):
-        return "tflite"
-    if _looks_like_onnx_model_file(file_path, size) is None and _preserve_inconclusive_protobuf_model_routing(
-        file_path, size
-    ):
-        return PROTOBUF_MODEL_CANDIDATE_FORMAT
-
-    return "unknown"
+    return _detect_protobuf_fallback(file_path, size, header[:4])
 
 
 def _could_start_proto0_or_1_pickle(sample: bytes) -> bool:
@@ -10087,6 +9945,112 @@ def detect_xgboost_ubjson_content_route(path: str) -> str | None:
         return None
 
 
+def _probe_tar_container(file_path: Path) -> str | None:
+    return _detect_tar_route(str(file_path), allow_incomplete_generic_tar_route=_path_claims_tar_container(file_path))
+
+
+def _detect_empty_tar_route(file_path: Path, header: bytes, size: int) -> str | None:
+    route = _classify_empty_tar_prefix(file_path, header, size)
+    if route == "tar":
+        return _probe_tar_container(file_path) or "tar"
+    return route
+
+
+def _detect_stream_format(
+    file_path: Path,
+    size: int,
+    stream: BinaryIO,
+    header: bytes,
+    *,
+    skip_filter: bool,
+) -> str | None:
+    """Probe file content in precedence order. None permits further fallback checks."""
+    empty_tar_route = _detect_empty_tar_route(file_path, header, size)
+    if empty_tar_route is not None:
+        return empty_tar_route
+    if _looks_like_uncompressed_tar_header(header):
+        return _probe_tar_container(file_path) or "tar"
+
+    ext = file_path.suffix.lower()
+    magic4, magic8, magic16 = header[:4], header[:8], header[:16]
+    if (
+        not skip_filter
+        and _EXTENSION_FORMAT_MAP.get(ext) == "r_serialized"
+        and (
+            any(magic16.startswith(marker) for marker in R_SERIALIZATION_MARKERS)
+            or any(magic16.startswith(marker) for marker in R_WORKSPACE_HEADERS)
+        )
+    ):
+        return "r_serialized"
+
+    llamafile_format = _detect_llamafile_route_format(file_path, magic4)
+    if llamafile_format is not None:
+        return llamafile_format
+    route = detect_format_from_magic_bytes(magic4, magic8, magic16, size, file_path)
+    if not skip_filter and route == "zip" and ext == ".mar" and is_torchserve_mar_archive(str(file_path)):
+        return "torchserve_mar"
+    if route in {"gzip", "bzip2", "xz"} or (skip_filter and route in {"lz4", "zlib"}):
+        return _probe_tar_container(file_path) or route
+    if route != "unknown":
+        return route
+
+    media_route = _detect_bounded_media_route(file_path, size)
+    if media_route == VALID_MEDIA_ROUTING_FORMAT:
+        return "unknown"
+    if media_route is not None:
+        return media_route
+
+    prefix = header
+
+    def read_prefix(limit: int) -> bytes:
+        nonlocal prefix
+        limit = min(size, limit)
+        if len(prefix) < limit:
+            prefix += stream.read(limit - len(prefix))
+        return prefix[:limit]
+
+    if not skip_filter or _could_start_proto0_or_1_pickle(header):
+        sample = read_prefix(PROTO0_1_MAX_PROBE_BYTES)
+        if _looks_like_proto0_or_1_pickle(sample, sample_is_prefix=size > len(sample)):
+            return "pickle"
+
+    # The skip filter can preserve Torch7 and XML candidates anywhere in
+    # the prefix already read. Magic detection keeps its narrower entry gates.
+    torch7_sample = read_prefix(_TORCH7_SIGNATURE_READ_BYTES)
+    if _allows_renamed_binary_content_route(file_path) and _is_torch7_signature(
+        prefix if skip_filter else torch7_sample
+    ):
+        return "torch7"
+    if ext != ".model" and _is_cntk_signature(read_prefix(_CNTK_SIGNATURE_READ_BYTES)):
+        return "cntk"
+    if _is_content_routed_lightgbm_signature(read_prefix(_LIGHTGBM_SIGNATURE_READ_BYTES)):
+        return "lightgbm"
+    if not ext:
+        xgboost_route = _detect_extensionless_xgboost_ubjson_route(read_prefix(_XGBOOST_UBJSON_ROUTE_READ_BYTES))
+        if xgboost_route is not None:
+            return xgboost_route
+
+    if _should_fail_closed_malformed_sentencepiece_model_proto_file(file_path):
+        return SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT
+    if (
+        _allows_renamed_binary_content_route(file_path)
+        and _detect_executorch_content_route(file_path, magic8) == "executorch"
+    ):
+        return "executorch"
+    if ext not in _TFLITE_CONTENT_ROUTE_BLOCKED_EXTENSIONS and _looks_like_tflite_header(magic8):
+        return "tflite"
+    if _could_be_xml_prefix(prefix if skip_filter else header):
+        xml_prefix = read_prefix(_XML_MODEL_SIGNATURE_READ_BYTES)
+        xml_format = _detect_xml_model_format(xml_prefix, sample_is_prefix=size > len(xml_prefix))
+        if xml_format != "unknown":
+            return xml_format
+    if _could_be_content_routed_flax_msgpack(file_path):
+        return "flax_msgpack"
+    if _has_extensionless_sentencepiece_model_proto_route(file_path):
+        return "sentencepiece"
+    return None
+
+
 def detect_file_format_for_skip_filter(path: str) -> str:
     """Cheap content detection for skipped-extension preservation.
 
@@ -10106,133 +10070,19 @@ def detect_file_format_for_skip_filter(path: str) -> str:
     if size < 4:
         return "unknown"
 
-    initial_read_size = min(size, max(64, _TAR_EMPTY_ARCHIVE_PROBE_BYTES))
     with file_path.open("rb") as f:
-        prefix = f.read(initial_read_size)
-
-        header = prefix[:16]
-        magic4 = header[:4]
-        magic8 = header[:8]
-        magic16 = header[:16]
-
-        empty_tar_route = _classify_empty_tar_prefix(file_path, prefix, size)
-        if empty_tar_route is not None:
-            if empty_tar_route != "tar":
-                return empty_tar_route
-            return (
-                _detect_tar_route(
-                    path,
-                    allow_incomplete_generic_tar_route=_path_claims_tar_container(file_path),
-                )
-                or "tar"
-            )
-
-        if _looks_like_uncompressed_tar_header(prefix):
-            return (
-                _detect_tar_route(
-                    path,
-                    allow_incomplete_generic_tar_route=_path_claims_tar_container(file_path),
-                )
-                or "tar"
-            )
-
-        llamafile_format = _detect_llamafile_route_format(file_path, magic4)
-        if llamafile_format is not None:
-            return llamafile_format
-        format_result = detect_format_from_magic_bytes(
-            magic4,
-            magic8,
-            magic16,
-            size,
-            file_path,
-        )
-        if format_result == "zip":
-            return "zip"
-        if format_result in {"gzip", "bzip2", "xz", "lz4", "zlib"}:
-            tar_route = _detect_tar_route(
-                path,
-                allow_incomplete_generic_tar_route=_path_claims_tar_container(file_path),
-            )
-            if tar_route is not None:
-                return tar_route
-            return format_result
-        if format_result != "unknown":
-            return format_result
-
-        media_route = _detect_bounded_media_route(file_path, size)
-        if media_route == VALID_MEDIA_ROUTING_FORMAT:
-            return "unknown"
-        if media_route is not None:
-            return media_route
-
-        if _could_start_proto0_or_1_pickle(prefix):
-            max_probe_size = min(size, PROTO0_1_MAX_PROBE_BYTES)
-            if len(prefix) < max_probe_size:
-                prefix += f.read(max_probe_size - len(prefix))
-            if _looks_like_proto0_or_1_pickle(
-                prefix[:PROTO0_1_MAX_PROBE_BYTES],
-                sample_is_prefix=size > min(size, PROTO0_1_MAX_PROBE_BYTES),
-            ):
-                return "pickle"
-
-        torch7_probe_size = min(size, _TORCH7_SIGNATURE_READ_BYTES)
-        if len(prefix) < torch7_probe_size:
-            prefix += f.read(torch7_probe_size - len(prefix))
-        if _allows_renamed_binary_content_route(file_path) and _is_torch7_signature(prefix):
-            return "torch7"
-
-        cntk_probe_size = min(size, _CNTK_SIGNATURE_READ_BYTES)
-        if len(prefix) < cntk_probe_size:
-            prefix += f.read(cntk_probe_size - len(prefix))
-        if file_path.suffix.lower() != ".model" and _is_cntk_signature(prefix[:cntk_probe_size]):
-            return "cntk"
-
-        lightgbm_probe_size = min(size, _LIGHTGBM_SIGNATURE_READ_BYTES)
-        if len(prefix) < lightgbm_probe_size:
-            prefix += f.read(lightgbm_probe_size - len(prefix))
-        if _is_content_routed_lightgbm_signature(prefix[:lightgbm_probe_size]):
-            return "lightgbm"
-
-        if not file_path.suffix:
-            xgboost_probe_size = min(size, _XGBOOST_UBJSON_ROUTE_READ_BYTES)
-            if len(prefix) < xgboost_probe_size:
-                prefix += f.read(xgboost_probe_size - len(prefix))
-            xgboost_route = _detect_extensionless_xgboost_ubjson_route(prefix[:xgboost_probe_size])
-            if xgboost_route is not None:
-                return xgboost_route
-
-        if _should_fail_closed_malformed_sentencepiece_model_proto_file(file_path):
-            return SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT
-
-        if (
-            _allows_renamed_binary_content_route(file_path)
-            and _detect_executorch_content_route(file_path, magic8) == "executorch"
-        ):
-            return "executorch"
-        if file_path.suffix.lower() not in _TFLITE_CONTENT_ROUTE_BLOCKED_EXTENSIONS and _looks_like_tflite_header(
-            magic8
-        ):
-            return "tflite"
-
-        if _could_be_xml_prefix(prefix):
-            xml_probe_size = min(size, _XML_MODEL_SIGNATURE_READ_BYTES)
-            if len(prefix) < xml_probe_size:
-                prefix += f.read(xml_probe_size - len(prefix))
-            xml_format = _detect_xml_model_format(
-                prefix,
-                sample_is_prefix=size > len(prefix),
-            )
-            if xml_format != "unknown":
-                return xml_format
-        if _could_be_content_routed_flax_msgpack(file_path):
-            return "flax_msgpack"
-
-        if _has_extensionless_sentencepiece_model_proto_route(file_path):
-            return "sentencepiece"
+        header = f.read(min(size, _TAR_EMPTY_ARCHIVE_PROBE_BYTES))
+        route = _detect_stream_format(file_path, size, f, header, skip_filter=True)
+        if route is not None:
+            return route
 
     renamed_tensorflow_format = _detect_renamed_tensorflow_protobuf(file_path, size)
     if renamed_tensorflow_format != "unknown":
         return renamed_tensorflow_format
+    return _detect_protobuf_fallback(file_path, size, header[:4])
+
+
+def _detect_protobuf_fallback(file_path: Path, size: int, magic4: bytes) -> str:
     coreml_route_status = _looks_like_coreml_model_candidate_file(file_path, size, magic4)
     if coreml_route_status is True:
         return "coreml"
@@ -10246,16 +10096,7 @@ def detect_file_format_for_skip_filter(path: str) -> str:
 
 
 def detect_file_format(path: str) -> str:
-    """
-    Attempt to identify the format:
-    - TensorFlow SavedModel (directory with saved_model.pb)
-    - Keras HDF5 (.h5 file with HDF5 magic bytes)
-    - PyTorch ZIP (.pt/.pth file that's a ZIP)
-    - Pickle (.pkl/.pickle or other files with pickle magic)
-    - PyTorch binary (.bin files with various formats)
-    - GGUF/GGML files with magic bytes
-    - If extension indicates pickle/pt/h5/pb, etc.
-    """
+    """Detect the scan format from structure and magic before applying suffix fallbacks."""
     file_path = Path(path)
     if file_path.is_dir():
         # We'll let the caller handle directory logic.
@@ -10279,17 +10120,9 @@ def detect_file_format(path: str) -> str:
     ext = file_path.suffix.lower()
     filename_lower = file_path.name.lower()
 
-    empty_tar_route = _classify_empty_tar_prefix(file_path, header, size)
+    empty_tar_route = _detect_empty_tar_route(file_path, header, size)
     if empty_tar_route is not None:
-        if empty_tar_route != "tar":
-            return empty_tar_route
-        return (
-            _detect_tar_route(
-                path,
-                allow_incomplete_generic_tar_route=_path_claims_tar_container(file_path),
-            )
-            or "tar"
-        )
+        return empty_tar_route
 
     if magic8.startswith(b"\x93NUMPY"):
         return "numpy"
@@ -10325,7 +10158,6 @@ def detect_file_format(path: str) -> str:
         size,
         compression_format,
     )
-    structural_torch7_route = _has_structural_torch7_content_route(file_path, size, magic4)
     has_known_container_magic = (
         _has_zip_magic(magic4)
         or magic8.startswith(_SEVENZIP_MAGIC)
@@ -10333,44 +10165,9 @@ def detect_file_format(path: str) -> str:
         or _looks_like_uncompressed_tar_header(header)
     )
     if not compression_precedes_safetensors and not has_known_container_magic:
-        safetensors_route = _detect_safetensors_content_route(file_path, magic8, size)
-        if safetensors_route is not None:
-            if safetensors_route == "safetensors":
-                flax_overlap_route = _resolve_safetensors_flax_overlap(file_path)
-                if flax_overlap_route is not None:
-                    return flax_overlap_route
-                return _resolve_safetensors_tensorflow_overlap(file_path, size)
-            return safetensors_route
-        if structural_torch7_route:
-            return "torch7"
-        media_route = _detect_bounded_media_route(file_path, size)
-        if media_route == VALID_MEDIA_ROUTING_FORMAT:
-            return "unknown"
-        if media_route is not None:
-            return media_route
-        could_be_flax = _could_be_content_routed_flax_msgpack(file_path)
-        if _looks_like_binary_pickle_protocol(magic4) and not could_be_flax:
-            return "pickle"
-        pickle_probe_sample = _read_pickle_probe_sample(file_path, size, magic16)
-        protocol_less_state = _has_bounded_protocolless_binary_pickle_security_signal(
-            file_path,
-            size,
-            pickle_probe_sample,
-        )
-        if protocol_less_state is True and not could_be_flax:
-            return "pickle"
-        if protocol_less_state is None and (
-            not could_be_flax or _probe_flax_msgpack_checkpoint_file(file_path) is not True
-        ):
-            return PICKLE_ROUTING_INCONCLUSIVE_FORMAT
-        if (
-            _looks_like_proto0_or_1_pickle(
-                pickle_probe_sample,
-                sample_is_prefix=size > len(pickle_probe_sample),
-            )
-            and not could_be_flax
-        ):
-            return "pickle"
+        route = _detect_serialized_file_route(file_path, size, magic4, magic8, magic16)
+        if route is not None:
+            return route
 
     # Compound tar wrappers should route to TAR scanner semantics.
     if _path_claims_tar_container(file_path) and filename_lower.endswith(
@@ -10379,7 +10176,7 @@ def detect_file_format(path: str) -> str:
         tar_route = _detect_tar_route(path, allow_incomplete_generic_tar_route=True)
         if tar_route is not None:
             return tar_route
-        if _detect_compression_format(header) is not None:
+        if compression_format is not None:
             return "compressed"
         torch7_prefix = read_magic_bytes(path, _TORCH7_SIGNATURE_READ_BYTES)
         if _is_torch7_signature(torch7_prefix):
@@ -10405,21 +10202,9 @@ def detect_file_format(path: str) -> str:
     if _has_rar_magic(magic8):
         return "rar"
     if _looks_like_uncompressed_tar_header(header):
-        return (
-            _detect_tar_route(
-                path,
-                allow_incomplete_generic_tar_route=_path_claims_tar_container(file_path),
-            )
-            or "tar"
-        )
+        return _probe_tar_container(file_path) or "tar"
     if compression_format:
-        tar_route = _detect_tar_route(
-            path,
-            allow_incomplete_generic_tar_route=_path_claims_tar_container(file_path),
-        )
-        if tar_route is not None:
-            return tar_route
-        return compression_format
+        return _probe_tar_container(file_path) or compression_format
     # Check ZIP magic first (for .pt/.pth files that are actually zips)
     if _has_zip_magic(magic4):
         if ext == ".mar" and is_torchserve_mar_archive(path):
@@ -10476,19 +10261,7 @@ def detect_file_format(path: str) -> str:
         return "jax_checkpoint"
 
     if ext in _FLAX_MSGPACK_SCANNER_SUFFIXES or _could_be_content_routed_flax_msgpack(file_path):
-        foreign_overlap_format = _resolve_inconclusive_flax_foreign_overlap(file_path)
-        if foreign_overlap_format is not None:
-            return foreign_overlap_format
-        if renamed_tensorflow_format == "inconclusive":
-            return _resolve_inconclusive_tensorflow_flax_overlap(file_path, size)
-        if (
-            coreml_route_status is None
-            and _starts_with_coreml_specification_version(magic16)
-            and _preserve_inconclusive_protobuf_model_routing(file_path, size)
-            and _probe_flax_msgpack_checkpoint_file(file_path) is not True
-        ):
-            return PROTOBUF_MODEL_CANDIDATE_FORMAT
-        return "flax_msgpack"
+        return _resolve_flax_content_route(file_path, size, magic16, renamed_tensorflow_format, coreml_route_status)
 
     if _could_be_content_routed_jax_json_checkpoint(file_path):
         return "jax_checkpoint"
@@ -10503,20 +10276,9 @@ def detect_file_format(path: str) -> str:
     if _is_content_routed_lightgbm_signature(signature_prefix[:_LIGHTGBM_SIGNATURE_READ_BYTES]):
         return "lightgbm"
 
-    if ext == "":
-        xgboost_route = _detect_extensionless_xgboost_ubjson_route(
-            read_magic_bytes(path, min(size, _XGBOOST_UBJSON_ROUTE_READ_BYTES))
-        )
-        if xgboost_route is not None:
-            return xgboost_route
-        if _should_fail_closed_malformed_sentencepiece_model_proto_file(file_path):
-            return SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT
     # For .bin files, do more sophisticated detection
     if ext == ".bin":
         magic64 = read_magic_bytes(path, 64)
-        # IMPORTANT: Check ZIP format first (PyTorch models saved with torch.save())
-        if _has_zip_magic(magic4):
-            return "zip"
         if _looks_like_binary_pickle_protocol(magic4):
             return "pickle"
         # CVE-2025-10155: Detect protocol 0/1 pickles that lack magic bytes.
@@ -10534,9 +10296,7 @@ def detect_file_format(path: str) -> str:
         if _is_safetensors_routing_candidate(file_path, magic8, size):
             return "safetensors"
 
-        if renamed_tensorflow_format == "oversized":
-            return "tf_metagraph"
-        if renamed_tensorflow_format in {"oversized_candidate", "inconclusive"}:
+        if renamed_tensorflow_format == "inconclusive":
             return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
         if onnx_route_status is None and _preserve_inconclusive_protobuf_model_routing(file_path, size):
             return PROTOBUF_MODEL_CANDIDATE_FORMAT
@@ -10557,35 +10317,24 @@ def detect_file_format(path: str) -> str:
     if _has_extensionless_sentencepiece_model_proto_route(file_path):
         return "sentencepiece"
 
-    if renamed_tensorflow_format == "oversized":
-        return "tf_metagraph"
-    if renamed_tensorflow_format in {"oversized_candidate", "inconclusive"}:
+    if renamed_tensorflow_format == "inconclusive":
         return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
     if ext == ".mlmodel":
         return "coreml"
     if ext == ".onnx":
         return "onnx"
-    if coreml_route_status is None and _preserve_inconclusive_protobuf_model_routing(file_path, size):
-        return PROTOBUF_MODEL_CANDIDATE_FORMAT
-    if onnx_route_status is None and _preserve_inconclusive_protobuf_model_routing(file_path, size):
+    if (coreml_route_status is None or onnx_route_status is None) and _preserve_inconclusive_protobuf_model_routing(
+        file_path, size
+    ):
         return PROTOBUF_MODEL_CANDIDATE_FORMAT
 
-    # Extension-based detection for non-.bin files
-    # For .pt/.pth/.ckpt files, check if they're ZIP format first
-    if ext in (".pt", ".pth", ".ckpt"):
-        # These files can be either ZIP or pickle format
-        if _has_zip_magic(magic4):
-            return "zip"
-        # If not ZIP, assume pickle format
+    # ZIP and other content-derived routes have already taken precedence.
+    if ext in (".pt", ".pth", ".ckpt", ".pkl", ".pickle", ".dill", ".joblib"):
         return "pickle"
     if ext == ".meta" and _is_tensorflow_metagraph_file(path):
         return "tf_metagraph"
     if ext in (".ptl", ".pte"):
-        if _has_zip_magic(magic4):
-            return "executorch"
         return "executorch"
-    if ext in (".pkl", ".pickle", ".dill"):
-        return "pickle"
     if ext in (".dnn", ".cmf"):
         prefix = read_magic_bytes(path, _CNTK_SIGNATURE_READ_BYTES)
         if _is_cntk_signature(prefix):
@@ -10606,8 +10355,6 @@ def detect_file_format(path: str) -> str:
         if _is_lightgbm_signature(prefix):
             return "lightgbm"
     if ext == ".rknn":
-        if magic4 == b"RKNN":
-            return "rknn"
         return "rknn"
     if ext == ".json" and file_path.name.lower().endswith("-symbol.json"):
         return "mxnet"
@@ -10633,34 +10380,17 @@ def detect_file_format(path: str) -> str:
         return "flax_msgpack"
     if ext == ".nemo":
         return "nemo"
-    ggml_exts = {".ggml", ".ggmf", ".ggjt", ".ggla", ".ggsa"}
-    if ext in (".gguf", *ggml_exts):
-        # Check magic bytes first for accuracy
-        if magic4 == b"GGUF":
-            return "gguf"
-        if magic4 in GGML_MAGIC_VARIANTS:
-            return "ggml"
-        # Fall back to extension-based detection
-        return "gguf" if ext == ".gguf" else "ggml"
+    if ext == ".gguf":
+        return "gguf"
+    if ext in (".ggml", ".ggmf", ".ggjt", ".ggla", ".ggsa"):
+        return "ggml"
     if ext == ".npy":
         return "numpy"
     if ext == ".npz":
         return "zip"
-    if ext == ".joblib":
-        if _has_zip_magic(magic4):
-            return "zip"
-        return "pickle"
     if ext in (".rds", ".rda", ".rdata"):
         return "r_serialized"
-    if ext in (
-        ".tar",
-        ".tar.gz",
-        ".tgz",
-        ".tar.bz2",
-        ".tbz2",
-        ".tar.xz",
-        ".txz",
-    ):
+    if ext == ".tar":
         return "tar"
     if _is_safetensors_routing_candidate(file_path, magic8, size):
         return "safetensors"

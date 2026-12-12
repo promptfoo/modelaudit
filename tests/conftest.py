@@ -217,6 +217,7 @@ def pytest_runtest_setup(item):
             "test_coreml_scanner.py",  # CoreML scanner tests
             "test_mxnet_scanner.py",  # MXNet scanner tests
             "test_openvino_scanner.py",  # OpenVINO namespace and sidecar safety tests
+            "test_zip_routing.py",  # ZIP directory discovery and traversal tests
             "test_filetype.py",  # File type detection and validation tests
             "test_tf_metagraph_scanner.py",  # TensorFlow MetaGraph scanner tests
             "test_tf_savedmodel_scanner.py",  # TensorFlow SavedModel scanner tests

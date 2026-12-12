@@ -931,6 +931,7 @@ def test_detect_valid_torchserve_mar_by_magic_and_validation(tmp_path: Path) -> 
     )
 
     _assert_full_and_magic_format(mar_path, "torchserve_mar")
+    assert detect_file_format_for_skip_filter(str(mar_path)) == "zip"
     assert validate_file_type(str(mar_path)) is True
 
 
@@ -3070,6 +3071,21 @@ def test_torch7_content_takes_priority_over_embedded_content_signatures(
     _assert_full_and_magic_format(torch7_path, "torch7")
 
 
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (b"(" + b"!" * 5000 + b"\x00torch.nn.", "torch7"),
+        (b"(" + b"!" * 5000 + b" torch.nn.", "unknown"),
+        (b" " * 4096 + b"<PMML/>", "pmml"),
+    ],
+    ids=["binary-markers", "source-markers", "padded-xml"],
+)
+def test_skip_filter_retains_signatures_in_its_extended_prefix(tmp_path: Path, payload: bytes, expected: str) -> None:
+    path = tmp_path / "disguised.jpg"
+    path.write_bytes(payload)
+    assert detect_file_format_for_skip_filter(str(path)) == expected
+
+
 def test_torch7_magic_rejects_malformed_ascii_version_header(tmp_path: Path) -> None:
     source_path = tmp_path / "malformed-header.py"
     source_path.write_bytes(b"4\n1\n9\nV payload\n13\nnn.Sequential\n")
@@ -3189,12 +3205,11 @@ def test_detect_file_format_proto0_mark_prefix_requires_structure(tmp_path: Path
     """MARK + GLOBAL/INST prefixes should only match when structure is pickle-like."""
     non_pickle_payload = tmp_path / "not-pickle.txt"
     non_pickle_payload.write_bytes(b"(cat this is plain text")
-    assert detect_file_format(str(non_pickle_payload)) != "pickle"
-    assert detect_file_format_from_magic(str(non_pickle_payload)) != "pickle"
+    _assert_full_magic_and_skip_format(non_pickle_payload, "unknown")
 
     pickle_like_payload = tmp_path / "mark-prefixed-pickle.txt"
     pickle_like_payload.write_bytes(b'(cos\nsystem\n(S"echo pwned"\ntR.')
-    _assert_full_and_magic_format(pickle_like_payload, "pickle")
+    _assert_full_magic_and_skip_format(pickle_like_payload, "pickle")
 
 
 def test_detect_file_format_proto0_prefixed_pickle_with_extended_probe(tmp_path: Path) -> None:
