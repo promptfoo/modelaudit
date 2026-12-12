@@ -5121,8 +5121,13 @@ def _coverage_hints(summaries: list[tuple[str, str]]) -> list[str]:
                 ("_changed", "_changed_during_scan", "_changed_before_xml_scan", "_changed_during_xml_scan")
             ):
                 hints.add("The input changed. Rescan a stable copy of the complete artifact.")
-            elif reason in {"directory_owner_max_file_size", "directory_owner_max_total_size"} or reason.endswith(
-                ("_limit", "_limited", "_exceeded", "_budget_exhausted", "_probe_exhausted")
+            elif reason in {
+                "directory_owner_max_file_size",
+                "directory_owner_max_total_size",
+                "lightgbm_bounded_read_incomplete",
+                "lightgbm_line_budget_incomplete",
+            } or reason.endswith(
+                ("_limit", "_limited", "_exceeded", "_budget_exhausted", "_probe_exhausted", "_uncompressed_budget")
             ):
                 hints.add("A safety limit stopped analysis. Review the unscanned content in an isolated environment.")
     return sorted(hints)
