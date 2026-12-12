@@ -10337,11 +10337,22 @@ def _getattr_default_callable_names(
     return callable_names
 
 
+@_register_source_sensitive_cache
+@lru_cache(maxsize=4096)
+def _function_assignments(
+    function_node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> tuple[ast.Assign | ast.AnnAssign | ast.For | ast.AsyncFor, ...]:
+    """Share the full walk across alias resolution and parameter propagation, including nested scopes."""
+    return tuple(
+        node for node in ast.walk(function_node) if isinstance(node, (ast.Assign, ast.AnnAssign, ast.For, ast.AsyncFor))
+    )
+
+
 def _function_assignment_call_candidates(
     function_node: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> tuple[tuple[set[str], ast.Call], ...]:
     candidates: list[tuple[set[str], ast.Call]] = []
-    for node in ast.walk(function_node):
+    for node in _function_assignments(function_node):
         value: ast.AST | None
         if isinstance(node, ast.Assign):
             value = node.value
@@ -10388,7 +10399,7 @@ def _collect_function_instance_aliases(
 
     assignment_candidates = tuple(
         (node, target_names)
-        for node in ast.walk(function_node)
+        for node in _function_assignments(function_node)
         if isinstance(node, ast.Assign | ast.AnnAssign)
         and (target_names := _assignment_alias_target_names(node) & receiver_names)
     )
@@ -10516,11 +10527,12 @@ def _propagate_parameter_controlled_names(
 ) -> set[str]:
     uses_names = _tcl_call_command_uses_names if tcl_command else _expr_uses_names
     controlled = _initial_parameter_controlled_names(function_node)
+    assignments = _function_assignments(function_node)
 
     changed = True
     while changed:
         changed = False
-        for node in ast.walk(function_node):
+        for node in assignments:
             target_names: set[str]
             if isinstance(node, ast.Assign):
                 if not uses_names(node.value, controlled):
@@ -10532,12 +10544,10 @@ def _propagate_parameter_controlled_names(
                 if node.value is None or not uses_names(node.value, controlled):
                     continue
                 target_names = _assignment_target_names(node.target)
-            elif isinstance(node, ast.For | ast.AsyncFor):
+            else:
                 if not uses_names(node.iter, controlled):
                     continue
                 target_names = _assignment_target_names(node.target)
-            else:
-                continue
             before = len(controlled)
             controlled.update(target_names)
             changed = changed or len(controlled) != before

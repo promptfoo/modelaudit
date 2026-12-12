@@ -495,24 +495,43 @@ def test_shared_source_sensitive_caches_refreshes_between_outer_scopes(
     assert _has_critical_call_graph_finding(dangerous_report, module_name, "invoke", "os.system")
 
 
+@pytest.mark.parametrize(
+    ("safe_source", "dangerous_source"),
+    [
+        (
+            "def invoke(command):\n    return command\n",
+            "import os\n\ndef invoke(command):\n    return os.system(command)\n",
+        ),
+        tuple(
+            "import os\n"
+            "class Safe:\n    def run(self, value): return value\n"
+            "class Shell:\n    def run(self, value): return os.system(value)\n"
+            "def invoke(command):\n"
+            f"    receiver: object = {name}()\n"
+            "    for value in [command]:\n"
+            "        receiver.run(value)\n"
+            for name in ("Safe", "Shell")
+        ),
+    ],
+    ids=["direct", "assigned-receiver"],
+)
 def test_shared_source_sensitive_caches_refreshes_changed_source_within_scope(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    safe_source: str,
+    dangerous_source: str,
 ) -> None:
     module_dir = _create_module_dir(tmp_path)
     module_name = "modelaudit_tp_scoped_changed_call_graph_source"
     module_path = module_dir / f"{module_name}.py"
-    module_path.write_text("def invoke(command):\n    return command\n", encoding="utf-8")
+    module_path.write_text(safe_source, encoding="utf-8")
     _prepend_module_dir_and_clear_caches(monkeypatch, module_dir)
     payload = _global_call_payload(module_name, "invoke", _unicode_operand("echo changed"))
 
     try:
         with call_graph.shared_source_sensitive_caches():
             safe_report = scan_bytes(payload, source="scoped-changed-safe.pkl")
-            module_path.write_text(
-                "import os\n\ndef invoke(command):\n    return os.system(command)\n",
-                encoding="utf-8",
-            )
+            module_path.write_text(dangerous_source, encoding="utf-8")
             importlib.invalidate_caches()
             dangerous_report = scan_bytes(payload, source="scoped-changed-dangerous.pkl")
     finally:
