@@ -16,6 +16,7 @@ from modelaudit.core_results import (
 )
 from modelaudit.models import ModelAuditResultModel
 from modelaudit.scanner_results import Check, CheckStatus, Issue, IssueSeverity
+from tests.helpers.pickle_framework import _isolated_runtime_import_path
 
 ASSETS = Path(__file__).parent / "assets"
 SCENARIOS = ASSETS / "scenarios"
@@ -61,7 +62,10 @@ def assert_no_unexpected_asset_scan_errors(results: ModelAuditResultModel, scan_
         if norm(path) == expected_path and results_have_operational_error(results):
             for key in ("operational_error", "operational_error_reason", "scan_outcome_reason", "scan_outcome_reasons"):
                 payload.pop(key, None)
-        assert not has_operational_marker(payload), failure
+        assert not has_operational_marker(payload), (
+            f"{failure}: {path}: {payload!r}; issue details: "
+            f"{[issue.details for issue in results.issues if norm(issue.details.get('pickle_source')) == norm(path)]!r}"
+        )
 
     def is_agpl_candidate(diagnostic: Issue | Check) -> bool:
         return diagnostic.rule_code == "S204" and (
@@ -186,7 +190,8 @@ def test_cli_identifies_the_payload_in_the_mixed_security_scenario() -> None:
 
 def test_asset_tree_discovery_within_time_budget() -> None:
     start = time.perf_counter()
-    result = scan_model_directory_or_file(str(ASSETS), cache_enabled=False)
+    with _isolated_runtime_import_path(include_venv=True):
+        result = scan_model_directory_or_file(str(ASSETS), cache_enabled=False)
     elapsed = time.perf_counter() - start
 
     assert_no_unexpected_asset_scan_errors(result, "Assets directory scan")

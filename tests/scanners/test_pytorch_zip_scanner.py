@@ -199,8 +199,9 @@ def _scan_referenced_float_storage(
 
 
 def _scan_referenced_float_storage_blob(tmp_path: Path, filename: str, storage_blob: bytes) -> ScanResult:
-    model_path = tmp_path / filename
-    return _scan_referenced_float_storage(model_path, storage_blob, pad_with=b" ")
+    # Synthetic storage probes do not depend on other workers' mutable import directories.
+    with _isolated_runtime_import_path():
+        return _scan_referenced_float_storage(tmp_path / filename, storage_blob, pad_with=b" ")
 
 
 def _assert_clean_metadata_pickle_only(result: ScanResult) -> None:
@@ -2255,8 +2256,7 @@ def test_pytorch_zip_discovery_inspects_impossible_length_operand(
 ) -> None:
     storage_blob = prefix + (b"c" if has_global else b"!") + b"os\nsystem\n."
 
-    with _isolated_runtime_import_path():
-        result = _scan_referenced_float_storage_blob(tmp_path, "overlapping_length_operand.pt", storage_blob)
+    result = _scan_referenced_float_storage_blob(tmp_path, "overlapping_length_operand.pt", storage_blob)
 
     assert result.success is not has_global, result.to_dict(include_private_metadata=True)
     if has_global:
@@ -3891,7 +3891,7 @@ def test_pytorch_zip_discovery_tracks_memos_defined_after_candidate_exhaustion(
 
     result = _scan_referenced_float_storage_blob(tmp_path, "post_budget_memo_definitions.pt", storage_blob)
 
-    assert result.success is not has_global
+    assert result.success is not has_global, result.to_dict(include_private_metadata=True)
     if has_global:
         assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
         assert any(
@@ -5808,7 +5808,7 @@ def test_pytorch_zip_storage_numeric_operands_preserve_following_security_stream
         assert result.success is False
         assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
     else:
-        assert result.success is True
+        assert result.success is True, result.to_dict(include_private_metadata=True)
         assert result.metadata.get("pickle_verdict") == "clean"
         assert result.metadata["pickle_files"] == ["archive/data.pkl"]
 
@@ -20605,14 +20605,17 @@ def test_archive_declaration_covers_missing_generated_source(tmp_path: Path) -> 
     path = tmp_path / "generated.ot"
     members = _legacy_torchscript_archive_members(1)
     _write_legacy_torchscript_archive(path, members)
-    result = PyTorchZipScanner().scan(str(path))
-    assert any(check.name == "PyTorch Tensor Storage" for check in result.checks)
+    # Source checks must still see torch if a prior test already imported it.
+    with _isolated_runtime_import_path(include_venv=True):
+        result = PyTorchZipScanner().scan(str(path))
+    assert result.success, result.to_dict(include_private_metadata=True)
+    assert any(check.name == "PyTorch Tensor Storage" and check.status == CheckStatus.PASSED for check in result.checks)
     assert any(
         check.name == "TorchScript Source Resolution"
         and check.status == CheckStatus.PASSED
         and check.details.get("import_reference") == "__torch__.Module"
         for check in result.checks
-    )
+    ), result.to_dict(include_private_metadata=True)
 
 
 @pytest.fixture
