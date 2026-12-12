@@ -20608,7 +20608,8 @@ def test_archive_declaration_covers_missing_generated_source(tmp_path: Path) -> 
     path = tmp_path / "generated.ot"
     members = _legacy_torchscript_archive_members(1)
     _write_legacy_torchscript_archive(path, members)
-    with _isolated_runtime_import_path():
+    # Source checks must still see torch if a prior test already imported it.
+    with _isolated_runtime_import_path(include_venv=True):
         result = PyTorchZipScanner().scan(str(path))
     assert result.success, result.to_dict(include_private_metadata=True)
     assert any(check.name == "PyTorch Tensor Storage" and check.status == CheckStatus.PASSED for check in result.checks)

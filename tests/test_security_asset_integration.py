@@ -2,11 +2,9 @@
 
 import json
 import os
-import sys
 import time
 from pathlib import Path
 
-import pytest
 from click.testing import CliRunner
 
 from modelaudit.cli import cli
@@ -18,6 +16,7 @@ from modelaudit.core_results import (
 )
 from modelaudit.models import ModelAuditResultModel
 from modelaudit.scanner_results import Check, CheckStatus, Issue, IssueSeverity
+from tests.helpers.pickle_framework import _isolated_runtime_import_path
 
 ASSETS = Path(__file__).parent / "assets"
 SCENARIOS = ASSETS / "scenarios"
@@ -191,12 +190,7 @@ def test_cli_identifies_the_payload_in_the_mixed_security_scenario() -> None:
 
 def test_asset_tree_discovery_within_time_budget() -> None:
     start = time.perf_counter()
-    # Retain installed frameworks without observing other workers' mutable import directories.
-    runtime_paths = [
-        entry for entry in sys.path if any(Path(entry).is_relative_to(root) for root in (sys.prefix, sys.base_prefix))
-    ]
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(sys, "path", runtime_paths)
+    with _isolated_runtime_import_path(include_venv=True):
         result = scan_model_directory_or_file(str(ASSETS), cache_enabled=False)
     elapsed = time.perf_counter() - start
 
