@@ -45,8 +45,9 @@ of how many warnings or critical findings it produced. Missing-shard controls
 must be inconclusive both with a finding (exit 1) and without one (exit 2).
 
 Missing `h5py` skips the H5 controls in pytest. The scorecard lists skipped
-cases and exceptions separately, excludes them from detection and coverage
-counts, and exits nonzero for either or any mismatch. Run
+cases and errors separately. Exceptions and reported operational failures
+both count as errors. Skips and errors are excluded from detection and
+coverage counts. Any skip, error or mismatch fails the job. Run
 `uv run pytest tests/test_regression_corpus.py -k SAMPLE` with part of a case
 name to investigate. The artifact contains fixed expectations, outcomes and
 elapsed seconds. It omits scan evidence. Timings are informational and counts

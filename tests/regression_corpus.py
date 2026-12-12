@@ -175,14 +175,17 @@ def write_scorecard(path: Path, cases: list[Case]) -> bool:
         finally:
             row["seconds"] = perf_counter() - start
 
+        row["observed"] = asdict(actual)
+        if actual.operational_error:
+            row["status"] = "error"
+            totals["errors"] += 1
+            continue
         status = "passed" if actual == expected else "failed"
-        row.update(observed=asdict(actual), status=status)
+        row["status"] = status
         totals[status] += 1
         totals["misses"] += expected.matched and not actual.matched
         totals["false_alarms"] += not expected.alert and actual.alert
-        totals["complete"] += (
-            actual.success and not actual.inconclusive and not actual.operational_error and actual.files_scanned == 1
-        )
+        totals["complete"] += actual.success and not actual.inconclusive and actual.files_scanned == 1
         totals["inconclusive"] += actual.inconclusive
     report = {"totals": totals, "seconds": perf_counter() - started, "cases": rows}
     path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

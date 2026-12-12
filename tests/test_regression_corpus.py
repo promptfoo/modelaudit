@@ -39,10 +39,12 @@ def test_scorecard_rejects_wrong_detector_false_alarm_and_skip(tmp_path: Path, m
         Case("pickles/malicious_system_call.pkl", "S405"),
         Case("archives/path_traversal.zip"),
         Case("keras/safe_model.h5"),
+        Case("missing-fixture.pkl", "S201"),
     ]
     assert not write_scorecard(path, cases)
     scorecard = json.loads(path.read_text())
     assert scorecard["totals"]["misses"] == 1
     assert scorecard["totals"]["false_alarms"] == 1
     assert scorecard["totals"]["complete"] == 2
-    assert [row["status"] for row in scorecard["cases"]] == ["failed", "failed", "skipped"]
+    assert scorecard["totals"]["errors"] == 1
+    assert [row["status"] for row in scorecard["cases"]] == ["failed", "failed", "skipped", "error"]
