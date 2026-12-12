@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from tests.assets.generators.generate_safetensors_assets import generate_safetensors_assets
+from tests.helpers.pickle_framework import _isolated_runtime_import_path
 from tests.regression_corpus import ASSETS, CASES, EXPLOIT_TARGETS, SAMPLES, Case, observe, write_scorecard
 
 
@@ -22,7 +23,9 @@ def test_exploits_have_expected_targets() -> None:
 def test_committed_scan(case: Case, tmp_path: Path) -> None:
     if case.needs_h5py:
         pytest.importorskip("h5py")
-    assert observe(case, tmp_path) == case.expected
+    # Other workers can change checkout directories during framework source checks.
+    with _isolated_runtime_import_path(include_venv=True):
+        assert observe(case, tmp_path) == case.expected
 
 
 def test_committed_safetensors_assets_match_generator(tmp_path: Path) -> None:

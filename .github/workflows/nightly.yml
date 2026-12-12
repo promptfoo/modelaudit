@@ -64,8 +64,9 @@ jobs:
 
       - name: Sync dependencies
         id: sync
+        # Create dependency bytecode directories before parallel source-stability checks.
         run: >-
-          uv sync --locked --extra ${{ matrix.os == 'windows-latest' && 'all-ci-windows' || 'all-ci' }}
+          uv sync --locked --compile-bytecode --extra ${{ matrix.os == 'windows-latest' && 'all-ci-windows' || 'all-ci' }}
           ${{ matrix.python-version == '3.15' && '--extra h5' || '' }}
 
       - name: Verify H5 import

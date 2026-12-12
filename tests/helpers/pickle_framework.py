@@ -55,9 +55,10 @@ _SPEC.loader.exec_module(_fixtures)
 
 
 @contextmanager
-def _isolated_runtime_import_path() -> Iterator[None]:
-    """Keep unrelated checkout and framework changes out of synthetic source fingerprints."""
-    runtime_paths = [entry for entry in sys.path if Path(entry).is_relative_to(sys.base_prefix)]
+def _isolated_runtime_import_path(*, include_venv: bool = False) -> Iterator[None]:
+    """Ignore mutable checkout paths while retaining installed frameworks when needed."""
+    roots = (sys.base_prefix, sys.prefix) if include_venv else (sys.base_prefix,)
+    runtime_paths = [entry for entry in sys.path if any(Path(entry).is_relative_to(root) for root in roots)]
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(sys, "path", runtime_paths)
         yield
