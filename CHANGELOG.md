@@ -6,7 +6,51 @@ Features and fixes increment the patch version. Breaking changes increment the m
 
 ## [Unreleased]
 
-[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/v0.2.61...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit` from the repository root.
+[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/v0.3.0...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit` from the repository root.
+
+## [0.3.0](https://github.com/promptfoo/modelaudit/compare/v0.2.61...v0.3.0) (2026-12-12)
+
+<!-- release-note-source: 318123ac6661a80390905339a635b4c67388eb05 -->
+
+<!-- release-note-entries: 4 -->
+
+### Upgrade notes
+
+- Python 3.10 is no longer supported. Upgrade to standard CPython 3.11–3.15 before installing ModelAudit. All supported versions now require `filelock>=4.3.3` for Hugging Face downloads.
+- When ModelAudit and PickleScan release together, upgrading ModelAudit now requires at least the accompanying PickleScan version. If you pin `modelaudit-picklescan` separately, update that pin to include the new fixes.
+
+### Other changes
+
+- Text reports suggest next steps for incomplete scans caused by timeouts, missing dependencies or model shards, changed inputs or safety limits. Findings and exit codes stay the same. Diagnostics no longer warn about NumPy 2 by default. `modelaudit doctor --show-failed` reports h5py import errors even when the Keras scanners load. It suggests compatible builds for recognized NumPy binary incompatibilities.
+- Use `--format sarif --sarif-baseline FILE` to label current findings as new, unchanged or updated against a previous ModelAudit report. Comparison preserves the scan's findings and exit code.
+
+<details>
+<summary>All changes</summary>
+
+### ⚠ BREAKING CHANGES
+
+- ModelAudit and PickleScan require Python 3.11 or newer.
+
+### Features
+
+- compare SARIF findings with an optional local baseline ([#2178](https://github.com/promptfoo/modelaudit/issues/2178)) ([0eaab26](https://github.com/promptfoo/modelaudit/commit/0eaab26de03e7298333e9aa4e39ee28c96e961a8))
+- explain incomplete scans and optional parser failures ([#2185](https://github.com/promptfoo/modelaudit/issues/2185)) ([d41faa5](https://github.com/promptfoo/modelaudit/commit/d41faa564dae2ffba7db812d845da0b2ca56abe8))
+- require Python 3.11 or newer ([#2179](https://github.com/promptfoo/modelaudit/issues/2179)) ([318123a](https://github.com/promptfoo/modelaudit/commit/318123ac6661a80390905339a635b4c67388eb05))
+
+### Bug Fixes
+
+- bound trusted pickle probe work and isolate scanner tests ([#2177](https://github.com/promptfoo/modelaudit/issues/2177)) ([a668b18](https://github.com/promptfoo/modelaudit/commit/a668b185b39b525ab04394e726c271a009179261))
+- **release:** require the accompanying PickleScan version on joint releases ([#2186](https://github.com/promptfoo/modelaudit/issues/2186)) ([dcb083a](https://github.com/promptfoo/modelaudit/commit/dcb083a624f7b0f44c262fc6210bbc6ea01d73e5))
+
+### Performance Improvements
+
+- avoid repeated acronym backtracking in evidence parsing ([#2172](https://github.com/promptfoo/modelaudit/issues/2172)) ([2a72bc3](https://github.com/promptfoo/modelaudit/commit/2a72bc3cc3f766ca13cc26491df8ece17827f9b4))
+- reuse assignment walks during call graph analysis ([#2182](https://github.com/promptfoo/modelaudit/issues/2182)) ([c34a48b](https://github.com/promptfoo/modelaudit/commit/c34a48bdfac8448d1c276ca5d09ee5f74e540bd8))
+- reuse instruction paths for the original ZIP reader ([#2150](https://github.com/promptfoo/modelaudit/issues/2150)) ([f886a92](https://github.com/promptfoo/modelaudit/commit/f886a929a971570c1fa8c8fe9e14fdba34495b27))
+
+[Full comparison](https://github.com/promptfoo/modelaudit/compare/v0.2.61...v0.3.0)
+
+</details>
 
 ## [0.2.61](https://github.com/promptfoo/modelaudit/compare/v0.2.60...v0.2.61) (2026-12-10)
 
