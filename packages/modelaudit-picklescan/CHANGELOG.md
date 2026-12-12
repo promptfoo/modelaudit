@@ -6,7 +6,32 @@ Features and fixes increment the patch version. Breaking changes increment the m
 
 ## [Unreleased]
 
-[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.1.17...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit-picklescan` from the repository root.
+[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.1.18...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit-picklescan` from the repository root.
+
+## [0.1.18](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.1.17...modelaudit-picklescan-v0.1.18) (2026-12-11)
+
+<!-- release-note-source: a668b185b39b525ab04394e726c271a009179261 -->
+
+<!-- release-note-entries: 1 -->
+
+### Other changes
+
+- Avoid deep recursion when expanding a PyTorch ZIP storage probe filled with repeated NONE values.
+
+<details>
+<summary>All changes</summary>
+
+### Bug Fixes
+
+- bound trusted pickle probe work and isolate scanner tests ([#2177](https://github.com/promptfoo/modelaudit/issues/2177)) ([a668b18](https://github.com/promptfoo/modelaudit/commit/a668b185b39b525ab04394e726c271a009179261))
+
+### Performance Improvements
+
+- reuse instruction paths for the original ZIP reader ([#2150](https://github.com/promptfoo/modelaudit/issues/2150)) ([f886a92](https://github.com/promptfoo/modelaudit/commit/f886a929a971570c1fa8c8fe9e14fdba34495b27))
+
+[Full comparison](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.1.17...modelaudit-picklescan-v0.1.18)
+
+</details>
 
 ## [0.1.17](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.1.16...modelaudit-picklescan-v0.1.17) (2026-11-30)
 
