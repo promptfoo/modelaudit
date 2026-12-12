@@ -110,7 +110,23 @@ jobs:
         run: |
           uv sync --locked --extra all-ci
 
+      - name: Score the detection corpus
+        id: scorecard
+        env:
+          PROMPTFOO_DISABLE_TELEMETRY: "1"
+        run: uv run --no-sync python -m tests.regression_corpus "$RUNNER_TEMP/detection-quality.json"
+
+      - name: Upload detection scorecard
+        if: ${{ !cancelled() && steps.scorecard.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: detection-quality
+          path: ${{ runner.temp }}/detection-quality.json
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Run performance tests once without xdist
+        if: ${{ !cancelled() && steps.scorecard.outcome != 'skipped' }}
         run: |
           uv run --no-sync pytest -n 0 -m performance --tb=short --durations=20
 
