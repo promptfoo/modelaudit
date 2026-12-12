@@ -5112,6 +5112,8 @@ def _coverage_hints(summaries: list[tuple[str, str]]) -> list[str]:
                 ("_dependency_unavailable", "_dependency_missing", "_parser_unavailable", "_h5py_unavailable")
             ):
                 hints.add("Check the scanner's optional dependencies in a trusted environment, then rescan.")
+                if reason.endswith("_h5py_unavailable"):
+                    hints.add("Run 'modelaudit doctor --show-failed' to check why h5py could not load.")
             elif reason == "missing_model_shards":
                 hints.add("Collect all shards from the same model revision and scan them together.")
             elif reason == "timeout" or reason.endswith("_timeout"):
@@ -5120,7 +5122,9 @@ def _coverage_hints(summaries: list[tuple[str, str]]) -> list[str]:
                 ("_changed", "_changed_during_scan", "_changed_before_xml_scan", "_changed_during_xml_scan")
             ):
                 hints.add("The input changed. Rescan a stable copy of the complete artifact.")
-            elif reason.endswith(("_limit", "_limited", "_exceeded", "_budget_exhausted", "_probe_exhausted")):
+            elif reason in {"directory_owner_max_file_size", "directory_owner_max_total_size"} or reason.endswith(
+                ("_limit", "_limited", "_exceeded", "_budget_exhausted", "_probe_exhausted")
+            ):
                 hints.add("A safety limit stopped analysis. Review the unscanned content in an isolated environment.")
     return sorted(hints)
 
@@ -5291,8 +5295,8 @@ def _display_failure_details(summary: dict[str, Any]) -> None:
         click.echo("\nMissing Dependencies:")
         for scanner_id, info in summary["dependency_errors"].items():
             click.secho(f"  ❌ {_escape_terminal_text(scanner_id)}", fg="red")
-            click.echo(f"     Dependencies: {', '.join(info['dependencies'])}")
-            click.echo(f"     Install: {info['install_command']}")
+            click.echo(f"     Dependencies: {_escape_terminal_text(', '.join(info['dependencies']))}")
+            click.echo(f"     Install: {_escape_terminal_text(info['install_command'])}")
 
     # Show NumPy compatibility errors separately
     if summary["numpy_errors"]:
@@ -5473,7 +5477,7 @@ def _format_metadata_table(metadata: dict[str, Any], table_limit: int = 10) -> s
 @click.option(
     "--show-failed",
     is_flag=True,
-    help="Show detailed information about failed scanners",
+    help="Show detailed scanner and dependency import errors",
 )
 def doctor(show_failed: bool) -> None:
     """Diagnose scanner availability and dependencies"""
@@ -5518,7 +5522,7 @@ def doctor(show_failed: bool) -> None:
     if summary["loaded_scanner_list"]:
         click.echo("\n" + style_text("Available Scanners:", fg="green"))
         for scanner in summary["loaded_scanner_list"]:
-            click.echo(f"  ✅ {scanner}")
+            click.echo(f"  ✅ {_escape_terminal_text(scanner)}")
 
     # Enhanced recommendations
     if summary["failed_scanners"] > 0:
@@ -5534,12 +5538,28 @@ def doctor(show_failed: bool) -> None:
             all_missing_deps.update(dep_info.get("dependencies", []))
 
         if all_missing_deps:
-            click.echo(f"• Install missing dependencies: pip install modelaudit[{','.join(sorted(all_missing_deps))}]")
+            extras = _escape_terminal_text(",".join(sorted(all_missing_deps)))
+            click.echo(f"• Install missing dependencies: pip install modelaudit[{extras}]")
 
         click.echo("• Core functionality works even with missing optional dependencies")
         click.echo("• Run 'modelaudit doctor --show-failed' for detailed error messages")
     else:
         click.secho("\n✓ All scanners loaded successfully!", fg="green")
+
+    if {"keras_h5", "keras_zip"}.intersection(summary["loaded_scanner_list"]):
+        from .scanners import _is_numpy_compatibility_error
+        from .scanners._h5py import H5PY_IMPORT_ERROR, H5PY_MISSING
+
+        if H5PY_IMPORT_ERROR:
+            click.secho("\nKeras HDF5 inspection is unavailable because h5py failed to import.", fg="yellow")
+            if show_failed:
+                click.echo(f"  {_escape_terminal_text(H5PY_IMPORT_ERROR)}")
+            if H5PY_MISSING:
+                click.echo("  Install modelaudit[h5] to enable HDF5 inspection.")
+            elif _is_numpy_compatibility_error(" ".join(H5PY_IMPORT_ERROR.lower().split())):
+                click.echo("  Use a build of h5py compatible with the installed NumPy version.")
+            if not show_failed:
+                click.echo("  Run 'modelaudit doctor --show-failed' to see the import error.")
 
     record_command_used(
         "doctor",

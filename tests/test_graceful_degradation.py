@@ -1,7 +1,10 @@
 """Diagnostics when a scanner can't load."""
 
 import logging
+import os
+import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -10,6 +13,45 @@ from click.testing import CliRunner
 from modelaudit import scanners
 from modelaudit.cli import cli
 from modelaudit.scanners import ScannerRegistry
+
+
+@pytest.mark.parametrize(
+    ("failure", "evidence", "advice"),
+    [
+        (r'ValueError("numpy.dtype size changed\n\x1b[2J")', r"numpy.dtype size changed\n\x1b[2J", "build of h5py"),
+        ('ImportError("libhdf5 could not load")', "libhdf5 could not load", None),
+        ('ModuleNotFoundError("missing h5py", name="h5py")', "missing h5py", "modelaudit[h5]"),
+    ],
+)
+def test_doctor_reports_h5py_import_failure_separately(
+    tmp_path: Path, failure: str, evidence: str, advice: str | None
+) -> None:
+    (tmp_path / "h5py.py").write_text(f"raise {failure}\n")
+    script = """
+import logging, sys
+sys.path.insert(0, sys.argv[1])
+from modelaudit.cli import cli
+from modelaudit.scanners import _registry
+logging.basicConfig(level=logging.DEBUG)
+_registry._scanners = {key: _registry._scanners[key] for key in ("keras_h5", "keras_zip")}
+cli(["doctor", "--show-failed"])
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        env={**os.environ, "PYTHONIOENCODING": "utf-8", "PROMPTFOO_DISABLE_TELEMETRY": "1"},
+        capture_output=True,
+        encoding="utf-8",
+        timeout=60,
+        check=True,
+    )
+    assert "Failed to load: 0" in result.stdout
+    assert "keras_h5" in result.stdout and "keras_zip" in result.stdout
+    assert "HDF5 inspection" in result.stdout
+    assert result.stdout.count(evidence) == 1
+    assert "\x1b[2J" not in result.stdout
+    assert evidence.split(r"\n")[0] not in result.stderr
+    for hint in ("build of h5py", "modelaudit[h5]"):
+        assert (hint in result.stdout) == (advice == hint)
 
 
 @pytest.mark.parametrize(

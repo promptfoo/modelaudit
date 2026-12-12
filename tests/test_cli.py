@@ -3753,6 +3753,7 @@ def test_incomplete_coverage_explains_repeated_and_omitted_reasons_once() -> Non
     ("reason", "advice"),
     [
         ("keras_zip_embedded_weights_h5py_unavailable", "optional dependencies"),
+        ("keras_h5_h5py_unavailable", "doctor --show-failed"),
         ("openvino_weights_changed_before_xml_scan", "stable copy"),
         ("max_file_read_size_exceeded", "safety limit"),
         ("keras_zip_nested_layer_depth_exceeded", "safety limit"),
@@ -3774,6 +3775,18 @@ def test_pytorch_version_limit_explains_incomplete_coverage(tmp_path: Path) -> N
     result = CliRunner().invoke(cli, ["scan", "--no-cache", str(path)], catch_exceptions=False)
     assert result.exit_code == 2
     assert "pytorch_zip_version_metadata_size_limit" in result.output
+    assert result.output.count("A safety limit stopped analysis") == 1
+
+
+@pytest.mark.parametrize("limit", ["file", "total"])
+def test_directory_size_limit_explains_incomplete_coverage(tmp_path: Path, limit: str) -> None:
+    metadata = b'{"version":1,"format":"orbax"}'
+    (tmp_path / "metadata.json").write_bytes(metadata)
+    (tmp_path / "_CHECKPOINT").write_bytes(b"{}")
+    max_size = 1 if limit == "file" else len(metadata)
+    result = CliRunner().invoke(cli, ["scan", "--no-cache", "--max-size", str(max_size), str(tmp_path)])
+    assert result.exit_code == 2
+    assert f"directory_owner_max_{limit}_size" in result.output
     assert result.output.count("A safety limit stopped analysis") == 1
 
 
