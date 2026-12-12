@@ -4889,8 +4889,7 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
         if incomplete_count > 5:
             output_lines.append(f"    Additional coverage entries omitted: {incomplete_count - 5}")
         output_lines.append("  Review the affected files before loading them. JSON output includes scan details.")
-        for hint in _coverage_hints(incomplete_summaries):
-            output_lines.append(f"    • {hint}")
+        output_lines.extend(f"    • {hint}" for hint in _coverage_hints(incomplete_summaries))
 
     # Add security check statistics
     if "total_checks" in results and results["total_checks"] > 0:
@@ -5130,19 +5129,14 @@ def _coverage_hints(summaries: list[tuple[str, str]]) -> list[str]:
 
 
 def _incomplete_coverage_summaries(results: dict[str, Any]) -> list[tuple[str, str]]:
-    summaries: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    # Deduplicate in first-seen order across file metadata, issues and checks.
+    summaries: dict[tuple[str, str], None] = {}
 
     file_metadata = results.get("file_metadata")
     if isinstance(file_metadata, dict):
         for file_path, metadata in file_metadata.items():
             if metadata_has_incomplete_coverage(metadata):
-                _append_incomplete_coverage_summary(
-                    summaries,
-                    seen,
-                    str(file_path),
-                    _incomplete_coverage_reason(metadata),
-                )
+                summaries[str(file_path), _incomplete_coverage_reason(metadata)] = None
 
     for collection_name in ("issues", "checks"):
         records = results.get(collection_name)
@@ -5162,44 +5156,19 @@ def _incomplete_coverage_summaries(results: dict[str, Any]) -> list[tuple[str, s
                 or _get_issue_attr(record, "type")
                 or fallback_location
             )
-            _append_incomplete_coverage_summary(
-                summaries,
-                seen,
-                str(location),
-                _incomplete_coverage_reason(details),
-            )
+            summaries[str(location), _incomplete_coverage_reason(details)] = None
 
-    return summaries
-
-
-def _append_incomplete_coverage_summary(
-    summaries: list[tuple[str, str]],
-    seen: set[tuple[str, str]],
-    location: str,
-    reason: str,
-) -> None:
-    summary = (location, reason)
-    if summary in seen:
-        return
-    seen.add(summary)
-    summaries.append(summary)
+    return list(summaries)
 
 
 def _incomplete_coverage_reason(metadata: Any, *, _depth: int = 0) -> str:
     if not isinstance(metadata, dict):
         return "incomplete coverage"
 
-    reason = metadata.get("scan_outcome_reason")
-    if isinstance(reason, str) and reason:
-        return reason
-
-    reason = metadata.get("reason")
-    if isinstance(reason, str) and reason:
-        return reason
-
-    reason = metadata.get("incomplete_reason")
-    if isinstance(reason, str) and reason:
-        return reason
+    for key in ("scan_outcome_reason", "reason", "incomplete_reason"):
+        reason = metadata.get(key)
+        if isinstance(reason, str) and reason:
+            return reason
 
     reasons = metadata.get("scan_outcome_reasons")
     if isinstance(reasons, str) and reasons:
@@ -5532,13 +5501,11 @@ def doctor(show_failed: bool) -> None:
             affected = ", ".join(summary["numpy_errors"])
             click.echo(f"• Check which dependency of {_escape_terminal_text(affected)} failed to load with NumPy.")
 
-        # Aggregate missing dependencies with grouped installation command
-        all_missing_deps = set()
-        for dep_info in summary.get("dependency_errors", {}).values():
-            all_missing_deps.update(dep_info.get("dependencies", []))
-
-        if all_missing_deps:
-            extras = _escape_terminal_text(",".join(sorted(all_missing_deps)))
+        missing = {
+            dep for info in summary.get("dependency_errors", {}).values() for dep in info.get("dependencies", [])
+        }
+        if missing:
+            extras = _escape_terminal_text(",".join(sorted(missing)))
             click.echo(f"• Install missing dependencies: pip install modelaudit[{extras}]")
 
         click.echo("• Core functionality works even with missing optional dependencies")
@@ -5547,7 +5514,7 @@ def doctor(show_failed: bool) -> None:
         click.secho("\n✓ All scanners loaded successfully!", fg="green")
 
     if {"keras_h5", "keras_zip"}.intersection(summary["loaded_scanner_list"]):
-        from .scanners import _is_numpy_compatibility_error
+        from .scanners import _binary_incompatibility
         from .scanners._h5py import H5PY_IMPORT_ERROR, H5PY_MISSING
 
         if H5PY_IMPORT_ERROR:
@@ -5556,7 +5523,7 @@ def doctor(show_failed: bool) -> None:
                 click.echo(f"  {_escape_terminal_text(H5PY_IMPORT_ERROR)}")
             if H5PY_MISSING:
                 click.echo("  Install modelaudit[h5] to enable HDF5 inspection.")
-            elif _is_numpy_compatibility_error(" ".join(H5PY_IMPORT_ERROR.lower().split())):
+            elif _binary_incompatibility(H5PY_IMPORT_ERROR) == "numpy":
                 click.echo("  Use a build of h5py compatible with the installed NumPy version.")
             if not show_failed:
                 click.echo("  Run 'modelaudit doctor --show-failed' to see the import error.")

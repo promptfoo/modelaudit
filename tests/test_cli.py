@@ -3676,55 +3676,43 @@ def test_cli_reports_incomplete_routing_in_check_summary(tmp_path: Path, monkeyp
     assert check["details"]["scan_outcome_reason"] == "tensorflow_protobuf_routing_incomplete"
 
 
-def test_format_text_output_incomplete_coverage_without_findings_is_not_clean() -> None:
-    """Incomplete coverage without findings should not be presented as a clean scan."""
+def _incomplete_output(*, status: str = "SCAN COVERAGE INCOMPLETE", **fields: Any) -> str:
     results = {
         "files_scanned": 1,
         "bytes_scanned": 10,
         "duration": 0.1,
-        "total_checks": 31,
-        "passed_checks": 31,
-        "failed_checks": 0,
         "issues": [],
-        "file_metadata": {
-            "model.bin": {
-                "analysis_incomplete": True,
-                "scan_outcome_reasons": ["bounded_probe_exhausted"],
-            },
-        },
+        "file_metadata": {},
         "has_errors": False,
+        **fields,
     }
+    output = strip_ansi(format_text_output(results))
+    assert status in output
+    assert "Incomplete security coverage" in output
+    assert "Review the affected files before loading them" in output
+    assert "No security issues detected" not in output
+    assert "NO ISSUES FOUND" not in output
+    return output
 
-    output = format_text_output(results, verbose=False)
-    clean_output = strip_ansi(output)
-    assert "Success Rate" not in clean_output
-    assert "Incomplete security coverage" in clean_output
-    assert "bounded_probe_exhausted" in clean_output
-    assert "SCAN COVERAGE INCOMPLETE" in clean_output
-    assert "No security issues detected" not in clean_output
-    assert "NO ISSUES FOUND" not in clean_output
+
+def test_format_text_output_incomplete_coverage_without_findings_is_not_clean() -> None:
+    output = _incomplete_output(
+        total_checks=31,
+        passed_checks=31,
+        failed_checks=0,
+        file_metadata={"model.bin": {"analysis_incomplete": True, "scan_outcome_reasons": ["bounded_probe_exhausted"]}},
+    )
+    assert "Success Rate" not in output
+    assert "model.bin: bounded_probe_exhausted" in output
 
 
 def test_format_text_output_incomplete_coverage_with_security_findings_is_explicit() -> None:
-    """Security findings should remain visible when coverage is incomplete."""
-    results = {
-        "files_scanned": 1,
-        "bytes_scanned": 10,
-        "duration": 0.1,
-        "issues": [
-            {"message": "Dangerous pickle global", "severity": "warning", "location": "model.pkl"},
-        ],
-        "file_metadata": {"model.pkl": {"scan_outcome": "inconclusive"}},
-        "has_errors": False,
-    }
-
-    output = format_text_output(results, verbose=False)
-    clean_output = strip_ansi(output)
-    assert "Dangerous pickle global" in clean_output
-    assert "Incomplete security coverage" in clean_output
-    assert "Review the affected files before loading them" in clean_output
-    assert "WARNINGS DETECTED; COVERAGE INCOMPLETE" in clean_output
-    assert "NO ISSUES FOUND" not in clean_output
+    output = _incomplete_output(
+        status="WARNINGS DETECTED; COVERAGE INCOMPLETE",
+        issues=[{"message": "Dangerous pickle global", "severity": "warning", "location": "model.pkl"}],
+        file_metadata={"model.pkl": {"scan_outcome": "inconclusive"}},
+    )
+    assert "Dangerous pickle global" in output
 
 
 def test_incomplete_coverage_explains_repeated_and_omitted_reasons_once() -> None:
@@ -3739,7 +3727,9 @@ def test_incomplete_coverage_explains_repeated_and_omitted_reasons_once() -> Non
     metadata = {
         str(i): {"scan_outcome": "inconclusive", "scan_outcome_reasons": codes} for i, codes in enumerate(reasons)
     }
-    output = strip_ansi(format_text_output({"files_scanned": len(metadata), "file_metadata": metadata}))
+    duplicate = {"location": "0", "details": metadata["0"]}
+    output = _incomplete_output(files_scanned=len(metadata), file_metadata=metadata, checks=[duplicate])
+    assert output.count("0: onnx_dependency_unavailable") == 1
     assert "unknown_reason" in output
     assert "Additional coverage entries omitted: 1" in output
     assert output.count("optional dependencies") == 1
@@ -3793,66 +3783,30 @@ def test_directory_size_limit_explains_incomplete_coverage(tmp_path: Path, limit
 
 
 def test_format_text_output_issue_only_incomplete_coverage_without_findings_is_not_clean() -> None:
-    """Issue details should surface incomplete coverage even without file metadata."""
-    results = {
-        "files_scanned": 1,
-        "bytes_scanned": 10,
-        "duration": 0.1,
-        "issues": [
-            {
-                "message": "DVC output limit exceeded - not all declared outputs were scanned",
-                "severity": "info",
-                "location": "model.dvc",
-                "type": "dvc_output_limit_exceeded",
-                "details": {
-                    "analysis_incomplete": True,
-                    "scan_outcome": "inconclusive",
-                    "reason": "dvc_output_limit_exceeded",
-                },
-            },
-        ],
-        "checks": [],
-        "file_metadata": {},
-        "has_errors": False,
+    issue = {
+        "message": "DVC output limit exceeded - not all declared outputs were scanned",
+        "severity": "info",
+        "location": "model.dvc",
+        "type": "dvc_output_limit_exceeded",
+        "details": {"analysis_incomplete": True, "scan_outcome": "inconclusive", "reason": "dvc_output_limit_exceeded"},
     }
+    assert "model.dvc: dvc_output_limit_exceeded" in _incomplete_output(issues=[issue], checks=[])
 
-    output = format_text_output(results, verbose=False)
-    clean_output = strip_ansi(output)
-    assert "Incomplete security coverage" in clean_output
-    assert "model.dvc: dvc_output_limit_exceeded" in clean_output
-    assert "SCAN COVERAGE INCOMPLETE" in clean_output
-    assert "No security issues detected" not in clean_output
-    assert "NO ISSUES FOUND" not in clean_output
+
+def _dvc_check(details: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": "DVC Output Resolution",
+        "status": "failed",
+        "message": "DVC output resolution incomplete",
+        "severity": "info",
+        "location": "model.dvc",
+        "details": details,
+    }
 
 
 def test_format_text_output_check_only_incomplete_coverage_without_findings_is_not_clean() -> None:
-    """Check details should surface incomplete coverage even without file metadata."""
-    results = {
-        "files_scanned": 1,
-        "bytes_scanned": 10,
-        "duration": 0.1,
-        "issues": [],
-        "checks": [
-            {
-                "name": "DVC Output Resolution",
-                "status": "failed",
-                "message": "DVC output resolution incomplete",
-                "severity": "info",
-                "location": "model.dvc",
-                "details": {"analysis_incomplete": True, "scan_outcome_reason": "dvc_analysis_incomplete"},
-            },
-        ],
-        "file_metadata": {},
-        "has_errors": False,
-    }
-
-    output = format_text_output(results, verbose=False)
-    clean_output = strip_ansi(output)
-    assert "Incomplete security coverage" in clean_output
-    assert "model.dvc: dvc_analysis_incomplete" in clean_output
-    assert "SCAN COVERAGE INCOMPLETE" in clean_output
-    assert "No security issues detected" not in clean_output
-    assert "NO ISSUES FOUND" not in clean_output
+    check = _dvc_check({"analysis_incomplete": True, "scan_outcome_reason": "dvc_analysis_incomplete"})
+    assert "model.dvc: dvc_analysis_incomplete" in _incomplete_output(checks=[check])
 
 
 def test_format_text_output_skipped_check_bare_analysis_incomplete_remains_clean() -> None:
@@ -3863,48 +3817,20 @@ def test_format_text_output_skipped_check_bare_analysis_incomplete_remains_clean
 
 
 def test_format_text_output_consolidated_check_incomplete_coverage_is_not_clean() -> None:
-    """Consolidated check findings should still surface incomplete coverage."""
-    results = {
-        "files_scanned": 1,
-        "bytes_scanned": 10,
-        "duration": 0.1,
-        "issues": [],
-        "checks": [
-            {
-                "name": "DVC Output Resolution",
-                "status": "failed",
-                "message": "DVC output resolution incomplete",
-                "severity": "info",
-                "location": "model.dvc",
-                "details": {
-                    "component_count": 2,
-                    "findings": [
-                        {"analysis_incomplete": True, "scan_outcome_reason": "dvc_output_limit_exceeded"},
-                        {"component": "covered-sibling"},
-                    ],
-                },
-            },
-        ],
-        "file_metadata": {},
-        "has_errors": False,
-    }
-
-    output = format_text_output(results, verbose=False)
-    clean_output = strip_ansi(output)
-    assert "Incomplete security coverage" in clean_output
-    assert "model.dvc: dvc_output_limit_exceeded" in clean_output
-    assert "SCAN COVERAGE INCOMPLETE" in clean_output
-    assert "No security issues detected" not in clean_output
-    assert "NO ISSUES FOUND" not in clean_output
+    findings = [
+        {"analysis_incomplete": True, "scan_outcome_reason": "dvc_output_limit_exceeded"},
+        {"component": "covered-sibling"},
+    ]
+    check = _dvc_check({"component_count": 2, "findings": findings})
+    assert "model.dvc: dvc_output_limit_exceeded" in _incomplete_output(checks=[check])
 
 
 def test_format_text_output_issue_only_incomplete_coverage_with_security_findings_is_explicit() -> None:
-    """Issue-only coverage gaps should not hide security findings."""
-    results = {
-        "files_scanned": 2,
-        "bytes_scanned": 20,
-        "duration": 0.1,
-        "issues": [
+    output = _incomplete_output(
+        status="WARNINGS DETECTED; COVERAGE INCOMPLETE",
+        files_scanned=2,
+        bytes_scanned=20,
+        issues=[
             {
                 "message": "DVC output resolution incomplete",
                 "severity": "info",
@@ -3913,16 +3839,8 @@ def test_format_text_output_issue_only_incomplete_coverage_with_security_finding
             },
             {"message": "Dangerous pickle global", "severity": "warning", "location": "payload.pkl"},
         ],
-        "file_metadata": {},
-        "has_errors": False,
-    }
-
-    output = format_text_output(results, verbose=False)
-    clean_output = strip_ansi(output)
-    assert "Dangerous pickle global" in clean_output
-    assert "Incomplete security coverage" in clean_output
-    assert "WARNINGS DETECTED; COVERAGE INCOMPLETE" in clean_output
-    assert "NO ISSUES FOUND" not in clean_output
+    )
+    assert "Dangerous pickle global" in output
 
 
 def test_format_text_output_runtime_version_skip_does_not_report_incomplete_coverage() -> None:
@@ -3934,31 +3852,15 @@ def test_format_text_output_runtime_version_skip_does_not_report_incomplete_cove
 
 def test_format_text_output_skipped_bare_analysis_incomplete_reports_coverage() -> None:
     """Skipped incomplete checks without runtime-version metadata still fail closed."""
-    results = {
-        "files_scanned": 1,
-        "bytes_scanned": 10,
-        "duration": 0.1,
-        "issues": [],
-        "checks": [
-            {
-                "name": "Embedded Secret Scan",
-                "status": "skipped",
-                "message": "Embedded secret scan skipped after bounded read",
-                "severity": "info",
-                "location": "model.bin",
-                "details": {"analysis_incomplete": True},
-            }
-        ],
-        "file_metadata": {},
-        "has_errors": False,
+    check = {
+        "name": "Embedded Secret Scan",
+        "status": "skipped",
+        "message": "Embedded secret scan skipped after bounded read",
+        "severity": "info",
+        "location": "model.bin",
+        "details": {"analysis_incomplete": True},
     }
-
-    output = format_text_output(results, verbose=False)
-    clean_output = strip_ansi(output)
-    assert "Incomplete security coverage" in clean_output
-    assert "model.bin: analysis_incomplete" in clean_output
-    assert "SCAN COVERAGE INCOMPLETE" in clean_output
-    assert "NO ISSUES FOUND" not in clean_output
+    assert "model.bin: analysis_incomplete" in _incomplete_output(checks=[check])
 
 
 def test_text_cli_incomplete_coverage_path_status_is_not_clean(tmp_path: Path) -> None:

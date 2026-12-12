@@ -5,7 +5,7 @@ import warnings
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ..scanner_registry_metadata import get_scanner_registry_metadata
 from ..scanner_selection import ScannerSelectionPolicy, allows_zip_structure_analysis, policy_from_config
@@ -48,27 +48,19 @@ _READ_FAILURE_AWARE_UNREADABLE_EXTENSION_OWNERS = {
 }
 
 
-def _check_numpy_compatibility() -> tuple[bool, str]:
-    """Report whether NumPy imports. Scanner loads reveal binary compatibility errors."""
-    try:
-        import numpy as np
-
-        return True, f"NumPy {np.__version__} detected."
-    except ImportError:
-        return False, "NumPy not available."
-
-
-def _is_numpy_compatibility_error(error_str: str) -> bool:
-    """Recognize NumPy ABI failures in a normalized exception message."""
-    numpy_indicators = [
-        "_array_api not found",
-        "numpy.dtype size changed",
-        "compiled using numpy 1.x cannot be run in numpy 2",
-        "compiled against numpy",
-    ]
-    return any(indicator in error_str for indicator in numpy_indicators) or (
-        "binary incompatibility" in error_str and "numpy" in error_str
-    )
+def _binary_incompatibility(message: str) -> Literal["numpy", "other"] | None:
+    """Distinguish NumPy ABI failures from unrelated build errors."""
+    error = " ".join(message.lower().split())
+    if (
+        "_array_api not found" in error
+        or "numpy.dtype size changed" in error
+        or "compiled using numpy 1.x cannot be run in numpy 2" in error
+        or "compiled against numpy" in error
+    ):
+        return "numpy"
+    if "binary incompatibility" in error:
+        return "numpy" if "numpy" in error else "other"
+    return None
 
 
 class ScannerRegistry:
@@ -84,19 +76,8 @@ class ScannerRegistry:
         self._loaded_scanners: dict[str, type[BaseScanner]] = {}
         self._failed_scanners: dict[str, str] = {}  # Track failed scanner loads
         self._lock = threading.Lock()
-        self._numpy_compatible: bool | None = None  # Lazy initialization
-        self._numpy_status: str | None = None
+        self._numpy_status: tuple[bool, str] | None = None
         self._init_registry()
-
-    def _ensure_numpy_status(self) -> None:
-        """Lazy initialization of NumPy compatibility status."""
-        if self._numpy_compatible is None:
-            try:
-                self._numpy_compatible, self._numpy_status = _check_numpy_compatibility()
-            except RecursionError:
-                # Handle environments with very low recursion limits
-                self._numpy_compatible = False
-                self._numpy_status = "NumPy compatibility check failed due to low recursion limit"
 
     def _init_registry(self) -> None:
         """Initialize the scanner registry from descriptor metadata."""
@@ -141,8 +122,8 @@ class ScannerRegistry:
 
             except Exception as e:
                 scanner_deps = scanner_info.get("dependencies", [])
-                normalized_error = " ".join(str(e).lower().split())
-                if _is_numpy_compatibility_error(normalized_error):
+                incompatibility = _binary_incompatibility(str(e))
+                if incompatibility == "numpy":
                     if scanner_info.get("numpy_sensitive", False):
                         error_msg = f"Scanner {scanner_id} failed due to NumPy compatibility issue ({e})"
                         logger.debug("Scanner unavailable due to a NumPy compatibility issue")
@@ -150,7 +131,7 @@ class ScannerRegistry:
                         error_msg = f"Scanner {scanner_id} failed with NumPy compatibility error: {e}"
                         logger.warning("Scanner failed with an unexpected NumPy compatibility issue")
                     error_msg += ". Use a build of the failing dependency that supports ModelAudit's NumPy version."
-                elif "binary incompatibility" in normalized_error:
+                elif incompatibility == "other":
                     error_msg = f"Scanner {scanner_id} failed to load: {e}. Check the affected dependency's build."
                     logger.debug("Scanner unavailable due to a binary incompatibility")
                 elif isinstance(e, ImportError):
@@ -444,12 +425,9 @@ class ScannerRegistry:
                 dependencies = scanner_info.get("dependencies", [])
 
                 # Categorize errors for better reporting
-                if "NumPy compatibility" in error_msg or "numpy" in error_msg.lower():
+                if "numpy" in error_msg.lower():
                     numpy_errors[scanner_id] = error_msg
-                elif dependencies and (
-                    "requires dependencies" in error_msg
-                    or (isinstance(error_msg, str) and "pip install modelaudit[" in error_msg)
-                ):
+                elif dependencies and ("requires dependencies" in error_msg or "pip install modelaudit[" in error_msg):
                     dependency_errors[scanner_id] = {
                         "error": error_msg,
                         "dependencies": dependencies,
@@ -470,12 +448,17 @@ class ScannerRegistry:
         }
 
     def get_numpy_status(self) -> tuple[bool, str]:
-        """Get NumPy compatibility status"""
-        self._ensure_numpy_status()  # Lazy initialization
-        # After lazy initialization, these are guaranteed to be non-None
-        assert self._numpy_compatible is not None
-        assert self._numpy_status is not None
-        return self._numpy_compatible, self._numpy_status
+        """Report whether NumPy imports. Scanner loads reveal binary compatibility errors."""
+        if self._numpy_status is None:
+            try:
+                import numpy as np
+
+                self._numpy_status = True, f"NumPy {np.__version__} detected."
+            except ImportError:
+                self._numpy_status = False, "NumPy not available."
+            except RecursionError:
+                self._numpy_status = False, "NumPy compatibility check failed due to low recursion limit"
+        return self._numpy_status
 
     @staticmethod
     def _is_content_routed_filename(filename: str, scanner_info: dict[str, Any]) -> bool:
