@@ -152,6 +152,7 @@ def test_debug_displays_raw_proxy_but_only_presence_of_service_credentials(monke
     assert f"Python {platform.python_version()}" in diagnosis
     assert "ML frameworks" in diagnosis
     assert "1/1 scanners available" in diagnosis
+    assert f"✅ NumPy {version('numpy')}" in diagnosis
     assert "Authenticated via modelaudit-env" in diagnosis
 
 
@@ -230,9 +231,14 @@ def test_failed_cache_and_auth_still_allow_scanner_diagnostics() -> None:
 def test_doctor_summarizes_healthy_registry() -> None:
     output = _run("doctor")
     assert f"Python version: {sys.version.split()[0]}" in output
-    assert "NumPy status:" in output
+    assert f"NumPy status: NumPy {version('numpy')} detected." in output.splitlines()
     assert "Total scanners: 1" in output
     assert "Loaded successfully: 1" in output
     assert "Failed to load: 0" in output
     assert "pickle" in output
     assert "All scanners loaded successfully" in output
+
+
+def test_doctor_still_reports_an_unavailable_numpy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "numpy", None)
+    assert "NumPy not available" in _run("doctor")

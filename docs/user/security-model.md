@@ -77,11 +77,24 @@ finding details alongside the reported severity and source location. Exposed cre
 including credentials in URLs, can still produce alerts. An incomplete scan can still
 exit with code 2.
 
-Exit codes:
+## Interpreting an incomplete scan
 
-- `0`: No issues found
-- `1`: Issues found
-- `2`: Scan error
+Check coverage alongside the findings. An incomplete scan can identify a dangerous
+call and still leave other content unanalyzed. The text summary shows up to five
+locations and reasons. Use `modelaudit scan --format json` with the same inputs
+to inspect file metadata, checks and issues. Review the gaps before loading any
+affected artifact. Keep the report private because it can include secrets.
+
+A regular scan uses the following exit codes by default.
+
+- `0` means no warning or critical findings and no reported coverage gap.
+- `1` means security findings were reported. Coverage can still be incomplete.
+- `2` means an operational error, or an unsuccessful or inconclusive scan
+  without security findings. Scanning no files can also return `2`.
+
+If files changed during analysis, rescan a stable copy including its companion
+files. If a parser is missing, check the scanner's optional dependencies in a
+trusted environment. Keep resource limits in place for untrusted models.
 
 ## Recommended usage pattern
 

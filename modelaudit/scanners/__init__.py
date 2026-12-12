@@ -49,35 +49,26 @@ _READ_FAILURE_AWARE_UNREADABLE_EXTENSION_OWNERS = {
 
 
 def _check_numpy_compatibility() -> tuple[bool, str]:
-    """Check NumPy version compatibility and return status with message"""
+    """Report whether NumPy imports. Scanner loads reveal binary compatibility errors."""
     try:
         import numpy as np
 
-        numpy_version = np.__version__
-        major_version = int(numpy_version.split(".")[0])
-
-        if major_version >= 2:
-            return (
-                False,
-                f"NumPy {numpy_version} detected. Some ML frameworks may require NumPy < 2.0 for compatibility.",
-            )
-
-        return True, f"NumPy {numpy_version} detected (compatible)."
+        return True, f"NumPy {np.__version__} detected."
     except ImportError:
         return False, "NumPy not available."
 
 
-def _is_numpy_compatibility_error(exception: Exception) -> bool:
-    """Check if an exception is related to NumPy compatibility issues"""
-    error_str = str(exception).lower()
+def _is_numpy_compatibility_error(error_str: str) -> bool:
+    """Recognize NumPy ABI failures in a normalized exception message."""
     numpy_indicators = [
         "_array_api not found",
         "numpy.dtype size changed",
         "compiled using numpy 1.x cannot be run in numpy 2",
         "compiled against numpy",
-        "binary incompatibility",
     ]
-    return any(indicator in error_str for indicator in numpy_indicators)
+    return any(indicator in error_str for indicator in numpy_indicators) or (
+        "binary incompatibility" in error_str and "numpy" in error_str
+    )
 
 
 class ScannerRegistry:
@@ -148,44 +139,30 @@ class ScannerRegistry:
                 logger.debug("Scanner loaded successfully")
                 return scanner_class
 
-            except ImportError as e:
-                # Missing dependency - provide helpful message
-                scanner_deps = scanner_info.get("dependencies", [])
-                is_numpy_sensitive = scanner_info.get("numpy_sensitive", False)
-
-                if scanner_deps:
-                    error_msg = (
-                        f"Scanner {scanner_id} requires dependencies: {scanner_deps}. "
-                        f"Install with 'pip install modelaudit[{','.join(scanner_deps)}]'"
-                    )
-                else:
-                    error_msg = f"Scanner {scanner_id} import failed: {e}"
-
-                self._failed_scanners[scanner_id] = error_msg
-
-                # For expected dependency issues, use debug level
-                if scanner_deps or (is_numpy_sensitive and _is_numpy_compatibility_error(e)):
-                    logger.debug("Scanner unavailable due to an optional dependency or compatibility issue")
-                else:
-                    logger.debug("Scanner unavailable during lazy loading")
-
-                return None
-
             except Exception as e:
-                # Unexpected error - provide detailed information
-                is_numpy_sensitive = scanner_info.get("numpy_sensitive", False)
-
-                if _is_numpy_compatibility_error(e):
-                    if is_numpy_sensitive:
-                        self._ensure_numpy_status()  # Lazy initialization
-                        error_msg = (
-                            f"Scanner {scanner_id} failed due to NumPy compatibility issue. "
-                            f"{self._numpy_status} Consider using 'pip install numpy<2.0' if needed."
-                        )
+                scanner_deps = scanner_info.get("dependencies", [])
+                normalized_error = " ".join(str(e).lower().split())
+                if _is_numpy_compatibility_error(normalized_error):
+                    if scanner_info.get("numpy_sensitive", False):
+                        error_msg = f"Scanner {scanner_id} failed due to NumPy compatibility issue ({e})"
                         logger.debug("Scanner unavailable due to a NumPy compatibility issue")
                     else:
                         error_msg = f"Scanner {scanner_id} failed with NumPy compatibility error: {e}"
                         logger.warning("Scanner failed with an unexpected NumPy compatibility issue")
+                    error_msg += ". Use a build of the failing dependency that supports ModelAudit's NumPy version."
+                elif "binary incompatibility" in normalized_error:
+                    error_msg = f"Scanner {scanner_id} failed to load: {e}. Check the affected dependency's build."
+                    logger.debug("Scanner unavailable due to a binary incompatibility")
+                elif isinstance(e, ImportError):
+                    if scanner_deps:
+                        error_msg = (
+                            f"Scanner {scanner_id} requires dependencies: {scanner_deps}. "
+                            f"Install with 'pip install modelaudit[{','.join(scanner_deps)}]'"
+                        )
+                        logger.debug("Scanner unavailable due to an optional dependency or compatibility issue")
+                    else:
+                        error_msg = f"Scanner {scanner_id} import failed: {e}"
+                        logger.debug("Scanner unavailable during lazy loading")
                 elif isinstance(e, AttributeError):
                     error_msg = f"Scanner class {scanner_info['class']} not found in {scanner_info['module']}: {e}"
                     logger.warning("Scanner class could not be loaded")

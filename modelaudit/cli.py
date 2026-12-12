@@ -4887,7 +4887,10 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
             output_lines.append(f"    • {_escape_terminal_text(file_path)}: {_escape_terminal_text(reason)}")
         incomplete_count = len(incomplete_summaries)
         if incomplete_count > 5:
-            output_lines.append(f"    ... and {incomplete_count - 5} more incomplete files")
+            output_lines.append(f"    Additional coverage entries omitted: {incomplete_count - 5}")
+        output_lines.append("  Review the affected files before loading them. JSON output includes scan details.")
+        for hint in _coverage_hints(incomplete_summaries):
+            output_lines.append(f"    • {hint}")
 
     # Add security check statistics
     if "total_checks" in results and results["total_checks"] > 0:
@@ -5100,6 +5103,28 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
     return "\n".join(output_lines)
 
 
+def _coverage_hints(summaries: list[tuple[str, str]]) -> list[str]:
+    """Explain known reason codes once per scan without interpreting paths or running commands."""
+    hints: set[str] = set()
+    for _, reasons in summaries:
+        for reason in reasons.split(", "):
+            if reason == "missing_dependency" or reason.endswith(
+                ("_dependency_unavailable", "_dependency_missing", "_parser_unavailable", "_h5py_unavailable")
+            ):
+                hints.add("Check the scanner's optional dependencies in a trusted environment, then rescan.")
+            elif reason == "missing_model_shards":
+                hints.add("Collect all shards from the same model revision and scan them together.")
+            elif reason == "timeout" or reason.endswith("_timeout"):
+                hints.add("The scan timed out. Retry the affected artifact on its own with a bounded time budget.")
+            elif reason.startswith("source_changed_") or reason.endswith(
+                ("_changed", "_changed_during_scan", "_changed_before_xml_scan", "_changed_during_xml_scan")
+            ):
+                hints.add("The input changed. Rescan a stable copy of the complete artifact.")
+            elif reason.endswith(("_limit", "_limited", "_exceeded", "_budget_exhausted", "_probe_exhausted")):
+                hints.add("A safety limit stopped analysis. Review the unscanned content in an isolated environment.")
+    return sorted(hints)
+
+
 def _incomplete_coverage_summaries(results: dict[str, Any]) -> list[tuple[str, str]]:
     summaries: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -5265,7 +5290,7 @@ def _display_failure_details(summary: dict[str, Any]) -> None:
     if summary["dependency_errors"]:
         click.echo("\nMissing Dependencies:")
         for scanner_id, info in summary["dependency_errors"].items():
-            click.secho(f"  ❌ {scanner_id}", fg="red")
+            click.secho(f"  ❌ {_escape_terminal_text(scanner_id)}", fg="red")
             click.echo(f"     Dependencies: {', '.join(info['dependencies'])}")
             click.echo(f"     Install: {info['install_command']}")
 
@@ -5273,8 +5298,8 @@ def _display_failure_details(summary: dict[str, Any]) -> None:
     if summary["numpy_errors"]:
         click.echo("\nNumPy Compatibility Issues:")
         for scanner_id, error in summary["numpy_errors"].items():
-            click.secho(f"  ⚠️  {scanner_id}", fg="yellow")
-            click.echo(f"     {error}")
+            click.secho(f"  ⚠️  {_escape_terminal_text(scanner_id)}", fg="yellow")
+            click.echo(f"     {_escape_terminal_text(error)}")
 
     # Show other errors
     other_errors = {
@@ -5285,8 +5310,8 @@ def _display_failure_details(summary: dict[str, Any]) -> None:
     if other_errors:
         click.echo("\nOther Issues:")
         for scanner_id, error_msg in other_errors.items():
-            click.secho(f"  ❌ {scanner_id}", fg="red")
-            click.echo(f"     {error_msg}")
+            click.secho(f"  ❌ {_escape_terminal_text(scanner_id)}", fg="red")
+            click.echo(f"     {_escape_terminal_text(error_msg)}")
 
 
 @cli.command("metadata")
@@ -5465,7 +5490,7 @@ def doctor(show_failed: bool) -> None:
     numpy_compatible, numpy_status = _registry.get_numpy_status()
     numpy_color = "green" if numpy_compatible else "yellow"
     click.echo("NumPy status: ", nl=False)
-    click.secho(numpy_status, fg=numpy_color)
+    click.secho(_escape_terminal_text(numpy_status), fg=numpy_color)
 
     # Get comprehensive summary
     summary = _registry.get_available_scanners_summary()
@@ -5499,11 +5524,9 @@ def doctor(show_failed: bool) -> None:
     if summary["failed_scanners"] > 0:
         click.echo("\n" + style_text("Recommendations:", fg="blue"))
 
-        # Check for NumPy compatibility issues
-        if summary.get("numpy_errors"):
-            click.echo("• NumPy compatibility issues detected:")
-            click.echo("  For NumPy 1.x compatibility: pip install 'numpy<2.0'")
-            click.echo("  Then reinstall ML frameworks: pip install --force-reinstall tensorflow torch h5py")
+        if summary.get("numpy_errors") and not show_failed:
+            affected = ", ".join(summary["numpy_errors"])
+            click.echo(f"• Check which dependency of {_escape_terminal_text(affected)} failed to load with NumPy.")
 
         # Aggregate missing dependencies with grouped installation command
         all_missing_deps = set()
@@ -5861,12 +5884,7 @@ def _format_debug_output(debug_info: dict[str, Any], verbose: bool) -> str:
     # NumPy status (get from dependencies)
     numpy_version = ml_frameworks.get("numpy")
     if numpy_version:
-        # NumPy 2.x may have compatibility issues with some ML frameworks
-        major_version = int(numpy_version.split(".")[0]) if numpy_version else 0
-        if major_version >= 2:
-            lines.append(style_text(f"  ⚠️  NumPy {numpy_version} (v2 may have ML framework issues)", fg="yellow"))
-        else:
-            lines.append(f"  ✅ NumPy {numpy_version}")
+        lines.append(f"  ✅ NumPy {_escape_terminal_text(numpy_version)}")
     else:
         lines.append(style_text("  ⚠️  NumPy not installed", fg="yellow"))
 
