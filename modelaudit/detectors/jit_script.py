@@ -1737,6 +1737,21 @@ def _priority_alias_usage_lines(
     uncertain_builtin_dict_mapping_setitem_aliases: set[str] = set()
     builtin_dict_descriptor_setdefault_aliases: set[str] = set()
     uncertain_builtin_dict_descriptor_setdefault_aliases: set[str] = set()
+    builtin_dict_mutators = (
+        ("descriptor", builtin_dict_update_aliases, uncertain_builtin_dict_update_aliases),
+        ("mapping", builtin_dict_mapping_update_aliases, uncertain_builtin_dict_mapping_update_aliases),
+        (
+            "descriptor_setitem",
+            builtin_dict_descriptor_setitem_aliases,
+            uncertain_builtin_dict_descriptor_setitem_aliases,
+        ),
+        (
+            "descriptor_setdefault",
+            builtin_dict_descriptor_setdefault_aliases,
+            uncertain_builtin_dict_descriptor_setdefault_aliases,
+        ),
+        ("mapping_setitem", builtin_dict_mapping_setitem_aliases, uncertain_builtin_dict_mapping_setitem_aliases),
+    )
     builtin_mapping_state_spans: dict[str, tuple[int, int]] = {}
     runpy_namespace_owner_names = {alias.decode("utf-8") for alias in aliases}
     deferred_annotations = deferred_annotations or (
@@ -2533,6 +2548,75 @@ def _priority_alias_usage_lines(
             for start, end in spans
         )
 
+    runpy_namespace_aliases = {
+        "update": runpy_namespace_update_aliases,
+        "setitem": runpy_namespace_setitem_aliases,
+        "setdefault": runpy_namespace_setdefault_aliases,
+        "delete": runpy_namespace_delete_aliases,
+    }
+
+    def bind_runpy_namespace_alias(name: str, owner: str, kind: str) -> None:
+        # A mapping and its bound update method share the update alias table.
+        destination = runpy_namespace_aliases["update" if kind == "mapping" else kind]
+        for bindings in runpy_namespace_aliases.values():
+            if bindings is destination:
+                bindings[name] = owner
+            else:
+                bindings.pop(name, None)
+
+    typed_mutators = (
+        (("setdefault",), typed_member_setdefault_aliases),
+        (("__setitem__",), typed_member_setitem_aliases),
+        (("update",), typed_member_update_aliases),
+        (("pop", "__delitem__"), typed_member_delete_aliases),
+    )
+
+    def clear_typed_mapping_aliases(name: str) -> None:
+        typed_member_mapping_aliases.pop(name, None)
+        for _, bindings in typed_mutators:
+            bindings.pop(name, None)
+
+    def typed_mapping_owner(reference: str | None) -> str | None:
+        if reference is not None and reference.endswith(".__dict__"):
+            owner = reference.removesuffix(".__dict__")
+            return owner if owner in retained_alias_names else None
+        return typed_member_mapping_aliases.get(reference or "")
+
+    def typed_mutator_owner(reference: str | None, methods: tuple[str, ...]) -> str | None:
+        if reference is not None:
+            mapping, separator, method = reference.rpartition(".")
+            if separator and method in methods:
+                return typed_mapping_owner(mapping)
+        return None
+
+    def bind_typed_mapping_aliases(
+        name: str, reference: str | None, forwarded: str | None, *, replay: bool = False
+    ) -> None:
+        # Replay clears defined names before processing the statement's bindings.
+        owner = typed_mapping_owner(reference)
+        if owner is not None:
+            typed_member_mapping_aliases[name] = owner
+        elif not replay:
+            typed_member_mapping_aliases.pop(name, None)
+        for methods, bindings in typed_mutators:
+            owner = typed_mutator_owner(reference, methods)
+            if owner is None:
+                owner = bindings.get(forwarded or "")
+            if owner is not None:
+                bindings[name] = owner
+            elif not replay:
+                bindings.pop(name, None)
+
+    def bind_vars_delete_alias(statement: bytes, name: str | None = None) -> None:
+        match = re.match(
+            rb"\s*([A-Za-z_]\w*)\s*=\s*vars\s*\(\s*([A-Za-z_]\w*)\s*\)\s*\.\s*(?:pop|__delitem__)\b",
+            statement.lstrip(b"\x00\xff"),
+        )
+        if match is not None and "vars" not in shadowed_builtin_helper_names | uncertain_builtin_helper_names:
+            owner = match.group(2).decode("utf-8")
+            if owner in retained_alias_names:
+                typed_member_delete_aliases[name or match.group(1).decode("utf-8")] = owner
+
     def update_pre_replay_deletion_state(statement: bytes, span: tuple[int, int]) -> None:
         binding_name = _simple_late_binding_name(statement)
         descriptor_reference = _simple_late_assignment_value_reference(statement)
@@ -2543,25 +2627,10 @@ def _priority_alias_usage_lines(
             runpy_namespace_delete_aliases.pop(binding_name, None)
             runpy_descriptor_delete_aliases.discard(binding_name)
             builtin_dict_descriptor_aliases.discard(binding_name)
-            typed_mapping_owner = (
-                descriptor_reference.removesuffix(".__dict__")
-                if descriptor_reference is not None and descriptor_reference.endswith(".__dict__")
-                else typed_member_mapping_aliases.get(descriptor_reference or "")
-            )
-            if typed_mapping_owner in retained_alias_names:
-                typed_member_mapping_aliases[binding_name] = typed_mapping_owner
-            for delete_name in ("pop", "__delitem__"):
-                typed_delete_owner: str | None = None
-                if descriptor_reference is not None and descriptor_reference.endswith(f".__dict__.{delete_name}"):
-                    candidate_owner = descriptor_reference.removesuffix(f".__dict__.{delete_name}")
-                    if candidate_owner in retained_alias_names:
-                        typed_delete_owner = candidate_owner
-                elif descriptor_reference is not None and descriptor_reference.endswith(f".{delete_name}"):
-                    typed_delete_owner = typed_member_mapping_aliases.get(
-                        descriptor_reference.removesuffix(f".{delete_name}")
-                    )
-                if typed_delete_owner in retained_alias_names:
-                    typed_member_delete_aliases[binding_name] = typed_delete_owner
+            if (owner := typed_mapping_owner(descriptor_reference)) is not None:
+                typed_member_mapping_aliases[binding_name] = owner
+            if (owner := typed_mutator_owner(descriptor_reference, ("pop", "__delitem__"))) is not None:
+                typed_member_delete_aliases[binding_name] = owner
             if is_active_builtin_dict_descriptor_owner(descriptor_reference):
                 builtin_dict_descriptor_aliases.add(binding_name)
             if (
@@ -2579,16 +2648,7 @@ def _priority_alias_usage_lines(
                 runpy_namespace_delete_aliases[binding_name] = runpy_namespace_delete_aliases[descriptor_reference]
             if descriptor_reference in runpy_descriptor_delete_aliases:
                 runpy_descriptor_delete_aliases.add(binding_name)
-            vars_delete_alias = re.match(
-                rb"\s*([A-Za-z_]\w*)\s*=\s*vars\s*\(\s*([A-Za-z_]\w*)\s*\)\s*\.\s*(?:pop|__delitem__)\b",
-                statement.lstrip(b"\x00\xff"),
-            )
-            if (
-                vars_delete_alias is not None
-                and "vars" not in shadowed_builtin_helper_names | uncertain_builtin_helper_names
-                and vars_delete_alias.group(2).decode("utf-8") in retained_alias_names
-            ):
-                typed_member_delete_aliases[binding_name] = vars_delete_alias.group(2).decode("utf-8")
+            bind_vars_delete_alias(statement, binding_name)
             runpy_delete_binding = _runpy_priority_namespace_update_binding(
                 statement,
                 frozenset(name.encode("utf-8") for name in runpy_namespace_owner_names),
@@ -3228,94 +3288,25 @@ def _priority_alias_usage_lines(
                     builtin_dict_descriptor_aliases.discard("dict")
             if late_guard_value is not False:
                 for name in defined_names:
-                    typed_member_mapping_aliases.pop(name, None)
-                    typed_member_setdefault_aliases.pop(name, None)
-                    typed_member_setitem_aliases.pop(name, None)
-                    typed_member_update_aliases.pop(name, None)
+                    clear_typed_mapping_aliases(name)
                     typed_member_descriptor_setdefault_aliases.discard(name)
-                    typed_member_delete_aliases.pop(name, None)
                     typed_member_descriptor_delete_aliases.discard(name)
             if late_guard_value is True:
                 for name, descriptor_reference in deterministic_binding_references(typed_member_statement).items():
-                    typed_mapping_owner = (
-                        descriptor_reference.removesuffix(".__dict__")
-                        if descriptor_reference is not None and descriptor_reference.endswith(".__dict__")
-                        else typed_member_mapping_aliases.get(descriptor_reference or "")
-                    )
-                    if typed_mapping_owner in retained_alias_names:
-                        typed_member_mapping_aliases[name] = typed_mapping_owner
-                    replay_setdefault_owner: str | None = None
-                    if descriptor_reference is not None and descriptor_reference.endswith(".__dict__.setdefault"):
-                        candidate_owner = descriptor_reference.removesuffix(".__dict__.setdefault")
-                        if candidate_owner in retained_alias_names:
-                            replay_setdefault_owner = candidate_owner
-                    elif descriptor_reference is not None and descriptor_reference.endswith(".setdefault"):
-                        replay_setdefault_owner = typed_member_mapping_aliases.get(
-                            descriptor_reference.removesuffix(".setdefault")
-                        )
-                    if replay_setdefault_owner is None:
-                        replay_setdefault_owner = typed_member_setdefault_aliases.get(descriptor_reference or "")
-                    if replay_setdefault_owner in retained_alias_names:
-                        typed_member_setdefault_aliases[name] = replay_setdefault_owner
-                    for mutator_name, mutator_aliases in (
-                        ("__setitem__", typed_member_setitem_aliases),
-                        ("update", typed_member_update_aliases),
-                    ):
-                        typed_mutator_owner: str | None = None
-                        if descriptor_reference is not None and descriptor_reference.endswith(
-                            f".__dict__.{mutator_name}"
-                        ):
-                            candidate_owner = descriptor_reference.removesuffix(f".__dict__.{mutator_name}")
-                            if candidate_owner in retained_alias_names:
-                                typed_mutator_owner = candidate_owner
-                        elif descriptor_reference is not None and descriptor_reference.endswith(f".{mutator_name}"):
-                            typed_mutator_owner = typed_member_mapping_aliases.get(
-                                descriptor_reference.removesuffix(f".{mutator_name}")
-                            )
-                        if typed_mutator_owner is None:
-                            typed_mutator_owner = mutator_aliases.get(descriptor_reference or "")
-                        if typed_mutator_owner in retained_alias_names:
-                            mutator_aliases[name] = typed_mutator_owner
+                    bind_typed_mapping_aliases(name, descriptor_reference, descriptor_reference, replay=True)
                     if (
                         descriptor_reference == "dict.setdefault"
                         and "dict" in builtin_dict_descriptor_aliases
                         and "dict" not in shadowed_descriptor_names | uncertain_descriptor_names
                     ):
                         typed_member_descriptor_setdefault_aliases.add(name)
-                    for delete_name in ("pop", "__delitem__"):
-                        typed_delete_owner: str | None = None
-                        if descriptor_reference is not None and descriptor_reference.endswith(
-                            f".__dict__.{delete_name}"
-                        ):
-                            candidate_owner = descriptor_reference.removesuffix(f".__dict__.{delete_name}")
-                            if candidate_owner in retained_alias_names:
-                                typed_delete_owner = candidate_owner
-                        elif descriptor_reference is not None and descriptor_reference.endswith(f".{delete_name}"):
-                            typed_delete_owner = typed_member_mapping_aliases.get(
-                                descriptor_reference.removesuffix(f".{delete_name}")
-                            )
-                        if typed_delete_owner is None:
-                            typed_delete_owner = typed_member_delete_aliases.get(descriptor_reference or "")
-                        if typed_delete_owner in retained_alias_names:
-                            typed_member_delete_aliases[name] = typed_delete_owner
                     if (
                         descriptor_reference in {"dict.pop", "dict.__delitem__"}
                         and "dict" in builtin_dict_descriptor_aliases
                         and "dict" not in shadowed_descriptor_names | uncertain_descriptor_names
                     ):
                         typed_member_descriptor_delete_aliases.add(name)
-                    vars_delete_alias = re.match(
-                        rb"\s*([A-Za-z_]\w*)\s*=\s*vars\s*\(\s*([A-Za-z_]\w*)\s*\)\s*\.\s*(?:pop|__delitem__)\b",
-                        typed_member_statement.lstrip(b"\x00\xff"),
-                    )
-                    if (
-                        vars_delete_alias is not None
-                        and "vars" not in shadowed_builtin_helper_names | uncertain_builtin_helper_names
-                        and vars_delete_alias.group(2).decode("utf-8") in retained_alias_names
-                    ):
-                        typed_member_delete_aliases[vars_delete_alias.group(1).decode("utf-8")] = (
-                            vars_delete_alias.group(2).decode("utf-8")
-                        )
+                    bind_vars_delete_alias(typed_member_statement)
             pre_helper_write = _builtin_helper_attribute_write_state(
                 typed_member_statement,
                 builtins_alias_names,
@@ -3682,27 +3673,7 @@ def _priority_alias_usage_lines(
                     line_start = line_end
                     continue
                 if update_alias is not None:
-                    alias_name, owner_name, mutator_kind = update_alias
-                    if mutator_kind == "setitem":
-                        runpy_namespace_setitem_aliases[alias_name] = owner_name
-                        runpy_namespace_update_aliases.pop(alias_name, None)
-                        runpy_namespace_setdefault_aliases.pop(alias_name, None)
-                        runpy_namespace_delete_aliases.pop(alias_name, None)
-                    elif mutator_kind == "setdefault":
-                        runpy_namespace_setdefault_aliases[alias_name] = owner_name
-                        runpy_namespace_update_aliases.pop(alias_name, None)
-                        runpy_namespace_setitem_aliases.pop(alias_name, None)
-                        runpy_namespace_delete_aliases.pop(alias_name, None)
-                    elif mutator_kind == "delete":
-                        runpy_namespace_delete_aliases[alias_name] = owner_name
-                        runpy_namespace_update_aliases.pop(alias_name, None)
-                        runpy_namespace_setitem_aliases.pop(alias_name, None)
-                        runpy_namespace_setdefault_aliases.pop(alias_name, None)
-                    else:
-                        runpy_namespace_update_aliases[alias_name] = owner_name
-                        runpy_namespace_setitem_aliases.pop(alias_name, None)
-                        runpy_namespace_setdefault_aliases.pop(alias_name, None)
-                        runpy_namespace_delete_aliases.pop(alias_name, None)
+                    bind_runpy_namespace_alias(*update_alias)
                     if (
                         guard_value is None
                         or _statement_uses_uncertain_builtin_helper(
@@ -3750,7 +3721,6 @@ def _priority_alias_usage_lines(
                     assignment_expression, _assignment_span = _bounded_late_binding_statement(
                         candidate, line_start + code_start, line_end
                     )
-                nested_state_statement = _is_nested_late_state_statement(candidate, line_start, line, enclosing_headers)
                 scoped_binding = _is_nested_late_state_statement(candidate, line_start, line, enclosing_headers)
                 referenced_identifiers = _python_identifier_names(statement)
                 forwarded_dependency = _simple_forwarded_alias_dependency_name(statement)
@@ -3759,106 +3729,38 @@ def _priority_alias_usage_lines(
                 )
                 is_simple_forwarding_binding = forwarded_dependency is not None and not has_evaluated_annotation
                 if update_alias is None:
-                    forwarded_namespace_owner = runpy_namespace_update_aliases.get(forwarded_dependency or "")
-                    forwarded_namespace_kind = "update"
-                    if forwarded_namespace_owner is None:
-                        forwarded_namespace_owner = runpy_namespace_setitem_aliases.get(forwarded_dependency or "")
-                        forwarded_namespace_kind = "setitem"
-                    if forwarded_namespace_owner is None:
-                        forwarded_namespace_owner = runpy_namespace_setdefault_aliases.get(forwarded_dependency or "")
-                        forwarded_namespace_kind = "setdefault"
-                    if forwarded_namespace_owner is None:
-                        forwarded_namespace_owner = runpy_namespace_delete_aliases.get(forwarded_dependency or "")
-                        forwarded_namespace_kind = "delete"
-                    if forwarded_namespace_owner is not None:
-                        if forwarded_namespace_kind == "setitem":
-                            runpy_namespace_setitem_aliases[binding_name] = forwarded_namespace_owner
-                            runpy_namespace_update_aliases.pop(binding_name, None)
-                            runpy_namespace_setdefault_aliases.pop(binding_name, None)
-                            runpy_namespace_delete_aliases.pop(binding_name, None)
-                        elif forwarded_namespace_kind == "setdefault":
-                            runpy_namespace_setdefault_aliases[binding_name] = forwarded_namespace_owner
-                            runpy_namespace_update_aliases.pop(binding_name, None)
-                            runpy_namespace_setitem_aliases.pop(binding_name, None)
-                            runpy_namespace_delete_aliases.pop(binding_name, None)
-                        elif forwarded_namespace_kind == "delete":
-                            runpy_namespace_delete_aliases[binding_name] = forwarded_namespace_owner
-                            runpy_namespace_update_aliases.pop(binding_name, None)
-                            runpy_namespace_setitem_aliases.pop(binding_name, None)
-                            runpy_namespace_setdefault_aliases.pop(binding_name, None)
-                        else:
-                            runpy_namespace_update_aliases[binding_name] = forwarded_namespace_owner
-                            runpy_namespace_setitem_aliases.pop(binding_name, None)
-                            runpy_namespace_setdefault_aliases.pop(binding_name, None)
-                            runpy_namespace_delete_aliases.pop(binding_name, None)
+                    forwarded_namespace = next(
+                        (
+                            (bindings[forwarded_dependency], kind)
+                            for kind, bindings in runpy_namespace_aliases.items()
+                            if forwarded_dependency in bindings
+                        ),
+                        None,
+                    )
+                    if forwarded_namespace is not None:
+                        bind_runpy_namespace_alias(binding_name, *forwarded_namespace)
                         if guard_value is None or forwarded_dependency in uncertain_runpy_namespace_names:
                             uncertain_runpy_namespace_names.add(binding_name)
                         else:
                             uncertain_runpy_namespace_names.discard(binding_name)
                     elif guard_value is None and (
-                        binding_name in runpy_namespace_update_aliases
-                        or binding_name in runpy_namespace_setitem_aliases
-                        or binding_name in runpy_namespace_setdefault_aliases
-                        or binding_name in runpy_namespace_delete_aliases
-                        or binding_name in runpy_namespace_owner_names
+                        binding_name in runpy_namespace_owner_names
+                        or any(binding_name in bindings for bindings in runpy_namespace_aliases.values())
                     ):
                         uncertain_runpy_namespace_names.add(binding_name)
                     else:
-                        runpy_namespace_update_aliases.pop(binding_name, None)
-                        runpy_namespace_setitem_aliases.pop(binding_name, None)
-                        runpy_namespace_setdefault_aliases.pop(binding_name, None)
-                        runpy_namespace_delete_aliases.pop(binding_name, None)
+                        for bindings in runpy_namespace_aliases.values():
+                            bindings.pop(binding_name, None)
                         if guard_value is True:
                             uncertain_runpy_namespace_names.discard(binding_name)
                 if binding_name == "dict" and guard_value is None:
                     uncertain_descriptor_names.add("dict")
                 descriptor_reference = _simple_late_assignment_value_reference(assignment_expression)
                 if not scoped_binding:
-                    typed_mapping_owner = (
-                        descriptor_reference.removesuffix(".__dict__")
-                        if descriptor_reference is not None and descriptor_reference.endswith(".__dict__")
-                        else typed_member_mapping_aliases.get(descriptor_reference or "")
-                    )
-                    if guard_value is True and typed_mapping_owner in retained_alias_names:
-                        typed_member_mapping_aliases[binding_name] = typed_mapping_owner
+                    if guard_value is True:
+                        bind_typed_mapping_aliases(binding_name, descriptor_reference, forwarded_dependency)
                     else:
-                        typed_member_mapping_aliases.pop(binding_name, None)
-                    typed_setdefault_owner: str | None = None
-                    if descriptor_reference is not None and descriptor_reference.endswith(".__dict__.setdefault"):
-                        candidate_owner = descriptor_reference.removesuffix(".__dict__.setdefault")
-                        if candidate_owner in retained_alias_names:
-                            typed_setdefault_owner = candidate_owner
-                    elif descriptor_reference is not None and descriptor_reference.endswith(".setdefault"):
-                        typed_setdefault_owner = typed_member_mapping_aliases.get(
-                            descriptor_reference.removesuffix(".setdefault")
-                        )
-                    if typed_setdefault_owner is None:
-                        typed_setdefault_owner = typed_member_setdefault_aliases.get(forwarded_dependency or "")
-                    if guard_value is True and typed_setdefault_owner in retained_alias_names:
-                        typed_member_setdefault_aliases[binding_name] = typed_setdefault_owner
-                    else:
-                        typed_member_setdefault_aliases.pop(binding_name, None)
-                    for mutator_name, mutator_aliases in (
-                        ("__setitem__", typed_member_setitem_aliases),
-                        ("update", typed_member_update_aliases),
-                    ):
-                        binding_mutator_owner: str | None = None
-                        if descriptor_reference is not None and descriptor_reference.endswith(
-                            f".__dict__.{mutator_name}"
-                        ):
-                            candidate_owner = descriptor_reference.removesuffix(f".__dict__.{mutator_name}")
-                            if candidate_owner in retained_alias_names:
-                                binding_mutator_owner = candidate_owner
-                        elif descriptor_reference is not None and descriptor_reference.endswith(f".{mutator_name}"):
-                            binding_mutator_owner = typed_member_mapping_aliases.get(
-                                descriptor_reference.removesuffix(f".{mutator_name}")
-                            )
-                        if binding_mutator_owner is None:
-                            binding_mutator_owner = mutator_aliases.get(forwarded_dependency or "")
-                        if guard_value is True and binding_mutator_owner in retained_alias_names:
-                            mutator_aliases[binding_name] = binding_mutator_owner
-                        else:
-                            mutator_aliases.pop(binding_name, None)
+                        clear_typed_mapping_aliases(binding_name)
                     if (
                         guard_value is True
                         and descriptor_reference == "dict.setdefault"
@@ -3868,50 +3770,21 @@ def _priority_alias_usage_lines(
                         typed_member_descriptor_setdefault_aliases.add(binding_name)
                     else:
                         typed_member_descriptor_setdefault_aliases.discard(binding_name)
-                    binding_delete_owner: str | None = None
-                    for delete_name in ("pop", "__delitem__"):
-                        if descriptor_reference is not None and descriptor_reference.endswith(
-                            f".__dict__.{delete_name}"
-                        ):
-                            candidate_owner = descriptor_reference.removesuffix(f".__dict__.{delete_name}")
-                            if candidate_owner in retained_alias_names:
-                                binding_delete_owner = candidate_owner
-                        elif descriptor_reference is not None and descriptor_reference.endswith(f".{delete_name}"):
-                            binding_delete_owner = typed_member_mapping_aliases.get(
-                                descriptor_reference.removesuffix(f".{delete_name}")
-                            )
-                    if binding_delete_owner is None:
-                        binding_delete_owner = typed_member_delete_aliases.get(forwarded_dependency or "")
-                    if guard_value is True and binding_delete_owner in retained_alias_names:
-                        typed_member_delete_aliases[binding_name] = binding_delete_owner
-                    else:
-                        typed_member_delete_aliases.pop(binding_name, None)
-                    if (
+                    binds_delete_descriptor = (
                         guard_value is True
                         and descriptor_reference is not None
                         and descriptor_reference.endswith((".pop", ".__delitem__"))
                         and is_active_builtin_dict_delete_descriptor(descriptor_reference)
-                    ):
+                    )
+                    if binds_delete_descriptor:
                         typed_member_descriptor_delete_aliases.add(binding_name)
                     else:
                         typed_member_descriptor_delete_aliases.discard(binding_name)
-                    vars_delete_alias = re.match(
-                        rb"\s*([A-Za-z_]\w*)\s*=\s*vars\s*\(\s*([A-Za-z_]\w*)\s*\)\s*\.\s*(?:pop|__delitem__)\b",
-                        assignment_expression.lstrip(b"\x00\xff"),
-                    )
-                    if (
-                        guard_value is True
-                        and vars_delete_alias is not None
-                        and "vars" not in shadowed_builtin_helper_names | uncertain_builtin_helper_names
-                        and vars_delete_alias.group(2).decode("utf-8") in retained_alias_names
+                    if guard_value is True:
+                        bind_vars_delete_alias(assignment_expression, binding_name)
+                    if binds_delete_descriptor or (
+                        guard_value is True and forwarded_dependency in runpy_descriptor_delete_aliases
                     ):
-                        typed_member_delete_aliases[binding_name] = vars_delete_alias.group(2).decode("utf-8")
-                    if (
-                        guard_value is True
-                        and descriptor_reference is not None
-                        and descriptor_reference.endswith((".pop", ".__delitem__"))
-                        and is_active_builtin_dict_delete_descriptor(descriptor_reference)
-                    ) or (guard_value is True and forwarded_dependency in runpy_descriptor_delete_aliases):
                         runpy_descriptor_delete_aliases.add(binding_name)
                     else:
                         runpy_descriptor_delete_aliases.discard(binding_name)
@@ -4027,137 +3900,34 @@ def _priority_alias_usage_lines(
                     builtin_dict_mapping_aliases,
                     canonical_builtin_helper_aliases,
                 )
-                if (
-                    not scoped_binding
-                    and not nested_state_statement
-                    and (update_binding_kind == "descriptor" or forwarded_dependency in builtin_dict_update_aliases)
-                ):
-                    builtin_dict_update_aliases.add(binding_name)
-                    if (
-                        forwarded_dependency in uncertain_builtin_dict_update_aliases
-                        or _statement_uses_uncertain_builtin_helper(
-                            assignment_expression,
-                            uncertain_builtin_helper_names | uncertain_canonical_builtin_helper_aliases,
-                        )
-                    ):
-                        uncertain_builtin_dict_update_aliases.add(binding_name)
-                    else:
-                        uncertain_builtin_dict_update_aliases.discard(binding_name)
-                elif not scoped_binding and guard_value is True:
-                    builtin_dict_update_aliases.discard(binding_name)
-                    uncertain_builtin_dict_update_aliases.discard(binding_name)
-                elif (
-                    not scoped_binding
-                    and not nested_state_statement
-                    and guard_value is None
-                    and binding_name in builtin_dict_update_aliases
-                ):
-                    uncertain_builtin_dict_update_aliases.add(binding_name)
-                if (
-                    not scoped_binding
-                    and not nested_state_statement
-                    and (
-                        update_binding_kind == "mapping" or forwarded_dependency in builtin_dict_mapping_update_aliases
-                    )
-                ):
-                    builtin_dict_mapping_update_aliases.add(binding_name)
-                    builtin_mapping_state_spans[binding_name] = span
-                    if (
-                        guard_value is None
-                        or forwarded_dependency in uncertain_builtin_dict_mapping_update_aliases
-                        or not referenced_identifiers.isdisjoint(uncertain_builtin_dict_mapping_aliases)
-                    ):
-                        uncertain_builtin_dict_mapping_update_aliases.add(binding_name)
-                    else:
-                        uncertain_builtin_dict_mapping_update_aliases.discard(binding_name)
-                elif not scoped_binding and guard_value is True:
-                    builtin_dict_mapping_update_aliases.discard(binding_name)
-                    uncertain_builtin_dict_mapping_update_aliases.discard(binding_name)
-                elif not scoped_binding and guard_value is None and binding_name in builtin_dict_mapping_update_aliases:
-                    uncertain_builtin_dict_mapping_update_aliases.add(binding_name)
-                if (
-                    not scoped_binding
-                    and not nested_state_statement
-                    and (
-                        update_binding_kind == "descriptor_setitem"
-                        or forwarded_dependency in builtin_dict_descriptor_setitem_aliases
-                    )
-                ):
-                    builtin_dict_descriptor_setitem_aliases.add(binding_name)
-                    if (
-                        forwarded_dependency in uncertain_builtin_dict_descriptor_setitem_aliases
-                        or _statement_uses_uncertain_builtin_helper(
-                            assignment_expression,
-                            uncertain_builtin_helper_names | uncertain_canonical_builtin_helper_aliases,
-                        )
-                    ):
-                        uncertain_builtin_dict_descriptor_setitem_aliases.add(binding_name)
-                    else:
-                        uncertain_builtin_dict_descriptor_setitem_aliases.discard(binding_name)
-                elif not scoped_binding and guard_value is True:
-                    builtin_dict_descriptor_setitem_aliases.discard(binding_name)
-                    uncertain_builtin_dict_descriptor_setitem_aliases.discard(binding_name)
-                elif (
-                    not scoped_binding
-                    and not nested_state_statement
-                    and guard_value is None
-                    and binding_name in builtin_dict_descriptor_setitem_aliases
-                ):
-                    uncertain_builtin_dict_descriptor_setitem_aliases.add(binding_name)
-                if (
-                    not scoped_binding
-                    and not nested_state_statement
-                    and (
-                        update_binding_kind == "descriptor_setdefault"
-                        or forwarded_dependency in builtin_dict_descriptor_setdefault_aliases
-                    )
-                ):
-                    builtin_dict_descriptor_setdefault_aliases.add(binding_name)
-                    if (
-                        forwarded_dependency in uncertain_builtin_dict_descriptor_setdefault_aliases
-                        or _statement_uses_uncertain_builtin_helper(
-                            assignment_expression,
-                            uncertain_builtin_helper_names | uncertain_canonical_builtin_helper_aliases,
-                        )
-                    ):
-                        uncertain_builtin_dict_descriptor_setdefault_aliases.add(binding_name)
-                    else:
-                        uncertain_builtin_dict_descriptor_setdefault_aliases.discard(binding_name)
-                elif not scoped_binding and guard_value is True:
-                    builtin_dict_descriptor_setdefault_aliases.discard(binding_name)
-                    uncertain_builtin_dict_descriptor_setdefault_aliases.discard(binding_name)
-                elif (
-                    not scoped_binding
-                    and not nested_state_statement
-                    and guard_value is None
-                    and binding_name in builtin_dict_descriptor_setdefault_aliases
-                ):
-                    uncertain_builtin_dict_descriptor_setdefault_aliases.add(binding_name)
-                if (
-                    not scoped_binding
-                    and not nested_state_statement
-                    and (
-                        update_binding_kind == "mapping_setitem"
-                        or forwarded_dependency in builtin_dict_mapping_setitem_aliases
-                    )
-                ):
-                    builtin_dict_mapping_setitem_aliases.add(binding_name)
-                    builtin_mapping_state_spans[binding_name] = span
-                    if (
-                        guard_value is None
-                        or forwarded_dependency in uncertain_builtin_dict_mapping_setitem_aliases
-                        or not referenced_identifiers.isdisjoint(uncertain_builtin_dict_mapping_aliases)
-                    ):
-                        uncertain_builtin_dict_mapping_setitem_aliases.add(binding_name)
-                    else:
-                        uncertain_builtin_dict_mapping_setitem_aliases.discard(binding_name)
-                elif not scoped_binding and guard_value is True:
-                    builtin_dict_mapping_setitem_aliases.discard(binding_name)
-                    uncertain_builtin_dict_mapping_setitem_aliases.discard(binding_name)
-                elif (
-                    not scoped_binding and guard_value is None and binding_name in builtin_dict_mapping_setitem_aliases
-                ):
-                    uncertain_builtin_dict_mapping_setitem_aliases.add(binding_name)
+                if not scoped_binding:
+                    for kind, names, uncertain_names in builtin_dict_mutators:
+                        if update_binding_kind == kind or forwarded_dependency in names:
+                            names.add(binding_name)
+                            if kind in {"mapping", "mapping_setitem"}:
+                                builtin_mapping_state_spans[binding_name] = span
+                                uncertain = (
+                                    guard_value is None
+                                    or forwarded_dependency in uncertain_names
+                                    or not referenced_identifiers.isdisjoint(uncertain_builtin_dict_mapping_aliases)
+                                )
+                            else:
+                                uncertain = (
+                                    forwarded_dependency in uncertain_names
+                                    or _statement_uses_uncertain_builtin_helper(
+                                        assignment_expression,
+                                        uncertain_builtin_helper_names | uncertain_canonical_builtin_helper_aliases,
+                                    )
+                                )
+                            if uncertain:
+                                uncertain_names.add(binding_name)
+                            else:
+                                uncertain_names.discard(binding_name)
+                        elif guard_value is True:
+                            names.discard(binding_name)
+                            uncertain_names.discard(binding_name)
+                        elif binding_name in names:
+                            uncertain_names.add(binding_name)
                 if (
                     not scoped_binding
                     and guard_value is True

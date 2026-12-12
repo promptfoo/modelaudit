@@ -15,7 +15,7 @@ import tempfile
 import zipfile
 from collections.abc import Iterator
 from pathlib import PurePosixPath
-from typing import Any, ClassVar, Generic, Protocol, TypeVar
+from typing import Any, ClassVar, Generic, NamedTuple, Protocol, TypeVar
 from urllib.parse import urlparse, urlunparse
 
 from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, mark_inconclusive_scan_result
@@ -152,18 +152,76 @@ _DynamicGeneratorAliases = dict[str, _DynamicAstAlternatives[ast.GeneratorExp]]
 _DynamicLambdaAliases = dict[str, _DynamicAstAlternatives[ast.Lambda]]
 _DynamicLiteralIterableAliases = dict[str, _DynamicAstAlternatives[ast.List]]
 _DynamicFunctionAliases = dict[str, _DynamicAstAlternatives[ast.FunctionDef]]
-_DynamicAliasState = tuple[
-    dict[str, frozenset[str]],
-    dict[str, frozenset[str]],
-    dict[str, frozenset[str]],
-    dict[str, str],
-    set[str],
-    _DynamicGeneratorAliases,
-    dict[str, bool],
-    _DynamicLambdaAliases,
-    _DynamicLiteralIterableAliases,
-    _DynamicFunctionAliases,
-]
+_Binding = TypeVar("_Binding")
+
+
+class _DynamicAliasState(NamedTuple):
+    """Bindings for one scope. Snapshots copy the tables and share persistent AST alternatives."""
+
+    modules: dict[str, frozenset[str]]
+    callables: dict[str, frozenset[str]]
+    loaders: dict[str, frozenset[str]]
+    imports: dict[str, str]
+    shadowed: set[str]
+    generators: _DynamicGeneratorAliases
+    truthiness: dict[str, bool]
+    lambdas: _DynamicLambdaAliases
+    iterables: _DynamicLiteralIterableAliases
+    functions: _DynamicFunctionAliases
+
+    @classmethod
+    def empty(cls) -> _DynamicAliasState:
+        return cls({}, {}, {}, {}, set(), {}, {}, {}, {}, {})
+
+    def copy(self) -> _DynamicAliasState:
+        return _DynamicAliasState(
+            self.modules.copy(),
+            self.callables.copy(),
+            self.loaders.copy(),
+            self.imports.copy(),
+            self.shadowed.copy(),
+            self.generators.copy(),
+            self.truthiness.copy(),
+            self.lambdas.copy(),
+            self.iterables.copy(),
+            self.functions.copy(),
+        )
+
+    def clear_binding(self, name: str) -> None:
+        prefix = f"{name}."
+        for table in (
+            self.modules,
+            self.callables,
+            self.loaders,
+            self.imports,
+            self.generators,
+            self.truthiness,
+            self.lambdas,
+            self.iterables,
+            self.functions,
+        ):
+            table.pop(name, None)
+            for key in [key for key in table if key.startswith(prefix)]:
+                del table[key]
+
+    def copy_binding(self, name: str, source: _DynamicAliasState) -> None:
+        def copy_name(dst: dict[str, _Binding], src: dict[str, _Binding]) -> None:
+            dst.pop(name, None)
+            if name in src:
+                dst[name] = src[name]
+
+        copy_name(self.modules, source.modules)
+        copy_name(self.callables, source.callables)
+        copy_name(self.loaders, source.loaders)
+        copy_name(self.imports, source.imports)
+        copy_name(self.generators, source.generators)
+        copy_name(self.truthiness, source.truthiness)
+        copy_name(self.lambdas, source.lambdas)
+        copy_name(self.iterables, source.iterables)
+        copy_name(self.functions, source.functions)
+        self.shadowed.discard(name)
+        if name in source.shadowed:
+            self.shadowed.add(name)
 
 
 class _DynamicTryNode(Protocol):
@@ -2350,18 +2408,9 @@ class TorchServeMarScanner(BaseScanner):
 
         class DynamicImportExecutionVisitor(ast.NodeVisitor):
             def __init__(self) -> None:
-                self.module_alias_stack: list[dict[str, frozenset[str]]] = [{}]
-                self.callable_alias_stack: list[dict[str, frozenset[str]]] = [{}]
-                self.import_loader_alias_stack: list[dict[str, frozenset[str]]] = [{}]
-                self.import_alias_stack: list[dict[str, str]] = [{}]
-                self.shadowed_name_stack: list[set[str]] = [set()]
-                self.lazy_generator_alias_stack: list[_DynamicGeneratorAliases] = [{}]
-                self.static_truthiness_alias_stack: list[dict[str, bool]] = [{}]
-                self.lambda_alias_stack: list[_DynamicLambdaAliases] = [{}]
-                self.literal_iterable_alias_stack: list[_DynamicLiteralIterableAliases] = [{}]
+                self.alias_stack = [_DynamicAliasState.empty()]
                 self.scope_kind_stack: list[str] = ["module"]
                 self.local_binding_name_stack: list[set[str]] = [set()]
-                self.function_definition_stack: list[_DynamicFunctionAliases] = [{}]
                 self.function_definition_states: dict[int, _DynamicAliasState] = {}
                 self.class_parent_state_stack: list[_DynamicAliasState] = []
                 self.class_name_stack: list[str] = []
@@ -2404,69 +2453,49 @@ class TorchServeMarScanner(BaseScanner):
 
             @property
             def module_aliases(self) -> dict[str, frozenset[str]]:
-                return self.module_alias_stack[-1]
+                return self.alias_stack[-1].modules
 
             @property
             def callable_aliases(self) -> dict[str, frozenset[str]]:
-                return self.callable_alias_stack[-1]
+                return self.alias_stack[-1].callables
 
             @property
             def import_loader_aliases(self) -> dict[str, frozenset[str]]:
-                return self.import_loader_alias_stack[-1]
+                return self.alias_stack[-1].loaders
 
             @property
             def import_aliases(self) -> dict[str, str]:
-                return self.import_alias_stack[-1]
+                return self.alias_stack[-1].imports
 
             @property
             def shadowed_names(self) -> set[str]:
-                return self.shadowed_name_stack[-1]
+                return self.alias_stack[-1].shadowed
 
             @property
             def lazy_generator_aliases(self) -> _DynamicGeneratorAliases:
-                return self.lazy_generator_alias_stack[-1]
+                return self.alias_stack[-1].generators
 
             @property
             def static_truthiness_aliases(self) -> dict[str, bool]:
-                return self.static_truthiness_alias_stack[-1]
+                return self.alias_stack[-1].truthiness
 
             @property
             def lambda_aliases(self) -> _DynamicLambdaAliases:
-                return self.lambda_alias_stack[-1]
+                return self.alias_stack[-1].lambdas
 
             @property
             def literal_iterable_aliases(self) -> _DynamicLiteralIterableAliases:
-                return self.literal_iterable_alias_stack[-1]
+                return self.alias_stack[-1].iterables
 
             @property
             def function_definitions(self) -> _DynamicFunctionAliases:
-                return self.function_definition_stack[-1]
+                return self.alias_stack[-1].functions
 
             def _snapshot_state(self) -> _DynamicAliasState:
-                return (
-                    dict(self.module_aliases),
-                    dict(self.callable_aliases),
-                    dict(self.import_loader_aliases),
-                    dict(self.import_aliases),
-                    set(self.shadowed_names),
-                    dict(self.lazy_generator_aliases),
-                    dict(self.static_truthiness_aliases),
-                    dict(self.lambda_aliases),
-                    dict(self.literal_iterable_aliases),
-                    dict(self.function_definitions),
-                )
+                return self.alias_stack[-1].copy()
 
             def _restore_state(self, state: _DynamicAliasState) -> None:
-                self.module_alias_stack[-1] = dict(state[0])
-                self.callable_alias_stack[-1] = dict(state[1])
-                self.import_loader_alias_stack[-1] = dict(state[2])
-                self.import_alias_stack[-1] = dict(state[3])
-                self.shadowed_name_stack[-1] = set(state[4])
-                self.lazy_generator_alias_stack[-1] = dict(state[5])
-                self.static_truthiness_alias_stack[-1] = dict(state[6])
-                self.lambda_alias_stack[-1] = dict(state[7])
-                self.literal_iterable_alias_stack[-1] = dict(state[8])
-                self.function_definition_stack[-1] = dict(state[9])
+                self.alias_stack[-1] = state.copy()
 
             @staticmethod
             def _merge_possible_aliases(
@@ -2524,17 +2553,17 @@ class TorchServeMarScanner(BaseScanner):
                 left: _DynamicAliasState,
                 right: _DynamicAliasState,
             ) -> _DynamicAliasState:
-                return (
-                    self._merge_possible_aliases(left[0], right[0]),
-                    self._merge_possible_aliases(left[1], right[1]),
-                    self._merge_possible_aliases(left[2], right[2]),
-                    self._merge_import_aliases(left[3], right[3]),
-                    left[4] & right[4],
-                    self._merge_ast_aliases(left[5], right[5]),
-                    self._merge_static_truthiness_aliases(left[6], right[6]),
-                    self._merge_ast_aliases(left[7], right[7]),
-                    self._merge_ast_aliases(left[8], right[8]),
-                    self._merge_ast_aliases(left[9], right[9]),
+                return _DynamicAliasState(
+                    self._merge_possible_aliases(left.modules, right.modules),
+                    self._merge_possible_aliases(left.callables, right.callables),
+                    self._merge_possible_aliases(left.loaders, right.loaders),
+                    self._merge_import_aliases(left.imports, right.imports),
+                    left.shadowed & right.shadowed,
+                    self._merge_ast_aliases(left.generators, right.generators),
+                    self._merge_static_truthiness_aliases(left.truthiness, right.truthiness),
+                    self._merge_ast_aliases(left.lambdas, right.lambdas),
+                    self._merge_ast_aliases(left.iterables, right.iterables),
+                    self._merge_ast_aliases(left.functions, right.functions),
                 )
 
             def _merge_state_list(self, states: list[_DynamicAliasState]) -> _DynamicAliasState:
@@ -2549,19 +2578,10 @@ class TorchServeMarScanner(BaseScanner):
                 inherited_state: _DynamicAliasState | None = None,
                 scope_kind: str = "function",
             ) -> None:
-                state = inherited_state or self._snapshot_state()
-                self.module_alias_stack.append(dict(state[0]))
-                self.callable_alias_stack.append(dict(state[1]))
-                self.import_loader_alias_stack.append(dict(state[2]))
-                self.import_alias_stack.append(dict(state[3]))
-                self.shadowed_name_stack.append(set(state[4]))
-                self.lazy_generator_alias_stack.append(dict(state[5]))
-                self.static_truthiness_alias_stack.append(dict(state[6]))
-                self.lambda_alias_stack.append(dict(state[7]))
-                self.literal_iterable_alias_stack.append(dict(state[8]))
+                state = inherited_state or self.alias_stack[-1]
+                self.alias_stack.append(state.copy())
                 self.scope_kind_stack.append(scope_kind)
                 self.local_binding_name_stack.append(set(parameters))
-                self.function_definition_stack.append(dict(state[9]))
                 for parameter in parameters:
                     self._invalidate_name(parameter)
 
@@ -2576,21 +2596,16 @@ class TorchServeMarScanner(BaseScanner):
                     suffix = name.split(".", maxsplit=1)[1] if "." in name else name
                     return f"{receiver_name}.{suffix}"
 
-                for source_name, values in attribute_state[0].items():
-                    target_name = receiver_attribute_name(source_name)
-                    self.module_aliases[target_name] = self.module_aliases.get(target_name, frozenset()) | values
-                    self.shadowed_names.discard(target_name)
-                for source_name, values in attribute_state[1].items():
-                    target_name = receiver_attribute_name(source_name)
-                    self.callable_aliases[target_name] = self.callable_aliases.get(target_name, frozenset()) | values
-                    self.shadowed_names.discard(target_name)
-                for source_name, values in attribute_state[2].items():
-                    target_name = receiver_attribute_name(source_name)
-                    self.import_loader_aliases[target_name] = (
-                        self.import_loader_aliases.get(target_name, frozenset()) | values
-                    )
-                    self.shadowed_names.discard(target_name)
-                for source_name, value in attribute_state[3].items():
+                for source, target in (
+                    (attribute_state.modules, self.module_aliases),
+                    (attribute_state.callables, self.callable_aliases),
+                    (attribute_state.loaders, self.import_loader_aliases),
+                ):
+                    for source_name, values in source.items():
+                        target_name = receiver_attribute_name(source_name)
+                        target[target_name] = target.get(target_name, frozenset()) | values
+                        self.shadowed_names.discard(target_name)
+                for source_name, value in attribute_state.imports.items():
                     target_name = receiver_attribute_name(source_name)
                     existing_value = self.import_aliases.get(target_name)
                     if existing_value is None or existing_value == value:
@@ -2598,16 +2613,20 @@ class TorchServeMarScanner(BaseScanner):
                         self.shadowed_names.discard(target_name)
                     else:
                         self.import_aliases.pop(target_name, None)
-                for source_name, generators in attribute_state[5].items():
-                    target_name = receiver_attribute_name(source_name)
-                    alternatives = _merge_dynamic_ast_alternatives(
-                        self.lazy_generator_aliases.get(target_name),
-                        generators,
-                    )
-                    if alternatives:
-                        self.lazy_generator_aliases[target_name] = alternatives
-                    self.shadowed_names.discard(target_name)
-                for source_name, truthiness_value in attribute_state[6].items():
+
+                def inherit_nodes(
+                    src: dict[str, _DynamicAstAlternatives[_DynamicAstNode]],
+                    dst: dict[str, _DynamicAstAlternatives[_DynamicAstNode]],
+                ) -> None:
+                    for source_name, nodes in src.items():
+                        target_name = receiver_attribute_name(source_name)
+                        alternatives = _merge_dynamic_ast_alternatives(dst.get(target_name), nodes)
+                        if alternatives:
+                            dst[target_name] = alternatives
+                        self.shadowed_names.discard(target_name)
+
+                inherit_nodes(attribute_state.generators, self.lazy_generator_aliases)
+                for source_name, truthiness_value in attribute_state.truthiness.items():
                     target_name = receiver_attribute_name(source_name)
                     existing_truthiness = self.static_truthiness_aliases.get(target_name)
                     if existing_truthiness is None or existing_truthiness is truthiness_value:
@@ -2615,38 +2634,13 @@ class TorchServeMarScanner(BaseScanner):
                         self.shadowed_names.discard(target_name)
                     else:
                         self.static_truthiness_aliases.pop(target_name, None)
-                for source_name, lambda_nodes in attribute_state[7].items():
-                    target_name = receiver_attribute_name(source_name)
-                    lambda_alternatives = _merge_dynamic_ast_alternatives(
-                        self.lambda_aliases.get(target_name),
-                        lambda_nodes,
-                    )
-                    if lambda_alternatives:
-                        self.lambda_aliases[target_name] = lambda_alternatives
-                    self.shadowed_names.discard(target_name)
-                for source_name, iterable_nodes in attribute_state[8].items():
-                    target_name = receiver_attribute_name(source_name)
-                    iterable_alternatives = _merge_dynamic_ast_alternatives(
-                        self.literal_iterable_aliases.get(target_name),
-                        iterable_nodes,
-                    )
-                    if iterable_alternatives:
-                        self.literal_iterable_aliases[target_name] = iterable_alternatives
-                    self.shadowed_names.discard(target_name)
+                inherit_nodes(attribute_state.lambdas, self.lambda_aliases)
+                inherit_nodes(attribute_state.iterables, self.literal_iterable_aliases)
 
             def _pop_scope(self) -> None:
-                self.module_alias_stack.pop()
-                self.callable_alias_stack.pop()
-                self.import_loader_alias_stack.pop()
-                self.import_alias_stack.pop()
-                self.shadowed_name_stack.pop()
-                self.lazy_generator_alias_stack.pop()
-                self.static_truthiness_alias_stack.pop()
-                self.lambda_alias_stack.pop()
-                self.literal_iterable_alias_stack.pop()
+                self.alias_stack.pop()
                 self.scope_kind_stack.pop()
                 self.local_binding_name_stack.pop()
-                self.function_definition_stack.pop()
 
             @staticmethod
             def _parameter_names(args: ast.arguments) -> set[str]:
@@ -2686,87 +2680,49 @@ class TorchServeMarScanner(BaseScanner):
                     inherited_state = self.function_binding_state_stack[-1]
                 else:
                     inherited_state = self._snapshot_state()
-                return (*inherited_state[:9], dict(self.function_definitions))
+                return inherited_state._replace(functions=dict(self.function_definitions))
 
             def _record_class_attribute_binding(self, name: str, *, replace: bool = False) -> None:
                 if not self.class_name_stack:
                     return
                 state = self.class_attribute_states.setdefault(
                     self.class_name_stack[-1],
-                    ({}, {}, {}, {}, set(), {}, {}, {}, {}, {}),
+                    _DynamicAliasState.empty(),
                 )
                 if replace:
-                    names_to_replace = {
-                        candidate_name
-                        for candidate_name in (
-                            state[0].keys()
-                            | state[1].keys()
-                            | state[2].keys()
-                            | state[3].keys()
-                            | state[5].keys()
-                            | state[6].keys()
-                            | state[7].keys()
-                            | state[8].keys()
-                            | state[9].keys()
-                        )
-                        if candidate_name == name or candidate_name.startswith(f"{name}.")
-                    }
-                    for candidate_name in names_to_replace | {name}:
-                        state[0].pop(candidate_name, None)
-                        state[1].pop(candidate_name, None)
-                        state[2].pop(candidate_name, None)
-                        state[3].pop(candidate_name, None)
-                        state[5].pop(candidate_name, None)
-                        state[6].pop(candidate_name, None)
-                        state[7].pop(candidate_name, None)
-                        state[8].pop(candidate_name, None)
-                        state[9].pop(candidate_name, None)
+                    state.clear_binding(name)
                 if name in self.module_aliases:
-                    state[0][name] = state[0].get(name, frozenset()) | self.module_aliases[name]
+                    state.modules[name] = state.modules.get(name, frozenset()) | self.module_aliases[name]
                 if name in self.callable_aliases:
-                    state[1][name] = state[1].get(name, frozenset()) | self.callable_aliases[name]
+                    state.callables[name] = state.callables.get(name, frozenset()) | self.callable_aliases[name]
                 if name in self.import_loader_aliases:
-                    state[2][name] = state[2].get(name, frozenset()) | self.import_loader_aliases[name]
+                    state.loaders[name] = state.loaders.get(name, frozenset()) | self.import_loader_aliases[name]
                 if name in self.import_aliases:
-                    existing_alias = state[3].get(name)
+                    existing_alias = state.imports.get(name)
                     if existing_alias is None or existing_alias == self.import_aliases[name]:
-                        state[3][name] = self.import_aliases[name]
+                        state.imports[name] = self.import_aliases[name]
                     else:
-                        state[3].pop(name, None)
-                if name in self.lazy_generator_aliases:
-                    alternatives = _merge_dynamic_ast_alternatives(
-                        state[5].get(name),
-                        self.lazy_generator_aliases[name],
-                    )
-                    if alternatives:
-                        state[5][name] = alternatives
+                        state.imports.pop(name, None)
+
+                def record_nodes(
+                    src: dict[str, _DynamicAstAlternatives[_DynamicAstNode]],
+                    dst: dict[str, _DynamicAstAlternatives[_DynamicAstNode]],
+                ) -> None:
+                    if name in src:
+                        alternatives = _merge_dynamic_ast_alternatives(dst.get(name), src[name])
+                        if alternatives:
+                            dst[name] = alternatives
+
+                record_nodes(self.lazy_generator_aliases, state.generators)
                 if name in self.static_truthiness_aliases:
-                    existing_truthiness = state[6].get(name)
+                    existing_truthiness = state.truthiness.get(name)
                     if existing_truthiness is None or existing_truthiness is self.static_truthiness_aliases[name]:
-                        state[6][name] = self.static_truthiness_aliases[name]
+                        state.truthiness[name] = self.static_truthiness_aliases[name]
                     else:
-                        state[6].pop(name, None)
-                if name in self.lambda_aliases:
-                    lambda_alternatives = _merge_dynamic_ast_alternatives(
-                        state[7].get(name),
-                        self.lambda_aliases[name],
-                    )
-                    if lambda_alternatives:
-                        state[7][name] = lambda_alternatives
-                if name in self.literal_iterable_aliases:
-                    iterable_alternatives = _merge_dynamic_ast_alternatives(
-                        state[8].get(name),
-                        self.literal_iterable_aliases[name],
-                    )
-                    if iterable_alternatives:
-                        state[8][name] = iterable_alternatives
-                if name in self.function_definitions:
-                    function_alternatives = _merge_dynamic_ast_alternatives(
-                        state[9].get(name),
-                        self.function_definitions[name],
-                    )
-                    if function_alternatives:
-                        state[9][name] = function_alternatives
+                        state.truthiness.pop(name, None)
+                record_nodes(self.lambda_aliases, state.lambdas)
+                record_nodes(self.literal_iterable_aliases, state.iterables)
+                record_nodes(self.function_definitions, state.functions)
 
             def _seed_class_attribute_bindings(
                 self,
@@ -2775,36 +2731,24 @@ class TorchServeMarScanner(BaseScanner):
             ) -> None:
                 state = self.class_attribute_states.setdefault(
                     class_name,
-                    ({}, {}, {}, {}, set(), {}, {}, {}, {}, {}),
+                    _DynamicAliasState.empty(),
                 )
                 prefix = f"{class_name}."
-                for name, module_values in source_state[0].items():
-                    if name.startswith(prefix) and name in self.post_definition_class_attributes:
-                        state[0][name] = module_values
-                for name, callable_values in source_state[1].items():
-                    if name.startswith(prefix) and name in self.post_definition_class_attributes:
-                        state[1][name] = callable_values
-                for name, loader_values in source_state[2].items():
-                    if name.startswith(prefix) and name in self.post_definition_class_attributes:
-                        state[2][name] = loader_values
-                for name, import_value in source_state[3].items():
-                    if name.startswith(prefix) and name in self.post_definition_class_attributes:
-                        state[3][name] = import_value
-                for name, generator_values in source_state[5].items():
-                    if name.startswith(prefix) and name in self.post_definition_class_attributes:
-                        state[5][name] = generator_values
-                for name, truthiness_value in source_state[6].items():
-                    if name.startswith(prefix) and name in self.post_definition_class_attributes:
-                        state[6][name] = truthiness_value
-                for name, lambda_values in source_state[7].items():
-                    if name.startswith(prefix) and name in self.post_definition_class_attributes:
-                        state[7][name] = lambda_values
-                for name, iterable_values in source_state[8].items():
-                    if name.startswith(prefix) and name in self.post_definition_class_attributes:
-                        state[8][name] = iterable_values
-                for name, function_values in source_state[9].items():
-                    if name.startswith(prefix) and name in self.post_definition_class_attributes:
-                        state[9][name] = function_values
+
+                def seed(dst: dict[str, _Binding], src: dict[str, _Binding]) -> None:
+                    for name, value in src.items():
+                        if name.startswith(prefix) and name in self.post_definition_class_attributes:
+                            dst[name] = value
+
+                seed(state.modules, source_state.modules)
+                seed(state.callables, source_state.callables)
+                seed(state.loaders, source_state.loaders)
+                seed(state.imports, source_state.imports)
+                seed(state.generators, source_state.generators)
+                seed(state.truthiness, source_state.truthiness)
+                seed(state.lambdas, source_state.lambdas)
+                seed(state.iterables, source_state.iterables)
+                seed(state.functions, source_state.functions)
 
             def _resolved_static_truthiness(self, node: ast.AST) -> bool | None:
                 if isinstance(node, ast.Name):
@@ -2846,31 +2790,7 @@ class TorchServeMarScanner(BaseScanner):
                 return scanner._static_truthiness(node)
 
             def _invalidate_name(self, name: str) -> None:
-                names_to_invalidate = {
-                    candidate_name
-                    for candidate_name in (
-                        self.module_aliases.keys()
-                        | self.callable_aliases.keys()
-                        | self.import_loader_aliases.keys()
-                        | self.import_aliases.keys()
-                        | self.lazy_generator_aliases.keys()
-                        | self.static_truthiness_aliases.keys()
-                        | self.lambda_aliases.keys()
-                        | self.literal_iterable_aliases.keys()
-                        | self.function_definitions.keys()
-                    )
-                    if candidate_name == name or candidate_name.startswith(f"{name}.")
-                }
-                for candidate_name in names_to_invalidate | {name}:
-                    self.module_aliases.pop(candidate_name, None)
-                    self.callable_aliases.pop(candidate_name, None)
-                    self.import_loader_aliases.pop(candidate_name, None)
-                    self.import_aliases.pop(candidate_name, None)
-                    self.lazy_generator_aliases.pop(candidate_name, None)
-                    self.static_truthiness_aliases.pop(candidate_name, None)
-                    self.lambda_aliases.pop(candidate_name, None)
-                    self.literal_iterable_aliases.pop(candidate_name, None)
-                    self.function_definitions.pop(candidate_name, None)
+                self.alias_stack[-1].clear_binding(name)
                 self.shadowed_names.add(name)
 
             def _record_import_binding(self, name: str, resolved_name: str) -> None:
@@ -2902,26 +2822,7 @@ class TorchServeMarScanner(BaseScanner):
                 self._restore_state(callable_state)
 
                 self._invalidate_name(name)
-                if name in resolved_default_state[0]:
-                    self.module_aliases[name] = resolved_default_state[0][name]
-                if name in resolved_default_state[1]:
-                    self.callable_aliases[name] = resolved_default_state[1][name]
-                if name in resolved_default_state[2]:
-                    self.import_loader_aliases[name] = resolved_default_state[2][name]
-                if name in resolved_default_state[3]:
-                    self.import_aliases[name] = resolved_default_state[3][name]
-                if name not in resolved_default_state[4]:
-                    self.shadowed_names.discard(name)
-                if name in resolved_default_state[5]:
-                    self.lazy_generator_aliases[name] = resolved_default_state[5][name]
-                if name in resolved_default_state[6]:
-                    self.static_truthiness_aliases[name] = resolved_default_state[6][name]
-                if name in resolved_default_state[7]:
-                    self.lambda_aliases[name] = resolved_default_state[7][name]
-                if name in resolved_default_state[8]:
-                    self.literal_iterable_aliases[name] = resolved_default_state[8][name]
-                if name in resolved_default_state[9]:
-                    self.function_definitions[name] = resolved_default_state[9][name]
+                self.alias_stack[-1].copy_binding(name, resolved_default_state)
 
             def _record_name_assignment(self, name: str, value: ast.AST) -> None:
                 if isinstance(value, ast.IfExp):
@@ -3193,36 +3094,7 @@ class TorchServeMarScanner(BaseScanner):
                         self._invalidate_target(child_target)
 
             def _copy_name_binding_to_scope_index(self, name: str, destination_index: int) -> None:
-                self.module_alias_stack[destination_index].pop(name, None)
-                if name in self.module_aliases:
-                    self.module_alias_stack[destination_index][name] = self.module_aliases[name]
-                self.callable_alias_stack[destination_index].pop(name, None)
-                if name in self.callable_aliases:
-                    self.callable_alias_stack[destination_index][name] = self.callable_aliases[name]
-                self.import_loader_alias_stack[destination_index].pop(name, None)
-                if name in self.import_loader_aliases:
-                    self.import_loader_alias_stack[destination_index][name] = self.import_loader_aliases[name]
-                self.import_alias_stack[destination_index].pop(name, None)
-                if name in self.import_aliases:
-                    self.import_alias_stack[destination_index][name] = self.import_aliases[name]
-                self.lazy_generator_alias_stack[destination_index].pop(name, None)
-                if name in self.lazy_generator_aliases:
-                    self.lazy_generator_alias_stack[destination_index][name] = self.lazy_generator_aliases[name]
-                self.static_truthiness_alias_stack[destination_index].pop(name, None)
-                if name in self.static_truthiness_aliases:
-                    self.static_truthiness_alias_stack[destination_index][name] = self.static_truthiness_aliases[name]
-                self.lambda_alias_stack[destination_index].pop(name, None)
-                if name in self.lambda_aliases:
-                    self.lambda_alias_stack[destination_index][name] = self.lambda_aliases[name]
-                self.literal_iterable_alias_stack[destination_index].pop(name, None)
-                if name in self.literal_iterable_aliases:
-                    self.literal_iterable_alias_stack[destination_index][name] = self.literal_iterable_aliases[name]
-                self.function_definition_stack[destination_index].pop(name, None)
-                if name in self.function_definitions:
-                    self.function_definition_stack[destination_index][name] = self.function_definitions[name]
-                self.shadowed_name_stack[destination_index].discard(name)
-                if name in self.shadowed_names:
-                    self.shadowed_name_stack[destination_index].add(name)
+                self.alias_stack[destination_index].copy_binding(name, self.alias_stack[-1])
 
             def _copy_name_binding_to_containing_scope(self, name: str) -> None:
                 destination_index = len(self.scope_kind_stack) - 2
@@ -3637,7 +3509,7 @@ class TorchServeMarScanner(BaseScanner):
                 if self.collecting_module_bindings:
                     return
                 if isinstance(node, ast.FunctionDef):
-                    self.function_definition_stack[-1][node.name] = _DynamicAstAlternatives(nodes=(node,))
+                    self.function_definitions[node.name] = _DynamicAstAlternatives(nodes=(node,))
                     self.function_definition_states[id(node)] = definition_state
                 is_entrypoint = (
                     node.name in {"handle", "initialize"}
@@ -4029,9 +3901,7 @@ class TorchServeMarScanner(BaseScanner):
                     for lambda_node in self._lambda_nodes_for_callable(node.func):
                         roots.update(self._lambda_return_roots(lambda_node, node))
                     function_name = scanner._resolve_call_name(node.func)
-                    function_nodes = (
-                        self.function_definition_stack[-1].get(function_name) if function_name is not None else None
-                    )
+                    function_nodes = self.function_definitions.get(function_name) if function_name is not None else None
                     if function_nodes is not None:
                         for function_node in function_nodes:
                             roots.update(self._called_function_return_roots(function_node, node))
@@ -5014,7 +4884,7 @@ class TorchServeMarScanner(BaseScanner):
 
             def visit_Call(self, node: ast.Call) -> None:
                 call_name = scanner._resolve_call_name(node.func)
-                called_functions = self.function_definition_stack[-1].get(call_name) if call_name is not None else None
+                called_functions = self.function_definitions.get(call_name) if call_name is not None else None
                 lambda_nodes = self._lambda_nodes_for_callable(node.func)
                 lambda_call_names = frozenset(
                     call_name
