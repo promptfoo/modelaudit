@@ -41,6 +41,7 @@ from ._evidence_redaction import (
     redact_evidence_value,
     redact_untrusted_error_message,
 )
+from ._h5py import HAS_H5PY, h5py
 from .archive_dispatch import (
     KNOWN_UNREADABLE_ARCHIVE_ENTRY_OFFSETS_CONFIG_KEY,
     SKIP_COMPOSED_ARCHIVE_MEMBER_SCAN_CONFIG_KEY,
@@ -233,14 +234,6 @@ def _content_routable_hdf5_userblock_segments(prefix: bytes) -> tuple[bytes, ...
 
     candidate = prefix.rstrip(b"\x00")
     return (candidate,) if candidate else ()
-
-
-try:
-    import h5py
-
-    HAS_H5PY = True
-except Exception:  # pragma: no cover - optional dependency
-    HAS_H5PY = False
 
 
 class _EmbeddedWeightsLimitExceeded(Exception):

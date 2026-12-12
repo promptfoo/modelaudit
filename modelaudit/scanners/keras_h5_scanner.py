@@ -29,6 +29,7 @@ from ._evidence_redaction import (
     redact_evidence_value,
     redact_untrusted_error_message,
 )
+from ._h5py import HAS_H5PY, h5py
 from .base import DEFAULT_MAX_FILE_READ_SIZE, IssueSeverity, ScanResult
 from .keras_utils import (
     BaseKerasScanner,
@@ -38,14 +39,6 @@ from .keras_utils import (
     check_subclassed_model,
     is_known_safe_keras_layer_class,
 )
-
-# Try to import h5py, but handle the case where it's not installed
-try:
-    import h5py
-
-    HAS_H5PY = True
-except Exception:
-    HAS_H5PY = False
 
 _HDF5_ATTRIBUTE_WORKER_CODE = r"""
 import base64

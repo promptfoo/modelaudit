@@ -3722,8 +3722,74 @@ def test_format_text_output_incomplete_coverage_with_security_findings_is_explic
     clean_output = strip_ansi(output)
     assert "Dangerous pickle global" in clean_output
     assert "Incomplete security coverage" in clean_output
+    assert "Review the affected files before loading them" in clean_output
     assert "WARNINGS DETECTED; COVERAGE INCOMPLETE" in clean_output
     assert "NO ISSUES FOUND" not in clean_output
+
+
+def test_incomplete_coverage_explains_repeated_and_omitted_reasons_once() -> None:
+    reasons = [
+        ["onnx_dependency_unavailable"],
+        ["xgboost_ubj_dependency_missing"],
+        ["scan_timeout", "dvc_output_limit_exceeded"],
+        ["zip_depth_limit", "directory_owner_timeout"],
+        ["unknown_reason"],
+        ["missing_model_shards", "openvino_weights_changed_during_xml_scan"],
+    ]
+    metadata = {
+        str(i): {"scan_outcome": "inconclusive", "scan_outcome_reasons": codes} for i, codes in enumerate(reasons)
+    }
+    output = strip_ansi(format_text_output({"files_scanned": len(metadata), "file_metadata": metadata}))
+    assert "unknown_reason" in output
+    assert "Additional coverage entries omitted: 1" in output
+    assert output.count("optional dependencies") == 1
+    assert output.count("scan timed out") == 1
+    assert "same model revision" in output
+    assert "stable copy" in output
+    assert "safety limit" in output
+
+
+@pytest.mark.parametrize(
+    ("reason", "advice"),
+    [
+        ("keras_zip_embedded_weights_h5py_unavailable", "optional dependencies"),
+        ("keras_h5_h5py_unavailable", "doctor --show-failed"),
+        ("openvino_weights_changed_before_xml_scan", "stable copy"),
+        ("max_file_read_size_exceeded", "safety limit"),
+        ("keras_zip_nested_layer_depth_exceeded", "safety limit"),
+        ("skops_archive_file_count_limited", "safety limit"),
+    ],
+)
+def test_coverage_advice_for_parser_specific_reasons(reason: str, advice: str) -> None:
+    metadata = {"input": {"scan_outcome": "inconclusive", "scan_outcome_reason": reason}}
+    output = format_text_output({"files_scanned": 1, "file_metadata": metadata})
+    assert reason in output and advice in output
+
+
+def test_pytorch_version_limit_explains_incomplete_coverage(tmp_path: Path) -> None:
+    path = tmp_path / "oversized.pt"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("archive/data.pkl", b"\x80\x02}.")
+        z.writestr("archive/byteorder", "little")
+        z.writestr("archive/version", "1" * 4097)
+    result = CliRunner().invoke(cli, ["scan", "--format", "text", "--no-cache", str(path)], catch_exceptions=False)
+    assert result.exit_code == 2
+    assert "pytorch_zip_version_metadata_size_limit" in result.output
+    assert result.output.count("A safety limit stopped analysis") == 1
+
+
+@pytest.mark.parametrize("limit", ["file", "total"])
+def test_directory_size_limit_explains_incomplete_coverage(tmp_path: Path, limit: str) -> None:
+    metadata = b'{"version":1,"format":"orbax"}'
+    (tmp_path / "metadata.json").write_bytes(metadata)
+    (tmp_path / "_CHECKPOINT").write_bytes(b"{}")
+    max_size = 1 if limit == "file" else len(metadata)
+    result = CliRunner().invoke(
+        cli, ["scan", "--format", "text", "--no-cache", "--max-size", str(max_size), str(tmp_path)]
+    )
+    assert result.exit_code == 2
+    assert f"directory_owner_max_{limit}_size" in result.output
+    assert result.output.count("A safety limit stopped analysis") == 1
 
 
 def test_format_text_output_issue_only_incomplete_coverage_without_findings_is_not_clean() -> None:
