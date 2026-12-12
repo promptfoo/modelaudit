@@ -1,6 +1,15 @@
 """Bound JSON allocation independently of the interpreter's decoder limits."""
 
+from typing import Any
+
 MAX_JSON_NESTING_DEPTH = 256
+
+
+def unique_keys(pairs: list[tuple[str, Any]], error: str = "Duplicate JSON key") -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError(error)
+    return result
 
 
 def validate_json_structural_limits(raw: bytes, max_tokens: int | None, label: str, *, field_weight: int = 0) -> None:
