@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Any
 
 
-class ScanStatus(str, Enum):
+class ScanStatus(str, Enum):  # noqa: UP042 - Preserve Enum.__str__().
     """Operational completeness of a pickle scan."""
 
     COMPLETE = "complete"
@@ -18,7 +18,7 @@ class ScanStatus(str, Enum):
     ERROR = "error"
 
 
-class SafetyVerdict(str, Enum):
+class SafetyVerdict(str, Enum):  # noqa: UP042 - Preserve Enum.__str__().
     """Safety decision derived from scan evidence and scan completeness."""
 
     CLEAN = "clean"
@@ -27,7 +27,7 @@ class SafetyVerdict(str, Enum):
     UNKNOWN = "unknown"
 
 
-class Severity(str, Enum):
+class Severity(str, Enum):  # noqa: UP042 - Preserve Enum.__str__().
     """Severity values for findings and notices."""
 
     DEBUG = "debug"

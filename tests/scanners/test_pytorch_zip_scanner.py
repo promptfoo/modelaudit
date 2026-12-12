@@ -1215,7 +1215,6 @@ def test_pytorch_zip_keeps_numpy_rng_state_reconstruct_malicious_for_attacker_cl
 
     assert result.success is False
     assert result.metadata["pickle_verdict"] == "malicious"
-    # Python 3.10 does not emit the same call-graph finding, but the attacker class must remain critical.
     assert any(
         issue.rule_code == "S104"
         and issue.severity == IssueSeverity.CRITICAL

@@ -1,7 +1,7 @@
 import logging
 import os
 import zipfile
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import ClassVar
 from unittest.mock import patch
@@ -472,7 +472,7 @@ def test_whitelist_staleness_warns_once_only_when_used_after_day_90(
     from modelaudit.scanners.base import _warn_if_whitelist_is_stale
 
     _warn_if_whitelist_is_stale.cache_clear()
-    today = datetime(2025, 6, 30, tzinfo=timezone.utc)
+    today = datetime(2025, 6, 30, tzinfo=UTC)
     caplog.set_level(logging.WARNING, logger="modelaudit.scanners")
     with patch("modelaudit.scanners.base.datetime", wraps=datetime) as clock:
         clock.now.return_value = today

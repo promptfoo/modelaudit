@@ -4994,9 +4994,6 @@ assert not PydocImported.attempted
 assert probe(next, iterator) == "imported"
 
 for label, payload, expected in json.loads((module_dir / "cases.json").read_text(encoding="utf-8")):
-    # CPython 3.10 rejects the weights argument before consuming either iterator.
-    if label == "statistics.fmean-2" and sys.version_info < (3, 11):
-        expected = "TypeError"
     assert "pydoc" not in sys.modules
     observed = probe(pickle.loads, bytes.fromhex(payload))
     assert observed == expected, (label, observed, expected)

@@ -10493,14 +10493,6 @@ def test_finally_expansion_counts_nonlocal_names(monkeypatch: pytest.MonkeyPatch
     assert call_graph._excessive_finally_expansion(source + ", b, c")
 
 
-def test_finally_expansion_accounts_for_python_310_line_deltas(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(call_graph, "_MAX_FINALLY_EXPANSION", 12)
-    prefix = "def f():\n    with manager:\n"
-    body = "        try: return\n        finally: x()"
-    assert not call_graph._excessive_finally_expansion(prefix + body)
-    assert call_graph._excessive_finally_expansion(prefix + "\n" * (127 * 16) + body) == (sys.version_info < (3, 11))
-
-
 def test_finally_expansion_accounts_for_long_diagnostic_lines(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(call_graph, "_MAX_FINALLY_EXPANSION", 1)
     source = "try: pass\r\nfinally: pass  # "

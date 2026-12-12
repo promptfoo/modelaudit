@@ -6869,7 +6869,6 @@ def _template_runtime_matches_trusted_source(module: object) -> bool:
 
 
 def _template_code_metadata_is_hook_free(code: CodeType) -> bool:
-    missing = object()
     pending: list[tuple[object, int]] = [(code, 0)]
     checked = 0
     code_count = 0
@@ -6900,14 +6899,9 @@ def _template_code_metadata_is_hook_free(code: CodeType) -> bool:
                 return False
             if type(current.co_name) is not str or type(current.co_filename) is not str:
                 return False
-            # Python 3.10 lacks these fields; present metadata must have exact types.
-            qualified_name = getattr(current, "co_qualname", missing)
-            exception_table = getattr(current, "co_exceptiontable", missing)
-            if qualified_name is not missing and type(qualified_name) is not str:
+            if type(current.co_qualname) is not str:
                 return False
-            if type(current.co_linetable) is not bytes:
-                return False
-            if exception_table is not missing and type(exception_table) is not bytes:
+            if type(current.co_linetable) is not bytes or type(current.co_exceptiontable) is not bytes:
                 return False
             names = current.co_names
             constants = current.co_consts
@@ -8260,12 +8254,8 @@ def _excessive_finally_expansion(source: str) -> bool:
         return False
     remaining = _MAX_FINALLY_EXPANSION
     lines = source.encode().splitlines()
-    # CPython 3.10 needs a line-table entry per 127 lines crossed. Inlined
-    # cleanup can jump repeatedly outside the try, e.g. to an enclosing with.
-    # Charge per 16 two-byte entries to avoid rejecting ordinary large modules.
-    base_cost = 1 + (len(lines) // (127 * 16) if sys.version_info < (3, 11) else 0)
     # Repeated compiler warnings can quote a whole decoded source line.
-    base_cost += max(map(len, lines), default=0) // 1024
+    base_cost = 1 + max(map(len, lines), default=0) // 1024
 
     def count(node: ast.AST) -> tuple[int, int, int]:
         nonlocal remaining

@@ -25,7 +25,7 @@ Comparable tools: [`picklescan`](https://github.com/mmaitre314/picklescan) (pick
 
 ## Quick Start
 
-**Requires standard CPython 3.10–3.15**
+**Requires standard CPython 3.11–3.15**
 
 ```bash
 pip install "modelaudit[all]"

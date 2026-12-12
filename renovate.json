@@ -3,39 +3,6 @@
   "extends": ["local>promptfoo/renovate-config"],
   "packageRules": [
     {
-      "description": "Keep filelock updates above the affected releases even when Renovate reads the Python 3.10 lock for both markers.",
-      "matchFileNames": ["pyproject.toml"],
-      "matchManagers": ["pep621"],
-      "matchPackageNames": ["filelock"],
-      "allowedVersions": ">=4.3.3"
-    },
-    {
-      "description": "Check Requires-Python for the Python 3.10 pin via PyPI's Simple API. The explicit port prevents Renovate from rewriting /simple to /pypi, whose fallback project page omits this metadata.",
-      "matchFileNames": ["pyproject.toml"],
-      "matchManagers": ["pep621"],
-      "matchPackageNames": ["filelock"],
-      "matchCurrentValue": "/^==/",
-      "defaultRegistryUrls": ["https://pypi.org:443/simple"],
-      "constraints": { "python": "3.10" },
-      "constraintsFiltering": "strict"
-    },
-    {
-      "description": "Keep the filelock compatibility check on the oldest supported Python.",
-      "matchManagers": ["renovate-config"],
-      "matchDepNames": ["python"],
-      "matchDepTypes": ["tool-constraint"],
-      "matchCurrentValue": "3.10",
-      "enabled": false
-    },
-    {
-      "description": "Keep NumPy 1.x constraints on Python 3.10 markers in pyproject.toml.",
-      "matchFileNames": ["pyproject.toml"],
-      "matchManagers": ["pep621"],
-      "matchPackageNames": ["numpy"],
-      "matchCurrentValue": "/<2\\.0/",
-      "allowedVersions": "<2.0"
-    },
-    {
       "description": "Keep NumPy 2.4.x constraints on Python 3.11 markers in pyproject.toml.",
       "matchFileNames": ["pyproject.toml"],
       "matchManagers": ["pep621"],
@@ -44,7 +11,7 @@
       "allowedVersions": "<2.5"
     },
     {
-      "description": "Keep XGBoost 3.2.x constraints on Python 3.10 and 3.11 markers in pyproject.toml.",
+      "description": "Keep XGBoost 3.2.x constraints on Python 3.11 markers in pyproject.toml.",
       "matchFileNames": ["pyproject.toml"],
       "matchManagers": ["pep621"],
       "matchPackageNames": ["xgboost"],

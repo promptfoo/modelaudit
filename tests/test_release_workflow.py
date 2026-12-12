@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import tomllib
 import urllib.error
 import urllib.request
 import zipfile
@@ -24,12 +25,6 @@ from packaging.requirements import Requirement
 
 from tests.helpers.tar import add_tar_bytes, make_tar_link
 from tests.helpers.workflows import _jobs, _load_workflow, _step_by_name, _workflow_triggers
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - Python 3.10 compatibility
-    import tomli as tomllib  # type: ignore[no-redef]
-
 
 _TRUSTED_CHECKOUT_V6_PINS = frozenset(
     {
@@ -139,7 +134,6 @@ def test_standalone_cpython_support_covers_release_platforms_and_preserves_abi()
         ("macos-15", None): 60,
         ("macos-15-intel", None): 75,
         ("windows-latest", None): 90,
-        ("ubuntu-latest", "3.10"): 15,
         ("ubuntu-latest", "3.11"): 30,
         ("ubuntu-latest", "3.12"): 30,
         ("ubuntu-latest", "3.13"): 30,
@@ -147,10 +141,13 @@ def test_standalone_cpython_support_covers_release_platforms_and_preserves_abi()
         ("macos-15-intel", "3.12"): 45,
     }
     versions = set(matrix["python-version"]) | {version for _, version in included if version is not None}
-    assert project["requires-python"] == ">=3.10"
+    assert project["requires-python"] == ">=3.11"
     assert cargo["features"]["abi3"] == ["pyo3/abi3-py310"]
-    for version in versions:
-        assert f"Programming Language :: Python :: {version}" in project["classifiers"]
+    assert {f"Programming Language :: Python :: {version}" for version in versions} == {
+        classifier
+        for classifier in project["classifiers"]
+        if classifier.startswith("Programming Language :: Python :: 3.")
+    }
 
     steps = _job_steps(workflow, "picklescan-package")
     assert "${{ matrix.python-version }}" in _step_by_name(steps, "Pin Python version")["run"]
@@ -622,15 +619,15 @@ def test_release_workflow_restores_root_runtime_python_after_type_check() -> Non
     test_step = _step_by_name(steps, "Run root package tests")
     build_step = _step_by_name(steps, "Build package")
 
-    assert "uv sync --python 3.10 --locked --extra all-ci" in type_check_step["run"]
-    assert "uv run --python 3.10 --locked mypy modelaudit/ tests/" in type_check_step["run"]
-    assert type_check_step["run"].index("uv run --python 3.10 --locked mypy") < type_check_step["run"].index(
+    assert "uv sync --python 3.11 --locked --extra all-ci" in type_check_step["run"]
+    assert "uv run --python 3.11 --locked mypy modelaudit/ tests/" in type_check_step["run"]
+    assert type_check_step["run"].index("uv run --python 3.11 --locked mypy") < type_check_step["run"].index(
         "uv cache prune --ci"
     )
     assert "UV_PROJECT_ENVIRONMENT" not in type_check_step.get("env", {})
     assert "uv python pin 3.12" in sync_step["run"]
     assert "uv sync --locked --extra all-ci" in sync_step["run"]
-    assert "uv python pin 3.10" not in "\n".join(step.get("run", "") for step in steps)
+    assert "uv python pin 3.11" not in "\n".join(step.get("run", "") for step in steps)
     assert steps.index(type_check_step) < steps.index(sync_step) < steps.index(lint_step) < steps.index(test_step)
     assert steps.index(test_step) < steps.index(build_step)
 
