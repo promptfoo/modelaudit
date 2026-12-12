@@ -169,14 +169,11 @@ def write_scorecard(path: Path, cases: list[Case]) -> bool:
                 actual = observe(case, Path(temp))
         except Exception:
             # Retain the other cases without copying scanner evidence into the CI artifact.
-            row["status"] = "error"
-            totals["errors"] += 1
-            continue
-        finally:
-            row["seconds"] = perf_counter() - start
-
-        row["observed"] = asdict(actual)
-        if actual.operational_error:
+            actual = None
+        row["seconds"] = perf_counter() - start
+        if actual is not None:
+            row["observed"] = asdict(actual)
+        if actual is None or actual.operational_error:
             row["status"] = "error"
             totals["errors"] += 1
             continue
