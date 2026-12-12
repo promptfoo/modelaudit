@@ -4887,7 +4887,9 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
             output_lines.append(f"    • {_escape_terminal_text(file_path)}: {_escape_terminal_text(reason)}")
         incomplete_count = len(incomplete_summaries)
         if incomplete_count > 5:
-            output_lines.append(f"    ... and {incomplete_count - 5} more incomplete files")
+            output_lines.append(f"    Additional coverage entries omitted: {incomplete_count - 5}")
+        output_lines.append("  Review the affected files before loading them. JSON output includes scan details.")
+        output_lines.extend(f"    • {hint}" for hint in _coverage_hints(incomplete_summaries))
 
     # Add security check statistics
     if "total_checks" in results and results["total_checks"] > 0:
@@ -5100,20 +5102,46 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
     return "\n".join(output_lines)
 
 
+def _coverage_hints(summaries: list[tuple[str, str]]) -> list[str]:
+    """Explain known reason codes once per scan without interpreting paths or running commands."""
+    hints: set[str] = set()
+    for _, reasons in summaries:
+        for reason in reasons.split(", "):
+            if reason == "missing_dependency" or reason.endswith(
+                ("_dependency_unavailable", "_dependency_missing", "_parser_unavailable", "_h5py_unavailable")
+            ):
+                hints.add("Check the scanner's optional dependencies in a trusted environment, then rescan.")
+                if reason.endswith("_h5py_unavailable"):
+                    hints.add("Run 'modelaudit doctor --show-failed' to check why h5py could not load.")
+            elif reason == "missing_model_shards":
+                hints.add("Collect all shards from the same model revision and scan them together.")
+            elif reason == "timeout" or reason.endswith("_timeout"):
+                hints.add("The scan timed out. Retry the affected artifact on its own with a bounded time budget.")
+            elif reason.startswith("source_changed_") or reason.endswith(
+                ("_changed", "_changed_during_scan", "_changed_before_xml_scan", "_changed_during_xml_scan")
+            ):
+                hints.add("The input changed. Rescan a stable copy of the complete artifact.")
+            elif reason in {
+                "directory_owner_max_file_size",
+                "directory_owner_max_total_size",
+                "lightgbm_bounded_read_incomplete",
+                "lightgbm_line_budget_incomplete",
+            } or reason.endswith(
+                ("_limit", "_limited", "_exceeded", "_budget_exhausted", "_probe_exhausted", "_uncompressed_budget")
+            ):
+                hints.add("A safety limit stopped analysis. Review the unscanned content in an isolated environment.")
+    return sorted(hints)
+
+
 def _incomplete_coverage_summaries(results: dict[str, Any]) -> list[tuple[str, str]]:
-    summaries: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    # Deduplicate in first-seen order across file metadata, issues and checks.
+    summaries: dict[tuple[str, str], None] = {}
 
     file_metadata = results.get("file_metadata")
     if isinstance(file_metadata, dict):
         for file_path, metadata in file_metadata.items():
             if metadata_has_incomplete_coverage(metadata):
-                _append_incomplete_coverage_summary(
-                    summaries,
-                    seen,
-                    str(file_path),
-                    _incomplete_coverage_reason(metadata),
-                )
+                summaries[str(file_path), _incomplete_coverage_reason(metadata)] = None
 
     for collection_name in ("issues", "checks"):
         records = results.get(collection_name)
@@ -5133,44 +5161,19 @@ def _incomplete_coverage_summaries(results: dict[str, Any]) -> list[tuple[str, s
                 or _get_issue_attr(record, "type")
                 or fallback_location
             )
-            _append_incomplete_coverage_summary(
-                summaries,
-                seen,
-                str(location),
-                _incomplete_coverage_reason(details),
-            )
+            summaries[str(location), _incomplete_coverage_reason(details)] = None
 
-    return summaries
-
-
-def _append_incomplete_coverage_summary(
-    summaries: list[tuple[str, str]],
-    seen: set[tuple[str, str]],
-    location: str,
-    reason: str,
-) -> None:
-    summary = (location, reason)
-    if summary in seen:
-        return
-    seen.add(summary)
-    summaries.append(summary)
+    return list(summaries)
 
 
 def _incomplete_coverage_reason(metadata: Any, *, _depth: int = 0) -> str:
     if not isinstance(metadata, dict):
         return "incomplete coverage"
 
-    reason = metadata.get("scan_outcome_reason")
-    if isinstance(reason, str) and reason:
-        return reason
-
-    reason = metadata.get("reason")
-    if isinstance(reason, str) and reason:
-        return reason
-
-    reason = metadata.get("incomplete_reason")
-    if isinstance(reason, str) and reason:
-        return reason
+    for key in ("scan_outcome_reason", "reason", "incomplete_reason"):
+        reason = metadata.get(key)
+        if isinstance(reason, str) and reason:
+            return reason
 
     reasons = metadata.get("scan_outcome_reasons")
     if isinstance(reasons, str) and reasons:
@@ -5265,16 +5268,16 @@ def _display_failure_details(summary: dict[str, Any]) -> None:
     if summary["dependency_errors"]:
         click.echo("\nMissing Dependencies:")
         for scanner_id, info in summary["dependency_errors"].items():
-            click.secho(f"  ❌ {scanner_id}", fg="red")
-            click.echo(f"     Dependencies: {', '.join(info['dependencies'])}")
-            click.echo(f"     Install: {info['install_command']}")
+            click.secho(f"  ❌ {_escape_terminal_text(scanner_id)}", fg="red")
+            click.echo(f"     Dependencies: {_escape_terminal_text(', '.join(info['dependencies']))}")
+            click.echo(f"     Install: {_escape_terminal_text(info['install_command'])}")
 
     # Show NumPy compatibility errors separately
     if summary["numpy_errors"]:
         click.echo("\nNumPy Compatibility Issues:")
         for scanner_id, error in summary["numpy_errors"].items():
-            click.secho(f"  ⚠️  {scanner_id}", fg="yellow")
-            click.echo(f"     {error}")
+            click.secho(f"  ⚠️  {_escape_terminal_text(scanner_id)}", fg="yellow")
+            click.echo(f"     {_escape_terminal_text(error)}")
 
     # Show other errors
     other_errors = {
@@ -5285,8 +5288,8 @@ def _display_failure_details(summary: dict[str, Any]) -> None:
     if other_errors:
         click.echo("\nOther Issues:")
         for scanner_id, error_msg in other_errors.items():
-            click.secho(f"  ❌ {scanner_id}", fg="red")
-            click.echo(f"     {error_msg}")
+            click.secho(f"  ❌ {_escape_terminal_text(scanner_id)}", fg="red")
+            click.echo(f"     {_escape_terminal_text(error_msg)}")
 
 
 @cli.command("metadata")
@@ -5448,7 +5451,7 @@ def _format_metadata_table(metadata: dict[str, Any], table_limit: int = 10) -> s
 @click.option(
     "--show-failed",
     is_flag=True,
-    help="Show detailed information about failed scanners",
+    help="Show detailed scanner and dependency import errors",
 )
 def doctor(show_failed: bool) -> None:
     """Diagnose scanner availability and dependencies"""
@@ -5465,7 +5468,7 @@ def doctor(show_failed: bool) -> None:
     numpy_compatible, numpy_status = _registry.get_numpy_status()
     numpy_color = "green" if numpy_compatible else "yellow"
     click.echo("NumPy status: ", nl=False)
-    click.secho(numpy_status, fg=numpy_color)
+    click.secho(_escape_terminal_text(numpy_status), fg=numpy_color)
 
     # Get comprehensive summary
     summary = _registry.get_available_scanners_summary()
@@ -5493,30 +5496,42 @@ def doctor(show_failed: bool) -> None:
     if summary["loaded_scanner_list"]:
         click.echo("\n" + style_text("Available Scanners:", fg="green"))
         for scanner in summary["loaded_scanner_list"]:
-            click.echo(f"  ✅ {scanner}")
+            click.echo(f"  ✅ {_escape_terminal_text(scanner)}")
 
     # Enhanced recommendations
     if summary["failed_scanners"] > 0:
         click.echo("\n" + style_text("Recommendations:", fg="blue"))
 
-        # Check for NumPy compatibility issues
-        if summary.get("numpy_errors"):
-            click.echo("• NumPy compatibility issues detected:")
-            click.echo("  For NumPy 1.x compatibility: pip install 'numpy<2.0'")
-            click.echo("  Then reinstall ML frameworks: pip install --force-reinstall tensorflow torch h5py")
+        if summary.get("numpy_errors") and not show_failed:
+            affected = ", ".join(summary["numpy_errors"])
+            click.echo(f"• Check which dependency of {_escape_terminal_text(affected)} failed to load with NumPy.")
 
-        # Aggregate missing dependencies with grouped installation command
-        all_missing_deps = set()
-        for dep_info in summary.get("dependency_errors", {}).values():
-            all_missing_deps.update(dep_info.get("dependencies", []))
-
-        if all_missing_deps:
-            click.echo(f"• Install missing dependencies: pip install modelaudit[{','.join(sorted(all_missing_deps))}]")
+        missing = {
+            dep for info in summary.get("dependency_errors", {}).values() for dep in info.get("dependencies", [])
+        }
+        if missing:
+            extras = _escape_terminal_text(",".join(sorted(missing)))
+            click.echo(f"• Install missing dependencies: pip install modelaudit[{extras}]")
 
         click.echo("• Core functionality works even with missing optional dependencies")
         click.echo("• Run 'modelaudit doctor --show-failed' for detailed error messages")
     else:
         click.secho("\n✓ All scanners loaded successfully!", fg="green")
+
+    if {"keras_h5", "keras_zip"}.intersection(summary["loaded_scanner_list"]):
+        from .scanners import _binary_incompatibility
+        from .scanners._h5py import H5PY_IMPORT_ERROR, H5PY_MISSING
+
+        if H5PY_IMPORT_ERROR:
+            click.secho("\nKeras HDF5 inspection is unavailable because h5py failed to import.", fg="yellow")
+            if show_failed:
+                click.echo(f"  {_escape_terminal_text(H5PY_IMPORT_ERROR)}")
+            if H5PY_MISSING:
+                click.echo("  Install modelaudit[h5] to enable HDF5 inspection.")
+            elif _binary_incompatibility(H5PY_IMPORT_ERROR) == "numpy":
+                click.echo("  Use a build of h5py compatible with the installed NumPy version.")
+            if not show_failed:
+                click.echo("  Run 'modelaudit doctor --show-failed' to see the import error.")
 
     record_command_used(
         "doctor",
@@ -5861,12 +5876,7 @@ def _format_debug_output(debug_info: dict[str, Any], verbose: bool) -> str:
     # NumPy status (get from dependencies)
     numpy_version = ml_frameworks.get("numpy")
     if numpy_version:
-        # NumPy 2.x may have compatibility issues with some ML frameworks
-        major_version = int(numpy_version.split(".")[0]) if numpy_version else 0
-        if major_version >= 2:
-            lines.append(style_text(f"  ⚠️  NumPy {numpy_version} (v2 may have ML framework issues)", fg="yellow"))
-        else:
-            lines.append(f"  ✅ NumPy {numpy_version}")
+        lines.append(f"  ✅ NumPy {_escape_terminal_text(numpy_version)}")
     else:
         lines.append(style_text("  ⚠️  NumPy not installed", fg="yellow"))
 
