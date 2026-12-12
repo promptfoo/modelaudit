@@ -199,8 +199,9 @@ def _scan_referenced_float_storage(
 
 
 def _scan_referenced_float_storage_blob(tmp_path: Path, filename: str, storage_blob: bytes) -> ScanResult:
-    model_path = tmp_path / filename
-    return _scan_referenced_float_storage(model_path, storage_blob, pad_with=b" ")
+    # Synthetic storage probes do not depend on other workers' mutable import directories.
+    with _isolated_runtime_import_path():
+        return _scan_referenced_float_storage(tmp_path / filename, storage_blob, pad_with=b" ")
 
 
 def _assert_clean_metadata_pickle_only(result: ScanResult) -> None:
@@ -2255,8 +2256,7 @@ def test_pytorch_zip_discovery_inspects_impossible_length_operand(
 ) -> None:
     storage_blob = prefix + (b"c" if has_global else b"!") + b"os\nsystem\n."
 
-    with _isolated_runtime_import_path():
-        result = _scan_referenced_float_storage_blob(tmp_path, "overlapping_length_operand.pt", storage_blob)
+    result = _scan_referenced_float_storage_blob(tmp_path, "overlapping_length_operand.pt", storage_blob)
 
     assert result.success is not has_global, result.to_dict(include_private_metadata=True)
     if has_global:
@@ -3891,7 +3891,7 @@ def test_pytorch_zip_discovery_tracks_memos_defined_after_candidate_exhaustion(
 
     result = _scan_referenced_float_storage_blob(tmp_path, "post_budget_memo_definitions.pt", storage_blob)
 
-    assert result.success is not has_global
+    assert result.success is not has_global, result.to_dict(include_private_metadata=True)
     if has_global:
         assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
         assert any(
@@ -5802,8 +5802,7 @@ def test_pytorch_zip_storage_numeric_operands_preserve_following_security_stream
     suffix = b"0cos\nsystem\n)R." if hidden_pickle else b"."
     storage = b"X\xff\xff\xff\x7f" + decoys + padding + numeric + suffix + b"!" * 9000
 
-    with _isolated_runtime_import_path():
-        result = _scan_referenced_float_storage_blob(tmp_path, "numeric-operand.pt", storage)
+    result = _scan_referenced_float_storage_blob(tmp_path, "numeric-operand.pt", storage)
 
     if hidden_pickle:
         assert result.success is False
@@ -13865,9 +13864,7 @@ def test_pytorch_zip_fallback_names_keep_original_operand_bytes(
         PyTorchZipScanner._trailing_candidate_has_raw_nested_security_pickle(value, sample_is_prefix=False)
         is security_signal
     )
-    # These synthetic bytes do not depend on other workers' mutable import directories.
-    with _isolated_runtime_import_path():
-        result = _scan_referenced_float_storage_blob(tmp_path, "original-name-bytes.pt", b"X\xff\xff\xff\x7f" + value)
+    result = _scan_referenced_float_storage_blob(tmp_path, "original-name-bytes.pt", b"X\xff\xff\xff\x7f" + value)
     if security_signal:
         assert result.success is False
         assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
