@@ -3772,7 +3772,7 @@ def test_pytorch_version_limit_explains_incomplete_coverage(tmp_path: Path) -> N
         z.writestr("archive/data.pkl", b"\x80\x02}.")
         z.writestr("archive/byteorder", "little")
         z.writestr("archive/version", "1" * 4097)
-    result = CliRunner().invoke(cli, ["scan", "--no-cache", str(path)], catch_exceptions=False)
+    result = CliRunner().invoke(cli, ["scan", "--format", "text", "--no-cache", str(path)], catch_exceptions=False)
     assert result.exit_code == 2
     assert "pytorch_zip_version_metadata_size_limit" in result.output
     assert result.output.count("A safety limit stopped analysis") == 1
@@ -3784,7 +3784,9 @@ def test_directory_size_limit_explains_incomplete_coverage(tmp_path: Path, limit
     (tmp_path / "metadata.json").write_bytes(metadata)
     (tmp_path / "_CHECKPOINT").write_bytes(b"{}")
     max_size = 1 if limit == "file" else len(metadata)
-    result = CliRunner().invoke(cli, ["scan", "--no-cache", "--max-size", str(max_size), str(tmp_path)])
+    result = CliRunner().invoke(
+        cli, ["scan", "--format", "text", "--no-cache", "--max-size", str(max_size), str(tmp_path)]
+    )
     assert result.exit_code == 2
     assert f"directory_owner_max_{limit}_size" in result.output
     assert result.output.count("A safety limit stopped analysis") == 1
