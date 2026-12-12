@@ -13,7 +13,7 @@ import zipfile
 from collections.abc import Callable
 from typing import Any, TypeVar
 
-from ...cache.optimized_config import _extract_config_and_path, get_config_extractor
+from ...cache.optimized_config import CacheConfiguration, _extract_config_and_path, get_config_extractor
 from ..file.hdf5 import find_hdf5_signature_offset
 
 logger = logging.getLogger(__name__)
@@ -405,6 +405,137 @@ def should_bypass_cache_for_max_file_size(file_path: str, config: dict[str, Any]
     return not should_use_advanced_handler(file_path)
 
 
+def _can_cache_file(
+    file_path: str, cache_config: CacheConfiguration, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> bool:
+    """Check cheap exclusions and bounded format probes before any cache hashing."""
+    file_stat = os.stat(file_path)
+    file_ext = os.path.splitext(file_path)[1]
+
+    if not os.access(file_path, os.R_OK):
+        logger.debug(f"Bypassing cache for unreadable file: {file_path}")
+        return False
+
+    if should_bypass_cache_for_read_failure_aware_file(file_path):
+        logger.debug(f"Bypassing cache for read-failure-aware scanner: {file_path}")
+        return False
+
+    if should_bypass_cache_for_sharded_model(file_path):
+        logger.debug(f"Bypassing cache for sharded model family: {file_path}")
+        return False
+
+    if should_bypass_cache_for_openvino_sidecar(file_path):
+        logger.debug(f"Bypassing cache for OpenVINO sidecar-dependent scan: {file_path}")
+        return False
+
+    raw_config, _ = _extract_config_and_path(args, kwargs)
+    if should_bypass_cache_for_zip_entry_preflight(file_path, raw_config or {}):
+        logger.debug(f"Bypassing cache for bounded ZIP entry preflight: {file_path}")
+        return False
+
+    if should_bypass_cache_for_unavailable_hdf5_analysis(file_path):
+        logger.debug(f"Bypassing cache because HDF5 analysis is unavailable: {file_path}")
+        return False
+
+    if should_bypass_cache_for_file_backed_hdf5(file_path):
+        logger.debug(f"Bypassing cache for file-backed HDF5 inspection: {file_path}")
+        return False
+
+    if should_defer_hash_for_file_backed_onnx(file_path, raw_config or {}, file_stat.st_size):
+        logger.debug(f"Bypassing cache for file-backed ONNX inspection: {file_path}")
+        return False
+
+    if not cache_config.should_cache_file(file_stat.st_size, file_ext):
+        logger.debug(f"File {file_path} not suitable for caching, calling function directly")
+        return False
+
+    if should_bypass_cache_for_safetensors_header_limit(file_path, raw_config or {}):
+        logger.debug(f"Bypassing cache for bounded SafeTensors header failure: {file_path}")
+        return False
+    if should_bypass_cache_for_max_file_size(file_path, raw_config or {}, file_stat.st_size):
+        logger.debug(f"Bypassing cache for max_file_size rejection: {file_path}")
+        return False
+    if should_defer_hash_for_pytorch_read_limit(file_path, raw_config or {}, file_stat.st_size):
+        logger.debug(f"Bypassing cache for bounded PyTorch read-limit scan: {file_path}")
+        return False
+
+    return True
+
+
+def _cache_payload(result: Any) -> Any:
+    """Keep incomplete results in memory and include private evidence in serialized results."""
+    if _known_uncacheable_scan_result(result):
+        return result
+    if hasattr(result, "to_dict"):
+        from ...scanner_results import ScanResult, normalize_unclassified_scan_failure
+
+        if isinstance(result, ScanResult):
+            normalize_unclassified_scan_failure(result)
+        return result.to_dict(include_private_metadata=True)
+    if isinstance(result, dict):
+        return result
+    logger.warning(f"Unexpected result type {type(result)} for caching")
+    return {"result": str(result), "success": True}
+
+
+def _lookup_or_scan(file_path: str, cache_config: CacheConfiguration, scan: Callable[[], Any]) -> Any:
+    """Hold the identity from lookup through a miss scan and any conditional write."""
+    from ...cache import get_cache_manager
+    from ...cache.cache_policy import should_cache_scan_result
+
+    manager = get_cache_manager(cache_config.cache_dir, enabled=True)
+    if manager.cache is None:
+        return _normalize_uncached_scan_result(scan())
+    version_context = add_optional_dependency_availability_to_version_context(cache_config.get_version_context())
+    logger.debug(f"Attempting cached scan for {file_path}")
+
+    identity = None
+    try:
+        payload, identity = manager.get_cached_result_with_identity(
+            file_path,
+            version_context=version_context,
+            include_private_metadata=True,
+        )
+        if payload is not None:
+            logger.debug(f"Cache hit for {os.path.basename(file_path)}")
+        else:
+            logger.debug(f"Cache miss for {os.path.basename(file_path)}, performing scan")
+            if identity is None:
+                logger.debug(f"Bypassing cache store for {file_path}: stable identity unavailable")
+                return _normalize_uncached_scan_result(scan())
+
+            file_stat, file_hash, change_token, ancestor_identity = identity
+            scan_start = time.perf_counter()
+            payload = _cache_payload(scan())
+            if not isinstance(payload, dict):
+                logger.debug(f"Skipping cache store for known uncacheable result from {os.path.basename(file_path)}")
+                return payload
+            if should_cache_scan_result(payload):
+                manager.store_result(
+                    file_path,
+                    payload,
+                    int((time.perf_counter() - scan_start) * 1000),
+                    version_context=version_context,
+                    expected_file_stat=file_stat,
+                    expected_file_hash=file_hash,
+                    expected_change_token=change_token,
+                    expected_ancestor_identity=ancestor_identity,
+                )
+            else:
+                logger.debug(f"Skipping cache store for operational result from {os.path.basename(file_path)}")
+    finally:
+        if identity is not None:
+            manager.cache.release_ancestor_identity(identity[-1])
+
+    if isinstance(payload, dict) and "scanner" in payload:
+        from .result_conversion import scan_result_from_dict
+
+        logger.debug(f"Converting cached result back to ScanResult for {file_path}")
+        return scan_result_from_dict(payload)
+    payload.pop("_private_metadata", None)
+    return payload
+
+
 def cached_scan(cache_enabled_key: str = "cache_enabled", cache_dir_key: str = "cache_dir") -> Callable[[F], F]:
     """
     Cache decorator for scan functions that take (path, config) arguments.
@@ -450,56 +581,8 @@ def cached_scan(cache_enabled_key: str = "cache_enabled", cache_dir_key: str = "
 
             # Check if file should be cached based on characteristics
             try:
-                file_stat = os.stat(file_path)
-                file_ext = os.path.splitext(file_path)[1]
-
-                if not os.access(file_path, os.R_OK):
-                    logger.debug(f"Bypassing cache for unreadable file: {file_path}")
+                if not _can_cache_file(file_path, cache_config, args, kwargs):
                     return _normalize_uncached_scan_result(func(*args, **kwargs))
-
-                if should_bypass_cache_for_read_failure_aware_file(file_path):
-                    logger.debug(f"Bypassing cache for read-failure-aware scanner: {file_path}")
-                    return _normalize_uncached_scan_result(func(*args, **kwargs))
-
-                if should_bypass_cache_for_sharded_model(file_path):
-                    logger.debug(f"Bypassing cache for sharded model family: {file_path}")
-                    return _normalize_uncached_scan_result(func(*args, **kwargs))
-
-                if should_bypass_cache_for_openvino_sidecar(file_path):
-                    logger.debug(f"Bypassing cache for OpenVINO sidecar-dependent scan: {file_path}")
-                    return _normalize_uncached_scan_result(func(*args, **kwargs))
-
-                raw_config, _ = _extract_config_and_path(args, kwargs)
-                if should_bypass_cache_for_zip_entry_preflight(file_path, raw_config or {}):
-                    logger.debug(f"Bypassing cache for bounded ZIP entry preflight: {file_path}")
-                    return _normalize_uncached_scan_result(func(*args, **kwargs))
-
-                if should_bypass_cache_for_unavailable_hdf5_analysis(file_path):
-                    logger.debug(f"Bypassing cache because HDF5 analysis is unavailable: {file_path}")
-                    return _normalize_uncached_scan_result(func(*args, **kwargs))
-
-                if should_bypass_cache_for_file_backed_hdf5(file_path):
-                    logger.debug(f"Bypassing cache for file-backed HDF5 inspection: {file_path}")
-                    return _normalize_uncached_scan_result(func(*args, **kwargs))
-
-                if should_defer_hash_for_file_backed_onnx(file_path, raw_config or {}, file_stat.st_size):
-                    logger.debug(f"Bypassing cache for file-backed ONNX inspection: {file_path}")
-                    return _normalize_uncached_scan_result(func(*args, **kwargs))
-
-                if not cache_config.should_cache_file(file_stat.st_size, file_ext):
-                    logger.debug(f"File {file_path} not suitable for caching, calling function directly")
-                    return _normalize_uncached_scan_result(func(*args, **kwargs))
-
-                if should_bypass_cache_for_safetensors_header_limit(file_path, raw_config or {}):
-                    logger.debug(f"Bypassing cache for bounded SafeTensors header failure: {file_path}")
-                    return _normalize_uncached_scan_result(func(*args, **kwargs))
-                if should_bypass_cache_for_max_file_size(file_path, raw_config or {}, file_stat.st_size):
-                    logger.debug(f"Bypassing cache for max_file_size rejection: {file_path}")
-                    return _normalize_uncached_scan_result(func(*args, **kwargs))
-                if should_defer_hash_for_pytorch_read_limit(file_path, raw_config or {}, file_stat.st_size):
-                    logger.debug(f"Bypassing cache for bounded PyTorch read-limit scan: {file_path}")
-                    return _normalize_uncached_scan_result(func(*args, **kwargs))
-
             except OSError:
                 # File doesn't exist or can't be accessed, call function directly
                 logger.debug(f"Cannot access {file_path}, calling function directly")
@@ -507,97 +590,7 @@ def cached_scan(cache_enabled_key: str = "cache_enabled", cache_dir_key: str = "
 
             # Use cache manager for cache-enabled operations
             try:
-                from ...cache import get_cache_manager
-                from ...cache.cache_policy import should_cache_scan_result
-
-                cache_manager = get_cache_manager(cache_config.cache_dir, enabled=True)
-                if cache_manager.cache is None:
-                    return _normalize_uncached_scan_result(func(*args, **kwargs))
-                version_context = add_optional_dependency_availability_to_version_context(
-                    cache_config.get_version_context()
-                )
-
-                def cached_func_wrapper(fpath: str) -> Any:
-                    """Wrapper function for cache manager"""
-                    result = func(*args, **kwargs)
-                    if _known_uncacheable_scan_result(result):
-                        return result
-
-                    # Convert result to dictionary format for caching
-                    if hasattr(result, "to_dict"):
-                        from ...scanner_results import ScanResult, normalize_unclassified_scan_failure
-
-                        if isinstance(result, ScanResult):
-                            normalize_unclassified_scan_failure(result)
-                        return result.to_dict(include_private_metadata=True)  # type: ignore[no-any-return]
-                    elif isinstance(result, dict):
-                        return result
-                    else:
-                        # Fallback for unexpected result types
-                        logger.warning(f"Unexpected result type {type(result)} for caching")
-                        return {"result": str(result), "success": True}
-
-                # Use optimized cache lookup with stat reuse
-                logger.debug(f"Attempting cached scan for {file_path}")
-
-                pre_scan_identity = None
-                try:
-                    cached_result, pre_scan_identity = cache_manager.get_cached_result_with_identity(
-                        file_path,
-                        version_context=version_context,
-                        include_private_metadata=True,
-                    )
-
-                    if cached_result is not None:
-                        logger.debug(f"Cache hit for {os.path.basename(file_path)}")
-                        result_dict = cached_result
-                    else:
-                        # Cache miss - perform scan
-                        logger.debug(f"Cache miss for {os.path.basename(file_path)}, performing scan")
-                        if pre_scan_identity is None:
-                            logger.debug(f"Bypassing cache store for {file_path}: stable identity unavailable")
-                            return _normalize_uncached_scan_result(func(*args, **kwargs))
-                        pre_scan_stat, pre_scan_hash, pre_scan_change_token, pre_scan_ancestor_identity = (
-                            pre_scan_identity
-                        )
-                        scan_start = time.perf_counter()
-                        result_dict = cached_func_wrapper(file_path)
-                        if not isinstance(result_dict, dict):
-                            logger.debug(
-                                f"Skipping cache store for known uncacheable result from {os.path.basename(file_path)}"
-                            )
-                            return result_dict
-                        if should_cache_scan_result(result_dict):
-                            scan_duration_ms = int((time.perf_counter() - scan_start) * 1000)
-                            cache_manager.store_result(
-                                file_path,
-                                result_dict,
-                                scan_duration_ms,
-                                version_context=version_context,
-                                expected_file_stat=pre_scan_stat,
-                                expected_file_hash=pre_scan_hash,
-                                expected_change_token=pre_scan_change_token,
-                                expected_ancestor_identity=pre_scan_ancestor_identity,
-                            )
-                        else:
-                            logger.debug(
-                                f"Skipping cache store for operational result from {os.path.basename(file_path)}"
-                            )
-                finally:
-                    if pre_scan_identity is not None:
-                        cache_manager.cache.release_ancestor_identity(pre_scan_identity[-1])
-
-                # Convert back to original type if needed
-                if isinstance(result_dict, dict) and "scanner" in result_dict:
-                    # This looks like a ScanResult dictionary, convert it back
-                    from .result_conversion import scan_result_from_dict
-
-                    logger.debug(f"Converting cached result back to ScanResult for {file_path}")
-                    return scan_result_from_dict(result_dict)
-
-                result_dict.pop("_private_metadata", None)
-                return result_dict
-
+                return _lookup_or_scan(file_path, cache_config, lambda: func(*args, **kwargs))
             except Exception as e:
                 logger.warning(f"Cache system error for {file_path}: {e}. Falling back to direct execution.")
                 return _normalize_uncached_scan_result(func(*args, **kwargs))

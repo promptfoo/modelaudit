@@ -22,8 +22,10 @@ from modelaudit.integrations.sbom_generator import generate_sbom_pydantic
 from modelaudit.models import AssetModel, FileHashesModel, FileMetadataModel, create_initial_audit_result
 from modelaudit.scanner_results import MAX_MEMBER_FILE_HASH_RECORDS
 from modelaudit.utils.helpers.secure_hasher import compute_aggregate_hash
+from tests.cache_lifecycle import IsolatedCacheManager
 from tests.helpers import create_mock_pytorch_zip, write_mock_pytorch_zip_metadata
 from tests.helpers.file_creators import EvalPayload, legacy_pytorch_storage_list_prefix
+from tests.helpers.pickle_framework import _isolated_runtime_import_path
 from tests.helpers.scanners import fail_onnx_bounded_discovery as fail_bounded_discovery
 
 _MaliciousPicklePayload = partial(EvalPayload, ("__import__('os').system('echo modelaudit-test')",))
@@ -934,7 +936,6 @@ class TestHashGenerationEdgeCases:
     ) -> None:
         """Cache lookup must not full-hash a bounded valid legacy PyTorch control."""
         from modelaudit import core
-        from modelaudit.cache import reset_cache_manager
         from modelaudit.utils.helpers.secure_hasher import SecureFileHasher
 
         payload, offsets = _make_legacy_pytorch_container(
@@ -959,8 +960,7 @@ class TestHashGenerationEdgeCases:
             lambda self, path, _stat: fail_cache_hash(self, path),
         )
 
-        reset_cache_manager()
-        try:
+        with IsolatedCacheManager(reset_cache_manager), _isolated_runtime_import_path():
             result = core.scan_file(
                 str(legacy_path),
                 config={
@@ -971,8 +971,6 @@ class TestHashGenerationEdgeCases:
                     "max_file_read_size": read_limit,
                 },
             )
-        finally:
-            reset_cache_manager()
 
         assert result.metadata["file_size"] == len(payload)
         assert result.metadata["legacy_pytorch_bounded_analysis"] is True
