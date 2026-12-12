@@ -20,7 +20,7 @@ The [root manifest](../../pyproject.toml) requires `modelaudit-picklescan>=0.1.1
 3. **Review and merge the Release PR** — release-please tags the release and the workflow runs the matching publish jobs:
    - **For `modelaudit`** — `build` produces sdist+wheel → `publish-pypi` uploads via OIDC → `verify-pypi` confirms the published package → `provenance` attests and uploads SBOM.
    - **For `modelaudit-picklescan`** — `build-picklescan-package` matrix builds 5 native wheels (Linux x86_64, Linux aarch64, macOS arm64, macOS x86_64, Windows x64) + sdist → `publish-picklescan-pypi` uploads → `picklescan-provenance` attests.
-   - **When both release together** — the sibling package is published and verified on PyPI before the dependent root package is uploaded.
+   - **When both release together** — each metadata refresh raises ModelAudit’s PickleScan minimum to the proposed sibling version before refreshing the locks. If that version reaches the upper bound, review compatibility and widen the range explicitly. The sibling is published and verified on PyPI before the root package is uploaded. Single-package releases leave the minimum unchanged unless the PR explicitly raises it.
 
 ## Docker images
 
@@ -105,6 +105,8 @@ gh workflow run release-please.yml -f picklescan_version=<X.Y.Z>
 ```
 
 The workflow's `Resolve manual release inputs` step flips `manual_release=true`, skips the release-please action, uses the existing tag and restores a missing GitHub Release from its tagged changelog section. If the tag itself is missing, the workflow verifies that the requested version is in the dispatch commit’s component manifest and changelog and creates the tag at that commit. It then feeds `release_created=true` / `picklescan_release_created=true` into the publish jobs. `uv build` always reads from `pyproject.toml` at the current `HEAD`, so the tagged commit must already contain the target version; dispatching a version that does not match what's in `HEAD` will fail the PyPI upload.
+
+Manual publication checks the original manifest change for the requested root version. If both packages changed together, the root wheel and sdist must still require that PickleScan version, even when retrying only the root. Use both inputs only to retry the matching pair. Retry independent releases separately. Existing root tags through `v0.2.61` predate this rule and retain their original dependency requirements.
 
 If root publication and PyPI verification succeeded but `provenance` was skipped or failed, do **not** re-run the publish path: PyPI filenames are immutable and a rebuilt artifact may not match the published bytes. Recover provenance from the original verified publish run instead:
 

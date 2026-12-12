@@ -41,6 +41,7 @@ jobs:
       picklescan_release_created: ${{ steps.manual.outputs.manual_release == 'true' && steps.manual.outputs.picklescan_release_created || steps.release.outputs['packages/modelaudit-picklescan--release_created'] }}
       picklescan_tag_name: ${{ steps.manual.outputs.manual_release == 'true' && steps.manual.outputs.picklescan_tag_name || steps.release.outputs['packages/modelaudit-picklescan--tag_name'] }}
       picklescan_version: ${{ steps.manual.outputs.manual_release == 'true' && steps.manual.outputs.picklescan_version || steps.release.outputs['packages/modelaudit-picklescan--version'] }}
+      required_picklescan: ${{ steps.requirement.outputs.version }}
       root_provenance_recovery: ${{ steps.manual.outputs.root_provenance_recovery }}
       root_provenance_run_id: ${{ steps.manual.outputs.root_provenance_run_id }}
       pr_number: ${{ steps.check-pr.outputs.pr_number }}
@@ -132,6 +133,26 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Resolve the required PickleScan version
+        if: steps.manual.outputs.release_created == 'true' || steps.release.outputs.release_created == 'true'
+        id: requirement
+        env:
+          MANUAL_ROOT: ${{ steps.manual.outputs.version }}
+          PICKLESCAN_VERSION: ${{ steps.manual.outputs.picklescan_version || steps.release.outputs['packages/modelaudit-picklescan--version'] }}
+          PICKLESCAN_RELEASED: ${{ steps.release.outputs['packages/modelaudit-picklescan--release_created'] }}
+        run: |
+          set -euo pipefail
+          required=independent
+          if [[ -n "$MANUAL_ROOT" ]]; then
+            source="refs/tags/v$MANUAL_ROOT"
+            git rev-parse --verify --quiet "$source^{commit}" >/dev/null || source="$GITHUB_SHA"
+            required=$(python3 -I .github/scripts/prepare-release-metadata.py --manual-floor "$source" "$MANUAL_ROOT" "$PICKLESCAN_VERSION")
+          elif [[ "$PICKLESCAN_RELEASED" == true ]]; then
+            [[ "$PICKLESCAN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            required="$PICKLESCAN_VERSION"
+          fi
+          echo "version=$required" >> "$GITHUB_OUTPUT"
 
       - name: Publish notes from the tagged changelogs
         if: *publish-notes
@@ -390,8 +411,12 @@ jobs:
             exit 1
           fi
 
+          # Reconstruct the requirement from protected config, never from the downloaded artifact.
+          base=$(git merge-base HEAD "$EXPECTED_HEAD")
+          project=$(python3 -I .github/scripts/prepare-release-metadata.py --root-project "$base" "$EXPECTED_HEAD" | git hash-object -w --stdin)
           # Build the commit from Git objects, keeping candidate paths out of the writer's working tree.
           git read-tree "$EXPECTED_HEAD"
+          git update-index --cacheinfo "100644,$project,pyproject.toml"
           for path in uv.lock CHANGELOG.md packages/modelaudit-picklescan/{uv.lock,Cargo.lock,CHANGELOG.md}; do
             [[ "$(git ls-tree --format='%(objectmode)' "$EXPECTED_HEAD" -- "$path")" == 100644 ]]
             blob=$(git hash-object -w --stdin < "$RUNNER_TEMP/modelaudit-release-metadata/$path")
@@ -491,7 +516,7 @@ jobs:
         run: |
           # Keep the release security tests and artifact smoke tests on modern Python.
           uv python pin 3.12
-          uv sync --locked --extra all-ci
+          uv sync --locked --extra all-ci --compile-bytecode
 
       - name: Lint root package with Ruff
         run: uv run ruff check modelaudit/ tests/
@@ -511,7 +536,9 @@ jobs:
 
       - name: Verify distribution artifacts and version consistency
         env: &version-reader-env
+          EXPECTED_PICKLESCAN_VERSION: ${{ needs.release-please.outputs.required_picklescan }}
           ARTIFACT_VERSION_READER: |
+            import os
             import sys
             import tarfile
             import zipfile
@@ -540,6 +567,33 @@ jobs:
                     metadata_text = stream.read().decode("utf-8", errors="replace")
             else:
                 raise SystemExit(f"Unsupported artifact type: {path}")
+
+            if root and os.environ["EXPECTED_PICKLESCAN_VERSION"] != "independent":
+                from email.parser import Parser
+                from packaging.requirements import Requirement
+                from packaging.utils import canonicalize_name
+
+                expected = os.environ["EXPECTED_PICKLESCAN_VERSION"]
+                metadata = Parser().parsestr(metadata_text, headersonly=True)
+                if any(field.strip().lower() == "requires-dist" for field in metadata.get_all("Dynamic", [])):
+                    raise SystemExit(f"{label} must declare a static modelaudit-picklescan requirement")
+                requirements = map(Requirement, metadata.get_all("Requires-Dist", []))
+                sibling = [r for r in requirements if canonicalize_name(r.name) == "modelaudit-picklescan"]
+                if len(sibling) != 1:
+                    raise SystemExit(f"{label} must declare exactly one modelaudit-picklescan requirement")
+                requirement = sibling[0]
+                bounds = {spec.operator: spec.version for spec in requirement.specifier}
+                if (
+                    requirement.marker is not None
+                    or len(requirement.specifier) != 2
+                    or bounds.get(">=") != expected
+                    or "<" not in bounds
+                    or expected not in requirement.specifier
+                ):
+                    raise SystemExit(
+                        f"{label} must require modelaudit-picklescan>={expected} on all installs "
+                        f"with a compatible upper bound, got {requirement}"
+                    )
 
             for line in metadata_text.splitlines():
                 if line.startswith("Version: "):
@@ -575,9 +629,8 @@ jobs:
           SDIST_FILE="$(basename "${SDIST_PATH}")"
 
           # Extract versions from package metadata, not filenames.
-          WHEEL_VERSION="$(python - "${WHEEL_PATH}" root <<< "$ARTIFACT_VERSION_READER")"
-
-          SDIST_VERSION="$(python - "${SDIST_PATH}" root <<< "$ARTIFACT_VERSION_READER")"
+          WHEEL_VERSION="$(uv run --no-sync python -I - "${WHEEL_PATH}" root <<< "$ARTIFACT_VERSION_READER")"
+          SDIST_VERSION="$(uv run --no-sync python -I - "${SDIST_PATH}" root <<< "$ARTIFACT_VERSION_READER")"
 
           if [[ "$WHEEL_VERSION" != "$EXPECTED_VERSION" || "$SDIST_VERSION" != "$EXPECTED_VERSION" ]]; then
             echo "ERROR: Artifact versions do not match expected release version"
