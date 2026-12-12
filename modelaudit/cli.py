@@ -57,6 +57,7 @@ from .core_results import (
     results_have_inconclusive_outcome,
 )
 from .finding_identity import finding_identity, preserve_finding_identity
+from .integrations._sarif_baseline import SarifBaseline, load_sarif_baseline
 from .integrations.jfrog import scan_jfrog_artifact
 from .integrations.sarif_formatter import _sarif_source_identifier_key, format_sarif_output
 from .integrations.source_serialization import serialize_source_text, serialize_source_value
@@ -2727,6 +2728,7 @@ def _format_scan_output(
     *,
     output_format: str,
     verbose: bool,
+    baseline: SarifBaseline | None = None,
 ) -> str:
     """Render scan results in the requested output format."""
     if output_format == "json":
@@ -2751,7 +2753,7 @@ def _format_scan_output(
         return json.dumps(_JSON_VALUE_ADAPTER.dump_python(serialized_result, mode="json"), indent=2)
 
     if output_format == "sarif":
-        return format_sarif_output(audit_result, expanded_paths, verbose)
+        return format_sarif_output(audit_result, expanded_paths, verbose, baseline=baseline)
 
     serialized_result = _serialize_scan_report(audit_result)
     output_text = format_text_output(serialized_result if isinstance(serialized_result, dict) else {}, verbose)
@@ -4287,7 +4289,7 @@ def delegate_info() -> None:
 
 @cli.command("scan")
 @click.argument("paths", nargs=-1, type=str, required=False)
-# Core output control (4 flags)
+# Core output control
 @click.option(
     "--format",
     "-f",
@@ -4299,6 +4301,11 @@ def delegate_info() -> None:
     "-o",
     type=click.Path(),
     help="Output file path (prints to stdout if not specified)",
+)
+@click.option(
+    "--sarif-baseline",
+    metavar="FILE",
+    help="Compare findings with a previous local ModelAudit report (requires --format sarif)",
 )
 @click.option("--verbose", "-v", is_flag=True, help="Enable verbose output")
 @click.option("--quiet", "-q", is_flag=True, help="Silence detection messages")
@@ -4439,6 +4446,7 @@ def scan_command(
     assume_shard_family: bool,
     tokenizer_audit: str | None = None,
     tokenizer_control: str | None = None,
+    sarif_baseline: str | None = None,
 ) -> None:
     """Scan files, directories, HuggingFace models, MLflow models, cloud storage,
     or JFrog artifacts for security issues.
@@ -4477,6 +4485,14 @@ def scan_command(
         2 - Errors occurred during scanning
     """
     scan_start_time = time.time()
+    baseline = None
+    if sarif_baseline is not None:
+        if format != "sarif" or list_scanners or dry_run:
+            raise click.UsageError("--sarif-baseline requires --format sarif on a scan.")
+        try:
+            baseline = load_sarif_baseline(Path(sarif_baseline))
+        except (OSError, ValueError, RecursionError) as exc:
+            raise click.BadParameter(_escape_terminal_text(str(exc)), param_hint="--sarif-baseline") from exc
     if tokenizer_control and not tokenizer_audit:
         raise click.UsageError("--tokenizer-control requires --tokenizer-audit.")
     if list_scanners:
@@ -4739,6 +4755,7 @@ def scan_command(
             expanded_paths,
             output_format=runtime.output_format,
             verbose=verbose,
+            baseline=baseline,
         )
         _emit_scan_output(
             output_text,

@@ -12,10 +12,12 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from click.testing import CliRunner
 
 import modelaudit.integrations.sarif_formatter as sarif_formatter
-from modelaudit.cli import _format_scan_output
+from modelaudit.cli import _format_scan_output, cli
 from modelaudit.core import scan_model_directory_or_file
+from modelaudit.integrations._sarif_baseline import load_sarif_baseline
 from modelaudit.integrations._sarif_identity import redact_source_identifier, redact_source_text
 from modelaudit.models import (
     AssetModel,
@@ -2153,3 +2155,113 @@ def test_generated_identifiers_are_unanchored_for_posix_and_windows(
                 absolute_literal.name, safe="/", errors="backslashreplace"
             )
         assert absolute_literal.relative_to(path_type(root)).name == path.name
+
+
+def test_baseline_pairs_exact_occurrences_before_updates(tmp_path: Path) -> None:
+    issue = Issue(
+        rule_code="S101",
+        message="Unsafe reference",
+        location="model.pkl",
+        severity=IssueSeverity.WARNING,
+        details={"line": 17, "evidence_fingerprint": "call:17"},
+    )
+    audit = create_initial_audit_result()
+    audit.issues = [Issue(message="Prior only"), issue, issue, issue]
+    prior = tmp_path / "prior.sarif"
+    prior.write_text(format_sarif_output(audit, ["model.pkl"]), encoding="utf-8")
+
+    audit.issues = [
+        issue.model_copy(update={"rule_code": "S102"}),
+        issue.model_copy(update={"details": {**issue.details, "line": 18}}),
+        issue.model_copy(update={"details": {**issue.details, "evidence_fingerprint": "other"}}),
+        issue.model_copy(update={"severity": IssueSeverity.CRITICAL}),
+        issue.model_copy(update={"message": "Changed explanation"}),
+        issue,
+        issue,
+    ]
+    baseline = load_sarif_baseline(prior)
+    run = json.loads(format_sarif_output(audit, ["model.pkl"], baseline=baseline))["runs"][0]
+    assert run["invocations"][0]["executionSuccessful"] is False
+    assert [r["baselineState"] for r in run["results"]] == [
+        "new",
+        "new",
+        "new",
+        "updated",
+        "new",
+        "unchanged",
+        "unchanged",
+    ]
+
+    # Reuse a compared report. Its old state and rule order are not identity.
+    prior.write_text(format_sarif_output(audit, ["model.pkl"], baseline=baseline), encoding="utf-8")
+    audit.issues = [issue, issue, issue, Issue(message="Other")]
+    run = json.loads(format_sarif_output(audit, ["model.pkl"], baseline=load_sarif_baseline(prior)))["runs"][0]
+    assert [r["baselineState"] for r in run["results"]] == ["unchanged", "unchanged", "updated", "new"]
+
+
+def test_baseline_cli_retains_security_exit_and_findings(tmp_path: Path) -> None:
+    model = tmp_path / "model.pkl"
+    model.write_bytes(b"cos\nsystem\n.")
+    prior = tmp_path / "prior.sarif"
+    args = [str(model), "--no-cache", "--no-triage", "--format", "sarif"]
+    runner = CliRunner()
+    original = runner.invoke(cli, args, catch_exceptions=False)
+    assert original.exit_code == 1, original.output
+    prior.write_text(original.stdout, encoding="utf-8")
+    results = json.loads(original.stdout)["runs"][0]["results"]
+    assert results and all(r["baselineState"] == "new" for r in results)
+
+    compared = runner.invoke(cli, ["scan", *args, "--sarif-baseline", str(prior)], catch_exceptions=False)
+    assert compared.exit_code == 1, compared.output
+    assert json.loads(compared.stdout)["runs"][0]["results"] == [{**r, "baselineState": "unchanged"} for r in results]
+
+    changed = runner.invoke(
+        cli, [*args, "--sarif-baseline", str(prior), "--severity", "S201=MEDIUM"], catch_exceptions=False
+    )
+    findings = json.loads(changed.stdout)["runs"][0]["results"]
+    assert any(r["ruleId"] == "S201" and r["level"] == "warning" and r["baselineState"] == "updated" for r in findings)
+
+
+def test_empty_baseline_marks_first_finding_new(tmp_path: Path) -> None:
+    audit = create_initial_audit_result()
+    prior = tmp_path / "prior.sarif"
+    prior.write_text(format_sarif_output(audit, []), encoding="utf-8")
+    audit.issues = [Issue(message="First finding")]
+    output = json.loads(format_sarif_output(audit, [], baseline=load_sarif_baseline(prior)))
+    assert [r["baselineState"] for r in output["runs"][0]["results"]] == ["new"]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["ambiguous", "tool", "missing_hash", "index", "malformed", "large", "wrong_format", "duplicate", "NaN", "1e999"],
+)
+def test_baseline_cli_rejects_invalid_input(tmp_path: Path, invalid: str) -> None:
+    prior = tmp_path / "prior.sarif"
+    audit = create_initial_audit_result()
+    audit.issues = [Issue(message="Reference")]
+    report = json.loads(format_sarif_output(audit, []))
+    run = report["runs"][0]
+    if invalid == "ambiguous":
+        report["runs"].append(run)
+    elif invalid == "tool":
+        run["tool"]["driver"]["name"] = "other"
+    elif invalid == "missing_hash":
+        del run["results"][0]["partialFingerprints"]
+    elif invalid == "index":
+        run["results"][0]["ruleIndex"] = -1
+    raw = json.dumps(report)
+    if invalid == "duplicate":
+        raw = '{"version": "2.1.0", ' + raw[1:]
+    elif invalid in {"NaN", "1e999"}:
+        raw = '{"extra": ' + invalid + ", " + raw[1:]
+    prior.write_text("{" if invalid == "malformed" else raw, encoding="utf-8")
+    if invalid == "large":
+        with prior.open("r+b") as file:
+            file.truncate(16 * 1024 * 1024 + 1)
+    fmt = "json" if invalid == "wrong_format" else "sarif"
+    result = CliRunner().invoke(
+        cli, ["scan", "--format", fmt, "--sarif-baseline", str(prior), str(tmp_path)], catch_exceptions=False
+    )
+    assert result.exit_code == 2
+    assert "--sarif-baseline" in result.output
+    assert not result.stdout

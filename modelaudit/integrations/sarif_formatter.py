@@ -5,7 +5,9 @@ integration with security tools and CI/CD pipelines.
 """
 
 import contextlib
+import hashlib
 import json
+from collections import Counter
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,7 @@ from modelaudit.core_results import (
     results_have_operational_error,
 )
 from modelaudit.finding_identity import finding_identity, readme_adjusted_occurrence
+from modelaudit.integrations._sarif_baseline import SarifBaseline, result_key
 from modelaudit.integrations._sarif_identity import (
     redact_source_identifier as _identity_location,
 )
@@ -43,6 +46,8 @@ def format_sarif_output(
     audit_result: ModelAuditResultModel,
     scan_paths: list[str],
     verbose: bool = False,
+    *,
+    baseline: SarifBaseline | None = None,
 ) -> str:
     """Format ModelAudit scan results as SARIF 2.1.0 JSON.
 
@@ -50,6 +55,7 @@ def format_sarif_output(
         audit_result: The ModelAudit scan results
         scan_paths: List of paths that were scanned
         verbose: Whether to include debug-level findings
+        baseline: Comparison keys from a previous local report
 
     Returns:
         JSON string in SARIF 2.1.0 format
@@ -57,7 +63,7 @@ def format_sarif_output(
     sarif_output = {
         "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
         "version": "2.1.0",
-        "runs": [_create_run(audit_result, scan_paths, verbose)],
+        "runs": [_create_run(audit_result, scan_paths, verbose, baseline=baseline)],
     }
 
     return json.dumps(_JSON_VALUE_ADAPTER.dump_python(sarif_output, mode="json"), indent=2)
@@ -67,6 +73,8 @@ def _create_run(
     audit_result: ModelAuditResultModel,
     scan_paths: list[str],
     verbose: bool,
+    *,
+    baseline: SarifBaseline | None = None,
 ) -> dict[str, Any]:
     """Create a SARIF run object from ModelAudit results."""
     # Filter issues based on verbosity
@@ -101,6 +109,9 @@ def _create_run(
         source_identifiers=source_identifiers,
         serialized_properties=serialized_properties[: len(issues)],
     )
+
+    if baseline:
+        _annotate_baseline(results, issues, baseline)
 
     # Create artifacts from scanned files
     artifacts = _create_artifacts(audit_result, source_identifiers=source_identifiers)
@@ -301,7 +312,7 @@ def _create_results(
             "level": _severity_to_sarif_level(issue.severity),
             "message": {"text": serialize_source_text(issue.message)},
             "locations": [],
-            "partialFingerprints": {},
+            "partialFingerprints": {"primaryLocationLineHash": _fingerprint(issue, identity_issue, issue.severity)},
             "relatedLocations": [],
             "suppressions": [],
             "baselineState": "new",
@@ -329,28 +340,6 @@ def _create_results(
 
             result["locations"].append(location)  # type: ignore[attr-defined]
 
-        # Add fingerprints for deduplication
-        import hashlib
-
-        fingerprint = ""
-        fingerprint_message = identity_issue.message
-        fingerprint_location = identity_issue.location or ""
-        fingerprint_location = _identity_location(fingerprint_location)
-        if issue.details:
-            evidence_fingerprint = _identity_text(str(identity_issue.details.get("evidence_fingerprint", "")))
-            if evidence_fingerprint:
-                fingerprint = hashlib.sha256(
-                    "\x1f".join((evidence_fingerprint, fingerprint_location, str(issue.severity))).encode()
-                ).hexdigest()[:16]
-        if not fingerprint:
-            fingerprint_message = _identity_text(fingerprint_message)
-            material = f"{fingerprint_message}{fingerprint_location}{issue.severity}"
-            occurrence = readme_adjusted_occurrence(identity_issue.details)
-            if isinstance(occurrence, int):
-                material += f"\x1f{occurrence}"
-            fingerprint = hashlib.sha256(material.encode()).hexdigest()[:16]
-        result["partialFingerprints"]["primaryLocationLineHash"] = fingerprint  # type: ignore[index]
-
         # Add properties with additional details
         properties.pop("rule_code", None)
         properties.pop("issue_type", None)
@@ -369,6 +358,50 @@ def _create_results(
         results.append(result)
 
     return results
+
+
+def _fingerprint(issue: Any, identity: Any, severity: IssueSeverity) -> str:
+    location = _identity_location(identity.location or "")
+    evidence = _identity_text(str(identity.details.get("evidence_fingerprint", ""))) if issue.details else ""
+    if evidence:
+        material = "\x1f".join((evidence, location, str(severity)))
+    else:
+        material = f"{_identity_text(identity.message)}{location}{severity}"
+        occurrence = readme_adjusted_occurrence(identity.details)
+        if isinstance(occurrence, int):
+            material += f"\x1f{occurrence}"
+    return hashlib.sha256(material.encode()).hexdigest()[:16]
+
+
+def _annotate_baseline(results: list[dict[str, Any]], issues: list, baseline: SarifBaseline) -> None:
+    """Reserve identical occurrences before pairing remaining results as updates."""
+    exact = Counter(baseline)
+    remaining = Counter(identity for _, identity in baseline)
+    pending = []
+    for result, issue in zip(results, issues, strict=True):
+        key = result_key(_JSON_VALUE_ADAPTER.dump_python(result, mode="json"))
+        if exact[key]:
+            result["baselineState"] = "unchanged"
+            exact[key] -= 1
+            remaining[key[1]] -= 1
+        else:
+            pending.append((result, issue, key[1]))
+
+    prior_levels = {key[:3] for key in remaining if remaining[key]}
+    for result, issue, identity in pending:
+        rule, locations, level, _ = identity
+        if not remaining[identity]:
+            # Existing reports hash severity into the fingerprint. Check the prior
+            # level using only the current issue's producer-derived identity.
+            for severity in IssueSeverity:
+                prior = _severity_to_sarif_level(severity)
+                if prior != level and (rule, locations, prior) in prior_levels:
+                    identity = (rule, locations, prior, _fingerprint(issue, finding_identity(issue), severity))
+                    if remaining[identity]:
+                        break
+        if remaining[identity]:
+            result["baselineState"] = "updated"
+            remaining[identity] -= 1
 
 
 def _create_artifacts(
