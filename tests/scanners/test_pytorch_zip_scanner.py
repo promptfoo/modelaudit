@@ -8477,9 +8477,15 @@ def test_pytorch_zip_jit_scan_size_limit_marks_inconclusive(tmp_path: Path) -> N
     )
 
 
+def _comments_past(limit: int) -> bytes:
+    """Cross a byte limit without tokenizing hundreds of thousands of short lines."""
+    line = b"#" * 127 + b"\n"
+    return line * (limit // len(line) + 1)
+
+
 def test_pytorch_zip_jit_detector_byte_budget_marks_inconclusive(tmp_path: Path) -> None:
     model_path = tmp_path / "late_jit_payload.pt"
-    padding = b"# pad\n" * ((jit_script_module._EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT // len(b"# pad\n")) + 1)
+    padding = _comments_past(jit_script_module._EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT)
     late_payload = padding + b"def payload():\n    return 1\n"
     with zipfile.ZipFile(model_path, "w") as zip_file:
         zip_file.writestr("archive/version", "3\n")
@@ -9616,7 +9622,7 @@ def test_pytorch_zip_detects_boolean_fallback_after_builtin_mapping_mutation(
 
 def test_pytorch_zip_preserves_postponed_late_annotated_runpy_restore(tmp_path: Path) -> None:
     zip_path = tmp_path / "model.pt"
-    padding = b"# pad\n" * (jit_script_module._EMBEDDED_PYTHON_SCAN_WINDOW_BYTES // len(b"# pad\n") + 8)
+    padding = _comments_past(jit_script_module._EMBEDDED_PYTHON_SCAN_WINDOW_BYTES)
     payload = (
         b"\x00\xfffrom __future__ import annotations\nimport runpy as rp\n"
         + padding
@@ -9699,7 +9705,7 @@ def test_pytorch_zip_detects_noncanonical_postponed_late_annotated_runpy_mutatio
 
 def test_pytorch_zip_detects_tail_framed_runpy_member_restore_with_prefix_context(tmp_path: Path) -> None:
     zip_path = tmp_path / "model.pt"
-    filler = b"# filler\n" * (2 * jit_script_module._EMBEDDED_PYTHON_SCAN_WINDOW_BYTES // len(b"# filler\n") + 1)
+    filler = _comments_past(2 * jit_script_module._EMBEDDED_PYTHON_SCAN_WINDOW_BYTES)
     payload = (
         b"\x00\xffimport runpy as rp\noriginal = rp.run_path\nrp.run_path = print\n"
         + filler
