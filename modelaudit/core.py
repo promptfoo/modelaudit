@@ -3232,59 +3232,8 @@ def scan_model_directory_or_file(
     """
     # Start timer for timeout
     start_time = time.time()
-    dvc_parent_file = kwargs.pop(_DVC_PARENT_FILE_CONFIG_KEY, None)
-    onnx_weight_proofs: dict[tuple[int, int], OnnxWeightProofIdentity] = {}
-    dvc_remaining_total_size = kwargs.pop(_DVC_REMAINING_TOTAL_SIZE_CONFIG_KEY, None)
-    dvc_total_size_limit = kwargs.pop(_DVC_TOTAL_SIZE_LIMIT_CONFIG_KEY, None)
-    dvc_excluded_paths_value = kwargs.pop(_DVC_EXCLUDED_PATHS_CONFIG_KEY, ())
-    dvc_coverage_roots_value = kwargs.pop(_DVC_COVERAGE_ROOTS_CONFIG_KEY, ())
-    dvc_external_covered_paths_value = kwargs.pop(DVC_EXTERNAL_COVERED_PATHS_CONFIG_KEY, ())
-    dvc_external_covered_directories_value = kwargs.pop(DVC_EXTERNAL_COVERED_DIRECTORIES_CONFIG_KEY, ())
-    if not isinstance(dvc_excluded_paths_value, (list, tuple, set, frozenset)):
-        dvc_excluded_paths_value = ()
-    dvc_excluded_paths = {
-        str(Path(excluded_path).resolve())
-        for excluded_path in dvc_excluded_paths_value
-        if isinstance(excluded_path, str)
-    }
-    if not isinstance(dvc_coverage_roots_value, (list, tuple, set, frozenset)):
-        dvc_coverage_roots_value = ()
-    dvc_coverage_roots = {
-        Path(coverage_root).resolve() for coverage_root in dvc_coverage_roots_value if isinstance(coverage_root, str)
-    }
-    if not isinstance(dvc_external_covered_paths_value, (list, tuple, set, frozenset)):
-        dvc_external_covered_paths_value = ()
-    dvc_external_covered_paths = {
-        str(Path(covered_path).resolve())
-        for covered_path in dvc_external_covered_paths_value
-        if isinstance(covered_path, str)
-    }
-    if not isinstance(dvc_external_covered_directories_value, (list, tuple, set, frozenset)):
-        dvc_external_covered_directories_value = ()
-    dvc_external_covered_directories = {
-        str(Path(covered_directory).resolve())
-        for covered_directory in dvc_external_covered_directories_value
-        if isinstance(covered_directory, str)
-    }
-
-    # Initialize results using Pydantic model from the start
-    results = create_initial_audit_result()
-    # Store additional scan metadata
-    scan_metadata: dict[str, Any] = {
-        "has_operational_errors": False,
-    }
-    # Track file hashes for aggregate hash computation
-    file_hashes: list[str] = []
-    aggregate_hash_complete = True
-    top_level_hashed_bytes = 0
-    nearby_license_cache: dict[str, list[str]] = {}
-    pickle_source_snapshot_stack = ExitStack()
-
-    phase_timings: dict[str, float] | None = {} if bool(kwargs.get("profile_timings")) else None
-
-    # Configure scan options
-    scanner_selection_started_at = _start_phase_timing(phase_timings)
-    config = {
+    dvc = _DvcCoverage(kwargs)
+    options = {
         "blacklist_patterns": blacklist_patterns,
         "max_file_size": max_file_size,
         "max_total_size": max_total_size,
@@ -3293,104 +3242,289 @@ def scan_model_directory_or_file(
         "strict_license": strict_license,
         **kwargs,
     }
-    config = normalize_scanner_selection_config(config)
-    config = _normalize_repository_inventory_config(config)
-    directory_owner_snapshot_max_entries_value = config.get(
-        "max_directory_owner_snapshot_entries",
-        _DEFAULT_MAX_DIRECTORY_OWNER_SNAPSHOT_ENTRIES,
-    )
-    directory_owner_snapshot_max_entries = (
-        directory_owner_snapshot_max_entries_value
-        if isinstance(directory_owner_snapshot_max_entries_value, int)
-        and not isinstance(directory_owner_snapshot_max_entries_value, bool)
-        and directory_owner_snapshot_max_entries_value > 0
-        else _DEFAULT_MAX_DIRECTORY_OWNER_SNAPSHOT_ENTRIES
-    )
-    scanner_selection = policy_from_config(config)
-    scanner_selection_extensions = selected_scanner_extensions(scanner_selection) if scanner_selection.active else None
-    if scanner_selection.active:
-        results.scanner_selection = scanner_selection.to_metadata()
-
-    validate_scan_config(config)
-    _finish_phase_timing(phase_timings, "scanner_selection", scanner_selection_started_at)
-
-    # Check if metadata scanner is available once (optimization - avoids loading scanner)
-    metadata_scanner_available = scanner_selection.allows("metadata") and _registry.has_scanner_class("MetadataScanner")
-
+    scan = _ScanRun(options, start_time, progress_callback)
     try:
-        # Handle streaming paths
         if is_stream_url(path):
-            # Extract the actual URL
-            stream_url = path[9:]  # Remove "stream://" prefix
-            report_url = stream_url
-            if progress_callback:
-                progress_callback(f"Streaming analysis: {report_url}", 0.0)
+            scan.scan_stream(path[9:])
+            return scan.finish(stream=True)
+        scan.scan_local(path, dvc, kwargs)
+    except KeyboardInterrupt:
+        logger.debug("Scan interrupted by user")
+        scan.metadata["has_operational_errors"] = True
+        _add_issue_to_model(
+            scan.results, "Scan interrupted by user", severity=IssueSeverity.INFO.value, details={"interrupted": True}
+        )
+    except Exception as e:
+        report_path = path
+        report_error = str(e)
+        if is_stream_url(path):
+            logger.error(f"Error during scan: {format_terminal_text(report_error)}")
+        else:
+            logger.exception(f"Error during scan: {report_error}")
+        scan.metadata["has_operational_errors"] = True
+        _add_issue_to_model(
+            scan.results,
+            f"Error during scan: {report_error}",
+            severity=IssueSeverity.INFO.value,
+            details={"exception_type": type(e).__name__},
+        )
+        if is_stream_url(path):
+            from .models import FileMetadataModel
 
-            # Perform streaming analysis
-            from modelaudit.scanners import get_scanner_for_file
+            scan.results.file_metadata[report_path] = FileMetadataModel(
+                source_identity={"producer": "stream", "path": f"stream://{redact_stream_url_for_display(path[9:])}"}
+            )
+            preserve_finding_identity(
+                scan.results.issues[-1],
+                "stream",
+                message=f"Error during scan: {redact_stream_error_for_display(e, path[9:])}",
+            )
+        _add_error_asset_to_results(scan.results, report_path)
+    finally:
+        scan.pickle_source_snapshot_stack.close()
+    return scan.finish()
 
-            scanner = get_scanner_for_file(stream_source_path(stream_url), config=config)
-            if scanner:
-                if max_file_size > 0:
-                    scan_result, analysis_complete = stream_analyze_file(
-                        stream_url,
-                        scanner,
-                        max_bytes=max_file_size,
-                    )
-                else:
-                    scan_result, analysis_complete = stream_analyze_file(stream_url, scanner)
-                if scan_result:
-                    _replace_result_report_path(scan_result, stream_url, stream_url)
-                    identity_source = redact_stream_url_for_display(stream_url)
-                    _preserve_scan_result_identity(scan_result, "stream", stream_url, identity_source)
-                    scan_result.metadata["source_identity"] = {"producer": "stream", "path": identity_source}
-                    if not analysis_complete:
-                        _mark_inconclusive_scan_outcome(scan_result, "streaming_analysis_incomplete")
-                    results.files_scanned += 1
 
-                    # Use helper function to add scan result to Pydantic model
-                    _add_scan_result_to_model(results, scan_metadata, scan_result, report_url)
+def _dvc_paths(value: Any) -> Iterator[Path]:
+    if isinstance(value, (list, tuple, set, frozenset)):
+        for path in value:
+            if isinstance(path, str):
+                yield Path(path).resolve()
 
-                    # Add asset
-                    _add_asset_to_results(results, report_url, scan_result)
 
-                    if not analysis_complete:
-                        _add_issue_to_model(
-                            results,
-                            "Streaming analysis incomplete - full scanner coverage was not available",
-                            severity=IssueSeverity.INFO.value,
-                            location=report_url,
-                            details={"analysis_complete": False},
-                        )
-                        preserve_finding_identity(
-                            results.issues[-1], "stream", location=redact_stream_url_for_display(stream_url)
-                        )
-                else:
-                    raise ValueError(f"Streaming analysis failed for {report_url}")
-            else:
-                raise ValueError(f"No scanner available for {report_url}")
+class _DvcCoverage:
+    """Consume recursion and coverage options before building scanner or child configs."""
 
-            # Return early for streaming - finalize the model
-            try:
-                streaming_scan_started_at = _start_phase_timing(phase_timings)
-                _consolidate_checks(results)
-                _finish_phase_timing(phase_timings, "result_consolidation", streaming_scan_started_at)
-            except Exception as e:
-                logger.warning(f"Error consolidating checks ({type(e).__name__}): {e!s}", exc_info=e)
-            results.has_errors = bool(scan_metadata.get("has_operational_errors", False))
-            results.success = not _results_should_be_unsuccessful(results)
-            results.finalize_statistics()
-            _attach_phase_timings(results, phase_timings)
-            return results
+    def __init__(self, options: dict[str, Any]) -> None:
+        self.parent_file = options.pop(_DVC_PARENT_FILE_CONFIG_KEY, None)
+        self.remaining_total_size = options.pop(_DVC_REMAINING_TOTAL_SIZE_CONFIG_KEY, None)
+        self.total_size_limit = options.pop(_DVC_TOTAL_SIZE_LIMIT_CONFIG_KEY, None)
+        self.excluded_paths = {str(p) for p in _dvc_paths(options.pop(_DVC_EXCLUDED_PATHS_CONFIG_KEY, ()))}
+        self.roots = set(_dvc_paths(options.pop(_DVC_COVERAGE_ROOTS_CONFIG_KEY, ())))
+        self.external_paths = {str(p) for p in _dvc_paths(options.pop(DVC_EXTERNAL_COVERED_PATHS_CONFIG_KEY, ()))}
+        self.external_directories = {
+            str(p) for p in _dvc_paths(options.pop(DVC_EXTERNAL_COVERED_DIRECTORIES_CONFIG_KEY, ()))
+        }
 
-        # Check if path exists (for non-streaming paths)
+
+def _dvc_asset_covered(results: ModelAuditResultModel, path: str) -> bool:
+    """A returned asset alone is insufficient evidence that a DVC output was covered."""
+    metadata = results.file_metadata.get(path)
+    if metadata is not None and (
+        metadata.get("operational_error") is True or _metadata_has_incomplete_coverage(metadata)
+    ):
+        return False
+    return not (
+        _records_have_incomplete_coverage_for_path(results.checks, path, allow_skipped_check_exemption=True)
+        or _records_have_incomplete_coverage_for_path(results.issues, path)
+    )
+
+
+def _covered_dvc_directories(target: str, results: ModelAuditResultModel) -> Iterator[str]:
+    for root, _dirs, _files in os.walk(target, followlinks=False):
+        directory = str(Path(root).resolve())
+        if not _results_have_incomplete_coverage_under_directory(results, directory):
+            yield directory
+
+
+def _covered_dvc_file_paths(
+    target: str, resolved_target: str, file_result: ScanResult, results: ModelAuditResultModel
+) -> set[str]:
+    """Check each discovered shard family separately before excluding later outputs."""
+    covered: set[str] = set()
+    if _scan_result_has_operational_error(file_result) or _metadata_has_incomplete_coverage(file_result.metadata or {}):
+        return covered
+    target_has_incomplete_record = _records_have_incomplete_coverage_for_path(
+        file_result.checks,
+        target,
+        allow_skipped_check_exemption=True,
+    ) or _records_have_incomplete_coverage_for_path(file_result.issues, target)
+    if not target_has_incomplete_record:
+        covered.add(resolved_target)
+    sharded_detection_families: list[set[str]] = []
+    for check in file_result.checks:
+        shard_paths = check.details.get("shards") if isinstance(check.details, dict) else None
+        if check.name == "Sharded Model Detection" and isinstance(shard_paths, list):
+            sharded_detection_families.append(
+                {
+                    resolved_shard_path
+                    for shard_path in shard_paths
+                    if isinstance(shard_path, str)
+                    and (resolved_shard_path := _resolve_discovered_shard_path(shard_path, results)) is not None
+                }
+            )
+    only_detected_shard_family = len(sharded_detection_families) <= 1
+    for resolved_shard_paths in sharded_detection_families:
+        if _shard_family_has_incomplete_coverage(
+            file_result.checks,
+            resolved_shard_paths,
+            only_detected_shard_family=only_detected_shard_family,
+            allow_skipped_check_exemption=True,
+        ) or _shard_family_has_incomplete_coverage(
+            file_result.issues,
+            resolved_shard_paths,
+            only_detected_shard_family=only_detected_shard_family,
+        ):
+            continue
+        covered.update(resolved_shard_paths)
+    return covered
+
+
+def _directory_file_config(
+    config: dict[str, Any],
+    entry: _ScanEntry,
+    scan_content_path: str,
+    base_dir: Path,
+    content_hashes: dict[str, str],
+    shard_family_targets: dict[_ShardFamilyKey, ValidatedShardTargets],
+    covered_openvino_companions: dict[str, int],
+) -> dict[str, Any]:
+    """Bind repository identity, shard cache keys and companion coverage to a single scan."""
+    representative_file, scanned_file_paths, shard_family_key, repository_member = entry
+    file_config = dict(config)
+    if scan_content_path != representative_file:
+        file_config[COMPRESSED_WRAPPER_NAME_CONFIG_KEY] = {scan_content_path: Path(representative_file).name}
+    file_config.setdefault(REPOSITORY_SCAN_ROOT_CONFIG_KEY, str(base_dir))
+    repository_current_file = repository_member or _repository_member_path_for_scan(representative_file, base_dir)
+    if repository_current_file is not None:
+        file_config[REPOSITORY_CURRENT_FILE_CONFIG_KEY] = repository_current_file
+    if shard_family_key is not None:
+        file_config[_SHARD_FAMILY_CACHE_FINGERPRINT_CONFIG_KEY] = _build_shard_family_cache_fingerprint(
+            shard_family_key,
+            scanned_file_paths,
+            content_hashes,
+            shard_family_targets.get(shard_family_key, {}),
+        )
+    openvino_owner = _openvino_weights_companion_owner(Path(scan_content_path))
+    if openvino_owner is not None and _openvino_xml_companion_key(openvino_owner) in covered_openvino_companions:
+        file_config = _with_openvino_scanned_xml_companion(file_config, openvino_owner)
+    return file_config
+
+
+def _add_directory_asset(
+    results: ModelAuditResultModel,
+    scanned_file_path: str,
+    file_result: ScanResult,
+    license_metadata: dict[str, Any],
+    path_content_hash: str | None,
+    duplicate_paths_by_hash: dict[str, list[str]],
+    *,
+    grouped: bool,
+) -> None:
+    """Attach physical file metadata even when one result covers a whole shard family."""
+    from .models import FileMetadataModel
+
+    combined_metadata = {**file_result.metadata, **license_metadata}
+    if grouped and "file_size" in combined_metadata:
+        with suppress(OSError):
+            combined_metadata["file_size"] = os.path.getsize(scanned_file_path)
+    if path_content_hash is not None:
+        combined_metadata["content_hash"] = path_content_hash
+        duplicate_files = duplicate_paths_by_hash.get(path_content_hash, [])
+        combined_metadata["duplicate_files"] = duplicate_files if len(duplicate_files) > 1 else None
+
+    if isinstance(combined_metadata.get("ml_context"), dict):
+        from .models import MLContextModel
+
+        combined_metadata["ml_context"] = MLContextModel(**combined_metadata["ml_context"])
+
+    _add_asset_to_results(results, scanned_file_path, file_result, metadata=combined_metadata)
+    results.file_metadata[scanned_file_path] = FileMetadataModel(**combined_metadata)
+
+
+class _ScanRun:
+    """Per-invocation budgets, identity proofs and partial results retained on interruption."""
+
+    def __init__(self, options: dict[str, Any], start_time: float, progress_callback: ProgressCallback | None) -> None:
+        self.start_time = start_time
+        self.progress_callback = progress_callback
+        self.timeout: int = options["timeout"]
+        self.max_total_size: int = options["max_total_size"]
+        self.results = create_initial_audit_result()
+        self.metadata: dict[str, Any] = {"has_operational_errors": False}
+        self.file_hashes: list[str] = []
+        self.aggregate_hash_complete = True
+        self.top_level_hashed_bytes = 0
+        self.nearby_license_cache: dict[str, list[str]] = {}
+        self.onnx_weight_proofs: dict[tuple[int, int], OnnxWeightProofIdentity] = {}
+        self.pickle_source_snapshot_stack = ExitStack()
+        self.phase_timings: dict[str, float] | None = {} if options.get("profile_timings") else None
+
+        started = _start_phase_timing(self.phase_timings)
+        self.config = _normalize_repository_inventory_config(normalize_scanner_selection_config(options))
+        limit = self.config.get("max_directory_owner_snapshot_entries")
+        self.owner_snapshot_max_entries = (
+            limit
+            if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+            else _DEFAULT_MAX_DIRECTORY_OWNER_SNAPSHOT_ENTRIES
+        )
+        self.selection = policy_from_config(self.config)
+        self.extensions = selected_scanner_extensions(self.selection) if self.selection.active else None
+        if self.selection.active:
+            self.results.scanner_selection = self.selection.to_metadata()
+        validate_scan_config(self.config)
+        _finish_phase_timing(self.phase_timings, "scanner_selection", started)
+        self.metadata_scanner_available = self.selection.allows("metadata") and _registry.has_scanner_class(
+            "MetadataScanner"
+        )
+
+    def scan_stream(self, stream_url: str) -> None:
+        results = self.results
+        max_file_size = self.config["max_file_size"]
+        if self.progress_callback:
+            self.progress_callback(f"Streaming analysis: {stream_url}", 0.0)
+
+        from modelaudit.scanners import get_scanner_for_file
+
+        scanner = get_scanner_for_file(stream_source_path(stream_url), config=self.config)
+        if not scanner:
+            raise ValueError(f"No scanner available for {stream_url}")
+        if max_file_size > 0:
+            scan_result, analysis_complete = stream_analyze_file(stream_url, scanner, max_bytes=max_file_size)
+        else:
+            scan_result, analysis_complete = stream_analyze_file(stream_url, scanner)
+        if not scan_result:
+            raise ValueError(f"Streaming analysis failed for {stream_url}")
+
+        _replace_result_report_path(scan_result, stream_url, stream_url)
+        identity_source = redact_stream_url_for_display(stream_url)
+        _preserve_scan_result_identity(scan_result, "stream", stream_url, identity_source)
+        scan_result.metadata["source_identity"] = {"producer": "stream", "path": identity_source}
+        if not analysis_complete:
+            _mark_inconclusive_scan_outcome(scan_result, "streaming_analysis_incomplete")
+        results.files_scanned += 1
+        _add_scan_result_to_model(results, self.metadata, scan_result, stream_url)
+        _add_asset_to_results(results, stream_url, scan_result)
+
+        if not analysis_complete:
+            _add_issue_to_model(
+                results,
+                "Streaming analysis incomplete - full scanner coverage was not available",
+                severity=IssueSeverity.INFO.value,
+                location=stream_url,
+                details={"analysis_complete": False},
+            )
+            preserve_finding_identity(results.issues[-1], "stream", location=identity_source)
+
+    def scan_local(self, path: str, dvc: _DvcCoverage, kwargs: dict[str, Any]) -> None:
         if not os.path.exists(path):
             raise FileNotFoundError(f"Path does not exist: {path}")
 
-        # Check if path is a directory
-        if os.path.isdir(path):
-            if not os.access(path, os.R_OK):
-                raise PermissionError(f"Path is not readable: {path}")
+        if not os.path.isdir(path):
+            self.scan_file_targets(path, dvc, kwargs)
+        elif not os.access(path, os.R_OK):
+            raise PermissionError(f"Path is not readable: {path}")
+        else:
+            results, scan_metadata = self.results, self.metadata
+            config, phase_timings = self.config, self.phase_timings
+            progress_callback = self.progress_callback
+            start_time, timeout = self.start_time, self.timeout
+            max_file_size, max_total_size = config["max_file_size"], self.max_total_size
+            skip_file_types = config["skip_file_types"]
+            scanner_selection = self.selection
+            scanner_selection_extensions = self.extensions
+            metadata_scanner_available = self.metadata_scanner_available
+            directory_owner_snapshot_max_entries = self.owner_snapshot_max_entries
 
             if progress_callback:
                 progress_callback(f"Scanning directory: {path}", 0.0)
@@ -3583,8 +3717,8 @@ def scan_model_directory_or_file(
 
             def get_dvc_directory_roots_by_file() -> dict[str, set[Path]]:
                 roots_by_file: dict[str, set[Path]] = {}
-                if isinstance(dvc_parent_file, str):
-                    roots_by_file[dvc_parent_file] = dvc_coverage_roots or {base_dir}
+                if isinstance(dvc.parent_file, str):
+                    roots_by_file[dvc.parent_file] = dvc.roots or {base_dir}
                 for output_dir, owner_dvc_file in dvc_directory_output_owners:
                     roots_by_file.setdefault(owner_dvc_file, set()).add(output_dir)
                 return roots_by_file
@@ -3654,8 +3788,7 @@ def scan_model_directory_or_file(
                 return recorded
 
             def record_non_regular_directory_entry(file_path: Path) -> None:
-                nonlocal aggregate_hash_complete
-                aggregate_hash_complete = False
+                self.aggregate_hash_complete = False
                 scan_metadata["has_operational_errors"] = True
                 _add_issue_to_model(
                     results,
@@ -3674,13 +3807,12 @@ def scan_model_directory_or_file(
                 file_path: Path,
                 owner_entry: _DirectoryOwnerSnapshotEntry,
             ) -> None:
-                nonlocal aggregate_hash_complete
                 if record_dvc_directory_special_file(file_path):
                     return
                 if owner_entry.entry_type == "link":
                     record_non_regular_directory_entry(file_path)
                     return
-                aggregate_hash_complete = False
+                self.aggregate_hash_complete = False
                 _record_directory_special_file_unscanned(results, scan_metadata, str(file_path))
 
             def repository_member_path_for_discovered_path(scan_path: str | Path) -> str | None:
@@ -3790,7 +3922,7 @@ def scan_model_directory_or_file(
                         if is_directory_owner_source:
                             directory_owner_unavailable_sources.add(str(file_path_obj))
                         if not record_dvc_directory_special_file(file_path_obj):
-                            aggregate_hash_complete = False
+                            self.aggregate_hash_complete = False
                             _record_directory_special_file_unscanned(results, scan_metadata, file_path)
                         continue
                     resolved_file = resolve_covered_dvc_file_symlink(file_path_obj)
@@ -3831,7 +3963,7 @@ def scan_model_directory_or_file(
                     ):
                         continue
                     if not resolved_file.is_file():
-                        aggregate_hash_complete = False
+                        self.aggregate_hash_complete = False
                         _record_directory_special_file_unscanned(results, scan_metadata, file_path)
                         continue
                     repository_member = repository_member_path_for_discovered_path(file_path_obj)
@@ -3847,7 +3979,7 @@ def scan_model_directory_or_file(
                         try:
                             hf_alias_route = _hf_cache_alias_route(snapshot_path, hf_cache_root, resolved_file)
                         except (OSError, RuntimeError, ValueError) as exc:
-                            aggregate_hash_complete = False
+                            self.aggregate_hash_complete = False
                             scan_metadata["has_operational_errors"] = True
                             _add_issue_to_model(
                                 results,
@@ -3878,7 +4010,7 @@ def scan_model_directory_or_file(
                                 try:
                                     license_metadata = collect_license_metadata(
                                         str(resolved_file),
-                                        nearby_license_cache=nearby_license_cache,
+                                        nearby_license_cache=self.nearby_license_cache,
                                     )
                                 finally:
                                     _finish_phase_timing(phase_timings, "license_metadata", license_metadata_started_at)
@@ -3900,7 +4032,7 @@ def scan_model_directory_or_file(
                         dvc_resolution = resolve_dvc_file_status(file_path)
                         if dvc_resolution.has_non_cap_gap:
                             _record_incomplete_dvc_resolution(results, scan_metadata, file_path, dvc_resolution)
-                            aggregate_hash_complete = False
+                            self.aggregate_hash_complete = False
                         elif dvc_resolution.omitted_output_count > 0:
                             pending_dvc_output_limit_checks.append((file_path, dvc_resolution))
                         if dvc_resolution.resolved_paths:
@@ -3931,7 +4063,7 @@ def scan_model_directory_or_file(
                             if is_hf_cache_symlink and target_path == scan_source
                             else _resolve_or_absolute_path(target_str)
                         )
-                        if exclusion_path in dvc_excluded_paths:
+                        if exclusion_path in dvc.excluded_paths:
                             continue
                         if is_hf_shard_alias:
                             hf_shard_blob_paths.add(str(resolved_file))
@@ -4070,7 +4202,7 @@ def scan_model_directory_or_file(
 
                         files_to_scan.append(target_str)
 
-                if isinstance(dvc_parent_file, str) or dvc_directory_output_owners:
+                if isinstance(dvc.parent_file, str) or dvc_directory_output_owners:
                     dvc_directory_roots_by_file = get_dvc_directory_roots_by_file()
                     for directory_name in tuple(dirs):
                         symlink_dir = Path(root) / directory_name
@@ -4097,7 +4229,7 @@ def scan_model_directory_or_file(
                             )
 
             for (affected_dvc_file, incomplete_reason), failed_paths in directory_coverage_gaps.items():
-                aggregate_hash_complete = False
+                self.aggregate_hash_complete = False
                 _record_incomplete_dvc_resolution(
                     results,
                     scan_metadata,
@@ -4165,7 +4297,7 @@ def scan_model_directory_or_file(
                         continue
                     companion_snapshot = _snapshot_openvino_companion_for_hash(xml_path, companion_path)
                     if companion_snapshot is None:
-                        aggregate_hash_complete = False
+                        self.aggregate_hash_complete = False
                         continue
                     if _openvino_weights_sidecar_needs_independent_scan(companion_path, scanner_selection):
                         continue
@@ -4207,8 +4339,8 @@ def scan_model_directory_or_file(
                         )
                     scan_entries = expanded_scan_entries
 
-            if isinstance(dvc_parent_file, str) and isinstance(dvc_remaining_total_size, int):
-                remaining_size = dvc_remaining_total_size
+            if isinstance(dvc.parent_file, str) and isinstance(dvc.remaining_total_size, int):
+                remaining_size = dvc.remaining_total_size
                 bounded_scan_entries: list[_ScanEntry] = []
                 dvc_budget_exhausted = remaining_size < 0
                 for scan_entry in scan_entries:
@@ -4227,21 +4359,20 @@ def scan_model_directory_or_file(
 
                 scan_entries = bounded_scan_entries
                 if dvc_budget_exhausted:
-                    aggregate_hash_complete = False
+                    self.aggregate_hash_complete = False
                     limit_reached = True
                     _record_incomplete_dvc_scan_budget(
                         results,
                         scan_metadata,
-                        dvc_parent_file,
+                        dvc.parent_file,
                         budget_type="total_size",
-                        limit=dvc_total_size_limit if isinstance(dvc_total_size_limit, int) else max_total_size,
+                        limit=dvc.total_size_limit if isinstance(dvc.total_size_limit, int) else max_total_size,
                     )
 
             if not isinstance(config.get(REPOSITORY_FILE_INVENTORY_CONFIG_KEY), RepositoryFileInventory):
                 if REPOSITORY_FILE_INVENTORY_CONFIG_KEY not in config:
                     config[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] = tuple(repository_inventory_files)
                 config[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] = repository_file_inventory_context_from_config(config)
-            repository_inventory_context = config[REPOSITORY_FILE_INVENTORY_CONFIG_KEY]
 
             owner_sources = sorted(directory_owner_source_paths)
             owner_budget_sources = sorted(directory_owner_budget_source_paths)
@@ -4360,7 +4491,6 @@ def scan_model_directory_or_file(
             # family once. Shard scans already expand to sibling shards in the
             # advanced handler, so scanning each shard path would duplicate work.
             if scan_entries or (directory_owner_class is not None and directory_owner_result is None):
-                covered_openvino_xml_companions = set(covered_openvino_companion_sizes)
                 hash_sources: list[str] = []
                 seen_hash_sources: set[str] = set()
                 hash_source_by_path: dict[str, str] = {}
@@ -4410,7 +4540,7 @@ def scan_model_directory_or_file(
                         config,
                     )
                     if representative_hash_deferred:
-                        aggregate_hash_complete = False
+                        self.aggregate_hash_complete = False
                     if not _should_defer_hash_for_max_file_size(representative_hash_source, config):
                         representative_external_sources: list[str] = []
                         representative_external_bytes = 0
@@ -4419,7 +4549,7 @@ def scan_model_directory_or_file(
                             deadline=start_time + timeout,
                         )
                         if discovered_external_data_paths is None:
-                            aggregate_hash_complete = False
+                            self.aggregate_hash_complete = False
                         for external_data_path in discovered_external_data_paths or ():
                             external_data_identity = _snapshot_file_identity(external_data_path)
                             external_data_target_key = _file_target_identity_key(
@@ -4432,15 +4562,15 @@ def scan_model_directory_or_file(
                             ):
                                 continue
                             if _should_defer_hash_for_max_file_size(str(external_data_path), config):
-                                aggregate_hash_complete = False
+                                self.aggregate_hash_complete = False
                                 continue
                             if external_data_identity is None:
-                                aggregate_hash_complete = False
+                                self.aggregate_hash_complete = False
                                 continue
                             external_data_size = _snapshot_file_size(external_data_identity)
                             representative_external_bytes += external_data_size
                             if max_total_size > 0 and hash_budget_bytes + external_data_size > max_total_size:
-                                aggregate_hash_complete = False
+                                self.aggregate_hash_complete = False
                                 continue
                             external_data_source = str(
                                 Path(external_data_identity.resolved_path)
@@ -4487,7 +4617,7 @@ def scan_model_directory_or_file(
                                 "max_total_size": max_total_size,
                                 "owner_and_child_source_bytes": union_source_bytes,
                             }
-                            aggregate_hash_complete = False
+                            self.aggregate_hash_complete = False
                             limit_reached = True
                             scan_entries = []
                             hash_sources.clear()
@@ -4511,7 +4641,7 @@ def scan_model_directory_or_file(
                 hashes_by_source = _hash_files_by_path(
                     hash_sources,
                     onnx_weight_aliases=weight_snapshot_aliases,
-                    onnx_weight_proofs=onnx_weight_proofs,
+                    onnx_weight_proofs=self.onnx_weight_proofs,
                     config=config,
                     routing_paths=routing_paths_by_source,
                     hashed_identities=hashed_identities_by_source,
@@ -4646,7 +4776,7 @@ def scan_model_directory_or_file(
                         }
 
                     if owner_block_reason is not None:
-                        aggregate_hash_complete = False
+                        self.aggregate_hash_complete = False
                         directory_owner_result = ScanResult(scanner_name=directory_owner_class.name)
                         directory_owner_result.add_check(
                             name="Directory Owner Source Snapshot",
@@ -4689,7 +4819,7 @@ def scan_model_directory_or_file(
                                     directory_owner_scan_path,
                                 )
                         except Exception as error:
-                            aggregate_hash_complete = False
+                            self.aggregate_hash_complete = False
                             directory_owner_result = ScanResult(scanner_name=directory_owner_class.name)
                             directory_owner_result.add_check(
                                 name="Directory Owner Scan",
@@ -4791,7 +4921,7 @@ def scan_model_directory_or_file(
 
                         assert directory_owner_result is not None
                         if post_snapshot_reason is not None:
-                            aggregate_hash_complete = False
+                            self.aggregate_hash_complete = False
                             if invalidated_owner_relative_parts:
                                 scan_entries = [
                                     entry
@@ -4824,7 +4954,7 @@ def scan_model_directory_or_file(
                             for owner_source in owner_only_sources:
                                 owner_content_hash = owner_hashes_after[owner_source]
                                 if owner_content_hash not in recorded_content_hashes:
-                                    file_hashes.append(owner_content_hash)
+                                    self.file_hashes.append(owner_content_hash)
                                     recorded_content_hashes.add(owner_content_hash)
                             results.bytes_scanned += sum(owner_sizes[source] for source in owner_only_sources)
                             results.files_scanned += len(owner_only_sources)
@@ -4858,23 +4988,24 @@ def scan_model_directory_or_file(
                     )
                     for content_hash in content_hashes.values()
                 ):
-                    aggregate_hash_complete = False
+                    self.aggregate_hash_complete = False
                 for external_data_sources in onnx_external_data_sources_by_path.values():
                     if any(
                         (external_hash := hashes_by_source.get(external_data_source)) is None
                         or external_hash.startswith("unhashable_")
                         for external_data_source in external_data_sources
                     ):
-                        aggregate_hash_complete = False
+                        self.aggregate_hash_complete = False
                 _finish_phase_timing(phase_timings, "top_level_hashing", top_level_hashing_started_at)
                 duplicate_paths_by_hash: dict[str, list[str]] = {}
                 for file_path, content_hash in content_hashes.items():
                     if not content_hash.startswith("unhashable_"):
                         duplicate_paths_by_hash.setdefault(content_hash, []).append(file_path)
                 if len(scan_entries) > 1:
-                    pickle_source_snapshot_stack.enter_context(shared_source_sensitive_caches())
+                    self.pickle_source_snapshot_stack.enter_context(shared_source_sensitive_caches())
 
-                for representative_file, scanned_file_paths, shard_family_key, repository_member in scan_entries:
+                for file_entry in scan_entries:
+                    representative_file, scanned_file_paths, _, _ = file_entry
                     # Check for interrupts
                     check_interrupted()
 
@@ -4904,43 +5035,19 @@ def scan_model_directory_or_file(
 
                         file_scan_started_at = _start_phase_timing(phase_timings)
                         try:
-                            file_config = dict(config)
                             scan_content_path = content_source(representative_file)
-                            if scan_content_path != representative_file:
-                                file_config[COMPRESSED_WRAPPER_NAME_CONFIG_KEY] = {
-                                    scan_content_path: Path(representative_file).name
-                                }
-                            file_config[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] = repository_inventory_context
-                            file_config.setdefault(REPOSITORY_SCAN_ROOT_CONFIG_KEY, str(base_dir))
-                            repository_current_file = repository_member or _repository_member_path_for_scan(
-                                representative_file,
-                                base_dir,
-                            )
-                            if repository_current_file is not None:
-                                file_config[REPOSITORY_CURRENT_FILE_CONFIG_KEY] = repository_current_file
-                            if shard_family_key is not None:
-                                file_config[_SHARD_FAMILY_CACHE_FINGERPRINT_CONFIG_KEY] = (
-                                    _build_shard_family_cache_fingerprint(
-                                        shard_family_key,
-                                        scanned_file_paths,
-                                        content_hashes,
-                                        shard_family_targets.get(shard_family_key, {}),
-                                    )
-                                )
-                            openvino_owner = _openvino_weights_companion_owner(Path(scan_content_path))
-                            if (
-                                openvino_owner is not None
-                                and _openvino_xml_companion_key(openvino_owner) in covered_openvino_xml_companions
-                            ):
-                                file_config = _with_openvino_scanned_xml_companion(file_config, openvino_owner)
-                            file_result = _scan_with_onnx_weight_proof(
+                            file_config = _directory_file_config(
+                                config,
+                                file_entry,
                                 scan_content_path,
-                                file_config,
-                                onnx_weight_proofs,
-                                onnx_weight_alias=weight_snapshot_aliases.get(representative_file),
+                                base_dir,
+                                content_hashes,
+                                shard_family_targets,
+                                covered_openvino_companion_sizes,
                             )
-                            if file_result is None:
-                                file_result = scan_file(scan_content_path, file_config)
+                            file_result = self.dispatch_file(
+                                scan_content_path, file_config, weight_snapshot_aliases.get(representative_file)
+                            )
                             if scan_content_path != representative_file:
                                 for finding in itertools.chain[Issue | Check](file_result.issues, file_result.checks):
                                     finding.location = core_results.normalize_streamed_location(
@@ -4961,27 +5068,21 @@ def scan_model_directory_or_file(
                         results.bytes_scanned += file_result.bytes_scanned
                         results.files_scanned += len(scanned_file_paths)
                         processed_files += len(scanned_file_paths)
-                        for scanned_file_path in scanned_file_paths:
-                            path_content_hash = content_hashes.get(scanned_file_path)
+                        hashes = itertools.chain(
+                            (content_hashes.get(p) for p in scanned_file_paths),
+                            (
+                                hashes_by_source.get(p)
+                                for p in onnx_external_data_sources_by_path.get(representative_file, ())
+                            ),
+                        )
+                        for scanned_hash in hashes:
                             if (
-                                path_content_hash is not None
-                                and not path_content_hash.startswith("unhashable_")
-                                and path_content_hash not in recorded_content_hashes
+                                scanned_hash is not None
+                                and not scanned_hash.startswith("unhashable_")
+                                and scanned_hash not in recorded_content_hashes
                             ):
-                                file_hashes.append(path_content_hash)
-                                recorded_content_hashes.add(path_content_hash)
-                        for onnx_external_data_source in onnx_external_data_sources_by_path.get(
-                            representative_file,
-                            (),
-                        ):
-                            external_data_content_hash = hashes_by_source.get(onnx_external_data_source)
-                            if (
-                                external_data_content_hash is not None
-                                and not external_data_content_hash.startswith("unhashable_")
-                                and external_data_content_hash not in recorded_content_hashes
-                            ):
-                                file_hashes.append(external_data_content_hash)
-                                recorded_content_hashes.add(external_data_content_hash)
+                                self.file_hashes.append(scanned_hash)
+                                recorded_content_hashes.add(scanned_hash)
 
                         scanner_name = file_result.scanner_name
                         if scanner_name and scanner_name not in results.scanner_names and scanner_name != "unknown":
@@ -4991,54 +5092,23 @@ def scan_model_directory_or_file(
                             results, file_result, representative_file, fill_directory_defaults=True
                         )
 
-                        # Add metadata for this path using Pydantic models
-                        from .models import FileMetadataModel
-
                         for scanned_file_path in scanned_file_paths:
-                            metadata_source = content_source(scanned_file_path)
-                            license_metadata_started_at = _start_phase_timing(phase_timings)
-                            try:
-                                license_metadata = collect_license_metadata(
-                                    metadata_source,
-                                    nearby_license_cache=nearby_license_cache,
-                                    pickle_probe_limit=_pickle_license_probe_limit(
-                                        metadata_source,
-                                        file_result,
-                                        file_config,
-                                        over_total_budget=0 < max_total_size < results.bytes_scanned,
-                                    ),
-                                )
-                            finally:
-                                _finish_phase_timing(phase_timings, "license_metadata", license_metadata_started_at)
-                            combined_metadata = {**file_result.metadata, **license_metadata}
-                            if len(scanned_file_paths) > 1 and "file_size" in combined_metadata:
-                                with suppress(OSError):
-                                    combined_metadata["file_size"] = os.path.getsize(scanned_file_path)
-                            path_content_hash = content_hashes.get(scanned_file_path)
-                            if path_content_hash is not None:
-                                combined_metadata["content_hash"] = path_content_hash
-                                duplicate_files = duplicate_paths_by_hash.get(path_content_hash, [])
-                                combined_metadata["duplicate_files"] = (
-                                    duplicate_files if len(duplicate_files) > 1 else None
-                                )
-
-                            # Convert ml_context if present
-                            if "ml_context" in combined_metadata and isinstance(combined_metadata["ml_context"], dict):
-                                from .models import MLContextModel
-
-                                combined_metadata["ml_context"] = MLContextModel(**combined_metadata["ml_context"])
-
-                            _add_asset_to_results(
+                            license_metadata = self.collect_license(
+                                content_source(scanned_file_path), file_result, file_config
+                            )
+                            _add_directory_asset(
                                 results,
                                 scanned_file_path,
                                 file_result,
-                                metadata=combined_metadata,
+                                license_metadata,
+                                content_hashes.get(scanned_file_path),
+                                duplicate_paths_by_hash,
+                                grouped=len(scanned_file_paths) > 1,
                             )
-                            results.file_metadata[scanned_file_path] = FileMetadataModel(**combined_metadata)
                         _finish_phase_timing(phase_timings, "result_merge", result_merge_started_at)
 
                         if max_total_size > 0 and results.bytes_scanned > max_total_size:
-                            aggregate_hash_complete = False
+                            self.aggregate_hash_complete = False
                             _add_issue_to_model(
                                 results,
                                 f"Total scan size limit exceeded: {results.bytes_scanned} bytes "
@@ -5070,16 +5140,7 @@ def scan_model_directory_or_file(
                 for asset in results.assets:
                     if asset.type == "error" or not os.path.isfile(asset.path):
                         continue
-                    metadata = results.file_metadata.get(asset.path)
-                    if metadata is not None and (
-                        metadata.get("operational_error") is True or _metadata_has_incomplete_coverage(metadata)
-                    ):
-                        continue
-                    if _records_have_incomplete_coverage_for_path(
-                        results.checks,
-                        asset.path,
-                        allow_skipped_check_exemption=True,
-                    ) or _records_have_incomplete_coverage_for_path(results.issues, asset.path):
+                    if not _dvc_asset_covered(results, asset.path):
                         continue
                     if scanner_selection.active and get_scanner_for_file(asset.path, config=config) is None:
                         continue
@@ -5095,7 +5156,7 @@ def scan_model_directory_or_file(
                         metadata_scanner_available=metadata_scanner_available,
                         scanner_selection_extensions=scanner_selection_extensions,
                     ):
-                        aggregate_hash_complete = False
+                        self.aggregate_hash_complete = False
                         _record_dvc_output_limit_incomplete(results, dvc_path, dvc_resolution)
 
             # Final progress update for directory scan
@@ -5115,380 +5176,49 @@ def scan_model_directory_or_file(
                     location=path,
                     details={"max_total_size": max_total_size, "analysis_incomplete": True},
                 )
-        else:
-            # Scan a single file or DVC pointer
-            target_files = [path]
-            single_dvc_resolution: DvcResolution | None = None
-            dvc_scanned_directories: set[str] = set(dvc_external_covered_directories)
-            internally_scanned_dvc_directories: set[str] = set()
-            is_dvc_pointer = path.lower().endswith(".dvc")
+
+    def scan_file_targets(self, path: str, dvc: _DvcCoverage, kwargs: dict[str, Any]) -> None:
+        """Scan the file or expand its DVC outputs under the parent's remaining budget."""
+        results, scan_metadata = self.results, self.metadata
+        config, phase_timings = self.config, self.phase_timings
+        progress_callback = self.progress_callback
+        start_time, timeout = self.start_time, self.timeout
+        max_file_size, max_total_size = config["max_file_size"], self.max_total_size
+        skip_file_types = config["skip_file_types"]
+        blacklist_patterns, strict_license = config["blacklist_patterns"], config["strict_license"]
+
+        target_files = [path]
+        single_dvc_resolution: DvcResolution | None = None
+        dvc_scanned_directories: set[str] = set(dvc.external_directories)
+        internally_scanned_dvc_directories: set[str] = set()
+        is_dvc_pointer = path.lower().endswith(".dvc")
+        if is_dvc_pointer:
+            single_dvc_resolution = resolve_dvc_file_status(path)
+            if single_dvc_resolution.has_non_cap_gap:
+                _record_incomplete_dvc_resolution(results, scan_metadata, path, single_dvc_resolution)
+                self.aggregate_hash_complete = False
+            target_files = list(single_dvc_resolution.resolved_paths)
+        dvc_declared_output_roots = tuple(str(Path(target).resolve()) for target in target_files)
+        scanned_dvc_paths: set[str] = set(dvc.external_paths)
+        internally_scanned_dvc_paths: set[str] = set()
+
+        for target in target_files:
+            # Check for interrupts
+            check_interrupted()
+
+            resolved_target = str(Path(target).resolve())
+            if is_dvc_pointer and resolved_target in scanned_dvc_paths:
+                if resolved_target in dvc.external_paths:
+                    self.aggregate_hash_complete = False
+                continue
+
+            target_timeout = timeout
+            target_max_total_size = max_total_size
+            target_config = config
             if is_dvc_pointer:
-                dvc_resolution = resolve_dvc_file_status(path)
-                single_dvc_resolution = dvc_resolution
-                if dvc_resolution.has_non_cap_gap:
-                    _record_incomplete_dvc_resolution(results, scan_metadata, path, dvc_resolution)
-                    aggregate_hash_complete = False
-                target_files = list(single_dvc_resolution.resolved_paths)
-            dvc_declared_output_roots = tuple(str(Path(target).resolve()) for target in target_files)
-            scanned_dvc_paths: set[str] = set(dvc_external_covered_paths)
-            internally_scanned_dvc_paths: set[str] = set()
-
-            for _idx, target in enumerate(target_files):
-                # Check for interrupts
-                check_interrupted()
-
-                resolved_target = str(Path(target).resolve())
-                if is_dvc_pointer and resolved_target in scanned_dvc_paths:
-                    if resolved_target in dvc_external_covered_paths:
-                        aggregate_hash_complete = False
-                    continue
-
-                target_timeout = timeout
-                target_max_total_size = max_total_size
-                target_config = config
-                if is_dvc_pointer:
-                    target_timeout = timeout - int(time.time() - start_time)
-                    if target_timeout <= 0:
-                        aggregate_hash_complete = False
-                        _record_incomplete_dvc_scan_budget(
-                            results,
-                            scan_metadata,
-                            path,
-                            budget_type="timeout",
-                            limit=timeout,
-                        )
-                        break
-
-                    if max_total_size > 0:
-                        target_max_total_size = max_total_size - results.bytes_scanned
-                        can_probe_zero_byte_target = False
-                        if target_max_total_size == 0:
-                            if os.path.isdir(target):
-                                # The nested directory scan applies the exact zero-byte
-                                # budget to its filtered scan entries before hashing.
-                                can_probe_zero_byte_target = True
-                            elif os.path.isfile(target):
-                                try:
-                                    can_probe_zero_byte_target = os.path.getsize(target) == 0
-                                except OSError:
-                                    can_probe_zero_byte_target = False
-                        if target_max_total_size < 0 or (target_max_total_size == 0 and not can_probe_zero_byte_target):
-                            aggregate_hash_complete = False
-                            _record_incomplete_dvc_scan_budget(
-                                results,
-                                scan_metadata,
-                                path,
-                                budget_type="total_size",
-                                limit=max_total_size,
-                            )
-                            break
-                        if can_probe_zero_byte_target:
-                            # A zero max means unlimited to nested scanners. Allow a
-                            # one-byte bounded probe and verify the parent total below.
-                            target_max_total_size = 1
-
-                    target_config = dict(config)
-                    target_config["timeout"] = target_timeout
-                    target_config["max_total_size"] = target_max_total_size
-
-                if os.path.isdir(target):
-                    nested_kwargs = dict(kwargs)
-                    if is_dvc_pointer:
-                        nested_kwargs[_DVC_PARENT_FILE_CONFIG_KEY] = path
-                        nested_kwargs[_DVC_EXCLUDED_PATHS_CONFIG_KEY] = tuple(scanned_dvc_paths)
-                        nested_kwargs[_DVC_COVERAGE_ROOTS_CONFIG_KEY] = dvc_declared_output_roots
-                    if is_dvc_pointer and max_total_size > 0:
-                        nested_kwargs[_DVC_REMAINING_TOTAL_SIZE_CONFIG_KEY] = max_total_size - results.bytes_scanned
-                        nested_kwargs[_DVC_TOTAL_SIZE_LIMIT_CONFIG_KEY] = max_total_size
-                    nested_result = scan_model_directory_or_file(
-                        target,
-                        blacklist_patterns=blacklist_patterns,
-                        timeout=target_timeout,
-                        max_file_size=max_file_size,
-                        max_total_size=target_max_total_size,
-                        strict_license=strict_license,
-                        progress_callback=progress_callback,
-                        skip_file_types=skip_file_types,
-                        **nested_kwargs,
-                    )
-                    results.aggregate_scan_result(nested_result)
-                    nested_scanned_paths = {
-                        str(Path(asset.path).resolve())
-                        for asset in nested_result.assets
-                        if asset.path
-                        and asset.type != "error"
-                        and not (
-                            (metadata := nested_result.file_metadata.get(asset.path)) is not None
-                            and (
-                                metadata.get("operational_error") is True or _metadata_has_incomplete_coverage(metadata)
-                            )
-                        )
-                        and not (
-                            _records_have_incomplete_coverage_for_path(
-                                nested_result.checks,
-                                asset.path,
-                                allow_skipped_check_exemption=True,
-                            )
-                            or _records_have_incomplete_coverage_for_path(nested_result.issues, asset.path)
-                        )
-                    }
-                    scanned_dvc_paths.update(nested_scanned_paths)
-                    internally_scanned_dvc_paths.update(nested_scanned_paths)
-                    for root, _dirs, _files in os.walk(target, followlinks=False):
-                        resolved_directory = str(Path(root).resolve())
-                        if _results_have_incomplete_coverage_under_directory(nested_result, resolved_directory):
-                            continue
-                        dvc_scanned_directories.add(resolved_directory)
-                        internally_scanned_dvc_directories.add(resolved_directory)
-                    if nested_result.has_errors or (
-                        nested_result.files_scanned > 0 and nested_result.content_hash is None
-                    ):
-                        aggregate_hash_complete = False
-                    for nested_metadata in nested_result.file_metadata.values():
-                        nested_content_hash = nested_metadata.get("content_hash")
-                        if (
-                            isinstance(nested_content_hash, str)
-                            and nested_content_hash
-                            and nested_content_hash not in file_hashes
-                        ):
-                            file_hashes.append(nested_content_hash)
-                    if nested_result.has_errors:
-                        scan_metadata["has_operational_errors"] = True
-                    if is_dvc_pointer and max_total_size > 0 and results.bytes_scanned > max_total_size:
-                        _record_incomplete_dvc_scan_budget(
-                            results,
-                            scan_metadata,
-                            path,
-                            budget_type="total_size",
-                            limit=max_total_size,
-                        )
-                        break
-                    if is_dvc_pointer and time.time() - start_time > timeout:
-                        aggregate_hash_complete = False
-                        _record_incomplete_dvc_scan_budget(
-                            results,
-                            scan_metadata,
-                            path,
-                            budget_type="timeout",
-                            limit=timeout,
-                        )
-                        break
-                    continue
-
-                if is_dvc_pointer and max_total_size > 0:
-                    try:
-                        target_size = os.path.getsize(target)
-                    except OSError:
-                        target_size = 0
-                    if target_size > target_max_total_size:
-                        aggregate_hash_complete = False
-                        _record_incomplete_dvc_scan_budget(
-                            results,
-                            scan_metadata,
-                            path,
-                            budget_type="total_size",
-                            limit=max_total_size,
-                        )
-                        break
-
-                if progress_callback:
-                    progress_callback(f"Scanning file: {target}", 0.0)
-
-                if os.path.isdir(target):
-                    nested_result = scan_model_directory_or_file(target, **config)
-                    results.aggregate_scan_result(nested_result)
-                    for asset in nested_result.assets:
-                        asset_path = Path(asset.path)
-                        if not asset_path.is_file():
-                            continue
-                        metadata = nested_result.file_metadata.get(asset.path)
-                        if metadata is not None and (
-                            metadata.get("operational_error") is True or _metadata_has_incomplete_coverage(metadata)
-                        ):
-                            continue
-                        if _records_have_incomplete_coverage_for_path(
-                            nested_result.checks,
-                            asset.path,
-                            allow_skipped_check_exemption=True,
-                        ) or _records_have_incomplete_coverage_for_path(nested_result.issues, asset.path):
-                            continue
-                        resolved_asset_path = str(asset_path.resolve())
-                        scanned_dvc_paths.add(resolved_asset_path)
-                        internally_scanned_dvc_paths.add(resolved_asset_path)
-                    for root, _dirs, _files in os.walk(target, followlinks=False):
-                        resolved_directory = str(Path(root).resolve())
-                        if _results_have_incomplete_coverage_under_directory(nested_result, resolved_directory):
-                            continue
-                        dvc_scanned_directories.add(resolved_directory)
-                        internally_scanned_dvc_directories.add(resolved_directory)
-                    if _results_have_operational_error(nested_result):
-                        scan_metadata["has_operational_errors"] = True
-                    results.content_hash = None
-                    aggregate_hash_complete = False
-                    continue
-
-                results.files_scanned += 1
-
-                # Hash the top-level target before scanning. Archive scanners merge
-                # nested member results into their metadata, so scanner-emitted
-                # hashes are not always the bytes of this target.
-                defer_hash_for_max_total_size = _should_defer_hash_for_max_total_size(
-                    config,
-                    hashed_bytes=top_level_hashed_bytes,
-                )
-                defer_hash_for_max_file_size = _should_defer_hash_for_max_file_size(target, config)
-                defer_hash_for_file_backed_hdf5 = _should_defer_hash_for_file_backed_hdf5(target)
-                defer_hash_for_file_backed_onnx = should_defer_hash_for_file_backed_onnx(target, config)
-                defer_hash_for_pytorch_read_limit = should_defer_hash_for_pytorch_read_limit(
-                    target,
-                    config,
-                )
-                if (
-                    defer_hash_for_max_total_size
-                    or defer_hash_for_max_file_size
-                    or defer_hash_for_file_backed_hdf5
-                    or defer_hash_for_file_backed_onnx
-                    or defer_hash_for_pytorch_read_limit
-                ):
-                    aggregate_hash_complete = False
-                if defer_hash_for_pytorch_read_limit:
-                    target_config = dict(target_config)
-                    target_config["cache_enabled"] = False
-                if (
-                    not _should_defer_hash_for_safetensors_header_limit(target, config)
-                    and not defer_hash_for_max_file_size
-                    and not defer_hash_for_max_total_size
-                    and not defer_hash_for_file_backed_hdf5
-                    and not defer_hash_for_file_backed_onnx
-                    and not defer_hash_for_pytorch_read_limit
-                ):
-                    try:
-                        top_level_hashing_started_at = _start_phase_timing(phase_timings)
-                        target_size = 0
-                        with suppress(OSError):
-                            target_size = os.path.getsize(target)
-                            top_level_hashed_bytes += target_size
-                        if _onnx_weight_proof_allowed(Path(target), target_size, target_config) and not (
-                            _should_defer_hash_for_max_total_size(target_config, hashed_bytes=top_level_hashed_bytes)
-                        ):
-                            file_hash = _calculate_file_hash(
-                                target, deadline=start_time + timeout, onnx_weight_proofs=onnx_weight_proofs
-                            )
-                        else:
-                            file_hash = _calculate_file_hash(target)
-                        if not is_dvc_pointer or file_hash not in file_hashes:
-                            file_hashes.append(file_hash)
-                    except Exception as e:
-                        logger.debug(f"Failed to hash file {target}: {e}")
-                    finally:
-                        _finish_phase_timing(phase_timings, "top_level_hashing", top_level_hashing_started_at)
-
-                file_scan_started_at = _start_phase_timing(phase_timings)
-                try:
-                    file_result = _scan_with_onnx_weight_proof(target, target_config, onnx_weight_proofs)
-                    if file_result is None:
-                        file_result = scan_file(target, target_config)
-                finally:
-                    _finish_phase_timing(phase_timings, "file_scan_dispatch", file_scan_started_at)
-
-                # Use helper function to add scan result to Pydantic model
-                result_merge_started_at = _start_phase_timing(phase_timings)
-                _add_scan_result_to_model(results, scan_metadata, file_result, target)
-
-                _add_asset_to_results(results, target, file_result)
-                if (
-                    is_dvc_pointer
-                    and not _scan_result_has_operational_error(file_result)
-                    and not _metadata_has_incomplete_coverage(file_result.metadata or {})
-                ):
-                    target_has_incomplete_record = _records_have_incomplete_coverage_for_path(
-                        file_result.checks,
-                        target,
-                        allow_skipped_check_exemption=True,
-                    ) or _records_have_incomplete_coverage_for_path(file_result.issues, target)
-                    if not target_has_incomplete_record:
-                        scanned_dvc_paths.add(resolved_target)
-                        internally_scanned_dvc_paths.add(resolved_target)
-                    sharded_detection_families: list[set[str]] = []
-                    for check in file_result.checks:
-                        shard_paths = check.details.get("shards") if isinstance(check.details, dict) else None
-                        if check.name == "Sharded Model Detection" and isinstance(shard_paths, list):
-                            sharded_detection_families.append(
-                                {
-                                    resolved_shard_path
-                                    for shard_path in shard_paths
-                                    if isinstance(shard_path, str)
-                                    and (resolved_shard_path := _resolve_discovered_shard_path(shard_path, results))
-                                    is not None
-                                }
-                            )
-                    only_detected_shard_family = len(sharded_detection_families) <= 1
-                    for resolved_shard_paths in sharded_detection_families:
-                        if _shard_family_has_incomplete_coverage(
-                            file_result.checks,
-                            resolved_shard_paths,
-                            only_detected_shard_family=only_detected_shard_family,
-                            allow_skipped_check_exemption=True,
-                        ) or _shard_family_has_incomplete_coverage(
-                            file_result.issues,
-                            resolved_shard_paths,
-                            only_detected_shard_family=only_detected_shard_family,
-                        ):
-                            continue
-                        scanned_dvc_paths.update(resolved_shard_paths)
-                        internally_scanned_dvc_paths.update(resolved_shard_paths)
-                _finish_phase_timing(phase_timings, "result_merge", result_merge_started_at)
-
-                # Collect and apply license metadata for all files
-                license_metadata_started_at = _start_phase_timing(phase_timings)
-                try:
-                    license_metadata = collect_license_metadata(
-                        target,
-                        nearby_license_cache=nearby_license_cache,
-                        pickle_probe_limit=_pickle_license_probe_limit(
-                            target,
-                            file_result,
-                            target_config,
-                            over_total_budget=0 < max_total_size < results.bytes_scanned,
-                        ),
-                    )
-                finally:
-                    _finish_phase_timing(phase_timings, "license_metadata", license_metadata_started_at)
-                if license_metadata:
-                    from .models import FileMetadataModel
-
-                    if target in results.file_metadata:
-                        # Update the existing file metadata with license info
-                        existing_metadata = results.file_metadata[target].model_dump()
-                        combined_metadata = {**existing_metadata, **license_metadata}
-                        results.file_metadata[target] = FileMetadataModel(**combined_metadata)
-                    else:
-                        # Create new file metadata entry for files with no scanner
-                        results.file_metadata[target] = FileMetadataModel(**license_metadata)
-
-                if max_total_size > 0 and results.bytes_scanned > max_total_size:
-                    aggregate_hash_complete = False
-                    _add_issue_to_model(
-                        results,
-                        f"Total scan size limit exceeded: {results.bytes_scanned} bytes (max: {max_total_size})",
-                        severity=IssueSeverity.INFO.value,
-                        location=target,
-                        details={"max_total_size": max_total_size, "analysis_incomplete": True},
-                    )
-                    if is_dvc_pointer:
-                        _record_incomplete_dvc_scan_budget(
-                            results,
-                            scan_metadata,
-                            path,
-                            budget_type="total_size",
-                            limit=max_total_size,
-                        )
-                    else:
-                        scan_metadata["has_operational_errors"] = True
-                    break
-
-                if is_dvc_pointer and time.time() - start_time > timeout:
-                    aggregate_hash_complete = False
+                target_timeout = timeout - int(time.time() - start_time)
+                if target_timeout <= 0:
+                    self.aggregate_hash_complete = False
                     _record_incomplete_dvc_scan_budget(
                         results,
                         scan_metadata,
@@ -5498,120 +5228,346 @@ def scan_model_directory_or_file(
                     )
                     break
 
-                if progress_callback:
-                    progress_callback(f"Completed scanning: {target}", 100.0)
+                if max_total_size > 0:
+                    target_max_total_size = max_total_size - results.bytes_scanned
+                    can_probe_zero_byte_target = False
+                    if target_max_total_size == 0:
+                        if os.path.isdir(target):
+                            # The nested directory scan applies the exact zero-byte
+                            # budget to its filtered scan entries before hashing.
+                            can_probe_zero_byte_target = True
+                        elif os.path.isfile(target):
+                            try:
+                                can_probe_zero_byte_target = os.path.getsize(target) == 0
+                            except OSError:
+                                can_probe_zero_byte_target = False
+                    if target_max_total_size < 0 or (target_max_total_size == 0 and not can_probe_zero_byte_target):
+                        self.aggregate_hash_complete = False
+                        _record_incomplete_dvc_scan_budget(
+                            results,
+                            scan_metadata,
+                            path,
+                            budget_type="total_size",
+                            limit=max_total_size,
+                        )
+                        break
+                    if can_probe_zero_byte_target:
+                        # A zero max means unlimited to nested scanners. Allow a
+                        # one-byte bounded probe and verify the parent total below.
+                        target_max_total_size = 1
 
-            if single_dvc_resolution is not None and single_dvc_resolution.omitted_output_count > 0:
-                internally_covered = _dvc_omitted_outputs_covered_by_directory_walk(
+                target_config = dict(config)
+                target_config["timeout"] = target_timeout
+                target_config["max_total_size"] = target_max_total_size
+
+            if os.path.isdir(target):
+                nested_kwargs = dict(kwargs)
+                if is_dvc_pointer:
+                    nested_kwargs[_DVC_PARENT_FILE_CONFIG_KEY] = path
+                    nested_kwargs[_DVC_EXCLUDED_PATHS_CONFIG_KEY] = tuple(scanned_dvc_paths)
+                    nested_kwargs[_DVC_COVERAGE_ROOTS_CONFIG_KEY] = dvc_declared_output_roots
+                if is_dvc_pointer and max_total_size > 0:
+                    nested_kwargs[_DVC_REMAINING_TOTAL_SIZE_CONFIG_KEY] = max_total_size - results.bytes_scanned
+                    nested_kwargs[_DVC_TOTAL_SIZE_LIMIT_CONFIG_KEY] = max_total_size
+                nested_result = scan_model_directory_or_file(
+                    target,
+                    blacklist_patterns=blacklist_patterns,
+                    timeout=target_timeout,
+                    max_file_size=max_file_size,
+                    max_total_size=target_max_total_size,
+                    strict_license=strict_license,
+                    progress_callback=progress_callback,
+                    skip_file_types=skip_file_types,
+                    **nested_kwargs,
+                )
+                results.aggregate_scan_result(nested_result)
+                nested_scanned_paths = {
+                    str(Path(asset.path).resolve())
+                    for asset in nested_result.assets
+                    if asset.path and asset.type != "error" and _dvc_asset_covered(nested_result, asset.path)
+                }
+                scanned_dvc_paths.update(nested_scanned_paths)
+                internally_scanned_dvc_paths.update(nested_scanned_paths)
+                for resolved_directory in _covered_dvc_directories(target, nested_result):
+                    dvc_scanned_directories.add(resolved_directory)
+                    internally_scanned_dvc_directories.add(resolved_directory)
+                if nested_result.has_errors or (nested_result.files_scanned > 0 and nested_result.content_hash is None):
+                    self.aggregate_hash_complete = False
+                for nested_metadata in nested_result.file_metadata.values():
+                    nested_content_hash = nested_metadata.get("content_hash")
+                    if (
+                        isinstance(nested_content_hash, str)
+                        and nested_content_hash
+                        and nested_content_hash not in self.file_hashes
+                    ):
+                        self.file_hashes.append(nested_content_hash)
+                if nested_result.has_errors:
+                    scan_metadata["has_operational_errors"] = True
+                if is_dvc_pointer and max_total_size > 0 and results.bytes_scanned > max_total_size:
+                    _record_incomplete_dvc_scan_budget(
+                        results,
+                        scan_metadata,
+                        path,
+                        budget_type="total_size",
+                        limit=max_total_size,
+                    )
+                    break
+                if is_dvc_pointer and time.time() - start_time > timeout:
+                    self.aggregate_hash_complete = False
+                    _record_incomplete_dvc_scan_budget(
+                        results,
+                        scan_metadata,
+                        path,
+                        budget_type="timeout",
+                        limit=timeout,
+                    )
+                    break
+                continue
+
+            if is_dvc_pointer and max_total_size > 0:
+                try:
+                    target_size = os.path.getsize(target)
+                except OSError:
+                    target_size = 0
+                if target_size > target_max_total_size:
+                    self.aggregate_hash_complete = False
+                    _record_incomplete_dvc_scan_budget(
+                        results,
+                        scan_metadata,
+                        path,
+                        budget_type="total_size",
+                        limit=max_total_size,
+                    )
+                    break
+
+            if progress_callback:
+                progress_callback(f"Scanning file: {target}", 0.0)
+
+            if os.path.isdir(target):
+                nested_result = scan_model_directory_or_file(target, **config)
+                results.aggregate_scan_result(nested_result)
+                for asset in nested_result.assets:
+                    asset_path = Path(asset.path)
+                    if not asset_path.is_file():
+                        continue
+                    if not _dvc_asset_covered(nested_result, asset.path):
+                        continue
+                    resolved_asset_path = str(asset_path.resolve())
+                    scanned_dvc_paths.add(resolved_asset_path)
+                    internally_scanned_dvc_paths.add(resolved_asset_path)
+                for resolved_directory in _covered_dvc_directories(target, nested_result):
+                    dvc_scanned_directories.add(resolved_directory)
+                    internally_scanned_dvc_directories.add(resolved_directory)
+                if _results_have_operational_error(nested_result):
+                    scan_metadata["has_operational_errors"] = True
+                results.content_hash = None
+                self.aggregate_hash_complete = False
+                continue
+
+            results.files_scanned += 1
+
+            target_config = self.hash_file_target(target, target_config, is_dvc_pointer=is_dvc_pointer)
+            file_scan_started_at = _start_phase_timing(phase_timings)
+            try:
+                file_result = self.dispatch_file(target, target_config)
+            finally:
+                _finish_phase_timing(phase_timings, "file_scan_dispatch", file_scan_started_at)
+
+            result_merge_started_at = _start_phase_timing(phase_timings)
+            _add_scan_result_to_model(results, scan_metadata, file_result, target)
+
+            _add_asset_to_results(results, target, file_result)
+            if is_dvc_pointer:
+                covered = _covered_dvc_file_paths(target, resolved_target, file_result, results)
+                scanned_dvc_paths.update(covered)
+                internally_scanned_dvc_paths.update(covered)
+            _finish_phase_timing(phase_timings, "result_merge", result_merge_started_at)
+
+            license_metadata = self.collect_license(target, file_result, target_config)
+            if license_metadata:
+                from .models import FileMetadataModel
+
+                existing = results.file_metadata.get(target)
+                metadata = existing.model_dump() if existing is not None else {}
+                results.file_metadata[target] = FileMetadataModel(**{**metadata, **license_metadata})
+
+            if max_total_size > 0 and results.bytes_scanned > max_total_size:
+                self.aggregate_hash_complete = False
+                _add_issue_to_model(
+                    results,
+                    f"Total scan size limit exceeded: {results.bytes_scanned} bytes (max: {max_total_size})",
+                    severity=IssueSeverity.INFO.value,
+                    location=target,
+                    details={"max_total_size": max_total_size, "analysis_incomplete": True},
+                )
+                if is_dvc_pointer:
+                    _record_incomplete_dvc_scan_budget(
+                        results,
+                        scan_metadata,
+                        path,
+                        budget_type="total_size",
+                        limit=max_total_size,
+                    )
+                else:
+                    scan_metadata["has_operational_errors"] = True
+                break
+
+            if is_dvc_pointer and time.time() - start_time > timeout:
+                self.aggregate_hash_complete = False
+                _record_incomplete_dvc_scan_budget(
+                    results,
+                    scan_metadata,
+                    path,
+                    budget_type="timeout",
+                    limit=timeout,
+                )
+                break
+
+            if progress_callback:
+                progress_callback(f"Completed scanning: {target}", 100.0)
+
+        if single_dvc_resolution is not None and single_dvc_resolution.omitted_output_count > 0:
+            internally_covered = _dvc_omitted_outputs_covered_by_directory_walk(
+                path,
+                single_dvc_resolution,
+                internally_scanned_dvc_paths,
+                internally_scanned_dvc_directories,
+                skip_file_types=skip_file_types,
+                metadata_scanner_available=self.metadata_scanner_available,
+                scanner_selection_extensions=self.extensions,
+            )
+            dvc_outputs_covered = internally_covered
+            if not internally_covered:
+                dvc_outputs_covered = _dvc_omitted_outputs_covered_by_directory_walk(
                     path,
                     single_dvc_resolution,
-                    internally_scanned_dvc_paths,
-                    internally_scanned_dvc_directories,
+                    scanned_dvc_paths,
+                    dvc_scanned_directories,
                     skip_file_types=skip_file_types,
-                    metadata_scanner_available=metadata_scanner_available,
-                    scanner_selection_extensions=scanner_selection_extensions,
+                    metadata_scanner_available=self.metadata_scanner_available,
+                    scanner_selection_extensions=self.extensions,
                 )
-                dvc_outputs_covered = internally_covered
-                if not internally_covered:
-                    dvc_outputs_covered = _dvc_omitted_outputs_covered_by_directory_walk(
-                        path,
-                        single_dvc_resolution,
-                        scanned_dvc_paths,
-                        dvc_scanned_directories,
-                        skip_file_types=skip_file_types,
-                        metadata_scanner_available=metadata_scanner_available,
-                        scanner_selection_extensions=scanner_selection_extensions,
+                if dvc_outputs_covered:
+                    self.aggregate_hash_complete = False
+            if not dvc_outputs_covered:
+                self.aggregate_hash_complete = False
+                _record_dvc_output_limit_incomplete(results, path, single_dvc_resolution)
+
+    def hash_file_target(self, target: str, target_config: dict[str, Any], *, is_dvc_pointer: bool) -> dict[str, Any]:
+        """Collect the outer file hash and carry read limits through cache dispatch."""
+        config = self.config
+        # Hash the top-level target before scanning. Archive scanners merge
+        # nested member results into their metadata, so scanner-emitted
+        # hashes are not always the bytes of this target.
+        defer_hash_for_max_total_size = _should_defer_hash_for_max_total_size(
+            config,
+            hashed_bytes=self.top_level_hashed_bytes,
+        )
+        defer_hash_for_max_file_size = _should_defer_hash_for_max_file_size(target, config)
+        defer_hash_for_file_backed_hdf5 = _should_defer_hash_for_file_backed_hdf5(target)
+        defer_hash_for_file_backed_onnx = should_defer_hash_for_file_backed_onnx(target, config)
+        defer_hash_for_pytorch_read_limit = should_defer_hash_for_pytorch_read_limit(target, config)
+        defer_hash = (
+            defer_hash_for_max_total_size
+            or defer_hash_for_max_file_size
+            or defer_hash_for_file_backed_hdf5
+            or defer_hash_for_file_backed_onnx
+            or defer_hash_for_pytorch_read_limit
+        )
+        if defer_hash:
+            self.aggregate_hash_complete = False
+        if defer_hash_for_pytorch_read_limit:
+            target_config = dict(target_config)
+            target_config["cache_enabled"] = False
+        if _should_defer_hash_for_safetensors_header_limit(target, config) or defer_hash:
+            return target_config
+
+        try:
+            top_level_hashing_started_at = _start_phase_timing(self.phase_timings)
+            target_size = 0
+            with suppress(OSError):
+                target_size = os.path.getsize(target)
+                self.top_level_hashed_bytes += target_size
+            if _onnx_weight_proof_allowed(Path(target), target_size, target_config) and not (
+                _should_defer_hash_for_max_total_size(target_config, hashed_bytes=self.top_level_hashed_bytes)
+            ):
+                file_hash = _calculate_file_hash(
+                    target, deadline=self.start_time + self.timeout, onnx_weight_proofs=self.onnx_weight_proofs
+                )
+            else:
+                file_hash = _calculate_file_hash(target)
+            if not is_dvc_pointer or file_hash not in self.file_hashes:
+                self.file_hashes.append(file_hash)
+        except Exception as e:
+            logger.debug(f"Failed to hash file {target}: {e}")
+        finally:
+            _finish_phase_timing(self.phase_timings, "top_level_hashing", top_level_hashing_started_at)
+        return target_config
+
+    def dispatch_file(self, path: str, config: dict[str, Any], weight_alias: Path | None = None) -> ScanResult:
+        result = _scan_with_onnx_weight_proof(path, config, self.onnx_weight_proofs, onnx_weight_alias=weight_alias)
+        return scan_file(path, config) if result is None else result
+
+    def collect_license(self, path: str, result: ScanResult, config: dict[str, Any]) -> dict[str, Any]:
+        started = _start_phase_timing(self.phase_timings)
+        try:
+            return collect_license_metadata(
+                path,
+                nearby_license_cache=self.nearby_license_cache,
+                pickle_probe_limit=_pickle_license_probe_limit(
+                    path, result, config, over_total_budget=0 < self.max_total_size < self.results.bytes_scanned
+                ),
+            )
+        finally:
+            _finish_phase_timing(self.phase_timings, "license_metadata", started)
+
+    def finish(self, *, stream: bool = False) -> ModelAuditResultModel:
+        results, phase_timings = self.results, self.phase_timings
+        try:
+            result_consolidation_started_at = _start_phase_timing(phase_timings)
+            _consolidate_checks(results)
+            _finish_phase_timing(phase_timings, "result_consolidation", result_consolidation_started_at)
+        except Exception as e:
+            logger.warning(f"Error consolidating checks ({type(e).__name__}): {e!s}", exc_info=e)
+
+        if not stream:
+            try:
+                commercial_use_started_at = _start_phase_timing(phase_timings)
+                license_warnings = check_commercial_use_warnings(
+                    results, strict=self.config.get("strict_license", False)
+                )
+                _finish_phase_timing(phase_timings, "commercial_use_warnings", commercial_use_started_at)
+                for warning in license_warnings:
+                    _add_issue_to_model(
+                        results,
+                        warning["message"],
+                        severity=warning["severity"],
+                        location="",
+                        details=warning.get("details", {}),
+                        issue_type=warning.get("type"),
                     )
-                    if dvc_outputs_covered:
-                        aggregate_hash_complete = False
-                if not dvc_outputs_covered:
-                    aggregate_hash_complete = False
-                    _record_dvc_output_limit_incomplete(results, path, single_dvc_resolution)
+            except Exception as e:
+                logger.warning(f"Error checking license warnings: {e!s}")
 
-    except KeyboardInterrupt:
-        logger.debug("Scan interrupted by user")
-        scan_metadata["has_operational_errors"] = True
-        _add_issue_to_model(
-            results, "Scan interrupted by user", severity=IssueSeverity.INFO.value, details={"interrupted": True}
-        )
-    except Exception as e:
-        report_path = path
-        report_error = str(e)
-        if is_stream_url(path):
-            logger.error(f"Error during scan: {format_terminal_text(report_error)}")
-        else:
-            logger.exception(f"Error during scan: {report_error}")
-        scan_metadata["has_operational_errors"] = True
-        _add_issue_to_model(
-            results,
-            f"Error during scan: {report_error}",
-            severity=IssueSeverity.INFO.value,
-            details={"exception_type": type(e).__name__},
-        )
-        if is_stream_url(path):
-            from .models import FileMetadataModel
+        results.has_errors = bool(self.metadata.get("has_operational_errors", False))
+        results.success = not _results_should_be_unsuccessful(results)
 
-            results.file_metadata[report_path] = FileMetadataModel(
-                source_identity={"producer": "stream", "path": f"stream://{redact_stream_url_for_display(path[9:])}"}
-            )
-            preserve_finding_identity(
-                results.issues[-1],
-                "stream",
-                message=f"Error during scan: {redact_stream_error_for_display(e, path[9:])}",
-            )
-        _add_error_asset_to_results(results, report_path)
-    finally:
-        pickle_source_snapshot_stack.close()
+        # Compute aggregate content hash only when every declared artifact was covered.
+        if not self.aggregate_hash_complete:
+            results.content_hash = None
+        elif self.file_hashes:
+            from .utils.helpers.secure_hasher import compute_aggregate_hash
 
-    # Final timing is handled by finalize_statistics()
+            aggregate_hash_started_at = _start_phase_timing(phase_timings)
+            results.content_hash = compute_aggregate_hash(self.file_hashes)
+            _finish_phase_timing(phase_timings, "aggregate_hash", aggregate_hash_started_at)
+            logger.info(f"Computed aggregate content hash from {len(self.file_hashes)} file(s): {results.content_hash}")
 
-    # Consolidate checks for cleaner reporting
-    try:
-        result_consolidation_started_at = _start_phase_timing(phase_timings)
-        _consolidate_checks(results)
-        _finish_phase_timing(phase_timings, "result_consolidation", result_consolidation_started_at)
-    except Exception as e:
-        logger.warning(f"Error consolidating checks ({type(e).__name__}): {e!s}", exc_info=e)
-
-    # Add license warnings if any
-    try:
-        commercial_use_started_at = _start_phase_timing(phase_timings)
-        license_warnings = check_commercial_use_warnings(results, strict=config.get("strict_license", False))
-        _finish_phase_timing(phase_timings, "commercial_use_warnings", commercial_use_started_at)
-        for warning in license_warnings:
-            _add_issue_to_model(
-                results,
-                warning["message"],
-                severity=warning["severity"],
-                location="",
-                details=warning.get("details", {}),
-                issue_type=warning.get("type"),
-            )
-    except Exception as e:
-        logger.warning(f"Error checking license warnings: {e!s}")
-
-    # Determine if there were operational scan errors vs security findings.
-    results.has_errors = bool(scan_metadata.get("has_operational_errors", False))
-
-    # Set success flag for backward compatibility
-    results.success = not _results_should_be_unsuccessful(results)
-
-    # Compute aggregate content hash only when every declared artifact was covered.
-    if not aggregate_hash_complete:
-        results.content_hash = None
-    elif file_hashes:
-        from .utils.helpers.secure_hasher import compute_aggregate_hash
-
-        aggregate_hash_started_at = _start_phase_timing(phase_timings)
-        results.content_hash = compute_aggregate_hash(file_hashes)
-        _finish_phase_timing(phase_timings, "aggregate_hash", aggregate_hash_started_at)
-        logger.info(f"Computed aggregate content hash from {len(file_hashes)} file(s): {results.content_hash}")
-
-    # Finalize statistics and return Pydantic model
-    results.finalize_statistics()
-    results.deduplicate_issues()
-    _attach_phase_timings(results, phase_timings)
-    return results
+        results.finalize_statistics()
+        if not stream:
+            results.deduplicate_issues()
+        _attach_phase_timings(results, phase_timings)
+        return results
 
 
 # _should_skip_file has been moved to utils.file_filter module
