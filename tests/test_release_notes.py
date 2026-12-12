@@ -9,10 +9,12 @@ import sys
 from pathlib import Path
 
 import pytest
-import yaml
+
+from tests.helpers.workflows import _load_workflow, _step_by_name
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/release_notes.py"
 SIBLING = "packages/modelaudit-picklescan"
+METADATA_TOOL = Path(".github/scripts/prepare-release-metadata.py")
 
 
 def git(root: Path, *args: str) -> str:
@@ -451,9 +453,8 @@ def test_publication_sends_the_exact_tagged_section(
         "pathlib.Path(os.environ['RUNNER_TEMP'], 'sent.json').write_text(json.dumps([sys.argv[2], notes]))\n"
     )
     gh.chmod(0o755)
-    workflow = yaml.safe_load((SCRIPT.parents[1] / ".github/workflows/release-please.yml").read_text())
-    steps = workflow["jobs"]["release-please"]["steps"]
-    shell = next(step["run"] for step in steps if step.get("name") == "Publish notes from the tagged changelogs")
+    steps = _load_workflow("release-please.yml")["jobs"]["release-please"]["steps"]
+    shell = _step_by_name(steps, "Publish notes from the tagged changelogs")["run"]
     env = {
         **os.environ,
         "PATH": str(scratch) + os.pathsep + os.environ["PATH"],
@@ -476,11 +477,8 @@ def test_publication_sends_the_exact_tagged_section(
 @pytest.mark.skipif(os.name == "nt", reason="Release workflow runs on Ubuntu")
 def test_release_retry_retains_the_original_joint_minimum(repository: Path) -> None:
     root = repository
-    helper = Path(".github/scripts/prepare-release-metadata.py")
-    (root / helper.parent).mkdir(parents=True)
-    shutil.copyfile(SCRIPT.parents[1] / helper, root / helper)
-    workflow = yaml.safe_load((SCRIPT.parents[1] / ".github/workflows/release-please.yml").read_text())
-    job = workflow["jobs"]["release-please"]
+    copy_metadata_tool(root)
+    job = _load_workflow("release-please.yml")["jobs"]["release-please"]
     assert job["outputs"]["required_picklescan"] == "${{ steps.requirement.outputs.version }}"
     step = next(step for step in job["steps"] if step.get("id") == "requirement")
     output = root / ".git" / "output"
@@ -517,6 +515,17 @@ def test_release_retry_retains_the_original_joint_minimum(repository: Path) -> N
     assert b"was released with PickleScan 0.1.18" in error.value.stderr
 
 
+def copy_metadata_tool(root: Path) -> None:
+    (root / METADATA_TOOL.parent).mkdir(parents=True)
+    shutil.copyfile(SCRIPT.parents[1] / METADATA_TOOL, root / METADATA_TOOL)
+
+
+def prepare_metadata(root: Path, base: str, head: str) -> subprocess.CompletedProcess[str]:
+    git(root, "switch", "--detach", base)
+    command = [sys.executable, "-I", str(SCRIPT.parents[1] / METADATA_TOOL), base, head]
+    return subprocess.run(command, cwd=root, capture_output=True, text=True)
+
+
 def write_project_versions(root: Path, root_version: str, sibling_version: str, bounds: str = "") -> None:
     for path, version in [
         (root / "pyproject.toml", root_version),
@@ -542,9 +551,7 @@ def test_metadata_job_accepts_only_review_comments_from_writers(
     tools.mkdir()
     for filename in ("towncrier.toml", "template.md", "uv.lock", "pyproject.toml"):
         shutil.copyfile(SCRIPT.parent / "release-tools" / filename, tools / filename)
-    helper = Path(".github/scripts/prepare-release-metadata.py")
-    (root / helper.parent).mkdir(parents=True)
-    shutil.copyfile(SCRIPT.parents[1] / helper, root / helper)
+    copy_metadata_tool(root)
     link_config = Path(".github/markdown-link-check-config.json")
     shutil.copyfile(SCRIPT.parents[1] / link_config, root / link_config)
     # A component can already be versioned on main before the release manifest catches up.
@@ -583,10 +590,9 @@ def test_metadata_job_accepts_only_review_comments_from_writers(
         "else: sys.exit(2)\n"
     )
     gh.chmod(0o755)
-    workflow = yaml.safe_load((SCRIPT.parents[1] / ".github/workflows/release-please.yml").read_text())
-    steps = workflow["jobs"]["sync-release-metadata"]["steps"]
-    prepare = next(step["run"] for step in steps if step.get("name") == "Prepare release metadata inputs")
-    assemble = next(step["run"] for step in steps if step.get("name") == "Assemble reviewed package notes")
+    steps = _load_workflow("release-please.yml")["jobs"]["sync-release-metadata"]["steps"]
+    prepare = _step_by_name(steps, "Prepare release metadata inputs")["run"]
+    assemble = _step_by_name(steps, "Assemble reviewed package notes")["run"]
     env = {
         **os.environ,
         "PATH": str(scratch) + os.pathsep + os.environ["PATH"],
@@ -640,10 +646,7 @@ def test_release_metadata_rejects_unexpected_candidate_inputs(repository: Path, 
         (root / "CHANGELOG.md").unlink()
         (root / "CHANGELOG.md").symlink_to("pyproject.toml")
     head = commit(root, "release proposal")
-    git(root, "switch", "--detach", base)
-
-    helper = SCRIPT.parents[1] / ".github/scripts/prepare-release-metadata.py"
-    result = subprocess.run([sys.executable, "-I", str(helper), base, head], cwd=root, capture_output=True, text=True)
+    result = prepare_metadata(root, base, head)
     assert result.returncode != 0
     assert {
         "manifest": "Invalid release version",
@@ -662,10 +665,7 @@ def test_root_only_release_preserves_preversioned_sibling(repository: Path) -> N
     write_manifest(root, "0.2.2", "0.1.1")
     write_project_versions(root, "0.2.2", "0.1.2", ">=0.1.1,<0.2.0")
     head = commit(root, "root-only release updating the sibling dependency floor")
-    git(root, "switch", "--detach", base)
-
-    helper = SCRIPT.parents[1] / ".github/scripts/prepare-release-metadata.py"
-    result = subprocess.run([sys.executable, "-I", str(helper), base, head], cwd=root, capture_output=True, text=True)
+    result = prepare_metadata(root, base, head)
     assert result.returncode == 0, result.stderr
     assert git(root, "diff", base, "--", f"{SIBLING}/Cargo.toml", f"{SIBLING}/pyproject.toml") == ""
     assert (root / "pyproject.toml").read_text().strip() == git(root, "show", f"{head}:pyproject.toml")
@@ -689,10 +689,7 @@ def test_release_metadata_sibling_floor_keeps_compatibility_bound(
     write_manifest(root, "0.2.2", "0.2.0")
     write_project_versions(root, "0.2.2", "0.2.0", proposed)
     head = commit(root, "release proposal")
-    git(root, "switch", "--detach", base)
-
-    helper = SCRIPT.parents[1] / ".github/scripts/prepare-release-metadata.py"
-    result = subprocess.run([sys.executable, "-I", str(helper), base, head], cwd=root, capture_output=True, text=True)
+    result = prepare_metadata(root, base, head)
     if error:
         assert result.returncode != 0 and error in result.stderr
     else:
@@ -714,15 +711,13 @@ def test_metadata_writer_preserves_candidate_and_compares_remote_head(
         artifact.parent.mkdir(parents=True, exist_ok=True)
         artifact.write_text(f"generated {path}")
     (scratch / "modelaudit-release-metadata/pyproject.toml").write_text("forged configuration")
-    helper = Path(".github/scripts/prepare-release-metadata.py")
-    (root / helper.parent).mkdir(parents=True)
-    shutil.copyfile(SCRIPT.parents[1] / helper, root / helper)
+    copy_metadata_tool(root)
     write_project_versions(root, "0.2.1", "0.1.1", ">=0.1.1,<0.2.0")
     base = commit(root, "release base")
     root_version = "0.2.2" if paired else "0.2.1"
     write_manifest(root, root_version, "0.1.2")
     write_project_versions(root, root_version, "0.1.2", ">=0.1.1,<0.2.0")
-    (root / helper).write_text("raise SystemExit('candidate code was executed')\n")
+    (root / METADATA_TOOL).write_text("raise SystemExit('candidate code was executed')\n")
     (root / ".npmrc").write_text("candidate configuration")
     head = commit(root, "release proposal")
     git(root, "switch", "--detach", base)
@@ -733,9 +728,8 @@ def test_metadata_writer_preserves_candidate_and_compares_remote_head(
     git(root, "push", str(remote), f"{head}:refs/heads/{branch}")
     git(root, "update-ref", f"refs/remotes/origin/{branch}", head)
     git(root, "config", f"url.{remote}.insteadOf", "https://x-access-token:fixture@github.com/test/modelaudit.git")
-    workflow = yaml.safe_load((SCRIPT.parents[1] / ".github/workflows/release-please.yml").read_text())
-    steps = workflow["jobs"]["push-release-metadata"]["steps"]
-    shell = next(step["run"] for step in steps if step.get("name") == "Push release metadata updates")
+    steps = _load_workflow("release-please.yml")["jobs"]["push-release-metadata"]["steps"]
+    shell = _step_by_name(steps, "Push release metadata updates")["run"]
     gh = scratch / "gh"
     gh.write_text('#!/bin/sh\n[ "$1 $2 $3" = "pr view 7" ] && cat "$MOCK_PR"\n')
     gh.chmod(0o755)

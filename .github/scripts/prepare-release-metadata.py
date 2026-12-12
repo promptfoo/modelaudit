@@ -104,12 +104,11 @@ def release_projects(base: str, head: str) -> dict[str, bytes]:
             after = f'version = "{target_version}"'.encode()
             contents, count = re.subn(rb"^" + re.escape(before) + rb"(?=[ \t]*(?:#|\r?$))", after, original, flags=re.M)
             proposed = release_file(head, path)
-            if path == "pyproject.toml" and proposed != contents:
-                contents = align_sibling_requirement(contents, current[SIBLING], explicit=True)
-            if count != 1 or proposed != contents:
+            explicit = proposed != contents
+            if path == "pyproject.toml" and (paired or explicit):
+                contents = align_sibling_requirement(contents, current[SIBLING], explicit=explicit)
+            if count != 1 or (explicit and proposed != contents):
                 raise ValueError(f"Unexpected release configuration change in {path}")
-            if path == "pyproject.toml" and paired:
-                contents = align_sibling_requirement(contents, current[SIBLING], explicit=False)
             files[path] = contents
     return files
 
