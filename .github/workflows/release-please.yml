@@ -390,8 +390,12 @@ jobs:
             exit 1
           fi
 
+          # Reconstruct the requirement from protected config, never from the downloaded artifact.
+          base=$(git merge-base HEAD "$EXPECTED_HEAD")
+          project=$(python3 -I .github/scripts/prepare-release-metadata.py --root-project "$base" "$EXPECTED_HEAD" | git hash-object -w --stdin)
           # Build the commit from Git objects, keeping candidate paths out of the writer's working tree.
           git read-tree "$EXPECTED_HEAD"
+          git update-index --cacheinfo "100644,$project,pyproject.toml"
           for path in uv.lock CHANGELOG.md packages/modelaudit-picklescan/{uv.lock,Cargo.lock,CHANGELOG.md}; do
             [[ "$(git ls-tree --format='%(objectmode)' "$EXPECTED_HEAD" -- "$path")" == 100644 ]]
             blob=$(git hash-object -w --stdin < "$RUNNER_TEMP/modelaudit-release-metadata/$path")
@@ -491,7 +495,7 @@ jobs:
         run: |
           # Keep the release security tests and artifact smoke tests on modern Python.
           uv python pin 3.12
-          uv sync --locked --extra all-ci
+          uv sync --locked --extra all-ci --compile-bytecode
 
       - name: Lint root package with Ruff
         run: uv run ruff check modelaudit/ tests/

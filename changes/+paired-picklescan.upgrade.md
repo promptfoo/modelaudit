@@ -1,0 +1,1 @@
+When ModelAudit and PickleScan release together, upgrading ModelAudit now requires at least the accompanying PickleScan version. If you pin `modelaudit-picklescan` separately, update that pin to include the new fixes.

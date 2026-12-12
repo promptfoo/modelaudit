@@ -20,7 +20,7 @@ The [root manifest](../../pyproject.toml) requires `modelaudit-picklescan>=0.1.1
 3. **Review and merge the Release PR** — release-please tags the release and the workflow runs the matching publish jobs:
    - **For `modelaudit`** — `build` produces sdist+wheel → `publish-pypi` uploads via OIDC → `verify-pypi` confirms the published package → `provenance` attests and uploads SBOM.
    - **For `modelaudit-picklescan`** — `build-picklescan-package` matrix builds 5 native wheels (Linux x86_64, Linux aarch64, macOS arm64, macOS x86_64, Windows x64) + sdist → `publish-picklescan-pypi` uploads → `picklescan-provenance` attests.
-   - **When both release together** — the sibling package is published and verified on PyPI before the dependent root package is uploaded.
+   - **When both release together** — each metadata refresh raises ModelAudit’s PickleScan minimum to the proposed sibling version before refreshing the locks. If that version reaches the upper bound, review compatibility and widen the range explicitly. The sibling is published and verified on PyPI before the root package is uploaded. Single-package releases leave the minimum unchanged unless the PR explicitly raises it.
 
 ## Docker images
 

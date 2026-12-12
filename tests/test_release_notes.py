@@ -515,7 +515,7 @@ def test_metadata_job_accepts_only_review_comments_from_writers(
     (root / "package-lock.json").write_text("unreviewed dependency lock")
     (root / ".npmrc").write_text("candidate-only configuration")
     write_manifest(root, "0.2.2", "0.1.2")
-    write_project_versions(root, "0.2.2", "0.1.2", ">=0.1.2,<0.2.0")
+    write_project_versions(root, "0.2.2", "0.1.2", ">=0.1.1,<0.2.0")
     raw_section(root, ".", "0.2.1", "0.2.2", "v")
     raw_section(root, SIBLING, "0.1.1", "0.1.2", "modelaudit-picklescan-v")
     head = commit(root, "release proposal")
@@ -571,17 +571,22 @@ def test_metadata_job_accepts_only_review_comments_from_writers(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Release metadata runs on Ubuntu")
-@pytest.mark.parametrize("mutation", ["manifest", "dependency", "fragment", "symlink"])
+@pytest.mark.parametrize("mutation", ["manifest", "dependency", "root", "fragment", "symlink"])
 def test_release_metadata_rejects_unexpected_candidate_inputs(repository: Path, mutation: str) -> None:
     root = repository
-    write_project_versions(root, "0.2.1", "0.1.1")
+    write_project_versions(root, "0.2.1", "0.1.1", ">=0.1.1,<0.2.0")
     base = commit(root, "release base")
     write_manifest(root, "0.2.2", "0.1.1")
-    write_project_versions(root, "0.2.2", "0.1.1")
+    write_project_versions(root, "0.2.2", "0.1.1", ">=0.1.1,<0.2.0")
     if mutation == "manifest":
         write_manifest(root, "unexpected version", "0.1.1")
     elif mutation == "dependency":
         (root / SIBLING / "Cargo.toml").write_text('[package]\nversion = "0.1.1"\n[dependencies]\n')
+    elif mutation == "root":
+        write_manifest(root, "0.2.2", "0.1.2")
+        write_project_versions(root, "0.2.2", "0.1.2", ">=0.1.2,<0.2.0")
+        with (root / "pyproject.toml").open("a") as file:
+            file.write('[build-system]\nrequires = ["unreviewed"]\n')
     elif mutation == "fragment":
         fragment(root, "changes/+extra.other.md", "Only in candidate.")
     else:
@@ -596,6 +601,7 @@ def test_release_metadata_rejects_unexpected_candidate_inputs(repository: Path, 
     assert {
         "manifest": "Invalid release version",
         "dependency": "Unexpected release configuration change",
+        "root": "Unexpected release configuration change in pyproject.toml",
         "fragment": "Release candidate fragments differ",
         "symlink": "Expected a regular release file",
     }[mutation] in result.stderr
@@ -617,29 +623,39 @@ def test_root_only_release_preserves_preversioned_sibling(repository: Path) -> N
     assert (root / "pyproject.toml").read_text().strip() == git(root, "show", f"{head}:pyproject.toml")
 
 
-@pytest.mark.parametrize(("ceiling", "valid"), [("0.3.0", True), ("9.0.0", False)])
-def test_release_metadata_sibling_floor_keeps_compatibility_bound(repository: Path, ceiling: str, valid: bool) -> None:
+@pytest.mark.parametrize(
+    ("before", "proposed", "error"),
+    [
+        (">=0.1.1,<0.2.0", ">=0.2.0,<0.3.0", ""),
+        (">=0.1.1,<0.2.0", ">=0.2.0,<9.0.0", "Unexpected release configuration change"),
+        (">=0.1.1,<0.2.0", ">=0.1.1,<0.2.0", "Review and widen"),
+        (">=0.2.1,<0.3.0", ">=0.2.1,<0.3.0", "Cannot lower"),
+    ],
+)
+def test_release_metadata_sibling_floor_keeps_compatibility_bound(
+    repository: Path, before: str, proposed: str, error: str
+) -> None:
     root = repository
-    write_project_versions(root, "0.2.1", "0.1.1", ">=0.1.1,<0.2.0")
+    write_project_versions(root, "0.2.1", "0.1.1", before)
     base = commit(root, "release base")
     write_manifest(root, "0.2.2", "0.2.0")
-    bounds = f">=0.2.0,<{ceiling}"
-    write_project_versions(root, "0.2.2", "0.2.0", bounds)
+    write_project_versions(root, "0.2.2", "0.2.0", proposed)
     head = commit(root, "release proposal")
     git(root, "switch", "--detach", base)
 
     helper = SCRIPT.parents[1] / ".github/scripts/prepare-release-metadata.py"
     result = subprocess.run([sys.executable, "-I", str(helper), base, head], cwd=root, capture_output=True, text=True)
-    if valid:
-        assert result.returncode == 0, result.stderr
-        assert bounds in (root / "pyproject.toml").read_text()
+    if error:
+        assert result.returncode != 0 and error in result.stderr
     else:
-        assert result.returncode != 0 and "Unexpected release configuration change" in result.stderr
+        assert result.returncode == 0, result.stderr
+        assert proposed in (root / "pyproject.toml").read_text()
 
 
 @pytest.mark.skipif(os.name == "nt" or shutil.which("jq") is None, reason="Metadata writer uses Bash and jq on Ubuntu")
+@pytest.mark.parametrize("paired", [True, False])
 def test_metadata_writer_preserves_candidate_and_compares_remote_head(
-    repository: Path, tmp_path_factory: pytest.TempPathFactory
+    repository: Path, tmp_path_factory: pytest.TempPathFactory, paired: bool
 ) -> None:
     root = repository
     scratch = tmp_path_factory.mktemp("writer")
@@ -649,7 +665,16 @@ def test_metadata_writer_preserves_candidate_and_compares_remote_head(
         artifact = scratch / "modelaudit-release-metadata" / path
         artifact.parent.mkdir(parents=True, exist_ok=True)
         artifact.write_text(f"generated {path}")
+    (scratch / "modelaudit-release-metadata/pyproject.toml").write_text("forged configuration")
+    helper = Path(".github/scripts/prepare-release-metadata.py")
+    (root / helper.parent).mkdir(parents=True)
+    shutil.copyfile(SCRIPT.parents[1] / helper, root / helper)
+    write_project_versions(root, "0.2.1", "0.1.1", ">=0.1.1,<0.2.0")
     base = commit(root, "release base")
+    root_version = "0.2.2" if paired else "0.2.1"
+    write_manifest(root, root_version, "0.1.2")
+    write_project_versions(root, root_version, "0.1.2", ">=0.1.1,<0.2.0")
+    (root / helper).write_text("raise SystemExit('candidate code was executed')\n")
     (root / ".npmrc").write_text("candidate configuration")
     head = commit(root, "release proposal")
     git(root, "switch", "--detach", base)
@@ -687,7 +712,13 @@ def test_metadata_writer_preserves_candidate_and_compares_remote_head(
     subprocess.run(["bash", "-c", shell], cwd=root, env=env, check=True, capture_output=True)
     updated = git(remote, "rev-parse", f"refs/heads/{branch}")
     assert git(remote, "rev-parse", f"{updated}^") == head
-    assert set(git(remote, "diff", "--name-only", head, updated).splitlines()) == set(files)
+    expected_files = set(files)
+    project = git(remote, "show", f"{head}:pyproject.toml")
+    if paired:
+        expected_files.add("pyproject.toml")
+        project = project.replace(">=0.1.1", ">=0.1.2")
+    assert git(remote, "show", f"{updated}:pyproject.toml") == project
+    assert set(git(remote, "diff", "--name-only", head, updated).splitlines()) == expected_files
     for path in files:
         assert git(remote, "show", f"{updated}:{path}") == f"generated {path}"
     assert not (root / ".npmrc").exists()
@@ -695,6 +726,12 @@ def test_metadata_writer_preserves_candidate_and_compares_remote_head(
     (scratch / "modelaudit-release-metadata/uv.lock").write_text("different generated metadata")
     stale = subprocess.run(["bash", "-c", shell], cwd=root, env=env, capture_output=True)
     assert stale.returncode != 0 and git(remote, "rev-parse", f"refs/heads/{branch}") == updated
+
+    # A retry with the same metadata and the new head must not create another commit.
+    (scratch / "modelaudit-release-metadata/uv.lock").write_text("generated uv.lock")
+    git(root, "update-ref", f"refs/remotes/origin/{branch}", updated)
+    subprocess.run(["bash", "-c", shell], cwd=root, env={**env, "EXPECTED_HEAD": updated}, check=True)
+    assert git(remote, "rev-parse", f"refs/heads/{branch}") == updated
 
 
 def test_multiline_upgrade_note_keeps_reference_outside_the_code_block(repository: Path) -> None:

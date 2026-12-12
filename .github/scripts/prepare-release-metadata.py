@@ -23,38 +23,44 @@ def release_file(head: str, path: str) -> bytes:
     return subprocess.check_output(["git", "cat-file", "blob", f"{head}:{path}"])
 
 
-def align_sibling_requirement(project: bytes, version: str) -> bytes:
-    """Permit a release PR to raise the root dependency floor to the released sibling."""
+def version_parts(version: str) -> tuple[int, ...]:
+    return tuple(map(int, version.split(".")))
+
+
+def align_sibling_requirement(project: bytes, version: str, *, explicit: bool) -> bytes:
+    """Raise the minimum within the reviewed range unless the PR explicitly changes it."""
     dependencies = tomllib.loads(project.decode())["project"].get("dependencies", [])
     for dependency in dependencies:
         bounds = re.fullmatch(r"modelaudit-picklescan>=([0-9.]+),<([0-9.]+)", dependency)
         if bounds:
             floor, ceiling = bounds.groups()
-            released = tuple(map(int, version.split(".")))
-            if released < tuple(map(int, floor.split("."))):
-                break
-            if released >= tuple(map(int, ceiling.split("."))):
+            released = version_parts(version)
+            if released < version_parts(floor):
+                raise ValueError(f"Cannot lower the modelaudit-picklescan minimum from {floor} to {version}")
+            if released >= version_parts(ceiling):
+                if not explicit:
+                    raise ValueError(f"Review and widen {dependency} before releasing modelaudit-picklescan {version}")
                 major, minor, _ = released
                 ceiling = f"{major + 1}.0.0" if major else f"0.{minor + 1}.0"
             new = f"modelaudit-picklescan>={version},<{ceiling}"
-            return project.replace(f'"{dependency}"'.encode(), f'"{new}"'.encode(), 1)
-    return project
+            updated = project.replace(f'"{dependency}"'.encode(), f'"{new}"'.encode(), 1)
+            if new in tomllib.loads(updated.decode())["project"]["dependencies"]:
+                return updated
+    raise ValueError("Expected a bounded modelaudit-picklescan requirement in pyproject.toml")
 
 
-def prepare(base: str, head: str) -> None:
-    # Only the merge base with protected main supplies tools, config, fragments and dependency locks.
-    subprocess.run(["git", "switch", "--detach", base], check=True)
-    if subprocess.run(["git", "diff", "--quiet", base, head, "--", "changes", f"{SIBLING}/changes"]).returncode:
-        raise ValueError("Release candidate fragments differ from main; merge fragment edits on main first")
-
+def release_projects(base: str, head: str) -> dict[str, bytes]:
+    """Reconstruct release configuration from Git objects without checking out the candidate."""
     candidate = release_file(head, MANIFEST)
     current = json.loads(candidate)
-    previous = json.loads(Path(MANIFEST).read_bytes())
+    previous = json.loads(release_file(base, MANIFEST))
     projects = {".": ["pyproject.toml"], SIBLING: [f"{SIBLING}/pyproject.toml", f"{SIBLING}/Cargo.toml"]}
     if not isinstance(current, dict) or current.keys() != projects.keys():
         raise ValueError("Unexpected packages in the release manifest")
     if not all(isinstance(version, str) and VERSION.fullmatch(version) for version in current.values()):
         raise ValueError("Invalid release version")
+    paired = all(version_parts(current[package]) > version_parts(previous[package]) for package in projects)
+    files = {MANIFEST: candidate}
     for package, paths in projects.items():
         version = current[package]
         for path in paths:
@@ -68,14 +74,29 @@ def prepare(base: str, head: str) -> None:
             contents, count = re.subn(rb"^" + re.escape(before) + rb"(?=[ \t]*(?:#|\r?$))", after, original, flags=re.M)
             proposed = release_file(head, path)
             if path == "pyproject.toml" and proposed != contents:
-                contents = align_sibling_requirement(contents, current[SIBLING])
+                contents = align_sibling_requirement(contents, current[SIBLING], explicit=True)
             if count != 1 or proposed != contents:
                 raise ValueError(f"Unexpected release configuration change in {path}")
-            Path(path).write_bytes(contents)
-        changelog = (Path(package) / "CHANGELOG.md").as_posix()
+            if path == "pyproject.toml" and paired:
+                contents = align_sibling_requirement(contents, current[SIBLING], explicit=False)
+            files[path] = contents
+    return files
+
+
+def prepare(base: str, head: str) -> None:
+    # Only the merge base with protected main supplies tools, config, fragments and dependency locks.
+    subprocess.run(["git", "switch", "--detach", base], check=True)
+    if subprocess.run(["git", "diff", "--quiet", base, head, "--", "changes", f"{SIBLING}/changes"]).returncode:
+        raise ValueError("Release candidate fragments differ from main; merge fragment edits on main first")
+
+    for path, contents in release_projects(base, head).items():
+        Path(path).write_bytes(contents)
+    for changelog in ("CHANGELOG.md", f"{SIBLING}/CHANGELOG.md"):
         Path(changelog).write_bytes(release_file(head, changelog))
-    Path(MANIFEST).write_bytes(candidate)
 
 
 if __name__ == "__main__":
-    prepare(*sys.argv[1:])
+    if sys.argv[1] == "--root-project":
+        sys.stdout.buffer.write(release_projects(*sys.argv[2:])["pyproject.toml"])
+    else:
+        prepare(*sys.argv[1:])
