@@ -10337,25 +10337,31 @@ def _getattr_default_callable_names(
     return callable_names
 
 
+@_register_source_sensitive_cache
+@lru_cache(maxsize=4096)
+def _function_assignments(
+    function_node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> tuple[ast.Assign | ast.AnnAssign | ast.For | ast.AsyncFor, ...]:
+    """Share the full walk across alias resolution and parameter propagation, including nested scopes."""
+    return tuple(
+        node for node in ast.walk(function_node) if isinstance(node, (ast.Assign, ast.AnnAssign, ast.For, ast.AsyncFor))
+    )
+
+
+def _assigned_names(node: ast.Assign | ast.AnnAssign | ast.For | ast.AsyncFor) -> set[str]:
+    if isinstance(node, ast.Assign):
+        return {name for target in node.targets for name in _assignment_target_names(target)}
+    return _assignment_target_names(node.target)
+
+
 def _function_assignment_call_candidates(
     function_node: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> tuple[tuple[set[str], ast.Call], ...]:
-    candidates: list[tuple[set[str], ast.Call]] = []
-    for node in ast.walk(function_node):
-        value: ast.AST | None
-        if isinstance(node, ast.Assign):
-            value = node.value
-            targets = set()
-            for target in node.targets:
-                targets.update(_assignment_target_names(target))
-        elif isinstance(node, ast.AnnAssign):
-            value = node.value
-            targets = _assignment_target_names(node.target)
-        else:
-            continue
-        if isinstance(value, ast.Call):
-            candidates.append((targets, value))
-    return tuple(candidates)
+    return tuple(
+        (_assigned_names(node), node.value)
+        for node in _function_assignments(function_node)
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call)
+    )
 
 
 def _getattr_default_callable_target(
@@ -10388,7 +10394,7 @@ def _collect_function_instance_aliases(
 
     assignment_candidates = tuple(
         (node, target_names)
-        for node in ast.walk(function_node)
+        for node in _function_assignments(function_node)
         if isinstance(node, ast.Assign | ast.AnnAssign)
         and (target_names := _assignment_alias_target_names(node) & receiver_names)
     )
@@ -10428,16 +10434,12 @@ def _method_call_receiver_names(call_nodes: tuple[ast.Call, ...]) -> set[str]:
 
 
 def _function_instance_alias_is_parameter_controlled(
-    node: ast.AST,
+    node: ast.Assign | ast.AnnAssign,
     target_names: set[str],
     call_nodes: tuple[ast.Call, ...],
     controlled_names: set[str],
 ) -> bool:
-    value: ast.AST | None
-    if isinstance(node, ast.Assign | ast.AnnAssign):
-        value = node.value
-    else:
-        return False
+    value = node.value
     if isinstance(value, ast.Call) and _call_uses_parameter_controlled_argument(value, controlled_names):
         return True
 
@@ -10451,7 +10453,7 @@ def _function_instance_alias_is_parameter_controlled(
 
 
 def _function_instance_alias_value(
-    node: ast.AST,
+    node: ast.Assign | ast.AnnAssign,
     module_name: str,
     aliases: dict[str, str],
     local_defs: set[str],
@@ -10459,11 +10461,7 @@ def _function_instance_alias_value(
     *,
     class_name: str | None,
 ) -> str | None:
-    value: ast.AST | None
-    if isinstance(node, ast.Assign | ast.AnnAssign):
-        value = node.value
-    else:
-        return None
+    value = node.value
     if not isinstance(value, ast.Call):
         return None
 
@@ -10516,32 +10514,16 @@ def _propagate_parameter_controlled_names(
 ) -> set[str]:
     uses_names = _tcl_call_command_uses_names if tcl_command else _expr_uses_names
     controlled = _initial_parameter_controlled_names(function_node)
+    assignments = _function_assignments(function_node)
 
-    changed = True
-    while changed:
-        changed = False
-        for node in ast.walk(function_node):
-            target_names: set[str]
-            if isinstance(node, ast.Assign):
-                if not uses_names(node.value, controlled):
-                    continue
-                target_names = set()
-                for target in node.targets:
-                    target_names.update(_assignment_target_names(target))
-            elif isinstance(node, ast.AnnAssign):
-                if node.value is None or not uses_names(node.value, controlled):
-                    continue
-                target_names = _assignment_target_names(node.target)
-            elif isinstance(node, ast.For | ast.AsyncFor):
-                if not uses_names(node.iter, controlled):
-                    continue
-                target_names = _assignment_target_names(node.target)
-            else:
-                continue
-            before = len(controlled)
-            controlled.update(target_names)
-            changed = changed or len(controlled) != before
-    return controlled
+    while True:
+        before = len(controlled)
+        for node in assignments:
+            value = node.iter if isinstance(node, (ast.For, ast.AsyncFor)) else node.value
+            if value is not None and uses_names(value, controlled):
+                controlled.update(_assigned_names(node))
+        if len(controlled) == before:
+            return controlled
 
 
 _parameter_controlled_names = _register_source_sensitive_cache(
