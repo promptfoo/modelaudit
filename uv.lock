@@ -2395,7 +2395,7 @@ wheels = [
 
 [[package]]
 name = "modelaudit"
-version = "0.2.61"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
@@ -2595,7 +2595,7 @@ requires-dist = [
     { name = "sqlalchemy", marker = "extra == 'mlflow'", specifier = ">=2.0.49" },
     { name = "sqlparse", marker = "extra == 'mlflow'", specifier = ">=0.6.0" },
     { name = "tensorflow", marker = "python_full_version >= '3.11' and python_full_version < '3.13' and extra == 'tensorflow'", specifier = ">=2.21,<2.23" },
-    { name = "tensorrt", marker = "(sys_platform == 'linux' and extra == 'tensorrt') or (sys_platform == 'win32' and extra == 'tensorrt')", specifier = ">=8.6.0" },
+    { name = "tensorrt", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'tensorrt'", specifier = ">=8.6.0" },
     { name = "tflite", marker = "extra == 'tflite'", specifier = ">=2.18.0" },
     { name = "torch", marker = "extra == 'pytorch'", specifier = ">=2.13.0,<3.0" },
     { name = "xgboost", marker = "python_full_version >= '3.12' and extra == 'xgboost'", specifier = ">=3.4,<3.5" },
@@ -2625,7 +2625,7 @@ lint = [{ name = "ruff", specifier = ">=0.17.0,<0.18.0" }]
 
 [[package]]
 name = "modelaudit-picklescan"
-version = "0.1.17"
+version = "0.2.0"
 source = { editable = "packages/modelaudit-picklescan" }
 
 [[package]]

@@ -4,31 +4,48 @@ All notable changes to `modelaudit-picklescan` will be documented in this file.
 
 Features and fixes increment the patch version. Breaking changes increment the minor version during 0.x. See the [version policy](../../docs/agents/release-process.md#version-scheme-0ver).
 
+## [Unreleased]
+
+[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.2.0...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit-picklescan` from the repository root.
+
 ## [0.2.0](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.1.17...modelaudit-picklescan-v0.2.0) (2026-12-12)
 
+<!-- release-note-source: 318123ac6661a80390905339a635b4c67388eb05 -->
+
+<!-- release-note-entries: 3 -->
+
+### Upgrade notes
+
+- PickleScan now requires Python 3.11 or newer. Upgrade from Python 3.10 before installing this release. The native wheels keep the `cp310-abi3` tag.
+
+### Other changes
+
+- Avoid deep recursion when expanding a PyTorch ZIP storage probe filled with repeated NONE values.
+- Speed up pickle scans that repeatedly analyze the same Python function by reusing its assignment and loop nodes.
+
+<details>
+<summary>All changes</summary>
 
 ### ⚠ BREAKING CHANGES
 
-* ModelAudit and PickleScan require Python 3.11 or newer.
+- ModelAudit and PickleScan require Python 3.11 or newer.
 
 ### Features
 
-* require Python 3.11 or newer ([#2179](https://github.com/promptfoo/modelaudit/issues/2179)) ([318123a](https://github.com/promptfoo/modelaudit/commit/318123ac6661a80390905339a635b4c67388eb05))
-
+- require Python 3.11 or newer ([#2179](https://github.com/promptfoo/modelaudit/issues/2179)) ([318123a](https://github.com/promptfoo/modelaudit/commit/318123ac6661a80390905339a635b4c67388eb05))
 
 ### Bug Fixes
 
-* bound trusted pickle probe work and isolate scanner tests ([#2177](https://github.com/promptfoo/modelaudit/issues/2177)) ([a668b18](https://github.com/promptfoo/modelaudit/commit/a668b185b39b525ab04394e726c271a009179261))
-
+- bound trusted pickle probe work and isolate scanner tests ([#2177](https://github.com/promptfoo/modelaudit/issues/2177)) ([a668b18](https://github.com/promptfoo/modelaudit/commit/a668b185b39b525ab04394e726c271a009179261))
 
 ### Performance Improvements
 
-* reuse assignment walks during call graph analysis ([#2182](https://github.com/promptfoo/modelaudit/issues/2182)) ([c34a48b](https://github.com/promptfoo/modelaudit/commit/c34a48bdfac8448d1c276ca5d09ee5f74e540bd8))
-* reuse instruction paths for the original ZIP reader ([#2150](https://github.com/promptfoo/modelaudit/issues/2150)) ([f886a92](https://github.com/promptfoo/modelaudit/commit/f886a929a971570c1fa8c8fe9e14fdba34495b27))
+- reuse assignment walks during call graph analysis ([#2182](https://github.com/promptfoo/modelaudit/issues/2182)) ([c34a48b](https://github.com/promptfoo/modelaudit/commit/c34a48bdfac8448d1c276ca5d09ee5f74e540bd8))
+- reuse instruction paths for the original ZIP reader ([#2150](https://github.com/promptfoo/modelaudit/issues/2150)) ([f886a92](https://github.com/promptfoo/modelaudit/commit/f886a929a971570c1fa8c8fe9e14fdba34495b27))
 
-## [Unreleased]
+[Full comparison](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.1.17...modelaudit-picklescan-v0.2.0)
 
-[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.1.17...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit-picklescan` from the repository root.
+</details>
 
 ## [0.1.17](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.1.16...modelaudit-picklescan-v0.1.17) (2026-11-30)
 
