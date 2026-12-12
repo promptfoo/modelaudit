@@ -2781,11 +2781,7 @@ def test_detect_renamed_tf_nested_probe_budget_exhaustion_reports_inconclusive_r
         b"{" + b"".join(_proto_varint_field(3, index) for index in range(33000)) + b"|" + _build_tf_metagraph_bytes()
     )
 
-    assert detect_file_format_from_magic(str(nested_group_payload)) == TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
-    assert (
-        detect_file_format_for_skip_filter(str(nested_group_payload)) == TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
-    )
-    assert detect_file_format(str(nested_group_payload)) == TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
+    _assert_magic_skip_and_full_format(nested_group_payload, TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT)
 
 
 def test_detect_renamed_tf_nested_depth_exhaustion_reports_inconclusive_route(
@@ -2879,11 +2875,7 @@ def test_detect_versioned_protobuf_with_oversized_field_two_stays_inconclusive(t
         + (b"x" * oversized_metagraph_size)
     )
 
-    assert detect_file_format_from_magic(str(oversized_savedmodel)) == TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
-    assert (
-        detect_file_format_for_skip_filter(str(oversized_savedmodel)) == TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
-    )
-    assert detect_file_format(str(oversized_savedmodel)) == TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
+    _assert_magic_skip_and_full_format(oversized_savedmodel, TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT)
 
 
 def test_detect_oversized_renamed_tf_savedmodel_continues_past_empty_metagraph(tmp_path: Path) -> None:
@@ -2928,11 +2920,7 @@ def test_detect_oversized_graph_only_tf_metagraph_reports_inconclusive_route(tmp
     oversized_graph = _build_tf_function_graph_bytes() + _proto_length_field(99, b"x" * (20 * 1024 * 1024 + 1))
     oversized_metagraph.write_bytes(_proto_length_field(2, oversized_graph))
 
-    assert detect_file_format_from_magic(str(oversized_metagraph)) == TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
-    assert (
-        detect_file_format_for_skip_filter(str(oversized_metagraph)) == TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
-    )
-    assert detect_file_format(str(oversized_metagraph)) == TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
+    _assert_magic_skip_and_full_format(oversized_metagraph, TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT)
 
 
 def test_detect_renamed_tf_metagraph_after_unknown_group_prefix(tmp_path: Path) -> None:

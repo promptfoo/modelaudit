@@ -243,7 +243,8 @@ _ZIP_MAGIC_SIGNATURES = (
 _TAR_BLOCK_SIZE = 512
 _TAR_EMPTY_ARCHIVE_PROBE_BYTES = 2 * _TAR_BLOCK_SIZE
 _TAR_EMPTY_ARCHIVE_MAX_VERIFY_BYTES = 10 * 1024 * 1024
-_TAR_FORMAT_SUFFIXES = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
+_COMPRESSED_TAR_SUFFIXES = (".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
+_TAR_FORMAT_SUFFIXES = (".tar", *_COMPRESSED_TAR_SUFFIXES)
 _TAR_USTAR_OFFSET = 257
 _TAR_USTAR_MAGIC_SIZE = 5
 _TAR_USTAR_MIN_BYTES = _TAR_USTAR_OFFSET + _TAR_USTAR_MAGIC_SIZE
@@ -9724,6 +9725,29 @@ def _detect_serialized_file_route(
     return None if could_be_flax else "pickle"
 
 
+def _detect_renamed_model_format(file_path: Path, file_size: int) -> str:
+    """Probe XGBoost and protobuf models. Only TensorFlow can defer a decision as 'inconclusive'."""
+    if not file_path.suffix:
+        xgboost_route = _detect_extensionless_xgboost_ubjson_route(
+            read_magic_bytes(str(file_path), min(file_size, _XGBOOST_UBJSON_ROUTE_READ_BYTES))
+        )
+        if xgboost_route is not None:
+            return xgboost_route
+
+    if _should_fail_closed_malformed_sentencepiece_model_proto_file(file_path):
+        return SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT
+
+    if _has_declared_sentencepiece_model_proto_route(file_path):
+        return "sentencepiece"
+
+    route = _detect_renamed_tensorflow_protobuf(file_path, file_size, fail_closed_on_inconclusive=False)
+    if route == "oversized":
+        return "tf_metagraph"
+    if route == "oversized_candidate":
+        return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
+    return route
+
+
 def detect_format_from_magic_bytes(
     magic4: MagicBytes,
     magic8: MagicBytes,
@@ -9820,40 +9844,17 @@ def detect_format_from_magic_bytes(
     if _is_confirmed_content_routed_jax_json_checkpoint(file_path):
         return "jax_checkpoint"
 
-    if not file_path.suffix:
-        xgboost_route = _detect_extensionless_xgboost_ubjson_route(
-            read_magic_bytes(str(file_path), min(file_size, _XGBOOST_UBJSON_ROUTE_READ_BYTES))
-        )
-        if xgboost_route is not None:
-            return xgboost_route
-
-    if _should_fail_closed_malformed_sentencepiece_model_proto_file(file_path):
-        return SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT
-
-    if _has_declared_sentencepiece_model_proto_route(file_path):
-        return "sentencepiece"
-
-    renamed_tensorflow_format = _detect_renamed_tensorflow_protobuf(
-        file_path,
-        file_size,
-        fail_closed_on_inconclusive=False,
-    )
-    if renamed_tensorflow_format == "oversized":
-        return "tf_metagraph"
-    if renamed_tensorflow_format == "oversized_candidate":
-        return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
-    if renamed_tensorflow_format not in {"unknown", "inconclusive"}:
-        return renamed_tensorflow_format
+    renamed_format = _detect_renamed_model_format(file_path, file_size)
+    if renamed_format not in {"unknown", "inconclusive"}:
+        return renamed_format
 
     if not _could_be_xml_prefix(magic16) and _could_be_content_routed_flax_msgpack(file_path):
-        return _resolve_flax_content_route(
-            file_path, file_size, magic16, renamed_tensorflow_format, coreml_route_status
-        )
+        return _resolve_flax_content_route(file_path, file_size, magic16, renamed_format, coreml_route_status)
 
     if _could_be_content_routed_jax_json_checkpoint(file_path):
         return "jax_checkpoint"
 
-    if renamed_tensorflow_format == "inconclusive":
+    if renamed_format == "inconclusive":
         if _has_extensionless_sentencepiece_model_proto_route(file_path):
             return "sentencepiece"
         return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
@@ -9976,10 +9977,7 @@ def _detect_stream_format(
     if (
         not skip_filter
         and _EXTENSION_FORMAT_MAP.get(ext) == "r_serialized"
-        and (
-            any(magic16.startswith(marker) for marker in R_SERIALIZATION_MARKERS)
-            or any(magic16.startswith(marker) for marker in R_WORKSPACE_HEADERS)
-        )
+        and magic16.startswith((*R_SERIALIZATION_MARKERS, *R_WORKSPACE_HEADERS))
     ):
         return "r_serialized"
 
@@ -10169,34 +10167,21 @@ def detect_file_format(path: str) -> str:
         if route is not None:
             return route
 
-    # Compound tar wrappers should route to TAR scanner semantics.
-    if _path_claims_tar_container(file_path) and filename_lower.endswith(
-        (".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
-    ):
-        tar_route = _detect_tar_route(path, allow_incomplete_generic_tar_route=True)
+    compound_tar = filename_lower.endswith(_COMPRESSED_TAR_SUFFIXES)
+    if compound_tar or ext in _COMPRESSED_EXTENSION_CODECS:
+        tar_route = _probe_tar_container(file_path)
         if tar_route is not None:
             return tar_route
-        if compression_format is not None:
-            return "compressed"
-        torch7_prefix = read_magic_bytes(path, _TORCH7_SIGNATURE_READ_BYTES)
-        if _is_torch7_signature(torch7_prefix):
-            return "torch7"
-        return "unknown"
-
-    if ext in _COMPRESSED_EXTENSION_CODECS:
-        tar_route = _detect_tar_route(path)
-        if tar_route is not None:
-            return tar_route
-        expected_codec = _COMPRESSED_EXTENSION_CODECS[ext]
-        if compression_format == expected_codec and _has_structurally_valid_compression_header(
-            header,
-            expected_codec,
+        # Compound TAR names accept any wrapper. Standalone suffixes require a matching valid codec.
+        if compression_format is not None and (
+            compound_tar
+            or (
+                compression_format == _COMPRESSED_EXTENSION_CODECS[ext]
+                and _has_structurally_valid_compression_header(header, compression_format)
+            )
         ):
             return "compressed"
-        torch7_prefix = read_magic_bytes(path, _TORCH7_SIGNATURE_READ_BYTES)
-        if _is_torch7_signature(torch7_prefix):
-            return "torch7"
-        return "unknown"
+        return "torch7" if _is_torch7_signature(read_magic_bytes(path, _TORCH7_SIGNATURE_READ_BYTES)) else "unknown"
     if magic8.startswith(_SEVENZIP_MAGIC):
         return "sevenzip"
     if _has_rar_magic(magic8):
@@ -10224,36 +10209,15 @@ def detect_file_format(path: str) -> str:
         if xml_format != "unknown":
             return xml_format
 
-    if ext == "":
-        xgboost_route = _detect_extensionless_xgboost_ubjson_route(
-            read_magic_bytes(path, min(size, _XGBOOST_UBJSON_ROUTE_READ_BYTES))
-        )
-        if xgboost_route is not None:
-            return xgboost_route
-
-    if _should_fail_closed_malformed_sentencepiece_model_proto_file(file_path):
-        return SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT
-
-    if _has_declared_sentencepiece_model_proto_route(file_path):
-        return "sentencepiece"
-
-    renamed_tensorflow_format = _detect_renamed_tensorflow_protobuf(
-        file_path,
-        size,
-        fail_closed_on_inconclusive=False,
-    )
-    if renamed_tensorflow_format == "oversized":
-        return "tf_metagraph"
-    if renamed_tensorflow_format == "oversized_candidate":
-        return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
-    if renamed_tensorflow_format not in {"unknown", "inconclusive"}:
-        return renamed_tensorflow_format
+    renamed_format = _detect_renamed_model_format(file_path, size)
+    if renamed_format not in {"unknown", "inconclusive"}:
+        return renamed_format
 
     if _is_safetensors_routing_candidate(file_path, magic8, size):
         flax_overlap_route = _resolve_safetensors_flax_overlap(file_path)
         if flax_overlap_route is not None:
             return flax_overlap_route
-        if renamed_tensorflow_format == "inconclusive":
+        if renamed_format == "inconclusive":
             return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
         return "safetensors"
 
@@ -10261,7 +10225,7 @@ def detect_file_format(path: str) -> str:
         return "jax_checkpoint"
 
     if ext in _FLAX_MSGPACK_SCANNER_SUFFIXES or _could_be_content_routed_flax_msgpack(file_path):
-        return _resolve_flax_content_route(file_path, size, magic16, renamed_tensorflow_format, coreml_route_status)
+        return _resolve_flax_content_route(file_path, size, magic16, renamed_format, coreml_route_status)
 
     if _could_be_content_routed_jax_json_checkpoint(file_path):
         return "jax_checkpoint"
@@ -10296,7 +10260,7 @@ def detect_file_format(path: str) -> str:
         if _is_safetensors_routing_candidate(file_path, magic8, size):
             return "safetensors"
 
-        if renamed_tensorflow_format == "inconclusive":
+        if renamed_format == "inconclusive":
             return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
         if onnx_route_status is None and _preserve_inconclusive_protobuf_model_routing(file_path, size):
             return PROTOBUF_MODEL_CANDIDATE_FORMAT
@@ -10317,7 +10281,7 @@ def detect_file_format(path: str) -> str:
     if _has_extensionless_sentencepiece_model_proto_route(file_path):
         return "sentencepiece"
 
-    if renamed_tensorflow_format == "inconclusive":
+    if renamed_format == "inconclusive":
         return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
     if ext == ".mlmodel":
         return "coreml"
@@ -10335,25 +10299,14 @@ def detect_file_format(path: str) -> str:
         return "tf_metagraph"
     if ext in (".ptl", ".pte"):
         return "executorch"
-    if ext in (".dnn", ".cmf"):
-        prefix = read_magic_bytes(path, _CNTK_SIGNATURE_READ_BYTES)
-        if _is_cntk_signature(prefix):
-            return "cntk"
+    # The CNTK and Torch7 signature probes above already covered these suffixes.
+    if ext in (".dnn", ".cmf", ".t7", ".th", ".net"):
         return "unknown"
-    if ext in (".t7", ".th", ".net"):
-        prefix = read_magic_bytes(path, _TORCH7_SIGNATURE_READ_BYTES)
-        if _is_torch7_signature(prefix):
-            return "torch7"
-        return "unknown"
-    if ext in (".lgb", ".lightgbm"):
-        prefix = read_magic_bytes(path, _LIGHTGBM_SIGNATURE_READ_BYTES)
-        if _is_lightgbm_signature(prefix):
+    if ext in (".lgb", ".lightgbm", ".model"):
+        if _is_lightgbm_signature(signature_prefix[:_LIGHTGBM_SIGNATURE_READ_BYTES]):
             return "lightgbm"
-        return "unknown"
-    if ext == ".model":
-        prefix = read_magic_bytes(path, _LIGHTGBM_SIGNATURE_READ_BYTES)
-        if _is_lightgbm_signature(prefix):
-            return "lightgbm"
+        if ext != ".model":
+            return "unknown"
     if ext == ".rknn":
         return "rknn"
     if ext == ".json" and file_path.name.lower().endswith("-symbol.json"):
