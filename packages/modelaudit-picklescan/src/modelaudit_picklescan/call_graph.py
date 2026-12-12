@@ -10348,25 +10348,20 @@ def _function_assignments(
     )
 
 
+def _assigned_names(node: ast.Assign | ast.AnnAssign | ast.For | ast.AsyncFor) -> set[str]:
+    if isinstance(node, ast.Assign):
+        return {name for target in node.targets for name in _assignment_target_names(target)}
+    return _assignment_target_names(node.target)
+
+
 def _function_assignment_call_candidates(
     function_node: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> tuple[tuple[set[str], ast.Call], ...]:
-    candidates: list[tuple[set[str], ast.Call]] = []
-    for node in _function_assignments(function_node):
-        value: ast.AST | None
-        if isinstance(node, ast.Assign):
-            value = node.value
-            targets = set()
-            for target in node.targets:
-                targets.update(_assignment_target_names(target))
-        elif isinstance(node, ast.AnnAssign):
-            value = node.value
-            targets = _assignment_target_names(node.target)
-        else:
-            continue
-        if isinstance(value, ast.Call):
-            candidates.append((targets, value))
-    return tuple(candidates)
+    return tuple(
+        (_assigned_names(node), node.value)
+        for node in _function_assignments(function_node)
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call)
+    )
 
 
 def _getattr_default_callable_target(
@@ -10439,16 +10434,12 @@ def _method_call_receiver_names(call_nodes: tuple[ast.Call, ...]) -> set[str]:
 
 
 def _function_instance_alias_is_parameter_controlled(
-    node: ast.AST,
+    node: ast.Assign | ast.AnnAssign,
     target_names: set[str],
     call_nodes: tuple[ast.Call, ...],
     controlled_names: set[str],
 ) -> bool:
-    value: ast.AST | None
-    if isinstance(node, ast.Assign | ast.AnnAssign):
-        value = node.value
-    else:
-        return False
+    value = node.value
     if isinstance(value, ast.Call) and _call_uses_parameter_controlled_argument(value, controlled_names):
         return True
 
@@ -10462,7 +10453,7 @@ def _function_instance_alias_is_parameter_controlled(
 
 
 def _function_instance_alias_value(
-    node: ast.AST,
+    node: ast.Assign | ast.AnnAssign,
     module_name: str,
     aliases: dict[str, str],
     local_defs: set[str],
@@ -10470,11 +10461,7 @@ def _function_instance_alias_value(
     *,
     class_name: str | None,
 ) -> str | None:
-    value: ast.AST | None
-    if isinstance(node, ast.Assign | ast.AnnAssign):
-        value = node.value
-    else:
-        return None
+    value = node.value
     if not isinstance(value, ast.Call):
         return None
 
@@ -10529,29 +10516,14 @@ def _propagate_parameter_controlled_names(
     controlled = _initial_parameter_controlled_names(function_node)
     assignments = _function_assignments(function_node)
 
-    changed = True
-    while changed:
-        changed = False
+    while True:
+        before = len(controlled)
         for node in assignments:
-            target_names: set[str]
-            if isinstance(node, ast.Assign):
-                if not uses_names(node.value, controlled):
-                    continue
-                target_names = set()
-                for target in node.targets:
-                    target_names.update(_assignment_target_names(target))
-            elif isinstance(node, ast.AnnAssign):
-                if node.value is None or not uses_names(node.value, controlled):
-                    continue
-                target_names = _assignment_target_names(node.target)
-            else:
-                if not uses_names(node.iter, controlled):
-                    continue
-                target_names = _assignment_target_names(node.target)
-            before = len(controlled)
-            controlled.update(target_names)
-            changed = changed or len(controlled) != before
-    return controlled
+            value = node.iter if isinstance(node, (ast.For, ast.AsyncFor)) else node.value
+            if value is not None and uses_names(value, controlled):
+                controlled.update(_assigned_names(node))
+        if len(controlled) == before:
+            return controlled
 
 
 _parameter_controlled_names = _register_source_sensitive_cache(
