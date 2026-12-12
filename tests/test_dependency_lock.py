@@ -3,7 +3,9 @@
 import json
 import re
 import tomllib
+from functools import cache
 from pathlib import Path
+from typing import Any
 
 import pytest
 from packaging.requirements import Requirement
@@ -34,44 +36,28 @@ XGBOOST_REQUIREMENTS = {
 }
 
 
-def _lock_package_block(name: str) -> str:
-    for block in LOCKFILE.read_text().split("\n[[package]]\n"):
-        if re.search(rf'(?m)^name = "{re.escape(name)}"$', block):
-            return block
-
-    raise AssertionError(f"Package {name!r} is not present in uv.lock")
+@cache
+def _toml(path: Path) -> dict[str, Any]:
+    with path.open("rb") as file:
+        return tomllib.load(file)
 
 
-def _locked_version(block: str) -> tuple[int, ...]:
-    match = re.search(r'(?m)^version = "([0-9]+(?:\.[0-9]+)*)"$', block)
-    if match is None:
-        raise AssertionError("Package block is missing a numeric version field")
-
-    return tuple(int(part) for part in match.group(1).split("."))
+def _locked(name: str) -> list[dict[str, Any]]:
+    packages = [p for p in _toml(LOCKFILE)["package"] if p["name"] == name]
+    assert packages, f"Package {name!r} is not present in uv.lock"
+    return packages
 
 
-def _dependency_names(block: str) -> set[str]:
-    dependencies: set[str] = set()
-    in_dependencies = False
-    for line in block.splitlines():
-        if line == "dependencies = [":
-            in_dependencies = True
-            continue
-        if in_dependencies and line == "]":
-            break
-        if in_dependencies:
-            match = re.search(r'\{ name = "([^"]+)"', line)
-            if match:
-                dependencies.add(match.group(1))
-
-    return dependencies
+def _locked_version(package: dict[str, Any]) -> tuple[int, ...]:
+    version = package["version"]
+    assert re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version)
+    return tuple(map(int, version.split(".")))
 
 
 def test_gitpython_lock_stays_on_patched_release_floor() -> None:
-    gitpython_block = _lock_package_block("gitpython")
-
-    assert _locked_version(gitpython_block) >= PATCHED_GITPYTHON_FLOOR
-    assert "gitpython-3.1.49" not in gitpython_block
+    for package in _locked("gitpython"):
+        assert _locked_version(package) >= PATCHED_GITPYTHON_FLOOR
+        assert "gitpython-3.1.49" not in str(package)
 
 
 @pytest.mark.parametrize(
@@ -91,61 +77,57 @@ def test_security_sensitive_dependencies_stay_on_patched_release_floors(
     package_name: str,
     patched_floor: tuple[int, ...],
 ) -> None:
-    assert _locked_version(_lock_package_block(package_name)) >= patched_floor
+    for package in _locked(package_name):
+        assert _locked_version(package) >= patched_floor
 
 
 def test_mlflow_skinny_transitive_gitpython_dependency_is_guarded() -> None:
-    mlflow_skinny_block = _lock_package_block("mlflow-skinny")
-
-    assert _locked_version(mlflow_skinny_block) >= (3, 13, 0)
-    assert "gitpython" in _dependency_names(mlflow_skinny_block)
+    for package in _locked("mlflow-skinny"):
+        assert _locked_version(package) >= (3, 13, 0)
+        assert any(dep["name"] == "gitpython" for dep in package["dependencies"])
 
 
 def test_mlflow_extras_use_the_hardened_tracking_client() -> None:
-    root_config = tomllib.loads(ROOT_PYPROJECT.read_text(encoding="utf-8"))
-    optional_dependencies = root_config["project"]["optional-dependencies"]
+    optional_dependencies = _toml(ROOT_PYPROJECT)["project"]["optional-dependencies"]
 
     assert PATCHED_MLFLOW_CLIENT_REQUIREMENT in optional_dependencies["mlflow"]
     assert PATCHED_GITPYTHON_REQUIREMENT in optional_dependencies["mlflow"]
 
 
 def test_base_install_requires_patched_anyio() -> None:
-    root_config = tomllib.loads(ROOT_PYPROJECT.read_text(encoding="utf-8"))
 
-    assert PATCHED_ANYIO_REQUIREMENT in root_config["project"]["dependencies"]
+    assert PATCHED_ANYIO_REQUIREMENT in _toml(ROOT_PYPROJECT)["project"]["dependencies"]
 
 
 def test_filelock_requirement_avoids_affected_releases() -> None:
-    project = tomllib.loads(ROOT_PYPROJECT.read_text(encoding="utf-8"))["project"]
+    project = _toml(ROOT_PYPROJECT)["project"]
     (requirement,) = [req for req in map(Requirement, project["dependencies"]) if req.name == "filelock"]
 
     assert requirement.marker is None
     (floor,) = requirement.specifier
     assert floor.operator == ">="
     assert Version(floor.version) >= Version("4.3.3")
-    locked = tomllib.loads(LOCKFILE.read_text(encoding="utf-8"))["package"]
-    (version,) = [package["version"] for package in locked if package["name"] == "filelock"]
-    assert version in requirement.specifier
+    (package,) = _locked("filelock")
+    assert package["version"] in requirement.specifier
 
 
 def test_mlflow_extras_preserve_sql_backed_model_registries() -> None:
-    root_config = tomllib.loads(ROOT_PYPROJECT.read_text(encoding="utf-8"))
-    optional_dependencies = root_config["project"]["optional-dependencies"]["mlflow"]
+    optional_dependencies = _toml(ROOT_PYPROJECT)["project"]["optional-dependencies"]["mlflow"]
 
     for requirement in MLFLOW_SQL_STORAGE_REQUIREMENTS:
         assert requirement in optional_dependencies
-        assert _lock_package_block(requirement.split(">=", maxsplit=1)[0])
+        req = Requirement(requirement)
+        assert all(p["version"] in req.specifier for p in _locked(req.name))
 
 
 def test_mlflow_extras_require_patched_sqlparse() -> None:
-    root_config = tomllib.loads(ROOT_PYPROJECT.read_text(encoding="utf-8"))
-    optional_dependencies = root_config["project"]["optional-dependencies"]["mlflow"]
+    optional_dependencies = _toml(ROOT_PYPROJECT)["project"]["optional-dependencies"]["mlflow"]
 
     assert PATCHED_SQLPARSE_REQUIREMENT in optional_dependencies
 
 
 def test_picklescan_build_backend_is_exactly_pinned() -> None:
-    package_config = tomllib.loads(PICKLESCAN_PYPROJECT.read_text(encoding="utf-8"))
+    package_config = _toml(PICKLESCAN_PYPROJECT)
     build_system = package_config["build-system"]
 
     assert build_system["build-backend"] == "maturin"
@@ -155,8 +137,8 @@ def test_picklescan_build_backend_is_exactly_pinned() -> None:
 
 def test_picklescan_msrv_supports_locked_pyo3() -> None:
     package_dir = PICKLESCAN_PYPROJECT.parent
-    cargo_config = tomllib.loads((package_dir / "Cargo.toml").read_text(encoding="utf-8"))
-    cargo_lock = tomllib.loads((package_dir / "Cargo.lock").read_text(encoding="utf-8"))
+    cargo_config = _toml(package_dir / "Cargo.toml")
+    cargo_lock = _toml(package_dir / "Cargo.lock")
     pyo3 = next(package for package in cargo_lock["package"] if package["name"] == "pyo3")
 
     # PyO3 0.30 uses Rust 2024: https://github.com/PyO3/pyo3/blob/v0.30.1/Cargo.toml
@@ -165,12 +147,8 @@ def test_picklescan_msrv_supports_locked_pyo3() -> None:
 
 
 def test_root_requires_hardened_picklescan_release() -> None:
-    root_config = tomllib.loads(ROOT_PYPROJECT.read_text(encoding="utf-8"))
-    dependency = next(
-        requirement
-        for entry in root_config["project"]["dependencies"]
-        if (requirement := Requirement(entry)).name == "modelaudit-picklescan"
-    )
+    project = _toml(ROOT_PYPROJECT)["project"]
+    (dependency,) = [req for req in map(Requirement, project["dependencies"]) if req.name == "modelaudit-picklescan"]
 
     assert dependency.marker is None
     # Root upgrades must receive these fixes, while later floor increases remain valid.
@@ -179,28 +157,26 @@ def test_root_requires_hardened_picklescan_release() -> None:
     assert set(bounds) == {">=", "<"}
     assert Version(bounds[">="]) >= Version("0.1.17")
     assert Version(bounds["<"]) == Version("0.3.0")
-    locked_version = ".".join(str(part) for part in _locked_version(_lock_package_block("modelaudit-picklescan")))
-    assert dependency.specifier.contains(locked_version)
+    (sibling,) = _locked("modelaudit-picklescan")
+    assert len(_locked_version(sibling)) == 3
+    assert sibling["version"] in dependency.specifier
 
 
 def test_py7zr_extras_require_patched_release() -> None:
-    root_config = tomllib.loads(ROOT_PYPROJECT.read_text(encoding="utf-8"))
-    optional_dependencies = root_config["project"]["optional-dependencies"]
+    optional_dependencies = _toml(ROOT_PYPROJECT)["project"]["optional-dependencies"]
 
     assert PATCHED_PY7ZR_REQUIREMENT in optional_dependencies["sevenzip"]
 
 
 def test_numpy_requirements_follow_supported_python_versions() -> None:
-    root_config = tomllib.loads(ROOT_PYPROJECT.read_text(encoding="utf-8"))
-    project = root_config["project"]
+    project = _toml(ROOT_PYPROJECT)["project"]
 
     root_requirements = {requirement for requirement in project["dependencies"] if requirement.startswith("numpy")}
     assert root_requirements == NUMPY_REQUIREMENTS
 
 
 def test_xgboost_requirements_follow_supported_python_versions() -> None:
-    root_config = tomllib.loads(ROOT_PYPROJECT.read_text(encoding="utf-8"))
-    optional_dependencies = root_config["project"]["optional-dependencies"]["xgboost"]
+    optional_dependencies = _toml(ROOT_PYPROJECT)["project"]["optional-dependencies"]["xgboost"]
 
     requirements = {requirement for requirement in optional_dependencies if requirement.startswith("xgboost")}
 
@@ -227,7 +203,7 @@ def test_renovate_keeps_legacy_xgboost_cohort_compatible() -> None:
 
 
 def test_optional_bundles_reuse_framework_constraints() -> None:
-    extras = tomllib.loads(ROOT_PYPROJECT.read_text(encoding="utf-8"))["project"]["optional-dependencies"]
+    extras = _toml(ROOT_PYPROJECT)["project"]["optional-dependencies"]
     assert "modelaudit[dill,joblib,onnx,pytorch,safetensors,tflite]" in extras["numpy1"]
     assert extras["all"] == ["modelaudit[mlflow,numpy1,sevenzip,xgboost]"]
     assert extras["all-ci"] == ["modelaudit[all]"]
@@ -236,7 +212,7 @@ def test_optional_bundles_reuse_framework_constraints() -> None:
 @pytest.mark.parametrize("extra", ["h5", "numpy1"])
 @pytest.mark.parametrize("python_version", ["3.11", "3.12", "3.13", "3.14", "3.15"])
 def test_h5py_requirements_preserve_older_python_floors(extra: str, python_version: str) -> None:
-    project = tomllib.loads(ROOT_PYPROJECT.read_text(encoding="utf-8"))["project"]
+    project = _toml(ROOT_PYPROJECT)["project"]
     requirements = [
         requirement
         for entry in project["optional-dependencies"][extra]
@@ -254,7 +230,7 @@ def test_h5py_requirements_preserve_older_python_floors(extra: str, python_versi
 
 
 def test_renovate_python_updates_follow_runtime_support() -> None:
-    project = tomllib.loads(ROOT_PYPROJECT.read_text(encoding="utf-8"))["project"]
+    project = _toml(ROOT_PYPROJECT)["project"]
     supported_versions = sorted(
         Version(match.group(1))
         for classifier in project["classifiers"]
@@ -266,7 +242,7 @@ def test_renovate_python_updates_follow_runtime_support() -> None:
     versions = [*supported_versions, next_minor]
     runtime_support = SpecifierSet(project["requires-python"])
     assert Version("3.10") not in runtime_support
-    tools = tomllib.loads((ROOT_DIR / "scripts/release-tools/pyproject.toml").read_text(encoding="utf-8"))
+    tools = _toml(ROOT_DIR / "scripts/release-tools/pyproject.toml")
     assert SpecifierSet(tools["project"]["requires-python"]) == runtime_support
     rules = json.loads(RENOVATE_CONFIG.read_text(encoding="utf-8"))["packageRules"]
     python_rules = [(index, rule) for index, rule in enumerate(rules) if rule.get("matchPackageNames") == ["python"]]
