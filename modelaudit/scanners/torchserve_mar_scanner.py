@@ -204,6 +204,55 @@ class _DynamicAliasState(NamedTuple):
             for key in [key for key in table if key.startswith(prefix)]:
                 del table[key]
 
+    def merge_class_attributes(
+        self, source: _DynamicAliasState, *, attribute: str | None = None, receiver: str | None = None
+    ) -> None:
+        """Record one class attribute, or inherit the class bindings under a receiver's name."""
+
+        def entries(table: dict[str, _Binding]) -> Iterator[tuple[str, _Binding]]:
+            if attribute is not None:
+                if attribute in table:
+                    yield attribute, table[attribute]
+            elif receiver is not None:
+                for name, value in table.items():
+                    suffix = name.split(".", maxsplit=1)[-1]
+                    yield f"{receiver}.{suffix}", value
+
+        def merge_single(src: dict[str, _Binding], dst: dict[str, _Binding]) -> None:
+            for name, value in entries(src):
+                if name in dst and dst[name] != value:
+                    del dst[name]
+                else:
+                    dst[name] = value
+                    self.shadowed.discard(name)
+
+        def merge_nodes(
+            src: dict[str, _DynamicAstAlternatives[_DynamicAstNode]],
+            dst: dict[str, _DynamicAstAlternatives[_DynamicAstNode]],
+        ) -> None:
+            for name, nodes in entries(src):
+                alternatives = _merge_dynamic_ast_alternatives(dst.get(name), nodes)
+                if alternatives:
+                    dst[name] = alternatives
+                self.shadowed.discard(name)
+
+        for src, dst in (
+            (source.modules, self.modules),
+            (source.callables, self.callables),
+            (source.loaders, self.loaders),
+        ):
+            for name, values in entries(src):
+                dst[name] = dst.get(name, frozenset()) | values
+                self.shadowed.discard(name)
+        merge_single(source.imports, self.imports)
+        merge_nodes(source.generators, self.generators)
+        merge_single(source.truthiness, self.truthiness)
+        merge_nodes(source.lambdas, self.lambdas)
+        merge_nodes(source.iterables, self.iterables)
+        # Function definitions belong to the class scope and are not inherited by the receiver.
+        if receiver is None:
+            merge_nodes(source.functions, self.functions)
+
     def copy_binding(self, name: str, source: _DynamicAliasState) -> None:
         def copy_name(dst: dict[str, _Binding], src: dict[str, _Binding]) -> None:
             dst.pop(name, None)
@@ -2511,22 +2560,14 @@ class TorchServeMarScanner(BaseScanner):
             def _merge_import_aliases(left: dict[str, str], right: dict[str, str]) -> dict[str, str]:
                 merged: dict[str, str] = {}
                 for name in left.keys() | right.keys():
-                    left_value = left.get(name)
-                    right_value = right.get(name)
-                    if (
-                        left_value is not None
-                        and right_value is not None
-                        and _canonical_dynamic_helper_name(left_value) == _canonical_dynamic_helper_name(right_value)
-                    ):
-                        merged[name] = _canonical_dynamic_helper_name(left_value)
-                    elif left_value == right_value:
-                        if left_value is not None:
-                            merged[name] = left_value
-                    elif left_value is None:
-                        if right_value is not None:
-                            merged[name] = right_value
-                    elif right_value is None:
-                        merged[name] = left_value
+                    if name not in left:
+                        merged[name] = right[name]
+                    elif name not in right:
+                        merged[name] = left[name]
+                    else:
+                        canonical = _canonical_dynamic_helper_name(left[name])
+                        if canonical == _canonical_dynamic_helper_name(right[name]):
+                            merged[name] = canonical
                 return merged
 
             @staticmethod
@@ -2586,56 +2627,9 @@ class TorchServeMarScanner(BaseScanner):
                     self._invalidate_name(parameter)
 
             def _inherit_class_attribute_bindings(self, receiver_name: str | None) -> None:
-                if receiver_name is None or not self.class_name_stack:
-                    return
-                attribute_state = self.class_attribute_states.get(self.class_name_stack[-1])
-                if attribute_state is None:
-                    return
-
-                def receiver_attribute_name(name: str) -> str:
-                    suffix = name.split(".", maxsplit=1)[1] if "." in name else name
-                    return f"{receiver_name}.{suffix}"
-
-                for source, target in (
-                    (attribute_state.modules, self.module_aliases),
-                    (attribute_state.callables, self.callable_aliases),
-                    (attribute_state.loaders, self.import_loader_aliases),
-                ):
-                    for source_name, values in source.items():
-                        target_name = receiver_attribute_name(source_name)
-                        target[target_name] = target.get(target_name, frozenset()) | values
-                        self.shadowed_names.discard(target_name)
-                for source_name, value in attribute_state.imports.items():
-                    target_name = receiver_attribute_name(source_name)
-                    existing_value = self.import_aliases.get(target_name)
-                    if existing_value is None or existing_value == value:
-                        self.import_aliases[target_name] = value
-                        self.shadowed_names.discard(target_name)
-                    else:
-                        self.import_aliases.pop(target_name, None)
-
-                def inherit_nodes(
-                    src: dict[str, _DynamicAstAlternatives[_DynamicAstNode]],
-                    dst: dict[str, _DynamicAstAlternatives[_DynamicAstNode]],
-                ) -> None:
-                    for source_name, nodes in src.items():
-                        target_name = receiver_attribute_name(source_name)
-                        alternatives = _merge_dynamic_ast_alternatives(dst.get(target_name), nodes)
-                        if alternatives:
-                            dst[target_name] = alternatives
-                        self.shadowed_names.discard(target_name)
-
-                inherit_nodes(attribute_state.generators, self.lazy_generator_aliases)
-                for source_name, truthiness_value in attribute_state.truthiness.items():
-                    target_name = receiver_attribute_name(source_name)
-                    existing_truthiness = self.static_truthiness_aliases.get(target_name)
-                    if existing_truthiness is None or existing_truthiness is truthiness_value:
-                        self.static_truthiness_aliases[target_name] = truthiness_value
-                        self.shadowed_names.discard(target_name)
-                    else:
-                        self.static_truthiness_aliases.pop(target_name, None)
-                inherit_nodes(attribute_state.lambdas, self.lambda_aliases)
-                inherit_nodes(attribute_state.iterables, self.literal_iterable_aliases)
+                if receiver_name is not None and self.class_name_stack:
+                    state = self.class_attribute_states[self.class_name_stack[-1]]
+                    self.alias_stack[-1].merge_class_attributes(state, receiver=receiver_name)
 
             def _pop_scope(self) -> None:
                 self.alias_stack.pop()
@@ -2685,44 +2679,10 @@ class TorchServeMarScanner(BaseScanner):
             def _record_class_attribute_binding(self, name: str, *, replace: bool = False) -> None:
                 if not self.class_name_stack:
                     return
-                state = self.class_attribute_states.setdefault(
-                    self.class_name_stack[-1],
-                    _DynamicAliasState.empty(),
-                )
+                state = self.class_attribute_states[self.class_name_stack[-1]]
                 if replace:
                     state.clear_binding(name)
-                if name in self.module_aliases:
-                    state.modules[name] = state.modules.get(name, frozenset()) | self.module_aliases[name]
-                if name in self.callable_aliases:
-                    state.callables[name] = state.callables.get(name, frozenset()) | self.callable_aliases[name]
-                if name in self.import_loader_aliases:
-                    state.loaders[name] = state.loaders.get(name, frozenset()) | self.import_loader_aliases[name]
-                if name in self.import_aliases:
-                    existing_alias = state.imports.get(name)
-                    if existing_alias is None or existing_alias == self.import_aliases[name]:
-                        state.imports[name] = self.import_aliases[name]
-                    else:
-                        state.imports.pop(name, None)
-
-                def record_nodes(
-                    src: dict[str, _DynamicAstAlternatives[_DynamicAstNode]],
-                    dst: dict[str, _DynamicAstAlternatives[_DynamicAstNode]],
-                ) -> None:
-                    if name in src:
-                        alternatives = _merge_dynamic_ast_alternatives(dst.get(name), src[name])
-                        if alternatives:
-                            dst[name] = alternatives
-
-                record_nodes(self.lazy_generator_aliases, state.generators)
-                if name in self.static_truthiness_aliases:
-                    existing_truthiness = state.truthiness.get(name)
-                    if existing_truthiness is None or existing_truthiness is self.static_truthiness_aliases[name]:
-                        state.truthiness[name] = self.static_truthiness_aliases[name]
-                    else:
-                        state.truthiness.pop(name, None)
-                record_nodes(self.lambda_aliases, state.lambdas)
-                record_nodes(self.literal_iterable_aliases, state.iterables)
-                record_nodes(self.function_definitions, state.functions)
+                state.merge_class_attributes(self.alias_stack[-1], attribute=name)
 
             def _seed_class_attribute_bindings(
                 self,

@@ -2548,12 +2548,134 @@ def _priority_alias_usage_lines(
             for start, end in spans
         )
 
+    def helper_attribute_write(
+        statement: bytes, blocked_descriptors: set[str], *, evaluate_annotations: bool = True
+    ) -> tuple[str, bool, bool] | None:
+        return _builtin_helper_attribute_write_state(
+            statement,
+            builtins_alias_names,
+            builtin_dict_mapping_aliases,
+            uncertain_builtin_dict_mapping_aliases,
+            builtin_dict_mapping_update_aliases,
+            uncertain_builtin_dict_mapping_update_aliases,
+            builtin_dict_mapping_setitem_aliases,
+            uncertain_builtin_dict_mapping_setitem_aliases,
+            builtin_dict_descriptor_aliases,
+            blocked_descriptors,
+            shadowed_builtin_helper_names,
+            uncertain_builtin_helper_names,
+            canonical_builtin_helper_aliases,
+            uncertain_canonical_builtin_helper_aliases,
+            evaluate_annotations=evaluate_annotations,
+        )
+
+    def apply_helper_write(write: tuple[str, bool, bool], guard: bool | None) -> None:
+        helper, restores_helper, uncertain = write
+        names = {helper, f"builtins.{helper}"}
+        if guard is None or uncertain:
+            shadowed_builtin_helper_names.difference_update(names)
+            uncertain_builtin_helper_names.update(names)
+            if restores_helper:
+                canonical_builtin_helper_aliases.update(dict.fromkeys(names, helper))
+            uncertain_canonical_builtin_helper_aliases.update(
+                name for name in names if name in canonical_builtin_helper_aliases
+            )
+        elif guard is True:
+            uncertain_builtin_helper_names.difference_update(names)
+            uncertain_canonical_builtin_helper_aliases.difference_update(names)
+            if restores_helper:
+                shadowed_builtin_helper_names.difference_update(names)
+                canonical_builtin_helper_aliases.update(dict.fromkeys(names, helper))
+            else:
+                shadowed_builtin_helper_names.update(names)
+                for name in names:
+                    canonical_builtin_helper_aliases.pop(name, None)
+
+    def dict_attribute_write(statement: bytes) -> tuple[bool, bool] | None:
+        return _builtin_dict_attribute_write_state(
+            statement,
+            builtins_alias_names,
+            builtin_dict_descriptor_aliases,
+            shadowed_descriptor_names,
+            builtin_dict_mapping_aliases,
+            uncertain_builtin_dict_mapping_aliases,
+            builtin_dict_mapping_update_aliases,
+            uncertain_builtin_dict_mapping_update_aliases,
+            builtin_dict_mapping_setitem_aliases,
+            uncertain_builtin_dict_mapping_setitem_aliases,
+            builtin_dict_descriptor_setitem_aliases,
+            shadowed_builtin_helper_names,
+            canonical_builtin_helper_aliases,
+            uncertain_canonical_builtin_helper_aliases,
+        )
+
+    def apply_dict_write(write: tuple[bool, bool], guard: bool | None) -> None:
+        restores_builtin, uncertain = write
+        if guard is None or uncertain:
+            uncertain_descriptor_names.add("builtins.dict")
+            shadowed_descriptor_names.discard("builtins.dict")
+        elif guard is True:
+            uncertain_descriptor_names.discard("builtins.dict")
+            if restores_builtin:
+                shadowed_descriptor_names.discard("builtins.dict")
+            else:
+                shadowed_descriptor_names.add("builtins.dict")
+
     runpy_namespace_aliases = {
         "update": runpy_namespace_update_aliases,
         "setitem": runpy_namespace_setitem_aliases,
         "setdefault": runpy_namespace_setdefault_aliases,
         "delete": runpy_namespace_delete_aliases,
     }
+
+    runpy_member_mutators = (
+        *runpy_namespace_aliases.values(),
+        builtin_dict_update_aliases,
+        builtin_dict_descriptor_setitem_aliases,
+        builtin_dict_descriptor_setdefault_aliases,
+    )
+    typed_member_writers = (
+        typed_member_mapping_aliases,
+        typed_member_setdefault_aliases,
+        typed_member_setitem_aliases,
+        typed_member_update_aliases,
+        typed_member_descriptor_setdefault_aliases,
+    )
+
+    def references_alias(statement: bytes, groups: tuple[Collection[str], ...]) -> bool:
+        identifiers = _python_identifier_names(statement)
+        return any(not identifiers.isdisjoint(group) for group in groups)
+
+    def runpy_member_changes(statement: bytes, code_line: bytes) -> tuple[tuple[str, str] | None, str | None]:
+        members = frozenset(name.encode("utf-8") for name in relevant_binding_names)
+        deleted_runpy_member_key = _runpy_priority_deleted_member_key(
+            statement,
+            members,
+            runpy_namespace_update_aliases,
+            runpy_namespace_delete_aliases,
+            runpy_descriptor_delete_aliases,
+            builtin_dict_descriptor_aliases,
+            builtins_alias_names,
+            shadowed_descriptor_names,
+            shadowed_builtin_helper_names,
+            canonical_builtin_helper_aliases,
+        )
+        member_update = _runpy_priority_member_update_key(
+            statement,
+            code_line,
+            members,
+            runpy_namespace_update_aliases,
+            runpy_namespace_setitem_aliases,
+            runpy_namespace_setdefault_aliases,
+            shadowed_descriptor_names,
+            builtin_dict_update_aliases,
+            builtin_dict_descriptor_setitem_aliases,
+            builtin_dict_descriptor_setdefault_aliases,
+            builtins_alias_names,
+            shadowed_builtin_helper_names,
+            canonical_builtin_helper_aliases,
+        )
+        return member_update, deleted_runpy_member_key
 
     def bind_runpy_namespace_alias(name: str, owner: str, kind: str) -> None:
         # A mapping and its bound update method share the update alias table.
@@ -2570,6 +2692,17 @@ def _priority_alias_usage_lines(
         (("update",), typed_member_update_aliases),
         (("pop", "__delitem__"), typed_member_delete_aliases),
     )
+
+    namespace_mutators = (
+        *runpy_member_mutators,
+        runpy_descriptor_delete_aliases,
+        *(bindings for _, bindings in typed_mutators),
+        typed_member_descriptor_setdefault_aliases,
+        typed_member_descriptor_delete_aliases,
+    )
+
+    def shadow_spans(names: set[str]) -> Iterator[tuple[int, int]]:
+        return (pending_shadow_spans[name] for name in sorted(names) if name in pending_shadow_spans)
 
     def clear_typed_mapping_aliases(name: str) -> None:
         typed_member_mapping_aliases.pop(name, None)
@@ -2712,32 +2845,8 @@ def _priority_alias_usage_lines(
                 typed_member_delete_spans.pop(typed_member_key, None)
         definitely_deleted_typed_members.difference_update(typed_member_keys)
 
-        deleted_runpy_member_key = _runpy_priority_deleted_member_key(
-            statement,
-            frozenset(name.encode("utf-8") for name in relevant_binding_names),
-            runpy_namespace_update_aliases,
-            runpy_namespace_delete_aliases,
-            runpy_descriptor_delete_aliases,
-            builtin_dict_descriptor_aliases,
-            builtins_alias_names,
-            shadowed_descriptor_names,
-            shadowed_builtin_helper_names,
-            canonical_builtin_helper_aliases,
-        )
-        member_update = _runpy_priority_member_update_key(
-            statement,
-            _python_structural_line_bytes(statement.lstrip(b"\x00\xff")),
-            frozenset(name.encode("utf-8") for name in relevant_binding_names),
-            runpy_namespace_update_aliases,
-            runpy_namespace_setitem_aliases,
-            runpy_namespace_setdefault_aliases,
-            shadowed_descriptor_names,
-            builtin_dict_update_aliases,
-            builtin_dict_descriptor_setitem_aliases,
-            builtin_dict_descriptor_setdefault_aliases,
-            builtins_alias_names,
-            shadowed_builtin_helper_names,
-            canonical_builtin_helper_aliases,
+        member_update, deleted_runpy_member_key = runpy_member_changes(
+            statement, _python_structural_line_bytes(statement.lstrip(b"\x00\xff"))
         )
         if deleted_runpy_member_key is not None:
             definitely_deleted_runpy_members.add(deleted_runpy_member_key)
@@ -2801,18 +2910,11 @@ def _priority_alias_usage_lines(
             canonical_builtin_helper_aliases,
             uncertain_canonical_builtin_helper_aliases,
             exception_type_aliases,
-            typed_member_mapping_aliases,
-            typed_member_setdefault_aliases,
-            typed_member_setitem_aliases,
-            typed_member_update_aliases,
-            typed_member_descriptor_setdefault_aliases,
+            *typed_member_writers,
             typed_member_delete_aliases,
             typed_member_descriptor_delete_aliases,
             runpy_namespace_owner_names,
-            runpy_namespace_update_aliases,
-            runpy_namespace_setitem_aliases,
-            runpy_namespace_setdefault_aliases,
-            runpy_namespace_delete_aliases,
+            *runpy_namespace_aliases.values(),
             runpy_descriptor_delete_aliases,
         )
         if (
@@ -2948,75 +3050,12 @@ def _priority_alias_usage_lines(
                 uncertain_canonical_builtin_helper_aliases.discard(context_binding_name)
             elif context_binding_name in canonical_builtin_helper_aliases:
                 uncertain_canonical_builtin_helper_aliases.add(context_binding_name)
-        context_helper_write = _builtin_helper_attribute_write_state(
-            structural_context_line,
-            builtins_alias_names,
-            builtin_dict_mapping_aliases,
-            uncertain_builtin_dict_mapping_aliases,
-            builtin_dict_mapping_update_aliases,
-            uncertain_builtin_dict_mapping_update_aliases,
-            builtin_dict_mapping_setitem_aliases,
-            uncertain_builtin_dict_mapping_setitem_aliases,
-            builtin_dict_descriptor_aliases,
-            shadowed_descriptor_names,
-            shadowed_builtin_helper_names,
-            uncertain_builtin_helper_names,
-            canonical_builtin_helper_aliases,
-            uncertain_canonical_builtin_helper_aliases,
-        )
+        context_helper_write = helper_attribute_write(structural_context_line, shadowed_descriptor_names)
         if context_helper_write is not None and not context_is_scoped and context_guard_value is not False:
-            helper_name, restores_helper, uncertain_helper_write = context_helper_write
-            affected_helper_names = {helper_name, f"builtins.{helper_name}"}
-            if context_guard_value is None or uncertain_helper_write:
-                shadowed_builtin_helper_names.difference_update(affected_helper_names)
-                uncertain_builtin_helper_names.update(affected_helper_names)
-                if restores_helper:
-                    for affected_helper_name in affected_helper_names:
-                        canonical_builtin_helper_aliases[affected_helper_name] = helper_name
-                        uncertain_canonical_builtin_helper_aliases.add(affected_helper_name)
-                else:
-                    uncertain_canonical_builtin_helper_aliases.update(
-                        affected_helper_names.intersection(canonical_builtin_helper_aliases)
-                    )
-            elif restores_helper:
-                shadowed_builtin_helper_names.difference_update(affected_helper_names)
-                uncertain_builtin_helper_names.difference_update(affected_helper_names)
-                for affected_helper_name in affected_helper_names:
-                    canonical_builtin_helper_aliases[affected_helper_name] = helper_name
-                    uncertain_canonical_builtin_helper_aliases.discard(affected_helper_name)
-            else:
-                shadowed_builtin_helper_names.update(affected_helper_names)
-                uncertain_builtin_helper_names.difference_update(affected_helper_names)
-                for affected_helper_name in affected_helper_names:
-                    canonical_builtin_helper_aliases.pop(affected_helper_name, None)
-                    uncertain_canonical_builtin_helper_aliases.discard(affected_helper_name)
-        context_descriptor_write = _builtin_dict_attribute_write_state(
-            structural_context_line,
-            builtins_alias_names,
-            builtin_dict_descriptor_aliases,
-            shadowed_descriptor_names,
-            builtin_dict_mapping_aliases,
-            uncertain_builtin_dict_mapping_aliases,
-            builtin_dict_mapping_update_aliases,
-            uncertain_builtin_dict_mapping_update_aliases,
-            builtin_dict_mapping_setitem_aliases,
-            uncertain_builtin_dict_mapping_setitem_aliases,
-            builtin_dict_descriptor_setitem_aliases,
-            shadowed_builtin_helper_names,
-            canonical_builtin_helper_aliases,
-            uncertain_canonical_builtin_helper_aliases,
-        )
+            apply_helper_write(context_helper_write, context_guard_value)
+        context_descriptor_write = dict_attribute_write(structural_context_line)
         if context_descriptor_write is not None and not context_is_scoped and context_guard_value is not False:
-            descriptor_restores_builtin, uncertain_descriptor_write = context_descriptor_write
-            if context_guard_value is None or uncertain_descriptor_write:
-                uncertain_descriptor_names.add("builtins.dict")
-                shadowed_descriptor_names.discard("builtins.dict")
-            elif descriptor_restores_builtin:
-                uncertain_descriptor_names.discard("builtins.dict")
-                shadowed_descriptor_names.discard("builtins.dict")
-            else:
-                uncertain_descriptor_names.discard("builtins.dict")
-                shadowed_descriptor_names.add("builtins.dict")
+            apply_dict_write(context_descriptor_write, context_guard_value)
         context_defined_names = _deterministically_executed_defined_names(structural_context_line)
         context_defined_eager_consumers = context_defined_names.intersection(_EAGER_LATE_GENERATOR_CONSUMERS)
         context_mutated_builtin_consumers = _mutated_builtin_eager_generator_consumers(
@@ -3134,10 +3173,7 @@ def _priority_alias_usage_lines(
                 and fast_binding_name not in forwarded_state_sizes
                 and fast_binding_name not in forwarded_safe_names
                 and fast_binding_name not in runpy_namespace_owner_names
-                and fast_binding_name not in runpy_namespace_update_aliases
-                and fast_binding_name not in runpy_namespace_setitem_aliases
-                and fast_binding_name not in runpy_namespace_setdefault_aliases
-                and fast_binding_name not in runpy_namespace_delete_aliases
+                and all(fast_binding_name not in bindings for bindings in runpy_namespace_aliases.values())
                 and fast_binding_name not in typed_member_mapping_aliases
                 and fast_binding_name not in typed_member_setdefault_aliases
                 and fast_binding_name not in typed_member_setitem_aliases
@@ -3255,7 +3291,6 @@ def _priority_alias_usage_lines(
             if late_guard_value is not False:
                 invalidate_eager_consumer_aliases(defined_eager_consumers, mutated_builtin_consumers)
                 locally_shadowed_eager_generator_consumers.update(defined_eager_consumers)
-            if late_guard_value is not False:
                 for defined_name in defined_names:
                     canonical_eager_generator_consumer_aliases.pop(defined_name, None)
             if late_guard_value is True:
@@ -3307,80 +3342,29 @@ def _priority_alias_usage_lines(
                     ):
                         typed_member_descriptor_delete_aliases.add(name)
                     bind_vars_delete_alias(typed_member_statement)
-            pre_helper_write = _builtin_helper_attribute_write_state(
+            pre_helper_write = helper_attribute_write(
                 typed_member_statement,
-                builtins_alias_names,
-                builtin_dict_mapping_aliases,
-                uncertain_builtin_dict_mapping_aliases,
-                builtin_dict_mapping_update_aliases,
-                uncertain_builtin_dict_mapping_update_aliases,
-                builtin_dict_mapping_setitem_aliases,
-                uncertain_builtin_dict_mapping_setitem_aliases,
-                builtin_dict_descriptor_aliases,
                 shadowed_descriptor_names | uncertain_descriptor_names,
-                shadowed_builtin_helper_names,
-                uncertain_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-                uncertain_canonical_builtin_helper_aliases,
                 evaluate_annotations=not deferred_annotations,
             )
             if pre_helper_write is not None and late_guard_value is not False:
-                helper_name, restores_helper, uncertain_helper_write = pre_helper_write
-                affected_helper_names = {helper_name, f"builtins.{helper_name}"}
-                if late_guard_value is None or uncertain_helper_write:
-                    shadowed_builtin_helper_names.difference_update(affected_helper_names)
-                    uncertain_builtin_helper_names.update(affected_helper_names)
-                    if restores_helper:
-                        for affected_helper_name in affected_helper_names:
-                            canonical_builtin_helper_aliases[affected_helper_name] = helper_name
-                            uncertain_canonical_builtin_helper_aliases.add(affected_helper_name)
-                    else:
-                        uncertain_canonical_builtin_helper_aliases.update(
-                            affected_helper_names.intersection(canonical_builtin_helper_aliases)
-                        )
-                else:
-                    if restores_helper:
-                        uncertain_builtin_helper_names.difference_update(affected_helper_names)
-                        shadowed_builtin_helper_names.difference_update(affected_helper_names)
-                        for affected_helper_name in affected_helper_names:
-                            canonical_builtin_helper_aliases[affected_helper_name] = helper_name
-                            uncertain_canonical_builtin_helper_aliases.discard(affected_helper_name)
-                    else:
-                        uncertain_builtin_helper_names.difference_update(affected_helper_names)
-                        shadowed_builtin_helper_names.update(affected_helper_names)
-                        for affected_helper_name in affected_helper_names:
-                            canonical_builtin_helper_aliases.pop(affected_helper_name, None)
-                            uncertain_canonical_builtin_helper_aliases.discard(affected_helper_name)
+                apply_helper_write(pre_helper_write, late_guard_value)
             deleted_typed_member_keys = typed_member_delete_keys(typed_member_statement)
-            typed_member_keys = (
-                typed_member_write_keys(
-                    typed_member_statement, definitely_deleted_typed_members | deleted_typed_member_keys
-                )
-                if (
-                    b"." in typed_member_statement
-                    or b"setattr" in typed_member_statement
-                    or not _python_identifier_names(typed_member_statement).isdisjoint(typed_member_mapping_aliases)
-                    or not _python_identifier_names(typed_member_statement).isdisjoint(typed_member_setdefault_aliases)
-                    or not _python_identifier_names(typed_member_statement).isdisjoint(typed_member_setitem_aliases)
-                    or not _python_identifier_names(typed_member_statement).isdisjoint(typed_member_update_aliases)
-                    or not _python_identifier_names(typed_member_statement).isdisjoint(
-                        typed_member_descriptor_setdefault_aliases
-                    )
-                )
+            could_write_typed_member = (
+                (b"." in typed_member_statement or b"setattr" in typed_member_statement)
                 and (
                     any(member.encode("utf-8") in typed_member_statement for member in _TYPED_STATE_MEMBER_NAMES)
                     or any(
                         marker in typed_member_statement
                         for marker in (b"__dict__", b"vars", b"setattr", b"update", b"__ior__", b"setdefault")
                     )
-                    or not _python_identifier_names(typed_member_statement).isdisjoint(typed_member_mapping_aliases)
-                    or not _python_identifier_names(typed_member_statement).isdisjoint(typed_member_setdefault_aliases)
-                    or not _python_identifier_names(typed_member_statement).isdisjoint(typed_member_setitem_aliases)
-                    or not _python_identifier_names(typed_member_statement).isdisjoint(typed_member_update_aliases)
-                    or not _python_identifier_names(typed_member_statement).isdisjoint(
-                        typed_member_descriptor_setdefault_aliases
-                    )
                 )
+            ) or references_alias(typed_member_statement, typed_member_writers)
+            typed_member_keys = (
+                typed_member_write_keys(
+                    typed_member_statement, definitely_deleted_typed_members | deleted_typed_member_keys
+                )
+                if could_write_typed_member
                 else set()
             )
             if deleted_typed_member_keys and late_guard_value is True:
@@ -4039,10 +4023,7 @@ def _priority_alias_usage_lines(
                     binding_name in builtin_dict_update_aliases
                     or binding_name in builtin_dict_descriptor_setitem_aliases
                     or binding_name in builtin_dict_descriptor_setdefault_aliases
-                    or binding_name in runpy_namespace_update_aliases
-                    or binding_name in runpy_namespace_setitem_aliases
-                    or binding_name in runpy_namespace_setdefault_aliases
-                    or binding_name in runpy_namespace_delete_aliases
+                    or any(binding_name in bindings for bindings in runpy_namespace_aliases.values())
                 ):
                     alias_dependency_names_cache[span] = alias_dependencies
                     add_late_definition(binding_name, statement, span)
@@ -4222,22 +4203,7 @@ def _priority_alias_usage_lines(
                     or b"__setitem__" in descriptor_code_line
                     or calls_saved_descriptor_mutator
                 ):
-                    descriptor_write = _builtin_dict_attribute_write_state(
-                        descriptor_statement,
-                        builtins_alias_names,
-                        builtin_dict_descriptor_aliases,
-                        shadowed_descriptor_names,
-                        builtin_dict_mapping_aliases,
-                        uncertain_builtin_dict_mapping_aliases,
-                        builtin_dict_mapping_update_aliases,
-                        uncertain_builtin_dict_mapping_update_aliases,
-                        builtin_dict_mapping_setitem_aliases,
-                        uncertain_builtin_dict_mapping_setitem_aliases,
-                        builtin_dict_descriptor_setitem_aliases,
-                        shadowed_builtin_helper_names,
-                        canonical_builtin_helper_aliases,
-                        uncertain_canonical_builtin_helper_aliases,
-                    )
+                    descriptor_write = dict_attribute_write(descriptor_statement)
                     if descriptor_write is not None and not _is_nested_late_state_statement(
                         candidate, line_start, line, enclosing_headers
                     ):
@@ -4249,68 +4215,19 @@ def _priority_alias_usage_lines(
                         ).isdisjoint(
                             uncertain_builtin_dict_mapping_aliases | uncertain_builtin_dict_mapping_update_aliases
                         )
-                        descriptor_restores_builtin, uncertain_descriptor_write = descriptor_write
-                        if (
-                            descriptor_guard is None
-                            or potentially_conditional_mapping_write
-                            or uncertain_descriptor_write
-                        ):
-                            uncertain_descriptor_names.add("builtins.dict")
-                            shadowed_descriptor_names.discard("builtins.dict")
-                        elif descriptor_guard is True:
-                            uncertain_descriptor_names.discard("builtins.dict")
-                            if descriptor_restores_builtin:
-                                shadowed_descriptor_names.discard("builtins.dict")
-                            else:
-                                shadowed_descriptor_names.add("builtins.dict")
-                helper_write = _builtin_helper_attribute_write_state(
-                    descriptor_statement,
-                    builtins_alias_names,
-                    builtin_dict_mapping_aliases,
-                    uncertain_builtin_dict_mapping_aliases,
-                    builtin_dict_mapping_update_aliases,
-                    uncertain_builtin_dict_mapping_update_aliases,
-                    builtin_dict_mapping_setitem_aliases,
-                    uncertain_builtin_dict_mapping_setitem_aliases,
-                    builtin_dict_descriptor_aliases,
-                    shadowed_descriptor_names | uncertain_descriptor_names,
-                    shadowed_builtin_helper_names,
-                    uncertain_builtin_helper_names,
-                    canonical_builtin_helper_aliases,
-                    uncertain_canonical_builtin_helper_aliases,
+                        apply_dict_write(
+                            descriptor_write, None if potentially_conditional_mapping_write else descriptor_guard
+                        )
+                helper_write = helper_attribute_write(
+                    descriptor_statement, shadowed_descriptor_names | uncertain_descriptor_names
                 )
                 if helper_write is not None and not _is_nested_late_state_statement(
                     candidate, line_start, line, enclosing_headers
                 ):
-                    helper_name, restores_helper, uncertain_helper_write = helper_write
                     helper_guard = _constant_late_binding_guard_value(
                         candidate, line_start, line, enclosing_headers, exception_type_aliases
                     )
-                    affected_helper_names = {helper_name, f"builtins.{helper_name}"}
-                    if helper_guard is None or uncertain_helper_write:
-                        shadowed_builtin_helper_names.difference_update(affected_helper_names)
-                        uncertain_builtin_helper_names.update(affected_helper_names)
-                        if restores_helper:
-                            for affected_helper_name in affected_helper_names:
-                                canonical_builtin_helper_aliases[affected_helper_name] = helper_name
-                                uncertain_canonical_builtin_helper_aliases.add(affected_helper_name)
-                        else:
-                            uncertain_canonical_builtin_helper_aliases.update(
-                                affected_helper_names.intersection(canonical_builtin_helper_aliases)
-                            )
-                    elif helper_guard is True:
-                        if restores_helper:
-                            uncertain_builtin_helper_names.difference_update(affected_helper_names)
-                            shadowed_builtin_helper_names.difference_update(affected_helper_names)
-                            for affected_helper_name in affected_helper_names:
-                                canonical_builtin_helper_aliases[affected_helper_name] = helper_name
-                                uncertain_canonical_builtin_helper_aliases.discard(affected_helper_name)
-                        else:
-                            uncertain_builtin_helper_names.difference_update(affected_helper_names)
-                            shadowed_builtin_helper_names.update(affected_helper_names)
-                            for affected_helper_name in affected_helper_names:
-                                canonical_builtin_helper_aliases.pop(affected_helper_name, None)
-                                uncertain_canonical_builtin_helper_aliases.discard(affected_helper_name)
+                    apply_helper_write(helper_write, helper_guard)
                 helper_delete = _builtin_helper_delete_state(descriptor_statement, builtins_alias_names)
                 if helper_delete is not None and not _is_nested_late_state_statement(
                     candidate, line_start, line, enclosing_headers
@@ -4353,53 +4270,19 @@ def _priority_alias_usage_lines(
         if (parenthesis_delta > 0 or has_line_continuation) and not continues_prior_expression:
             member_statement, member_statement_span = _bounded_late_binding_statement(candidate, line_start, line_end)
         member_code_line = _python_structural_line_bytes(member_statement.lstrip(b"\x00\xff"))
-        could_update_runpy_member = not is_simple_forwarding_binding and (
-            b"run" in member_statement
-            or b"__dict__" in member_statement
-            or b"vars" in member_statement
-            or not _python_identifier_names(member_code_line).isdisjoint(runpy_namespace_update_aliases)
-            or not _python_identifier_names(member_code_line).isdisjoint(runpy_namespace_setitem_aliases)
-            or not _python_identifier_names(member_code_line).isdisjoint(runpy_namespace_setdefault_aliases)
-            or not _python_identifier_names(member_code_line).isdisjoint(runpy_namespace_delete_aliases)
-            or not _python_identifier_names(member_code_line).isdisjoint(builtin_dict_update_aliases)
-            or not _python_identifier_names(member_code_line).isdisjoint(builtin_dict_descriptor_setitem_aliases)
-            or not _python_identifier_names(member_code_line).isdisjoint(builtin_dict_descriptor_setdefault_aliases)
-        )
-        member_update = (
-            _runpy_priority_member_update_key(
-                member_statement,
-                member_code_line,
-                frozenset(name.encode("utf-8") for name in relevant_binding_names),
-                runpy_namespace_update_aliases,
-                runpy_namespace_setitem_aliases,
-                runpy_namespace_setdefault_aliases,
-                shadowed_descriptor_names,
-                builtin_dict_update_aliases,
-                builtin_dict_descriptor_setitem_aliases,
-                builtin_dict_descriptor_setdefault_aliases,
-                builtins_alias_names,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
+        if (
+            line_end > search_start
+            and not is_simple_forwarding_binding
+            and (
+                b"run" in member_statement
+                or b"__dict__" in member_statement
+                or b"vars" in member_statement
+                or references_alias(member_code_line, runpy_member_mutators)
             )
-            if line_end > search_start and could_update_runpy_member
-            else None
-        )
-        deleted_runpy_member_key = (
-            _runpy_priority_deleted_member_key(
-                member_statement,
-                frozenset(name.encode("utf-8") for name in relevant_binding_names),
-                runpy_namespace_update_aliases,
-                runpy_namespace_delete_aliases,
-                runpy_descriptor_delete_aliases,
-                builtin_dict_descriptor_aliases,
-                builtins_alias_names,
-                shadowed_descriptor_names,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-            if line_end > search_start and could_update_runpy_member
-            else None
-        )
+        ):
+            member_update, deleted_runpy_member_key = runpy_member_changes(member_statement, member_code_line)
+        else:
+            member_update = deleted_runpy_member_key = None
         member_identifiers = _python_identifier_names(member_statement)
         uses_runpy_setdefault = (
             b"setdefault" in member_statement
@@ -4467,15 +4350,7 @@ def _priority_alias_usage_lines(
             dependent_spans, reaches_retained_alias, overflowed = retained_state_spans(
                 member_dependencies, member_start
             )
-            mutator_alias_names = (
-                set(runpy_namespace_update_aliases)
-                | set(runpy_namespace_setitem_aliases)
-                | set(runpy_namespace_setdefault_aliases)
-                | set(runpy_namespace_delete_aliases)
-                | builtin_dict_update_aliases
-                | builtin_dict_descriptor_setitem_aliases
-                | builtin_dict_descriptor_setdefault_aliases
-            )
+            mutator_alias_names = set[str]().union(*runpy_member_mutators)
             value_dependencies = member_dependencies - {owner_name, "print"} - mutator_alias_names
             _value_spans, value_reaches_retained_alias, _value_overflowed = retained_state_spans(
                 value_dependencies, member_start
@@ -4622,22 +4497,7 @@ def _priority_alias_usage_lines(
                 root_names = _callable_root_names(code_line)
                 if getattr_member is not None:
                     root_names.add(getattr_member[2])
-                namespace_update_names = (
-                    set(runpy_namespace_update_aliases)
-                    | set(runpy_namespace_setitem_aliases)
-                    | set(runpy_namespace_setdefault_aliases)
-                    | set(runpy_namespace_delete_aliases)
-                    | runpy_descriptor_delete_aliases
-                    | set(typed_member_setdefault_aliases)
-                    | set(typed_member_setitem_aliases)
-                    | set(typed_member_update_aliases)
-                    | typed_member_descriptor_setdefault_aliases
-                    | set(typed_member_delete_aliases)
-                    | typed_member_descriptor_delete_aliases
-                    | builtin_dict_update_aliases
-                    | builtin_dict_descriptor_setitem_aliases
-                    | builtin_dict_descriptor_setdefault_aliases
-                )
+                namespace_update_names = set[str]().union(*namespace_mutators)
                 if not root_names and not _python_identifier_names(code_line).isdisjoint(namespace_update_names):
                     root_names = _callable_root_names(member_statement.lstrip(b"\x00\xff"))
                 if root_names and root_names.issubset(namespace_update_names):
@@ -4645,11 +4505,7 @@ def _priority_alias_usage_lines(
                     line_start = line_end
                     continue
                 if not root_names.isdisjoint(definite_shadowed_names):
-                    usage_lines.extend(
-                        pending_shadow_spans[root_name]
-                        for root_name in sorted(root_names & definite_shadowed_names)
-                        if root_name in pending_shadow_spans
-                    )
+                    usage_lines.extend(shadow_spans(root_names & definite_shadowed_names))
                     usage_lines.append(usage_span)
                     del usage_lines[:prior_usage_count]
                     multiline_quote = _triple_quote_state_after_line(line, multiline_quote)
@@ -4667,11 +4523,7 @@ def _priority_alias_usage_lines(
                     line_start = line_end
                     continue
                 usage_lines.extend(truthy_builtin_state_spans)
-                usage_lines.extend(
-                    pending_shadow_spans[root_name]
-                    for root_name in sorted(root_names)
-                    if root_name in pending_shadow_spans
-                )
+                usage_lines.extend(shadow_spans(root_names))
                 usage_lines.extend(state_spans)
                 usage_lines.extend(span for member_spans in runpy_member_state_spans.values() for span in member_spans)
                 usage_lines.append(usage_span)
@@ -4754,11 +4606,7 @@ def _priority_alias_usage_lines(
                     line_start = line_end
                     continue
                 if not root_names.isdisjoint(definite_shadowed_names):
-                    usage_lines.extend(
-                        pending_shadow_spans[root_name]
-                        for root_name in sorted(root_names & definite_shadowed_names)
-                        if root_name in pending_shadow_spans
-                    )
+                    usage_lines.extend(shadow_spans(root_names & definite_shadowed_names))
                     usage_lines.append(usage_span)
                     del usage_lines[:prior_usage_count]
                     multiline_quote = _triple_quote_state_after_line(line, multiline_quote)
@@ -4768,11 +4616,7 @@ def _priority_alias_usage_lines(
                     multiline_quote = _triple_quote_state_after_line(line, multiline_quote)
                     line_start = line_end
                     continue
-                usage_lines.extend(
-                    pending_shadow_spans[root_name]
-                    for root_name in sorted(root_names)
-                    if root_name in pending_shadow_spans
-                )
+                usage_lines.extend(shadow_spans(root_names))
                 usage_lines.extend(state_spans)
                 usage_lines.extend(loader_protocol_spans)
                 usage_lines.append(usage_span)
@@ -4787,39 +4631,19 @@ def _priority_alias_usage_lines(
             potential_root_names = _potential_late_callable_root_names(code_line).intersection(
                 late_definitions.keys() | fail_closed_dangerous_names
             )
-            potential_root_names.difference_update(runpy_namespace_update_aliases)
-            potential_root_names.difference_update(runpy_namespace_setitem_aliases)
-            potential_root_names.difference_update(runpy_namespace_setdefault_aliases)
-            potential_root_names.difference_update(runpy_namespace_delete_aliases)
-            potential_root_names.difference_update(runpy_descriptor_delete_aliases)
-            potential_root_names.difference_update(typed_member_setdefault_aliases)
-            potential_root_names.difference_update(typed_member_setitem_aliases)
-            potential_root_names.difference_update(typed_member_update_aliases)
-            potential_root_names.difference_update(typed_member_descriptor_setdefault_aliases)
-            potential_root_names.difference_update(typed_member_delete_aliases)
-            potential_root_names.difference_update(typed_member_descriptor_delete_aliases)
-            potential_root_names.difference_update(builtin_dict_update_aliases)
-            potential_root_names.difference_update(builtin_dict_descriptor_setitem_aliases)
-            potential_root_names.difference_update(builtin_dict_descriptor_setdefault_aliases)
+            potential_root_names.difference_update(*namespace_mutators)
             if potential_root_names:
+                usage_span = (line_start, min(line_end, line_start + _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES))
                 root_names = _callable_root_names(code_line).intersection(potential_root_names)
                 if not root_names.isdisjoint(definite_shadowed_names):
-                    usage_lines.extend(
-                        pending_shadow_spans[root_name]
-                        for root_name in sorted(root_names & definite_shadowed_names)
-                        if root_name in pending_shadow_spans
-                    )
-                    usage_lines.append(
-                        (line_start, min(line_end, line_start + _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES))
-                    )
+                    usage_lines.extend(shadow_spans(root_names & definite_shadowed_names))
+                    usage_lines.append(usage_span)
                     del usage_lines[:prior_usage_count]
                     multiline_quote = _triple_quote_state_after_line(line, multiline_quote)
                     line_start = line_end
                     continue
                 if not root_names.isdisjoint(fail_closed_dangerous_names):
-                    usage_lines.append(
-                        (line_start, min(line_end, line_start + _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES))
-                    )
+                    usage_lines.append(usage_span)
                     return usage_lines, proof_rule_codes(root_names, conservative=True)
                 state_spans, reaches_retained_alias, overflowed = retained_state_spans(root_names, line_start)
                 if (state_spans or overflowed) and reaches_retained_alias:
@@ -4827,9 +4651,7 @@ def _priority_alias_usage_lines(
                     usage_lines.extend(
                         span for member_spans in runpy_member_state_spans.values() for span in member_spans
                     )
-                    usage_lines.append(
-                        (line_start, min(line_end, line_start + _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES))
-                    )
+                    usage_lines.append(usage_span)
                     needs_proof = overflowed or has_inert_forwarding_state(state_spans)
                     if needs_proof:
                         return usage_lines, proof_rule_codes(root_names, conservative=True)
