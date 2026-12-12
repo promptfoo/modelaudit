@@ -74,7 +74,7 @@ Root-level validation (`uv run ruff check modelaudit/ packages/modelaudit-pickle
 - Release tag format: `modelaudit-picklescan-v{X.Y.Z}`.
 - Bumps are driven by Conventional Commits that **touch files inside `packages/modelaudit-picklescan/`**. Commits that only touch `modelaudit/` or the repo root do not bump this package.
 
-When this package reaches `0.2.0`, widen the dependency constraint in the [root manifest](../../pyproject.toml) in the same PR.
+Check the [root manifest](../../pyproject.toml) before releasing a new minor version.
 
 ## Publishing
 

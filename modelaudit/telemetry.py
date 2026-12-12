@@ -88,7 +88,7 @@ def is_telemetry_available() -> bool:
         return False
 
 
-class TelemetryEvent(str, Enum):
+class TelemetryEvent(str, Enum):  # noqa: UP042 - Preserve Enum.__str__().
     """Enumeration of all telemetry events that can be tracked.
 
     All events are prefixed with 'modelaudit_' to distinguish from Promptfoo events

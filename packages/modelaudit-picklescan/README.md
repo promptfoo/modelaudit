@@ -24,7 +24,7 @@ Pickle deserialization is the most common supply-chain attack vector in ML check
 pip install modelaudit-picklescan
 ```
 
-The `abi3` wheels support standard, GIL-enabled CPython 3.10–3.15 on Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x64`). On other platforms, [building from source](#building-from-source) requires Rust.
+The `cp310-abi3` wheel tag identifies the stable binary interface used by the native extension. The package supports standard, GIL-enabled CPython 3.11–3.15 on Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x64`). On other platforms, [building from source](#building-from-source) requires Rust.
 
 On CPython 3.14 and later, string-template calls produce incomplete coverage if runtime methods, defaults or patterns were customized or earlier operations could have changed the receiver’s state.
 

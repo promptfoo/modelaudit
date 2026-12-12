@@ -18,7 +18,7 @@ This repo publishes **two PyPI packages with independent versions**:
 | `modelaudit`            | `./` (root)                       | `pyproject.toml` + `uv.lock`    | `CHANGELOG.md`                                |
 | `modelaudit-picklescan` | `packages/modelaudit-picklescan/` | `pyproject.toml` + `Cargo.toml` | `packages/modelaudit-picklescan/CHANGELOG.md` |
 
-The root `pyproject.toml` requires `modelaudit-picklescan`. Widen the constraint in the same PR that moves the sibling to `0.2.0`. Both packages are driven by a single `release-please` workflow (`.github/workflows/release-please.yml`) with components defined in `release-please-config.json` and current versions in `.release-please-manifest.json`. Full publishing details — trusted publishing, manual `workflow_dispatch` recovery (`root_version` / `picklescan_version`), and yank procedure — are in [`docs/agents/release-process.md`](docs/agents/release-process.md). For work inside the picklescan package, start from [`packages/modelaudit-picklescan/AGENTS.md`](packages/modelaudit-picklescan/AGENTS.md).
+The root `pyproject.toml` requires `modelaudit-picklescan`. Update the constraint before releasing a sibling version outside the accepted range. Both packages are driven by a single `release-please` workflow (`.github/workflows/release-please.yml`) with components defined in `release-please-config.json` and current versions in `.release-please-manifest.json`. Full publishing details — trusted publishing, manual `workflow_dispatch` recovery (`root_version` / `picklescan_version`), and yank procedure — are in [`docs/agents/release-process.md`](docs/agents/release-process.md). For work inside the picklescan package, start from [`packages/modelaudit-picklescan/AGENTS.md`](packages/modelaudit-picklescan/AGENTS.md).
 
 ## Mission & Principles
 
@@ -101,12 +101,12 @@ PROMPTFOO_DISABLE_TELEMETRY=1 uv run pytest -n auto -m "not slow and not integra
 
 ## Dependency Management
 
-- ModelAudit supports both NumPy 1.x (Python 3.10) and 2.x (Python 3.11+) via environment markers in `pyproject.toml`. See `docs/agents/dependencies.md` for the full strategy, vendored proto guide, and rules for adding dependencies.
+- ModelAudit supports NumPy 2.4 on Python 3.11 and NumPy 2.5 on Python 3.12 and later via environment markers in `pyproject.toml`. See `docs/agents/dependencies.md` for the full strategy, vendored proto guide, and rules for adding dependencies.
 - When adding dependencies, check compatibility with both NumPy versions and add environment markers if needed.
 
 ## Coding & Style Guardrails
 
-- **Python:** Standard CPython 3.10–3.15. Classes PascalCase, functions/vars snake_case, constants UPPER_SNAKE_CASE, always type hints.
+- **Python:** Standard CPython 3.11–3.15. Classes PascalCase, functions/vars snake_case, constants UPPER_SNAKE_CASE, always type hints.
 - **Comments:** Use sparingly to explain intent, not mechanics.
 - **Docs/Markdown:** Keep concise; when formatting markdown/json/yaml, use `npm ci --ignore-scripts && npx prettier --write "**/*.{md,yaml,yml,json}"` if instructed or if formatting drifts.
 - **Dependencies:** Do not add new packages without explicit approval and updating `pyproject.toml`/locks.
@@ -169,7 +169,7 @@ When adding CVE detections to existing scanners, follow these rules distilled fr
 
 ### Registration
 
-- Add new test files to `allowed_test_files` in `tests/conftest.py` (Python 3.10/3.12/3.13 CI allowlist).
+- Add new test files to `allowed_test_files` in `tests/conftest.py` (Python 3.12/3.13 CI allowlist).
 - Add CVE explanation functions to `modelaudit/config/explanations.py`.
 - Add a package-local release note fragment describing the affected format and the change in coverage.
 

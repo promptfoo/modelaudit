@@ -6,7 +6,7 @@ Thank you for your interest in contributing to ModelAudit! This guide will help 
 
 ### Prerequisites
 
-- Standard CPython 3.10–3.15
+- Standard CPython 3.11–3.15
 - uv (recommended) or pip
 - Git
 - Rust 1.85+ toolchain with `cargo`, `rustfmt`, and `clippy`; editable installs build the native pickle scanner extension

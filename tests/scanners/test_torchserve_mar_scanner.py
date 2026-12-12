@@ -6,7 +6,6 @@ import ast
 import json
 import pickle
 import stat
-import sys
 import tempfile
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
@@ -1974,7 +1973,6 @@ def test_dynamic_import_handler_analysis_does_not_restore_deleted_alias_at_raise
     assert "os.system" not in _risky_calls(handler_source)
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="except* requires Python 3.11+")
 def test_dynamic_import_handler_analysis_merges_exception_group_handler_states() -> None:
     handler_source = _handler(
         "module = __import__('math')",
@@ -1989,7 +1987,6 @@ def test_dynamic_import_handler_analysis_merges_exception_group_handler_states()
     assert "os.system" in _risky_calls(handler_source)
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="except* requires Python 3.11+")
 def test_dynamic_import_handler_analysis_chains_exception_group_handler_states() -> None:
     handler_source = _handler(
         "module = None",
@@ -2016,7 +2013,6 @@ def test_dynamic_import_handler_analysis_keeps_regular_exception_handlers_exclus
     assert "os.system" not in _risky_calls(handler_source)
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="except* requires Python 3.11+")
 def test_dynamic_import_handler_analysis_skips_unreachable_exception_group_handler() -> None:
     handler_source = _handler(
         "module = __import__('math')",

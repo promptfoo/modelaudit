@@ -96,10 +96,6 @@ def _install_mailbox_entrypoint_gap(monkeypatch: pytest.MonkeyPatch, blocked_ent
     monkeypatch.setattr(call_graph, "_safe_call_graph_entrypoints", flaky_entrypoints)
 
 
-def _runtime_before(version: tuple[int, int]) -> bool:
-    return sys.version_info < version
-
-
 def _encoded_probe_limit_decoy_literal() -> str:
     decoys = "".join(f"gAR9Lg==-decoy-{index}|" for index in range(64))
     return f"{decoys}Y29zCnN5c3RlbQopUi4={'A' * 65}"
@@ -2644,9 +2640,6 @@ def test_scan_bytes_blocks_unittest_mock_get_target_eval_recovery_rce(tmp_path: 
     assert direct_report.verdict == SafetyVerdict.MALICIOUS
     assert _has_critical_global_finding(direct_report, "unittest.mock", "_get_target")
 
-    if _runtime_before((3, 11)):
-        return
-
     assert not marker.exists()
     result = pickle.loads(payload)
     assert result == len("owned-by-mock-get-target")
@@ -4336,9 +4329,6 @@ def test_scan_bytes_blocks_builtins_type_presentation_protocol_rce(
     report = scan_bytes(payload, source=f"builtins-type-{helper_name}-presentation-rce.pkl")
 
     _assert_suspicious_magic_method(report)
-
-    if _runtime_before((3, 11)):
-        return
 
     assert not marker.exists()
     assert not marker.is_symlink()

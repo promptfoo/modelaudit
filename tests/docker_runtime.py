@@ -57,7 +57,6 @@ def check_runtime(variant: str) -> None:
     for codec in (bz2, lzma):
         assert codec.decompress(codec.compress(b"model")) == b"model"
 
-    # Python 3.10 type checks use filelock 3.x. All images must provide the SQLite lock API.
     assert hasattr(filelock, "ReadWriteLock")
     with (
         tempfile.TemporaryDirectory(dir="/tmp") as directory,

@@ -23,27 +23,20 @@ ModelAudit is a static security scanner for model artifacts. It analyzes files a
 - Security decisions should combine scan output with provenance checks (source trust, signatures, checksums, release process).
 - High-risk findings should block promotion until reviewed and resolved.
 
-## Hugging Face downloads on Python 3.11 and later
+## Hugging Face downloads
 
-Hugging Face Hub coordinates downloads with `filelock`. On Python 3.11 and later,
-ModelAudit requires `filelock>=4.3.3`. This release prevents another local account
+Hugging Face Hub coordinates downloads with `filelock`. ModelAudit
+requires `filelock>=4.3.3`. This release prevents another local account
 from using a symlink at a Unix lock path to learn whether a private file exists
 when lock creation is denied. [Unix symlink fix](https://github.com/tox-dev/filelock/pull/1144)
 
-## Hugging Face downloads on Python 3.10
-
-On Python 3.10, ModelAudit pins `filelock==3.20.3`. On Unix, if another account
-can place a file at a lock path, acquiring the lock can truncate the file and
-change its permissions. In a shared Unix directory with the sticky bit set,
-another account can create the lock file first and remove it during a download.
-Two downloads can then hold locks at the same path. When they write different
-revisions to the same directory, a later scan can receive the wrong revision
-from the cache. On Windows, lock files can inherit overly broad permissions.
-[Unix file permissions](https://github.com/advisories/GHSA-69hj-f68j-2879) · [Unix concurrent locks](https://github.com/tox-dev/filelock/security/advisories/GHSA-386w-3w6q-9c53) · [Windows permissions](https://github.com/advisories/GHSA-8mx5-7m5m-r77g)
-
-For Python 3.10 scans, point `--cache-dir` and `HF_HUB_CACHE` to fresh directories
-under the scanning account's private home directory. Create them with mode `0700` on
-Unix or an inheritable owner-only access control list on Windows.
+Python 3.10 is no longer supported. Older installations that pin `filelock==3.20.3`
+are vulnerable to [Unix file permission changes](https://github.com/advisories/GHSA-69hj-f68j-2879),
+[concurrent locks](https://github.com/tox-dev/filelock/security/advisories/GHSA-386w-3w6q-9c53)
+and [overly broad Windows permissions](https://github.com/advisories/GHSA-8mx5-7m5m-r77g).
+Upgrade Python and ModelAudit. Until then, point `--cache-dir` and `HF_HUB_CACHE` to
+fresh, private directories with mode `0700` on Unix or an inheritable owner-only
+access control list on Windows.
 
 ## Metadata extraction safety
 

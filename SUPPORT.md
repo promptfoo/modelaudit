@@ -7,7 +7,7 @@ This document defines what versions and environments are currently supported for
 | Component        | Supported             |
 | ---------------- | --------------------- |
 | ModelAudit       | Latest release        |
-| Python           | 3.10–3.15             |
+| Python           | 3.11–3.15             |
 | Operating system | Linux, macOS, Windows |
 
 Only standard, GIL-enabled CPython builds are supported.

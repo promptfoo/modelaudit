@@ -8,7 +8,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any, ClassVar, Final, Literal
 
@@ -162,7 +162,7 @@ def _warn_if_whitelist_is_stale(generated_at: str) -> None:
         )
         return
 
-    whitelist_age_days = (datetime.now(timezone.utc).date() - whitelist_generated_at).days
+    whitelist_age_days = (datetime.now(UTC).date() - whitelist_generated_at).days
     if whitelist_age_days > _WHITELIST_STALE_WARNING_THRESHOLD_DAYS:
         logger.warning(
             "HuggingFace whitelist is %d days old. Consider updating for best supply chain coverage.",

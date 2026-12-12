@@ -10,7 +10,7 @@ from typing import ClassVar
 from .rule_catalog import RULE_CATALOG
 
 
-class Severity(str, Enum):
+class Severity(str, Enum):  # noqa: UP042 - Preserve Enum.__str__().
     """Severity levels for rules."""
 
     CRITICAL = "CRITICAL"

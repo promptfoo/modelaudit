@@ -1,15 +1,14 @@
 """Scanner for model manifest and configuration files."""
 
 import configparser
-import importlib
 import json
 import os
 import re
 import stat
+import tomllib
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
-from types import ModuleType
 from typing import Any, Final, TextIO
 
 from modelaudit.config.name_blacklist import check_model_name_policies
@@ -25,14 +24,6 @@ from ._archive_config import get_archive_depth
 from ._evidence_redaction import redact_evidence_string
 from ._fairseq_config import check_fairseq_expressions
 from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, IssueSeverity, ScanResult, logger
-
-try:
-    _tomllib: ModuleType | None = importlib.import_module("tomllib")
-except ImportError:  # pragma: no cover - Python 3.10 compatibility
-    try:
-        _tomllib = importlib.import_module("tomli")
-    except ImportError:
-        _tomllib = None
 
 HAS_NAME_POLICIES = True
 
@@ -582,9 +573,7 @@ class ManifestScanner(BaseScanner):
             stripped_content = content.strip()
 
             if ext == ".toml":
-                if _tomllib is None:
-                    raise ValueError("TOML parsing requires Python 3.11+ or the tomli package")
-                return _tomllib.loads(content)
+                return tomllib.loads(content)
 
             if ext in [".ini", ".cfg"] or (ext == ".config" and self._looks_like_ini_file(stripped_content)):
                 return self._parse_ini_file(content)
