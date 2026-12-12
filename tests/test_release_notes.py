@@ -473,6 +473,50 @@ def test_publication_sends_the_exact_tagged_section(
     assert (scratch / "created-tag").exists() == (not tagged)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Release workflow runs on Ubuntu")
+def test_release_retry_retains_the_original_joint_minimum(repository: Path) -> None:
+    root = repository
+    helper = Path(".github/scripts/prepare-release-metadata.py")
+    (root / helper.parent).mkdir(parents=True)
+    shutil.copyfile(SCRIPT.parents[1] / helper, root / helper)
+    workflow = yaml.safe_load((SCRIPT.parents[1] / ".github/workflows/release-please.yml").read_text())
+    job = workflow["jobs"]["release-please"]
+    assert job["outputs"]["required_picklescan"] == "${{ steps.requirement.outputs.version }}"
+    step = next(step for step in job["steps"] if step.get("id") == "requirement")
+    output = root / ".git" / "output"
+
+    def resolve(manual: str, sibling: str, *, released: str = "") -> str:
+        env = {
+            **os.environ,
+            "GITHUB_SHA": git(root, "rev-parse", "HEAD"),
+            "GITHUB_OUTPUT": str(output),
+            "MANUAL_ROOT": manual,
+            "PICKLESCAN_VERSION": sibling,
+            "PICKLESCAN_RELEASED": released,
+        }
+        output.write_text("")
+        subprocess.run(["bash", "-c", step["run"]], cwd=root, env=env, check=True, capture_output=True)
+        return output.read_text().strip().removeprefix("version=")
+
+    assert resolve("", "0.1.18", released="true") == "0.1.18"
+    assert resolve("", "") == "independent"
+    assert resolve("0.2.1", "0.1.1") == "independent"
+    write_manifest(root, "0.2.62", "0.1.18")
+    commit(root, "joint release")
+    assert resolve("0.2.62", "0.1.18") == "0.1.18"
+    write_manifest(root, "0.2.62", "0.1.19")
+    commit(root, "later sibling-only release")
+    assert resolve("0.2.62", "") == "0.1.18"
+    git(root, "tag", "v0.2.62")
+    write_manifest(root, "0.2.63", "0.1.19")
+    commit(root, "independent root release")
+    assert resolve("0.2.63", "") == "independent"
+    assert resolve("0.2.62", "") == "0.1.18"
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        resolve("0.2.62", "0.1.19")
+    assert b"was released with PickleScan 0.1.18" in error.value.stderr
+
+
 def write_project_versions(root: Path, root_version: str, sibling_version: str, bounds: str = "") -> None:
     for path, version in [
         (root / "pyproject.toml", root_version),

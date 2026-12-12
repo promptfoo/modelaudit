@@ -27,6 +27,41 @@ def version_parts(version: str) -> tuple[int, ...]:
     return tuple(map(int, version.split(".")))
 
 
+def paired_release(previous: dict[str, str], current: dict[str, str]) -> bool:
+    if not isinstance(current, dict) or current.keys() != {".", SIBLING}:
+        raise ValueError("Unexpected packages in the release manifest")
+    for package, version in current.items():
+        if not isinstance(version, str) or not VERSION.fullmatch(version):
+            raise ValueError("Invalid release version")
+        if version_parts(version) < version_parts(previous[package]):
+            raise ValueError(f"Release version decreased for {package} from {previous[package]} to {version}")
+    return all(current[package] != previous[package] for package in current)
+
+
+def manual_floor(source: str, root: str, requested: str) -> str:
+    """Recover the original pair even when only the root is being retried."""
+    if source.startswith("refs/tags/") and version_parts(root) <= (0, 2, 61):
+        return "independent"  # Tagged releases before the joint minimum policy.
+    current: dict[str, str] = json.loads(release_file(source, MANIFEST))
+    if current["."] != root:
+        raise ValueError(f"{source} does not declare modelaudit {root}")
+    # A missing tag may be restored at a later commit, even after a sibling-only release.
+    changes = subprocess.check_output(["git", "rev-list", "--first-parent", source, "--", MANIFEST], text=True)
+    for commit in changes.splitlines():
+        previous = json.loads(release_file(f"{commit}^", MANIFEST))
+        if previous["."] != root:
+            if not paired_release(previous, current):
+                if requested:
+                    raise ValueError("Retry independently released packages in separate runs")
+                return "independent"
+            sibling = current[SIBLING]
+            if requested and requested != sibling:
+                raise ValueError(f"ModelAudit {root} was released with PickleScan {sibling}")
+            return sibling
+        current = previous
+    raise ValueError(f"Cannot find the manifest change for modelaudit {root}")
+
+
 def align_sibling_requirement(project: bytes, version: str, *, explicit: bool) -> bytes:
     """Raise the minimum within the reviewed range unless the PR explicitly changes it."""
     dependencies = tomllib.loads(project.decode())["project"].get("dependencies", [])
@@ -55,14 +90,7 @@ def release_projects(base: str, head: str) -> dict[str, bytes]:
     current = json.loads(candidate)
     previous = json.loads(release_file(base, MANIFEST))
     projects = {".": ["pyproject.toml"], SIBLING: [f"{SIBLING}/pyproject.toml", f"{SIBLING}/Cargo.toml"]}
-    if not isinstance(current, dict) or current.keys() != projects.keys():
-        raise ValueError("Unexpected packages in the release manifest")
-    if not all(isinstance(version, str) and VERSION.fullmatch(version) for version in current.values()):
-        raise ValueError("Invalid release version")
-    for package, version in current.items():
-        if version_parts(version) < version_parts(previous[package]):
-            raise ValueError(f"Release version decreased for {package} from {previous[package]} to {version}")
-    paired = all(current[package] != previous[package] for package in projects)
+    paired = paired_release(previous, current)
     files = {MANIFEST: candidate}
     for package, paths in projects.items():
         version = current[package]
@@ -101,5 +129,7 @@ def prepare(base: str, head: str) -> None:
 if __name__ == "__main__":
     if sys.argv[1] == "--root-project":
         sys.stdout.buffer.write(release_projects(*sys.argv[2:])["pyproject.toml"])
+    elif sys.argv[1] == "--manual-floor":
+        print(manual_floor(*sys.argv[2:]))
     else:
         prepare(*sys.argv[1:])

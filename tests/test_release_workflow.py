@@ -602,7 +602,11 @@ def test_release_workflow_reads_artifact_metadata(
 
     command = step["run"].replace("${{ needs.release-please.outputs." + version_output + " }}", version)
     result = subprocess.run(
-        ["bash", "-c", command], cwd=tmp_path, env={**os.environ, **step["env"]}, capture_output=True, text=True
+        ["bash", "-c", command],
+        cwd=tmp_path,
+        env={**os.environ, **step["env"], "EXPECTED_PICKLESCAN_VERSION": "independent"},
+        capture_output=True,
+        text=True,
     )
     if missing_version is None:
         assert result.returncode == 0, result.stderr
@@ -633,9 +637,7 @@ def test_joint_release_requires_accompanying_picklescan_in_root_artifacts(
     steps = _job_steps(_load_release_workflow(), "build")
     step = _step_by_name(steps, "Verify distribution artifacts and version consistency")
     assert steps.index(step) < steps.index(_step_by_name(steps, "Upload build artifacts"))
-    assert step["env"]["JOINT_RELEASE"] == (
-        "${{ needs.release-please.outputs.picklescan_release_created == 'true' && !inputs.root_version }}"
-    )
+    assert step["env"]["EXPECTED_PICKLESCAN_VERSION"] == "${{ needs.release-please.outputs.required_picklescan }}"
     metadata = f"Version: 0.2.62\nRequires-Dist: {requirement}\n".encode()
     if artifact == "wheel":
         path = tmp_path / "modelaudit-0.2.62-py3-none-any.whl"
@@ -648,7 +650,7 @@ def test_joint_release_requires_accompanying_picklescan_in_root_artifacts(
     result = subprocess.run(
         [sys.executable, "-I", "-", str(path), "root"],
         input=step["env"]["ARTIFACT_VERSION_READER"],
-        env={**os.environ, "JOINT_RELEASE": str(joint).lower(), "EXPECTED_PICKLESCAN_VERSION": "0.1.18"},
+        env={**os.environ, "EXPECTED_PICKLESCAN_VERSION": "0.1.18" if joint else "independent"},
         capture_output=True,
         text=True,
     )

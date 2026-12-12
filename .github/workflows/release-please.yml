@@ -41,6 +41,7 @@ jobs:
       picklescan_release_created: ${{ steps.manual.outputs.manual_release == 'true' && steps.manual.outputs.picklescan_release_created || steps.release.outputs['packages/modelaudit-picklescan--release_created'] }}
       picklescan_tag_name: ${{ steps.manual.outputs.manual_release == 'true' && steps.manual.outputs.picklescan_tag_name || steps.release.outputs['packages/modelaudit-picklescan--tag_name'] }}
       picklescan_version: ${{ steps.manual.outputs.manual_release == 'true' && steps.manual.outputs.picklescan_version || steps.release.outputs['packages/modelaudit-picklescan--version'] }}
+      required_picklescan: ${{ steps.requirement.outputs.version }}
       root_provenance_recovery: ${{ steps.manual.outputs.root_provenance_recovery }}
       root_provenance_run_id: ${{ steps.manual.outputs.root_provenance_run_id }}
       pr_number: ${{ steps.check-pr.outputs.pr_number }}
@@ -132,6 +133,26 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Resolve the required PickleScan version
+        if: steps.manual.outputs.release_created == 'true' || steps.release.outputs.release_created == 'true'
+        id: requirement
+        env:
+          MANUAL_ROOT: ${{ steps.manual.outputs.version }}
+          PICKLESCAN_VERSION: ${{ steps.manual.outputs.picklescan_version || steps.release.outputs['packages/modelaudit-picklescan--version'] }}
+          PICKLESCAN_RELEASED: ${{ steps.release.outputs['packages/modelaudit-picklescan--release_created'] }}
+        run: |
+          set -euo pipefail
+          required=independent
+          if [[ -n "$MANUAL_ROOT" ]]; then
+            source="refs/tags/v$MANUAL_ROOT"
+            git rev-parse --verify --quiet "$source^{commit}" >/dev/null || source="$GITHUB_SHA"
+            required=$(python3 -I .github/scripts/prepare-release-metadata.py --manual-floor "$source" "$MANUAL_ROOT" "$PICKLESCAN_VERSION")
+          elif [[ "$PICKLESCAN_RELEASED" == true ]]; then
+            [[ "$PICKLESCAN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            required="$PICKLESCAN_VERSION"
+          fi
+          echo "version=$required" >> "$GITHUB_OUTPUT"
 
       - name: Publish notes from the tagged changelogs
         if: *publish-notes
@@ -515,8 +536,7 @@ jobs:
 
       - name: Verify distribution artifacts and version consistency
         env: &version-reader-env
-          JOINT_RELEASE: ${{ needs.release-please.outputs.picklescan_release_created == 'true' && !inputs.root_version }}
-          EXPECTED_PICKLESCAN_VERSION: ${{ needs.release-please.outputs.picklescan_version }}
+          EXPECTED_PICKLESCAN_VERSION: ${{ needs.release-please.outputs.required_picklescan }}
           ARTIFACT_VERSION_READER: |
             import os
             import sys
@@ -548,7 +568,7 @@ jobs:
             else:
                 raise SystemExit(f"Unsupported artifact type: {path}")
 
-            if root and os.environ["JOINT_RELEASE"] == "true":
+            if root and os.environ["EXPECTED_PICKLESCAN_VERSION"] != "independent":
                 from email.parser import Parser
                 from packaging.requirements import Requirement
                 from packaging.utils import canonicalize_name

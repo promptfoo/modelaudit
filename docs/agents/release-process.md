@@ -106,6 +106,8 @@ gh workflow run release-please.yml -f picklescan_version=<X.Y.Z>
 
 The workflow's `Resolve manual release inputs` step flips `manual_release=true`, skips the release-please action, uses the existing tag and restores a missing GitHub Release from its tagged changelog section. If the tag itself is missing, the workflow verifies that the requested version is in the dispatch commit’s component manifest and changelog and creates the tag at that commit. It then feeds `release_created=true` / `picklescan_release_created=true` into the publish jobs. `uv build` always reads from `pyproject.toml` at the current `HEAD`, so the tagged commit must already contain the target version; dispatching a version that does not match what's in `HEAD` will fail the PyPI upload.
 
+Manual publication checks the original manifest change for the requested root version. If both packages changed together, the root wheel and sdist must still require that PickleScan version, even when retrying only the root. Use both inputs only to retry the matching pair. Retry independent releases separately. Existing root tags through `v0.2.61` predate this rule and retain their original dependency requirements.
+
 If root publication and PyPI verification succeeded but `provenance` was skipped or failed, do **not** re-run the publish path: PyPI filenames are immutable and a rebuilt artifact may not match the published bytes. Recover provenance from the original verified publish run instead:
 
 ```bash
