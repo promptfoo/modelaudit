@@ -502,31 +502,6 @@ def _record_incomplete_dvc_resolution(
     )
 
 
-def _record_incomplete_dvc_scan_budget(
-    results: ModelAuditResultModel,
-    scan_metadata: dict[str, Any],
-    dvc_file: str,
-    *,
-    budget_type: str,
-    limit: int,
-) -> None:
-    """Record exhaustion of a shared DVC scan budget."""
-    scan_metadata["has_operational_errors"] = True
-    _add_issue_to_model(
-        results,
-        f"DVC scan {budget_type} budget exhausted before all resolved outputs were scanned",
-        severity=IssueSeverity.INFO.value,
-        location=dvc_file,
-        details={
-            "analysis_incomplete": True,
-            "operational_error": True,
-            "scan_outcome_reason": _DVC_SCAN_BUDGET_EXHAUSTED_REASON,
-            "budget_type": budget_type,
-            "limit": limit,
-        },
-    )
-
-
 def _record_directory_special_file_unscanned(
     results: ModelAuditResultModel,
     scan_metadata: dict[str, Any],
@@ -3370,6 +3345,36 @@ def _covered_dvc_file_paths(
     return covered
 
 
+def _fail_directory_owner(
+    result: ScanResult, path: str, name: str, message: str, reason: str, details: dict[str, Any]
+) -> None:
+    """Keep any existing findings while marking owner analysis incomplete."""
+    result.add_check(
+        name=name,
+        passed=False,
+        message=message,
+        severity=IssueSeverity.INFO,
+        location=path,
+        details={**details, "analysis_incomplete": True, "scan_outcome_reason": reason},
+    )
+    _mark_inconclusive_scan_outcome(result, reason)
+    _mark_operational_scan_error(result, reason)
+    result.finish(success=False)
+
+
+def _directory_owner_scan_error(path: str, scanner_name: str, error: Exception) -> ScanResult:
+    result = ScanResult(scanner_name=scanner_name)
+    _fail_directory_owner(
+        result,
+        path,
+        "Directory Owner Scan",
+        f"Unable to complete logical model-directory analysis: {error!s}",
+        "directory_owner_scan_failed",
+        {"exception_type": type(error).__name__},
+    )
+    return result
+
+
 def _directory_file_config(
     config: dict[str, Any],
     entry: _ScanEntry,
@@ -3524,7 +3529,6 @@ class _ScanRun:
             scanner_selection = self.selection
             scanner_selection_extensions = self.extensions
             metadata_scanner_available = self.metadata_scanner_available
-            directory_owner_snapshot_max_entries = self.owner_snapshot_max_entries
 
             if progress_callback:
                 progress_callback(f"Scanning directory: {path}", 0.0)
@@ -3542,21 +3546,10 @@ class _ScanRun:
             directory_owner_unavailable_sources: set[str] = set()
             directory_owner_non_regular_sources: set[str] = set()
             directory_owner_initial_snapshot: tuple[_DirectoryOwnerSnapshotEntry, ...] = ()
-            directory_owner_snapshot_failure_reason: str | None = None
-            directory_owner_snapshot_failure_details: dict[str, Any] = {}
-            directory_owner_snapshot_failure_allows_child_walk = False
+            owner_block_reason: str | None = None
+            owner_block_details: dict[str, Any] = {}
             directory_owner_budget_source_paths: set[str] = set()
             directory_owner_content_source_paths: dict[str, str] = {}
-
-            def directory_owner_snapshot_failure(error: Exception) -> tuple[str, dict[str, Any]]:
-                if isinstance(error, _DirectoryOwnerSnapshotLimitError):
-                    return (
-                        "directory_owner_entry_limit",
-                        {"max_directory_owner_snapshot_entries": directory_owner_snapshot_max_entries},
-                    )
-                if isinstance(error, TimeoutError):
-                    return "directory_owner_timeout", {"timeout": timeout}
-                return "directory_owner_snapshot_incomplete", {"error_type": type(error).__name__}
 
             def merge_directory_owner_result(owner_result: ScanResult, *, dispatched: bool) -> None:
                 owner_bytes_scanned = owner_result.bytes_scanned if dispatched else 0
@@ -3593,22 +3586,7 @@ class _ScanRun:
                             )
             except Exception as error:
                 scanner_name = directory_owner_class.name if directory_owner_class is not None else "directory"
-                directory_owner_result = ScanResult(scanner_name=scanner_name)
-                directory_owner_result.add_check(
-                    name="Directory Owner Scan",
-                    passed=False,
-                    message=(f"Unable to complete logical model-directory analysis: {error!s}"),
-                    severity=IssueSeverity.INFO,
-                    location=path,
-                    details={
-                        "exception_type": type(error).__name__,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": "directory_owner_scan_failed",
-                    },
-                )
-                _mark_inconclusive_scan_outcome(directory_owner_result, "directory_owner_scan_failed")
-                _mark_operational_scan_error(directory_owner_result, "directory_owner_scan_failed")
-                directory_owner_result.finish(success=False)
+                directory_owner_result = _directory_owner_scan_error(path, scanner_name, error)
 
             if directory_owner_result is not None:
                 merge_directory_owner_result(directory_owner_result, dispatched=False)
@@ -3825,65 +3803,65 @@ class _ScanRun:
 
             directory_discovery_started_at = _start_phase_timing(phase_timings)
             owner_root_path = Path(os.path.abspath(path))
-            if directory_owner_class is not None and directory_owner_result is None:
+            invalidated_owner_relative_parts: set[tuple[str, ...]] = set()
+
+            def capture_owner_snapshot(
+                owner: type[BaseScanner], *, initial: bool = False
+            ) -> tuple[tuple[_DirectoryOwnerSnapshotEntry, ...], str | None, dict[str, Any]]:
+                """Check each fresh namespace against the original and exclude changed paths."""
                 try:
-                    directory_owner_initial_snapshot = _capture_directory_owner_namespace(
+                    snapshot = _capture_directory_owner_namespace(
                         owner_root_path,
-                        directory_owner_class,
+                        owner,
                         deadline=start_time + timeout,
-                        max_entries=directory_owner_snapshot_max_entries,
+                        max_entries=self.owner_snapshot_max_entries,
                     )
-                except (OSError, RuntimeError, TimeoutError) as error:
-                    (
-                        directory_owner_snapshot_failure_reason,
-                        directory_owner_snapshot_failure_details,
-                    ) = directory_owner_snapshot_failure(error)
-                    directory_owner_snapshot_failure_allows_child_walk = (
-                        directory_owner_snapshot_failure_reason == "directory_owner_snapshot_incomplete"
-                    )
-                    if directory_owner_snapshot_failure_allows_child_walk:
-                        directory_owner_snapshot_failure_details["child_walk_continued"] = True
-                    logger.warning(
-                        "Unable to capture initial logical directory-owner namespace for %s: %s",
-                        path,
-                        error,
-                    )
-                else:
-                    for owner_entry in directory_owner_initial_snapshot:
-                        owner_source = str(owner_root_path.joinpath(*owner_entry.relative_parts))
-                        if owner_entry.entry_type == "file":
-                            directory_owner_source_paths.add(owner_source)
-                            if directory_owner_class.directory_owner_source_counts_toward_limits(
-                                owner_entry.relative_parts,
-                            ):
-                                directory_owner_budget_source_paths.add(owner_source)
-                        elif owner_entry.entry_type != "directory":
-                            trusted_target = trusted_hf_owner_source_target(
-                                Path(owner_source),
-                                owner_entry=owner_entry,
-                            )
-                            if trusted_target is None:
-                                directory_owner_non_regular_sources.add(owner_source)
-                            else:
-                                directory_owner_source_paths.add(owner_source)
-                                directory_owner_content_source_paths[owner_source] = str(trusted_target)
-                                if directory_owner_class.directory_owner_source_counts_toward_limits(
-                                    owner_entry.relative_parts,
-                                ):
-                                    directory_owner_budget_source_paths.add(owner_source)
+                except (OSError, RuntimeError) as error:
+                    if initial:
+                        logger.warning(
+                            "Unable to capture initial logical directory-owner namespace for %s: %s", path, error
+                        )
+                    if isinstance(error, _DirectoryOwnerSnapshotLimitError):
+                        return (
+                            (),
+                            "directory_owner_entry_limit",
+                            {"max_directory_owner_snapshot_entries": self.owner_snapshot_max_entries},
+                        )
+                    if isinstance(error, TimeoutError):
+                        return (), "directory_owner_timeout", {"timeout": timeout}
+                    return (), "directory_owner_snapshot_incomplete", {"error_type": type(error).__name__}
+                if not initial:
+                    changed = _directory_owner_snapshot_changed_paths(directory_owner_initial_snapshot, snapshot)
+                    if changed:
+                        invalidated_owner_relative_parts.update(changed)
+                        return snapshot, "directory_owner_source_changed", {"changed_source_count": len(changed)}
+                return snapshot, None, {}
+
+            if directory_owner_class is not None and directory_owner_result is None:
+                directory_owner_initial_snapshot, owner_block_reason, owner_block_details = capture_owner_snapshot(
+                    directory_owner_class, initial=True
+                )
+                if owner_block_reason == "directory_owner_snapshot_incomplete":
+                    owner_block_details["child_walk_continued"] = True
+                for owner_entry in directory_owner_initial_snapshot:
+                    if owner_entry.entry_type == "directory":
+                        continue
+                    owner_source = str(owner_root_path.joinpath(*owner_entry.relative_parts))
+                    if owner_entry.entry_type != "file":
+                        trusted_target = trusted_hf_owner_source_target(Path(owner_source), owner_entry=owner_entry)
+                        if trusted_target is None:
+                            directory_owner_non_regular_sources.add(owner_source)
+                            continue
+                        directory_owner_content_source_paths[owner_source] = str(trusted_target)
+                    directory_owner_source_paths.add(owner_source)
+                    if directory_owner_class.directory_owner_source_counts_toward_limits(owner_entry.relative_parts):
+                        directory_owner_budget_source_paths.add(owner_source)
 
             initial_owner_entries = {entry.relative_parts: entry for entry in directory_owner_initial_snapshot}
             directory_walk = (
-                ()
-                if (
-                    directory_owner_snapshot_failure_reason is not None
-                    and not directory_owner_snapshot_failure_allows_child_walk
-                )
-                else os.walk(
-                    path,
-                    followlinks=False,
-                    onerror=collect_dvc_directory_walk_error,
-                )
+                os.walk(path, followlinks=False, onerror=collect_dvc_directory_walk_error)
+                if owner_block_reason in (None, "directory_owner_snapshot_incomplete")
+                else ()
             )
             for root, dirs, files in directory_walk:
                 dirs.sort()
@@ -4361,12 +4339,10 @@ class _ScanRun:
                 if dvc_budget_exhausted:
                     self.aggregate_hash_complete = False
                     limit_reached = True
-                    _record_incomplete_dvc_scan_budget(
-                        results,
-                        scan_metadata,
+                    self.record_dvc_budget_error(
                         dvc.parent_file,
-                        budget_type="total_size",
-                        limit=dvc.total_size_limit if isinstance(dvc.total_size_limit, int) else max_total_size,
+                        "total_size",
+                        dvc.total_size_limit if isinstance(dvc.total_size_limit, int) else max_total_size,
                     )
 
             if not isinstance(config.get(REPOSITORY_FILE_INVENTORY_CONFIG_KEY), RepositoryFileInventory):
@@ -4389,16 +4365,10 @@ class _ScanRun:
                     ("unhashable_max_file_size_", "unhashable_max_total_size_"),
                 )
 
-            owner_block_reason: str | None = None
-            owner_block_details: dict[str, Any] = {}
             owner_sizes: dict[str, int] = {}
             owner_budget_total_size = 0
-            invalidated_owner_relative_parts: set[tuple[str, ...]] = set()
-            if directory_owner_class is not None and directory_owner_result is None:
-                if directory_owner_snapshot_failure_reason is not None:
-                    owner_block_reason = directory_owner_snapshot_failure_reason
-                    owner_block_details = directory_owner_snapshot_failure_details
-                elif directory_owner_non_regular_sources:
+            if directory_owner_class is not None and directory_owner_result is None and owner_block_reason is None:
+                if directory_owner_non_regular_sources:
                     owner_block_reason = "directory_owner_source_not_regular"
                     owner_block_details = {
                         "non_regular_source_count": len(directory_owner_non_regular_sources),
@@ -4444,24 +4414,7 @@ class _ScanRun:
                     owner_block_reason = "directory_owner_timeout"
                     owner_block_details = {"timeout": timeout}
                 if owner_block_reason is None:
-                    try:
-                        owner_snapshot_before_hash = _capture_directory_owner_namespace(
-                            owner_root_path,
-                            directory_owner_class,
-                            deadline=start_time + timeout,
-                            max_entries=directory_owner_snapshot_max_entries,
-                        )
-                    except (OSError, RuntimeError, TimeoutError) as error:
-                        owner_block_reason, owner_block_details = directory_owner_snapshot_failure(error)
-                    else:
-                        changed_owner_relative_parts = _directory_owner_snapshot_changed_paths(
-                            directory_owner_initial_snapshot,
-                            owner_snapshot_before_hash,
-                        )
-                        if changed_owner_relative_parts:
-                            invalidated_owner_relative_parts.update(changed_owner_relative_parts)
-                            owner_block_reason = "directory_owner_source_changed"
-                            owner_block_details = {"changed_source_count": len(changed_owner_relative_parts)}
+                    _, owner_block_reason, owner_block_details = capture_owner_snapshot(directory_owner_class)
 
             def owner_relative_parts_for_scan_path(scan_path: str) -> tuple[str, ...] | None:
                 absolute_scan_path = Path(os.path.abspath(scan_path))
@@ -4630,13 +4583,8 @@ class _ScanRun:
                     for scanned_file_path, hash_source in hash_source_by_path.items()
                 }
                 routing_paths_by_source.update(onnx_external_data_routing_paths)
-                routing_paths_by_source.update(
-                    {
-                        owner_source: owner_source
-                        for owner_source in directory_owner_source_paths
-                        if owner_source not in routing_paths_by_source
-                    }
-                )
+                for owner_source in directory_owner_source_paths:
+                    routing_paths_by_source.setdefault(owner_source, owner_source)
                 hashed_identities_by_source: dict[str, dict[str, int]] = {}
                 hashes_by_source = _hash_files_by_path(
                     hash_sources,
@@ -4647,9 +4595,6 @@ class _ScanRun:
                     hashed_identities=hashed_identities_by_source,
                     deadline=start_time + timeout,
                 )
-                owner_hash_config = dict(config)
-                owner_hash_config["max_file_size"] = 0
-                owner_hash_config["max_total_size"] = 0
 
                 recorded_content_hashes: set[str] = set()
                 if directory_owner_class is not None and directory_owner_result is None:
@@ -4679,29 +4624,30 @@ class _ScanRun:
                         source for source in owner_sources if not owner_source_covered_by_child(source)
                     ]
 
-                    if owner_block_reason is None:
-                        owner_source_by_content_source = {
-                            owner_content_source(source): source for source in owner_sources
-                        }
-                        unhashed_owner_sources = [
-                            owner_content_source(source)
-                            for source in owner_sources
-                            if owner_hash_missing_or_deferred(hashes_by_source, source)
-                        ]
-                        owner_hash_identities: dict[str, dict[str, int]] = {}
-                        hashes_by_source.update(
-                            _hash_files_by_path(
-                                unhashed_owner_sources,
-                                config=owner_hash_config,
-                                routing_paths={
-                                    source: owner_source_by_content_source.get(source, source)
-                                    for source in unhashed_owner_sources
-                                },
-                                hashed_identities=owner_hash_identities,
-                                deadline=start_time + timeout,
-                            )
+                    owner_hash_config = {**config, "max_file_size": 0, "max_total_size": 0}
+                    owner_routing_paths = {owner_content_source(source): source for source in owner_sources}
+
+                    def hash_owner_sources(content_paths: list[str]) -> dict[str, str]:
+                        identities: dict[str, dict[str, int]] = {}
+                        hashes = _hash_files_by_path(
+                            content_paths,
+                            config=owner_hash_config,
+                            routing_paths={source: owner_routing_paths[source] for source in content_paths},
+                            hashed_identities=identities,
+                            deadline=start_time + timeout,
                         )
-                        hashed_identities_by_source.update(owner_hash_identities)
+                        hashes_by_source.update(hashes)
+                        hashed_identities_by_source.update(identities)
+                        return hashes
+
+                    if owner_block_reason is None:
+                        hash_owner_sources(
+                            [
+                                owner_content_source(source)
+                                for source in owner_sources
+                                if owner_hash_missing_or_deferred(hashes_by_source, source)
+                            ]
+                        )
 
                     owner_hashes_before = {
                         source: owner_hash_for_source(hashes_by_source, source) or f"unhashable_{id(source)}"
@@ -4746,24 +4692,9 @@ class _ScanRun:
 
                     owner_snapshot_before_dispatch = directory_owner_initial_snapshot
                     if owner_block_reason is None:
-                        try:
-                            owner_snapshot_before_dispatch = _capture_directory_owner_namespace(
-                                owner_root_path,
-                                directory_owner_class,
-                                deadline=start_time + timeout,
-                                max_entries=directory_owner_snapshot_max_entries,
-                            )
-                        except (OSError, RuntimeError, TimeoutError) as error:
-                            owner_block_reason, owner_block_details = directory_owner_snapshot_failure(error)
-                        else:
-                            changed_owner_relative_parts = _directory_owner_snapshot_changed_paths(
-                                directory_owner_initial_snapshot,
-                                owner_snapshot_before_dispatch,
-                            )
-                            if changed_owner_relative_parts:
-                                invalidated_owner_relative_parts.update(changed_owner_relative_parts)
-                                owner_block_reason = "directory_owner_source_changed"
-                                owner_block_details = {"changed_source_count": len(changed_owner_relative_parts)}
+                        owner_snapshot_before_dispatch, owner_block_reason, owner_block_details = (
+                            capture_owner_snapshot(directory_owner_class)
+                        )
 
                     if invalidated_owner_relative_parts:
                         scan_entries = [
@@ -4778,24 +4709,15 @@ class _ScanRun:
                     if owner_block_reason is not None:
                         self.aggregate_hash_complete = False
                         directory_owner_result = ScanResult(scanner_name=directory_owner_class.name)
-                        directory_owner_result.add_check(
-                            name="Directory Owner Source Snapshot",
-                            passed=False,
-                            message=(
-                                "Logical model-directory analysis was not run because its lexical source "
-                                "snapshot was incomplete or unstable"
-                            ),
-                            severity=IssueSeverity.INFO,
-                            location=path,
-                            details={
-                                **owner_block_details,
-                                "analysis_incomplete": True,
-                                "scan_outcome_reason": owner_block_reason,
-                            },
+                        _fail_directory_owner(
+                            directory_owner_result,
+                            path,
+                            "Directory Owner Source Snapshot",
+                            "Logical model-directory analysis was not run because its lexical source "
+                            "snapshot was incomplete or unstable",
+                            owner_block_reason,
+                            owner_block_details,
                         )
-                        _mark_inconclusive_scan_outcome(directory_owner_result, owner_block_reason)
-                        _mark_operational_scan_error(directory_owner_result, owner_block_reason)
-                        directory_owner_result.finish(success=False)
                         merge_directory_owner_result(directory_owner_result, dispatched=False)
                     else:
                         owner_config = dict(config)
@@ -4820,22 +4742,9 @@ class _ScanRun:
                                 )
                         except Exception as error:
                             self.aggregate_hash_complete = False
-                            directory_owner_result = ScanResult(scanner_name=directory_owner_class.name)
-                            directory_owner_result.add_check(
-                                name="Directory Owner Scan",
-                                passed=False,
-                                message=(f"Unable to complete logical model-directory analysis: {error!s}"),
-                                severity=IssueSeverity.INFO,
-                                location=path,
-                                details={
-                                    "exception_type": type(error).__name__,
-                                    "analysis_incomplete": True,
-                                    "scan_outcome_reason": "directory_owner_scan_failed",
-                                },
+                            directory_owner_result = _directory_owner_scan_error(
+                                path, directory_owner_class.name, error
                             )
-                            _mark_inconclusive_scan_outcome(directory_owner_result, "directory_owner_scan_failed")
-                            _mark_operational_scan_error(directory_owner_result, "directory_owner_scan_failed")
-                            directory_owner_result.finish(success=False)
                         else:
                             owner_scan_returned = True
                             if directory_owner_scan_path != path:
@@ -4850,44 +4759,11 @@ class _ScanRun:
                             "directory",
                             time.time() - directory_scan_started_at,
                         )
-                        post_snapshot_reason: str | None = None
-                        post_snapshot_details: dict[str, Any] = {}
-                        try:
-                            owner_snapshot_after_dispatch = _capture_directory_owner_namespace(
-                                owner_root_path,
-                                directory_owner_class,
-                                deadline=start_time + timeout,
-                                max_entries=directory_owner_snapshot_max_entries,
-                            )
-                        except (OSError, RuntimeError, TimeoutError) as error:
-                            post_snapshot_reason, post_snapshot_details = directory_owner_snapshot_failure(error)
-                        else:
-                            changed_owner_relative_parts = _directory_owner_snapshot_changed_paths(
-                                directory_owner_initial_snapshot,
-                                owner_snapshot_after_dispatch,
-                            )
-                            if changed_owner_relative_parts:
-                                invalidated_owner_relative_parts.update(changed_owner_relative_parts)
-                                post_snapshot_reason = "directory_owner_source_changed"
-                                post_snapshot_details = {
-                                    "changed_source_count": len(changed_owner_relative_parts),
-                                }
+                        _, post_snapshot_reason, post_snapshot_details = capture_owner_snapshot(directory_owner_class)
 
-                        post_owner_identities: dict[str, dict[str, int]] = {}
-                        owner_content_sources = [owner_content_source(source) for source in owner_sources]
-                        owner_hashes_after_by_content_source = _hash_files_by_path(
-                            owner_content_sources,
-                            config=owner_hash_config,
-                            routing_paths={
-                                owner_content_source(source): source
-                                for source in owner_sources
-                                if owner_content_source(source) in owner_content_sources
-                            },
-                            hashed_identities=post_owner_identities,
-                            deadline=start_time + timeout,
+                        owner_hashes_after_by_content_source = hash_owner_sources(
+                            [owner_content_source(source) for source in owner_sources]
                         )
-                        hashes_by_source.update(owner_hashes_after_by_content_source)
-                        hashed_identities_by_source.update(post_owner_identities)
                         owner_hashes_after = {
                             source: owner_hashes_after_by_content_source.get(
                                 owner_content_source(source),
@@ -4933,23 +4809,14 @@ class _ScanRun:
                                     for scanned_path, source in hash_source_by_path.items()
                                     if not owner_scan_path_is_invalidated(scanned_path)
                                 }
-                            directory_owner_result.add_check(
-                                name="Directory Owner Source Stability",
-                                passed=False,
-                                message=(
-                                    "Logical model-directory sources could not be proven stable during owner analysis"
-                                ),
-                                severity=IssueSeverity.INFO,
-                                location=path,
-                                details={
-                                    **post_snapshot_details,
-                                    "analysis_incomplete": True,
-                                    "scan_outcome_reason": post_snapshot_reason,
-                                },
+                            _fail_directory_owner(
+                                directory_owner_result,
+                                path,
+                                "Directory Owner Source Stability",
+                                "Logical model-directory sources could not be proven stable during owner analysis",
+                                post_snapshot_reason,
+                                post_snapshot_details,
                             )
-                            _mark_inconclusive_scan_outcome(directory_owner_result, post_snapshot_reason)
-                            _mark_operational_scan_error(directory_owner_result, post_snapshot_reason)
-                            directory_owner_result.finish(success=False)
                         elif owner_scan_returned:
                             for owner_source in owner_only_sources:
                                 owner_content_hash = owner_hashes_after[owner_source]
@@ -5147,14 +5014,8 @@ class _ScanRun:
                     actual_dvc_covered_paths.add(str(Path(asset.path).resolve()))
 
                 for dvc_path, dvc_resolution in pending_dvc_output_limit_checks:
-                    if not _dvc_omitted_outputs_covered_by_directory_walk(
-                        dvc_path,
-                        dvc_resolution,
-                        actual_dvc_covered_paths,
-                        directory_walk_covered_directories,
-                        skip_file_types=skip_file_types,
-                        metadata_scanner_available=metadata_scanner_available,
-                        scanner_selection_extensions=scanner_selection_extensions,
+                    if not self.dvc_outputs_covered(
+                        dvc_path, dvc_resolution, actual_dvc_covered_paths, directory_walk_covered_directories
                     ):
                         self.aggregate_hash_complete = False
                         _record_dvc_output_limit_incomplete(results, dvc_path, dvc_resolution)
@@ -5176,6 +5037,23 @@ class _ScanRun:
                     location=path,
                     details={"max_total_size": max_total_size, "analysis_incomplete": True},
                 )
+
+    def record_dvc_budget_error(self, dvc_file: str, budget_type: Literal["timeout", "total_size"], limit: int) -> None:
+        """Record exhaustion of a shared DVC scan budget."""
+        self.metadata["has_operational_errors"] = True
+        _add_issue_to_model(
+            self.results,
+            f"DVC scan {budget_type} budget exhausted before all resolved outputs were scanned",
+            severity=IssueSeverity.INFO.value,
+            location=dvc_file,
+            details={
+                "analysis_incomplete": True,
+                "operational_error": True,
+                "scan_outcome_reason": _DVC_SCAN_BUDGET_EXHAUSTED_REASON,
+                "budget_type": budget_type,
+                "limit": limit,
+            },
+        )
 
     def scan_file_targets(self, path: str, dvc: _DvcCoverage, kwargs: dict[str, Any]) -> None:
         """Scan the file or expand its DVC outputs under the parent's remaining budget."""
@@ -5219,13 +5097,7 @@ class _ScanRun:
                 target_timeout = timeout - int(time.time() - start_time)
                 if target_timeout <= 0:
                     self.aggregate_hash_complete = False
-                    _record_incomplete_dvc_scan_budget(
-                        results,
-                        scan_metadata,
-                        path,
-                        budget_type="timeout",
-                        limit=timeout,
-                    )
+                    self.record_dvc_budget_error(path, "timeout", timeout)
                     break
 
                 if max_total_size > 0:
@@ -5243,13 +5115,7 @@ class _ScanRun:
                                 can_probe_zero_byte_target = False
                     if target_max_total_size < 0 or (target_max_total_size == 0 and not can_probe_zero_byte_target):
                         self.aggregate_hash_complete = False
-                        _record_incomplete_dvc_scan_budget(
-                            results,
-                            scan_metadata,
-                            path,
-                            budget_type="total_size",
-                            limit=max_total_size,
-                        )
+                        self.record_dvc_budget_error(path, "total_size", max_total_size)
                         break
                     if can_probe_zero_byte_target:
                         # A zero max means unlimited to nested scanners. Allow a
@@ -5304,23 +5170,11 @@ class _ScanRun:
                 if nested_result.has_errors:
                     scan_metadata["has_operational_errors"] = True
                 if is_dvc_pointer and max_total_size > 0 and results.bytes_scanned > max_total_size:
-                    _record_incomplete_dvc_scan_budget(
-                        results,
-                        scan_metadata,
-                        path,
-                        budget_type="total_size",
-                        limit=max_total_size,
-                    )
+                    self.record_dvc_budget_error(path, "total_size", max_total_size)
                     break
                 if is_dvc_pointer and time.time() - start_time > timeout:
                     self.aggregate_hash_complete = False
-                    _record_incomplete_dvc_scan_budget(
-                        results,
-                        scan_metadata,
-                        path,
-                        budget_type="timeout",
-                        limit=timeout,
-                    )
+                    self.record_dvc_budget_error(path, "timeout", timeout)
                     break
                 continue
 
@@ -5331,13 +5185,7 @@ class _ScanRun:
                     target_size = 0
                 if target_size > target_max_total_size:
                     self.aggregate_hash_complete = False
-                    _record_incomplete_dvc_scan_budget(
-                        results,
-                        scan_metadata,
-                        path,
-                        budget_type="total_size",
-                        limit=max_total_size,
-                    )
+                    self.record_dvc_budget_error(path, "total_size", max_total_size)
                     break
 
             if progress_callback:
@@ -5401,57 +5249,44 @@ class _ScanRun:
                     details={"max_total_size": max_total_size, "analysis_incomplete": True},
                 )
                 if is_dvc_pointer:
-                    _record_incomplete_dvc_scan_budget(
-                        results,
-                        scan_metadata,
-                        path,
-                        budget_type="total_size",
-                        limit=max_total_size,
-                    )
+                    self.record_dvc_budget_error(path, "total_size", max_total_size)
                 else:
                     scan_metadata["has_operational_errors"] = True
                 break
 
             if is_dvc_pointer and time.time() - start_time > timeout:
                 self.aggregate_hash_complete = False
-                _record_incomplete_dvc_scan_budget(
-                    results,
-                    scan_metadata,
-                    path,
-                    budget_type="timeout",
-                    limit=timeout,
-                )
+                self.record_dvc_budget_error(path, "timeout", timeout)
                 break
 
             if progress_callback:
                 progress_callback(f"Completed scanning: {target}", 100.0)
 
-        if single_dvc_resolution is not None and single_dvc_resolution.omitted_output_count > 0:
-            internally_covered = _dvc_omitted_outputs_covered_by_directory_walk(
-                path,
-                single_dvc_resolution,
-                internally_scanned_dvc_paths,
-                internally_scanned_dvc_directories,
-                skip_file_types=skip_file_types,
-                metadata_scanner_available=self.metadata_scanner_available,
-                scanner_selection_extensions=self.extensions,
+        if (
+            single_dvc_resolution is not None
+            and single_dvc_resolution.omitted_output_count > 0
+            and not self.dvc_outputs_covered(
+                path, single_dvc_resolution, internally_scanned_dvc_paths, internally_scanned_dvc_directories
             )
-            dvc_outputs_covered = internally_covered
-            if not internally_covered:
-                dvc_outputs_covered = _dvc_omitted_outputs_covered_by_directory_walk(
-                    path,
-                    single_dvc_resolution,
-                    scanned_dvc_paths,
-                    dvc_scanned_directories,
-                    skip_file_types=skip_file_types,
-                    metadata_scanner_available=self.metadata_scanner_available,
-                    scanner_selection_extensions=self.extensions,
-                )
-                if dvc_outputs_covered:
-                    self.aggregate_hash_complete = False
-            if not dvc_outputs_covered:
-                self.aggregate_hash_complete = False
+        ):
+            # Coverage from an external scan carries no hashes for the current run.
+            covered_with_external = self.dvc_outputs_covered(
+                path, single_dvc_resolution, scanned_dvc_paths, dvc_scanned_directories
+            )
+            self.aggregate_hash_complete = False
+            if not covered_with_external:
                 _record_dvc_output_limit_incomplete(results, path, single_dvc_resolution)
+
+    def dvc_outputs_covered(self, path: str, resolution: DvcResolution, files: set[str], directories: set[str]) -> bool:
+        return _dvc_omitted_outputs_covered_by_directory_walk(
+            path,
+            resolution,
+            files,
+            directories,
+            skip_file_types=self.config["skip_file_types"],
+            metadata_scanner_available=self.metadata_scanner_available,
+            scanner_selection_extensions=self.extensions,
+        )
 
     def hash_file_target(self, target: str, target_config: dict[str, Any], *, is_dvc_pointer: bool) -> dict[str, Any]:
         """Collect the outer file hash and carry read limits through cache dispatch."""
