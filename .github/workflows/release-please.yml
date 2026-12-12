@@ -483,8 +483,8 @@ jobs:
       - name: Type check root package with mypy
         run: |
           # Match tool.mypy.python_version so version-gated dependency stubs use valid syntax.
-          uv sync --python 3.10 --locked --extra all-ci
-          uv run --python 3.10 --locked mypy modelaudit/ tests/
+          uv sync --python 3.11 --locked --extra all-ci
+          uv run --python 3.11 --locked mypy modelaudit/ tests/
           uv cache prune --ci
 
       - name: Sync dependencies for root runtime checks
@@ -1611,14 +1611,10 @@ jobs:
           import posixpath
           import re
           import tarfile
+          import tomllib
           import unicodedata
           import urllib.request
           from pathlib import Path
-
-          try:
-              import tomllib
-          except ModuleNotFoundError:
-              import tomli as tomllib
 
           version = os.environ["EXPECTED_VERSION"]
           if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):

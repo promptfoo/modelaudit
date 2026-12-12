@@ -17,11 +17,11 @@ if TYPE_CHECKING:
     from modelaudit.scanners.base import BaseScanner as BaseScanner
     from modelaudit.version import __version__ as __version__
 
-if sys.version_info < (3, 10):  # noqa: UP036 — intentional safety net for bypassed requires-python
+if sys.version_info < (3, 11):  # noqa: UP036 — intentional safety net for bypassed requires-python
     import warnings
 
     warnings.warn(
-        f"modelaudit requires Python 3.10+, but you are running Python "
+        f"modelaudit requires Python 3.11+, but you are running Python "
         f"{sys.version_info[0]}.{sys.version_info[1]}. "
         f"Please upgrade: https://www.promptfoo.dev/docs/model-audit/",
         stacklevel=2,

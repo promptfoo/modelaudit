@@ -21,32 +21,26 @@ classifiers = [
     "Topic :: Security",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
 ]
-requires-python = ">=3.10,<3.16"
+requires-python = ">=3.11,<3.16"
 dependencies = [
     "click>=8.3.3",
     "yaspin>=2.5.0",
     # NumPy version depends on Python version for compatibility
-    # Python 3.10: NumPy 1.x (NumPy 2.x requires Python >=3.11)
     # Python 3.11: NumPy 2.4.x (NumPy 2.5 requires Python >=3.12)
     # Python 3.12+: NumPy 2.5.x
-    "numpy>=1.19.0,<2.0; python_version == '3.10'",
     "numpy>=2.4.3,<2.5; python_version == '3.11'",
     "numpy>=2.5,<2.6; python_version >= '3.12'",
     "scipy>=1.7.0",
     "cyclonedx-python-lib>=11.0.0",
     "defusedxml>=0.7.1",
     "huggingface-hub>=0.23.0",
-    # Hugging Face Hub requires filelock. On Python 3.10 use the last version
-    # before the affected ReadWriteLock was introduced (CVE-2026-112940).
-    "filelock==3.20.3; python_version == '3.10'",
-    "filelock>=4.3.3; python_version >= '3.11'",
+    "filelock>=4.3.3",
     "requests>=2.28.0",
     "anyio>=4.14.2",
     "python-dotenv>=1.0.0",
@@ -59,8 +53,7 @@ dependencies = [
     "posthog>=7.0.0",
     "protobuf>=5.29.0",
     "msgpack>=1.2.1,<2.0",
-    "tomli>=2.0.0; python_version < '3.11'",
-    "modelaudit-picklescan>=0.1.17,<0.2.0",
+    "modelaudit-picklescan>=0.1.17,<0.3.0",
 ]
 
 [project.optional-dependencies]
@@ -148,7 +141,7 @@ modelaudit-picklescan = { path = "packages/modelaudit-picklescan", editable = tr
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 # Keep the project rule set explicit across Ruff default-rule changes.
@@ -248,7 +241,7 @@ precision = 2
 output = "coverage.xml"
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 plugins = ["pydantic.mypy"]
 
 # Phase 1: Immediate improvements to catch real bugs
@@ -265,7 +258,7 @@ show_error_codes = true
 show_column_numbers = true
 pretty = true
 
-# Phase 2: Enhanced strictness (now enabled for Python 3.10+)
+# Phase 2: Enhanced strictness
 check_untyped_defs = true      # Type-check untyped function bodies
 disallow_incomplete_defs = true # Functions with annotations must be fully annotated
 
@@ -307,7 +300,7 @@ warn_unreachable = false
 
 [tool.ty.environment]
 # Use the minimum Python version from requires-python
-python-version = "3.10"
+python-version = "3.11"
 # Include both main source and test directories
 root = [".", "./modelaudit", "./tests"]
 

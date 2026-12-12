@@ -5949,10 +5949,10 @@ def debug(output_json: bool, verbose: bool) -> None:
 
 def main() -> None:
     _configure_unicode_safe_cli_streams()
-    if sys.version_info < (3, 10):  # noqa: UP036 — intentional safety net for bypassed requires-python
+    if sys.version_info < (3, 11):  # noqa: UP036 — intentional safety net for bypassed requires-python
         click.echo(
             click.style(
-                f"WARNING: modelaudit requires Python 3.10+, but you are running "
+                f"WARNING: modelaudit requires Python 3.11+, but you are running "
                 f"Python {sys.version_info[0]}.{sys.version_info[1]}. "
                 f"Please upgrade: https://www.promptfoo.dev/docs/model-audit/",
                 fg="yellow",

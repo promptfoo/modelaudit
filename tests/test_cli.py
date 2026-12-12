@@ -18,7 +18,7 @@ import types
 import zipfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import partial
 from io import StringIO
 from pathlib import Path
@@ -403,7 +403,7 @@ def test_format_scan_json_preserves_pydantic_json_serialization() -> None:
                 "severity": "warning",
                 "details": {
                     "path": Path("models/model.pkl"),
-                    "timestamp": datetime(2026, 6, 8, 12, 30, tzinfo=timezone.utc),
+                    "timestamp": datetime(2026, 6, 8, 12, 30, tzinfo=UTC),
                 },
             }
         ]
@@ -8311,7 +8311,7 @@ def test_format_scan_output_serializes_pydantic_urls_and_preserves_text_findings
 
     from modelaudit.models import Issue, IssueSeverity, LicenseInfoModel
 
-    generated_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    generated_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
     scan_id = UUID("12345678-1234-5678-1234-567812345678")
     result = create_initial_audit_result()
     result.issues = [

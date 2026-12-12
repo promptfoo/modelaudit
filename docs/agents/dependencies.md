@@ -30,9 +30,9 @@ ModelAudit uses optional dependencies to keep the base installation lightweight:
 
 `pyyaml`, `msgpack`, and cloud storage dependencies (`fsspec`, `s3fs`, `gcsfs`) are core dependencies in the base install.
 
-Python 3.10–3.11 use XGBoost 3.2. Python 3.12 and later use XGBoost 3.4.
+Python 3.11 uses NumPy 2.4 and XGBoost 3.2. Python 3.12 and later use NumPy 2.5 and XGBoost 3.4. The `numpy1` extra keeps its historical name for compatibility and uses the same NumPy version as the base install.
 
-Standard CPython 3.11, 3.14 and 3.15 use the broad root test profile. Python 3.10, 3.12 and 3.13 use the reduced profiles. See the [workflow matrix](../../.github/workflows/README.md) for native smoke tests.
+Standard CPython 3.11, 3.14 and 3.15 use the broad root test profile. Python 3.12 and 3.13 use the reduced profiles. See the [workflow matrix](../../.github/workflows/README.md) for native smoke tests.
 
 The `h5` extra requires h5py 3.15+ on Python 3.14 and later. On Python 3.15, the locked h5py release has no wheels. The `all`, `all-ci` and `numpy1` bundles omit h5py there. Add `--extra h5` to `uv sync` with HDF5 development libraries and a C compiler installed. Some 7z and UBJSON dependencies also build from source.
 

@@ -39,7 +39,7 @@ _FRAMEWORK_AVAILABILITY: dict[str, bool] = {}
 # subset. Keep this centralized so adding a supported Python version requires one
 # deliberate update instead of duplicating version checks in hook logic.
 # Python 3.11, 3.14 and 3.15 exercise the broad test profile.
-RESTRICTED_PYTHON_VERSIONS = frozenset({(3, 10), (3, 12), (3, 13)})
+RESTRICTED_PYTHON_VERSIONS = frozenset({(3, 12), (3, 13)})
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -289,7 +289,7 @@ def pytest_runtest_setup(item):
         ):
             pass  # Allow these tests to continue to framework check
         else:
-            # Skip all other tests on Python 3.10/3.12/3.13 to prevent CI issues
+            # Skip all other tests on Python 3.12/3.13 to prevent CI issues
             pytest.skip(f"Skipping test on Python {sys.version_info[:2]} - only core functionality tested")
 
     # Auto-skip tests based on framework markers when framework is unavailable

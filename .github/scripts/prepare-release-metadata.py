@@ -4,12 +4,8 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib  # type: ignore[no-redef]
 
 SIBLING = "packages/modelaudit-picklescan"
 MANIFEST = ".release-please-manifest.json"

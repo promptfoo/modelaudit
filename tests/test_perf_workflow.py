@@ -511,8 +511,8 @@ def test_python_ci_fast_linux_matrix_folds_quick_feedback_into_ordinary_prs() ->
     versions = test_job["strategy"]["matrix"]["python-version"]
     assert "github.event_name == 'pull_request' && needs.changes.outputs.workflows != 'true'" in versions
     assert _matrix_options(versions) == [
-        ["3.10", "3.12", "3.13", "3.14", "3.15"],
-        ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"],
+        ["3.12", "3.13", "3.14", "3.15"],
+        ["3.11", "3.12", "3.13", "3.14", "3.15"],
     ]
 
 
