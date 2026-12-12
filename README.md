@@ -365,7 +365,21 @@ modelaudit model.pkl --format json --output results.json
 
 # SARIF for code scanning platforms
 modelaudit model.pkl --format sarif --output results.sarif
+
+# Compare a later scan with the saved report
+modelaudit model.pkl --format sarif --sarif-baseline results.sarif --output current.sarif
 ```
+
+Use a trusted local ModelAudit SARIF 2.1.0 report with one run (up to 16 MiB).
+Use consistent scan paths and options, and keep reports outside the scanned directory.
+ModelAudit pairs identical results first and uses each prior occurrence once.
+The SARIF `baselineState` is `unchanged` for identical results, `updated` for changed
+results with the same rule, locations and fingerprint (allowing for severity changes),
+and `new` otherwise. Moving a file or changing a fingerprint can make a finding appear new.
+
+Comparison preserves all current results and exit codes. Missing results are never marked
+resolved, even after a complete scan. Check scan coverage separately. Invalid baselines
+stop the command with exit code 2 before scanning.
 
 ## Troubleshooting
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import os
 import platform
+import stat
 from contextlib import suppress
 from pathlib import Path
 
@@ -27,6 +28,36 @@ def _file_stat_matches(left: os.stat_result, right: os.stat_result, *, cross_vie
             else left.st_ctime_ns == right.st_ctime_ns
         )
     )
+
+
+def read_metadata_bytes(path: Path, size_limit: int, *, follow_symlinks: bool, label: str = "Metadata") -> bytes:
+    """Read a bounded regular file, checking identity and stability when refusing symlinks."""
+
+    def open_nonblocking(name: str, flags: int) -> int:
+        if not follow_symlinks:
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
+
+    def check_size(info: os.stat_result) -> None:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > size_limit:
+            raise ValueError(f"{label} must be a regular file of at most {size_limit / 1024**2:g} MiB")
+
+    expected = None if follow_symlinks else path.lstat()
+    if expected is not None:
+        check_size(expected)
+    with open(path, "rb", opener=open_nonblocking) as source:
+        info = os.fstat(source.fileno())
+        if expected is not None and not _file_stat_matches(info, expected, cross_view=True):
+            raise ValueError(f"{label} changed before read")
+        check_size(info)
+        raw = source.read(info.st_size + 1)
+        stable = expected is None or (
+            _file_stat_matches(info, os.fstat(source.fileno()))
+            and _file_stat_matches(info, path.lstat(), cross_view=True)
+        )
+        if len(raw) != info.st_size or not stable:
+            raise ValueError(f"{label} changed during read")
+        return raw
 
 
 def _darwin_fd_has_extended_acl(fd: int) -> bool:
