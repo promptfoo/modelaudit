@@ -1,115 +1,31 @@
-"""Detection and false-positive checks on the committed regression corpus."""
+"""Detection, false-positive and coverage checks on the committed regression corpus."""
 
+import json
 from pathlib import Path
 
 import pytest
 
-from modelaudit.core import determine_exit_code, scan_file, scan_model_directory_or_file
-from modelaudit.scanner_results import IssueSeverity
 from tests.assets.generators.generate_safetensors_assets import generate_safetensors_assets
-
-ASSETS = Path(__file__).parent / "assets"
-SAMPLES = ASSETS / "samples"
-
-# These files from #388 mix dangerous REDUCE targets with trusted-looking torch globals.
-EXPLOIT_TARGETS = {
-    "exploit1_basic_torch_bypass.pkl": "os.system",
-    "exploit2_advanced_torch_bypass.pkl": "subprocess.call",
-    "exploit3_sophisticated_hybrid.pkl": "os.system",
-    "exploit4_supply_chain_attack.pkl": "os.system",
-    "exploit5_ultra_high_confidence.pkl": "os.system",
-    "exploit6_ordereddict_bypass.pkl": "os.system",
-    "exploit7_nested_collections.pkl": "subprocess.Popen",
-    "exploit9_manual_construction.pkl": "os.system",
-    "exploit_ultimate_50pct.pkl": "os.system",
-}
+from tests.helpers.pickle_framework import _isolated_runtime_import_path
+from tests.regression_corpus import ASSETS, CASES, EXPLOIT_TARGETS, SAMPLES, Case, observe, write_scorecard
 
 
 @pytest.mark.regression
 def test_exploits_have_expected_targets() -> None:
     assert {p.name for p in (ASSETS / "exploits").glob("*.pkl")} == EXPLOIT_TARGETS.keys()
-
-
-@pytest.mark.unit
-@pytest.mark.regression
-@pytest.mark.parametrize(("name", "target"), EXPLOIT_TARGETS.items())
-def test_ml_context_keeps_dangerous_reduce_critical(name: str, target: str) -> None:
-    result = scan_file(str(ASSETS / "exploits" / name))
-
-    invocations = [issue for issue in result.issues if issue.rule_code == "S201"]
-    assert target in {issue.details.get("associated_global") for issue in invocations}
-    assert all(issue.severity == IssueSeverity.CRITICAL for issue in invocations)
+    assert len({case.name for case in CASES}) == len(CASES)
 
 
 @pytest.mark.regression
 @pytest.mark.parametrize(
-    ("sample", "finding"),
-    [
-        ("pickles/malicious_system_call.pkl", "S201"),
-        ("pickles/malicious_model_realistic.pkl", "S601"),
-        ("pickles/decode_exec_chain.pkl", "S604"),
-        ("pickles/evil.pickle", "S201"),
-        ("pickles/nested_pickle_raw.pkl", "S213"),
-        ("pickles/nested_pickle_hex.pkl", "S602"),
-        ("pickles/nested_pickle_base64.pkl", "S601"),
-        ("pickles/nested_pickle_multistage.pkl", "S213"),
-        ("pytorch/malicious_eval.pt", "S104"),
-        ("archives/path_traversal.zip", "S405"),
-        ("keras/malicious_lambda.h5", "S507"),
-        ("safetensors/malicious_import.safetensors", "Potential code injection detected in metadata"),
-    ],
+    "case", [pytest.param(case, id=case.name, marks=pytest.mark.unit if case.target else ()) for case in CASES]
 )
-def test_committed_attack_reaches_its_detector(sample: str, finding: str) -> None:
-    if sample.endswith(".h5"):
+def test_committed_scan(case: Case, tmp_path: Path) -> None:
+    if case.needs_h5py:
         pytest.importorskip("h5py")
-    result = scan_model_directory_or_file(str(SAMPLES / sample), cache_enabled=False)
-
-    assert result.success
-    assert determine_exit_code(result) == 1
-    assert any(
-        finding in (issue.rule_code, issue.message) and issue.severity == IssueSeverity.CRITICAL
-        for issue in result.issues
-    ), result.issues
-
-
-@pytest.mark.regression
-def test_saved_model_reports_pyfunc() -> None:
-    result = scan_model_directory_or_file(str(SAMPLES / "tensorflow/malicious_pyfunc"), cache_enabled=False)
-
-    assert result.success
-    assert determine_exit_code(result) == 1
-    assert any(
-        issue.details.get("op_type") == "PyFunc" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues
-    )
-
-
-@pytest.mark.regression
-@pytest.mark.parametrize(
-    "sample",
-    [
-        "pickles/safe_data.pkl",
-        "pickles/safe_large_model.pkl",
-        "pickles/safe_model_with_binary.pkl",
-        "pickles/safe_model_with_encoding.pkl",
-        "pickles/safe_model_with_tokens.pkl",
-        "pickles/safe_nested_structure.pkl",
-        "safetensors/safe_model.safetensors",
-        "pytorch/safe_model.pt",
-        "archives/safe_model.zip",
-        "keras/safe_model.h5",
-        "manifests/safe_config.json",
-        "tensorflow/safe_savedmodel",
-    ],
-)
-def test_committed_benign_sample_scans_cleanly(sample: str) -> None:
-    if sample.endswith(".h5"):
-        pytest.importorskip("h5py")
-    result = scan_model_directory_or_file(str(SAMPLES / sample), cache_enabled=False)
-
-    assert result.files_scanned == 1
-    assert result.success
-    assert determine_exit_code(result) == 0, result.issues
-    assert all(issue.severity in {IssueSeverity.INFO, IssueSeverity.DEBUG} for issue in result.issues)
+    # Other workers can change checkout directories during framework source checks.
+    with _isolated_runtime_import_path(include_venv=True):
+        assert observe(case, tmp_path) == case.expected
 
 
 def test_committed_safetensors_assets_match_generator(tmp_path: Path) -> None:
@@ -117,3 +33,22 @@ def test_committed_safetensors_assets_match_generator(tmp_path: Path) -> None:
 
     for name in ("malicious_import.safetensors", "safe_model.safetensors"):
         assert (tmp_path / name).read_bytes() == (SAMPLES / "safetensors" / name).read_bytes()
+
+
+def test_scorecard_rejects_wrong_detector_false_alarm_and_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("tests.regression_corpus.find_spec", lambda name: None)
+    path = tmp_path / "scorecard.json"
+    cases = [
+        Case("pickles/malicious_system_call.pkl", "S405"),
+        Case("archives/path_traversal.zip"),
+        Case("keras/safe_model.h5"),
+        Case("missing.safetensors", missing_shard=True),
+        Case("missing-fixture.pkl", "S201"),
+    ]
+    assert not write_scorecard(path, cases)
+    scorecard = json.loads(path.read_text())
+    statuses = {"passed": 0, "failed": 2, "skipped": 1, "errors": 2}
+    assert scorecard["totals"] == {**statuses, "misses": 1, "false_alarms": 1, "complete": 2, "inconclusive": 0}
+    assert [row["status"] for row in scorecard["cases"]] == ["failed", "failed", "skipped", "error", "error"]
+    assert "observed" not in scorecard["cases"][3]
+    assert scorecard["cases"][4]["observed"]["operational_error"]

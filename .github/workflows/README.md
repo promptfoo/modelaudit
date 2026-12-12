@@ -26,3 +26,32 @@ Markdown artifacts, and reports comparative regressions without blocking the
 PR. It separately runs the cache-disabled retained-memory stability guard from
 `tests/test_performance_benchmarks.py`, which fails the workflow if repeat scans
 retain excessive memory.
+
+## Detection quality
+
+Fast tests check each entry in the [regression corpus](../../tests/regression_corpus.py).
+Nightly CI uploads the same checks as `detection-quality.json` in the
+`detection-quality` artifact, even when a case fails. To reproduce locally, run
+
+```bash
+PROMPTFOO_DISABLE_TELEMETRY=1 uv run --locked --extra all-ci --python 3.11 python -m tests.regression_corpus detection-quality.json
+```
+
+The scorecard uses static scans with caching and template rendering disabled.
+Each row compares the expected and observed finding, coverage, file count and
+exit code. A miss means the required critical finding or target was absent or
+downgraded. An alert on a negative control counts as one false alarm, regardless
+of how many warnings or critical findings it produced. Missing-shard controls
+must be inconclusive both with a finding (exit 1) and without one (exit 2).
+
+Missing `h5py` skips the H5 controls in pytest. The scorecard lists skipped
+cases and errors separately. Exceptions and reported operational failures
+both count as errors. Skips and errors are excluded from detection and
+coverage counts. Any skip, error or mismatch fails the job. Run
+`uv run pytest tests/test_regression_corpus.py -k SAMPLE` with part of a case
+name to investigate. The artifact contains fixed expectations, outcomes and
+elapsed seconds. It omits scan evidence. Timings are informational and counts
+apply only to this curated corpus.
+
+To add coverage, pair an attack with a benign near-match in `CASES`. Prefer
+rule codes and stable detector fields. Reuse committed fixtures where possible.
