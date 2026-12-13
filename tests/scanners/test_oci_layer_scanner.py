@@ -19,7 +19,7 @@ from modelaudit.core import determine_exit_code, scan_model_directory_or_file
 from modelaudit.scanner_results import mark_inconclusive_scan_result
 from modelaudit.scanners import flax_msgpack_scanner
 from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, IssueSeverity, ScanResult
-from modelaudit.scanners.oci_layer_scanner import OciLayerScanner
+from modelaudit.scanners.oci_layer_scanner import OciLayerScanner, _member_extension_matcher
 from tests.cache_lifecycle import IsolatedCacheManager
 from tests.helpers.cache import assert_inconclusive_not_cached as _assert_inconclusive_aggregate_not_cached
 from tests.helpers.file_creators import SystemCommandPayload
@@ -759,49 +759,43 @@ class TestOciLayerScanner:
             ("trailing-space.manifest:layer.tar.gz:malicious.pkl "),
         )
 
-    def test_scan_layer_prefers_model_extension_over_trailing_generic_suffix(self, tmp_path: Path) -> None:
-        """Multi-suffix names like model.onnx.exe should preserve the model extension."""
-        fake_member = tmp_path / "fake.bin"
-        fake_member.write_bytes(b"fake onnx payload")
-
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("model.onnx.exe", ".onnx"),
+            ("nested.tar.gz", ".tar.gz"),
+            ("model.ONNX.tar.GZ.tar.xz.pkl. ", ".tar.gz"),
+        ],
+    )
+    def test_scan_layer_prefers_widest_then_leftmost_extension(self, tmp_path: Path, name: str, expected: str) -> None:
         layer_path = tmp_path / "layer.tar.gz"
         with tarfile.open(layer_path, "w:gz") as tar:
-            tar.add(fake_member, arcname="models/model.onnx.exe")
+            add_tar_bytes(tar, f"models/{name}", b"nested payload")
+        manifest_path = tmp_path / "dispatch.manifest"
+        manifest_path.write_text(json.dumps({"layers": [layer_path.name]}))
 
-        manifest = {"layers": ["layer.tar.gz"]}
-        manifest_path = tmp_path / "suffix-choice.manifest"
-        manifest_path.write_text(json.dumps(manifest))
-
-        mocked_result = ScanResult(scanner_name="onnx")
-        with patch("modelaudit.core.scan_file", return_value=mocked_result) as mock_scan:
-            result = OciLayerScanner().scan(str(manifest_path))
-
-        assert result.success is True
-        mock_scan.assert_called_once()
-        assert mock_scan.call_args.args[0].endswith(".onnx")
-
-    def test_scan_layer_preserves_multipart_extension_for_dispatch(self, tmp_path: Path) -> None:
-        """Multipart extensions should survive extraction so nested scanners can dispatch correctly."""
-        nested_archive = tmp_path / "nested.tar.gz"
-        nested_archive.write_bytes(b"fake nested tar payload")
-
-        layer_path = tmp_path / "layer.tar.gz"
-        with tarfile.open(layer_path, "w:gz") as tar:
-            tar.add(nested_archive, arcname="models/nested.tar.gz")
-
-        manifest = {"layers": ["layer.tar.gz"]}
-        manifest_path = tmp_path / "dispatch-multipart.manifest"
-        manifest_path.write_text(json.dumps(manifest))
-
-        mocked_result = ScanResult(scanner_name="tar")
-        with patch("modelaudit.core.scan_file", return_value=mocked_result) as mock_scan:
+        with patch("modelaudit.core.scan_file", side_effect=_scan_clean_nested_member) as mock_scan:
             result = OciLayerScanner().scan(str(manifest_path))
 
         assert result.success is True
         mock_scan.assert_called_once()
         scanned_path = mock_scan.call_args.args[0]
-        assert scanned_path != "models/nested.tar.gz"
-        assert scanned_path.endswith(".tar.gz")
+        assert scanned_path != f"models/{name}"
+        assert scanned_path.endswith(expected)
+
+    def test_extension_lookup_bounds_candidates_by_registered_widths(self) -> None:
+        class Extensions(set[str]):
+            probes = 0
+
+            def __contains__(self, candidate: object) -> bool:
+                self.probes += 1
+                return super().__contains__(candidate)
+
+        extensions = Extensions({".pkl", ".sample.tar.gz"})
+        match = _member_extension_matcher(extensions)
+        assert match("file" + ".x" * 1000) is None
+        assert extensions.probes <= 1000 + 998
+        assert match("file.pkl.sample.tar.gz.bin") == ".sample.tar.gz"
 
     def test_scan_skipped_oversized_layer_is_inconclusive(self, tmp_path: Path) -> None:
         """A layer outside the inspection budget must be reported as incomplete coverage."""
@@ -2254,6 +2248,7 @@ class TestOciLayerScanner:
         layer_path = tmp_path / "safe-link.tar.gz"
         with tarfile.open(layer_path, "w:gz") as tar:
             tar.addfile(make_tar_link("links/model", "model.bin", tarfile.SYMTYPE))
+            tar.addfile(make_tar_link("links/model" + ".x" * 64 + ".PKLX.bak", "model.bin", tarfile.SYMTYPE))
 
         manifest_path = tmp_path / "safe-link.manifest"
         manifest_path.write_text(json.dumps({"layers": ["safe-link.tar.gz"]}))
@@ -2265,22 +2260,27 @@ class TestOciLayerScanner:
         assert checks == []
 
     @pytest.mark.parametrize(
-        ("link_type", "link_target"),
-        [(tarfile.SYMTYPE, "../payload.bin"), (tarfile.LNKTYPE, "payload.bin")],
-        ids=["symlink", "hardlink"],
+        ("link_type", "link_target", "name"),
+        [
+            (tarfile.SYMTYPE, "../payload.bin", "models/weights.pkl"),
+            (tarfile.LNKTYPE, "payload.bin", "models/weights.pkl"),
+            (tarfile.SYMTYPE, "../payload.bin", "models/weights" + ".x" * 64 + ".PKL.bak"),
+        ],
+        ids=["symlink", "hardlink", "embedded-extension"],
     )
     def test_scan_layer_scans_safe_model_link_targets(
         self,
         tmp_path: Path,
         link_type: bytes,
         link_target: str,
+        name: str,
     ) -> None:
         """Safe in-layer links with model-looking names must not bypass nested scanning."""
         evil_pickle = Path(__file__).parent.parent / "assets/samples/pickles/evil.pickle"
         layer_path = tmp_path / "linked-model.tar.gz"
         with tarfile.open(layer_path, "w:gz") as tar:
             tar.add(evil_pickle, arcname="payload.bin")
-            tar.addfile(make_tar_link("models/weights.pkl", link_target, link_type))
+            tar.addfile(make_tar_link(name, link_target, link_type))
 
         manifest_path = tmp_path / "linked-model.manifest"
         manifest_path.write_text(json.dumps({"layers": [layer_path.name]}))
@@ -2289,10 +2289,7 @@ class TestOciLayerScanner:
 
         assert result.success is False
         critical_issues = [issue for issue in result.issues if issue.severity == IssueSeverity.CRITICAL]
-        assert any(
-            f"{manifest_path}:linked-model.tar.gz:models/weights.pkl" in (issue.location or "")
-            for issue in critical_issues
-        )
+        assert any(f"{manifest_path}:linked-model.tar.gz:{name}" in (issue.location or "") for issue in critical_issues)
 
     @pytest.mark.parametrize("link_target", ["../payload.bin", "/payload.bin"])
     def test_scan_layer_scans_forward_model_symlink_targets(
