@@ -1135,6 +1135,28 @@ def test_dynamic_import_handler_analysis_preserves_class_body_execution_order() 
     assert "os.system" not in _risky_calls(handler_source)
 
 
+@pytest.mark.parametrize(
+    ("statement", "expected_calls"),
+    [("def unused(): del self.load", ["importlib.import_module", "os.system"]), ("del self.load", [])],
+)
+def test_scan_tracks_loader_deletion_in_initializer_scope(
+    tmp_path: Path, statement: str, expected_calls: list[str]
+) -> None:
+    source = (
+        "from importlib import import_module\n"
+        "class Handler:\n"
+        "    def initialize(self, context):\n"
+        "        self.load, *_ = (import_module, context)\n"
+        f"        {statement}\n"
+        "    def handle(self, data, context):\n"
+        "        return self.load('os').system('id')\n"
+    )
+    result = _scan_handler_mar(tmp_path, source.encode(), filename="initializer.mar")
+    (check,) = _checks_named(result, "TorchServe Handler Static Analysis")
+    assert check.status == (CheckStatus.FAILED if expected_calls else CheckStatus.PASSED)
+    assert check.details.get("risky_calls", []) == expected_calls
+
+
 def test_dynamic_import_handler_analysis_replaces_rebound_lifecycle_attributes() -> None:
     handler_source = (
         b"class Handler:\n"

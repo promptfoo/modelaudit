@@ -13,7 +13,8 @@ import shlex
 import stat
 import tempfile
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, ClassVar, Generic, NamedTuple, Protocol, TypeVar
 from urllib.parse import urlparse, urlunparse
@@ -273,6 +274,13 @@ class _DynamicAliasState(NamedTuple):
             self.shadowed.add(name)
 
 
+@dataclass(slots=True)
+class _DynamicScope:
+    kind: str
+    local_names: set[str]
+    state: _DynamicAliasState
+
+
 class _DynamicTryNode(Protocol):
     body: list[ast.stmt]
     handlers: list[ast.ExceptHandler]
@@ -287,6 +295,19 @@ def _canonical_dynamic_helper_name(name: str) -> str:
         "builtins.__import__": "__import__",
         "builtins.getattr": "getattr",
     }.get(name, name)
+
+
+def _normalized_dynamic_calls(roots: Iterable[str]) -> frozenset[str]:
+    return frozenset(name for root in roots if (name := _normalized_high_risk_python_call_name(root)) is not None)
+
+
+def _dynamic_member_calls(roots: frozenset[str], member: str) -> frozenset[str]:
+    return _normalized_dynamic_calls(
+        f"{root}.<dynamic>"
+        if root == _CTYPES_LIBRARY_LOADER_INSTANCE_ROOT and member in {"LoadLibrary", "__getitem__"}
+        else f"{root}.{member}"
+        for root in roots
+    )
 
 
 def redact_manifest_url_reference(value: str) -> str:
@@ -1572,11 +1593,17 @@ class TorchServeMarScanner(BaseScanner):
             return resolved_head
         return ".".join([resolved_head, *tail])
 
-    def _apply_unshadowed_alias(self, call_name: str, aliases: dict[str, str], shadowed_names: set[str]) -> str:
-        """Apply a file-level import alias unless the current scope has rebound its root name."""
-        if call_name.split(".", maxsplit=1)[0] in shadowed_names:
-            return call_name
-        return self._apply_alias(call_name, aliases)
+    def _unshadowed_name(self, name: str | None, state: _DynamicAliasState) -> str | None:
+        """Resolve the root import unless the current scope rebound it."""
+        if name is None or name.split(".", maxsplit=1)[0] in state.shadowed:
+            return None
+        return self._apply_alias(name, state.imports)
+
+    def _loader_names(self, name: str | None, state: _DynamicAliasState) -> frozenset[str]:
+        if name is not None and name in state.loaders:
+            return state.loaders[name]
+        resolved = self._unshadowed_name(name, state)
+        return frozenset({resolved}) if resolved is not None else frozenset()
 
     def _parse_python_source(self, source_bytes: bytes) -> tuple[ast.Module | None, str | None]:
         try:
@@ -1692,179 +1719,14 @@ class TorchServeMarScanner(BaseScanner):
         return set()
 
     @staticmethod
-    def _callable_local_binding_names(
-        node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
-    ) -> set[str]:
-        """Return names Python treats as local bindings in a callable body."""
-
-        class LocalBindingVisitor(ast.NodeVisitor):
-            def __init__(self) -> None:
-                self.bound_names: set[str] = set()
-                self.global_names: set[str] = set()
-                self.nonlocal_names: set[str] = set()
-
-            def _bind_target(self, target: ast.AST) -> None:
-                if isinstance(target, ast.Name):
-                    self.bound_names.add(target.id)
-                elif isinstance(target, ast.Starred):
-                    self._bind_target(target.value)
-                elif isinstance(target, ast.Tuple | ast.List):
-                    for child_target in target.elts:
-                        self._bind_target(child_target)
-
-            def visit_Global(self, declaration: ast.Global) -> None:
-                self.global_names.update(declaration.names)
-
-            def visit_Nonlocal(self, declaration: ast.Nonlocal) -> None:
-                self.nonlocal_names.update(declaration.names)
-
-            def visit_Assign(self, assignment: ast.Assign) -> None:
-                self.visit(assignment.value)
-                for target in assignment.targets:
-                    self._bind_target(target)
-
-            def visit_AnnAssign(self, assignment: ast.AnnAssign) -> None:
-                self._bind_target(assignment.target)
-                self.visit(assignment.annotation)
-                if assignment.value is not None:
-                    self.visit(assignment.value)
-
-            def visit_AugAssign(self, assignment: ast.AugAssign) -> None:
-                self._bind_target(assignment.target)
-                self.visit(assignment.value)
-
-            def visit_NamedExpr(self, expression: ast.NamedExpr) -> None:
-                self.visit(expression.value)
-                self._bind_target(expression.target)
-
-            def _visit_for_binding(self, loop: ast.For | ast.AsyncFor) -> None:
-                self.visit(loop.iter)
-                self._bind_target(loop.target)
-                for statement in [*loop.body, *loop.orelse]:
-                    self.visit(statement)
-
-            def visit_For(self, loop: ast.For) -> None:
-                self._visit_for_binding(loop)
-
-            def visit_AsyncFor(self, loop: ast.AsyncFor) -> None:
-                self._visit_for_binding(loop)
-
-            def _visit_with_binding(self, context: ast.With | ast.AsyncWith) -> None:
-                for item in context.items:
-                    self.visit(item.context_expr)
-                    if item.optional_vars is not None:
-                        self._bind_target(item.optional_vars)
-                for statement in context.body:
-                    self.visit(statement)
-
-            def visit_With(self, context: ast.With) -> None:
-                self._visit_with_binding(context)
-
-            def visit_AsyncWith(self, context: ast.AsyncWith) -> None:
-                self._visit_with_binding(context)
-
-            def visit_Import(self, import_node: ast.Import) -> None:
-                for alias in import_node.names:
-                    self.bound_names.add(alias.asname or alias.name.split(".", maxsplit=1)[0])
-
-            def visit_ImportFrom(self, import_node: ast.ImportFrom) -> None:
-                for alias in import_node.names:
-                    if alias.name != "*":
-                        self.bound_names.add(alias.asname or alias.name)
-
-            def visit_ExceptHandler(self, handler: ast.ExceptHandler) -> None:
-                if handler.type is not None:
-                    self.visit(handler.type)
-                if handler.name is not None:
-                    self.bound_names.add(handler.name)
-                for statement in handler.body:
-                    self.visit(statement)
-
-            def visit_Delete(self, delete_node: ast.Delete) -> None:
-                for target in delete_node.targets:
-                    self._bind_target(target)
-
-            def _bind_pattern(self, pattern: ast.pattern) -> None:
-                if isinstance(pattern, ast.MatchAs):
-                    if pattern.pattern is not None:
-                        self._bind_pattern(pattern.pattern)
-                    if pattern.name is not None:
-                        self.bound_names.add(pattern.name)
-                elif isinstance(pattern, ast.MatchStar):
-                    if pattern.name is not None:
-                        self.bound_names.add(pattern.name)
-                elif isinstance(pattern, ast.MatchMapping):
-                    for child_pattern in pattern.patterns:
-                        self._bind_pattern(child_pattern)
-                    if pattern.rest is not None:
-                        self.bound_names.add(pattern.rest)
-                elif isinstance(pattern, ast.MatchSequence | ast.MatchOr):
-                    for child_pattern in pattern.patterns:
-                        self._bind_pattern(child_pattern)
-                elif isinstance(pattern, ast.MatchClass):
-                    for child_pattern in [*pattern.patterns, *pattern.kwd_patterns]:
-                        self._bind_pattern(child_pattern)
-
-            def visit_Match(self, match_node: ast.Match) -> None:
-                self.visit(match_node.subject)
-                for case in match_node.cases:
-                    self._bind_pattern(case.pattern)
-                    if case.guard is not None:
-                        self.visit(case.guard)
-                    for statement in case.body:
-                        self.visit(statement)
-
-            def visit_FunctionDef(self, function: ast.FunctionDef) -> None:
-                self.bound_names.add(function.name)
-
-            def visit_AsyncFunctionDef(self, function: ast.AsyncFunctionDef) -> None:
-                self.bound_names.add(function.name)
-
-            def visit_ClassDef(self, class_node: ast.ClassDef) -> None:
-                self.bound_names.add(class_node.name)
-
-            def visit_Lambda(self, node: ast.Lambda) -> None:
-                return
-
-        collector = LocalBindingVisitor()
-        if isinstance(node, ast.Lambda):
-            collector.visit(node.body)
-        else:
-            for statement in node.body:
-                collector.visit(statement)
-        return collector.bound_names - collector.global_names - collector.nonlocal_names
-
-    @staticmethod
-    def _callable_declaration_names(
-        node: ast.FunctionDef | ast.AsyncFunctionDef,
-    ) -> tuple[set[str], set[str]]:
-        class DeclarationVisitor(ast.NodeVisitor):
-            def __init__(self) -> None:
-                self.global_names: set[str] = set()
-                self.nonlocal_names: set[str] = set()
-
-            def visit_Global(self, declaration: ast.Global) -> None:
-                self.global_names.update(declaration.names)
-
-            def visit_Nonlocal(self, declaration: ast.Nonlocal) -> None:
-                self.nonlocal_names.update(declaration.names)
-
-            def visit_FunctionDef(self, function: ast.FunctionDef) -> None:
-                return
-
-            def visit_AsyncFunctionDef(self, function: ast.AsyncFunctionDef) -> None:
-                return
-
-            def visit_ClassDef(self, class_node: ast.ClassDef) -> None:
-                return
-
-            def visit_Lambda(self, lambda_node: ast.Lambda) -> None:
-                return
-
-        visitor = DeclarationVisitor()
-        for statement in node.body:
-            visitor.visit(statement)
-        return visitor.global_names, visitor.nonlocal_names
+    def _pattern_binding_names(pattern: ast.pattern) -> Iterator[str]:
+        for child in ast.iter_child_nodes(pattern):
+            if isinstance(child, ast.pattern):
+                yield from TorchServeMarScanner._pattern_binding_names(child)
+        if isinstance(pattern, ast.MatchAs | ast.MatchStar) and pattern.name is not None:
+            yield pattern.name
+        elif isinstance(pattern, ast.MatchMapping) and pattern.rest is not None:
+            yield pattern.rest
 
     @staticmethod
     def _callable_return_values(node: ast.FunctionDef) -> list[ast.expr]:
@@ -2012,16 +1874,7 @@ class TorchServeMarScanner(BaseScanner):
                 module_names.update({module_name, module_name.split(".", maxsplit=1)[0]})
         return frozenset(module_names)
 
-    def _dynamic_import_module_names(
-        self,
-        node: ast.AST,
-        aliases: dict[str, str],
-        import_loader_aliases: dict[str, frozenset[str]],
-        shadowed_names: set[str],
-    ) -> frozenset[str]:
-        if not isinstance(node, ast.Call):
-            return frozenset()
-
+    def _dynamic_import_module_names(self, node: ast.Call, state: _DynamicAliasState) -> frozenset[str]:
         helper_node = node.func
         while True:
             if isinstance(helper_node, ast.NamedExpr):
@@ -2033,87 +1886,40 @@ class TorchServeMarScanner(BaseScanner):
                     helper_node = selected_helper
                     continue
             break
-        helper_name = self._resolve_call_name(helper_node)
-        if helper_name is None:
-            return frozenset()
-
-        resolved_helper_names = import_loader_aliases.get(helper_name)
-        if resolved_helper_names is None:
-            if helper_name.split(".", maxsplit=1)[0] in shadowed_names:
-                return frozenset()
-            resolved_helper_names = frozenset({self._apply_alias(helper_name, aliases)})
-        resolved_helper_names = frozenset(
-            _canonical_dynamic_helper_name(resolved_helper_name) for resolved_helper_name in resolved_helper_names
-        )
+        helper_names = self._loader_names(self._resolve_call_name(helper_node), state)
+        resolved_helper_names = frozenset(_canonical_dynamic_helper_name(name) for name in helper_names)
         return self._module_names_for_import_helpers(node, resolved_helper_names & _DYNAMIC_IMPORT_HELPERS)
 
-    def _resolve_dynamic_import_roots(
-        self,
-        node: ast.AST,
-        aliases: dict[str, str],
-        module_aliases: dict[str, frozenset[str]],
-        import_loader_aliases: dict[str, frozenset[str]],
-        shadowed_names: set[str],
-    ) -> frozenset[str]:
+    def _resolve_dynamic_import_roots(self, node: ast.AST, state: _DynamicAliasState) -> frozenset[str]:
         if isinstance(node, ast.Name):
-            return module_aliases.get(node.id, frozenset())
+            return state.modules.get(node.id, frozenset())
         if isinstance(node, ast.NamedExpr):
-            return self._resolve_dynamic_import_roots(
-                node.value,
-                aliases,
-                module_aliases,
-                import_loader_aliases,
-                shadowed_names,
-            )
+            return self._resolve_dynamic_import_roots(node.value, state)
         if isinstance(node, ast.Subscript):
             selected_value = self._literal_subscript_value(node)
             if selected_value is not None:
-                return self._resolve_dynamic_import_roots(
-                    selected_value,
-                    aliases,
-                    module_aliases,
-                    import_loader_aliases,
-                    shadowed_names,
-                )
+                return self._resolve_dynamic_import_roots(selected_value, state)
             container_name = self._resolve_call_name(node.value)
             key_name = self._static_string_value(node.slice)
             if container_name is not None and key_name is not None:
                 mapped_name = f"{container_name}.{key_name}"
-                if mapped_name in module_aliases:
-                    return module_aliases[mapped_name]
+                if mapped_name in state.modules:
+                    return state.modules[mapped_name]
         if isinstance(node, ast.Attribute):
             attribute_name = self._resolve_call_name(node)
-            if attribute_name is not None and attribute_name in module_aliases:
-                return module_aliases[attribute_name]
-            parents = self._resolve_dynamic_import_roots(
-                node.value,
-                aliases,
-                module_aliases,
-                import_loader_aliases,
-                shadowed_names,
-            )
+            if attribute_name is not None and attribute_name in state.modules:
+                return state.modules[attribute_name]
+            parents = self._resolve_dynamic_import_roots(node.value, state)
             if parents:
                 return frozenset(f"{parent}.{node.attr}" for parent in parents)
 
-        module_names = self._dynamic_import_module_names(node, aliases, import_loader_aliases, shadowed_names)
-        if module_names:
-            return module_names
         if isinstance(node, ast.Call):
-            factory_roots = self._resolve_dynamic_import_roots(
-                node.func,
-                aliases,
-                module_aliases,
-                import_loader_aliases,
-                shadowed_names,
-            )
+            module_names = self._dynamic_import_module_names(node, state)
+            if module_names:
+                return module_names
+            factory_roots = self._resolve_dynamic_import_roots(node.func, state)
             if isinstance(node.func, ast.Call):
-                factory_roots |= self._resolve_dynamic_import_getattr_roots(
-                    node.func,
-                    aliases,
-                    module_aliases,
-                    import_loader_aliases,
-                    shadowed_names,
-                )
+                factory_roots |= self._resolve_dynamic_import_getattr_roots(node.func, state)
             retained_roots = set(self._module_names_for_import_helpers(node, factory_roots & _DYNAMIC_IMPORT_HELPERS))
             retained_roots.update(root for root in factory_roots if root == "webbrowser.get")
             if "ctypes.LibraryLoader" in factory_roots:
@@ -2122,55 +1928,28 @@ class TorchServeMarScanner(BaseScanner):
                     if keyword.arg == "dlltype" and dlltype_node is None:
                         dlltype_node = keyword.value
                 if dlltype_node is not None:
-                    dlltype_roots = self._resolve_dynamic_import_roots(
-                        dlltype_node,
-                        aliases,
-                        module_aliases,
-                        import_loader_aliases,
-                        shadowed_names,
-                    )
+                    dlltype_roots = self._resolve_dynamic_import_roots(dlltype_node, state)
                     if dlltype_roots & (_CTYPES_LIBRARY_LOADER_TYPES | _CTYPES_LIBRARY_LOADER_TYPE_ALIASES):
                         retained_roots.add(_CTYPES_LIBRARY_LOADER_INSTANCE_ROOT)
             return frozenset(retained_roots)
         return frozenset()
 
-    def _resolve_dynamic_import_getattr_calls(
-        self,
-        node: ast.Call,
-        aliases: dict[str, str],
-        module_aliases: dict[str, frozenset[str]],
-        import_loader_aliases: dict[str, frozenset[str]],
-        shadowed_names: set[str],
-    ) -> frozenset[str]:
-        roots = self._resolve_dynamic_import_getattr_roots(
-            node,
-            aliases,
-            module_aliases,
-            import_loader_aliases,
-            shadowed_names,
-        )
-        return frozenset(
-            call_name for root in roots if (call_name := _normalized_high_risk_python_call_name(root)) is not None
-        )
+    def _namespace_target_roots(self, target: ast.AST, state: _DynamicAliasState) -> frozenset[str]:
+        roots = self._resolve_dynamic_import_roots(target, state)
+        name = self._resolve_call_name(target)
+        if name is not None:
+            head = name.split(".", maxsplit=1)[0]
+            if head in state.imports and head not in state.shadowed:
+                roots |= frozenset({self._apply_alias(name, state.imports)})
+        return roots
 
-    def _resolve_dynamic_namespace_mapping_roots(
-        self,
-        node: ast.AST,
-        aliases: dict[str, str],
-        module_aliases: dict[str, frozenset[str]],
-        import_loader_aliases: dict[str, frozenset[str]],
-        shadowed_names: set[str],
-    ) -> frozenset[str]:
+    def _resolve_dynamic_namespace_mapping_roots(self, node: ast.AST, state: _DynamicAliasState) -> frozenset[str]:
         target_node: ast.AST | None = None
         if isinstance(node, ast.Attribute) and node.attr == "__dict__":
             target_node = node.value
         elif isinstance(node, ast.Call):
             helper_name = self._resolve_call_name(node.func)
-            resolved_helper_name = (
-                self._apply_unshadowed_alias(helper_name, aliases, shadowed_names)
-                if helper_name is not None and helper_name.split(".", maxsplit=1)[0] not in shadowed_names
-                else None
-            )
+            resolved_helper_name = self._unshadowed_name(helper_name, state)
             expanded_args = self._expanded_literal_call_arguments(node.args)
             if (
                 resolved_helper_name in _DYNAMIC_NAMESPACE_HELPERS
@@ -2182,43 +1961,17 @@ class TorchServeMarScanner(BaseScanner):
         if target_node is None:
             return frozenset()
 
-        module_names = self._resolve_dynamic_import_roots(
-            target_node,
-            aliases,
-            module_aliases,
-            import_loader_aliases,
-            shadowed_names,
-        )
-        target_name = self._resolve_call_name(target_node)
-        if (
-            target_name is not None
-            and target_name.split(".", maxsplit=1)[0] not in shadowed_names
-            and target_name.split(".", maxsplit=1)[0] in aliases
-        ):
-            module_names |= frozenset({self._apply_alias(target_name, aliases)})
-        return module_names
+        return self._namespace_target_roots(target_node, state)
 
-    def _resolve_dynamic_import_getattr_roots(
-        self,
-        node: ast.Call,
-        aliases: dict[str, str],
-        module_aliases: dict[str, frozenset[str]],
-        import_loader_aliases: dict[str, frozenset[str]],
-        shadowed_names: set[str],
-    ) -> frozenset[str]:
+    def _resolve_dynamic_import_getattr_roots(self, node: ast.Call, state: _DynamicAliasState) -> frozenset[str]:
         helper_name = self._resolve_call_name(node.func)
         if helper_name is not None:
-            if helper_name.split(".", maxsplit=1)[0] in shadowed_names:
+            resolved = self._unshadowed_name(helper_name, state)
+            if resolved is None:
                 return frozenset()
-            resolved_helper_names = frozenset({self._apply_alias(helper_name, aliases)})
+            resolved_helper_names = frozenset({resolved})
         else:
-            resolved_helper_names = self._resolve_dynamic_import_roots(
-                node.func,
-                aliases,
-                module_aliases,
-                import_loader_aliases,
-                shadowed_names,
-            )
+            resolved_helper_names = self._resolve_dynamic_import_roots(node.func, state)
         if not resolved_helper_names & _DYNAMIC_GETATTR_HELPERS:
             return frozenset()
         expanded_args = self._expanded_literal_call_arguments(node.args)
@@ -2228,20 +1981,7 @@ class TorchServeMarScanner(BaseScanner):
         target_node = expanded_args[0]
         attr_node = expanded_args[1]
 
-        module_names = self._resolve_dynamic_import_roots(
-            target_node,
-            aliases,
-            module_aliases,
-            import_loader_aliases,
-            shadowed_names,
-        )
-        target_name = self._resolve_call_name(target_node)
-        if (
-            target_name is not None
-            and target_name.split(".", maxsplit=1)[0] not in shadowed_names
-            and target_name.split(".", maxsplit=1)[0] in aliases
-        ):
-            module_names |= frozenset({self._apply_alias(target_name, aliases)})
+        module_names = self._namespace_target_roots(target_node, state)
         attr_name = self._static_string_value(attr_node)
         resolved_roots = (
             frozenset(f"{module_name}.{attr_name}" for module_name in module_names)
@@ -2257,197 +1997,64 @@ class TorchServeMarScanner(BaseScanner):
             )
         )
         if len(expanded_args) == 3 and not attribute_is_known_present:
-            resolved_roots |= self._resolve_dynamic_import_roots(
-                expanded_args[2],
-                aliases,
-                module_aliases,
-                import_loader_aliases,
-                shadowed_names,
-            )
+            resolved_roots |= self._resolve_dynamic_import_roots(expanded_args[2], state)
         return resolved_roots
 
-    def _resolve_dynamic_import_execution_calls(
-        self,
-        node: ast.AST,
-        aliases: dict[str, str],
-        module_aliases: dict[str, frozenset[str]],
-        callable_aliases: dict[str, frozenset[str]],
-        import_loader_aliases: dict[str, frozenset[str]],
-        shadowed_names: set[str],
-    ) -> frozenset[str]:
-        if isinstance(node, ast.Name):
-            call_names = set(callable_aliases.get(node.id, frozenset()))
-            if node.id not in shadowed_names:
-                resolved_name = self._apply_alias(node.id, aliases)
-                if normalized_name := _normalized_high_risk_python_call_name(resolved_name):
-                    call_names.add(normalized_name)
-            return frozenset(call_names)
-
+    def _resolve_dynamic_import_execution_calls(self, node: ast.AST, state: _DynamicAliasState) -> frozenset[str]:
         if isinstance(node, ast.NamedExpr):
-            return self._resolve_dynamic_import_execution_calls(
-                node.value,
-                aliases,
-                module_aliases,
-                callable_aliases,
-                import_loader_aliases,
-                shadowed_names,
-            )
+            return self._resolve_dynamic_import_execution_calls(node.value, state)
 
-        if isinstance(node, ast.Attribute):
-            attribute_name = self._resolve_call_name(node)
-            direct_call_names = set(callable_aliases.get(attribute_name, frozenset())) if attribute_name else set()
-            if (
-                attribute_name is not None
-                and attribute_name not in shadowed_names
-                and attribute_name.split(".", maxsplit=1)[0] not in shadowed_names
-            ):
-                resolved_name = self._apply_alias(attribute_name, aliases)
-                if normalized_name := _normalized_high_risk_python_call_name(resolved_name):
-                    direct_call_names.add(normalized_name)
-            if node.attr == "__call__":
-                direct_call_names.update(
-                    self._resolve_dynamic_import_execution_calls(
-                        node.value,
-                        aliases,
-                        module_aliases,
-                        callable_aliases,
-                        import_loader_aliases,
-                        shadowed_names,
-                    )
-                )
-            module_names = self._resolve_dynamic_import_roots(
-                node.value,
-                aliases,
-                module_aliases,
-                import_loader_aliases,
-                shadowed_names,
-            )
-            direct_call_names.update(
-                call_name
-                for module_name in module_names
-                if (
-                    call_name := _normalized_high_risk_python_call_name(
-                        f"{module_name}.<dynamic>"
-                        if module_name == _CTYPES_LIBRARY_LOADER_INSTANCE_ROOT
-                        and node.attr in {"LoadLibrary", "__getitem__"}
-                        else f"{module_name}.{node.attr}"
-                    )
-                )
-                is not None
-            )
-            return frozenset(direct_call_names)
+        if isinstance(node, ast.Name | ast.Attribute):
+            name = self._resolve_call_name(node)
+            direct_calls = set(state.callables.get(name, frozenset())) if name is not None else set()
+            if name is not None and name not in state.shadowed:
+                resolved = self._unshadowed_name(name, state)
+                if resolved is not None and (normalized := _normalized_high_risk_python_call_name(resolved)):
+                    direct_calls.add(normalized)
+            if isinstance(node, ast.Attribute):
+                if node.attr == "__call__":
+                    direct_calls.update(self._resolve_dynamic_import_execution_calls(node.value, state))
+                parents = self._resolve_dynamic_import_roots(node.value, state)
+                direct_calls.update(_dynamic_member_calls(parents, node.attr))
+            return frozenset(direct_calls)
 
         if isinstance(node, ast.Subscript):
             selected_value = self._literal_subscript_value(node)
             if selected_value is not None:
-                return self._resolve_dynamic_import_execution_calls(
-                    selected_value,
-                    aliases,
-                    module_aliases,
-                    callable_aliases,
-                    import_loader_aliases,
-                    shadowed_names,
-                )
+                return self._resolve_dynamic_import_execution_calls(selected_value, state)
             container_name = self._resolve_call_name(node.value)
             key_name = self._static_string_value(node.slice)
             if container_name is not None and key_name is not None:
                 mapped_name = f"{container_name}.{key_name}"
-                if mapped_name in callable_aliases:
-                    return callable_aliases[mapped_name]
-            namespace_module_names = self._resolve_dynamic_namespace_mapping_roots(
-                node.value,
-                aliases,
-                module_aliases,
-                import_loader_aliases,
-                shadowed_names,
-            )
-            attr_name = self._static_string_value(node.slice)
-            if namespace_module_names and attr_name is not None:
-                return frozenset(
-                    call_name
-                    for module_name in namespace_module_names
-                    if (call_name := _normalized_high_risk_python_call_name(f"{module_name}.{attr_name}")) is not None
-                )
-            module_names = self._resolve_dynamic_import_roots(
-                node.value,
-                aliases,
-                module_aliases,
-                import_loader_aliases,
-                shadowed_names,
-            )
-            return frozenset(
-                call_name
-                for module_name in module_names
-                if (
-                    call_name := _normalized_high_risk_python_call_name(
-                        f"{module_name}.<dynamic>"
-                        if module_name == _CTYPES_LIBRARY_LOADER_INSTANCE_ROOT
-                        else f"{module_name}.__getitem__"
-                    )
-                )
-                is not None
-            )
+                if mapped_name in state.callables:
+                    return state.callables[mapped_name]
+            namespace_module_names = self._resolve_dynamic_namespace_mapping_roots(node.value, state)
+            if namespace_module_names and key_name is not None:
+                return _normalized_dynamic_calls(f"{name}.{key_name}" for name in namespace_module_names)
+            parents = self._resolve_dynamic_import_roots(node.value, state)
+            return _dynamic_member_calls(parents, "__getitem__")
 
         if isinstance(node, ast.Call):
-            call_names = set(
-                self._resolve_dynamic_import_getattr_calls(
-                    node,
-                    aliases,
-                    module_aliases,
-                    import_loader_aliases,
-                    shadowed_names,
-                )
-            )
+            call_names = set(_normalized_dynamic_calls(self._resolve_dynamic_import_getattr_roots(node, state)))
             if isinstance(node.func, ast.Attribute) and node.func.attr == "get":
                 expanded_args = self._expanded_literal_call_arguments(node.args)
                 if expanded_args is not None and len(expanded_args) in {1, 2} and not node.keywords:
-                    module_names = self._resolve_dynamic_namespace_mapping_roots(
-                        node.func.value,
-                        aliases,
-                        module_aliases,
-                        import_loader_aliases,
-                        shadowed_names,
-                    )
+                    module_names = self._resolve_dynamic_namespace_mapping_roots(node.func.value, state)
                     attr_name = self._static_string_value(expanded_args[0])
                     if attr_name is not None:
-                        call_names.update(
-                            call_name
-                            for module_name in module_names
-                            if (call_name := _normalized_high_risk_python_call_name(f"{module_name}.{attr_name}"))
-                            is not None
-                        )
+                        call_names.update(_normalized_dynamic_calls(f"{name}.{attr_name}" for name in module_names))
                     if len(expanded_args) == 2:
-                        call_names.update(
-                            self._resolve_dynamic_import_execution_calls(
-                                expanded_args[1],
-                                aliases,
-                                module_aliases,
-                                callable_aliases,
-                                import_loader_aliases,
-                                shadowed_names,
-                            )
-                        )
+                        call_names.update(self._resolve_dynamic_import_execution_calls(expanded_args[1], state))
             if (
                 isinstance(node.func, ast.Attribute)
                 and node.func.attr == "__getattribute__"
                 and len(node.args) == 1
                 and not node.keywords
             ):
-                module_names = self._resolve_dynamic_import_roots(
-                    node.func.value,
-                    aliases,
-                    module_aliases,
-                    import_loader_aliases,
-                    shadowed_names,
-                )
+                module_names = self._resolve_dynamic_import_roots(node.func.value, state)
                 attr_name = self._static_string_value(node.args[0])
                 if attr_name is not None:
-                    call_names.update(
-                        call_name
-                        for module_name in module_names
-                        if (call_name := _normalized_high_risk_python_call_name(f"{module_name}.{attr_name}"))
-                        is not None
-                    )
+                    call_names.update(_normalized_dynamic_calls(f"{name}.{attr_name}" for name in module_names))
             return frozenset(call_names)
 
         return frozenset()
@@ -2455,11 +2062,131 @@ class TorchServeMarScanner(BaseScanner):
     def _find_dynamic_import_execution_calls(self, tree: ast.AST) -> set[str]:
         scanner = self
 
+        class CallableBindings(ast.NodeVisitor):
+            """Collect declarations and writes in one callable, skipping nested scopes."""
+
+            def __init__(
+                self,
+                node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+                receiver_name: str | None = None,
+            ) -> None:
+                self.local_names: set[str] = set()
+                self.global_names: set[str] = set()
+                self.nonlocal_names: set[str] = set()
+                self.receiver_name = receiver_name
+                self.receiver_attributes: set[str] = set()
+                if isinstance(node, ast.Lambda):
+                    self.visit(node.body)
+                else:
+                    for statement in node.body:
+                        self.visit(statement)
+
+                args = node.args
+                parameters = {arg.arg for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]}
+                if args.vararg is not None:
+                    parameters.add(args.vararg.arg)
+                if args.kwarg is not None:
+                    parameters.add(args.kwarg.arg)
+                self.local_names = parameters | (self.local_names - self.global_names - self.nonlocal_names)
+
+            def _bind_target(self, target: ast.AST) -> None:
+                if isinstance(target, ast.Name):
+                    self.local_names.add(target.id)
+                elif isinstance(target, ast.Attribute) and self.receiver_name is not None:
+                    name = scanner._resolve_call_name(target)
+                    if name is not None and name.startswith(f"{self.receiver_name}."):
+                        self.receiver_attributes.add(name)
+                elif isinstance(target, ast.Starred):
+                    self._bind_target(target.value)
+                elif isinstance(target, ast.Tuple | ast.List):
+                    for child_target in target.elts:
+                        self._bind_target(child_target)
+
+            def visit_Global(self, declaration: ast.Global) -> None:
+                self.global_names.update(declaration.names)
+
+            def visit_Nonlocal(self, declaration: ast.Nonlocal) -> None:
+                self.nonlocal_names.update(declaration.names)
+
+            def visit_Assign(self, assignment: ast.Assign) -> None:
+                self.visit(assignment.value)
+                for target in assignment.targets:
+                    self._bind_target(target)
+
+            def visit_AnnAssign(self, assignment: ast.AnnAssign) -> None:
+                self._bind_target(assignment.target)
+                self.visit(assignment.annotation)
+                if assignment.value is not None:
+                    self.visit(assignment.value)
+
+            def visit_AugAssign(self, assignment: ast.AugAssign) -> None:
+                self._bind_target(assignment.target)
+                self.visit(assignment.value)
+
+            def visit_NamedExpr(self, expression: ast.NamedExpr) -> None:
+                self.visit(expression.value)
+                self._bind_target(expression.target)
+
+            def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
+                self.visit(node.iter)
+                self._bind_target(node.target)
+                for statement in [*node.body, *node.orelse]:
+                    self.visit(statement)
+
+            visit_AsyncFor = visit_For
+
+            def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
+                for item in node.items:
+                    self.visit(item.context_expr)
+                    if item.optional_vars is not None:
+                        self._bind_target(item.optional_vars)
+                for statement in node.body:
+                    self.visit(statement)
+
+            visit_AsyncWith = visit_With
+
+            def visit_Import(self, import_node: ast.Import) -> None:
+                for alias in import_node.names:
+                    self.local_names.add(alias.asname or alias.name.split(".", maxsplit=1)[0])
+
+            def visit_ImportFrom(self, import_node: ast.ImportFrom) -> None:
+                for alias in import_node.names:
+                    if alias.name != "*":
+                        self.local_names.add(alias.asname or alias.name)
+
+            def visit_ExceptHandler(self, handler: ast.ExceptHandler) -> None:
+                if handler.type is not None:
+                    self.visit(handler.type)
+                if handler.name is not None:
+                    self.local_names.add(handler.name)
+                for statement in handler.body:
+                    self.visit(statement)
+
+            def visit_Delete(self, delete_node: ast.Delete) -> None:
+                for target in delete_node.targets:
+                    self._bind_target(target)
+
+            def visit_Match(self, match_node: ast.Match) -> None:
+                self.visit(match_node.subject)
+                for case in match_node.cases:
+                    self.local_names.update(scanner._pattern_binding_names(case.pattern))
+                    if case.guard is not None:
+                        self.visit(case.guard)
+                    for statement in case.body:
+                        self.visit(statement)
+
+            def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
+                self.local_names.add(node.name)
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+            visit_ClassDef = visit_FunctionDef
+
+            def visit_Lambda(self, node: ast.Lambda) -> None:
+                return
+
         class DynamicImportExecutionVisitor(ast.NodeVisitor):
             def __init__(self) -> None:
-                self.alias_stack = [_DynamicAliasState.empty()]
-                self.scope_kind_stack: list[str] = ["module"]
-                self.local_binding_name_stack: list[set[str]] = [set()]
+                self.scopes = [_DynamicScope("module", set(), _DynamicAliasState.empty())]
                 self.function_definition_states: dict[int, _DynamicAliasState] = {}
                 self.class_parent_state_stack: list[_DynamicAliasState] = []
                 self.class_name_stack: list[str] = []
@@ -2472,7 +2199,8 @@ class TorchServeMarScanner(BaseScanner):
                 self.active_lambda_return_ids: set[int] = set()
                 self.active_function_ids: set[int] = set()
                 self.active_function_return_ids: set[int] = set()
-                self.called_function_global_persistence_stack: list[bool] = []
+                # Nested calls inherit whether the outermost call can update the module.
+                self.persist_global_writes: bool | None = None
                 self.risky_calls: set[str] = set()
                 self.collecting_module_bindings = False
                 self.collecting_class_attribute_bindings = False
@@ -2501,50 +2229,14 @@ class TorchServeMarScanner(BaseScanner):
                                 self.post_definition_class_attributes.add(target_name)
 
             @property
-            def module_aliases(self) -> dict[str, frozenset[str]]:
-                return self.alias_stack[-1].modules
-
-            @property
-            def callable_aliases(self) -> dict[str, frozenset[str]]:
-                return self.alias_stack[-1].callables
-
-            @property
-            def import_loader_aliases(self) -> dict[str, frozenset[str]]:
-                return self.alias_stack[-1].loaders
-
-            @property
-            def import_aliases(self) -> dict[str, str]:
-                return self.alias_stack[-1].imports
-
-            @property
-            def shadowed_names(self) -> set[str]:
-                return self.alias_stack[-1].shadowed
-
-            @property
-            def lazy_generator_aliases(self) -> _DynamicGeneratorAliases:
-                return self.alias_stack[-1].generators
-
-            @property
-            def static_truthiness_aliases(self) -> dict[str, bool]:
-                return self.alias_stack[-1].truthiness
-
-            @property
-            def lambda_aliases(self) -> _DynamicLambdaAliases:
-                return self.alias_stack[-1].lambdas
-
-            @property
-            def literal_iterable_aliases(self) -> _DynamicLiteralIterableAliases:
-                return self.alias_stack[-1].iterables
-
-            @property
-            def function_definitions(self) -> _DynamicFunctionAliases:
-                return self.alias_stack[-1].functions
+            def state(self) -> _DynamicAliasState:
+                return self.scopes[-1].state
 
             def _snapshot_state(self) -> _DynamicAliasState:
-                return self.alias_stack[-1].copy()
+                return self.state.copy()
 
             def _restore_state(self, state: _DynamicAliasState) -> None:
-                self.alias_stack[-1] = state.copy()
+                self.scopes[-1].state = state.copy()
 
             @staticmethod
             def _merge_possible_aliases(
@@ -2615,37 +2307,19 @@ class TorchServeMarScanner(BaseScanner):
 
             def _push_scope(
                 self,
-                parameters: set[str],
+                local_names: set[str],
                 inherited_state: _DynamicAliasState | None = None,
                 scope_kind: str = "function",
             ) -> None:
-                state = inherited_state or self.alias_stack[-1]
-                self.alias_stack.append(state.copy())
-                self.scope_kind_stack.append(scope_kind)
-                self.local_binding_name_stack.append(set(parameters))
-                for parameter in parameters:
-                    self._invalidate_name(parameter)
+                state = inherited_state or self.state
+                self.scopes.append(_DynamicScope(scope_kind, local_names, state.copy()))
+                for name in local_names:
+                    self._invalidate_name(name)
 
             def _inherit_class_attribute_bindings(self, receiver_name: str | None) -> None:
                 if receiver_name is not None and self.class_name_stack:
                     state = self.class_attribute_states[self.class_name_stack[-1]]
-                    self.alias_stack[-1].merge_class_attributes(state, receiver=receiver_name)
-
-            def _pop_scope(self) -> None:
-                self.alias_stack.pop()
-                self.scope_kind_stack.pop()
-                self.local_binding_name_stack.pop()
-
-            @staticmethod
-            def _parameter_names(args: ast.arguments) -> set[str]:
-                parameters: set[str] = set()
-                positional_args = [*args.posonlyargs, *args.args, *args.kwonlyargs]
-                parameters.update(arg.arg for arg in positional_args)
-                if args.vararg is not None:
-                    parameters.add(args.vararg.arg)
-                if args.kwarg is not None:
-                    parameters.add(args.kwarg.arg)
-                return parameters
+                    self.state.merge_class_attributes(state, receiver=receiver_name)
 
             @staticmethod
             def _parameter_default_bindings(args: ast.arguments) -> list[tuple[str, ast.expr]]:
@@ -2666,15 +2340,15 @@ class TorchServeMarScanner(BaseScanner):
                 ]
 
             def _callable_inherited_state(self) -> _DynamicAliasState:
-                if self.scope_kind_stack[-1] == "module":
+                if self.scopes[-1].kind == "module":
                     inherited_state = self.module_binding_state or self._snapshot_state()
-                elif self.scope_kind_stack[-1] == "class":
+                elif self.scopes[-1].kind == "class":
                     inherited_state = self.class_parent_state_stack[-1]
-                elif self.scope_kind_stack[-1] == "function":
+                elif self.scopes[-1].kind == "function":
                     inherited_state = self.function_binding_state_stack[-1]
                 else:
                     inherited_state = self._snapshot_state()
-                return inherited_state._replace(functions=dict(self.function_definitions))
+                return inherited_state._replace(functions=dict(self.state.functions))
 
             def _record_class_attribute_binding(self, name: str, *, replace: bool = False) -> None:
                 if not self.class_name_stack:
@@ -2682,7 +2356,7 @@ class TorchServeMarScanner(BaseScanner):
                 state = self.class_attribute_states[self.class_name_stack[-1]]
                 if replace:
                     state.clear_binding(name)
-                state.merge_class_attributes(self.alias_stack[-1], attribute=name)
+                state.merge_class_attributes(self.state, attribute=name)
 
             def _seed_class_attribute_bindings(
                 self,
@@ -2712,13 +2386,8 @@ class TorchServeMarScanner(BaseScanner):
 
             def _resolved_static_truthiness(self, node: ast.AST) -> bool | None:
                 if isinstance(node, ast.Name):
-                    return self.static_truthiness_aliases.get(node.id)
-                if isinstance(node, ast.Call) and scanner._dynamic_import_module_names(
-                    node,
-                    self.import_aliases,
-                    self.import_loader_aliases,
-                    self.shadowed_names,
-                ):
+                    return self.state.truthiness.get(node.id)
+                if isinstance(node, ast.Call) and scanner._dynamic_import_module_names(node, self.state):
                     return True
                 if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
                     operand_truthiness = self._resolved_static_truthiness(node.operand)
@@ -2750,24 +2419,24 @@ class TorchServeMarScanner(BaseScanner):
                 return scanner._static_truthiness(node)
 
             def _invalidate_name(self, name: str) -> None:
-                self.alias_stack[-1].clear_binding(name)
-                self.shadowed_names.add(name)
+                self.state.clear_binding(name)
+                self.state.shadowed.add(name)
 
             def _record_import_binding(self, name: str, resolved_name: str) -> None:
                 resolved_name = _canonical_dynamic_helper_name(resolved_name)
-                self.module_aliases.pop(name, None)
-                self.callable_aliases.pop(name, None)
-                self.lazy_generator_aliases.pop(name, None)
-                self.static_truthiness_aliases.pop(name, None)
-                self.lambda_aliases.pop(name, None)
-                self.literal_iterable_aliases.pop(name, None)
-                self.function_definitions.pop(name, None)
+                self.state.modules.pop(name, None)
+                self.state.callables.pop(name, None)
+                self.state.generators.pop(name, None)
+                self.state.truthiness.pop(name, None)
+                self.state.lambdas.pop(name, None)
+                self.state.iterables.pop(name, None)
+                self.state.functions.pop(name, None)
                 if resolved_name in _DYNAMIC_IMPORT_HELPERS | _EAGER_GENERATOR_CONSUMERS:
-                    self.import_loader_aliases[name] = frozenset({resolved_name})
+                    self.state.loaders[name] = frozenset({resolved_name})
                 else:
-                    self.import_loader_aliases.pop(name, None)
-                self.import_aliases[name] = resolved_name
-                self.shadowed_names.discard(name)
+                    self.state.loaders.pop(name, None)
+                self.state.imports[name] = resolved_name
+                self.state.shadowed.discard(name)
 
             def _record_default_parameter_assignment(
                 self,
@@ -2782,7 +2451,7 @@ class TorchServeMarScanner(BaseScanner):
                 self._restore_state(callable_state)
 
                 self._invalidate_name(name)
-                self.alias_stack[-1].copy_binding(name, resolved_default_state)
+                self.state.copy_binding(name, resolved_default_state)
 
             def _record_name_assignment(self, name: str, value: ast.AST) -> None:
                 if isinstance(value, ast.IfExp):
@@ -2829,74 +2498,22 @@ class TorchServeMarScanner(BaseScanner):
                     self._restore_state(self._merge_state_list(possible_states))
                     return
 
-                module_names = scanner._dynamic_import_module_names(
-                    value,
-                    self.import_aliases,
-                    self.import_loader_aliases,
-                    self.shadowed_names,
-                )
-                if not module_names:
-                    module_names = scanner._resolve_dynamic_import_roots(
-                        value,
-                        self.import_aliases,
-                        self.module_aliases,
-                        self.import_loader_aliases,
-                        self.shadowed_names,
-                    )
+                module_names = scanner._resolve_dynamic_import_roots(value, self.state)
 
-                callable_names = scanner._resolve_dynamic_import_execution_calls(
-                    value,
-                    self.import_aliases,
-                    self.module_aliases,
-                    self.callable_aliases,
-                    self.import_loader_aliases,
-                    self.shadowed_names,
-                )
+                callable_names = scanner._resolve_dynamic_import_execution_calls(value, self.state)
                 if isinstance(value, ast.Lambda):
                     callable_names |= self._lambda_execution_calls(value)
                 if isinstance(value, ast.Call):
                     value_call_name = scanner._resolve_call_name(value.func)
-                    resolved_value_call_name = (
-                        scanner._apply_unshadowed_alias(
-                            value_call_name,
-                            self.import_aliases,
-                            self.shadowed_names,
-                        )
-                        if value_call_name is not None
-                        else None
-                    )
+                    resolved_value_call_name = scanner._unshadowed_name(value_call_name, self.state) or value_call_name
                     if resolved_value_call_name in _PARTIAL_CALL_HELPERS:
-                        callable_names |= frozenset(
-                            normalized_name
-                            for root in self._function_aware_roots(value)
-                            if (normalized_name := _normalized_high_risk_python_call_name(root)) is not None
-                        )
+                        callable_names |= _normalized_dynamic_calls(self._function_aware_roots(value))
 
                 value_name = scanner._resolve_call_name(value)
-                resolved_value_names = (
-                    self.import_loader_aliases.get(value_name, frozenset()) if value_name else frozenset()
-                )
-                if (
-                    value_name
-                    and not resolved_value_names
-                    and value_name.split(".", maxsplit=1)[0] not in self.shadowed_names
-                ):
-                    resolved_value_names = frozenset({scanner._apply_alias(value_name, self.import_aliases)})
-                resolved_value_names |= scanner._resolve_dynamic_import_roots(
-                    value,
-                    self.import_aliases,
-                    self.module_aliases,
-                    self.import_loader_aliases,
-                    self.shadowed_names,
-                )
+                resolved_value_names = scanner._loader_names(value_name, self.state)
+                resolved_value_names |= scanner._resolve_dynamic_import_roots(value, self.state)
                 if isinstance(value, ast.Call):
-                    resolved_value_names |= scanner._resolve_dynamic_import_getattr_roots(
-                        value,
-                        self.import_aliases,
-                        self.module_aliases,
-                        self.import_loader_aliases,
-                        self.shadowed_names,
-                    )
+                    resolved_value_names |= scanner._resolve_dynamic_import_getattr_roots(value, self.state)
                 helper_names = frozenset(
                     _canonical_dynamic_helper_name(helper_name)
                     for helper_name in resolved_value_names | callable_names
@@ -2913,31 +2530,31 @@ class TorchServeMarScanner(BaseScanner):
 
                 self._invalidate_name(name)
                 if isinstance(value, ast.GeneratorExp):
-                    self.lazy_generator_aliases[name] = _DynamicAstAlternatives(nodes=(value,))
-                elif isinstance(value, ast.Name) and value.id in self.lazy_generator_aliases:
-                    self.lazy_generator_aliases[name] = self.lazy_generator_aliases[value.id]
+                    self.state.generators[name] = _DynamicAstAlternatives(nodes=(value,))
+                elif isinstance(value, ast.Name) and value.id in self.state.generators:
+                    self.state.generators[name] = self.state.generators[value.id]
                 if isinstance(value, ast.Lambda):
-                    self.lambda_aliases[name] = _DynamicAstAlternatives(nodes=(value,))
-                elif isinstance(value, ast.Name) and value.id in self.lambda_aliases:
-                    self.lambda_aliases[name] = self.lambda_aliases[value.id]
+                    self.state.lambdas[name] = _DynamicAstAlternatives(nodes=(value,))
+                elif isinstance(value, ast.Name) and value.id in self.state.lambdas:
+                    self.state.lambdas[name] = self.state.lambdas[value.id]
                 if isinstance(value, ast.List):
-                    self.literal_iterable_aliases[name] = _DynamicAstAlternatives(nodes=(value,))
-                elif isinstance(value, ast.Name) and value.id in self.literal_iterable_aliases:
-                    self.literal_iterable_aliases[name] = self.literal_iterable_aliases[value.id]
-                if isinstance(value, ast.Name) and value.id in self.function_definitions:
-                    self.function_definitions[name] = self.function_definitions[value.id]
+                    self.state.iterables[name] = _DynamicAstAlternatives(nodes=(value,))
+                elif isinstance(value, ast.Name) and value.id in self.state.iterables:
+                    self.state.iterables[name] = self.state.iterables[value.id]
+                if isinstance(value, ast.Name) and value.id in self.state.functions:
+                    self.state.functions[name] = self.state.functions[value.id]
                 if static_truthiness is not None:
-                    self.static_truthiness_aliases[name] = static_truthiness
+                    self.state.truthiness[name] = static_truthiness
                 if module_names:
-                    self.module_aliases[name] = module_names
+                    self.state.modules[name] = module_names
                 if callable_names:
-                    self.callable_aliases[name] = callable_names
+                    self.state.callables[name] = callable_names
                 loader_alias_names = import_helper_names | eager_consumer_names
                 if loader_alias_names:
-                    self.import_loader_aliases[name] = loader_alias_names
+                    self.state.loaders[name] = loader_alias_names
                 if len(assignable_alias_names) == 1:
-                    self.import_aliases[name] = next(iter(assignable_alias_names))
-                    self.shadowed_names.discard(name)
+                    self.state.imports[name] = next(iter(assignable_alias_names))
+                    self.state.shadowed.discard(name)
 
             def _namespace_subscript_binding(self, target: ast.AST) -> tuple[str, str] | None:
                 if not isinstance(target, ast.Subscript) or not isinstance(target.value, ast.Call):
@@ -2945,16 +2562,7 @@ class TorchServeMarScanner(BaseScanner):
                 namespace_call = target.value
                 if namespace_call.args or namespace_call.keywords:
                     return None
-                helper_name = scanner._resolve_call_name(namespace_call.func)
-                if helper_name is None:
-                    return None
-                if helper_name.split(".", maxsplit=1)[0] in self.shadowed_names:
-                    return None
-                resolved_helper = scanner._apply_unshadowed_alias(
-                    helper_name,
-                    self.import_aliases,
-                    self.shadowed_names,
-                )
+                resolved_helper = scanner._unshadowed_name(scanner._resolve_call_name(namespace_call.func), self.state)
                 if resolved_helper not in {"builtins.globals", "builtins.vars", "globals", "vars"}:
                     return None
                 binding_name = scanner._static_string_value(target.slice)
@@ -2966,14 +2574,14 @@ class TorchServeMarScanner(BaseScanner):
                 namespace_binding = self._namespace_subscript_binding(target)
                 if namespace_binding is not None:
                     namespace_helper, binding_name = namespace_binding
-                    if self.scope_kind_stack[-1] in {"class", "module"} or namespace_helper == "globals":
+                    if self.scopes[-1].kind in {"class", "module"} or namespace_helper == "globals":
                         self._record_name_assignment(binding_name, value)
-                        if namespace_helper == "globals" and self.called_function_global_persistence_stack:
-                            self._propagate_global_declared_name(binding_name, len(self.scope_kind_stack) - 2)
+                        if namespace_helper == "globals" and self.persist_global_writes is not None:
+                            self._propagate_declared_name(binding_name, destination_index=0)
                     return
                 if isinstance(target, ast.Name):
                     self._record_name_assignment(target.id, value)
-                    if self.collecting_class_attribute_bindings and self.scope_kind_stack[-1] == "class":
+                    if self.collecting_class_attribute_bindings and self.scopes[-1].kind == "class":
                         self._record_class_attribute_binding(target.id, replace=True)
                     return
                 if isinstance(target, ast.Attribute):
@@ -3032,8 +2640,8 @@ class TorchServeMarScanner(BaseScanner):
                 namespace_binding = self._namespace_subscript_binding(target)
                 if namespace_binding is not None:
                     namespace_helper, binding_name = namespace_binding
-                    if self.scope_kind_stack[-1] in {"class", "module"} or (
-                        namespace_helper == "globals" and binding_name not in self.shadowed_names
+                    if self.scopes[-1].kind in {"class", "module"} or (
+                        namespace_helper == "globals" and binding_name not in self.state.shadowed
                     ):
                         self._invalidate_name(binding_name)
                 elif isinstance(target, ast.Name):
@@ -3053,18 +2661,15 @@ class TorchServeMarScanner(BaseScanner):
                     for child_target in target.elts:
                         self._invalidate_target(child_target)
 
-            def _copy_name_binding_to_scope_index(self, name: str, destination_index: int) -> None:
-                self.alias_stack[destination_index].copy_binding(name, self.alias_stack[-1])
-
             def _copy_name_binding_to_containing_scope(self, name: str) -> None:
-                destination_index = len(self.scope_kind_stack) - 2
-                while destination_index > 0 and self.scope_kind_stack[destination_index] == "comprehension":
+                destination_index = len(self.scopes) - 2
+                while destination_index > 0 and self.scopes[destination_index].kind == "comprehension":
                     destination_index -= 1
-                self._copy_name_binding_to_scope_index(name, destination_index)
+                self.scopes[destination_index].state.copy_binding(name, self.state)
 
             def _literal_iterable_elements(self, iterable: ast.AST) -> list[ast.expr | None] | None:
                 iterable_name = scanner._resolve_call_name(iterable)
-                alternatives = self.literal_iterable_aliases.get(iterable_name) if iterable_name is not None else None
+                alternatives = self.state.iterables.get(iterable_name) if iterable_name is not None else None
                 if alternatives is not None:
                     merged_elements: list[ast.expr | None] = []
                     for alternative in alternatives:
@@ -3074,23 +2679,8 @@ class TorchServeMarScanner(BaseScanner):
                         merged_elements.extend(alternative_elements)
                     return merged_elements
                 if isinstance(iterable, ast.Call):
-                    wrapper_name = scanner._resolve_call_name(iterable.func)
-                    resolved_wrapper_name = (
-                        scanner._apply_unshadowed_alias(
-                            wrapper_name,
-                            self.import_aliases,
-                            self.shadowed_names,
-                        )
-                        if wrapper_name is not None
-                        else None
-                    )
-                    if (
-                        resolved_wrapper_name in {"builtins.iter", "iter"}
-                        and wrapper_name is not None
-                        and wrapper_name.split(".", maxsplit=1)[0] not in self.shadowed_names
-                        and len(iterable.args) == 1
-                        and not iterable.keywords
-                    ):
+                    wrapper_name = scanner._unshadowed_name(scanner._resolve_call_name(iterable.func), self.state)
+                    if wrapper_name in {"builtins.iter", "iter"} and len(iterable.args) == 1 and not iterable.keywords:
                         return self._literal_iterable_elements(iterable.args[0])
                 if isinstance(iterable, ast.List | ast.Tuple | ast.Set):
                     literal_elements: list[ast.expr | None] = []
@@ -3269,103 +2859,8 @@ class TorchServeMarScanner(BaseScanner):
                 return False
 
             def _invalidate_pattern(self, pattern: ast.pattern) -> None:
-                if isinstance(pattern, ast.MatchAs):
-                    if pattern.pattern is not None:
-                        self._invalidate_pattern(pattern.pattern)
-                    if pattern.name is not None:
-                        self._invalidate_name(pattern.name)
-                elif isinstance(pattern, ast.MatchStar):
-                    if pattern.name is not None:
-                        self._invalidate_name(pattern.name)
-                elif isinstance(pattern, ast.MatchMapping):
-                    for child_pattern in pattern.patterns:
-                        self._invalidate_pattern(child_pattern)
-                    if pattern.rest is not None:
-                        self._invalidate_name(pattern.rest)
-                elif isinstance(pattern, ast.MatchSequence | ast.MatchOr):
-                    for child_pattern in pattern.patterns:
-                        self._invalidate_pattern(child_pattern)
-                elif isinstance(pattern, ast.MatchClass):
-                    for child_pattern in [*pattern.patterns, *pattern.kwd_patterns]:
-                        self._invalidate_pattern(child_pattern)
-
-            @staticmethod
-            def _receiver_attribute_binding_names(
-                node: ast.FunctionDef | ast.AsyncFunctionDef,
-                receiver_name: str | None,
-            ) -> set[str]:
-                if receiver_name is None:
-                    return set()
-
-                class ReceiverBindingVisitor(ast.NodeVisitor):
-                    def __init__(self) -> None:
-                        self.names: set[str] = set()
-
-                    def _record_target(self, target: ast.AST) -> None:
-                        if isinstance(target, ast.Attribute):
-                            target_name = scanner._resolve_call_name(target)
-                            if target_name is not None and target_name.startswith(f"{receiver_name}."):
-                                self.names.add(target_name)
-                            return
-                        if isinstance(target, ast.Starred):
-                            self._record_target(target.value)
-                            return
-                        if isinstance(target, ast.Tuple | ast.List):
-                            for child_target in target.elts:
-                                self._record_target(child_target)
-
-                    def visit_Assign(self, assignment: ast.Assign) -> None:
-                        for target in assignment.targets:
-                            self._record_target(target)
-                        self.visit(assignment.value)
-
-                    def visit_AnnAssign(self, assignment: ast.AnnAssign) -> None:
-                        self._record_target(assignment.target)
-                        if assignment.value is not None:
-                            self.visit(assignment.value)
-
-                    def visit_AugAssign(self, assignment: ast.AugAssign) -> None:
-                        self._record_target(assignment.target)
-                        self.visit(assignment.value)
-
-                    def visit_Delete(self, deletion: ast.Delete) -> None:
-                        for target in deletion.targets:
-                            self._record_target(target)
-
-                    def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
-                        self._record_target(node.target)
-                        self.visit(node.iter)
-                        for statement in [*node.body, *node.orelse]:
-                            self.visit(statement)
-
-                    visit_AsyncFor = visit_For
-
-                    def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
-                        for item in node.items:
-                            self.visit(item.context_expr)
-                            if item.optional_vars is not None:
-                                self._record_target(item.optional_vars)
-                        for statement in node.body:
-                            self.visit(statement)
-
-                    visit_AsyncWith = visit_With
-
-                    def visit_FunctionDef(self, function: ast.FunctionDef) -> None:
-                        return
-
-                    def visit_AsyncFunctionDef(self, function: ast.AsyncFunctionDef) -> None:
-                        return
-
-                    def visit_ClassDef(self, class_node: ast.ClassDef) -> None:
-                        return
-
-                    def visit_Lambda(self, lambda_node: ast.Lambda) -> None:
-                        return
-
-                binding_visitor = ReceiverBindingVisitor()
-                for statement in node.body:
-                    binding_visitor.visit(statement)
-                return binding_visitor.names
+                for name in scanner._pattern_binding_names(pattern):
+                    self._invalidate_name(name)
 
             @staticmethod
             def _returns_nested_handler(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -3412,13 +2907,7 @@ class TorchServeMarScanner(BaseScanner):
                 receiver_name: str | None = None
                 positional_parameters = [*node.args.posonlyargs, *node.args.args]
                 is_static_method = any(
-                    (decorator_name := scanner._resolve_call_name(decorator)) is not None
-                    and decorator_name.split(".", maxsplit=1)[0] not in self.shadowed_names
-                    and scanner._apply_unshadowed_alias(
-                        decorator_name,
-                        self.import_aliases,
-                        self.shadowed_names,
-                    )
+                    scanner._unshadowed_name(scanner._resolve_call_name(decorator), self.state)
                     in {"builtins.staticmethod", "staticmethod"}
                     for decorator in node.decorator_list
                 )
@@ -3426,21 +2915,17 @@ class TorchServeMarScanner(BaseScanner):
                     receiver_name = positional_parameters[0].arg
                 if self.collecting_class_attribute_bindings:
                     definition_state = self._snapshot_state()
-                    receiver_attribute_names = self._receiver_attribute_binding_names(node, receiver_name)
-                    self._push_scope(
-                        self._parameter_names(node.args) | scanner._callable_local_binding_names(node),
-                        self._callable_inherited_state(),
-                        scope_kind="function",
-                    )
+                    bindings = CallableBindings(node, receiver_name)
+                    self._push_scope(bindings.local_names, self._callable_inherited_state())
                     self._inherit_class_attribute_bindings(receiver_name)
                     for parameter_name, default in self._parameter_default_bindings(node.args):
                         self._record_default_parameter_assignment(parameter_name, default, definition_state)
                     self.collecting_class_attribute_bindings = False
                     self._visit_statement_block(node.body)
                     self.collecting_class_attribute_bindings = True
-                    for attribute_name in receiver_attribute_names:
+                    for attribute_name in bindings.receiver_attributes:
                         self._record_class_attribute_binding(attribute_name, replace=True)
-                    self._pop_scope()
+                    self.scopes.pop()
                     return
                 for decorator in node.decorator_list:
                     self.visit(decorator)
@@ -3469,7 +2954,7 @@ class TorchServeMarScanner(BaseScanner):
                 if self.collecting_module_bindings:
                     return
                 if isinstance(node, ast.FunctionDef):
-                    self.function_definitions[node.name] = _DynamicAstAlternatives(nodes=(node,))
+                    self.state.functions[node.name] = _DynamicAstAlternatives(nodes=(node,))
                     self.function_definition_states[id(node)] = definition_state
                 is_entrypoint = (
                     node.name in {"handle", "initialize"}
@@ -3481,13 +2966,7 @@ class TorchServeMarScanner(BaseScanner):
                 )
                 if not is_entrypoint:
                     return
-                inherited_state = self._callable_inherited_state()
-                local_bindings = scanner._callable_local_binding_names(node)
-                self._push_scope(
-                    self._parameter_names(node.args) | local_bindings,
-                    inherited_state,
-                    scope_kind="function",
-                )
+                self._push_scope(CallableBindings(node).local_names, self._callable_inherited_state())
                 self._inherit_class_attribute_bindings(receiver_name)
                 for parameter_name, default in self._parameter_default_bindings(node.args):
                     self._record_default_parameter_assignment(parameter_name, default, definition_state)
@@ -3499,7 +2978,7 @@ class TorchServeMarScanner(BaseScanner):
                 self._restore_state(initial_state)
                 self._visit_statement_block(node.body)
                 self.function_binding_state_stack.pop()
-                self._pop_scope()
+                self.scopes.pop()
 
             def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
                 self._visit_function_definition(node)
@@ -3594,11 +3073,7 @@ class TorchServeMarScanner(BaseScanner):
                 initial_risky_calls = set(self.risky_calls)
                 self.active_lambda_ids.add(lambda_id)
                 try:
-                    self._push_scope(
-                        self._parameter_names(node.args) | scanner._callable_local_binding_names(node),
-                        self._snapshot_state(),
-                        scope_kind="function",
-                    )
+                    self._push_scope(CallableBindings(node).local_names)
                     try:
                         if call_is_valid is True:
                             for parameter_name, argument in argument_bindings.items():
@@ -3606,7 +3081,7 @@ class TorchServeMarScanner(BaseScanner):
                         self.visit(node.body)
                         return frozenset(self.risky_calls - initial_risky_calls)
                     finally:
-                        self._pop_scope()
+                        self.scopes.pop()
                 finally:
                     self.risky_calls = initial_risky_calls
                     self.active_lambda_ids.remove(lambda_id)
@@ -3619,7 +3094,7 @@ class TorchServeMarScanner(BaseScanner):
                     if selected_value is not None:
                         return self._lambda_nodes_for_callable(selected_value)
                 callable_name = scanner._resolve_call_name(node)
-                alternatives = self.lambda_aliases.get(callable_name) if callable_name is not None else None
+                alternatives = self.state.lambdas.get(callable_name) if callable_name is not None else None
                 return tuple(alternatives) if alternatives is not None else ()
 
             def _lambda_return_roots(self, node: ast.Lambda, call: ast.Call) -> frozenset[str]:
@@ -3631,25 +3106,21 @@ class TorchServeMarScanner(BaseScanner):
                     return frozenset()
 
                 self.active_lambda_return_ids.add(lambda_id)
-                self._push_scope(
-                    self._parameter_names(node.args) | scanner._callable_local_binding_names(node),
-                    self._snapshot_state(),
-                    scope_kind="function",
-                )
+                self._push_scope(CallableBindings(node).local_names)
                 try:
                     if call_is_valid is True:
                         for parameter_name, argument in argument_bindings.items():
                             self._record_name_assignment(parameter_name, argument)
                     return self._function_aware_roots(node.body)
                 finally:
-                    self._pop_scope()
+                    self.scopes.pop()
                     self.active_lambda_return_ids.remove(lambda_id)
 
             def _list_nodes_for_value(self, node: ast.AST) -> tuple[ast.List, ...]:
                 if isinstance(node, ast.List):
                     return (node,)
                 value_name = scanner._resolve_call_name(node)
-                alternatives = self.literal_iterable_aliases.get(value_name) if value_name is not None else None
+                alternatives = self.state.iterables.get(value_name) if value_name is not None else None
                 return tuple(alternatives) if alternatives is not None else ()
 
             def _visit_lambda_callback(self, callback: ast.AST, arguments: list[ast.expr]) -> bool:
@@ -3668,21 +3139,8 @@ class TorchServeMarScanner(BaseScanner):
                 callback: ast.AST,
                 arguments: list[ast.expr] | None,
             ) -> bool:
-                callback_calls = set(
-                    scanner._resolve_dynamic_import_execution_calls(
-                        callback,
-                        self.import_aliases,
-                        self.module_aliases,
-                        self.callable_aliases,
-                        self.import_loader_aliases,
-                        self.shadowed_names,
-                    )
-                )
-                callback_calls.update(
-                    normalized_name
-                    for root in self._function_aware_roots(callback)
-                    if (normalized_name := _normalized_high_risk_python_call_name(root)) is not None
-                )
+                callback_calls = scanner._resolve_dynamic_import_execution_calls(callback, self.state)
+                callback_calls |= _normalized_dynamic_calls(self._function_aware_roots(callback))
                 self.risky_calls.update(callback_calls)
 
                 if arguments is None:
@@ -3697,80 +3155,51 @@ class TorchServeMarScanner(BaseScanner):
 
                 return self._visit_lambda_callback(callback, arguments) or bool(callback_calls)
 
-            def _propagate_declared_name(self, name: str, destination_index: int, caller_index: int) -> None:
-                self._copy_name_binding_to_scope_index(name, destination_index)
-                for scope_index in range(destination_index + 1, caller_index + 1):
-                    if (
-                        self.scope_kind_stack[scope_index] == "function"
-                        and name in self.local_binding_name_stack[scope_index]
-                    ):
+            def _propagate_declared_name(self, name: str, destination_index: int) -> None:
+                if destination_index != 0 or self.scopes[-2].kind in {"class", "module"} or self.persist_global_writes:
+                    self.scopes[destination_index].state.copy_binding(name, self.state)
+                for index in range(destination_index + 1, len(self.scopes) - 1):
+                    scope = self.scopes[index]
+                    if scope.kind == "function" and name in scope.local_names:
                         break
-                    self._copy_name_binding_to_scope_index(name, scope_index)
-
-            def _propagate_global_declared_name(self, name: str, caller_index: int) -> None:
-                if (
-                    self.scope_kind_stack[caller_index] in {"class", "module"}
-                    or self.called_function_global_persistence_stack[-1]
-                ):
-                    self._copy_name_binding_to_scope_index(name, 0)
-                for scope_index in range(1, caller_index + 1):
-                    if (
-                        self.scope_kind_stack[scope_index] == "function"
-                        and name in self.local_binding_name_stack[scope_index]
-                    ):
-                        break
-                    self._copy_name_binding_to_scope_index(name, scope_index)
+                    scope.state.copy_binding(name, self.state)
 
             def _apply_called_function_side_effects(self, node: ast.FunctionDef, call: ast.Call) -> None:
                 function_id = id(node)
                 if function_id in self.active_function_ids:
                     return
-                global_names, nonlocal_names = scanner._callable_declaration_names(node)
                 call_is_valid, argument_bindings = self._callable_call_argument_bindings(node, call)
                 if call_is_valid is False:
                     return
+                bindings = CallableBindings(node)
                 caller_state = self._snapshot_state()
                 definition_state = self.function_definition_states.get(function_id, caller_state)
                 default_ids = {
                     id(default) for default in [*node.args.defaults, *node.args.kw_defaults] if default is not None
                 }
 
-                caller_index = len(self.scope_kind_stack) - 1
-                persist_global_side_effects = (
-                    self.called_function_global_persistence_stack[-1]
-                    if self.called_function_global_persistence_stack
-                    else self.scope_kind_stack[caller_index] in {"class", "module"}
-                )
+                previous_persistence = self.persist_global_writes
+                if previous_persistence is None:
+                    self.persist_global_writes = self.scopes[-1].kind in {"class", "module"}
                 self.active_function_ids.add(function_id)
-                self.called_function_global_persistence_stack.append(persist_global_side_effects)
-                self._push_scope(
-                    self._parameter_names(node.args) | scanner._callable_local_binding_names(node),
-                    self._snapshot_state(),
-                    scope_kind="function",
-                )
+                self._push_scope(bindings.local_names)
                 try:
                     if call_is_valid is True:
                         for parameter_name, argument in argument_bindings.items():
                             resolution_state = definition_state if id(argument) in default_ids else caller_state
                             self._record_default_parameter_assignment(parameter_name, argument, resolution_state)
                     self._visit_statement_block(node.body)
-                    for name in global_names:
-                        self._propagate_global_declared_name(name, caller_index)
-                    for name in nonlocal_names:
-                        destination_index = next(
-                            (
-                                scope_index
-                                for scope_index in range(caller_index, 0, -1)
-                                if self.scope_kind_stack[scope_index] == "function"
-                                and name in self.local_binding_name_stack[scope_index]
-                            ),
-                            None,
-                        )
-                        if destination_index is not None:
-                            self._propagate_declared_name(name, destination_index, caller_index)
+                    for name in bindings.global_names:
+                        self._propagate_declared_name(name, destination_index=0)
+                    for name in bindings.nonlocal_names:
+                        for index in range(len(self.scopes) - 2, 0, -1):
+                            scope = self.scopes[index]
+                            if scope.kind == "function" and name in scope.local_names:
+                                self._propagate_declared_name(name, index)
+                                break
                 finally:
-                    self._pop_scope()
-                    self.called_function_global_persistence_stack.pop()
+                    self.scopes.pop()
+                    self.persist_global_writes = previous_persistence
                     self.active_function_ids.remove(function_id)
 
             def _called_function_return_roots(self, node: ast.FunctionDef, call: ast.Call) -> frozenset[str]:
@@ -3787,11 +3216,7 @@ class TorchServeMarScanner(BaseScanner):
                 }
 
                 self.active_function_return_ids.add(function_id)
-                self._push_scope(
-                    self._parameter_names(node.args) | scanner._callable_local_binding_names(node),
-                    self._snapshot_state(),
-                    scope_kind="function",
-                )
+                self._push_scope(CallableBindings(node).local_names)
                 try:
                     if call_is_valid is True:
                         for parameter_name, argument in argument_bindings.items():
@@ -3799,46 +3224,21 @@ class TorchServeMarScanner(BaseScanner):
                             self._record_default_parameter_assignment(parameter_name, argument, resolution_state)
                     return_roots: set[str] = set()
                     for return_value in scanner._callable_return_values(node):
-                        return_roots.update(
-                            scanner._resolve_dynamic_import_roots(
-                                return_value,
-                                self.import_aliases,
-                                self.module_aliases,
-                                self.import_loader_aliases,
-                                self.shadowed_names,
-                            )
-                        )
-                        return_roots.update(
-                            scanner._resolve_dynamic_import_execution_calls(
-                                return_value,
-                                self.import_aliases,
-                                self.module_aliases,
-                                self.callable_aliases,
-                                self.import_loader_aliases,
-                                self.shadowed_names,
-                            )
-                        )
+                        return_roots.update(scanner._resolve_dynamic_import_roots(return_value, self.state))
+                        return_roots.update(scanner._resolve_dynamic_import_execution_calls(return_value, self.state))
                         return_name = scanner._resolve_call_name(return_value)
                         if return_name is not None:
-                            return_roots.update(self.import_loader_aliases.get(return_name, frozenset()))
+                            return_roots.update(self.state.loaders.get(return_name, frozenset()))
                     return frozenset(return_roots)
                 finally:
-                    self._pop_scope()
+                    self.scopes.pop()
                     self.active_function_return_ids.remove(function_id)
 
             def _function_aware_roots(self, node: ast.AST) -> frozenset[str]:
-                roots = set(
-                    scanner._resolve_dynamic_import_roots(
-                        node,
-                        self.import_aliases,
-                        self.module_aliases,
-                        self.import_loader_aliases,
-                        self.shadowed_names,
-                    )
-                )
+                roots = set(scanner._resolve_dynamic_import_roots(node, self.state))
                 if isinstance(node, ast.Name):
-                    roots.update(self.import_loader_aliases.get(node.id, frozenset()))
-                    roots.update(self.callable_aliases.get(node.id, frozenset()))
+                    roots.update(self.state.loaders.get(node.id, frozenset()))
+                    roots.update(self.state.callables.get(node.id, frozenset()))
                 elif isinstance(node, ast.NamedExpr):
                     roots.update(self._function_aware_roots(node.value))
                 elif isinstance(node, ast.Subscript):
@@ -3846,9 +3246,7 @@ class TorchServeMarScanner(BaseScanner):
                     if selected_value is not None:
                         roots.update(self._function_aware_roots(selected_value))
                     container_name = scanner._resolve_call_name(node.value)
-                    alternatives = (
-                        self.literal_iterable_aliases.get(container_name) if container_name is not None else None
-                    )
+                    alternatives = self.state.iterables.get(container_name) if container_name is not None else None
                     for alternative in alternatives or ():
                         selected_alternative = scanner._literal_subscript_value(
                             ast.Subscript(value=alternative, slice=node.slice, ctx=ast.Load())
@@ -3861,34 +3259,17 @@ class TorchServeMarScanner(BaseScanner):
                     for lambda_node in self._lambda_nodes_for_callable(node.func):
                         roots.update(self._lambda_return_roots(lambda_node, node))
                     function_name = scanner._resolve_call_name(node.func)
-                    function_nodes = self.function_definitions.get(function_name) if function_name is not None else None
+                    function_nodes = self.state.functions.get(function_name) if function_name is not None else None
                     if function_nodes is not None:
                         for function_node in function_nodes:
                             roots.update(self._called_function_return_roots(function_node, node))
-                    resolved_function_name = (
-                        scanner._apply_unshadowed_alias(
-                            function_name,
-                            self.import_aliases,
-                            self.shadowed_names,
-                        )
-                        if function_name is not None
-                        else None
-                    )
+                    resolved_function_name = scanner._unshadowed_name(function_name, self.state) or function_name
                     if resolved_function_name in _PARTIAL_CALL_HELPERS:
                         expanded_args = scanner._expanded_literal_call_arguments(node.args)
                         if expanded_args:
                             partial_target = expanded_args[0]
                             roots.update(self._function_aware_roots(partial_target))
-                            roots.update(
-                                scanner._resolve_dynamic_import_execution_calls(
-                                    partial_target,
-                                    self.import_aliases,
-                                    self.module_aliases,
-                                    self.callable_aliases,
-                                    self.import_loader_aliases,
-                                    self.shadowed_names,
-                                )
-                            )
+                            roots.update(scanner._resolve_dynamic_import_execution_calls(partial_target, self.state))
                     factory_roots = self._function_aware_roots(node.func)
                     roots.update(
                         scanner._module_names_for_import_helpers(
@@ -3929,10 +3310,10 @@ class TorchServeMarScanner(BaseScanner):
                 self._invalidate_name(node.name)
                 if self.collecting_module_bindings:
                     return
-                if self.scope_kind_stack[-1] == "module":
+                if self.scopes[-1].kind == "module":
                     class_body_state = self._snapshot_state()
                     class_parent_state = self.module_binding_state or class_body_state
-                elif self.scope_kind_stack[-1] == "class":
+                elif self.scopes[-1].kind == "class":
                     class_body_state = self.class_parent_state_stack[-1]
                     class_parent_state = self.class_parent_state_stack[-1]
                 else:
@@ -3955,7 +3336,7 @@ class TorchServeMarScanner(BaseScanner):
                 self._restore_state(class_initial_state)
                 for statement in node.body:
                     self.visit(statement)
-                self._pop_scope()
+                self.scopes.pop()
                 self.class_name_stack.pop()
                 self.class_parent_state_stack.pop()
 
@@ -3979,7 +3360,7 @@ class TorchServeMarScanner(BaseScanner):
                 if node.value is not None:
                     self.visit(node.value)
                     self._record_target_assignment(node.target, node.value)
-                if not self.postponed_annotations and self.scope_kind_stack[-1] in {"class", "module"}:
+                if not self.postponed_annotations and self.scopes[-1].kind in {"class", "module"}:
                     self.visit(node.annotation)
 
             def visit_AugAssign(self, node: ast.AugAssign) -> None:
@@ -3990,7 +3371,7 @@ class TorchServeMarScanner(BaseScanner):
             def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
                 self.visit(node.value)
                 self._record_target_assignment(node.target, node.value)
-                if self.scope_kind_stack[-1] == "comprehension" and isinstance(node.target, ast.Name):
+                if self.scopes[-1].kind == "comprehension" and isinstance(node.target, ast.Name):
                     self._copy_name_binding_to_containing_scope(node.target.id)
 
             def visit_Delete(self, node: ast.Delete) -> None:
@@ -4195,15 +3576,15 @@ class TorchServeMarScanner(BaseScanner):
                         and any(
                             target.id in aliases
                             for aliases in (
-                                self.module_aliases,
-                                self.callable_aliases,
-                                self.import_loader_aliases,
-                                self.import_aliases,
-                                self.lazy_generator_aliases,
-                                self.static_truthiness_aliases,
-                                self.lambda_aliases,
-                                self.literal_iterable_aliases,
-                                self.function_definitions,
+                                self.state.modules,
+                                self.state.callables,
+                                self.state.loaders,
+                                self.state.imports,
+                                self.state.generators,
+                                self.state.truthiness,
+                                self.state.lambdas,
+                                self.state.iterables,
+                                self.state.functions,
                             )
                         )
                         for target in statement.targets
@@ -4345,7 +3726,7 @@ class TorchServeMarScanner(BaseScanner):
                     )
                     return True
                 if isinstance(value, ast.Name):
-                    generators = self.lazy_generator_aliases.get(value.id)
+                    generators = self.state.generators.get(value.id)
                     for generator in generators or ():
                         self._visit_eager_generator_expression(
                             generator,
@@ -4355,7 +3736,7 @@ class TorchServeMarScanner(BaseScanner):
                     return bool(generators)
                 if isinstance(value, ast.Attribute):
                     attribute_name = scanner._resolve_call_name(value)
-                    generators = self.lazy_generator_aliases.get(attribute_name) if attribute_name is not None else None
+                    generators = self.state.generators.get(attribute_name) if attribute_name is not None else None
                     for generator in generators or ():
                         self._visit_eager_generator_expression(
                             generator,
@@ -4365,15 +3746,7 @@ class TorchServeMarScanner(BaseScanner):
                     return bool(generators)
                 if isinstance(value, ast.Call):
                     wrapper_name = scanner._resolve_call_name(value.func)
-                    resolved_wrapper_name = (
-                        scanner._apply_unshadowed_alias(
-                            wrapper_name,
-                            self.import_aliases,
-                            self.shadowed_names,
-                        )
-                        if wrapper_name is not None
-                        else None
-                    )
+                    resolved_wrapper_name = scanner._unshadowed_name(wrapper_name, self.state) or wrapper_name
                     if resolved_wrapper_name in _LAZY_CALLBACK_WRAPPERS:
                         expanded_args = scanner._expanded_literal_call_arguments(value.args)
                         valid_filter = (
@@ -4534,7 +3907,7 @@ class TorchServeMarScanner(BaseScanner):
                     if not self._visit_consumed_generator_value(generator.iter):
                         self.visit(generator.iter)
                     if scanner._static_iterable_truthiness(generator.iter) is False:
-                        self._pop_scope()
+                        self.scopes.pop()
                         return
                     if model_first_item and generator_index == 0 and literal_elements is not None:
                         current_first_element = literal_elements[0]
@@ -4545,11 +3918,11 @@ class TorchServeMarScanner(BaseScanner):
                     for condition in generator.ifs:
                         self.visit(condition)
                         if self._resolved_static_truthiness(condition) is False:
-                            self._pop_scope()
+                            self.scopes.pop()
                             return
                 for result_node in result_nodes:
                     self.visit(result_node)
-                self._pop_scope()
+                self.scopes.pop()
 
             def visit_ListComp(self, node: ast.ListComp) -> None:
                 self._visit_comprehension(node.generators, [node.elt])
@@ -4604,8 +3977,8 @@ class TorchServeMarScanner(BaseScanner):
                     return
                 if scanner._is_non_executing_import_guard(
                     node,
-                    self.import_aliases,
-                    self.shadowed_names,
+                    self.state.imports,
+                    self.state.shadowed,
                 ):
                     self._visit_statement_block(node.orelse)
                     return
@@ -4781,13 +4154,7 @@ class TorchServeMarScanner(BaseScanner):
                             helper_roots = self._function_aware_roots(item.context_expr.func)
                             if helper_name is not None:
                                 helper_roots |= frozenset(
-                                    {
-                                        scanner._apply_unshadowed_alias(
-                                            helper_name,
-                                            self.import_aliases,
-                                            self.shadowed_names,
-                                        )
-                                    }
+                                    {scanner._unshadowed_name(helper_name, self.state) or helper_name}
                                 )
                             if "contextlib.nullcontext" in helper_roots:
                                 enter_result = self._nullcontext_enter_result(item.context_expr)
@@ -4844,45 +4211,18 @@ class TorchServeMarScanner(BaseScanner):
 
             def visit_Call(self, node: ast.Call) -> None:
                 call_name = scanner._resolve_call_name(node.func)
-                called_functions = self.function_definitions.get(call_name) if call_name is not None else None
+                called_functions = self.state.functions.get(call_name) if call_name is not None else None
                 lambda_nodes = self._lambda_nodes_for_callable(node.func)
                 lambda_call_names = frozenset(
                     call_name
                     for lambda_node in lambda_nodes
                     for call_name in self._lambda_execution_calls(lambda_node, node)
                 )
-                call_names = scanner._resolve_dynamic_import_execution_calls(
-                    node.func,
-                    self.import_aliases,
-                    self.module_aliases,
-                    self.callable_aliases,
-                    self.import_loader_aliases,
-                    self.shadowed_names,
-                )
-                call_names |= frozenset(
-                    normalized_name
-                    for root in self._function_aware_roots(node.func)
-                    if (normalized_name := _normalized_high_risk_python_call_name(root)) is not None
-                )
+                call_names = scanner._resolve_dynamic_import_execution_calls(node.func, self.state)
+                call_names |= _normalized_dynamic_calls(self._function_aware_roots(node.func))
                 call_names |= lambda_call_names
                 self.risky_calls.update(call_names)
-                resolved_call_names = (
-                    self.import_loader_aliases.get(call_name, frozenset()) if call_name is not None else frozenset()
-                )
-                if (
-                    call_name is not None
-                    and not resolved_call_names
-                    and call_name.split(".", maxsplit=1)[0] not in self.shadowed_names
-                ):
-                    resolved_call_names = frozenset(
-                        {
-                            scanner._apply_unshadowed_alias(
-                                call_name,
-                                self.import_aliases,
-                                self.shadowed_names,
-                            )
-                        }
-                    )
+                resolved_call_names = scanner._loader_names(call_name, self.state)
                 consumed_generator_indexes: set[int] = set()
                 for resolved_call_name in resolved_call_names:
                     consumed_generator_indexes.update(
@@ -4954,19 +4294,9 @@ class TorchServeMarScanner(BaseScanner):
                         self.visit(argument)
                 for keyword in node.keywords:
                     self.visit(keyword.value)
-                resolved_direct_call_name = (
-                    scanner._apply_unshadowed_alias(
-                        call_name,
-                        self.import_aliases,
-                        self.shadowed_names,
-                    )
-                    if call_name is not None
-                    else None
-                )
+                resolved_direct_call_name = scanner._unshadowed_name(call_name, self.state)
                 if (
                     resolved_direct_call_name in {"builtins.setattr", "setattr"}
-                    and call_name is not None
-                    and call_name.split(".", maxsplit=1)[0] not in self.shadowed_names
                     and expanded_args is not None
                     and len(expanded_args) == 3
                     and not node.keywords
