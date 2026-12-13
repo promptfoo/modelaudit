@@ -12,7 +12,6 @@ pub(crate) struct GlobalRef {
     pub(crate) name: String,
     pub(crate) position: usize,
     pub(crate) malformed: bool,
-    pub(crate) memo_index: Option<i64>,
     pub(crate) memo_read: bool,
 }
 
@@ -23,7 +22,6 @@ impl GlobalRef {
             name,
             position,
             malformed: false,
-            memo_index: None,
             memo_read: false,
         }
     }
@@ -488,14 +486,7 @@ mod tests {
 
     #[test]
     fn stack_previews_preserve_recursive_format_and_limits() {
-        let global = StackValue::Global(GlobalRef {
-            module: "os".to_string(),
-            name: "system".to_string(),
-            position: 0,
-            malformed: false,
-            memo_index: None,
-            memo_read: false,
-        });
+        let global = StackValue::Global(GlobalRef::new("os".into(), "system".into(), 0));
         let nested = StackValue::Tuple(vec![StackValue::Tuple(vec![global.clone()])]);
         for (value, depth, expected) in [
             (global.clone(), 0, "global:os.system"),

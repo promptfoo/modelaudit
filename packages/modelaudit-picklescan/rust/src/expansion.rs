@@ -171,48 +171,24 @@ pub(crate) fn detect_expansion_findings_in_tail(
 
 pub(crate) fn expansion_finding_to_detail(finding: &ExpansionHeuristicFinding) -> DetailValue {
     DetailValue::Dict(vec![
+        ("stream_id", DetailValue::UInt(finding.stream_id)),
+        ("position", DetailValue::UInt(finding.position)),
+        ("opcode_count", DetailValue::UInt(finding.opcode_count)),
+        ("memo_reads", DetailValue::UInt(finding.memo_reads)),
+        ("memo_writes", DetailValue::UInt(finding.memo_writes)),
+        ("get_put_ratio", DetailValue::Float(finding.get_put_ratio)),
+        ("dup_count", DetailValue::UInt(finding.dup_count)),
+        ("dup_density", DetailValue::Float(finding.dup_density)),
         (
-            "stream_id".to_string(),
-            DetailValue::UInt(finding.stream_id as u64),
+            "memo_growth_steps",
+            DetailValue::UInt(finding.memo_growth_steps),
         ),
         (
-            "position".to_string(),
-            DetailValue::UInt(finding.position as u64),
+            "memo_slots_used",
+            DetailValue::UInt(finding.memo_slots_used),
         ),
         (
-            "opcode_count".to_string(),
-            DetailValue::UInt(finding.opcode_count as u64),
-        ),
-        (
-            "memo_reads".to_string(),
-            DetailValue::UInt(finding.memo_reads as u64),
-        ),
-        (
-            "memo_writes".to_string(),
-            DetailValue::UInt(finding.memo_writes as u64),
-        ),
-        (
-            "get_put_ratio".to_string(),
-            DetailValue::Float(finding.get_put_ratio),
-        ),
-        (
-            "dup_count".to_string(),
-            DetailValue::UInt(finding.dup_count as u64),
-        ),
-        (
-            "dup_density".to_string(),
-            DetailValue::Float(finding.dup_density),
-        ),
-        (
-            "memo_growth_steps".to_string(),
-            DetailValue::UInt(finding.memo_growth_steps as u64),
-        ),
-        (
-            "memo_slots_used".to_string(),
-            DetailValue::UInt(finding.memo_slots_used as u64),
-        ),
-        (
-            "triggers".to_string(),
+            "triggers",
             DetailValue::List(
                 finding
                     .triggers
