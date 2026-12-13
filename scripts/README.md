@@ -6,7 +6,7 @@ This directory contains utility scripts for development and testing purposes. Th
 
 ### `check_circular_imports.py` / `minimal_circular_check.py`
 
-Development utilities for detecting circular import issues in the codebase.
+Run `python scripts/check_circular_imports.py` to check the scanner base and file and result helpers for direct imports of `modelaudit.core`. The minimal command checks the scanner base alone. Both read the checkout without importing it. Missing or invalid sources fail the check.
 
 ### `compile_tensorflow_protos.sh`
 
