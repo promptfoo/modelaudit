@@ -1,9 +1,6 @@
 """Optimized configuration handling for cache operations."""
 
-import functools
 import json
-import threading
-import time
 from dataclasses import fields, is_dataclass
 from enum import Enum
 from pathlib import Path
@@ -35,43 +32,15 @@ _RUNTIME_ONLY_CONFIG_KEYS = frozenset(
 )
 
 
-def _extract_config_and_path(args: tuple, kwargs: dict) -> tuple[dict[str, Any] | None, str | None]:
-    """
-    Extract config dict and file path from function arguments.
-
-    Supports various argument patterns:
-    - func(path: str, config: dict = None)
-    - func(self, path: str) where self.config exists
-    - func(path: str, **kwargs) where config is in kwargs
-
-    Args:
-        args: Positional arguments
-        kwargs: Keyword arguments
-
-    Returns:
-        Tuple of (config_dict, file_path)
-    """
-    # Try to extract file path
-    if args:
-        # Check if first arg looks like self (has attributes)
-        if hasattr(args[0], "__dict__") and hasattr(args[0], "config"):
-            # This is a method call: self.scan(path)
-            config = getattr(args[0], "config", {})
-            file_path = args[1] if len(args) > 1 else kwargs.get("path")
-        else:
-            # This is a function call: scan_file(path, config=None)
-            file_path = args[0]
-            config = args[1] if len(args) > 1 else kwargs.get("config")
+def _extract_config_and_path(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """Read scan(path, config) or scanner.scan(path), including keyword arguments."""
+    if args and hasattr(args[0], "__dict__") and hasattr(args[0], "config"):
+        config = getattr(args[0], "config", {})
+        file_path = args[1] if len(args) > 1 else kwargs.get("path")
     else:
-        # All arguments are keyword arguments
-        file_path = kwargs.get("path")
-        config = kwargs.get("config")
-
-    # Ensure config is a dict
-    if config is None or not isinstance(config, dict):
-        config = {}
-
-    return config, file_path
+        file_path = args[0] if args else kwargs.get("path")
+        config = args[1] if len(args) > 1 else kwargs.get("config")
+    return config if isinstance(config, dict) else {}, file_path
 
 
 def _serialize_fingerprint_value(value: Any) -> str:
@@ -121,20 +90,6 @@ def _normalize_fingerprint_value(value: Any) -> Any:
                 pass
 
     return repr(value)
-
-
-def _normalize_cache_settings(config: dict[str, Any] | None) -> dict[str, Any]:
-    """Normalize cache-only settings used by the fast extractor and manager selection."""
-    raw_config = config if isinstance(config, dict) else {}
-    raw_cache_dir = raw_config.get("cache_dir")
-
-    return {
-        "cache_enabled": raw_config.get("cache_enabled", raw_config.get("use_cache", True)),
-        "cache_dir": str(Path(raw_cache_dir).expanduser()) if raw_cache_dir else None,
-        "content_hash_threshold": raw_config.get("content_hash_threshold", 10 * 1024 * 1024),
-        "max_cache_file_size": raw_config.get("max_cache_file_size", 100 * 1024 * 1024),
-        "min_cache_file_size": raw_config.get("min_cache_file_size", 1024),
-    }
 
 
 def normalize_material_scan_config(config: dict[str, Any] | None) -> dict[str, Any]:
@@ -189,74 +144,34 @@ def build_cache_version_context(
     }
 
 
-def _build_config_signature(config: dict[str, Any] | None) -> str:
-    """Build a stable signature for cached CacheConfiguration objects."""
-    payload = {
-        "cache_settings": _normalize_cache_settings(config),
-        "scan_config": normalize_material_scan_config(config),
-    }
-    return _serialize_fingerprint_value(payload)
-
-
 class CacheConfiguration:
-    """Pre-computed cache configuration to avoid repeated extraction overhead."""
+    """Snapshot cache settings and the material scan config for one invocation."""
 
-    def __init__(self, config: dict[str, Any] | None = None):
-        cache_settings = _normalize_cache_settings(config)
-        self.enabled = cache_settings["cache_enabled"]
-        self.cache_dir = cache_settings["cache_dir"]
-        self.max_file_size = cache_settings["max_cache_file_size"]
-        self.min_file_size = cache_settings["min_cache_file_size"]
-        self.use_content_hash_threshold = cache_settings["content_hash_threshold"]
-        self._normalized_scan_config = normalize_material_scan_config(config)
-
-        # Pre-compute common decisions
-        self._small_file_extensions = {".txt", ".md", ".json", ".yaml", ".yml"}
+    def __init__(self, config: dict[str, Any] | None = None) -> None:
+        settings = config if isinstance(config, dict) else {}
+        cache_dir = settings.get("cache_dir")
+        self.enabled = settings.get("cache_enabled", settings.get("use_cache", True))
+        self.cache_dir = str(Path(cache_dir).expanduser()) if cache_dir else None
+        self.use_content_hash_threshold = settings.get("content_hash_threshold", 10 * 1024 * 1024)
+        self.max_file_size = settings.get("max_cache_file_size", 100 * 1024 * 1024)
+        self.min_file_size = settings.get("min_cache_file_size", 1024)
+        self._normalized_scan_config = normalize_material_scan_config(settings)
 
     def get_version_context(self) -> dict[str, Any]:
         """Return the stable cache-version context for the current scan config."""
         return build_cache_version_context(normalized_scan_config=self._normalized_scan_config)
 
-    @functools.lru_cache(maxsize=128)  # noqa: B019
     def should_cache_file(self, file_size: int, file_ext: str = "") -> bool:
-        """
-        Cached decision about whether to cache a specific file.
-
-        Uses LRU cache to avoid repeated computation for similar files.
-        """
-        if not self.enabled:
+        """Apply inclusive size limits and skip small text files."""
+        if not self.enabled or file_size < self.min_file_size or file_size > self.max_file_size:
             return False
+        return not (file_ext.lower() in {".txt", ".md", ".json", ".yaml", ".yml"} and file_size < 10 * 1024)
 
-        # Don't cache very small files (overhead not worth it)
-        if file_size < self.min_file_size:
-            return False
-
-        # Don't cache extremely large files
-        if file_size > self.max_file_size:
-            return False
-
-        # Small text files - usually not worth caching
-        return not (file_ext.lower() in self._small_file_extensions and file_size < 10 * 1024)  # 10KB
-
-    @functools.lru_cache(maxsize=64)  # noqa: B019
     def get_cache_strategy(self, file_size: int, file_ext: str = "") -> str:
-        """
-        Get optimal caching strategy for a file.
-
-        Returns:
-            'quick' for fast metadata-based keys
-            'content' for content-hash based keys
-            'none' for no caching
-        """
+        """Choose a quick metadata key or content hash for eligible files."""
         if not self.should_cache_file(file_size, file_ext):
             return "none"
-
-        # Large files benefit from content hashing (deduplication)
-        if file_size > self.use_content_hash_threshold:
-            return "content"
-
-        # Medium files use quick keys (balance of speed vs accuracy)
-        return "quick"
+        return "content" if file_size > self.use_content_hash_threshold else "quick"
 
     def get_performance_hint(self, file_size: int) -> dict[str, Any]:
         """Get performance hints for cache operations."""
@@ -265,86 +180,3 @@ class CacheConfiguration:
             "parallel_io_recommended": file_size > 10 * 1024 * 1024,  # 10MB
             "memory_streaming_recommended": file_size > 50 * 1024 * 1024,  # 50MB
         }
-
-
-class ConfigurationExtractor:
-    """Optimized configuration extraction with minimal overhead."""
-
-    def __init__(self):
-        self._config_cache: dict[str, tuple[CacheConfiguration, float]] = {}
-        self._result_cache: dict[tuple[str, str | None], tuple[CacheConfiguration, str | None, float]] = {}
-        self._cache_expiry = 30.0  # 30 seconds
-        self._last_cleanup = time.monotonic()
-        self._lock = threading.RLock()
-
-    def extract_fast(self, args: tuple, kwargs: dict) -> tuple[CacheConfiguration | None, str | None]:
-        """
-        Fast configuration extraction with caching.
-
-        Returns:
-            Tuple of (cache_config, file_path)
-        """
-        config_dict, file_path = _extract_config_and_path(args, kwargs)
-
-        # If no file path, return minimal config
-        if not file_path:
-            return CacheConfiguration({}), None
-
-        # Cache entries are keyed by a stable configuration signature so in-place
-        # mutations of config dicts cannot reuse stale cache settings.
-        config_key = _build_config_signature(config_dict if isinstance(config_dict, dict) else None)
-        now = time.monotonic()
-
-        with self._lock:
-            # Fast path: reuse result for the same config/path combination
-            result_key = (config_key, file_path)
-            cached_result = self._result_cache.get(result_key)
-            if cached_result and cached_result[2] > now:
-                return cached_result[0], cached_result[1]
-
-            # Reuse cached configuration if still valid
-            cached_config = self._config_cache.get(config_key)
-            if cached_config and (now - cached_config[1]) < self._cache_expiry:
-                cache_config = cached_config[0]
-            else:
-                cache_config = CacheConfiguration(config_dict if isinstance(config_dict, dict) else {})
-                self._config_cache[config_key] = (cache_config, now)
-
-            expiry_time = now + self._cache_expiry
-            self._result_cache[result_key] = (cache_config, file_path, expiry_time)
-
-            # Cleanup old cache entries periodically to avoid unbounded growth
-            if (len(self._config_cache) > 20 or len(self._result_cache) > 64) and (now - self._last_cleanup) > 5.0:
-                self._cleanup_config_cache(current_time=now)
-                self._cleanup_result_cache(current_time=now)
-                self._last_cleanup = now
-
-        return cache_config, file_path
-
-    def _cleanup_config_cache(self, current_time: float | None = None) -> None:
-        """Remove expired configuration cache entries."""
-        now = current_time if current_time is not None else time.monotonic()
-        with self._lock:
-            expired_keys = [
-                key for key, (_, timestamp) in self._config_cache.items() if now - timestamp > self._cache_expiry
-            ]
-
-            for key in expired_keys:
-                del self._config_cache[key]
-
-    def _cleanup_result_cache(self, current_time: float | None = None) -> None:
-        """Remove expired cached result entries."""
-        now = current_time if current_time is not None else time.monotonic()
-        with self._lock:
-            expired_keys = [key for key, (_, _, expiry) in self._result_cache.items() if expiry <= now]
-            for key in expired_keys:
-                del self._result_cache[key]
-
-
-# Global extractor instance to reuse across decorators
-_global_extractor = ConfigurationExtractor()
-
-
-def get_config_extractor() -> ConfigurationExtractor:
-    """Get global configuration extractor instance."""
-    return _global_extractor

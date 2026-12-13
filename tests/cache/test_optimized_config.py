@@ -7,9 +7,9 @@ import pytest
 from modelaudit.cache.optimized_config import (
     CACHE_SCHEMA_VERSION,
     CacheConfiguration,
-    ConfigurationExtractor,
     build_cache_version_context,
 )
+from modelaudit.utils.helpers.cache_decorator import cached_scan
 
 
 def test_cache_schema_invalidates_pre_whitelist_policy_entries() -> None:
@@ -60,34 +60,18 @@ class TestCacheConfiguration:
         assert hints["memory_streaming_recommended"] is expected
 
 
-class TestConfigurationExtractor:
-    """Tests for ConfigurationExtractor class."""
+def test_cache_settings_apply_after_mutation() -> None:
+    config = CacheConfiguration({"cache_dir": "~/scan-cache", "content_hash_threshold": 4096})
+    assert config.cache_dir == str(Path.home() / "scan-cache")
+    assert config.get_cache_strategy(4096) == "quick"
+    assert config.get_cache_strategy(4097) == "content"
+    config.enabled = False
+    assert config.get_cache_strategy(4096) == "none"
 
-    def test_extract_reuses_only_matching_cache_settings(self, tmp_path: Path) -> None:
-        extractor = ConfigurationExtractor()
-        config, path = extractor.extract_fast((), {})
-        assert path is None
-        assert config is not None and config.enabled and config.cache_dir is None
-        config, path = extractor.extract_fast(("first.pkl",), {})
-        assert path == "first.pkl" and config is not None and config.enabled
-        settings = {"cache_dir": str(tmp_path), "cache_enabled": True}
-        first, path = extractor.extract_fast(("first.pkl", settings), {})
-        assert path == "first.pkl"
-        assert first is not None and first.enabled and first.cache_dir == str(tmp_path)
-        reused, path = extractor.extract_fast((), {"path": "second.pkl", "config": settings})
-        assert path == "second.pkl"
-        assert reused is first
-        settings["cache_enabled"] = False
-        disabled, _ = extractor.extract_fast(("first.pkl", settings), {})
-        assert disabled is not None and not disabled.enabled
 
-    def test_extraction_prunes_expired_settings_and_paths(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        now = 100.0
-        monkeypatch.setattr("modelaudit.cache.optimized_config.time.monotonic", lambda: now)
-        extractor = ConfigurationExtractor()
-        for i in range(25):
-            extractor.extract_fast(("file.pkl", {"timeout": i}), {})
-        now += extractor._cache_expiry + 1
-        fresh, _ = extractor.extract_fast(("fresh.pkl", {}), {})
-        assert len(extractor._config_cache) == len(extractor._result_cache) == 1
-        assert extractor.extract_fast(("fresh.pkl", {}), {})[0] is fresh
+def test_cached_scan_skips_invalid_settings_without_path() -> None:
+    @cached_scan()
+    def scan(path: str | None = None, config: dict[str, object] | None = None) -> dict[str, bool]:
+        return {"called": True}
+
+    assert scan() == scan(config={"cache_dir": object()}) == {"called": True}
