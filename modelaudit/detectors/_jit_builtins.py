@@ -41,23 +41,107 @@ _BUILTINS_MODULE_NAMES = frozenset({"builtins", "__builtin__", "__builtins__"})
 _PYTHON_BUILTIN_NAMES = frozenset(dir(builtins))
 
 
-def _visit_lambda_defaults(self: ast.NodeVisitor, node: ast.Lambda) -> None:
+def _visit_callable_defaults(self: ast.NodeVisitor, node: ast.Lambda | ast.FunctionDef | ast.AsyncFunctionDef) -> None:
     for default in [*node.args.defaults, *node.args.kw_defaults]:
         if default is not None:
             self.visit(default)
 
 
-def _visit_comprehension_expressions(
-    self: ast.NodeVisitor,
-    generators: list[ast.comprehension],
-    result_nodes: tuple[ast.AST, ...],
-) -> None:
-    for generator in generators:
-        self.visit(generator.iter)
-        for condition in generator.ifs:
-            self.visit(condition)
-    for result_node in result_nodes:
-        self.visit(result_node)
+def _function_annotations(node: ast.FunctionDef | ast.AsyncFunctionDef) -> Iterator[tuple[str, ast.expr]]:
+    args = node.args
+    for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
+        if arg is not None and arg.annotation is not None:
+            yield arg.arg, arg.annotation
+    if node.returns is not None:
+        yield "return", node.returns
+
+
+class _ScopeBindings(ast.NodeVisitor):
+    """Collect bindings in this scope, including expressions evaluated by nested definitions."""
+
+    def __init__(self, nodes: Iterable[ast.AST]) -> None:
+        self.local_names: set[str] = set()
+        self.global_names: set[str] = set()
+        self.nonlocal_names: set[str] = set()
+        # Loop replay only treats explicit stores, deletions and definitions as rebindings.
+        self.stores: set[str] = set()
+        for node in nodes:
+            self.visit(node)
+        self.local_names = self.local_names - (self.global_names | self.nonlocal_names)
+
+    def _store(self, name: str) -> None:
+        self.local_names.add(name)
+        self.stores.add(name)
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            self._store(node.id)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        self._store(node.name)
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        for _name, annotation in _function_annotations(node):
+            self.visit(annotation)
+        _visit_callable_defaults(self, node)
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._store(node.name)
+        for base in node.bases:
+            self.visit(base)
+        for keyword in node.keywords:
+            self.visit(keyword.value)
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+
+    visit_Lambda = _visit_callable_defaults
+
+    def visit_Global(self, node: ast.Global) -> None:
+        self.global_names.update(node.names)
+
+    def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
+        self.nonlocal_names.update(node.names)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        self.local_names.update(alias.asname or alias.name.split(".", maxsplit=1)[0] for alias in node.names)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        self.local_names.update(alias.asname or alias.name for alias in node.names)
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler | ast.MatchAs) -> None:
+        if node.name is not None:
+            self.local_names.add(node.name)
+        self.generic_visit(node)
+
+    visit_MatchAs = visit_ExceptHandler
+
+    def visit_MatchStar(self, node: ast.MatchStar) -> None:
+        if node.name is not None:
+            self.local_names.add(node.name)
+
+    def visit_MatchMapping(self, node: ast.MatchMapping) -> None:
+        if node.rest is not None:
+            self.local_names.add(node.rest)
+        self.generic_visit(node)
+
+    def _visit_comprehension(self, generators: list[ast.comprehension], result_nodes: tuple[ast.AST, ...]) -> None:
+        for generator in generators:
+            self.visit(generator.iter)
+            for condition in generator.ifs:
+                self.visit(condition)
+        for result_node in result_nodes:
+            self.visit(result_node)
+
+    def visit_ListComp(self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp) -> None:
+        self._visit_comprehension(node.generators, (node.elt,))
+
+    visit_SetComp = visit_ListComp
+    visit_GeneratorExp = visit_ListComp
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._visit_comprehension(node.generators, (node.key, node.value))
 
 
 class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
@@ -112,15 +196,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             _InstanceBindings,
         ] = {}
 
-    def _push_scope(
-        self,
-        arguments: ast.arguments | None = None,
-        default_bindings: dict[str, _DefaultArgumentBinding] | None = None,
-        local_names: set[str] | None = None,
-        *,
-        kind: str = "function",
-        global_names: set[str] | None = None,
-    ) -> None:
+    def _push_scope(self, kind: str) -> None:
         self.alias_scopes.append({})
         self.builtins_module_aliases.append(set())
         self.defined_names.append(set())
@@ -130,24 +206,35 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.attribute_container_names.append(set())
         self.attribute_function_names.append(set())
         self.scope_kinds.append(kind)
-        self.global_name_scopes.append(set(global_names or set()))
-        for name in local_names or set():
+        self.global_name_scopes.append(set())
+
+    def _push_function_scope(
+        self,
+        node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+        default_bindings: dict[str, _DefaultArgumentBinding],
+    ) -> set[str]:
+        """Initialize a callable scope and return its nonlocal declarations for effect tracking."""
+        bindings = _ScopeBindings([node.body] if isinstance(node, ast.Lambda) else node.body)
+        self._push_scope(kind="function")
+        self.global_name_scopes[-1].update(bindings.global_names)
+        for name in bindings.local_names:
             self._bind_name(name, None, defined=False)
-        if arguments is None:
-            return
+        arguments = node.args
         for arg in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]:
             self._bind_name(arg.arg, None)
         if arguments.vararg is not None:
             self._bind_name(arguments.vararg.arg, None)
         if arguments.kwarg is not None:
             self._bind_name(arguments.kwarg.arg, None)
-        for name, (binding, container_identity) in (default_bindings or {}).items():
+        for name, (binding, container_identity) in default_bindings.items():
             self._apply_binding(
                 name,
                 binding,
                 scope_index=-1,
                 container_identity=container_identity,
             )
+
+        return bindings.nonlocal_names
 
     def _pop_scope(self) -> None:
         self.alias_scopes.pop()
@@ -161,30 +248,29 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.scope_kinds.pop()
         self.global_name_scopes.pop()
 
-    def _visible_scope_indexes(self) -> Iterator[int]:
-        skip_class_scopes = False
-        for index in range(len(self.alias_scopes) - 1, -1, -1):
-            if skip_class_scopes and self.scope_kinds[index] == "class":
+    def _visible_scope_indexes(self, name: str | None = None) -> Iterator[int]:
+        """Visit lexical scopes, stopping at the first binding when a name is given."""
+        innermost = len(self.alias_scopes) - 1
+        for index in range(innermost, -1, -1):
+            if index != innermost and self.scope_kinds[index] == "class":
                 continue
-            yield index
-            if self.scope_kinds[index] in {"class", "comprehension", "function"}:
-                skip_class_scopes = True
+            if name is None:
+                yield index
+            elif name in self.alias_scopes[index]:
+                yield index
+                return
 
     def _lookup_alias(self, name: str) -> str | None:
-        for index in self._visible_scope_indexes():
-            scope = self.alias_scopes[index]
-            if name in scope:
-                return scope[name]
+        for index in self._visible_scope_indexes(name):
+            return self.alias_scopes[index][name]
         return name if name in self.dangerous_builtins else None
 
     def _is_unshadowed_name(self, name: str) -> bool:
         return all(name not in self.alias_scopes[index] for index in self._visible_scope_indexes())
 
     def _is_guaranteed_resolvable_name(self, name: str) -> bool:
-        for index in self._visible_scope_indexes():
-            scope = self.alias_scopes[index]
-            if name in scope:
-                return name in self.defined_names[index]
+        for index in self._visible_scope_indexes(name):
+            return name in self.defined_names[index]
         return name in _PYTHON_BUILTIN_NAMES
 
     def _known_truth(self, node: ast.AST) -> bool | None:
@@ -198,16 +284,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return None
 
     def _is_builtins_module_name(self, name: str) -> bool:
-        for index in self._visible_scope_indexes():
-            scope = self.alias_scopes[index]
-            if name in scope:
-                return name in self.builtins_module_aliases[index]
+        for index in self._visible_scope_indexes(name):
+            return name in self.builtins_module_aliases[index]
         return name in _BUILTINS_MODULE_NAMES
 
     def _has_binding_marker(self, name: str, marker: str) -> bool:
-        for index in self._visible_scope_indexes():
-            if name in self.alias_scopes[index]:
-                return f"{marker}{name}" in self.builtins_module_aliases[index]
+        for index in self._visible_scope_indexes(name):
+            return f"{marker}{name}" in self.builtins_module_aliases[index]
         return False
 
     @classmethod
@@ -264,27 +347,24 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _lookup_constant_strings(self, name: str) -> set[str]:
         marker_prefix = self._constant_string_marker_prefix(name)
-        for index in self._visible_scope_indexes():
-            if name in self.alias_scopes[index]:
-                return {
-                    marker.removeprefix(marker_prefix)
-                    for marker in self.builtins_module_aliases[index]
-                    if marker.startswith(marker_prefix)
-                }
+        for index in self._visible_scope_indexes(name):
+            return {
+                marker.removeprefix(marker_prefix)
+                for marker in self.builtins_module_aliases[index]
+                if marker.startswith(marker_prefix)
+            }
         return set()
+
+    def _first_marker_value(self, index: int, prefix: str) -> str | None:
+        for marker in self.builtins_module_aliases[index]:
+            if marker.startswith(prefix):
+                return marker.removeprefix(prefix)
+        return None
 
     def _lookup_callback_invoker(self, name: str) -> str | None:
         marker_prefix = self._callback_invoker_marker_prefix(name)
-        for index in self._visible_scope_indexes():
-            if name in self.alias_scopes[index]:
-                return next(
-                    (
-                        marker.removeprefix(marker_prefix)
-                        for marker in self.builtins_module_aliases[index]
-                        if marker.startswith(marker_prefix)
-                    ),
-                    None,
-                )
+        for index in self._visible_scope_indexes(name):
+            return self._first_marker_value(index, marker_prefix)
         return None
 
     def _resolve_callback_invoker(self, node: ast.AST) -> str | None:
@@ -333,17 +413,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not isinstance(node, ast.Name):
             return None
         marker_prefix = self._builtin_helper_marker_prefix(node.id)
-        for index in self._visible_scope_indexes():
-            if node.id not in self.alias_scopes[index]:
-                continue
-            return next(
-                (
-                    marker.removeprefix(marker_prefix)
-                    for marker in self.builtins_module_aliases[index]
-                    if marker.startswith(marker_prefix)
-                ),
-                None,
-            )
+        for index in self._visible_scope_indexes(node.id):
+            return self._first_marker_value(index, marker_prefix)
         return node.id if node.id in _PYTHON_BUILTIN_NAMES else None
 
     def _is_builtin_helper(self, node: ast.AST, name: str) -> bool:
@@ -352,17 +423,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _resolve_operator_helper(self, node: ast.AST) -> str | None:
         if isinstance(node, ast.Name):
             marker_prefix = self._operator_helper_marker_prefix(node.id)
-            for index in self._visible_scope_indexes():
-                if node.id not in self.alias_scopes[index]:
-                    continue
-                return next(
-                    (
-                        marker.removeprefix(marker_prefix)
-                        for marker in self.builtins_module_aliases[index]
-                        if marker.startswith(marker_prefix)
-                    ),
-                    None,
-                )
+            for index in self._visible_scope_indexes(node.id):
+                return self._first_marker_value(index, marker_prefix)
             return None
         if (
             isinstance(node, ast.Attribute)
@@ -376,9 +438,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _is_class_name(self, node: ast.AST) -> bool:
         if not isinstance(node, ast.Name):
             return False
-        for index in self._visible_scope_indexes():
-            if node.id in self.alias_scopes[index]:
-                return self._class_marker(node.id) in self.builtins_module_aliases[index]
+        for index in self._visible_scope_indexes(node.id):
+            return self._class_marker(node.id) in self.builtins_module_aliases[index]
         return False
 
     @staticmethod
@@ -446,9 +507,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         name: str,
     ) -> dict[tuple[object, ...], tuple[tuple[str, int], ...]]:
         prefix = self._container_function_marker_prefix(name)
-        for index in self._visible_scope_indexes():
-            if name not in self.alias_scopes[index]:
-                continue
+        for index in self._visible_scope_indexes(name):
             functions: dict[tuple[object, ...], tuple[tuple[str, int], ...]] = {}
             for marker in self.builtins_module_aliases[index]:
                 if not marker.startswith(prefix):
@@ -551,9 +610,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _lookup_function_summary(self, name: str) -> tuple[int, _FunctionAliasSummary | None]:
         prefix = self._function_effect_marker_prefix(name)
-        for index in self._visible_scope_indexes():
-            if name not in self.alias_scopes[index]:
-                continue
+        for index in self._visible_scope_indexes(name):
             effect_bindings: dict[tuple[str, str], list[_BuiltinAliasBinding]] = {}
             return_bindings: list[_BuiltinAliasBinding] = []
             functions: set[tuple[str, int]] = set()
@@ -669,9 +726,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 continue
             if isinstance(function_node, ast.Lambda):
                 direct_return = function_node.body if isinstance(function_node.body, ast.Name) else None
-                body_nodes: list[ast.AST] = [function_node.body]
             else:
-                body_nodes = list(function_node.body)
                 executable_statements = [
                     statement
                     for statement in function_node.body
@@ -691,15 +746,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if direct_return is None:
                 continue
             default_bindings = self._argument_default_bindings(function_node.args)
-            global_names = (
-                set() if isinstance(function_node, ast.Lambda) else self._outer_binding_declarations(body_nodes)[0]
-            )
-            self._push_scope(
-                function_node.args,
-                default_bindings,
-                self._local_binding_names(body_nodes),
-                global_names=global_names,
-            )
+            self._push_function_scope(function_node, default_bindings)
             try:
                 self._bind_call_arguments(
                     function_node.args,
@@ -897,15 +944,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return False
 
     def _lookup_container_alias(self, name: str) -> dict[tuple[object, ...], str | None]:
-        for index in self._visible_scope_indexes():
-            if name in self.alias_scopes[index]:
-                return self.container_alias_scopes[index].get(name, {})
+        for index in self._visible_scope_indexes(name):
+            return self.container_alias_scopes[index].get(name, {})
         return {}
 
     def _lookup_container_identity(self, name: str) -> int | None:
-        for index in self._visible_scope_indexes():
-            if name in self.alias_scopes[index]:
-                return self.container_identity_scopes[index].get(name)
+        for index in self._visible_scope_indexes(name):
+            return self.container_identity_scopes[index].get(name)
         return None
 
     def _lookup_attribute_container(
@@ -2298,15 +2343,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if container_identity is not None:
                     self._replace_container_identity_contents(container_identity, container, function_container)
                 else:
-                    for index in self._visible_scope_indexes():
-                        if container_name in self.alias_scopes[index]:
-                            self.container_alias_scopes[index][container_name] = container
-                            self._register_container_functions(
-                                container_name,
-                                function_container,
-                                scope_index=index,
-                            )
-                            break
+                    for index in self._visible_scope_indexes(container_name):
+                        self.container_alias_scopes[index][container_name] = container
+                        self._register_container_functions(
+                            container_name,
+                            function_container,
+                            scope_index=index,
+                        )
+                        break
         elif isinstance(target, (ast.Tuple, ast.List)):
             for element in target.elts:
                 self._bind_target(element, None, scope_index=scope_index)
@@ -3082,123 +3126,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.visit(target)
             self._unbind_target(target)
 
-    @staticmethod
-    def _local_binding_names(nodes: list[ast.AST]) -> set[str]:
-        class LocalBindingVisitor(ast.NodeVisitor):
-            def __init__(self) -> None:
-                self.local_names: set[str] = set()
-                self.outer_names: set[str] = set()
-
-            def visit_Name(self, node: ast.Name) -> None:
-                if isinstance(node.ctx, (ast.Store, ast.Del)):
-                    self.local_names.add(node.id)
-
-            def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-                self.local_names.add(node.name)
-                for decorator in node.decorator_list:
-                    self.visit(decorator)
-                self._visit_function_signature(node)
-
-            visit_AsyncFunctionDef = visit_FunctionDef
-
-            def visit_ClassDef(self, node: ast.ClassDef) -> None:
-                self.local_names.add(node.name)
-                for base in node.bases:
-                    self.visit(base)
-                for keyword in node.keywords:
-                    self.visit(keyword.value)
-                for decorator in node.decorator_list:
-                    self.visit(decorator)
-
-            visit_Lambda = _visit_lambda_defaults
-
-            def _visit_function_signature(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-                for argument in [
-                    *node.args.posonlyargs,
-                    *node.args.args,
-                    *node.args.kwonlyargs,
-                    node.args.vararg,
-                    node.args.kwarg,
-                ]:
-                    if argument is not None and argument.annotation is not None:
-                        self.visit(argument.annotation)
-                if node.returns is not None:
-                    self.visit(node.returns)
-                for default in [*node.args.defaults, *node.args.kw_defaults]:
-                    if default is not None:
-                        self.visit(default)
-
-            def visit_Global(self, node: ast.Global | ast.Nonlocal) -> None:
-                self.outer_names.update(node.names)
-
-            visit_Nonlocal = visit_Global
-
-            def visit_Import(self, node: ast.Import) -> None:
-                self.local_names.update(alias.asname or alias.name.split(".", maxsplit=1)[0] for alias in node.names)
-
-            def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-                self.local_names.update(alias.asname or alias.name for alias in node.names)
-
-            def visit_ExceptHandler(self, node: ast.ExceptHandler | ast.MatchAs) -> None:
-                if node.name is not None:
-                    self.local_names.add(node.name)
-                self.generic_visit(node)
-
-            visit_MatchAs = visit_ExceptHandler
-
-            def visit_MatchStar(self, node: ast.MatchStar) -> None:
-                if node.name is not None:
-                    self.local_names.add(node.name)
-
-            def visit_MatchMapping(self, node: ast.MatchMapping) -> None:
-                if node.rest is not None:
-                    self.local_names.add(node.rest)
-                self.generic_visit(node)
-
-            _visit_comprehension = _visit_comprehension_expressions
-
-            def visit_ListComp(self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp) -> None:
-                self._visit_comprehension(node.generators, (node.elt,))
-
-            visit_SetComp = visit_ListComp
-
-            visit_GeneratorExp = visit_ListComp
-
-            def visit_DictComp(self, node: ast.DictComp) -> None:
-                self._visit_comprehension(node.generators, (node.key, node.value))
-
-        visitor = LocalBindingVisitor()
-        for node in nodes:
-            visitor.visit(node)
-        return visitor.local_names - visitor.outer_names
-
-    @staticmethod
-    def _outer_binding_declarations(nodes: list[ast.AST]) -> tuple[set[str], set[str]]:
-        class OuterBindingVisitor(ast.NodeVisitor):
-            def __init__(self) -> None:
-                self.global_names: set[str] = set()
-                self.nonlocal_names: set[str] = set()
-
-            def visit_Global(self, node: ast.Global) -> None:
-                self.global_names.update(node.names)
-
-            def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
-                self.nonlocal_names.update(node.names)
-
-            def visit_FunctionDef(self, node: ast.AST) -> None:
-                return
-
-            visit_AsyncFunctionDef = visit_FunctionDef
-
-            visit_ClassDef = visit_FunctionDef
-
-            visit_Lambda = visit_FunctionDef
-
-        visitor = OuterBindingVisitor()
-        for node in nodes:
-            visitor.visit(node)
-        return visitor.global_names, visitor.nonlocal_names
-
     def _argument_default_bindings(
         self,
         arguments: ast.arguments,
@@ -3223,35 +3150,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 )
         return bindings
 
-    def _visit_argument_annotations(self, arguments: ast.arguments, returns: ast.expr | None = None) -> None:
-        for argument in [
-            *arguments.posonlyargs,
-            *arguments.args,
-            *arguments.kwonlyargs,
-            arguments.vararg,
-            arguments.kwarg,
-        ]:
-            if argument is not None and argument.annotation is not None:
-                self.visit(argument.annotation)
-        if returns is not None:
-            self.visit(returns)
-
     def _visit_function_node(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         for decorator in node.decorator_list:
             self.visit(decorator)
-        self._visit_argument_annotations(node.args, node.returns)
+        for _name, annotation in _function_annotations(node):
+            self.visit(annotation)
         default_bindings = self._argument_default_bindings(node.args)
-        for default in [*node.args.defaults, *node.args.kw_defaults]:
-            if default is not None:
-                self.visit(default)
+        _visit_callable_defaults(self, node)
         self._bind_name(node.name, None)
-        global_names, nonlocal_names = self._outer_binding_declarations(list(node.body))
-        self._push_scope(
-            node.args,
-            default_bindings,
-            self._local_binding_names(list(node.body)),
-            global_names=global_names,
-        )
+        nonlocal_names = self._push_function_scope(node, default_bindings)
         self.return_binding_stack.append([])
         self.yield_binding_stack.append([])
         self._visit_statements(node.body)
@@ -3281,18 +3188,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._register_function_summary(node.name, (effects, return_binding, ((function_id, 0),)))
         if not self.deferred_annotations:
             annotation_bindings = {
-                argument.arg: self._binding_from_expression(argument.annotation)
-                for argument in [
-                    *node.args.posonlyargs,
-                    *node.args.args,
-                    *node.args.kwonlyargs,
-                    node.args.vararg,
-                    node.args.kwarg,
-                ]
-                if argument is not None and argument.annotation is not None
+                name: self._binding_from_expression(annotation) for name, annotation in _function_annotations(node)
             }
-            if node.returns is not None:
-                annotation_bindings["return"] = self._binding_from_expression(node.returns)
             if annotation_bindings:
                 annotations = self._container_binding(annotation_bindings.items())
                 self._bind_attribute_key(
@@ -3452,22 +3349,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if function_node is None:
                 continue
 
-            body_nodes: list[ast.AST] = (
-                [function_node.body] if isinstance(function_node, ast.Lambda) else list(function_node.body)
-            )
             default_bindings = self._argument_default_bindings(function_node.args)
-            function_global_names = (
-                set() if isinstance(function_node, ast.Lambda) else self._outer_binding_declarations(body_nodes)[0]
-            )
             self.active_function_calls.add(function_id)
             if class_name is not None:
                 self.active_class_calls.append(class_name)
-            self._push_scope(
-                function_node.args,
-                default_bindings,
-                self._local_binding_names(body_nodes),
-                global_names=function_global_names,
-            )
+            self._push_function_scope(function_node, default_bindings)
             try:
                 effective_offset = (
                     0
@@ -3502,10 +3388,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
         default_bindings = self._argument_default_bindings(node.args)
-        for default in [*node.args.defaults, *node.args.kw_defaults]:
-            if default is not None:
-                self.visit(default)
-        self._push_scope(node.args, default_bindings, self._local_binding_names([node.body]))
+        _visit_callable_defaults(self, node)
+        self._push_function_scope(node, default_bindings)
         self.visit(node.body)
         return_binding = self._binding_from_expression(node.body)
         self._pop_scope()
@@ -3527,13 +3411,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
         receiver_name = positional_arguments[0].arg
         default_bindings = self._argument_default_bindings(constructor.args)
-        global_names, _nonlocal_names = self._outer_binding_declarations(list(constructor.body))
-        self._push_scope(
-            constructor.args,
-            default_bindings,
-            self._local_binding_names(list(constructor.body)),
-            global_names=global_names,
-        )
+        self._push_function_scope(constructor, default_bindings)
         try:
             if call is not None:
                 self._bind_call_arguments(constructor.args, call, positional_offset=1)
@@ -3847,68 +3725,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if isinstance(candidate, ast.Name) and isinstance(candidate.ctx, ast.Store)
         }
 
-        class TargetRebindVisitor(ast.NodeVisitor):
-            def __init__(self) -> None:
-                self.found = False
-
-            def visit_Name(self, node: ast.Name) -> None:
-                if isinstance(node.ctx, (ast.Store, ast.Del)) and node.id in target_names:
-                    self.found = True
-
-            def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-                self.found = self.found or node.name in target_names
-                self._visit_function_definition_expressions(node)
-
-            visit_AsyncFunctionDef = visit_FunctionDef
-
-            def visit_ClassDef(self, node: ast.ClassDef) -> None:
-                self.found = self.found or node.name in target_names
-                for base in node.bases:
-                    self.visit(base)
-                for keyword in node.keywords:
-                    self.visit(keyword.value)
-                for decorator in node.decorator_list:
-                    self.visit(decorator)
-
-            visit_Lambda = _visit_lambda_defaults
-
-            def _visit_function_definition_expressions(
-                self,
-                node: ast.FunctionDef | ast.AsyncFunctionDef,
-            ) -> None:
-                for decorator in node.decorator_list:
-                    self.visit(decorator)
-                for argument in [
-                    *node.args.posonlyargs,
-                    *node.args.args,
-                    *node.args.kwonlyargs,
-                    node.args.vararg,
-                    node.args.kwarg,
-                ]:
-                    if argument is not None and argument.annotation is not None:
-                        self.visit(argument.annotation)
-                if node.returns is not None:
-                    self.visit(node.returns)
-                for default in [*node.args.defaults, *node.args.kw_defaults]:
-                    if default is not None:
-                        self.visit(default)
-
-            _visit_comprehension = _visit_comprehension_expressions
-
-            def visit_ListComp(self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp) -> None:
-                self._visit_comprehension(node.generators, (node.elt,))
-
-            visit_SetComp = visit_ListComp
-
-            visit_GeneratorExp = visit_ListComp
-
-            def visit_DictComp(self, node: ast.DictComp) -> None:
-                self._visit_comprehension(node.generators, (node.key, node.value))
-
-        visitor = TargetRebindVisitor()
-        for statement in body:
-            visitor.visit(statement)
-        return visitor.found
+        return not target_names.isdisjoint(_ScopeBindings(body).stores)
 
     @staticmethod
     def _loop_body_may_break(body: list[ast.stmt]) -> bool:
@@ -4707,13 +4524,7 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
             positional[0].arg if positional and not method_analysis._has_named_decorator(node, "staticmethod") else None
         )
         default_bindings = method_analysis._argument_default_bindings(node.args)
-        global_names, _nonlocal_names = method_analysis._outer_binding_declarations(list(node.body))
-        method_analysis._push_scope(
-            node.args,
-            default_bindings,
-            method_analysis._local_binding_names(list(node.body)),
-            global_names=global_names,
-        )
+        method_analysis._push_function_scope(node, default_bindings)
         if receiver_name is not None:
             for path, builtin in (instance_aliases or {}).items():
                 nested_container_path: tuple[str, ...] = (receiver_name, *path)
