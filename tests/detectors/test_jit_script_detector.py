@@ -68,6 +68,43 @@ def _webbrowser_alias_case(source: bytes) -> tuple[bytes, bytes, str]:
     return b"import webbrowser as wb\n", source, "Web browser launch detected"
 
 
+def _safe_webbrowser_calls(*mutations: bytes) -> list[tuple[bytes, bytes, str]]:
+    return [_webbrowser_alias_case(mutation + b"opener = wb.open\nopener('safe')\n") for mutation in mutations]
+
+
+def _safe_cdll_calls(*mutations: bytes) -> list[tuple[bytes, bytes, str]]:
+    return [_ctypes_alias_case(mutation + b"loader = c.CDLL\nloader('safe')\n") for mutation in mutations]
+
+
+def _dangerous_webbrowser_calls(*mutations: bytes) -> list[tuple[bytes, bytes, str]]:
+    return [
+        _webbrowser_alias_case(mutation + b"opener = wb.open\nopener('https://example.invalid')\n")
+        for mutation in mutations
+    ]
+
+
+def _dangerous_cdll_calls(*mutations: bytes) -> list[tuple[bytes, bytes, str]]:
+    return [_ctypes_alias_case(mutation + b"loader = c.CDLL\nloader('libpayload.so')\n") for mutation in mutations]
+
+
+_REAL_DICT_IMPORTS = (
+    b"from builtins import dict as real_dict, \\\n    len as spare\n",
+    b"from builtins import dict as real_dict; pass\n",
+    b"pass; from builtins import dict as real_dict\n",
+    b"0; from builtins import dict as real_dict\n",
+    b"if True: from builtins import dict as real_dict\n",
+    b"if True:\n    from builtins import dict as real_dict\n",
+    b"enabled = True\nif enabled:\n    from builtins import dict as real_dict\n",
+    b"enabled = False\nglobals()['enabled'] = True\nif enabled:\n    from builtins import dict as real_dict\n",
+    b"enabled = True\nglobals = lambda: {}\nglobals()['enabled'] = False\nif enabled:\n"
+    b"    from builtins import dict as real_dict\n",
+    b"enabled = False\nglobals = lambda: {}\ndel globals\nglobals()['enabled'] = True\nif enabled:\n"
+    b"    from builtins import dict as real_dict\n",
+    b"enabled = False\nglobals()['globals'] = lambda: {}\ndel globals\nglobals()['enabled'] = True\nif enabled:\n"
+    b"    from builtins import dict as real_dict\n",
+)
+
+
 class _CountingAliasMapping(Mapping[str, str]):
     def __init__(self, aliases: Mapping[str, str]) -> None:
         self._aliases = aliases
@@ -2293,128 +2330,57 @@ class TestJITScriptDetector:
             _ctypes_alias_case(
                 b"c.cdll = print\nloader = c.cdll\nloader.msvcrt\n",
             ),
-            _webbrowser_alias_case(
-                b"vars(wb).update(open=print)\nopener = wb.open\nopener('safe')\n",
+            *_safe_webbrowser_calls(
+                b"vars(wb).update(open=print)\n",
+                b"setattr(wb, 'open', print)\n",
             ),
-            _webbrowser_alias_case(
-                b"setattr(wb, 'open', print)\nopener = wb.open\nopener('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"c.__dict__['CDLL'] = print\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"vars(c).update(CDLL=print)\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"import builtins as b\nb.vars(c).update(CDLL=print)\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"import builtins as b\nfor b.setattr in []:\n    pass\n"
-                b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
+            *_safe_cdll_calls(
+                b"c.__dict__['CDLL'] = print\n",
+                b"vars(c).update(CDLL=print)\n",
+                b"import builtins as b\nb.vars(c).update(CDLL=print)\n",
+                b"import builtins as b\nfor b.setattr in []:\n    pass\nb.setattr(c, 'CDLL', print)\n",
                 b"import builtins as b\nfor b.list in ():\n    pass\n"
-                b"list(c.__dict__.update(CDLL=print) for _ in [0])\nloader = c.CDLL\nloader('safe')\n",
+                b"list(c.__dict__.update(CDLL=print) for _ in [0])\n",
             ),
-            _webbrowser_alias_case(
-                b"wb.__dict__.update({'open': print})\nopener = wb.open\nopener('safe')\n",
+            *_safe_webbrowser_calls(
+                b"wb.__dict__.update({'open': print})\n",
+                b"vars(wb).update(**{'open': print})\n",
             ),
-            _webbrowser_alias_case(
-                b"vars(wb).update(**{'open': print})\nopener = wb.open\nopener('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"c.__dict__.__setitem__('CDLL', print)\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"dict.update(c.__dict__, CDLL=print)\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"dict.update(c.__dict__, [('CDLL', print)])\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"c.__dict__.update([('CDLL', print)])\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"c.__dict__.__ior__({'CDLL': print})\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"dict.__ior__(c.__dict__, {'CDLL': print})\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"c.CDLL = print\ndel c.CDLL\nc.__dict__.setdefault('CDLL', print)\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"c.CDLL = print\ndel c.CDLL\ndict.setdefault(c.__dict__, 'CDLL', print)\n"
-                b"loader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"c.CDLL = print\ndel c.__dict__['CDLL']\nc.__dict__.setdefault('CDLL', print)\n"
-                b"loader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"c.CDLL = print\nc.__dict__.pop('CDLL')\nc.__dict__.setdefault('CDLL', print)\n"
-                b"loader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL; c.__dict__.setdefault('CDLL', print)\n"
-                b"loader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
+            *_safe_cdll_calls(
+                b"c.__dict__.__setitem__('CDLL', print)\n",
+                b"dict.update(c.__dict__, CDLL=print)\n",
+                b"dict.update(c.__dict__, [('CDLL', print)])\n",
+                b"c.__dict__.update([('CDLL', print)])\n",
+                b"c.__dict__.__ior__({'CDLL': print})\n",
+                b"dict.__ior__(c.__dict__, {'CDLL': print})\n",
+                b"c.CDLL = print\ndel c.CDLL\nc.__dict__.setdefault('CDLL', print)\n",
+                b"c.CDLL = print\ndel c.CDLL\ndict.setdefault(c.__dict__, 'CDLL', print)\n",
+                b"c.CDLL = print\ndel c.__dict__['CDLL']\nc.__dict__.setdefault('CDLL', print)\n",
+                b"c.CDLL = print\nc.__dict__.pop('CDLL')\nc.__dict__.setdefault('CDLL', print)\n",
+                b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL; c.__dict__.setdefault('CDLL', print)\n",
                 b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL\n"
-                b"dict.__setitem__(c.__dict__, 'CDLL', print)\nc.__dict__.setdefault('CDLL', original)\n"
-                b"loader = c.CDLL\nloader('safe')\n",
+                b"dict.__setitem__(c.__dict__, 'CDLL', print)\nc.__dict__.setdefault('CDLL', original)\n",
+                b"c.CDLL = print\ndict.pop(c.__dict__, 'CDLL')\nc.__dict__.setdefault('CDLL', print)\n",
+                b"c.CDLL = print\ndelattr(c, 'CDLL')\nc.__dict__.setdefault('CDLL', print)\n",
             ),
-            _ctypes_alias_case(
-                b"c.CDLL = print\ndict.pop(c.__dict__, 'CDLL')\nc.__dict__.setdefault('CDLL', print)\n"
-                b"loader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"c.CDLL = print\ndelattr(c, 'CDLL')\nc.__dict__.setdefault('CDLL', print)\n"
-                b"loader = c.CDLL\nloader('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"import builtins\nbuiltins.setattr(wb, 'open', print)\nopener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"wb.__dict__['op' + 'en'] = print\nopener = wb.open\nopener('safe')\n",
+            *_safe_webbrowser_calls(
+                b"import builtins\nbuiltins.setattr(wb, 'open', print)\n",
+                b"wb.__dict__['op' + 'en'] = print\n",
             ),
             _ctypes_alias_case(
                 b"vars(c).update(**{'CD' + 'LL': print})\nloader = c.CDLL\nloader('safe')\n",
             ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = original\noriginal = print\nwb.open = original\n"
-                b"opener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"wb.open: object = print\nopener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"namespace = wb.__dict__\nnamespace.update(open=print)\nopener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"namespace, unused = wb.__dict__, None\nnamespace.update(open=print)\n"
-                b"opener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\ntry:\n    pass\nfinally:\n    wb.open = print\n"
-                b"opener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"wb.open = print\nwb.open = wb.open\nopener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"changed = setattr(wb, 'open', print)\nopener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nnamespace = wb.__dict__\nnamespace |= {'open': print}\n"
-                b"opener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\ntry:\n    wb.open = print\nexcept Exception:\n    pass\n"
-                b"opener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nfor _ in [0]:\n    wb.open = print\nopener = wb.open\nopener('safe')\n",
+            *_safe_webbrowser_calls(
+                b"original = wb.open\nwb.open = original\noriginal = print\nwb.open = original\n",
+                b"wb.open: object = print\n",
+                b"namespace = wb.__dict__\nnamespace.update(open=print)\n",
+                b"namespace, unused = wb.__dict__, None\nnamespace.update(open=print)\n",
+                b"original = wb.open\ntry:\n    pass\nfinally:\n    wb.open = print\n",
+                b"wb.open = print\nwb.open = wb.open\n",
+                b"changed = setattr(wb, 'open', print)\n",
+                b"original = wb.open\nnamespace = wb.__dict__\nnamespace |= {'open': print}\n",
+                b"original = wb.open\ntry:\n    wb.open = print\nexcept Exception:\n    pass\n",
+                b"original = wb.open\nfor _ in [0]:\n    wb.open = print\n",
             ),
             (
                 b"import webbrowser as wb\nimport builtins\n",
@@ -2422,44 +2388,20 @@ class TestJITScriptDetector:
                 b"opener = wb.open\nopener('safe')\n",
                 "Web browser launch detected",
             ),
-            _webbrowser_alias_case(
-                b"changed = (setattr(wb, 'open', print) is None)\nopener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"noop = lambda arg=setattr(wb, 'open', print): arg\nopener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"def noop(arg: wb.__dict__.update(open=print)):\n    pass\nopener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nFalse and (print := original)\nwb.open = print\n"
-                b"opener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"False and (setattr := print)\nsetattr(wb, 'open', print)\nopener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
+            *_safe_webbrowser_calls(
+                b"changed = (setattr(wb, 'open', print) is None)\n",
+                b"noop = lambda arg=setattr(wb, 'open', print): arg\n",
+                b"def noop(arg: wb.__dict__.update(open=print)):\n    pass\n",
+                b"original = wb.open\nFalse and (print := original)\nwb.open = print\n",
+                b"False and (setattr := print)\nsetattr(wb, 'open', print)\n",
                 b"original = wb.open\nwb.open = print\ntry:\n    raise RuntimeError()\n"
-                b"    wb.open = original\nexcept RuntimeError:\n    pass\nopener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"try:\n    raise RuntimeError()\nexcept RuntimeError:\n    wb.open = print\n"
-                b"opener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
+                b"    wb.open = original\nexcept RuntimeError:\n    pass\n",
+                b"try:\n    raise RuntimeError()\nexcept RuntimeError:\n    wb.open = print\n",
                 b"original = wb.open\nwb.open = print\ntry:\n    1 / 0\n    wb.open = original\n"
-                b"except ZeroDivisionError:\n    pass\nopener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"for _ in [0]:\n    pass\nelse:\n    wb.open = print\nopener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nwhile False:\n    wb.open = original\n"
-                b"opener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"try:\n    raise FileNotFoundError()\nexcept OSError:\n    wb.open = print\n"
-                b"opener = wb.open\nopener('safe')\n",
+                b"except ZeroDivisionError:\n    pass\n",
+                b"for _ in [0]:\n    pass\nelse:\n    wb.open = print\n",
+                b"original = wb.open\nwb.open = print\nwhile False:\n    wb.open = original\n",
+                b"try:\n    raise FileNotFoundError()\nexcept OSError:\n    wb.open = print\n",
             ),
             _ctypes_alias_case(
                 b"try:\n    raise PermissionError()\nexcept OSError:\n    c.CDLL = print\n"
@@ -2468,15 +2410,11 @@ class TestJITScriptDetector:
             _webbrowser_alias_case(
                 b"list(wb.__dict__.update(open=print) for _ in [0])\nopener = wb.open\nopener('safe')\n",
             ),
-            _ctypes_alias_case(
-                b"sorted(c.__dict__.update(CDLL=print) for _ in [0])\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
+            *_safe_cdll_calls(
+                b"sorted(c.__dict__.update(CDLL=print) for _ in [0])\n",
                 b"for _ in [0]:\n    try:\n        raise RuntimeError()\n    except RuntimeError:\n        pass\n"
-                b"    c.CDLL = print\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"if c.__dict__.update(CDLL=print) is None:\n    pass\nloader = c.CDLL\nloader('safe')\n",
+                b"    c.CDLL = print\n",
+                b"if c.__dict__.update(CDLL=print) is None:\n    pass\n",
             ),
             (
                 b"import ctypes as c\nimport builtins\n",
@@ -2488,17 +2426,10 @@ class TestJITScriptDetector:
                 b"b.list(c.__dict__.update(CDLL=print) for _ in [0])\nloader = c.CDLL\nloader('safe')\n",
                 "Native library loading detected",
             ),
-            _ctypes_alias_case(
-                b"RuntimeError = ValueError\ntry:\n    raise RuntimeError()\nexcept ValueError:\n"
-                b"    c.CDLL = print\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"ValueError = RuntimeError\ntry:\n    raise RuntimeError()\nexcept ValueError:\n"
-                b"    c.CDLL = print\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"try:\n    raise RuntimeError(c.__dict__.update(CDLL=print))\nexcept RuntimeError:\n"
-                b"    pass\nloader = c.CDLL\nloader('safe')\n",
+            *_safe_cdll_calls(
+                b"RuntimeError = ValueError\ntry:\n    raise RuntimeError()\nexcept ValueError:\n    c.CDLL = print\n",
+                b"ValueError = RuntimeError\ntry:\n    raise RuntimeError()\nexcept ValueError:\n    c.CDLL = print\n",
+                b"try:\n    raise RuntimeError(c.__dict__.update(CDLL=print))\nexcept RuntimeError:\n    pass\n",
             ),
             (
                 b"import ctypes as c\nimport contextlib\n",
@@ -2506,19 +2437,11 @@ class TestJITScriptDetector:
                 b"    pass\nloader = c.CDLL\nloader('safe')\n",
                 "Native library loading detected",
             ),
-            _ctypes_alias_case(
-                b"match c.__dict__.update(CDLL=print):\n    case _:\n        pass\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"for c.CDLL in [print]:\n    pass\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"match 0:\n    case 0 if c.__dict__.update(CDLL=print) is None:\n"
-                b"        pass\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
-                b"subject = 0\nmatch subject:\n    case _ if c.__dict__.update(CDLL=print) is None:\n"
-                b"        pass\nloader = c.CDLL\nloader('safe')\n",
+            *_safe_cdll_calls(
+                b"match c.__dict__.update(CDLL=print):\n    case _:\n        pass\n",
+                b"for c.CDLL in [print]:\n    pass\n",
+                b"match 0:\n    case 0 if c.__dict__.update(CDLL=print) is None:\n        pass\n",
+                b"subject = 0\nmatch subject:\n    case _ if c.__dict__.update(CDLL=print) is None:\n        pass\n",
             ),
             (
                 b"import ctypes as c\nimport builtins\n",
@@ -2545,13 +2468,9 @@ class TestJITScriptDetector:
                 b"real_vars(b).update({'setattr': lambda *args: None})\n"
                 b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('safe')\n",
             ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nfor _ in [0]:\n    continue\n"
-                b"    wb.open = original\nopener = wb.open\nopener('safe')\n",
-            ),
-            _webbrowser_alias_case(
-                b"for _ in [0]:\n    if False:\n        continue\n    wb.open = print\n"
-                b"opener = wb.open\nopener('safe')\n",
+            *_safe_webbrowser_calls(
+                b"original = wb.open\nwb.open = print\nfor _ in [0]:\n    continue\n    wb.open = original\n",
+                b"for _ in [0]:\n    if False:\n        continue\n    wb.open = print\n",
             ),
             (
                 b"import ctypes as c\nimport builtins\nclass Safe:\n"
@@ -2570,40 +2489,32 @@ class TestJITScriptDetector:
                 b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('safe')\n",
                 "Native library loading detected",
             ),
-            _ctypes_alias_case(
+            *_safe_cdll_calls(
                 b"class Safe:\n    @staticmethod\n    def pop(*args, **kwargs):\n        pass\n"
                 b"real_dict = Safe\nenabled = True\nif enabled:\n"
                 b"    from builtins import dict as real_dict\n    real_dict = Safe\n"
                 b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
+                b"c.__dict__.setdefault('CDLL', original)\n",
                 b"class Safe:\n    @staticmethod\n    def pop(*args, **kwargs):\n        pass\n"
                 b"real_dict = Safe\nenabled = True\nglobals()['enabled'] = False\nif enabled:\n"
                 b"    from builtins import dict as real_dict\n"
                 b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
+                b"c.__dict__.setdefault('CDLL', original)\n",
                 b"class Safe:\n    @staticmethod\n    def pop(*args, **kwargs):\n        pass\n"
                 b"real_dict = Safe\nenabled = False\nglobals = lambda: {}\n"
                 b"globals()['enabled'] = True\nif enabled:\n    from builtins import dict as real_dict\n"
                 b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
+                b"c.__dict__.setdefault('CDLL', original)\n",
                 b"class Safe:\n    @staticmethod\n    def pop(*args, **kwargs):\n        pass\n"
                 b"real_dict = Safe\nenabled = True\nglobals = lambda: {}\ndel globals\n"
                 b"globals()['enabled'] = False\nif enabled:\n    from builtins import dict as real_dict\n"
                 b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('safe')\n",
-            ),
-            _ctypes_alias_case(
+                b"c.__dict__.setdefault('CDLL', original)\n",
                 b"class Safe:\n    @staticmethod\n    def pop(*args, **kwargs):\n        pass\n"
                 b"real_dict = Safe\nenabled = True\nglobals()['globals'] = lambda: {}\ndel globals\n"
                 b"globals()['enabled'] = False\nif enabled:\n    from builtins import dict as real_dict\n"
                 b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('safe')\n",
+                b"c.__dict__.setdefault('CDLL', original)\n",
             ),
         ],
     )
@@ -2640,363 +2551,141 @@ class TestJITScriptDetector:
             _ctypes_alias_case(
                 b"original = c.CDLL\nprint = original\nc.CDLL = print\nloader = c.CDLL\nloader('libpayload.so')\n",
             ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nsetattr = print\nsetattr(wb, 'open', print)\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"import builtins\noriginal = wb.open\nbuiltins.setattr = print\nsetattr(wb, 'open', print)\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"False and vars(wb).update(open=print)\nopener = wb.open\nopener('https://example.invalid')\n",
+            *_dangerous_webbrowser_calls(
+                b"original = wb.open\nsetattr = print\nsetattr(wb, 'open', print)\n",
+                b"import builtins\noriginal = wb.open\nbuiltins.setattr = print\nsetattr(wb, 'open', print)\n",
+                b"False and vars(wb).update(open=print)\n",
             ),
             _ctypes_alias_case(
                 b"False and c.__dict__.__setitem__('CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
             ),
-            _webbrowser_alias_case(
-                b"noop = lambda: vars(wb).update(open=print)\nopener = wb.open\nopener('https://example.invalid')\n",
+            *_dangerous_webbrowser_calls(
+                b"noop = lambda: vars(wb).update(open=print)\n",
+                b"import builtins\noriginal = wb.open\nwb.open = print\nbuiltins.setattr(wb, 'open', original)\n",
+                b"original = wb.open\nwb.open = print\nwb.__dict__['op' + 'en'] = original\n",
             ),
-            _webbrowser_alias_case(
-                b"import builtins\noriginal = wb.open\nwb.open = print\nbuiltins.setattr(wb, 'open', original)\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nwb.__dict__['op' + 'en'] = original\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\nvars(c).update(**{'CD' + 'LL': original})\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\nc.__dict__.update([('CDLL', original)])\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\ndict.update(c.__dict__, [('CDLL', original)])\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\nc.__dict__.__ior__({'CDLL': original})\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\ndict.__ior__(c.__dict__, {'CDLL': original})\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL\n"
-                b"dict.setdefault(c.__dict__, 'CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\ndel c.__dict__['CDLL']\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\nc.__dict__.pop('CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL\n"
-                b"put = c.__dict__.setdefault\nput('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL; c.__dict__.setdefault('CDLL', original)\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\ndict.__setitem__(c.__dict__, 'CDLL', original)\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\nrestore = c.__dict__.update\n"
-                b"restore(CDLL=original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\nput = c.__dict__.__setitem__\n"
-                b"put('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\ndel vars(c)['CDLL']\n"
-                b"vars(c).setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+            *_dangerous_cdll_calls(
+                b"original = c.CDLL\nc.CDLL = print\nvars(c).update(**{'CD' + 'LL': original})\n",
+                b"original = c.CDLL\nc.CDLL = print\nc.__dict__.update([('CDLL', original)])\n",
+                b"original = c.CDLL\nc.CDLL = print\ndict.update(c.__dict__, [('CDLL', original)])\n",
+                b"original = c.CDLL\nc.CDLL = print\nc.__dict__.__ior__({'CDLL': original})\n",
+                b"original = c.CDLL\nc.CDLL = print\ndict.__ior__(c.__dict__, {'CDLL': original})\n",
+                b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL\nc.__dict__.setdefault('CDLL', original)\n",
+                b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL\ndict.setdefault(c.__dict__, 'CDLL', original)\n",
+                b"original = c.CDLL\nc.CDLL = print\ndel c.__dict__['CDLL']\nc.__dict__.setdefault('CDLL', original)\n",
+                b"original = c.CDLL\nc.CDLL = print\nc.__dict__.pop('CDLL')\nc.__dict__.setdefault('CDLL', original)\n",
+                b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL\nput = c.__dict__.setdefault\nput('CDLL', original)\n",
+                b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL; c.__dict__.setdefault('CDLL', original)\n",
+                b"original = c.CDLL\nc.CDLL = print\ndict.__setitem__(c.__dict__, 'CDLL', original)\n",
+                b"original = c.CDLL\nc.CDLL = print\nrestore = c.__dict__.update\nrestore(CDLL=original)\n",
+                b"original = c.CDLL\nc.CDLL = print\nput = c.__dict__.__setitem__\nput('CDLL', original)\n",
+                b"original = c.CDLL\nc.CDLL = print\ndel vars(c)['CDLL']\nvars(c).setdefault('CDLL', original)\n",
                 b"original = c.CDLL\nc.CDLL = print\ndel c.CDLL\nput = dict.setdefault\n"
-                b"put(c.__dict__, 'CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
+                b"put(c.__dict__, 'CDLL', original)\n",
             ),
             _webbrowser_alias_case(
                 b"original = wb.open\nwb.open = print\nput = wb.__dict__.__setitem__\n"
                 b"put('open', original)\nopener = wb.open\nopener('https://example.invalid')\n",
             ),
-            _ctypes_alias_case(
+            *_dangerous_cdll_calls(
                 b"original = c.CDLL\nc.CDLL = print\ndict.pop(c.__dict__, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"c.__dict__.setdefault('CDLL', original)\n",
                 b"original = c.CDLL\nc.CDLL = print\ndict.__delitem__(c.__dict__, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"c.__dict__.setdefault('CDLL', original)\n",
                 b"original = c.CDLL\nc.CDLL = print\nremove = c.__dict__.pop\nremove('CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"c.__dict__.setdefault('CDLL', original)\n",
                 b"original = c.CDLL\nc.CDLL = print\nremove = vars(c).pop\nremove('CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"c.__dict__.setdefault('CDLL', original)\n",
                 b"original = c.CDLL\nc.CDLL = print\nremove = dict.pop\nremove(c.__dict__, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
+                b"c.__dict__.setdefault('CDLL', original)\n",
+                b"original = c.CDLL\nc.CDLL = print\ndelattr(c, 'CDLL')\nc.__dict__.setdefault('CDLL', original)\n",
             ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\ndelattr(c, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\ndict.pop(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\nimport builtins\noriginal = c.CDLL\nc.CDLL = print\n"
-                b"builtins.dict.pop(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\nimport builtins\noriginal = c.CDLL\nc.CDLL = print\n"
-                b"builtins.dict.__delitem__(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\nimport builtins\noriginal = c.CDLL\nc.CDLL = print\n"
-                b"real_dict = builtins.dict\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\nimport builtins\noriginal = c.CDLL\nc.CDLL = print\n"
-                b"real_dict = builtins.dict\nreal_dict.__delitem__(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\nimport builtins\noriginal = c.CDLL\nc.CDLL = print\n"
-                b"real_dict = builtins.dict\nremove = real_dict.pop\nremove(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\nfrom builtins import dict as real_dict\n"
-                b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\nfrom builtins import (\n    dict as real_dict,\n)\n"
-                b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\nfrom builtins import (\n    dict as real_dict,\n    len as spare,\n)\n"
-                b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\nfrom builtins import dict as real_dict, \\\n    len as spare\n"
-                b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\nfrom builtins import (\n    dict as unused_dict,\n    dict as real_dict,\n)\n"
-                b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\npass; from builtins import dict as real_dict\n"
-                b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\n0; from builtins import dict as real_dict\n"
-                b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\nif True: from builtins import dict as real_dict\n"
-                b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\nif True:\n    from builtins import dict as real_dict\n"
-                b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\nenabled = True\nif enabled:\n    from builtins import dict as real_dict\n"
-                b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-                b"from builtins import (\n    dict as real_dict,\n)\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-                b"from builtins import (\n    dict as real_dict,\n    len as spare,\n)\n"
-                b"real_dict.pop(c.__dict__, 'CDLL')\nc.__dict__.setdefault('CDLL', original)\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-                b"from builtins import (\n    dict as unused_dict,\n    dict as real_dict,\n)\n"
-                b"real_dict.pop(c.__dict__, 'CDLL')\nc.__dict__.setdefault('CDLL', original)\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-                b"from builtins import dict as real_dict, \\\n    len as spare\n"
-                b"real_dict.pop(c.__dict__, 'CDLL')\nc.__dict__.setdefault('CDLL', original)\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-                b"from builtins import dict as real_dict; pass\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-                b"pass; from builtins import dict as real_dict\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-                b"0; from builtins import dict as real_dict\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-                b"if True: from builtins import dict as real_dict\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-                b"if True:\n    from builtins import dict as real_dict\n"
-                b"real_dict.pop(c.__dict__, 'CDLL')\nc.__dict__.setdefault('CDLL', original)\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-                b"enabled = True\nif enabled:\n    from builtins import dict as real_dict\n"
-                b"real_dict.pop(c.__dict__, 'CDLL')\nc.__dict__.setdefault('CDLL', original)\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-                b"enabled = False\nglobals()['enabled'] = True\nif enabled:\n"
-                b"    from builtins import dict as real_dict\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-                b"enabled = True\nglobals = lambda: {}\nglobals()['enabled'] = False\nif enabled:\n"
-                b"    from builtins import dict as real_dict\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-                b"enabled = False\nglobals = lambda: {}\ndel globals\nglobals()['enabled'] = True\nif enabled:\n"
-                b"    from builtins import dict as real_dict\nreal_dict.pop(c.__dict__, 'CDLL')\n"
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
-                b"enabled = False\nglobals()['globals'] = lambda: {}\ndel globals\n"
-                b"globals()['enabled'] = True\nif enabled:\n    from builtins import dict as real_dict\n"
-                b"real_dict.pop(c.__dict__, 'CDLL')\nc.__dict__.setdefault('CDLL', original)\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\nremove = dict.pop\n"
-                b"remove(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            (
-                b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\nremove = dict.pop\n"
-                b"relay = remove\nrelay(c.__dict__, 'CDLL')\n",
-                b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
-                "Native library loading detected",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nprint = original\nwb.open = print\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
+            *[
+                (
+                    prefix,
+                    b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
+                    "Native library loading detected",
+                )
+                for prefix in (
+                    b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\ndict.pop(c.__dict__, 'CDLL')\n",
+                    b"import ctypes as c\nimport builtins\noriginal = c.CDLL\nc.CDLL = print\n"
+                    b"builtins.dict.pop(c.__dict__, 'CDLL')\n",
+                    b"import ctypes as c\nimport builtins\noriginal = c.CDLL\nc.CDLL = print\n"
+                    b"builtins.dict.__delitem__(c.__dict__, 'CDLL')\n",
+                    b"import ctypes as c\nimport builtins\noriginal = c.CDLL\nc.CDLL = print\n"
+                    b"real_dict = builtins.dict\nreal_dict.pop(c.__dict__, 'CDLL')\n",
+                    b"import ctypes as c\nimport builtins\noriginal = c.CDLL\nc.CDLL = print\n"
+                    b"real_dict = builtins.dict\nreal_dict.__delitem__(c.__dict__, 'CDLL')\n",
+                    b"import ctypes as c\nimport builtins\noriginal = c.CDLL\nc.CDLL = print\n"
+                    b"real_dict = builtins.dict\nremove = real_dict.pop\nremove(c.__dict__, 'CDLL')\n",
+                    b"import ctypes as c\nfrom builtins import dict as real_dict\n"
+                    b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
+                    b"import ctypes as c\nfrom builtins import (\n    dict as real_dict,\n)\n"
+                    b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
+                    b"import ctypes as c\nfrom builtins import (\n    dict as real_dict,\n    len as spare,\n)\n"
+                    b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
+                    b"import ctypes as c\nfrom builtins import dict as real_dict, \\\n    len as spare\n"
+                    b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
+                    b"import ctypes as c\nfrom builtins import (\n    dict as unused_dict,\n"
+                    b"    dict as real_dict,\n)\n"
+                    b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
+                    b"import ctypes as c\npass; from builtins import dict as real_dict\n"
+                    b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
+                    b"import ctypes as c\n0; from builtins import dict as real_dict\n"
+                    b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
+                    b"import ctypes as c\nif True: from builtins import dict as real_dict\n"
+                    b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
+                    b"import ctypes as c\nif True:\n    from builtins import dict as real_dict\n"
+                    b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
+                    b"import ctypes as c\nenabled = True\nif enabled:\n    from builtins import dict as real_dict\n"
+                    b"original = c.CDLL\nc.CDLL = print\nreal_dict.pop(c.__dict__, 'CDLL')\n",
+                )
+            ],
+            *[
+                (
+                    b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\n",
+                    import_state + b"real_dict.pop(c.__dict__, 'CDLL')\nc.__dict__.setdefault('CDLL', original)\n"
+                    b"loader = c.CDLL\nloader('libpayload.so')\n",
+                    "Native library loading detected",
+                )
+                for import_state in (
+                    b"from builtins import (\n    dict as real_dict,\n)\n",
+                    b"from builtins import (\n    dict as real_dict,\n    len as spare,\n)\n",
+                    b"from builtins import (\n    dict as unused_dict,\n    dict as real_dict,\n)\n",
+                    *_REAL_DICT_IMPORTS,
+                )
+            ],
+            *[
+                (
+                    prefix,
+                    b"c.__dict__.setdefault('CDLL', original)\nloader = c.CDLL\nloader('libpayload.so')\n",
+                    "Native library loading detected",
+                )
+                for prefix in (
+                    b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\nremove = dict.pop\n"
+                    b"remove(c.__dict__, 'CDLL')\n",
+                    b"import ctypes as c\noriginal = c.CDLL\nc.CDLL = print\nremove = dict.pop\n"
+                    b"relay = remove\nrelay(c.__dict__, 'CDLL')\n",
+                )
+            ],
+            *_dangerous_webbrowser_calls(
+                b"original = wb.open\nwb.open = print\nprint = original\nwb.open = print\n",
                 b"import builtins\noriginal = wb.open\nwb.open = print\nbuiltins.setattr(\n"
-                b"    wb, 'open', original\n)\nopener = wb.open\nopener('https://example.invalid')\n",
+                b"    wb, 'open', original\n)\n",
             ),
             _ctypes_alias_case(
                 b"original = c.CDLL\nc.CDLL = print\nvars(c).update(\n"
                 b"    **{'CDLL': original}\n)\nloader = c.CDLL\nloader('libpayload.so')\n",
             ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nif True:\n    wb.open = original\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nwb.open: object = original\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nnamespace = wb.__dict__\n"
-                b"namespace.update(open=original)\nopener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nprint, unused = original, None\nwb.open = print\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nsetattr, unused = print, None\nsetattr(wb, 'open', print)\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
+            *_dangerous_webbrowser_calls(
+                b"original = wb.open\nwb.open = print\nif True:\n    wb.open = original\n",
+                b"original = wb.open\nwb.open = print\nwb.open: object = original\n",
+                b"original = wb.open\nwb.open = print\nnamespace = wb.__dict__\nnamespace.update(open=original)\n",
+                b"original = wb.open\nprint, unused = original, None\nwb.open = print\n",
+                b"original = wb.open\nsetattr, unused = print, None\nsetattr(wb, 'open', print)\n",
                 b"import builtins\noriginal = wb.open\nbuiltins.setattr, unused = print, None\n"
-                b"setattr(wb, 'open', print)\nopener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"namespace = wb.__dict__\nnamespace, unused = {}, None\nnamespace.update(open=print)\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
+                b"setattr(wb, 'open', print)\n",
+                b"namespace = wb.__dict__\nnamespace, unused = {}, None\nnamespace.update(open=print)\n",
             ),
             (
                 b"import webbrowser as wb\nimport ctypes as c\n",
@@ -3008,21 +2697,11 @@ class TestJITScriptDetector:
                 b"original = c.cdll\nc.cdll = print\nvars(c).update(CDLL=print, cdll=original)\n"
                 b"loader = c.cdll\nloader.msvcrt\n",
             ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nif False:\n    wb.open = print\nelse:\n    wb.open = original\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\ntry:\n    pass\nfinally:\n    wb.open = original\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nchanged = setattr(wb, 'open', original)\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nchanged = vars(wb).update(open=original)\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
+            *_dangerous_webbrowser_calls(
+                b"original = wb.open\nwb.open = print\nif False:\n    wb.open = print\nelse:\n    wb.open = original\n",
+                b"original = wb.open\nwb.open = print\ntry:\n    pass\nfinally:\n    wb.open = original\n",
+                b"original = wb.open\nwb.open = print\nchanged = setattr(wb, 'open', original)\n",
+                b"original = wb.open\nwb.open = print\nchanged = vars(wb).update(open=original)\n",
             ),
             (
                 b"import ctypes as c\nimport webbrowser as wb\n",
@@ -3030,29 +2709,13 @@ class TestJITScriptDetector:
                 b"loader = c.CDLL\nloader('libpayload.so')\n",
                 "Native library loading detected",
             ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nnamespace = wb.__dict__\nnamespace |= {'open': original}\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\ntry:\n    wb.open = original\nexcept Exception:\n    pass\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nfor _ in [0]:\n    wb.open = original\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nchanged = (setattr(wb, 'open', original) is None)\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nnoop = lambda arg=setattr(wb, 'open', original): arg\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\ndef noop(arg: wb.__dict__.update(open=original)):\n"
-                b"    pass\nopener = wb.open\nopener('https://example.invalid')\n",
+            *_dangerous_webbrowser_calls(
+                b"original = wb.open\nwb.open = print\nnamespace = wb.__dict__\nnamespace |= {'open': original}\n",
+                b"original = wb.open\nwb.open = print\ntry:\n    wb.open = original\nexcept Exception:\n    pass\n",
+                b"original = wb.open\nwb.open = print\nfor _ in [0]:\n    wb.open = original\n",
+                b"original = wb.open\nwb.open = print\nchanged = (setattr(wb, 'open', original) is None)\n",
+                b"original = wb.open\nwb.open = print\nnoop = lambda arg=setattr(wb, 'open', original): arg\n",
+                b"original = wb.open\nwb.open = print\ndef noop(arg: wb.__dict__.update(open=original)):\n    pass\n",
             ),
             (
                 b"from __future__ import annotations\nimport webbrowser as wb\n",
@@ -3060,24 +2723,17 @@ class TestJITScriptDetector:
                 b"opener('https://example.invalid')\n",
                 "Web browser launch detected",
             ),
-            _webbrowser_alias_case(
-                b"[setattr(wb, 'open', print) for _ in []]\nopener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"[setattr(wb, 'open', print) for _ in [0] if False]\nopener = wb.open\n"
-                b"opener('https://example.invalid')\n",
+            *_dangerous_webbrowser_calls(
+                b"[setattr(wb, 'open', print) for _ in []]\n",
+                b"[setattr(wb, 'open', print) for _ in [0] if False]\n",
             ),
             _ctypes_alias_case(
                 b"original = c.CDLL\nc.CDLL = print\n(1 == 1) and setattr(c, 'CDLL', original)\n"
                 b"loader = c.CDLL\nloader('libpayload.so')\n",
             ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nif 1 == 1:\n    wb.open = original\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nfor _ in [0, 1]:\n    wb.open = original\n"
-                b"opener = wb.open\nopener('https://example.invalid')\n",
+            *_dangerous_webbrowser_calls(
+                b"original = wb.open\nwb.open = print\nif 1 == 1:\n    wb.open = original\n",
+                b"original = wb.open\nwb.open = print\nfor _ in [0, 1]:\n    wb.open = original\n",
             ),
             _ctypes_alias_case(
                 b"try:\n    1 / 0\n    c.CDLL = print\nexcept ZeroDivisionError:\n    pass\n"
@@ -3088,45 +2744,27 @@ class TestJITScriptDetector:
                 + (b"not " * 1_000)
                 + b"False else None\nopener = wb.open\nopener('https://example.invalid')\n",
             ),
-            _ctypes_alias_case(
+            *_dangerous_cdll_calls(
                 b"try:\n    raise RuntimeError()\nexcept (ValueError, TypeError):\n    c.CDLL = print\n"
-                b"except RuntimeError:\n    pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"except RuntimeError:\n    pass\n",
                 b"original = c.CDLL\nc.CDLL = print\ntry:\n    raise FileNotFoundError()\n"
-                b"except OSError:\n    c.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"except OSError:\n    c.CDLL = original\n",
                 b"try:\n    raise RuntimeError()\nexcept Exception:\n    pass\nexcept RuntimeError:\n"
-                b"    c.CDLL = print\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"    c.CDLL = print\n",
                 b"original = c.CDLL\nc.CDLL = print\ntry:\n    raise PermissionError()\n"
-                b"except OSError:\n    c.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"try:\n    for _ in [1 / 0]:\n        c.CDLL = print\nexcept ZeroDivisionError:\n    pass\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"except OSError:\n    c.CDLL = original\n",
+                b"try:\n    for _ in [1 / 0]:\n        c.CDLL = print\nexcept ZeroDivisionError:\n    pass\n",
                 b"try:\n    if True:\n        raise RuntimeError()\n    c.CDLL = print\n"
-                b"except RuntimeError:\n    pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"for _ in [0, 1]:\n    if True:\n        continue\n    c.CDLL = print\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
+                b"except RuntimeError:\n    pass\n",
+                b"for _ in [0, 1]:\n    if True:\n        continue\n    c.CDLL = print\n",
             ),
             _webbrowser_alias_case(
                 b"0 == 1 == (wb.__dict__.update(open=print) is None)\nopener = wb.open\n"
                 b"opener('https://example.invalid')\n",
             ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\nlist(c.__dict__.update(CDLL=original) for _ in [0])\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"list = lambda iterable: None\nlist(c.__dict__.update(CDLL=print) for _ in [0])\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
+            *_dangerous_cdll_calls(
+                b"original = c.CDLL\nc.CDLL = print\nlist(c.__dict__.update(CDLL=original) for _ in [0])\n",
+                b"list = lambda iterable: None\nlist(c.__dict__.update(CDLL=print) for _ in [0])\n",
             ),
             (
                 b'import webbrowser as wb\n"""\nfrom __future__ import annotations\n"""\n',
@@ -3134,13 +2772,9 @@ class TestJITScriptDetector:
                 b"    pass\nopener = wb.open\nopener('https://example.invalid')\n",
                 "Web browser launch detected",
             ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\nif c.__dict__.update(CDLL=original) is None:\n"
-                b"    pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\nfor _ in [c.__dict__.update(CDLL=original)]:\n"
-                b"    pass\nloader = c.CDLL\nloader('libpayload.so')\n",
+            *_dangerous_cdll_calls(
+                b"original = c.CDLL\nc.CDLL = print\nif c.__dict__.update(CDLL=original) is None:\n    pass\n",
+                b"original = c.CDLL\nc.CDLL = print\nfor _ in [c.__dict__.update(CDLL=original)]:\n    pass\n",
             ),
             (
                 b"import ctypes as c\nimport builtins\n",
@@ -3191,18 +2825,14 @@ class TestJITScriptDetector:
                 b"loader = c.CDLL\nloader('libpayload.so')\n",
                 "Native library loading detected",
             ),
-            _ctypes_alias_case(
+            *_dangerous_cdll_calls(
                 b"original = c.CDLL\nc.CDLL = print\nRuntimeError = ValueError\ntry:\n    raise RuntimeError()\n"
-                b"except ValueError:\n    c.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"except ValueError:\n    c.CDLL = original\n",
                 b"original = c.CDLL\nc.CDLL = print\nValueError = RuntimeError\ntry:\n    raise RuntimeError()\n"
-                b"except ValueError:\n    c.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"except ValueError:\n    c.CDLL = original\n",
                 b"original = c.CDLL\nc.CDLL = print\ntry:\n"
                 b"    raise RuntimeError(c.__dict__.update(CDLL=original))\nexcept RuntimeError:\n"
-                b"    pass\nloader = c.CDLL\nloader('libpayload.so')\n",
+                b"    pass\n",
             ),
             (
                 b"import ctypes as c\nimport contextlib\n",
@@ -3229,25 +2859,18 @@ class TestJITScriptDetector:
                 b"    pass\nloader = c.CDLL\nloader('libpayload.so')\n",
                 "Native library loading detected",
             ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nc.CDLL = print\nfor c.CDLL in [original]:\n"
-                b"    pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+            *_dangerous_cdll_calls(
+                b"original = c.CDLL\nc.CDLL = print\nfor c.CDLL in [original]:\n    pass\n",
                 b"original = c.CDLL\nc.CDLL = print\nmatch 0:\n"
                 b"    case 0 if c.__dict__.update(CDLL=original) is None:\n"
-                b"        pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"        pass\n",
                 b"original = c.CDLL\nc.CDLL = print\nsubject = 0\nmatch subject:\n"
                 b"    case _ if c.__dict__.update(CDLL=original) is None:\n"
-                b"        pass\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"        pass\n",
                 b"original = c.CDLL\nc.CDLL = print\nsubject = 0\nmatch subject:\n"
                 b"    case _ if False:\n        pass\n"
                 b"    case _ if c.__dict__.update(CDLL=original) is None:\n"
-                b"        pass\nloader = c.CDLL\nloader('libpayload.so')\n",
+                b"        pass\n",
             ),
             (
                 b"import ctypes as c\nimport builtins\n",
@@ -3334,43 +2957,25 @@ class TestJITScriptDetector:
                 b"except ValueError:\n    c.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
                 "Native library loading detected",
             ),
-            _ctypes_alias_case(
+            *_dangerous_cdll_calls(
                 b"import builtins as b\nfor b.setattr in [lambda *args: None]:\n    pass\n"
-                b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"b.setattr(c, 'CDLL', print)\n",
                 b"import builtins as b\nfor b.list in [lambda iterable: None]:\n    pass\n"
-                b"list(c.__dict__.update(CDLL=print) for _ in [0])\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"list(c.__dict__.update(CDLL=print) for _ in [0])\n",
                 b"import builtins as b\nnamespace = b.vars(b)\n"
                 b"for namespace['list'] in [lambda iterable: None]:\n    pass\n"
-                b"list(c.__dict__.update(CDLL=print) for _ in [0])\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"list(c.__dict__.update(CDLL=print) for _ in [0])\n",
                 b"import builtins as b\nimport contextlib\n"
                 b"with contextlib.nullcontext(lambda *args: None) as b.setattr:\n    pass\n"
-                b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"import builtins as b\nb.setattr(b, 'setattr', lambda *args: None)\n"
-                b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"import builtins as b\nb.setattr(b, 'vars', lambda obj: {})\n"
-                b"b.vars(c).update(CDLL=print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"b.setattr(c, 'CDLL', print)\n",
+                b"import builtins as b\nb.setattr(b, 'setattr', lambda *args: None)\nb.setattr(c, 'CDLL', print)\n",
+                b"import builtins as b\nb.setattr(b, 'vars', lambda obj: {})\nb.vars(c).update(CDLL=print)\n",
                 b"import builtins as b\nreal_vars = b.vars\nb.vars = lambda obj: {}\n"
                 b"real_vars(b).update({'setattr': lambda *args: None})\n"
-                b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"b.setattr(c, 'CDLL', print)\n",
                 b"import builtins as b\nreal_setattr = b.setattr\nb.setattr = lambda *args: None\n"
                 b"real_setattr(b, 'vars', lambda obj: {})\n"
-                b"b.vars(c).update(CDLL=print)\nloader = c.CDLL\nloader('libpayload.so')\n",
+                b"b.vars(c).update(CDLL=print)\n",
             ),
             (
                 b"import ctypes as c\nimport builtins as b\nreal_vars = b.vars\nb.vars = lambda obj: {}\n",
@@ -3451,45 +3056,29 @@ class TestJITScriptDetector:
                 b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
                 "Native library loading detected",
             ),
-            _ctypes_alias_case(
+            *_dangerous_cdll_calls(
                 b"import builtins as b\nns = b.vars(b)\nupdate = ns.update\n"
                 b"update({'setattr': lambda *args: None})\n"
-                b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"b.setattr(c, 'CDLL', print)\n",
                 b"import builtins as b\nns = b.vars(b)\nupdate = ns.update\n"
                 b"update({'list': lambda iterable: None})\n"
-                b"list(c.__dict__.update(CDLL=print) for _ in [0])\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"list(c.__dict__.update(CDLL=print) for _ in [0])\n",
                 b"import builtins as b\nns = b.vars(b)\nsetitem = ns.__setitem__\n"
                 b"setitem('setattr', lambda *args: None)\n"
-                b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"b.setattr(c, 'CDLL', print)\n",
                 b"import builtins as b\nreal_vars = b.vars\nreal_setattr = b.setattr\n"
                 b"b.setattr = lambda *args: None\nenabled = True\n"
                 b"if globals().get('enabled'):\n    real_vars = lambda obj: {}\n"
                 b"namespace = real_vars(b)\nput = namespace.__setitem__\n"
-                b"put('setattr', real_setattr)\nb.setattr(c, 'CDLL', print)\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"put('setattr', real_setattr)\nb.setattr(c, 'CDLL', print)\n",
                 b"import builtins as b\nreal_vars = b.vars\nreal_setattr = b.setattr\n"
                 b"b.setattr = lambda *args: None\nenabled = True\n"
                 b"if globals().get('enabled'):\n    real_vars = lambda obj: {}\n"
                 b"namespace = real_vars(b)\nput = namespace.__setitem__\nrelay = put\n"
-                b"relay('setattr', real_setattr)\nb.setattr(c, 'CDLL', print)\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"relay('setattr', real_setattr)\nb.setattr(c, 'CDLL', print)\n",
                 b"import builtins as b\ndict.update(b.__dict__, {'setattr': lambda *args: None})\n"
-                b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
-                b"original = c.CDLL\nfor print in [original]:\n    pass\n"
-                b"c.CDLL = print\nloader = c.CDLL\nloader('libpayload.so')\n",
+                b"b.setattr(c, 'CDLL', print)\n",
+                b"original = c.CDLL\nfor print in [original]:\n    pass\nc.CDLL = print\n",
             ),
             (
                 b"import ctypes as c\nimport contextlib\n",
@@ -3519,51 +3108,33 @@ class TestJITScriptDetector:
                 b"b.setattr(c, 'CDLL', print)\nloader = c.CDLL\nloader('libpayload.so')\n",
                 "Native library loading detected",
             ),
-            _ctypes_alias_case(
+            *_dangerous_cdll_calls(
                 b"match (lambda iterable: None):\n    case _ if False:\n        pass\n"
-                b"    case list:\n        pass\nlist(c.__dict__.update(CDLL=print) for _ in [0])\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"    case list:\n        pass\nlist(c.__dict__.update(CDLL=print) for _ in [0])\n",
                 b"original = c.CDLL\nc.CDLL = print\nValueError = TypeError\nmatch RuntimeError:\n"
                 b"    case ValueError:\n        pass\ntry:\n    raise RuntimeError()\n"
-                b"except ValueError:\n    c.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"except ValueError:\n    c.CDLL = original\n",
                 b"original = c.CDLL\nc.CDLL = print\nValueError = TypeError\n"
                 b"for (ValueError,) in [(RuntimeError,)]:\n    pass\ntry:\n    raise RuntimeError()\n"
-                b"except ValueError:\n    c.CDLL = original\nloader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"except ValueError:\n    c.CDLL = original\n",
                 b"import builtins as b\nreal_setattr = b.setattr\nenabled = True\n"
                 b"if globals().get('enabled'):\n    real_setattr = lambda *args: None\n"
                 b"real_setattr(b, 'ValueError', RuntimeError)\ntry:\n    raise RuntimeError()\n"
-                b"except ValueError:\n    c.CDLL = print\nexcept RuntimeError:\n    pass\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
-            ),
-            _ctypes_alias_case(
+                b"except ValueError:\n    c.CDLL = print\nexcept RuntimeError:\n    pass\n",
                 b"import builtins as b\nreal_vars = b.vars\nenabled = True\n"
                 b"if globals().get('enabled'):\n    real_vars = lambda obj: {}\n"
                 b"namespace = real_vars(b)\nput = namespace.__setitem__\n"
                 b"put('ValueError', RuntimeError)\ntry:\n    raise RuntimeError()\n"
-                b"except ValueError:\n    c.CDLL = print\nexcept RuntimeError:\n    pass\n"
-                b"loader = c.CDLL\nloader('libpayload.so')\n",
+                b"except ValueError:\n    c.CDLL = print\nexcept RuntimeError:\n    pass\n",
             ),
-            _webbrowser_alias_case(
+            *_dangerous_webbrowser_calls(
                 b"original = wb.open\nwb.open = print\ntry:\n    raise RuntimeError()\nexcept RuntimeError:\n"
-                b"    wb.open = original\nopener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
-                b"original = wb.open\nwb.open = print\nfor _ in [0]:\n    continue\nelse:\n"
-                b"    wb.open = original\nopener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
+                b"    wb.open = original\n",
+                b"original = wb.open\nwb.open = print\nfor _ in [0]:\n    continue\nelse:\n    wb.open = original\n",
                 b"original = wb.open\nwb.open = print\ntry:\n    1 / 0\nexcept ZeroDivisionError:\n"
-                b"    wb.open = original\nopener = wb.open\nopener('https://example.invalid')\n",
-            ),
-            _webbrowser_alias_case(
+                b"    wb.open = original\n",
                 b"try:\n    raise RuntimeError()\nexcept ValueError:\n    wb.open = print\n"
-                b"except RuntimeError:\n    pass\nopener = wb.open\nopener('https://example.invalid')\n",
+                b"except RuntimeError:\n    pass\n",
             ),
             _webbrowser_alias_case(
                 b"original = wb.open\nwb.open = print\nif condition:\n    wb = Holder\n"
@@ -3882,46 +3453,36 @@ class TestJITScriptDetector:
                 b"rp.run_path: object = original\n" + b"rp.run_module = print\n" * 8,
                 True,
             ),
-            (b"", b"del rp.run_path\n", False),
-            (b"", b"rp.__dict__['run_path'] = print\n", False),
-            (b"", b"vars(rp).update(run_path=print)\n", False),
-            (b"", b"rp.__dict__.update({'other': print, 'run_path': print})\n", False),
-            (b"", b"vars(rp).update(other=print, run_path=print)\n", False),
-            (b"", b"rp.__dict__.update(**{'run_path': print})\n", False),
-            (b"", b"dict.update(rp.__dict__, run_path=print)\n", False),
-            (b"", b"overwrite = dict.update\noverwrite(rp.__dict__, run_path=print)\n", False),
-            (
-                b"",
-                b"import builtins\noverwrite = builtins.dict.update\noverwrite(rp.__dict__, run_path=print)\n",
-                False,
-            ),
-            (b"", b"import builtins as bi\nbi.dict.update(rp.__dict__, run_path=print)\n", False),
-            (b"", b"ns = rp.__dict__\nns.update(run_path=print)\n", False),
-            (b"", b"restore = vars(rp).update\nrestore(run_path=print)\n", False),
-            (
-                b"",
-                b"import builtins\nnamespace_of = builtins.vars\nbuiltins.vars = lambda obj: {}\n"
-                b"mapping = namespace_of(rp)\nrestore = mapping.update\nrestore(run_path=print)\n",
-                False,
-            ),
-            (b"", b"\x00\xffns = rp.__dict__\nns.update(run_path=print)\n", False),
-            (b"", b"\x00\xffrestore = vars(rp).update\nrestore(run_path=print)\n", False),
-            (b"", b"mod = rp\nns = mod.__dict__\nns.update(run_path=print)\n", False),
-            (b"", b"mod = rp\nrestore = vars(mod).update\nrestore(run_path=print)\n", False),
-            (b"", b"mod = rp\nmapping = mod.__dict__\nrestore = mapping.update\nrestore(run_path=print)\n", False),
-            (
-                b"",
-                b"mod = rp\nmapping = mod.__dict__\nsecond = mapping\nrestore = second.update\n"
-                b"restore(run_path=print)\n",
-                False,
-            ),
-            (
-                b"",
-                b"mod = rp\nmapping = mod.__dict__\nrestore = mapping.update\napply = restore\napply(run_path=print)\n",
-                False,
-            ),
-            (b"", b"rp.__dict__['run' + '_path'] = print\n", False),
-            (b"", b"rp.__dict__[\n    'run' + '_path'\n] = print\n", False),
+            *[
+                (b"", mutation, False)
+                for mutation in (
+                    b"del rp.run_path\n",
+                    b"rp.__dict__['run_path'] = print\n",
+                    b"vars(rp).update(run_path=print)\n",
+                    b"rp.__dict__.update({'other': print, 'run_path': print})\n",
+                    b"vars(rp).update(other=print, run_path=print)\n",
+                    b"rp.__dict__.update(**{'run_path': print})\n",
+                    b"dict.update(rp.__dict__, run_path=print)\n",
+                    b"overwrite = dict.update\noverwrite(rp.__dict__, run_path=print)\n",
+                    b"import builtins\noverwrite = builtins.dict.update\noverwrite(rp.__dict__, run_path=print)\n",
+                    b"import builtins as bi\nbi.dict.update(rp.__dict__, run_path=print)\n",
+                    b"ns = rp.__dict__\nns.update(run_path=print)\n",
+                    b"restore = vars(rp).update\nrestore(run_path=print)\n",
+                    b"import builtins\nnamespace_of = builtins.vars\nbuiltins.vars = lambda obj: {}\n"
+                    b"mapping = namespace_of(rp)\nrestore = mapping.update\nrestore(run_path=print)\n",
+                    b"\x00\xffns = rp.__dict__\nns.update(run_path=print)\n",
+                    b"\x00\xffrestore = vars(rp).update\nrestore(run_path=print)\n",
+                    b"mod = rp\nns = mod.__dict__\nns.update(run_path=print)\n",
+                    b"mod = rp\nrestore = vars(mod).update\nrestore(run_path=print)\n",
+                    b"mod = rp\nmapping = mod.__dict__\nrestore = mapping.update\nrestore(run_path=print)\n",
+                    b"mod = rp\nmapping = mod.__dict__\nsecond = mapping\nrestore = second.update\n"
+                    b"restore(run_path=print)\n",
+                    b"mod = rp\nmapping = mod.__dict__\nrestore = mapping.update\napply = restore\n"
+                    b"apply(run_path=print)\n",
+                    b"rp.__dict__['run' + '_path'] = print\n",
+                    b"rp.__dict__[\n    'run' + '_path'\n] = print\n",
+                )
+            ],
             (
                 b"original = rp.run_path\nrp.run_path = print\n",
                 b"class Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n        pass\n"
@@ -3988,27 +3549,20 @@ class TestJITScriptDetector:
                 b"    builtins.dict = Safe\nbuiltins.dict.update(rp.__dict__, run_path=print)\n",
                 False,
             ),
-            (
-                b"",
-                b"class Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n        pass\n"
-                b"if globals().get('enabled'):\n    dict = Safe\n"
-                b"dict.update(\n    rp.__dict__, run_path=print\n)\n",
-                True,
-            ),
-            (
-                b"",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nbuiltins.__dict__['dict'] = Safe\n"
-                b"builtins.dict.update(rp.__dict__, run_path=print)\n",
-                True,
-            ),
-            (
-                b"",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nbuiltins.__dict__.update(dict=Safe)\n"
-                b"builtins.dict.update(rp.__dict__, run_path=print)\n",
-                True,
-            ),
+            *[
+                (b"", mutation, True)
+                for mutation in (
+                    b"class Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n        pass\n"
+                    b"if globals().get('enabled'):\n    dict = Safe\n"
+                    b"dict.update(\n    rp.__dict__, run_path=print\n)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nbuiltins.__dict__['dict'] = Safe\n"
+                    b"builtins.dict.update(rp.__dict__, run_path=print)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nbuiltins.__dict__.update(dict=Safe)\n"
+                    b"builtins.dict.update(rp.__dict__, run_path=print)\n",
+                )
+            ],
             (
                 b"original = rp.run_path\nrp.run_path = print\n",
                 b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
@@ -4095,24 +3649,18 @@ class TestJITScriptDetector:
                 b"builtins.dict.update(rp.__dict__, run_path=original)\n",
                 True,
             ),
-            (
-                b"",
-                b"restore = (\n    dict.update\n)\nrestore(rp.__dict__, run_path=print)\n",
-                False,
-            ),
-            (
-                b"",
-                b"import builtins\nrestore = getattr(builtins, 'dict').update\nrestore(rp.__dict__, run_path=print)\n",
-                False,
-            ),
-            (
-                b"",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nmapping = builtins.__dict__\n"
-                b"restore = mapping.update\nrestore(dict=real)\n"
-                b"builtins.dict.update(rp.__dict__, run_path=print)\n",
-                False,
-            ),
+            *[
+                (b"", mutation, False)
+                for mutation in (
+                    b"restore = (\n    dict.update\n)\nrestore(rp.__dict__, run_path=print)\n",
+                    b"import builtins\nrestore = getattr(builtins, 'dict').update\n"
+                    b"restore(rp.__dict__, run_path=print)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nmapping = builtins.__dict__\n"
+                    b"restore = mapping.update\nrestore(dict=real)\n"
+                    b"builtins.dict.update(rp.__dict__, run_path=print)\n",
+                )
+            ],
             (
                 b"",
                 b"ns = rp.__dict__\nif globals().get('enabled'):\n    ns = {}\nns.update(run_path=print)\n",
@@ -4137,103 +3685,61 @@ class TestJITScriptDetector:
                 b"getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
                 True,
             ),
-            (
-                b"",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nbuiltins.getattr = lambda *args: Safe\n"
-                b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-                True,
-            ),
-            (
-                b"",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nbuiltins.getattr = lambda *args: Safe\n"
-                b"getattr \\\n (builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-                True,
-            ),
-            (
-                b"",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nif globals().get('enabled'):\n    builtins.getattr = lambda *args: Safe\n"
-                b"getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-                True,
-            ),
-            (
-                b"",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nbuiltins.__dict__['getattr'] = lambda *args: Safe\n"
-                b"getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-                True,
-            ),
-            (
-                b"",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nvars(builtins)['getattr'] = lambda *args: Safe\n"
-                b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-                True,
-            ),
-            (
-                b"",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nvars(builtins).__setitem__('getattr', lambda *args: Safe)\n"
-                b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-                True,
-            ),
-            (
-                b"",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nvars(builtins).update(getattr=lambda *args: Safe)\n"
-                b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-                True,
-            ),
-            (
-                b"",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nbuiltins.vars = lambda obj: {}\n"
-                b"vars(builtins).update(dict=real)\n"
-                b"builtins.dict.update(rp.__dict__, run_path=print)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nreal_getattr = builtins.getattr\nbuiltins.getattr = lambda *args: Safe\n"
-                b"builtins.getattr = real_getattr\n"
-                b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nreal_getattr = builtins.getattr\nbuiltins.getattr = lambda *args: Safe\n"
-                b"real_getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nreal_getattr = builtins.getattr\nbuiltins.getattr = lambda *args: Safe\n"
-                b"if globals().get('enabled'):\n    builtins.getattr = real_getattr\n"
-                b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nreal_getattr = builtins.getattr\nbuiltins.getattr = lambda *args: Safe\n"
-                b"enabled = True\nif globals().get('enabled'):\n    real_getattr = lambda *args: Safe\n"
-                b"builtins.getattr = real_getattr\n"
-                b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nreal_getattr = builtins.getattr\nenabled = True\n"
-                b"if globals().get('enabled'):\n    real_getattr = lambda *args: Safe\n"
-                b"real_getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
-                True,
-            ),
+            *[
+                (b"", mutation, True)
+                for mutation in (
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nbuiltins.getattr = lambda *args: Safe\n"
+                    b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nbuiltins.getattr = lambda *args: Safe\n"
+                    b"getattr \\\n (builtins, 'dict').update(rp.__dict__, run_path=print)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nif globals().get('enabled'):\n    builtins.getattr = lambda *args: Safe\n"
+                    b"getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nbuiltins.__dict__['getattr'] = lambda *args: Safe\n"
+                    b"getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nvars(builtins)['getattr'] = lambda *args: Safe\n"
+                    b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nvars(builtins).__setitem__('getattr', lambda *args: Safe)\n"
+                    b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nvars(builtins).update(getattr=lambda *args: Safe)\n"
+                    b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nbuiltins.vars = lambda obj: {}\n"
+                    b"vars(builtins).update(dict=real)\n"
+                    b"builtins.dict.update(rp.__dict__, run_path=print)\n",
+                )
+            ],
+            *[
+                (b"original = rp.run_path\nrp.run_path = print\n", mutation, True)
+                for mutation in (
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nreal_getattr = builtins.getattr\nbuiltins.getattr = lambda *args: Safe\n"
+                    b"builtins.getattr = real_getattr\n"
+                    b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nreal_getattr = builtins.getattr\nbuiltins.getattr = lambda *args: Safe\n"
+                    b"real_getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nreal_getattr = builtins.getattr\nbuiltins.getattr = lambda *args: Safe\n"
+                    b"if globals().get('enabled'):\n    builtins.getattr = real_getattr\n"
+                    b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nreal_getattr = builtins.getattr\nbuiltins.getattr = lambda *args: Safe\n"
+                    b"enabled = True\nif globals().get('enabled'):\n    real_getattr = lambda *args: Safe\n"
+                    b"builtins.getattr = real_getattr\n"
+                    b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nreal_getattr = builtins.getattr\nenabled = True\n"
+                    b"if globals().get('enabled'):\n    real_getattr = lambda *args: Safe\n"
+                    b"real_getattr(builtins, 'dict').update(rp.__dict__, run_path=original)\n",
+                )
+            ],
             (
                 b"",
                 b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
@@ -4254,62 +3760,31 @@ class TestJITScriptDetector:
                 b"builtins.dict.update(rp.__dict__, run_path=print)\n",
                 True,
             ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\n"
-                b"mapping = builtins.__dict__\nput = mapping.__setitem__\nput('dict', real)\n"
-                b"builtins.dict.update(rp.__dict__, run_path=original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\n"
-                b"real.__setitem__(builtins.__dict__, 'dict', real)\n"
-                b"builtins.dict.update(rp.__dict__, run_path=original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nput = real.__setitem__\n"
-                b"put(builtins.__dict__, 'dict', real)\n"
-                b"builtins.dict.update(rp.__dict__, run_path=original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"setattr(rp, 'run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"import builtins\nrestore = builtins.setattr\nrestore(rp, 'run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"dict.__setitem__(rp.__dict__, 'run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"put = dict.__setitem__\nput(rp.__dict__, 'run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"import builtins\nnamespace = builtins.vars(rp)\nput = namespace.__setitem__\n"
-                b"put('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"import builtins\nnamespace = builtins.vars(rp)\nput = namespace.__setitem__\n"
-                b"relay = put\nrelay('run_path', original)\n",
-                True,
-            ),
+            *[
+                (b"original = rp.run_path\nrp.run_path = print\n", mutation, True)
+                for mutation in (
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\n"
+                    b"mapping = builtins.__dict__\nput = mapping.__setitem__\nput('dict', real)\n"
+                    b"builtins.dict.update(rp.__dict__, run_path=original)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\n"
+                    b"real.__setitem__(builtins.__dict__, 'dict', real)\n"
+                    b"builtins.dict.update(rp.__dict__, run_path=original)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nput = real.__setitem__\n"
+                    b"put(builtins.__dict__, 'dict', real)\n"
+                    b"builtins.dict.update(rp.__dict__, run_path=original)\n",
+                    b"setattr(rp, 'run_path', original)\n",
+                    b"import builtins\nrestore = builtins.setattr\nrestore(rp, 'run_path', original)\n",
+                    b"dict.__setitem__(rp.__dict__, 'run_path', original)\n",
+                    b"put = dict.__setitem__\nput(rp.__dict__, 'run_path', original)\n",
+                    b"import builtins\nnamespace = builtins.vars(rp)\nput = namespace.__setitem__\n"
+                    b"put('run_path', original)\n",
+                    b"import builtins\nnamespace = builtins.vars(rp)\nput = namespace.__setitem__\n"
+                    b"relay = put\nrelay('run_path', original)\n",
+                )
+            ],
             (b"", b"put = dict.__setitem__\nput(rp.__dict__, 'run_path', print)\n", False),
             (
                 b"original = rp.run_path\nrp.run_path = print\n",
@@ -4352,21 +3827,14 @@ class TestJITScriptDetector:
                 True,
             ),
             (b"", b"del rp.run_path\nrp.__dict__.setdefault('run_path', print)\n", False),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"del rp.run_path\ndict.setdefault(rp.__dict__, 'run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"del rp.run_path\nput = rp.__dict__.setdefault\nput('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"del rp.__dict__['run_path']\nrp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
+            *[
+                (b"original = rp.run_path\nrp.run_path = print\n", mutation, True)
+                for mutation in (
+                    b"del rp.run_path\ndict.setdefault(rp.__dict__, 'run_path', original)\n",
+                    b"del rp.run_path\nput = rp.__dict__.setdefault\nput('run_path', original)\n",
+                    b"del rp.__dict__['run_path']\nrp.__dict__.setdefault('run_path', original)\n",
+                )
+            ],
             (b"", b"del rp.__dict__['run_path']\nrp.__dict__.setdefault('run_path', print)\n", False),
             (
                 b"original = rp.run_path\nrp.run_path = print\n",
@@ -4380,47 +3848,21 @@ class TestJITScriptDetector:
                 True,
             ),
             (b"", b"del rp.run_path\nput = dict.setdefault\nput(rp.__dict__, 'run_path', print)\n", False),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"del rp.run_path; rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"(rp.__dict__.pop('run_path'), rp.__dict__.setdefault('run_path', original))\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"dict.pop(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"dict.__delitem__(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"remove = rp.__dict__.pop\nremove('run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"remove = dict.pop\nremove(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"remove = dict.__delitem__\nremove(rp.__dict__, 'run_path')\n"
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"delattr(rp, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
+            *[
+                (b"original = rp.run_path\nrp.run_path = print\n", mutation, True)
+                for mutation in (
+                    b"del rp.run_path; rp.__dict__.setdefault('run_path', original)\n",
+                    b"(rp.__dict__.pop('run_path'), rp.__dict__.setdefault('run_path', original))\n",
+                    b"dict.pop(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
+                    b"dict.__delitem__(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
+                    b"remove = rp.__dict__.pop\nremove('run_path')\nrp.__dict__.setdefault('run_path', original)\n",
+                    b"remove = dict.pop\nremove(rp.__dict__, 'run_path')\n"
+                    b"rp.__dict__.setdefault('run_path', original)\n",
+                    b"remove = dict.__delitem__\nremove(rp.__dict__, 'run_path')\n"
+                    b"rp.__dict__.setdefault('run_path', original)\n",
+                    b"delattr(rp, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
+                )
+            ],
             (b"", b"dict.pop(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', print)\n", False),
             (
                 b"original = rp.run_path\nrp.run_path = print\n",
@@ -4433,52 +3875,33 @@ class TestJITScriptDetector:
                 b"rp.run_path = print\nrp.__dict__.setdefault('run_path', original)\n",
                 False,
             ),
-            (
-                b"",
-                b"import builtins\nnamespace_of = builtins.vars\nenabled = True\n"
-                b"if globals().get('enabled'):\n    namespace_of = lambda obj: {}\n"
-                b"mapping = namespace_of(rp)\nmapping.update(run_path=print)\n",
-                True,
-            ),
-            (
-                b"",
-                b"import builtins\nnamespace_of = builtins.vars\nenabled = True\n"
-                b"if globals().get('enabled'):\n    namespace_of = lambda obj: {}\n"
-                b"mapping = namespace_of(rp)\nrestore = mapping.update\nrestore(run_path=print)\n",
-                True,
-            ),
-            (
-                b"",
-                b"import builtins\nnamespace_of = builtins.vars\nenabled = True\n"
-                b"if globals().get('enabled'):\n    namespace_of = lambda obj: {}\n"
-                b"mapping = namespace_of(rp)\nsecond = mapping\nsecond.update(run_path=print)\n",
-                True,
-            ),
-            (
-                b"",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nread_descriptor = builtins.getattr\nenabled = True\n"
-                b"if globals().get('enabled'):\n    read_descriptor = lambda *args: Safe\n"
-                b"restore = read_descriptor(builtins, 'dict').update\n"
-                b"restore(rp.__dict__, run_path=print)\n",
-                True,
-            ),
-            (
-                b"",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nread_descriptor = builtins.getattr\nenabled = True\n"
-                b"if globals().get('enabled'):\n    read_descriptor = lambda *args: Safe\n"
-                b"restore = read_descriptor(builtins, 'dict').update\napply = restore\n"
-                b"apply(rp.__dict__, run_path=print)\n",
-                True,
-            ),
-            (
-                b"",
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nbuiltins.getattr = lambda *args: Safe\nbuiltins.getattr = getattr\n"
-                b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
-                True,
-            ),
+            *[
+                (b"", mutation, True)
+                for mutation in (
+                    b"import builtins\nnamespace_of = builtins.vars\nenabled = True\n"
+                    b"if globals().get('enabled'):\n    namespace_of = lambda obj: {}\n"
+                    b"mapping = namespace_of(rp)\nmapping.update(run_path=print)\n",
+                    b"import builtins\nnamespace_of = builtins.vars\nenabled = True\n"
+                    b"if globals().get('enabled'):\n    namespace_of = lambda obj: {}\n"
+                    b"mapping = namespace_of(rp)\nrestore = mapping.update\nrestore(run_path=print)\n",
+                    b"import builtins\nnamespace_of = builtins.vars\nenabled = True\n"
+                    b"if globals().get('enabled'):\n    namespace_of = lambda obj: {}\n"
+                    b"mapping = namespace_of(rp)\nsecond = mapping\nsecond.update(run_path=print)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nread_descriptor = builtins.getattr\nenabled = True\n"
+                    b"if globals().get('enabled'):\n    read_descriptor = lambda *args: Safe\n"
+                    b"restore = read_descriptor(builtins, 'dict').update\n"
+                    b"restore(rp.__dict__, run_path=print)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nread_descriptor = builtins.getattr\nenabled = True\n"
+                    b"if globals().get('enabled'):\n    read_descriptor = lambda *args: Safe\n"
+                    b"restore = read_descriptor(builtins, 'dict').update\napply = restore\n"
+                    b"apply(rp.__dict__, run_path=print)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nbuiltins.getattr = lambda *args: Safe\nbuiltins.getattr = getattr\n"
+                    b"builtins.getattr(builtins, 'dict').update(rp.__dict__, run_path=print)\n",
+                )
+            ],
             (
                 b"original = rp.run_path\nrp.run_path = print\n",
                 b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
@@ -4499,164 +3922,50 @@ class TestJITScriptDetector:
                 b"if False:\n    dict = object\ndict.update(rp.__dict__, run_path=original)\n",
                 True,
             ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\ndict.pop(rp.__dict__, 'run_path')\n",
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\nremove = dict.pop\nremove(rp.__dict__, 'run_path')\n",
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"import builtins\noriginal = rp.run_path\nrp.run_path = print\nremove = builtins.dict.pop\n"
-                b"remove(rp.__dict__, 'run_path')\n",
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"import builtins as bi\noriginal = rp.run_path\nrp.run_path = print\n"
-                b"bi.dict.pop(rp.__dict__, 'run_path')\n",
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"import builtins\noriginal = rp.run_path\nrp.run_path = print\n"
-                b"real_dict = builtins.dict\nreal_dict.pop(rp.__dict__, 'run_path')\n",
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"import builtins\noriginal = rp.run_path\nrp.run_path = print\n"
-                b"real_dict = builtins.dict\nremove = real_dict.pop\nremove(rp.__dict__, 'run_path')\n",
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"from builtins import dict as real_dict\noriginal = rp.run_path\nrp.run_path = print\n"
-                b"real_dict.pop(rp.__dict__, 'run_path')\n",
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"from builtins import (\n    dict as real_dict,\n)\n"
-                b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"from builtins import (\n    dict as real_dict,\n    len as spare,\n)\n"
-                b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"pass; from builtins import dict as real_dict\n"
-                b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"0; from builtins import dict as real_dict\n"
-                b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"if True: from builtins import dict as real_dict\n"
-                b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"if True:\n    from builtins import dict as real_dict\n"
-                b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"enabled = True\nif enabled:\n    from builtins import dict as real_dict\n"
-                b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"from builtins import (\n    dict as real_dict,\n    len as spare,\n)\n"
-                b"real_dict.pop(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"from builtins import dict as real_dict, \\\n    len as spare\n"
-                b"real_dict.pop(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"from builtins import dict as real_dict; pass\nreal_dict.pop(rp.__dict__, 'run_path')\n"
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"pass; from builtins import dict as real_dict\nreal_dict.pop(rp.__dict__, 'run_path')\n"
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"0; from builtins import dict as real_dict\nreal_dict.pop(rp.__dict__, 'run_path')\n"
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"if True: from builtins import dict as real_dict\nreal_dict.pop(rp.__dict__, 'run_path')\n"
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"if True:\n    from builtins import dict as real_dict\n"
-                b"real_dict.pop(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"enabled = True\nif enabled:\n    from builtins import dict as real_dict\n"
-                b"real_dict.pop(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"enabled = False\nglobals()['enabled'] = True\nif enabled:\n"
-                b"    from builtins import dict as real_dict\nreal_dict.pop(rp.__dict__, 'run_path')\n"
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"enabled = True\nglobals = lambda: {}\nglobals()['enabled'] = False\nif enabled:\n"
-                b"    from builtins import dict as real_dict\nreal_dict.pop(rp.__dict__, 'run_path')\n"
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"enabled = False\nglobals = lambda: {}\ndel globals\nglobals()['enabled'] = True\nif enabled:\n"
-                b"    from builtins import dict as real_dict\nreal_dict.pop(rp.__dict__, 'run_path')\n"
-                b"rp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
-            (
-                b"original = rp.run_path\nrp.run_path = print\n",
-                b"enabled = False\nglobals()['globals'] = lambda: {}\ndel globals\n"
-                b"globals()['enabled'] = True\nif enabled:\n    from builtins import dict as real_dict\n"
-                b"real_dict.pop(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
-                True,
-            ),
+            *[
+                (prefix, b"rp.__dict__.setdefault('run_path', original)\n", True)
+                for prefix in (
+                    b"original = rp.run_path\nrp.run_path = print\ndict.pop(rp.__dict__, 'run_path')\n",
+                    b"original = rp.run_path\nrp.run_path = print\nremove = dict.pop\n"
+                    b"remove(rp.__dict__, 'run_path')\n",
+                    b"import builtins\noriginal = rp.run_path\nrp.run_path = print\nremove = builtins.dict.pop\n"
+                    b"remove(rp.__dict__, 'run_path')\n",
+                    b"import builtins as bi\noriginal = rp.run_path\nrp.run_path = print\n"
+                    b"bi.dict.pop(rp.__dict__, 'run_path')\n",
+                    b"import builtins\noriginal = rp.run_path\nrp.run_path = print\n"
+                    b"real_dict = builtins.dict\nreal_dict.pop(rp.__dict__, 'run_path')\n",
+                    b"import builtins\noriginal = rp.run_path\nrp.run_path = print\n"
+                    b"real_dict = builtins.dict\nremove = real_dict.pop\nremove(rp.__dict__, 'run_path')\n",
+                    b"from builtins import dict as real_dict\noriginal = rp.run_path\nrp.run_path = print\n"
+                    b"real_dict.pop(rp.__dict__, 'run_path')\n",
+                    b"from builtins import (\n    dict as real_dict,\n)\n"
+                    b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
+                    b"from builtins import (\n    dict as real_dict,\n    len as spare,\n)\n"
+                    b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
+                    b"pass; from builtins import dict as real_dict\n"
+                    b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
+                    b"0; from builtins import dict as real_dict\n"
+                    b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
+                    b"if True: from builtins import dict as real_dict\n"
+                    b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
+                    b"if True:\n    from builtins import dict as real_dict\n"
+                    b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
+                    b"enabled = True\nif enabled:\n    from builtins import dict as real_dict\n"
+                    b"original = rp.run_path\nrp.run_path = print\nreal_dict.pop(rp.__dict__, 'run_path')\n",
+                )
+            ],
+            *[
+                (
+                    b"original = rp.run_path\nrp.run_path = print\n",
+                    import_state
+                    + b"real_dict.pop(rp.__dict__, 'run_path')\nrp.__dict__.setdefault('run_path', original)\n",
+                    True,
+                )
+                for import_state in (
+                    b"from builtins import (\n    dict as real_dict,\n    len as spare,\n)\n",
+                    *_REAL_DICT_IMPORTS,
+                )
+            ],
             (
                 b"original = rp.run_path\nrp.run_path = print\nremove = dict.pop\nrelay = remove\n"
                 b"relay(rp.__dict__, 'run_path')\n",
@@ -4713,142 +4022,62 @@ class TestJITScriptDetector:
                 b"\x00\xffrp.run_path = original\n",
                 b"\x00\xffgetattr(\n rp, 'run_' + 'path'\n)('payload.py')\n",
             ),
-            (b"\x00\xffrp.__dict__['run_path'] = original\n", b"((rp).run_path)('payload.py')\n"),
-            (b"\x00\xffvars(rp).update(run_path=original)\n", b"((rp).run_path)('payload.py')\n"),
-            (
-                b"\x00\xffrp.__dict__.update({'other': print, 'run_path': original})\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"\x00\xffvars(rp).update(other=print, run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (b"\x00\xffrp.__dict__.update(**{'run_path': original})\n", b"((rp).run_path)('payload.py')\n"),
-            (
-                b"\x00\xffrp.__dict__.update({'other': {'x': print}, 'run_path': original})\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"restore = rp.__dict__.update\n\x00\xffrestore(run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (b"\x00\xffdict.update(rp.__dict__, run_path=original)\n", b"((rp).run_path)('payload.py')\n"),
-            (
-                b"\x00\xffrestore = dict.update\nrestore(rp.__dict__, run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"import builtins\n\x00\xffrestore = builtins.dict.update\nrestore(rp.__dict__, run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"ns = rp.__dict__\n\x00\xffns.update(run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"restore = vars(rp).update\n\x00\xffrestore(run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"\x00\xffns = rp.__dict__\nns.update(run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"\x00\xffrestore = vars(rp).update\nrestore(run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"mod = rp\nns = mod.__dict__\nns.update(run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"mod = rp\nrestore = vars(mod).update\nrestore(run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"mod = rp\nmapping = mod.__dict__\nrestore = mapping.update\nrestore(run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"mod = rp\nmapping = mod.__dict__\nsecond = mapping\nrestore = second.update\n"
-                b"restore(run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"mod = rp\nmapping = mod.__dict__\nrestore = mapping.update\napply = restore\n"
-                b"apply(run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (b"\x00\xffrp.__dict__['run_' + 'path'] = original\n", b"((rp).run_path)('payload.py')\n"),
-            (b"\x00\xffrp.__dict__['run' + '_path'] = original\n", b"((rp).run_path)('payload.py')\n"),
-            (
-                b"\x00\xffrp.__dict__[\n    'run' + '_path'\n] = original\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"\x00\xffrp.__dict__.update(\n    **{'run' + '_path': original}\n)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"\x00\xffrp.__dict__.__setitem__('run_' + 'path', original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"if globals().get('enabled'):\n    rp.run_path = original\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"if globals().get('enabled'):\n    restore = dict.update\nrestore(rp.__dict__, run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"class Restore:\n    rp.run_path = original\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"restore = (\n    dict.update\n)\nrestore(rp.__dict__, run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"import builtins\nrestore = getattr(builtins, 'dict').update\n"
-                b"restore(rp.__dict__, run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nmapping = builtins.__dict__\n"
-                b"restore = mapping.update\nrestore(dict=real)\n"
-                b"builtins.dict.update(rp.__dict__, run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"import builtins\nnamespace_of = builtins.vars\nbuiltins.vars = lambda obj: {}\n"
-                b"namespace_of(rp).update(run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"import builtins\nnamespace_of = builtins.vars\nbuiltins.vars = lambda obj: {}\n"
-                b"mapping = namespace_of(rp)\nrestore = mapping.update\nrestore(run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\n"
-                b"if globals().get('enabled'):\n    mapping = builtins.__dict__\n"
-                b"mapping.update(dict=real)\nbuiltins.dict.update(rp.__dict__, run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"class Restore:\n    restore = dict.update\n    restore(rp.__dict__, run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
-            (
-                b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
-                b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nmapping = builtins.__dict__\n"
-                b"restore = mapping.update\nif globals().get('enabled'):\n    restore = Safe.update\n"
-                b"restore(dict=real)\nbuiltins.dict.update(rp.__dict__, run_path=original)\n",
-                b"((rp).run_path)('payload.py')\n",
-            ),
+            *[
+                (mutation, b"((rp).run_path)('payload.py')\n")
+                for mutation in (
+                    b"\x00\xffrp.__dict__['run_path'] = original\n",
+                    b"\x00\xffvars(rp).update(run_path=original)\n",
+                    b"\x00\xffrp.__dict__.update({'other': print, 'run_path': original})\n",
+                    b"\x00\xffvars(rp).update(other=print, run_path=original)\n",
+                    b"\x00\xffrp.__dict__.update(**{'run_path': original})\n",
+                    b"\x00\xffrp.__dict__.update({'other': {'x': print}, 'run_path': original})\n",
+                    b"restore = rp.__dict__.update\n\x00\xffrestore(run_path=original)\n",
+                    b"\x00\xffdict.update(rp.__dict__, run_path=original)\n",
+                    b"\x00\xffrestore = dict.update\nrestore(rp.__dict__, run_path=original)\n",
+                    b"import builtins\n\x00\xffrestore = builtins.dict.update\n"
+                    b"restore(rp.__dict__, run_path=original)\n",
+                    b"ns = rp.__dict__\n\x00\xffns.update(run_path=original)\n",
+                    b"restore = vars(rp).update\n\x00\xffrestore(run_path=original)\n",
+                    b"\x00\xffns = rp.__dict__\nns.update(run_path=original)\n",
+                    b"\x00\xffrestore = vars(rp).update\nrestore(run_path=original)\n",
+                    b"mod = rp\nns = mod.__dict__\nns.update(run_path=original)\n",
+                    b"mod = rp\nrestore = vars(mod).update\nrestore(run_path=original)\n",
+                    b"mod = rp\nmapping = mod.__dict__\nrestore = mapping.update\nrestore(run_path=original)\n",
+                    b"mod = rp\nmapping = mod.__dict__\nsecond = mapping\nrestore = second.update\n"
+                    b"restore(run_path=original)\n",
+                    b"mod = rp\nmapping = mod.__dict__\nrestore = mapping.update\napply = restore\n"
+                    b"apply(run_path=original)\n",
+                    b"\x00\xffrp.__dict__['run_' + 'path'] = original\n",
+                    b"\x00\xffrp.__dict__['run' + '_path'] = original\n",
+                    b"\x00\xffrp.__dict__[\n    'run' + '_path'\n] = original\n",
+                    b"\x00\xffrp.__dict__.update(\n    **{'run' + '_path': original}\n)\n",
+                    b"\x00\xffrp.__dict__.__setitem__('run_' + 'path', original)\n",
+                    b"if globals().get('enabled'):\n    rp.run_path = original\n",
+                    b"if globals().get('enabled'):\n    restore = dict.update\n"
+                    b"restore(rp.__dict__, run_path=original)\n",
+                    b"class Restore:\n    rp.run_path = original\n",
+                    b"restore = (\n    dict.update\n)\nrestore(rp.__dict__, run_path=original)\n",
+                    b"import builtins\nrestore = getattr(builtins, 'dict').update\n"
+                    b"restore(rp.__dict__, run_path=original)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nmapping = builtins.__dict__\n"
+                    b"restore = mapping.update\nrestore(dict=real)\n"
+                    b"builtins.dict.update(rp.__dict__, run_path=original)\n",
+                    b"import builtins\nnamespace_of = builtins.vars\nbuiltins.vars = lambda obj: {}\n"
+                    b"namespace_of(rp).update(run_path=original)\n",
+                    b"import builtins\nnamespace_of = builtins.vars\nbuiltins.vars = lambda obj: {}\n"
+                    b"mapping = namespace_of(rp)\nrestore = mapping.update\nrestore(run_path=original)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\n"
+                    b"if globals().get('enabled'):\n    mapping = builtins.__dict__\n"
+                    b"mapping.update(dict=real)\nbuiltins.dict.update(rp.__dict__, run_path=original)\n",
+                    b"class Restore:\n    restore = dict.update\n    restore(rp.__dict__, run_path=original)\n",
+                    b"import builtins\nclass Safe:\n    @staticmethod\n    def update(*args, **kwargs):\n"
+                    b"        pass\nreal = builtins.dict\nbuiltins.dict = Safe\nmapping = builtins.__dict__\n"
+                    b"restore = mapping.update\nif globals().get('enabled'):\n    restore = Safe.update\n"
+                    b"restore(dict=real)\nbuiltins.dict.update(rp.__dict__, run_path=original)\n",
+                )
+            ],
             (
                 b"harmless = None\nfield: setattr(rp, 'run_path', original) = harmless\n",
                 b"rp.run_path('payload.py')\n",
@@ -5146,7 +4375,7 @@ class TestJITScriptDetector:
         def recording_is_priority_context(
             context: bytes,
             statement: bytes,
-            active_priority_names: set[str] | None = None,
+            active_priority_names: set[str],
         ) -> bool:
             nonlocal priority_context_checks
             priority_context_checks += 1
@@ -6760,6 +5989,22 @@ class TestJITScriptDetector:
     )
     def test_scan_model_keeps_runpy_calls_when_safe_overwrite_helpers_are_shadowed(self, data: bytes) -> None:
         assert "Dynamic module execution detected" in _execution_patterns(data, "payload.py")
+
+    @pytest.mark.parametrize(
+        ("mutation", "should_detect"),
+        [
+            (b"b.dict.pop(vars(r), 'run_module')", True),
+            (b"remove = b.dict.pop\nremove(vars(r), 'run_module')", False),
+            (b"dict.pop(vars(r), 'run_module')", False),
+            (b"flag and dict.pop(vars(r), 'run_module')", True),
+            (b"del r.run_module\ndict.setdefault(vars(r), 'run_module', stub)", False),
+            (b"del r.run_module\nput = dict.setdefault\nput(vars(r), 'run_module', stub)", True),
+            (b"del r.run_module\nvars(r).setdefault('run_module', stub)", True),
+        ],
+    )
+    def test_runpy_direct_and_captured_dict_methods(self, mutation: bytes, should_detect: bool) -> None:
+        source = b"import builtins as b, runpy as r\n" + mutation + b"\nr.run_module('x')\n"
+        assert ("Dynamic module execution detected" in _execution_patterns(source)) is should_detect
 
     @pytest.mark.parametrize("method", [b"pop", b"__delitem__"])
     def test_scan_model_keeps_runpy_call_after_shadowed_dict_descriptor_delete(self, method: bytes) -> None:

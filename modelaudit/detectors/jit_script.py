@@ -16,14 +16,14 @@ import codeop
 import re
 import textwrap
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 from modelaudit.detectors._jit_builtins import (
     _BUILTINS_MODULE_NAMES,
     _ClassInstanceBuiltinVisitor,
     _DangerousBuiltinCallVisitor,
-    _visit_lambda_defaults,
+    _visit_callable_defaults,
 )
 from modelaudit.utils.helpers.evidence import format_evidence_string
 
@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 _ContainerValue = TypeVar("_ContainerValue")
 _TypedMemberCallableValue = frozenset[tuple[str, str, bool]]
+_RunpyMutatorOwner = Literal["mapping", "dict", "builtins.dict", "inactive"]
 
 
 def create_jit_finding(**kwargs: Any) -> "JITScriptFinding":
@@ -341,20 +342,23 @@ _EmbeddedPythonCandidate = tuple[_EmbeddedPythonCandidateData, tuple[int, int], 
 _SelectedEmbeddedPythonCandidate = tuple[bytes, tuple[int, int], tuple[tuple[int, int], ...]]
 
 
-def _has_source_like_embedded_python_start(data: bytes, *, start_offset: int = 0) -> bool:
-    """Return whether a Python start marker follows source indentation or binary framing."""
-    source_start_probes = 0
+def _embedded_python_start_offsets(data: bytes, start_offset: int) -> Iterator[int]:
+    """Yield markers following source indentation or binary framing."""
     for match in _EMBEDDED_PYTHON_START_PATTERN.finditer(data, start_offset):
         cursor = match.start()
         while cursor > 0 and data[cursor - 1] in b" \t\r":
             cursor -= 1
         if cursor > 0 and data[cursor - 1] != 0x0A and 0x20 <= data[cursor - 1] < 0x7F:
             continue
-        source_start_probes += 1
-        if source_start_probes > _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES:
+        yield match.start()
+
+
+def _has_source_like_embedded_python_start(data: bytes, *, start_offset: int = 0) -> bool:
+    for count, offset in enumerate(_embedded_python_start_offsets(data, start_offset), 1):
+        if count > _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES:
             return True
-        candidate = data[match.start() : match.start() + _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES]
-        code_str, _byte_offsets = _decode_utf8_with_byte_offsets(candidate)
+        candidate = data[offset : offset + _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES]
+        code_str = candidate.decode("utf-8", errors="ignore")
         if _parse_embedded_python_snippet(code_str) is not None:
             return True
         unambiguous_start = _UNAMBIGUOUS_EMBEDDED_PYTHON_START_PATTERN.match(candidate)
@@ -367,17 +371,10 @@ def _embedded_python_source_start_budget_exceeded(data: bytes, *, start_offset: 
     """Return whether bounded candidate selection must omit source-like starts."""
     if len(_priority_import_sites(data[start_offset:])) > _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES:
         return True
-    source_start_probes = 0
-    for match in _EMBEDDED_PYTHON_START_PATTERN.finditer(data, start_offset):
-        cursor = match.start()
-        while cursor > 0 and data[cursor - 1] in b" \t\r":
-            cursor -= 1
-        if cursor > 0 and data[cursor - 1] != 0x0A and 0x20 <= data[cursor - 1] < 0x7F:
-            continue
-        source_start_probes += 1
-        if source_start_probes > _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES:
-            return True
-    return False
+    return any(
+        count > _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES
+        for count, _ in enumerate(_embedded_python_start_offsets(data, start_offset), 1)
+    )
 
 
 def _resolve_alias_aware_high_risk_calls(tree: ast.AST) -> set[tuple[str, str]]:
@@ -766,7 +763,7 @@ def _is_priority_module_name(module_name: str) -> bool:
 
 
 def _priority_import_aliases(candidate: bytes) -> frozenset[bytes]:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(candidate)
+    source = candidate.decode("utf-8", errors="ignore")
     source = textwrap.dedent(source)
     parsed_snippet = _parse_embedded_python_snippet(source)
     if parsed_snippet is None:
@@ -1175,8 +1172,7 @@ def _unsafe_typed_member_aliases(
         nonlocal builtins_print_is_builtin
 
         def record_static_update(owner: tuple[str, int], update: ast.AST) -> None:
-            def record_item(key: ast.AST, value: ast.AST) -> None:
-                member_name = _static_getattr_member_name(key)
+            def record_item(member_name: str | None, value: ast.AST) -> None:
                 if member_name is not None and _typed_member_high_risk_call(owner[0], member_name) is not None:
                     record_member_state(owner, member_name, value)
 
@@ -1713,16 +1709,7 @@ def _priority_alias_usage_lines(
         **{name: name for name in _BUILTIN_EXCEPTION_TYPE_NAMES},
         **{f"builtins.{name}": name for name in _BUILTIN_EXCEPTION_TYPE_NAMES},
     }
-    canonical_builtin_helper_aliases: dict[str, str] = {
-        "getattr": "getattr",
-        "builtins.getattr": "getattr",
-        "vars": "vars",
-        "builtins.vars": "vars",
-        "setattr": "setattr",
-        "builtins.setattr": "setattr",
-        "delattr": "delattr",
-        "builtins.delattr": "delattr",
-    }
+    canonical_builtin_helper_aliases = _builtin_helper_aliases("getattr", "vars", "setattr", "delattr")
     uncertain_canonical_builtin_helper_aliases: set[str] = set()
     builtin_dict_descriptor_aliases: set[str] = {"dict"}
     builtin_dict_update_aliases: set[str] = set()
@@ -1770,10 +1757,10 @@ def _priority_alias_usage_lines(
         for consumer in _EAGER_LATE_GENERATOR_CONSUMERS - invalidated_builtin_eager_generator_consumers:
             active_builtin_eager_generator_aliases[consumer].add(f"{name}.{consumer}")
         canonical_builtin_helper_aliases.update(
-            {f"{name}.{helper_name}": helper_name for helper_name in {"getattr", "vars", "setattr", "delattr"}}
+            {f"{name}.{helper_name}": helper_name for helper_name in _BUILTIN_HELPER_NAMES}
         )
         uncertain_canonical_builtin_helper_aliases.difference_update(
-            {f"{name}.{helper_name}" for helper_name in {"getattr", "vars", "setattr", "delattr"}}
+            {f"{name}.{helper_name}" for helper_name in _BUILTIN_HELPER_NAMES}
         )
 
     def discard_builtins_alias(name: str) -> None:
@@ -1781,7 +1768,7 @@ def _priority_alias_usage_lines(
         for consumer in _EAGER_LATE_GENERATOR_CONSUMERS:
             canonical_eager_generator_consumer_aliases.pop(f"{name}.{consumer}", None)
             active_builtin_eager_generator_aliases[consumer].discard(f"{name}.{consumer}")
-        for helper_name in {"getattr", "vars", "setattr", "delattr"}:
+        for helper_name in _BUILTIN_HELPER_NAMES:
             canonical_builtin_helper_aliases.pop(f"{name}.{helper_name}", None)
             uncertain_canonical_builtin_helper_aliases.discard(f"{name}.{helper_name}")
 
@@ -1795,11 +1782,50 @@ def _priority_alias_usage_lines(
         blocked_helpers = shadowed_builtin_helper_names | uncertain_builtin_helper_names
         return (
             reference is not None
-            and canonical_builtin_helper_aliases.get(reference) == helper_name
             and reference not in uncertain_canonical_builtin_helper_aliases
-            and reference not in blocked_helpers
-            and ("." not in reference or f"builtins.{helper_name}" not in blocked_helpers)
+            and _canonical_builtin_helper(reference, canonical_builtin_helper_aliases, blocked_helpers) == helper_name
         )
+
+    def bind_helper_alias(
+        name: str, reference: str | None, guard: bool | None, offset: int, line: bytes, *, in_context: bool
+    ) -> bool:
+        """Update the alias state and report unguarded helper assignments for replay."""
+        blocked = shadowed_builtin_helper_names
+        if not in_context:
+            blocked = blocked | uncertain_builtin_helper_names
+        helper = _canonical_builtin_helper(reference, canonical_builtin_helper_aliases, blocked)
+        uncertain = reference in uncertain_canonical_builtin_helper_aliases
+        if name in _BUILTIN_HELPER_NAMES:
+            if guard is None or (helper == name and uncertain):
+                shadowed_builtin_helper_names.discard(name)
+                uncertain_builtin_helper_names.add(name)
+            else:
+                if helper == name:
+                    shadowed_builtin_helper_names.discard(name)
+                else:
+                    shadowed_builtin_helper_names.add(name)
+                uncertain_builtin_helper_names.discard(name)
+
+        # Prefix context retains possible helper aliases. During replay an exhaustive
+        # assignment of noncanonical values takes precedence over a possible alias.
+        exhaustive = (
+            guard is None
+            and (not in_context or helper is None)
+            and _is_exhaustive_noncanonical_helper_late_binding(candidate, offset, line, name)
+        )
+        if exhaustive or (guard is True and helper is None):
+            canonical_builtin_helper_aliases.pop(name, None)
+            uncertain_canonical_builtin_helper_aliases.discard(name)
+        elif helper is not None:
+            canonical_builtin_helper_aliases[name] = helper
+            if guard is None or uncertain:
+                uncertain_canonical_builtin_helper_aliases.add(name)
+            else:
+                uncertain_canonical_builtin_helper_aliases.discard(name)
+            return guard is True
+        elif name in canonical_builtin_helper_aliases:
+            uncertain_canonical_builtin_helper_aliases.add(name)
+        return False
 
     def is_active_builtin_dict_descriptor_owner(reference: str | None) -> bool:
         if reference is None:
@@ -1833,7 +1859,7 @@ def _priority_alias_usage_lines(
             active_builtin_eager_generator_aliases[consumer].clear()
 
     def update_exception_type_aliases(
-        statement: bytes, *, evaluate_annotations: bool = True, uncertain: bool = False
+        statement: bytes, tree: ast.Module | None, *, evaluate_annotations: bool = True, uncertain: bool = False
     ) -> None:
         uncertain_effect = (
             uncertain
@@ -1847,7 +1873,7 @@ def _priority_alias_usage_lines(
             )
         )
         for name, canonical_name in _exception_type_alias_bindings(
-            statement,
+            tree,
             exception_type_aliases,
             builtins_alias_names=builtins_alias_names,
             builtin_dict_mapping_aliases=builtin_dict_mapping_aliases,
@@ -1897,7 +1923,7 @@ def _priority_alias_usage_lines(
             return node.args[0].id
         return None
 
-    def typed_member_write_keys(statement: bytes, deleted_members: set[str]) -> set[str]:
+    def typed_member_write_keys(statement: bytes, tree: ast.Module | None, deleted_members: set[str]) -> set[str]:
         structural_statement = statement.lstrip(b"\x00\xff")
         tracked_keys: set[str] = set()
 
@@ -1955,8 +1981,6 @@ def _priority_alias_usage_lines(
             if tracked is not None:
                 tracked_keys.add(tracked)
 
-        source, _byte_offsets = _decode_utf8_with_byte_offsets(structural_statement)
-        tree = _parse_late_replay_tree(source)
         if tree is None:
             return tracked_keys
 
@@ -2100,9 +2124,7 @@ def _priority_alias_usage_lines(
                     record_call(call)
         return tracked_keys
 
-    def typed_member_delete_keys(statement: bytes) -> set[str]:
-        source, _byte_offsets = _decode_utf8_with_byte_offsets(statement.lstrip(b"\x00\xff"))
-        tree = _parse_late_replay_tree(source)
+    def typed_member_delete_keys(tree: ast.Module | None) -> set[str]:
         if tree is None:
             return set()
         deleted_keys: set[str] = set()
@@ -2183,15 +2205,10 @@ def _priority_alias_usage_lines(
         signatures = typed_member_state_signatures.get(reference, [])
         return tuple(signatures[: len(spans)])
 
-    def typed_member_state_is_proven_safe(span: tuple[int, int], reference: str) -> bool:
-        statement = candidate[span[0] : span[1]].lstrip(b"\x00\xff")
-        if "print" in shadowed_truthy_builtin_names:
+    def typed_member_state_is_proven_safe(tree: ast.Module | None, offset: int, reference: str) -> bool:
+        if tree is None or "print" in shadowed_truthy_builtin_names:
             return False
         owner, _separator, member = reference.partition(".")
-        source, _byte_offsets = _decode_utf8_with_byte_offsets(statement)
-        tree = _parse_late_replay_tree(source)
-        if tree is None:
-            return False
 
         def is_builtin_print(node: ast.AST | None) -> bool:
             return (
@@ -2200,7 +2217,7 @@ def _priority_alias_usage_lines(
                 and "print" not in late_definitions
                 and "print" not in fail_closed_dangerous_names
                 and "print" not in forwarded_rule_codes
-                and re.search(rb"(?m)(?<![.\w])print\s*(?::[^=\n]+)?=", candidate[: span[0]]) is None
+                and re.search(rb"(?m)(?<![.\w])print\s*(?::[^=\n]+)?=", candidate[:offset]) is None
             )
 
         def is_tracked_member_key(node: ast.AST | None) -> bool:
@@ -2378,10 +2395,8 @@ def _priority_alias_usage_lines(
         return _assignment_value_dependency_names(statement) | _python_identifier_names(statement)
 
     def deterministic_binding_references(statement: bytes) -> dict[str, str | None]:
-        source, _byte_offsets = _decode_utf8_with_byte_offsets(statement.lstrip(b"\x00\xff"))
-        try:
-            tree = ast.parse(textwrap.dedent(source))
-        except (RecursionError, SyntaxError, ValueError):
+        tree = _parse_dedented_statement(statement.lstrip(b"\x00\xff"))
+        if tree is None:
             return {}
         if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign) or len(tree.body[0].targets) != 1:
             return {}
@@ -2449,8 +2464,8 @@ def _priority_alias_usage_lines(
                 statement,
             ]
         )
-        source, _byte_offsets = _decode_utf8_with_byte_offsets(
-            proof + b"\n" + "\n".join(_priority_assignment_probe_calls(name)).encode("utf-8")
+        source = (proof + b"\n" + "\n".join(_priority_assignment_probe_calls(name)).encode("utf-8")).decode(
+            "utf-8", errors="ignore"
         )
         parsed_snippet = _parse_embedded_python_snippet(textwrap.dedent(source))
         if parsed_snippet is None:
@@ -2549,10 +2564,10 @@ def _priority_alias_usage_lines(
         )
 
     def helper_attribute_write(
-        statement: bytes, blocked_descriptors: set[str], *, evaluate_annotations: bool = True
+        tree: ast.Module | None, blocked_descriptors: set[str], *, evaluate_annotations: bool = True
     ) -> tuple[str, bool, bool] | None:
         return _builtin_helper_attribute_write_state(
-            statement,
+            tree,
             builtins_alias_names,
             builtin_dict_mapping_aliases,
             uncertain_builtin_dict_mapping_aliases,
@@ -2792,9 +2807,11 @@ def _priority_alias_usage_lines(
             if runpy_delete_binding is not None and runpy_delete_binding[2] == "delete":
                 runpy_namespace_delete_aliases[runpy_delete_binding[0]] = runpy_delete_binding[1]
 
-        deleted_typed_member_keys = typed_member_delete_keys(statement)
+        tree = _parse_replay_statement(statement)
+        deleted_typed_member_keys = typed_member_delete_keys(tree)
         typed_member_keys = typed_member_write_keys(
             statement,
+            tree,
             definitely_deleted_typed_members | deleted_typed_member_keys,
         )
         if deleted_typed_member_keys:
@@ -2806,13 +2823,13 @@ def _priority_alias_usage_lines(
                 set(typed_member_setdefault_aliases) | typed_member_descriptor_setdefault_aliases
             )
             state_has_uncertain_execution = _statement_has_uncertain_expression_execution(
-                statement,
+                tree,
                 evaluate_annotations=not deferred_annotations,
                 eager_generator_consumers=canonical_eager_generator_consumer_aliases,
             )
             normalized_state = re.sub(rb"\s+", b"", statement)
             for typed_member_key in typed_member_keys:
-                state_is_proven_safe = typed_member_state_is_proven_safe(span, typed_member_key)
+                state_is_proven_safe = typed_member_state_is_proven_safe(tree, span[0], typed_member_key)
                 state_is_fail_closed = (
                     state_has_uncertain_execution
                     or restores_deleted_member
@@ -3005,61 +3022,26 @@ def _priority_alias_usage_lines(
                 uncertain_builtin_helper_names.discard(alias_name)
         context_binding_name = _simple_late_binding_name(structural_context_line)
         context_descriptor_reference = _simple_late_assignment_value_reference(structural_context_line)
-        context_canonical_helper = canonical_builtin_helper_aliases.get(context_descriptor_reference or "")
-        context_canonical_helper_is_uncertain = (
-            context_descriptor_reference in uncertain_canonical_builtin_helper_aliases
-        )
-        if context_descriptor_reference in shadowed_builtin_helper_names or (
-            context_descriptor_reference is not None
-            and "." in context_descriptor_reference
-            and f"builtins.{context_canonical_helper}" in shadowed_builtin_helper_names
-        ):
-            context_canonical_helper = None
         if context_binding_name is not None and not context_is_scoped and context_guard_value is not False:
-            if context_binding_name in {"getattr", "vars", "setattr", "delattr"}:
-                if (
-                    context_guard_value is True
-                    and context_canonical_helper == context_binding_name
-                    and not context_canonical_helper_is_uncertain
-                ):
-                    shadowed_builtin_helper_names.discard(context_binding_name)
-                    uncertain_builtin_helper_names.discard(context_binding_name)
-                elif (
-                    context_guard_value is True
-                    and context_canonical_helper == context_binding_name
-                    and context_canonical_helper_is_uncertain
-                ):
-                    shadowed_builtin_helper_names.discard(context_binding_name)
-                    uncertain_builtin_helper_names.add(context_binding_name)
-                elif context_guard_value is True:
-                    shadowed_builtin_helper_names.add(context_binding_name)
-                    uncertain_builtin_helper_names.discard(context_binding_name)
-                elif context_guard_value is None:
-                    shadowed_builtin_helper_names.discard(context_binding_name)
-                    uncertain_builtin_helper_names.add(context_binding_name)
-            if context_canonical_helper is not None:
-                canonical_builtin_helper_aliases[context_binding_name] = context_canonical_helper
-                if context_guard_value is None or context_canonical_helper_is_uncertain:
-                    uncertain_canonical_builtin_helper_aliases.add(context_binding_name)
-                else:
-                    uncertain_canonical_builtin_helper_aliases.discard(context_binding_name)
-            elif context_guard_value is True or _is_exhaustive_noncanonical_helper_late_binding(
-                candidate, context_line_start, context_line, context_binding_name
-            ):
-                canonical_builtin_helper_aliases.pop(context_binding_name, None)
-                uncertain_canonical_builtin_helper_aliases.discard(context_binding_name)
-            elif context_binding_name in canonical_builtin_helper_aliases:
-                uncertain_canonical_builtin_helper_aliases.add(context_binding_name)
-        context_helper_write = helper_attribute_write(structural_context_line, shadowed_descriptor_names)
+            bind_helper_alias(
+                context_binding_name,
+                context_descriptor_reference,
+                context_guard_value,
+                context_line_start,
+                context_line,
+                in_context=True,
+            )
+        context_tree = _parse_replay_statement(structural_context_line)
+        context_helper_write = helper_attribute_write(context_tree, shadowed_descriptor_names)
         if context_helper_write is not None and not context_is_scoped and context_guard_value is not False:
             apply_helper_write(context_helper_write, context_guard_value)
         context_descriptor_write = dict_attribute_write(structural_context_line)
         if context_descriptor_write is not None and not context_is_scoped and context_guard_value is not False:
             apply_dict_write(context_descriptor_write, context_guard_value)
-        context_defined_names = _deterministically_executed_defined_names(structural_context_line)
+        context_defined_names = _deterministically_executed_defined_names(context_tree)
         context_defined_eager_consumers = context_defined_names.intersection(_EAGER_LATE_GENERATOR_CONSUMERS)
         context_mutated_builtin_consumers = _mutated_builtin_eager_generator_consumers(
-            structural_context_line,
+            context_tree,
             builtins_alias_names,
             builtin_dict_descriptor_aliases=builtin_dict_descriptor_aliases,
             builtin_dict_mapping_update_aliases=builtin_dict_mapping_update_aliases,
@@ -3073,16 +3055,16 @@ def _priority_alias_usage_lines(
         for context_name in context_defined_names:
             canonical_eager_generator_consumer_aliases.pop(context_name, None)
         context_eager_bindings = _eager_generator_consumer_alias_bindings(
-            structural_context_line, canonical_eager_generator_consumer_aliases
+            context_tree, canonical_eager_generator_consumer_aliases
         )
         canonical_eager_generator_consumer_aliases.update(context_eager_bindings)
         locally_shadowed_eager_generator_consumers.difference_update(
             name for name, canonical_name in context_eager_bindings.items() if name == canonical_name
         )
-        update_exception_type_aliases(structural_context_line)
+        update_exception_type_aliases(structural_context_line, context_tree)
         shadowed_truthy_builtin_names.update(
             _late_mutated_truthy_builtin_names(
-                structural_context_line,
+                context_tree,
                 builtins_alias_names,
                 shadowed_builtin_helper_names,
                 builtin_dict_mapping_aliases=builtin_dict_mapping_aliases,
@@ -3257,10 +3239,11 @@ def _priority_alias_usage_lines(
                     case_body_end = _line_end_offset(candidate, line_end) if line_end < len(candidate) else line_end
                     typed_member_span = (match_header_start, case_body_end)
                     typed_member_statement = candidate[typed_member_span[0] : typed_member_span[1]]
+            typed_member_tree = _parse_replay_statement(typed_member_statement)
             mutated_truthy_builtin_names: set[str] = set()
             if late_guard_value is not False:
                 mutated_truthy_builtin_names = _late_mutated_truthy_builtin_names(
-                    typed_member_statement,
+                    typed_member_tree,
                     builtins_alias_names,
                     shadowed_builtin_helper_names,
                     builtin_dict_mapping_aliases=builtin_dict_mapping_aliases,
@@ -3273,11 +3256,11 @@ def _priority_alias_usage_lines(
                 )
                 shadowed_truthy_builtin_names.update(mutated_truthy_builtin_names)
             defined_names = _deterministically_executed_defined_names(
-                typed_member_statement, evaluate_annotations=not deferred_annotations
+                typed_member_tree, evaluate_annotations=not deferred_annotations
             )
             defined_eager_consumers = defined_names.intersection(_EAGER_LATE_GENERATOR_CONSUMERS)
             mutated_builtin_consumers = _mutated_builtin_eager_generator_consumers(
-                typed_member_statement,
+                typed_member_tree,
                 builtins_alias_names,
                 builtin_dict_mapping_aliases=builtin_dict_mapping_aliases,
                 builtin_dict_descriptor_aliases=builtin_dict_descriptor_aliases,
@@ -3295,18 +3278,23 @@ def _priority_alias_usage_lines(
                     canonical_eager_generator_consumer_aliases.pop(defined_name, None)
             if late_guard_value is True:
                 eager_bindings = _eager_generator_consumer_alias_bindings(
-                    typed_member_statement, canonical_eager_generator_consumer_aliases
+                    typed_member_tree, canonical_eager_generator_consumer_aliases
                 )
                 canonical_eager_generator_consumer_aliases.update(eager_bindings)
                 locally_shadowed_eager_generator_consumers.difference_update(
                     name for name, canonical_name in eager_bindings.items() if name == canonical_name
                 )
-                update_exception_type_aliases(typed_member_statement, evaluate_annotations=not deferred_annotations)
+                update_exception_type_aliases(
+                    typed_member_statement, typed_member_tree, evaluate_annotations=not deferred_annotations
+                )
             elif late_guard_value is None:
                 update_exception_type_aliases(
-                    typed_member_statement, evaluate_annotations=not deferred_annotations, uncertain=True
+                    typed_member_statement,
+                    typed_member_tree,
+                    evaluate_annotations=not deferred_annotations,
+                    uncertain=True,
                 )
-            mutated_helper_names = defined_names.intersection({"getattr", "vars", "setattr", "delattr"})
+            mutated_helper_names = defined_names.intersection(_BUILTIN_HELPER_NAMES)
             if mutated_helper_names:
                 if late_guard_value is None:
                     uncertain_builtin_helper_names.update(mutated_helper_names)
@@ -3343,13 +3331,13 @@ def _priority_alias_usage_lines(
                         typed_member_descriptor_delete_aliases.add(name)
                     bind_vars_delete_alias(typed_member_statement)
             pre_helper_write = helper_attribute_write(
-                typed_member_statement,
+                typed_member_tree,
                 shadowed_descriptor_names | uncertain_descriptor_names,
                 evaluate_annotations=not deferred_annotations,
             )
             if pre_helper_write is not None and late_guard_value is not False:
                 apply_helper_write(pre_helper_write, late_guard_value)
-            deleted_typed_member_keys = typed_member_delete_keys(typed_member_statement)
+            deleted_typed_member_keys = typed_member_delete_keys(typed_member_tree)
             could_write_typed_member = (
                 (b"." in typed_member_statement or b"setattr" in typed_member_statement)
                 and (
@@ -3362,7 +3350,9 @@ def _priority_alias_usage_lines(
             ) or references_alias(typed_member_statement, typed_member_writers)
             typed_member_keys = (
                 typed_member_write_keys(
-                    typed_member_statement, definitely_deleted_typed_members | deleted_typed_member_keys
+                    typed_member_statement,
+                    typed_member_tree,
+                    definitely_deleted_typed_members | deleted_typed_member_keys,
                 )
                 if could_write_typed_member
                 else set()
@@ -3387,6 +3377,7 @@ def _priority_alias_usage_lines(
                 if state_start != line_start:
                     typed_member_span = (state_start, typed_member_span[1])
                     typed_member_statement = candidate[typed_member_span[0] : typed_member_span[1]]
+                    typed_member_tree = _parse_replay_statement(typed_member_statement)
                 normalized_state = re.sub(rb"\s+", b"", typed_member_statement)
                 for typed_member_key in typed_member_keys:
                     state_spans = typed_member_state_spans.setdefault(typed_member_key, [])
@@ -3413,13 +3404,13 @@ def _priority_alias_usage_lines(
                             state_spans.append(state_span)
                             state_signatures.append(normalized_state)
                             state_has_uncertain_execution = _statement_has_uncertain_expression_execution(
-                                typed_member_statement,
+                                typed_member_tree,
                                 evaluate_annotations=not deferred_annotations,
                                 eager_generator_consumers=canonical_eager_generator_consumer_aliases,
                             )
-                            state_is_proven_safe = typed_member_state_is_proven_safe(state_span, typed_member_key) or (
-                                inert_forwarding_state and previous_state_is_safe
-                            )
+                            state_is_proven_safe = typed_member_state_is_proven_safe(
+                                typed_member_tree, state_span[0], typed_member_key
+                            ) or (inert_forwarding_state and previous_state_is_safe)
                             if state_is_proven_safe and not state_has_uncertain_execution:
                                 typed_safe_member_write_spans.add((typed_member_key, state_span))
                             elif (
@@ -3434,7 +3425,7 @@ def _priority_alias_usage_lines(
                                 is not None
                                 or bool(
                                     _statement_eager_generator_consumers(
-                                        typed_member_statement,
+                                        typed_member_tree,
                                         eager_generator_consumers=canonical_eager_generator_consumer_aliases,
                                     )
                                 )
@@ -3486,7 +3477,7 @@ def _priority_alias_usage_lines(
             shadow_candidates = aliases | frozenset(
                 name.encode("utf-8") for name in relevant_binding_names | fail_closed_dangerous_names
             )
-            shadowed_aliases = _definitely_executed_late_shadow_aliases(
+            shadowed_aliases, with_targets = _late_shadow_aliases(
                 code_line,
                 shadow_candidates,
                 nested=bool(enclosing_headers),
@@ -3505,9 +3496,8 @@ def _priority_alias_usage_lines(
                 pending_shadow_spans[shadow_name] = shadow_span
                 uncertain_shadowed_names.discard(shadow_name)
                 forwarded_rule_codes.pop(shadow_name, None)
-            uncertain_with_shadowed_aliases = _with_target_late_shadow_aliases(code_line, shadow_candidates)
             if late_guard_value is not False:
-                uncertain_shadowed_names.update(alias.decode("utf-8") for alias in uncertain_with_shadowed_aliases)
+                uncertain_shadowed_names.update(alias.decode("utf-8") for alias in with_targets)
         if continued_expression_start is None:
             if parenthesis_delta > 0 or has_line_continuation:
                 continued_expression_start = line_start
@@ -3772,65 +3762,10 @@ def _priority_alias_usage_lines(
                         runpy_descriptor_delete_aliases.add(binding_name)
                     else:
                         runpy_descriptor_delete_aliases.discard(binding_name)
-                canonical_helper_reference = canonical_builtin_helper_aliases.get(descriptor_reference or "")
-                canonical_helper_reference_is_uncertain = (
-                    descriptor_reference in uncertain_canonical_builtin_helper_aliases
-                )
-                if descriptor_reference in shadowed_builtin_helper_names | uncertain_builtin_helper_names or (
-                    descriptor_reference is not None
-                    and "." in descriptor_reference
-                    and f"builtins.{canonical_helper_reference}"
-                    in shadowed_builtin_helper_names | uncertain_builtin_helper_names
-                ):
-                    canonical_helper_reference = None
-                if binding_name in {"getattr", "vars", "setattr", "delattr"} and not scoped_binding:
-                    restored_builtin_helper = (
-                        guard_value is True
-                        and canonical_helper_reference == binding_name
-                        and not canonical_helper_reference_is_uncertain
-                    )
-                    if restored_builtin_helper:
-                        shadowed_builtin_helper_names.discard(binding_name)
-                        uncertain_builtin_helper_names.discard(binding_name)
-                    elif (
-                        guard_value is True
-                        and canonical_helper_reference == binding_name
-                        and canonical_helper_reference_is_uncertain
+                    if bind_helper_alias(
+                        binding_name, descriptor_reference, guard_value, line_start, line, in_context=False
                     ):
-                        shadowed_builtin_helper_names.discard(binding_name)
-                        uncertain_builtin_helper_names.add(binding_name)
-                    elif guard_value is None:
-                        shadowed_builtin_helper_names.discard(binding_name)
-                        uncertain_builtin_helper_names.add(binding_name)
-                        if canonical_helper_reference == binding_name:
-                            canonical_builtin_helper_aliases[binding_name] = binding_name
-                    else:
-                        shadowed_builtin_helper_names.add(binding_name)
-                        uncertain_builtin_helper_names.discard(binding_name)
-                if not scoped_binding and guard_value is True:
-                    if canonical_helper_reference is not None:
-                        canonical_builtin_helper_aliases[binding_name] = canonical_helper_reference
-                        if canonical_helper_reference_is_uncertain:
-                            uncertain_canonical_builtin_helper_aliases.add(binding_name)
-                        else:
-                            uncertain_canonical_builtin_helper_aliases.discard(binding_name)
                         add_late_definition(binding_name, statement, span)
-                    else:
-                        canonical_builtin_helper_aliases.pop(binding_name, None)
-                        uncertain_canonical_builtin_helper_aliases.discard(binding_name)
-                elif (
-                    not scoped_binding
-                    and guard_value is None
-                    and _is_exhaustive_noncanonical_helper_late_binding(candidate, line_start, line, binding_name)
-                ):
-                    canonical_builtin_helper_aliases.pop(binding_name, None)
-                    uncertain_canonical_builtin_helper_aliases.discard(binding_name)
-                elif not scoped_binding and guard_value is None:
-                    if canonical_helper_reference is not None:
-                        canonical_builtin_helper_aliases[binding_name] = canonical_helper_reference
-                        uncertain_canonical_builtin_helper_aliases.add(binding_name)
-                    elif binding_name in canonical_builtin_helper_aliases:
-                        uncertain_canonical_builtin_helper_aliases.add(binding_name)
                 if guard_value is True:
                     if descriptor_reference in builtins_alias_names:
                         register_builtins_alias(binding_name)
@@ -4175,7 +4110,7 @@ def _priority_alias_usage_lines(
                         uncertain_builtin_helper_names.discard(alias_name)
                     if helper_import_bindings:
                         late_builtins_import_spans.append(import_span)
-                for name in _statement_defined_names(canonical_import_statement):
+                for name in _statement_bindings(canonical_import_statement).affected:
                     if name == "dict":
                         shadowed_descriptor_names.add("dict")
                     definite_shadowed_names.discard(name)
@@ -4219,7 +4154,8 @@ def _priority_alias_usage_lines(
                             descriptor_write, None if potentially_conditional_mapping_write else descriptor_guard
                         )
                 helper_write = helper_attribute_write(
-                    descriptor_statement, shadowed_descriptor_names | uncertain_descriptor_names
+                    _parse_replay_statement(descriptor_statement),
+                    shadowed_descriptor_names | uncertain_descriptor_names,
                 )
                 if helper_write is not None and not _is_nested_late_state_statement(
                     candidate, line_start, line, enclosing_headers
@@ -4669,6 +4605,17 @@ def _simple_late_binding_name(code_line: bytes) -> str | None:
     return match.group(1).decode("utf-8") if match is not None else None
 
 
+def _parse_dedented_statement(statement: bytes) -> ast.Module | None:
+    try:
+        return ast.parse(textwrap.dedent(statement.decode("utf-8", errors="ignore")))
+    except (RecursionError, SyntaxError, ValueError):
+        return None
+
+
+def _parse_replay_statement(statement: bytes) -> ast.Module | None:
+    return _parse_late_replay_tree(statement.lstrip(b"\x00\xff").decode("utf-8", errors="ignore"))
+
+
 def _parse_late_replay_tree(source: str) -> ast.Module | None:
     normalized_source = textwrap.dedent(source)
     if re.match(r"\s*match\b", normalized_source) and normalized_source.rstrip().endswith(":"):
@@ -4697,6 +4644,7 @@ def _source_defers_annotations(candidate: bytes) -> bool:
     )
 
 
+_BUILTIN_HELPER_NAMES = frozenset({"getattr", "vars", "setattr", "delattr"})
 _EAGER_LATE_GENERATOR_CONSUMERS = frozenset({"all", "any", "list", "max", "min", "set", "sorted", "sum", "tuple"})
 _BUILTIN_EXCEPTION_TYPE_NAMES = frozenset(
     name
@@ -4717,9 +4665,7 @@ def _eager_generator_consumer_name(node: ast.AST, aliases: dict[str, str] | None
     return (aliases or _canonical_eager_generator_consumer_aliases()).get(reference or "")
 
 
-def _eager_generator_consumer_alias_bindings(statement: bytes, aliases: dict[str, str]) -> dict[str, str]:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement.lstrip(b"\x00\xff"))
-    tree = _parse_late_replay_tree(source)
+def _eager_generator_consumer_alias_bindings(tree: ast.Module | None, aliases: dict[str, str]) -> dict[str, str]:
     if tree is None:
         return {}
     bindings: dict[str, str] = {}
@@ -4748,8 +4694,115 @@ def _eager_generator_consumer_alias_bindings(statement: bytes, aliases: dict[str
     return bindings
 
 
+def _builtin_helper_aliases(*names: str) -> dict[str, str]:
+    return {reference: name for name in names for reference in (name, f"builtins.{name}")}
+
+
+def _canonical_builtin_helper(reference: str | None, canonical: dict[str, str], shadowed: set[str]) -> str | None:
+    helper = canonical.get(reference or "")
+    if reference in shadowed or ("." in (reference or "") and f"builtins.{helper}" in shadowed):
+        return None
+    return helper
+
+
+def _late_builtins_mapping_predicate(
+    builtins_aliases: set[str],
+    mapping_aliases: set[str],
+    canonical_helpers: dict[str, str],
+    shadowed_helpers: set[str],
+) -> Callable[[ast.AST], bool]:
+    def is_builtins_mapping(node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in mapping_aliases
+        if isinstance(node, ast.Attribute):
+            return node.attr == "__dict__" and isinstance(node.value, ast.Name) and node.value.id in builtins_aliases
+        return (
+            isinstance(node, ast.Call)
+            and _canonical_builtin_helper(_simple_reference_name(node.func), canonical_helpers, shadowed_helpers)
+            == "vars"
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id in builtins_aliases
+        )
+
+    return is_builtins_mapping
+
+
+def _literal_mapping_items(node: ast.AST) -> Iterator[tuple[str, ast.expr]]:
+    if isinstance(node, ast.Dict):
+        for key, value in zip(node.keys, node.values, strict=True):
+            if key is not None and (name := _static_getattr_member_name(key)) is not None:
+                yield name, value
+
+
+def _late_builtin_update_items(
+    keywords: Iterable[ast.keyword], arguments: list[ast.expr]
+) -> Iterator[tuple[str, ast.expr]]:
+    """Replay shallow builtin writes in priority order, including repeated keys."""
+    for keyword in keywords:
+        if keyword.arg is not None:
+            yield keyword.arg, keyword.value
+        else:
+            yield from _literal_mapping_items(keyword.value)
+    for argument in arguments:
+        yield from _literal_mapping_items(argument)
+
+
+def _late_mapping_mutation_names(
+    call: ast.Call,
+    is_builtins_mapping: Callable[[ast.AST], bool],
+    descriptor_aliases: set[str] | None,
+    shadowed_descriptors: set[str] | None,
+    update_aliases: set[str] | None,
+    setitem_aliases: set[str] | None,
+) -> Iterator[str]:
+    arguments = call.args
+    if isinstance(call.func, ast.Attribute):
+        method = call.func.attr
+        if not is_builtins_mapping(call.func.value):
+            descriptor = _simple_reference_name(call.func.value)
+            if (
+                descriptor not in (descriptor_aliases or {"dict"})
+                or descriptor in (shadowed_descriptors or set())
+                or not arguments
+                or not is_builtins_mapping(arguments[0])
+            ):
+                return
+            arguments = arguments[1:]
+    elif isinstance(call.func, ast.Name) and call.func.id in (update_aliases or set()):
+        method = "update"
+    elif isinstance(call.func, ast.Name) and call.func.id in (setitem_aliases or set()):
+        method = "__setitem__"
+    else:
+        return
+
+    if method == "__setitem__" and arguments:
+        name = _static_getattr_member_name(arguments[0])
+        if name is not None:
+            yield name
+    elif method == "update":
+        yield from (keyword.arg for keyword in call.keywords if keyword.arg is not None)
+        unpacked = (keyword for keyword in call.keywords if keyword.arg is None)
+        for name, _value in _late_builtin_update_items(unpacked, arguments):
+            yield name
+
+
+def _late_mutation_targets(statement: ast.stmt) -> Iterator[ast.expr]:
+    if isinstance(statement, (ast.Assign, ast.Delete)):
+        yield from statement.targets
+    elif isinstance(statement, (ast.AnnAssign, ast.AugAssign)):
+        yield statement.target
+    elif isinstance(statement, (ast.For, ast.AsyncFor)):
+        if _static_late_iter_truth(statement.iter) is not False:
+            yield statement.target
+    elif isinstance(statement, (ast.With, ast.AsyncWith)):
+        for item in statement.items:
+            if item.optional_vars is not None:
+                yield item.optional_vars
+
+
 def _exception_type_alias_bindings(
-    statement: bytes,
+    tree: ast.Module | None,
     aliases: dict[str, str],
     *,
     builtins_alias_names: set[str] | None = None,
@@ -4760,8 +4813,6 @@ def _exception_type_alias_bindings(
     canonical_builtin_helper_aliases: dict[str, str] | None = None,
     evaluate_annotations: bool = True,
 ) -> dict[str, str | None]:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement.lstrip(b"\x00\xff"))
-    tree = _parse_late_replay_tree(source)
     if tree is None:
         return {}
     bindings: dict[str, str | None] = {}
@@ -4770,10 +4821,7 @@ def _exception_type_alias_bindings(
     mapping_update_aliases = builtin_dict_mapping_update_aliases or set()
     mapping_setitem_aliases = builtin_dict_mapping_setitem_aliases or set()
     blocked_helpers = shadowed_builtin_helper_names or set()
-    canonical_helpers = canonical_builtin_helper_aliases or {
-        "setattr": "setattr",
-        "builtins.setattr": "setattr",
-    }
+    canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("setattr")
 
     def exception_name(node: ast.AST | None) -> str | None:
         name = _static_getattr_member_name(node) if node is not None else None
@@ -4795,26 +4843,9 @@ def _exception_type_alias_bindings(
         for alias_name in builtin_aliases:
             bindings[f"{alias_name}.{name}"] = canonical_name
 
-    def is_builtins_mapping(node: ast.AST) -> bool:
-        helper_reference = _simple_reference_name(node.func) if isinstance(node, ast.Call) else None
-        return (
-            (isinstance(node, ast.Name) and node.id in mapping_aliases)
-            or (
-                isinstance(node, ast.Attribute)
-                and node.attr == "__dict__"
-                and isinstance(node.value, ast.Name)
-                and node.value.id in builtin_aliases
-            )
-            or (
-                isinstance(node, ast.Call)
-                and canonical_helpers.get(helper_reference or "") == "vars"
-                and helper_reference not in blocked_helpers
-                and ("." not in (helper_reference or "") or "builtins.vars" not in blocked_helpers)
-                and len(node.args) == 1
-                and isinstance(node.args[0], ast.Name)
-                and node.args[0].id in builtin_aliases
-            )
-        )
+    is_builtins_mapping = _late_builtins_mapping_predicate(
+        builtin_aliases, mapping_aliases, canonical_helpers, blocked_helpers
+    )
 
     def record_target(target: ast.AST, value: ast.AST | None) -> None:
         if isinstance(target, (ast.Tuple, ast.List)):
@@ -4842,9 +4873,7 @@ def _exception_type_alias_bindings(
     def record_call(call: ast.Call) -> None:
         helper_reference = _simple_reference_name(call.func)
         if (
-            canonical_helpers.get(helper_reference or "") == "setattr"
-            and helper_reference not in blocked_helpers
-            and ("." not in (helper_reference or "") or "builtins.setattr" not in blocked_helpers)
+            _canonical_builtin_helper(helper_reference, canonical_helpers, blocked_helpers) == "setattr"
             and len(call.args) >= 3
             and isinstance(call.args[0], ast.Name)
             and call.args[0].id in builtin_aliases
@@ -4871,18 +4900,9 @@ def _exception_type_alias_bindings(
             update_arguments = call.args
         else:
             return
-        for keyword in call.keywords:
-            if keyword.arg in _BUILTIN_EXCEPTION_TYPE_NAMES:
-                bind_builtin_member(keyword.arg, keyword.value)
-            elif keyword.arg is None and isinstance(keyword.value, ast.Dict):
-                for key, value in zip(keyword.value.keys, keyword.value.values, strict=True):
-                    if key is not None and (name := exception_name(key)) is not None:
-                        bind_builtin_member(name, value)
-        for argument in update_arguments:
-            if isinstance(argument, ast.Dict):
-                for key, value in zip(argument.keys, argument.values, strict=True):
-                    if key is not None and (name := exception_name(key)) is not None:
-                        bind_builtin_member(name, value)
+        for name, value in _late_builtin_update_items(call.keywords, update_arguments):
+            if name in _BUILTIN_EXCEPTION_TYPE_NAMES:
+                bind_builtin_member(name, value)
 
     for ast_statement in _deterministically_executed_statements(tree.body):
         if isinstance(ast_statement, ast.Assign) and len(ast_statement.targets) == 1:
@@ -4934,7 +4954,7 @@ def _exception_type_alias_bindings(
 
 
 def _mutated_builtin_eager_generator_consumers(
-    statement: bytes,
+    tree: ast.Module | None,
     builtins_alias_names: set[str],
     *,
     builtin_dict_mapping_aliases: set[str] | None = None,
@@ -4946,16 +4966,11 @@ def _mutated_builtin_eager_generator_consumers(
     canonical_builtin_helper_aliases: dict[str, str] | None = None,
     evaluate_annotations: bool = True,
 ) -> set[str]:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement.lstrip(b"\x00\xff"))
-    tree = _parse_late_replay_tree(source)
     if tree is None:
         return set()
     mutated: set[str] = set()
     blocked_helpers = shadowed_builtin_helper_names or set()
-    canonical_helpers = canonical_builtin_helper_aliases or {
-        "setattr": "setattr",
-        "builtins.setattr": "setattr",
-    }
+    canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("setattr")
 
     def consumer_name(node: ast.AST | None) -> str | None:
         if node is None:
@@ -4963,26 +4978,9 @@ def _mutated_builtin_eager_generator_consumers(
         name = _static_getattr_member_name(node)
         return name if name in _EAGER_LATE_GENERATOR_CONSUMERS else None
 
-    def is_builtins_mapping(node: ast.AST) -> bool:
-        helper_reference = _simple_reference_name(node.func) if isinstance(node, ast.Call) else None
-        return (
-            (isinstance(node, ast.Name) and node.id in (builtin_dict_mapping_aliases or set()))
-            or (
-                isinstance(node, ast.Attribute)
-                and node.attr == "__dict__"
-                and isinstance(node.value, ast.Name)
-                and node.value.id in builtins_alias_names
-            )
-            or (
-                isinstance(node, ast.Call)
-                and canonical_helpers.get(helper_reference or "") == "vars"
-                and helper_reference not in blocked_helpers
-                and ("." not in (helper_reference or "") or "builtins.vars" not in blocked_helpers)
-                and len(node.args) == 1
-                and isinstance(node.args[0], ast.Name)
-                and node.args[0].id in builtins_alias_names
-            )
-        )
+    is_builtins_mapping = _late_builtins_mapping_predicate(
+        builtins_alias_names, builtin_dict_mapping_aliases or set(), canonical_helpers, blocked_helpers
+    )
 
     def record_target(target: ast.AST) -> None:
         if isinstance(target, (ast.Tuple, ast.List)):
@@ -5007,9 +5005,7 @@ def _mutated_builtin_eager_generator_consumers(
     def record_call(call: ast.Call) -> None:
         helper_reference = _simple_reference_name(call.func)
         if (
-            canonical_helpers.get(helper_reference or "") == "setattr"
-            and helper_reference not in blocked_helpers
-            and ("." not in (helper_reference or "") or "builtins.setattr" not in blocked_helpers)
+            _canonical_builtin_helper(helper_reference, canonical_helpers, blocked_helpers) == "setattr"
             and len(call.args) >= 2
             and isinstance(call.args[0], ast.Name)
             and call.args[0].id in builtins_alias_names
@@ -5017,79 +5013,31 @@ def _mutated_builtin_eager_generator_consumers(
         ):
             mutated.add(name)
             return
-        call_arguments = call.args
-        if isinstance(call.func, ast.Attribute):
-            mapping_method = call.func.attr
-            targets_mapping = is_builtins_mapping(call.func.value)
-            descriptor_reference = _simple_reference_name(call.func.value)
-            if (
-                not targets_mapping
-                and descriptor_reference in (builtin_dict_descriptor_aliases or {"dict"})
-                and descriptor_reference not in (shadowed_descriptor_names or set())
-                and call.args
-                and is_builtins_mapping(call.args[0])
-            ):
-                targets_mapping = True
-                call_arguments = call.args[1:]
-        elif isinstance(call.func, ast.Name) and call.func.id in (builtin_dict_mapping_update_aliases or set()):
-            mapping_method = "update"
-            targets_mapping = True
-        elif isinstance(call.func, ast.Name) and call.func.id in (builtin_dict_mapping_setitem_aliases or set()):
-            mapping_method = "__setitem__"
-            targets_mapping = True
-        else:
-            return
-        if not targets_mapping:
-            return
-        if (
-            mapping_method == "__setitem__"
-            and call_arguments
-            and (name := consumer_name(call_arguments[0])) is not None
+        for member_name in _late_mapping_mutation_names(
+            call,
+            is_builtins_mapping,
+            builtin_dict_descriptor_aliases,
+            shadowed_descriptor_names,
+            builtin_dict_mapping_update_aliases,
+            builtin_dict_mapping_setitem_aliases,
         ):
-            mutated.add(name)
-        elif mapping_method == "update":
-            mutated.update(keyword.arg for keyword in call.keywords if keyword.arg in _EAGER_LATE_GENERATOR_CONSUMERS)
-            for keyword in call.keywords:
-                if keyword.arg is None and isinstance(keyword.value, ast.Dict):
-                    mutated.update(
-                        name
-                        for key in keyword.value.keys
-                        if key is not None and (name := consumer_name(key)) is not None
-                    )
-            for argument in call_arguments:
-                if isinstance(argument, ast.Dict):
-                    mutated.update(
-                        name for key in argument.keys if key is not None and (name := consumer_name(key)) is not None
-                    )
+            if member_name in _EAGER_LATE_GENERATOR_CONSUMERS:
+                mutated.add(member_name)
 
     for ast_statement in _deterministically_executed_statements(tree.body):
-        if isinstance(ast_statement, ast.Assign):
-            for target in ast_statement.targets:
-                record_target(target)
-        elif isinstance(ast_statement, ast.AnnAssign):
-            record_target(ast_statement.target)
-        elif isinstance(ast_statement, (ast.For, ast.AsyncFor)):
-            if _static_late_iter_truth(ast_statement.iter) is not False:
-                record_target(ast_statement.target)
-        elif isinstance(ast_statement, (ast.With, ast.AsyncWith)):
-            for item in ast_statement.items:
-                if item.optional_vars is not None:
-                    record_target(item.optional_vars)
-        elif isinstance(ast_statement, ast.AugAssign):
-            record_target(ast_statement.target)
-            if (
-                isinstance(ast_statement.op, ast.BitOr)
-                and is_builtins_mapping(ast_statement.target)
-                and isinstance(ast_statement.value, ast.Dict)
-            ):
-                mutated.update(
-                    name
-                    for key in ast_statement.value.keys
-                    if key is not None and (name := consumer_name(key)) is not None
-                )
-        elif isinstance(ast_statement, ast.Delete):
-            for target in ast_statement.targets:
-                record_target(target)
+        for target in _late_mutation_targets(ast_statement):
+            record_target(target)
+        if (
+            isinstance(ast_statement, ast.AugAssign)
+            and isinstance(ast_statement.op, ast.BitOr)
+            and is_builtins_mapping(ast_statement.target)
+            and isinstance(ast_statement.value, ast.Dict)
+        ):
+            mutated.update(
+                name
+                for name, _value in _literal_mapping_items(ast_statement.value)
+                if name in _EAGER_LATE_GENERATOR_CONSUMERS
+            )
         for value in _deterministically_evaluated_statement_expressions(
             ast_statement, evaluate_annotations=evaluate_annotations
         ):
@@ -5181,6 +5129,21 @@ def _static_late_truth_value(node: ast.AST, *, _remaining: int = 128) -> bool | 
     return not result if negated else result
 
 
+def _preceding_structural_lines(
+    candidate: bytes, offset: int, *, cursor: int | None = None
+) -> Iterator[tuple[int, bytes, bytes]]:
+    """Yield preceding code lines, including the line that crosses the lookback limit."""
+    if cursor is None:
+        cursor = offset
+    while cursor > 0 and offset - cursor < _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES:
+        start = candidate.rfind(b"\n", 0, cursor - 1) + 1
+        raw = candidate[start:cursor]
+        cursor = start
+        structural = _python_structural_line_bytes(raw).strip()
+        if structural:
+            yield start, raw, structural
+
+
 def _preceding_static_scalar_guard_value(candidate: bytes, header_start: int, name: str) -> bool | None:
     def namespace_helper_state(helper_name: str, statement_start: int) -> str:
         def is_empty_lambda(node: ast.AST) -> bool:
@@ -5196,7 +5159,7 @@ def _preceding_static_scalar_guard_value(candidate: bytes, header_start: int, na
             structural_line = _python_structural_line_bytes(previous_line).strip()
             if not structural_line or encoded_helper_name not in previous_line:
                 continue
-            source, _byte_offsets = _decode_utf8_with_byte_offsets(previous_line.strip())
+            source = previous_line.strip().decode("utf-8", errors="ignore")
             try:
                 statement = ast.parse(source).body[0]
             except (IndexError, SyntaxError, ValueError):
@@ -5348,21 +5311,17 @@ def _preceding_static_scalar_guard_value(candidate: bytes, header_start: int, na
         )
 
     header_line_start = candidate.rfind(b"\n", 0, header_start) + 1
-    header_line_end = candidate.find(b"\n", header_start)
-    header_line_end = len(candidate) if header_line_end < 0 else header_line_end + 1
+    header_line_end = _line_end_offset(candidate, header_start)
     header_indent = _line_indent_width(candidate[header_line_start:header_line_end])
-    cursor = header_line_start
     encoded_name = name.encode("utf-8")
-    while cursor > 0 and header_start - cursor < _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES:
-        previous_start = candidate.rfind(b"\n", 0, max(0, cursor - 1)) + 1
-        previous_line = candidate[previous_start:cursor]
-        cursor = previous_start
-        structural_line = _python_structural_line_bytes(previous_line).strip()
-        if not structural_line or encoded_name not in previous_line:
+    for previous_start, previous_line, _ in _preceding_structural_lines(
+        candidate, header_start, cursor=header_line_start
+    ):
+        if encoded_name not in previous_line:
             continue
         if _line_indent_width(previous_line) != header_indent:
             return None
-        source, _byte_offsets = _decode_utf8_with_byte_offsets(previous_line.strip())
+        source = previous_line.strip().decode("utf-8", errors="ignore")
         try:
             statement = ast.parse(source).body[0]
         except (IndexError, SyntaxError, ValueError):
@@ -5599,13 +5558,11 @@ def _deterministically_executed_statements(statements: list[ast.stmt]) -> list[a
 
 
 def _statement_has_uncertain_expression_execution(
-    statement: bytes,
+    tree: ast.Module | None,
     *,
     evaluate_annotations: bool = True,
     eager_generator_consumers: dict[str, str] | None = None,
 ) -> bool:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement.lstrip(b"\x00\xff"))
-    tree = _parse_late_replay_tree(source)
     if tree is None:
         return True
 
@@ -5686,10 +5643,8 @@ def _statement_has_uncertain_expression_execution(
 
 
 def _statement_eager_generator_consumers(
-    statement: bytes, *, eager_generator_consumers: dict[str, str] | None = None
+    tree: ast.Module | None, *, eager_generator_consumers: dict[str, str] | None = None
 ) -> set[str]:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement.lstrip(b"\x00\xff"))
-    tree = _parse_late_replay_tree(source)
     if tree is None:
         return set()
     return {
@@ -5712,9 +5667,9 @@ def _is_contextlib_nullcontext_call(node: ast.AST) -> bool:
     }
 
 
-def _deterministically_executed_defined_names(statement: bytes, *, evaluate_annotations: bool = True) -> set[str]:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement.lstrip(b"\x00\xff"))
-    tree = _parse_late_replay_tree(source)
+def _deterministically_executed_defined_names(
+    tree: ast.Module | None, *, evaluate_annotations: bool = True
+) -> set[str]:
     if tree is None:
         return set()
     names: set[str] = set()
@@ -5881,13 +5836,12 @@ def _is_nested_late_state_statement(
 def _constant_late_header_value(
     candidate: bytes, header: bytes, header_start: int, exception_type_aliases: dict[str, str] | None = None
 ) -> bool | None:
-    header_line_end = candidate.find(b"\n", header_start)
-    header_line_end = len(candidate) if header_line_end < 0 else header_line_end + 1
+    header_line_end = _line_end_offset(candidate, header_start)
     raw_header = candidate[header_start:header_line_end].strip()
     guard_match = re.fullmatch(rb"(?:if|elif|while)\s+(.+?)\s*:\s*(?:#.*)?", raw_header)
     guard_value: bool | None = None
     if guard_match is not None:
-        guard_source, _byte_offsets = _decode_utf8_with_byte_offsets(guard_match.group(1))
+        guard_source = guard_match.group(1).decode("utf-8", errors="ignore")
         try:
             guard_expression = ast.parse(guard_source, mode="eval").body
         except (SyntaxError, ValueError):
@@ -5905,7 +5859,7 @@ def _constant_late_header_value(
     if raw_header.startswith(b"match "):
         return True
     if raw_header.startswith(b"for "):
-        loop_source, _byte_offsets = _decode_utf8_with_byte_offsets(raw_header + b"\n    pass\n")
+        loop_source = (raw_header + b"\n    pass\n").decode("utf-8", errors="ignore")
         try:
             loop_statement = ast.parse(loop_source).body[0]
         except (SyntaxError, ValueError):
@@ -5945,7 +5899,7 @@ def _constant_late_header_value(
 
 
 def _deterministic_abrupt_exception_name(code_line: bytes) -> str | None:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(code_line)
+    source = code_line.decode("utf-8", errors="ignore")
     try:
         statement = ast.parse(textwrap.dedent(source)).body[0]
     except (IndexError, RecursionError, SyntaxError, ValueError):
@@ -5974,10 +5928,8 @@ def _resolved_exception_name_before(candidate: bytes, offset: int, exception_nam
         for name in dir(builtins)
         if isinstance((value := getattr(builtins, name)), type) and issubclass(value, BaseException)
     }
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(candidate[:offset].lstrip(b"\x00\xff"))
-    try:
-        tree = ast.parse(textwrap.dedent(source))
-    except (RecursionError, SyntaxError, ValueError):
+    tree = _parse_dedented_statement(candidate[:offset].lstrip(b"\x00\xff"))
+    if tree is None:
         return exception_name
     for statement in _deterministically_executed_statements(tree.body):
         if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
@@ -5997,7 +5949,7 @@ def _deterministic_handler_catches_exception(
 ) -> bool | None:
     if exception_name is None:
         return None
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(b"try:\n    pass\n" + raw_header + b"\n    pass\n")
+    source = (b"try:\n    pass\n" + raw_header + b"\n    pass\n").decode("utf-8", errors="ignore")
     try:
         statement = ast.parse(source).body[0]
     except (RecursionError, SyntaxError, ValueError):
@@ -6043,15 +5995,8 @@ def _preceding_handler_consumes_exception(
 ) -> bool | None:
     header_line = candidate[header_start : _line_end_offset(candidate, header_start)]
     header_indent = _line_indent_width(header_line)
-    cursor = header_start
     preceding_handlers: list[bytes] = []
-    while cursor > 0 and header_start - cursor < _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES:
-        previous_start = candidate.rfind(b"\n", 0, max(0, cursor - 1)) + 1
-        previous_line = candidate[previous_start:cursor]
-        cursor = previous_start
-        structural_line = _python_structural_line_bytes(previous_line).strip()
-        if not structural_line:
-            continue
+    for _, previous_line, structural_line in _preceding_structural_lines(candidate, header_start):
         indent = _line_indent_width(previous_line)
         if indent < header_indent:
             return None
@@ -6076,15 +6021,8 @@ def _preceding_deterministic_try_outcome(
 ) -> tuple[str, str | None] | None:
     header_line = candidate[header_start : _line_end_offset(candidate, header_start)]
     header_indent = _line_indent_width(header_line)
-    cursor = header_start
     try_start: int | None = None
-    while cursor > 0 and header_start - cursor < _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES:
-        previous_start = candidate.rfind(b"\n", 0, max(0, cursor - 1)) + 1
-        previous_line = candidate[previous_start:cursor]
-        cursor = previous_start
-        structural_line = _python_structural_line_bytes(previous_line).strip()
-        if not structural_line:
-            continue
+    for previous_start, previous_line, structural_line in _preceding_structural_lines(candidate, header_start):
         indent = _line_indent_width(previous_line)
         if indent < header_indent:
             return None
@@ -6128,19 +6066,12 @@ def _preceding_deterministic_try_outcome(
 def _preceding_literal_loop_else_value(candidate: bytes, header_start: int) -> bool | None:
     header_line = candidate[header_start : _line_end_offset(candidate, header_start)]
     header_indent = _line_indent_width(header_line)
-    cursor = header_start
-    while cursor > 0 and header_start - cursor < _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES:
-        previous_start = candidate.rfind(b"\n", 0, max(0, cursor - 1)) + 1
-        previous_line = candidate[previous_start:cursor]
-        cursor = previous_start
-        structural_line = _python_structural_line_bytes(previous_line).strip()
+    for previous_start, previous_line, structural_line in _preceding_structural_lines(candidate, header_start):
         indent = _line_indent_width(previous_line)
-        if not structural_line:
-            continue
         if indent < header_indent:
             return None
         if indent == header_indent and structural_line.startswith(b"for "):
-            loop_source, _byte_offsets = _decode_utf8_with_byte_offsets(structural_line + b"\n    pass\n")
+            loop_source = (structural_line + b"\n    pass\n").decode("utf-8", errors="ignore")
             try:
                 loop_statement = ast.parse(loop_source).body[0]
             except (SyntaxError, ValueError):
@@ -6234,31 +6165,22 @@ def _suite_prefix_has_abrupt_exit(
 
 
 def _preceding_late_branch_guards_are_false(candidate: bytes, header_start: int) -> bool | None:
-    header_line_end = candidate.find(b"\n", header_start)
-    header_line_end = len(candidate) if header_line_end < 0 else header_line_end + 1
+    header_line_end = _line_end_offset(candidate, header_start)
     header_line = candidate[header_start:header_line_end]
     header_indent = len(header_line) - len(header_line.lstrip())
-    cursor = header_start
     unknown_guard = False
-    while cursor > 0 and header_start - cursor < _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES:
-        previous_start = candidate.rfind(b"\n", 0, max(0, cursor - 1)) + 1
-        previous_line = candidate[previous_start:cursor]
-        cursor = previous_start
-        structural_line = _python_structural_line_bytes(previous_line).strip()
-        if not structural_line:
-            continue
+    for previous_start, previous_line, structural_line in _preceding_structural_lines(candidate, header_start):
         previous_indent = len(previous_line) - len(previous_line.lstrip())
         if previous_indent != header_indent:
             continue
         if not structural_line.startswith((b"if ", b"elif ")):
             return None
-        guard_line_end = candidate.find(b"\n", previous_start)
-        guard_line_end = len(candidate) if guard_line_end < 0 else guard_line_end + 1
+        guard_line_end = _line_end_offset(candidate, previous_start)
         raw_guard = candidate[previous_start:guard_line_end].strip()
         guard_match = re.fullmatch(rb"(?:if|elif)\s+(.+?)\s*:\s*(?:#.*)?", raw_guard)
         if guard_match is None:
             return None
-        guard_source, _byte_offsets = _decode_utf8_with_byte_offsets(guard_match.group(1))
+        guard_source = guard_match.group(1).decode("utf-8", errors="ignore")
         try:
             expression = ast.parse(guard_source, mode="eval").body
         except (SyntaxError, ValueError):
@@ -6292,26 +6214,17 @@ def _late_binding_statement_start(
     return line_start
 
 
-def _is_exhaustive_safe_late_binding(candidate: bytes, line_start: int, line: bytes, binding_name: str) -> bool:
+def _late_branch_chain_start(candidate: bytes, line_start: int, line: bytes) -> int | None:
     headers = _late_binding_enclosing_headers(candidate, line_start, line)
     if not headers:
-        return False
+        return None
     current_header, current_header_start = headers[0]
     if not current_header.startswith((b"elif ", b"else:")):
-        return False
-    header_line_end = candidate.find(b"\n", current_header_start)
-    header_line_end = len(candidate) if header_line_end < 0 else header_line_end + 1
-    header_line = candidate[current_header_start:header_line_end]
+        return None
+    header_line = candidate[current_header_start : _line_end_offset(candidate, current_header_start)]
     header_indent = len(header_line) - len(header_line.lstrip())
-    chain_start = current_header_start
-    cursor = current_header_start
-    while cursor > 0 and current_header_start - cursor < _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES:
-        previous_start = candidate.rfind(b"\n", 0, max(0, cursor - 1)) + 1
-        previous_line = candidate[previous_start:cursor]
-        cursor = previous_start
-        structural_line = _python_structural_line_bytes(previous_line).strip()
-        if not structural_line:
-            continue
+    chain_start = None
+    for previous_start, previous_line, structural_line in _preceding_structural_lines(candidate, current_header_start):
         previous_indent = len(previous_line) - len(previous_line.lstrip())
         if previous_indent != header_indent:
             continue
@@ -6319,10 +6232,45 @@ def _is_exhaustive_safe_late_binding(candidate: bytes, line_start: int, line: by
             chain_start = previous_start
             continue
         if structural_line.startswith(b"if "):
-            chain_start = previous_start
-            break
+            return previous_start
+        return None
+    return chain_start
+
+
+def _all_late_branches_assign(chain: bytes, binding_name: str, matches: Callable[[ast.expr | None], bool]) -> bool:
+    tree = _parse_dedented_statement(chain)
+    if tree is None:
         return False
-    if chain_start == current_header_start:
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.If):
+        return False
+
+    def branch_assigns(body: list[ast.stmt]) -> bool:
+        for statement in reversed(body):
+            if isinstance(statement, ast.Pass):
+                continue
+            if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                return False
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            return any(binding_name in _assignment_target_names(target) for target in targets) and matches(
+                statement.value
+            )
+        return False
+
+    def exhaustive(statement: ast.If) -> bool:
+        if not branch_assigns(statement.body):
+            return False
+        if isinstance(statement.test, ast.Constant) and bool(statement.test.value):
+            return True
+        if len(statement.orelse) == 1 and isinstance(statement.orelse[0], ast.If):
+            return exhaustive(statement.orelse[0])
+        return branch_assigns(statement.orelse)
+
+    return exhaustive(tree.body[0])
+
+
+def _is_exhaustive_safe_late_binding(candidate: bytes, line_start: int, line: bytes, binding_name: str) -> bool:
+    chain_start = _late_branch_chain_start(candidate, line_start, line)
+    if chain_start is None:
         return False
     preceding_context = candidate[max(0, chain_start - _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES) : chain_start]
     if any(
@@ -6330,106 +6278,20 @@ def _is_exhaustive_safe_late_binding(candidate: bytes, line_start: int, line: by
         for previous_line in preceding_context.splitlines(keepends=True)
     ):
         return False
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(candidate[chain_start : line_start + len(line)])
-    try:
-        tree = ast.parse(textwrap.dedent(source))
-    except (RecursionError, SyntaxError, ValueError):
-        return False
-    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.If):
-        return False
-
-    def body_assigns_print(body: list[ast.stmt]) -> bool:
-        for index in range(len(body) - 1, -1, -1):
-            statement = body[index]
-            if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
-                continue
-            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-            if binding_name not in {name for target in targets for name in _assignment_target_names(target)}:
-                continue
-            return (
-                isinstance(statement.value, ast.Name)
-                and statement.value.id == "print"
-                and all(isinstance(trailing, ast.Pass) for trailing in body[index + 1 :])
-            )
-        return False
-
-    def exhaustive_safe_if(statement: ast.If) -> bool:
-        if not body_assigns_print(statement.body):
-            return False
-        if isinstance(statement.test, ast.Constant) and bool(statement.test.value):
-            return True
-        if len(statement.orelse) == 1 and isinstance(statement.orelse[0], ast.If):
-            return exhaustive_safe_if(statement.orelse[0])
-        return bool(statement.orelse) and body_assigns_print(statement.orelse)
-
-    return exhaustive_safe_if(tree.body[0])
+    return _all_late_branches_assign(
+        candidate[chain_start : line_start + len(line)],
+        binding_name,
+        lambda value: isinstance(value, ast.Name) and value.id == "print",
+    )
 
 
 def _is_exhaustive_noncanonical_helper_late_binding(
     candidate: bytes, line_start: int, line: bytes, binding_name: str
 ) -> bool:
-    headers = _late_binding_enclosing_headers(candidate, line_start, line)
-    if not headers:
-        return False
-    current_header, current_header_start = headers[0]
-    if not current_header.startswith((b"elif ", b"else:")):
-        return False
-    header_line_end = candidate.find(b"\n", current_header_start)
-    header_line_end = len(candidate) if header_line_end < 0 else header_line_end + 1
-    header_line = candidate[current_header_start:header_line_end]
-    header_indent = len(header_line) - len(header_line.lstrip())
-    chain_start = current_header_start
-    cursor = current_header_start
-    while cursor > 0 and current_header_start - cursor < _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES:
-        previous_start = candidate.rfind(b"\n", 0, max(0, cursor - 1)) + 1
-        previous_line = candidate[previous_start:cursor]
-        cursor = previous_start
-        structural_line = _python_structural_line_bytes(previous_line).strip()
-        if not structural_line:
-            continue
-        previous_indent = len(previous_line) - len(previous_line.lstrip())
-        if previous_indent != header_indent:
-            continue
-        if structural_line.startswith(b"elif "):
-            chain_start = previous_start
-            continue
-        if structural_line.startswith(b"if "):
-            chain_start = previous_start
-            break
-        return False
-    if chain_start == current_header_start:
-        return False
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(candidate[chain_start : line_start + len(line)])
-    try:
-        tree = ast.parse(textwrap.dedent(source))
-    except (RecursionError, SyntaxError, ValueError):
-        return False
-    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.If):
-        return False
-
-    def body_assigns_noncanonical_helper(body: list[ast.stmt]) -> bool:
-        for index in range(len(body) - 1, -1, -1):
-            statement = body[index]
-            if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
-                continue
-            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-            if binding_name not in {name for target in targets for name in _assignment_target_names(target)}:
-                continue
-            return isinstance(statement.value, ast.Lambda) and all(
-                isinstance(trailing, ast.Pass) for trailing in body[index + 1 :]
-            )
-        return False
-
-    def exhaustive_noncanonical_if(statement: ast.If) -> bool:
-        if not body_assigns_noncanonical_helper(statement.body):
-            return False
-        if isinstance(statement.test, ast.Constant) and bool(statement.test.value):
-            return True
-        if len(statement.orelse) == 1 and isinstance(statement.orelse[0], ast.If):
-            return exhaustive_noncanonical_if(statement.orelse[0])
-        return bool(statement.orelse) and body_assigns_noncanonical_helper(statement.orelse)
-
-    return exhaustive_noncanonical_if(tree.body[0])
+    chain_start = _late_branch_chain_start(candidate, line_start, line)
+    return chain_start is not None and _all_late_branches_assign(
+        candidate[chain_start : line_start + len(line)], binding_name, lambda value: isinstance(value, ast.Lambda)
+    )
 
 
 def _late_binding_enclosing_headers(candidate: bytes, line_start: int, line: bytes) -> list[tuple[bytes, int]]:
@@ -6437,14 +6299,7 @@ def _late_binding_enclosing_headers(candidate: bytes, line_start: int, line: byt
         return []
     headers: list[tuple[bytes, int]] = []
     line_indent = len(line) - len(line.lstrip())
-    cursor = line_start
-    while cursor > 0 and line_start - cursor < _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES:
-        previous_start = candidate.rfind(b"\n", 0, max(0, cursor - 1)) + 1
-        previous_line = candidate[previous_start:cursor]
-        cursor = previous_start
-        structural_line = _python_structural_line_bytes(previous_line).strip()
-        if not structural_line:
-            continue
+    for previous_start, previous_line, structural_line in _preceding_structural_lines(candidate, line_start):
         previous_indent = len(previous_line) - len(previous_line.lstrip())
         if previous_indent >= line_indent:
             continue
@@ -6515,10 +6370,8 @@ def _simple_late_assignment_value_reference(statement: bytes) -> str | None:
     if simple_assignment is not None:
         return re.sub(rb"\s+", b"", simple_assignment.group("reference")).decode("utf-8")
 
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement.lstrip(b"\x00\xff"))
-    try:
-        tree = ast.parse(textwrap.dedent(source))
-    except (RecursionError, SyntaxError, ValueError):
+    tree = _parse_dedented_statement(statement.lstrip(b"\x00\xff"))
+    if tree is None:
         return None
     if len(tree.body) != 1:
         return None
@@ -6546,10 +6399,8 @@ def _builtin_dict_attribute_write_state(
     canonical_builtin_helper_aliases: dict[str, str],
     uncertain_canonical_builtin_helper_aliases: set[str],
 ) -> tuple[bool, bool] | None:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(line.lstrip(b"\x00\xff"))
-    try:
-        tree = ast.parse(textwrap.dedent(source))
-    except (RecursionError, SyntaxError, ValueError):
+    tree = _parse_dedented_statement(line.lstrip(b"\x00\xff"))
+    if tree is None:
         return None
 
     def resolves_builtin_descriptor(value: ast.AST) -> bool:
@@ -6561,26 +6412,12 @@ def _builtin_dict_attribute_write_state(
             and "builtins.dict" not in shadowed_descriptor_names
         )
 
-    def is_builtins_mapping(node: ast.AST) -> bool:
-        helper_reference = _simple_reference_name(node.func) if isinstance(node, ast.Call) else None
-        return (
-            (isinstance(node, ast.Name) and node.id in builtin_dict_mapping_aliases)
-            or (
-                isinstance(node, ast.Attribute)
-                and node.attr == "__dict__"
-                and isinstance(node.value, ast.Name)
-                and node.value.id in builtins_alias_names
-            )
-            or (
-                isinstance(node, ast.Call)
-                and canonical_builtin_helper_aliases.get(helper_reference or "") == "vars"
-                and helper_reference not in shadowed_builtin_helper_names
-                and ("." not in (helper_reference or "") or "builtins.vars" not in shadowed_builtin_helper_names)
-                and len(node.args) == 1
-                and isinstance(node.args[0], ast.Name)
-                and node.args[0].id in builtins_alias_names
-            )
-        )
+    is_builtins_mapping = _late_builtins_mapping_predicate(
+        builtins_alias_names,
+        builtin_dict_mapping_aliases,
+        canonical_builtin_helper_aliases,
+        shadowed_builtin_helper_names,
+    )
 
     def mapping_is_uncertain(node: ast.AST) -> bool:
         helper_reference = _simple_reference_name(node.func) if isinstance(node, ast.Call) else None
@@ -6644,18 +6481,9 @@ def _builtin_dict_attribute_write_state(
             is_mapping_update = node.func.attr == "update" and is_builtins_mapping(node.func.value)
             if not is_mapping_update:
                 continue
-            for keyword in node.keywords:
-                if keyword.arg == "dict":
-                    return resolves_builtin_descriptor(keyword.value), mapping_is_uncertain(node.func.value)
-                if keyword.arg is None and isinstance(keyword.value, ast.Dict):
-                    for key, update_value in zip(keyword.value.keys, keyword.value.values, strict=True):
-                        if key is not None and _static_getattr_member_name(key) == "dict":
-                            return resolves_builtin_descriptor(update_value), mapping_is_uncertain(node.func.value)
-            for argument in node.args:
-                if isinstance(argument, ast.Dict):
-                    for key, update_value in zip(argument.keys, argument.values, strict=True):
-                        if key is not None and _static_getattr_member_name(key) == "dict":
-                            return resolves_builtin_descriptor(update_value), mapping_is_uncertain(node.func.value)
+            for name, update_value in _late_builtin_update_items(node.keywords, node.args):
+                if name == "dict":
+                    return resolves_builtin_descriptor(update_value), mapping_is_uncertain(node.func.value)
         for node in ast.walk(statement):
             if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
                 continue
@@ -6673,32 +6501,17 @@ def _builtin_dict_attribute_write_state(
                 ):
                     return resolves_builtin_descriptor(node.args[2]), mapping_is_uncertain(node.args[0])
             elif node.func.id in builtin_dict_mapping_update_aliases:
-                for keyword in node.keywords:
-                    if keyword.arg == "dict":
+                for name, update_value in _late_builtin_update_items(node.keywords, node.args):
+                    if name == "dict":
                         return (
-                            resolves_builtin_descriptor(keyword.value),
+                            resolves_builtin_descriptor(update_value),
                             node.func.id in uncertain_builtin_dict_mapping_update_aliases,
                         )
-                    if keyword.arg is None and isinstance(keyword.value, ast.Dict):
-                        for key, update_value in zip(keyword.value.keys, keyword.value.values, strict=True):
-                            if key is not None and _static_getattr_member_name(key) == "dict":
-                                return (
-                                    resolves_builtin_descriptor(update_value),
-                                    node.func.id in uncertain_builtin_dict_mapping_update_aliases,
-                                )
-                for argument in node.args:
-                    if isinstance(argument, ast.Dict):
-                        for key, update_value in zip(argument.keys, argument.values, strict=True):
-                            if key is not None and _static_getattr_member_name(key) == "dict":
-                                return (
-                                    resolves_builtin_descriptor(update_value),
-                                    node.func.id in uncertain_builtin_dict_mapping_update_aliases,
-                                )
     return None
 
 
 def _builtin_helper_attribute_write_state(
-    statement: bytes,
+    tree: ast.Module | None,
     builtins_alias_names: set[str],
     builtin_dict_mapping_aliases: set[str],
     uncertain_builtin_dict_mapping_aliases: set[str],
@@ -6715,35 +6528,19 @@ def _builtin_helper_attribute_write_state(
     *,
     evaluate_annotations: bool = True,
 ) -> tuple[str, bool, bool] | None:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement.lstrip(b"\x00\xff"))
-    tree = _parse_late_replay_tree(source)
     if tree is None:
         return None
 
     def helper_name(node: ast.AST) -> str | None:
         name = _static_getattr_member_name(node)
-        return name if name in {"getattr", "vars", "setattr", "delattr"} else None
+        return name if name in _BUILTIN_HELPER_NAMES else None
 
-    def is_builtins_mapping(node: ast.AST) -> bool:
-        helper_reference = _simple_reference_name(node.func) if isinstance(node, ast.Call) else None
-        return (
-            (isinstance(node, ast.Name) and node.id in builtin_dict_mapping_aliases)
-            or (
-                isinstance(node, ast.Attribute)
-                and node.attr == "__dict__"
-                and isinstance(node.value, ast.Name)
-                and node.value.id in builtins_alias_names
-            )
-            or (
-                isinstance(node, ast.Call)
-                and canonical_builtin_helper_aliases.get(helper_reference or "") == "vars"
-                and helper_reference not in shadowed_builtin_helper_names
-                and ("." not in (helper_reference or "") or "builtins.vars" not in shadowed_builtin_helper_names)
-                and len(node.args) == 1
-                and isinstance(node.args[0], ast.Name)
-                and node.args[0].id in builtins_alias_names
-            )
-        )
+    is_builtins_mapping = _late_builtins_mapping_predicate(
+        builtins_alias_names,
+        builtin_dict_mapping_aliases,
+        canonical_builtin_helper_aliases,
+        shadowed_builtin_helper_names,
+    )
 
     def reference_is_uncertain(reference: str | None, helper_name: str) -> bool:
         return reference in uncertain_builtin_helper_names | uncertain_canonical_builtin_helper_aliases or (
@@ -6759,9 +6556,8 @@ def _builtin_helper_attribute_write_state(
     def is_canonical_helper(value: ast.AST, target_helper: str) -> tuple[bool, bool]:
         reference = _simple_reference_name(value)
         if (
-            canonical_builtin_helper_aliases.get(reference or "") != target_helper
-            or reference in shadowed_builtin_helper_names
-            or ("." in (reference or "") and f"builtins.{target_helper}" in shadowed_builtin_helper_names)
+            _canonical_builtin_helper(reference, canonical_builtin_helper_aliases, shadowed_builtin_helper_names)
+            != target_helper
         ):
             return False, False
         return True, reference_is_uncertain(reference, target_helper)
@@ -6774,7 +6570,8 @@ def _builtin_helper_attribute_write_state(
         restores_helper, value_is_uncertain = is_canonical_helper(value, target_helper)
         return target_helper, restores_helper, operation_is_uncertain or value_is_uncertain
 
-    for executed_statement in _deterministically_executed_statements(tree.body):
+    executed = _deterministically_executed_statements(tree.body)
+    for executed_statement in executed:
         if (
             isinstance(executed_statement, ast.AugAssign)
             and isinstance(executed_statement.op, ast.BitOr)
@@ -6786,77 +6583,57 @@ def _builtin_helper_attribute_write_state(
                     return write_result(
                         updated_helper, operation_is_uncertain=mapping_is_uncertain(executed_statement.target)
                     )
-        if (
+        assigned: ast.expr | None = None
+        if isinstance(executed_statement, (ast.Assign, ast.AnnAssign)) and executed_statement.value is not None:
+            assigned = executed_statement.value
+            targets = (
+                executed_statement.targets
+                if isinstance(executed_statement, ast.Assign)
+                else [executed_statement.target]
+            )
+        elif (
             isinstance(executed_statement, (ast.For, ast.AsyncFor))
             and _static_late_iter_truth(executed_statement.iter) is not False
         ):
-            target_nodes = [executed_statement.target]
+            targets = [executed_statement.target]
         elif isinstance(executed_statement, (ast.With, ast.AsyncWith)):
-            target_nodes = [item.optional_vars for item in executed_statement.items if item.optional_vars is not None]
+            targets = [item.optional_vars for item in executed_statement.items if item.optional_vars is not None]
         else:
-            target_nodes = []
-        for target in target_nodes:
-            for nested_target in ast.walk(target):
-                if (
-                    isinstance(nested_target, ast.Attribute)
-                    and nested_target.attr in {"getattr", "vars", "setattr", "delattr"}
-                    and isinstance(nested_target.value, ast.Name)
-                    and nested_target.value.id in builtins_alias_names
-                ):
-                    return write_result(nested_target.attr)
-                if isinstance(nested_target, ast.Subscript) and is_builtins_mapping(nested_target.value):
-                    nested_helper = helper_name(nested_target.slice)
-                    if nested_helper is not None:
-                        return write_result(
-                            nested_helper, operation_is_uncertain=mapping_is_uncertain(nested_target.value)
-                        )
-        if not isinstance(executed_statement, (ast.Assign, ast.AnnAssign)) or executed_statement.value is None:
             continue
-        targets = (
-            executed_statement.targets if isinstance(executed_statement, ast.Assign) else [executed_statement.target]
-        )
+
         for target in targets:
-            target_helper: str | None = None
-            if (
-                isinstance(target, ast.Attribute)
-                and target.attr in {"getattr", "vars", "setattr", "delattr"}
-                and isinstance(target.value, ast.Name)
-                and target.value.id in builtins_alias_names
-            ):
-                target_helper = target.attr
-            elif isinstance(target, ast.Subscript) and is_builtins_mapping(target.value):
-                target_helper = helper_name(target.slice)
-            if target_helper is not None:
-                return write_result(
-                    target_helper,
-                    executed_statement.value,
-                    operation_is_uncertain=isinstance(target, ast.Subscript) and mapping_is_uncertain(target.value),
-                )
-            if isinstance(target, (ast.Tuple, ast.List)):
-                for nested_target in ast.walk(target):
-                    if (
-                        isinstance(nested_target, ast.Attribute)
-                        and nested_target.attr in {"getattr", "vars", "setattr", "delattr"}
-                        and isinstance(nested_target.value, ast.Name)
-                        and nested_target.value.id in builtins_alias_names
-                    ):
-                        return write_result(nested_target.attr)
-                    if isinstance(nested_target, ast.Subscript) and is_builtins_mapping(nested_target.value):
-                        nested_helper = helper_name(nested_target.slice)
-                        if nested_helper is not None:
-                            return write_result(
-                                nested_helper, operation_is_uncertain=mapping_is_uncertain(nested_target.value)
-                            )
-    for statement_node in _deterministically_executed_statements(tree.body):
+            # Only a direct assignment can prove the original helper was restored.
+            direct_value = None if isinstance(target, (ast.Tuple, ast.List)) else assigned
+            for item_target in (target,) if direct_value is not None else ast.walk(target):
+                if (
+                    isinstance(item_target, ast.Attribute)
+                    and item_target.attr in _BUILTIN_HELPER_NAMES
+                    and isinstance(item_target.value, ast.Name)
+                    and item_target.value.id in builtins_alias_names
+                ):
+                    return write_result(item_target.attr, direct_value)
+                if (
+                    isinstance(item_target, ast.Subscript)
+                    and is_builtins_mapping(item_target.value)
+                    and (updated_helper := helper_name(item_target.slice)) is not None
+                ):
+                    return write_result(
+                        updated_helper,
+                        direct_value,
+                        operation_is_uncertain=mapping_is_uncertain(item_target.value),
+                    )
+    for statement_node in executed:
         for value in _deterministically_evaluated_statement_expressions(
             statement_node, evaluate_annotations=evaluate_annotations
         ):
-            for call in _deterministically_executed_expression_calls(value):
+            calls = _deterministically_executed_expression_calls(value)
+            for call in calls:
                 helper_reference = _simple_reference_name(call.func)
                 if (
-                    canonical_builtin_helper_aliases.get(helper_reference or "") == "setattr"
-                    and helper_reference not in shadowed_builtin_helper_names
-                    and ("." not in (helper_reference or "") or "builtins.setattr" not in shadowed_builtin_helper_names)
+                    _canonical_builtin_helper(
+                        helper_reference, canonical_builtin_helper_aliases, shadowed_builtin_helper_names
+                    )
+                    == "setattr"
                     and len(call.args) >= 3
                     and isinstance(call.args[0], ast.Name)
                     and call.args[0].id in builtins_alias_names
@@ -6899,25 +6676,12 @@ def _builtin_helper_attribute_write_state(
                     )
                 if mapping_method != "update":
                     continue
-                for keyword in call.keywords:
-                    if keyword.arg in {"getattr", "vars", "setattr", "delattr"}:
+                for target_helper, update_value in _late_builtin_update_items(call.keywords, mapping_arguments):
+                    if target_helper in _BUILTIN_HELPER_NAMES:
                         return write_result(
-                            keyword.arg, keyword.value, operation_is_uncertain=mapping_operation_is_uncertain
+                            target_helper, update_value, operation_is_uncertain=mapping_operation_is_uncertain
                         )
-                    if keyword.arg is None and isinstance(keyword.value, ast.Dict):
-                        for key, update_value in zip(keyword.value.keys, keyword.value.values, strict=True):
-                            if key is not None and (target_helper := helper_name(key)) is not None:
-                                return write_result(
-                                    target_helper, update_value, operation_is_uncertain=mapping_operation_is_uncertain
-                                )
-                for argument in mapping_arguments:
-                    if isinstance(argument, ast.Dict):
-                        for key, update_value in zip(argument.keys, argument.values, strict=True):
-                            if key is not None and (target_helper := helper_name(key)) is not None:
-                                return write_result(
-                                    target_helper, update_value, operation_is_uncertain=mapping_operation_is_uncertain
-                                )
-            for call in _deterministically_executed_expression_calls(value):
+            for call in calls:
                 if not isinstance(call.func, ast.Name):
                     continue
                 if call.func.id in builtin_dict_mapping_setitem_aliases:
@@ -6929,38 +6693,19 @@ def _builtin_helper_attribute_write_state(
                         )
                 elif call.func.id in builtin_dict_mapping_update_aliases:
                     mapping_operation_is_uncertain = call.func.id in uncertain_builtin_dict_mapping_update_aliases
-                    for keyword in call.keywords:
-                        if keyword.arg in {"getattr", "vars", "setattr", "delattr"}:
+                    for target_helper, update_value in _late_builtin_update_items(call.keywords, call.args):
+                        if target_helper in _BUILTIN_HELPER_NAMES:
                             return write_result(
-                                keyword.arg, keyword.value, operation_is_uncertain=mapping_operation_is_uncertain
+                                target_helper, update_value, operation_is_uncertain=mapping_operation_is_uncertain
                             )
-                        if keyword.arg is None and isinstance(keyword.value, ast.Dict):
-                            for key, update_value in zip(keyword.value.keys, keyword.value.values, strict=True):
-                                if key is not None and (target_helper := helper_name(key)) is not None:
-                                    return write_result(
-                                        target_helper,
-                                        update_value,
-                                        operation_is_uncertain=mapping_operation_is_uncertain,
-                                    )
-                    for argument in call.args:
-                        if isinstance(argument, ast.Dict):
-                            for key, update_value in zip(argument.keys, argument.values, strict=True):
-                                if key is not None and (target_helper := helper_name(key)) is not None:
-                                    return write_result(
-                                        target_helper,
-                                        update_value,
-                                        operation_is_uncertain=mapping_operation_is_uncertain,
-                                    )
     return None
 
 
 def _statement_uses_uncertain_builtin_helper(statement: bytes, uncertain_builtin_helper_names: set[str]) -> bool:
     if not uncertain_builtin_helper_names:
         return False
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement.lstrip(b"\x00\xff"))
-    try:
-        tree = ast.parse(textwrap.dedent(source))
-    except (RecursionError, SyntaxError, ValueError):
+    tree = _parse_dedented_statement(statement.lstrip(b"\x00\xff"))
+    if tree is None:
         return False
     return any(
         isinstance(node, ast.Call) and _simple_reference_name(node.func) in uncertain_builtin_helper_names
@@ -6969,20 +6714,18 @@ def _statement_uses_uncertain_builtin_helper(statement: bytes, uncertain_builtin
 
 
 def _builtin_helper_delete_state(statement: bytes, builtins_alias_names: set[str]) -> tuple[str, bool] | None:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement.lstrip(b"\x00\xff"))
-    try:
-        tree = ast.parse(textwrap.dedent(source))
-    except (RecursionError, SyntaxError, ValueError):
+    tree = _parse_dedented_statement(statement.lstrip(b"\x00\xff"))
+    if tree is None:
         return None
     for node in ast.walk(tree):
         if not isinstance(node, ast.Delete):
             continue
         for target in node.targets:
-            if isinstance(target, ast.Name) and target.id in {"getattr", "vars", "setattr", "delattr"}:
+            if isinstance(target, ast.Name) and target.id in _BUILTIN_HELPER_NAMES:
                 return target.id, True
             if (
                 isinstance(target, ast.Attribute)
-                and target.attr in {"getattr", "vars", "setattr", "delattr"}
+                and target.attr in _BUILTIN_HELPER_NAMES
                 and isinstance(target.value, ast.Name)
                 and target.value.id in builtins_alias_names
             ):
@@ -6997,33 +6740,18 @@ def _late_assignment_binds_builtins_mapping(
     shadowed_builtin_helper_names: set[str],
     canonical_builtin_helper_aliases: dict[str, str],
 ) -> bool:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement.lstrip(b"\x00\xff"))
-    try:
-        tree = ast.parse(textwrap.dedent(source))
-    except (RecursionError, SyntaxError, ValueError):
+    tree = _parse_dedented_statement(statement.lstrip(b"\x00\xff"))
+    if tree is None:
         return False
     if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign):
         return False
-    value = tree.body[0].value
-    helper_reference = _simple_reference_name(value.func) if isinstance(value, ast.Call) else None
-    return (
-        (isinstance(value, ast.Name) and value.id in builtin_dict_mapping_aliases)
-        or (
-            isinstance(value, ast.Attribute)
-            and value.attr == "__dict__"
-            and isinstance(value.value, ast.Name)
-            and value.value.id in builtins_alias_names
-        )
-        or (
-            isinstance(value, ast.Call)
-            and canonical_builtin_helper_aliases.get(helper_reference or "") == "vars"
-            and helper_reference not in shadowed_builtin_helper_names
-            and ("." not in (helper_reference or "") or "builtins.vars" not in shadowed_builtin_helper_names)
-            and len(value.args) == 1
-            and isinstance(value.args[0], ast.Name)
-            and value.args[0].id in builtins_alias_names
-        )
+    is_builtins_mapping = _late_builtins_mapping_predicate(
+        builtins_alias_names,
+        builtin_dict_mapping_aliases,
+        canonical_builtin_helper_aliases,
+        shadowed_builtin_helper_names,
     )
+    return is_builtins_mapping(tree.body[0].value)
 
 
 def _late_assignment_builtin_update_kind(
@@ -7035,10 +6763,8 @@ def _late_assignment_builtin_update_kind(
     builtin_dict_mapping_aliases: set[str],
     canonical_builtin_helper_aliases: dict[str, str],
 ) -> str | None:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement.lstrip(b"\x00\xff"))
-    try:
-        tree = ast.parse(textwrap.dedent(source))
-    except (RecursionError, SyntaxError, ValueError):
+    tree = _parse_dedented_statement(statement.lstrip(b"\x00\xff"))
+    if tree is None:
         return None
     if len(tree.body) != 1:
         return None
@@ -7062,25 +6788,13 @@ def _late_assignment_builtin_update_kind(
         if value.attr in {"update", "__ior__"}:
             return "descriptor"
         return "descriptor_setdefault" if value.attr == "setdefault" else "descriptor_setitem"
-    helper_reference = _simple_reference_name(value.value.func) if isinstance(value.value, ast.Call) else None
-    if (
-        (isinstance(value.value, ast.Name) and value.value.id in builtin_dict_mapping_aliases)
-        or (
-            isinstance(value.value, ast.Attribute)
-            and value.value.attr == "__dict__"
-            and isinstance(value.value.value, ast.Name)
-            and value.value.value.id in builtins_alias_names
-        )
-        or (
-            isinstance(value.value, ast.Call)
-            and canonical_builtin_helper_aliases.get(helper_reference or "") == "vars"
-            and helper_reference not in shadowed_builtin_helper_names
-            and ("." not in (helper_reference or "") or "builtins.vars" not in shadowed_builtin_helper_names)
-            and len(value.value.args) == 1
-            and isinstance(value.value.args[0], ast.Name)
-            and value.value.args[0].id in builtins_alias_names
-        )
-    ):
+    is_builtins_mapping = _late_builtins_mapping_predicate(
+        builtins_alias_names,
+        builtin_dict_mapping_aliases,
+        canonical_builtin_helper_aliases,
+        shadowed_builtin_helper_names,
+    )
+    if is_builtins_mapping(value.value):
         if value.attr in {"update", "__ior__"}:
             return "mapping"
         return "mapping_setitem"
@@ -7106,7 +6820,7 @@ def _alias_reference_root_names(node: ast.AST) -> set[str]:
 
 
 def _alias_binding_dependency_names(statement: bytes) -> set[str]:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement)
+    source = statement.decode("utf-8", errors="ignore")
     try:
         tree = ast.parse(textwrap.dedent(source))
     except (SyntaxError, ValueError):
@@ -7118,7 +6832,7 @@ def _alias_binding_dependency_names(statement: bytes) -> set[str]:
 
 
 def _assignment_value_dependency_names(statement: bytes) -> set[str]:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement)
+    source = statement.decode("utf-8", errors="ignore")
     try:
         tree = ast.parse(textwrap.dedent(source))
     except (SyntaxError, ValueError):
@@ -7135,7 +6849,7 @@ def _assignment_value_dependency_names(statement: bytes) -> set[str]:
 def _assignment_may_bind_priority_alias(
     statement: bytes, relevant_names: set[str], shadowed_truthy_builtin_names: set[str]
 ) -> bool:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement)
+    source = statement.decode("utf-8", errors="ignore")
     try:
         tree = ast.parse(textwrap.dedent(source))
     except (SyntaxError, ValueError):
@@ -7193,7 +6907,7 @@ def _definitely_truthy_safe_expression(
 
 
 def _late_mutated_truthy_builtin_names(
-    statement: bytes,
+    tree: ast.Module | None,
     builtins_alias_names: set[str],
     shadowed_builtin_helper_names: set[str],
     *,
@@ -7205,43 +6919,21 @@ def _late_mutated_truthy_builtin_names(
     canonical_builtin_helper_aliases: dict[str, str] | None = None,
     evaluate_annotations: bool = True,
 ) -> set[str]:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement.lstrip(b"\x00\xff"))
-    tree = _parse_late_replay_tree(source)
     if tree is None:
         return set()
 
     mutation_sensitive_builtins = {"print", "len", *_EAGER_LATE_GENERATOR_CONSUMERS}
     mutated_names = _deterministically_executed_defined_names(
-        statement, evaluate_annotations=evaluate_annotations
+        tree, evaluate_annotations=evaluate_annotations
     ).intersection(mutation_sensitive_builtins)
-    canonical_helpers = canonical_builtin_helper_aliases or {
-        "vars": "vars",
-        "builtins.vars": "vars",
-        "setattr": "setattr",
-        "builtins.setattr": "setattr",
-    }
+    canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("vars", "setattr")
+
+    matches_mapping = _late_builtins_mapping_predicate(
+        builtins_alias_names, builtin_dict_mapping_aliases or set(), canonical_helpers, shadowed_builtin_helper_names
+    )
 
     def is_builtin_mapping(node: ast.AST) -> bool:
-        helper_reference = _simple_reference_name(node.func) if isinstance(node, ast.Call) else None
-        return (
-            (isinstance(node, ast.Name) and node.id in (builtin_dict_mapping_aliases or set()))
-            or (
-                isinstance(node, ast.Attribute)
-                and node.attr == "__dict__"
-                and isinstance(node.value, ast.Name)
-                and node.value.id in builtins_alias_names
-            )
-            or (
-                isinstance(node, ast.Call)
-                and canonical_helpers.get(helper_reference or "") == "vars"
-                and helper_reference not in shadowed_builtin_helper_names
-                and ("." not in (helper_reference or "") or "builtins.vars" not in shadowed_builtin_helper_names)
-                and len(node.args) == 1
-                and not node.keywords
-                and isinstance(node.args[0], ast.Name)
-                and node.args[0].id in builtins_alias_names
-            )
-        )
+        return matches_mapping(node) and not (isinstance(node, ast.Call) and node.keywords)
 
     def record_target(target: ast.AST) -> None:
         if isinstance(target, (ast.Tuple, ast.List)):
@@ -7264,21 +6956,8 @@ def _late_mutated_truthy_builtin_names(
                 mutated_names.add(key)
 
     for executed_statement in _deterministically_executed_statements(tree.body):
-        if isinstance(executed_statement, ast.Assign):
-            for target in executed_statement.targets:
-                record_target(target)
-        elif isinstance(executed_statement, (ast.AnnAssign, ast.AugAssign)):
-            record_target(executed_statement.target)
-        elif isinstance(executed_statement, (ast.For, ast.AsyncFor)):
-            if _static_late_iter_truth(executed_statement.iter) is not False:
-                record_target(executed_statement.target)
-        elif isinstance(executed_statement, (ast.With, ast.AsyncWith)):
-            for item in executed_statement.items:
-                if item.optional_vars is not None:
-                    record_target(item.optional_vars)
-        elif isinstance(executed_statement, ast.Delete):
-            for target in executed_statement.targets:
-                record_target(target)
+        for target in _late_mutation_targets(executed_statement):
+            record_target(target)
         for value in _deterministically_evaluated_statement_expressions(
             executed_statement, evaluate_annotations=evaluate_annotations
         ):
@@ -7288,14 +6967,10 @@ def _late_mutated_truthy_builtin_names(
             for call in _deterministically_executed_expression_calls(value):
                 if (
                     (
-                        (
-                            canonical_helpers.get(_simple_reference_name(call.func) or "") == "setattr"
-                            and _simple_reference_name(call.func) not in shadowed_builtin_helper_names
-                            and (
-                                "." not in (_simple_reference_name(call.func) or "")
-                                or "builtins.setattr" not in shadowed_builtin_helper_names
-                            )
+                        _canonical_builtin_helper(
+                            _simple_reference_name(call.func), canonical_helpers, shadowed_builtin_helper_names
                         )
+                        == "setattr"
                         or (isinstance(call.func, ast.Name) and call.func.id == "delattr")
                     )
                     and len(call.args) >= 2
@@ -7307,53 +6982,14 @@ def _late_mutated_truthy_builtin_names(
                     if member_name is not None:
                         mutated_names.add(member_name)
                 else:
-                    mapping_method: str | None = None
-                    mapping_arguments = call.args
-                    if isinstance(call.func, ast.Attribute):
-                        mapping_method = call.func.attr
-                        targets_mapping = is_builtin_mapping(call.func.value)
-                        descriptor_reference = _simple_reference_name(call.func.value)
-                        if (
-                            not targets_mapping
-                            and descriptor_reference in (builtin_dict_descriptor_aliases or {"dict"})
-                            and descriptor_reference not in (shadowed_descriptor_names or set())
-                            and call.args
-                            and is_builtin_mapping(call.args[0])
-                        ):
-                            targets_mapping = True
-                            mapping_arguments = call.args[1:]
-                        if not targets_mapping:
-                            mapping_method = None
-                    elif isinstance(call.func, ast.Name) and call.func.id in (
-                        builtin_dict_mapping_update_aliases or set()
+                    for member_name in _late_mapping_mutation_names(
+                        call,
+                        is_builtin_mapping,
+                        builtin_dict_descriptor_aliases,
+                        shadowed_descriptor_names,
+                        builtin_dict_mapping_update_aliases,
+                        builtin_dict_mapping_setitem_aliases,
                     ):
-                        mapping_method = "update"
-                    elif isinstance(call.func, ast.Name) and call.func.id in (
-                        builtin_dict_mapping_setitem_aliases or set()
-                    ):
-                        mapping_method = "__setitem__"
-                    if mapping_method == "update":
-                        mutated_names.update(
-                            keyword.arg for keyword in call.keywords if keyword.arg in mutation_sensitive_builtins
-                        )
-                        for keyword in call.keywords:
-                            if keyword.arg is None and isinstance(keyword.value, ast.Dict):
-                                mutated_names.update(
-                                    member_name
-                                    for key in keyword.value.keys
-                                    if key is not None
-                                    and (member_name := _static_getattr_member_name(key)) in mutation_sensitive_builtins
-                                )
-                        for argument in mapping_arguments:
-                            if isinstance(argument, ast.Dict):
-                                mutated_names.update(
-                                    member_name
-                                    for key in argument.keys
-                                    if key is not None
-                                    and (member_name := _static_getattr_member_name(key)) in mutation_sensitive_builtins
-                                )
-                    elif mapping_method == "__setitem__" and mapping_arguments:
-                        member_name = _static_getattr_member_name(mapping_arguments[0])
                         if member_name in mutation_sensitive_builtins:
                             mutated_names.add(member_name)
     return mutated_names
@@ -7436,7 +7072,7 @@ def _callable_expression_uses_priority_alias(node: ast.AST, alias_names: set[str
 
 
 def _callable_root_names(fragment: bytes) -> set[str]:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(fragment)
+    source = fragment.decode("utf-8", errors="ignore")
     source = textwrap.dedent(source)
     try:
         tree = ast.parse(source)
@@ -7454,7 +7090,7 @@ def _callable_root_names(fragment: bytes) -> set[str]:
 
 
 def _member_load_root_names(fragment: bytes) -> set[str]:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(fragment)
+    source = fragment.decode("utf-8", errors="ignore")
     try:
         tree = ast.parse(textwrap.dedent(source))
     except (SyntaxError, ValueError):
@@ -7472,7 +7108,7 @@ def _member_load_root_names(fragment: bytes) -> set[str]:
 
 
 def _snippet_resolved_high_risk_rule_codes(source_bytes: bytes) -> frozenset[str]:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(source_bytes)
+    source = source_bytes.decode("utf-8", errors="ignore")
     parsed_snippet = _parse_embedded_python_snippet(textwrap.dedent(source))
     if parsed_snippet is None:
         return frozenset()
@@ -7502,7 +7138,7 @@ def _fragment_has_continued_priority_alias_call(fragment: bytes, aliases: frozen
     aliases = _referenced_priority_aliases(fragment, aliases)
     if not aliases:
         return False
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(fragment)
+    source = fragment.decode("utf-8", errors="ignore")
     tree = _parse_late_replay_tree(source)
     if tree is None:
         return False
@@ -7543,10 +7179,7 @@ def _runpy_static_namespace_owner(
     canonical_builtin_helper_aliases: dict[str, str] | None = None,
 ) -> str | None:
     alias_names = {alias.decode("utf-8") for alias in aliases}
-    canonical_helpers = canonical_builtin_helper_aliases or {
-        "vars": "vars",
-        "builtins.vars": "vars",
-    }
+    canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("vars")
     if isinstance(node, ast.Name) and node.id in (namespace_aliases or {}):
         return (namespace_aliases or {})[node.id]
     if (
@@ -7559,9 +7192,8 @@ def _runpy_static_namespace_owner(
     if (
         isinstance(node, ast.Call)
         and (helper_reference := _simple_reference_name(node.func)) is not None
-        and canonical_helpers.get(helper_reference) == "vars"
-        and helper_reference not in (shadowed_builtin_helper_names or set())
-        and ("." not in helper_reference or "builtins.vars" not in (shadowed_builtin_helper_names or set()))
+        and _canonical_builtin_helper(helper_reference, canonical_helpers, shadowed_builtin_helper_names or set())
+        == "vars"
         and len(node.args) == 1
         and not node.keywords
         and isinstance(node.args[0], ast.Name)
@@ -7583,10 +7215,8 @@ def _runpy_priority_namespace_update_binding(
     shadowed_builtin_helper_names: set[str] | None = None,
     canonical_builtin_helper_aliases: dict[str, str] | None = None,
 ) -> tuple[str, str, str] | None:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(line.lstrip(b"\x00\xff"))
-    try:
-        tree = ast.parse(textwrap.dedent(source))
-    except (RecursionError, SyntaxError, ValueError):
+    tree = _parse_dedented_statement(line.lstrip(b"\x00\xff"))
+    if tree is None:
         return None
     for statement in _deterministically_executed_statements(tree.body):
         if (
@@ -7649,15 +7279,11 @@ def _static_builtin_dict_descriptor_name(
     ):
         return "builtins.dict"
     helper_reference = _simple_reference_name(node.func) if isinstance(node, ast.Call) else None
-    canonical_helpers = canonical_builtin_helper_aliases or {
-        "getattr": "getattr",
-        "builtins.getattr": "getattr",
-    }
+    canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("getattr")
     if (
         isinstance(node, ast.Call)
-        and canonical_helpers.get(helper_reference or "") == "getattr"
-        and helper_reference not in (shadowed_builtin_helper_names or set())
-        and ("." not in (helper_reference or "") or "builtins.getattr" not in (shadowed_builtin_helper_names or set()))
+        and _canonical_builtin_helper(helper_reference, canonical_helpers, shadowed_builtin_helper_names or set())
+        == "getattr"
         and len(node.args) >= 2
         and isinstance(node.args[0], ast.Name)
         and node.args[0].id in builtins_alias_names
@@ -7673,10 +7299,8 @@ def _runpy_priority_descriptor_update_name(
     shadowed_builtin_helper_names: set[str] | None = None,
     canonical_builtin_helper_aliases: dict[str, str] | None = None,
 ) -> str | None:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(line.lstrip(b"\x00\xff"))
-    try:
-        tree = ast.parse(textwrap.dedent(source))
-    except (RecursionError, SyntaxError, ValueError):
+    tree = _parse_dedented_statement(line.lstrip(b"\x00\xff"))
+    if tree is None:
         return None
     for node in ast.walk(tree):
         if (
@@ -7713,7 +7337,7 @@ def _runpy_static_update_items(node: ast.AST) -> list[tuple[ast.AST, ast.AST]] |
 
 def _replay_static_update_items(
     node: ast.AST,
-    record_item: Callable[[ast.AST, ast.AST], None],
+    record_item: Callable[[str | None, ast.AST], None],
     invalidate_unknown: Callable[[], None],
 ) -> None:
     if isinstance(node, ast.Dict):
@@ -7721,14 +7345,30 @@ def _replay_static_update_items(
             if dict_key is None:
                 _replay_static_update_items(dict_value, record_item, invalidate_unknown)
             else:
-                record_item(dict_key, dict_value)
+                record_item(_static_getattr_member_name(dict_key), dict_value)
         return
     items = _runpy_static_update_items(node)
     if items is None:
         invalidate_unknown()
         return
     for item_key, item_value in items:
-        record_item(item_key, item_value)
+        record_item(_static_getattr_member_name(item_key), item_value)
+
+
+def _replay_static_update_call(
+    arguments: Iterable[ast.expr],
+    keywords: Iterable[ast.keyword],
+    record_item: Callable[[str | None, ast.AST], None],
+    invalidate_unknown: Callable[[], None],
+) -> None:
+    """Apply positional updates and then keywords, including unpacked mappings, in order."""
+    for argument in arguments:
+        _replay_static_update_items(argument, record_item, invalidate_unknown)
+    for keyword in keywords:
+        if keyword.arg is None:
+            _replay_static_update_items(keyword.value, record_item, invalidate_unknown)
+        else:
+            record_item(keyword.arg, keyword.value)
 
 
 def _runpy_priority_ast_member_update(
@@ -7745,26 +7385,11 @@ def _runpy_priority_ast_member_update(
     shadowed_builtin_helper_names: set[str],
     canonical_builtin_helper_aliases: dict[str, str] | None = None,
 ) -> tuple[str, str] | None:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(line.lstrip(b"\x00\xff"))
-    try:
-        tree = ast.parse(textwrap.dedent(source))
-    except (RecursionError, SyntaxError, ValueError):
+    tree = _parse_dedented_statement(line.lstrip(b"\x00\xff"))
+    if tree is None:
         return None
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Subscript):
-                    subscript_owner = _runpy_static_namespace_owner(
-                        target.value,
-                        aliases,
-                        update_aliases,
-                        shadowed_builtin_helper_names,
-                        canonical_builtin_helper_aliases,
-                    )
-                    member_name = _runpy_static_member_key(target.slice)
-                    if subscript_owner is not None and member_name is not None:
-                        return f"runpy.{member_name}", subscript_owner
-        if isinstance(node, ast.Delete):
+        if isinstance(node, (ast.Assign, ast.Delete)):
             for target in node.targets:
                 if isinstance(target, ast.Subscript):
                     subscript_owner = _runpy_static_namespace_owner(
@@ -7792,18 +7417,9 @@ def _runpy_priority_ast_member_update(
         if not isinstance(node, ast.Call):
             continue
         helper_reference = _simple_reference_name(node.func)
-        canonical_helpers = canonical_builtin_helper_aliases or {
-            "getattr": "getattr",
-            "builtins.getattr": "getattr",
-            "vars": "vars",
-            "builtins.vars": "vars",
-            "setattr": "setattr",
-            "builtins.setattr": "setattr",
-        }
+        canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("getattr", "vars", "setattr")
         if (
-            canonical_helpers.get(helper_reference or "") == "setattr"
-            and helper_reference not in shadowed_builtin_helper_names
-            and ("." not in (helper_reference or "") or "builtins.setattr" not in shadowed_builtin_helper_names)
+            _canonical_builtin_helper(helper_reference, canonical_helpers, shadowed_builtin_helper_names) == "setattr"
             and len(node.args) >= 3
             and isinstance(node.args[0], ast.Name)
             and node.args[0].id in {alias.decode("utf-8") for alias in aliases}
@@ -7964,10 +7580,8 @@ def _runpy_priority_deleted_member_key(
     shadowed_builtin_helper_names: set[str] | None = None,
     canonical_builtin_helper_aliases: dict[str, str] | None = None,
 ) -> str | None:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(line.lstrip(b"\x00\xff"))
-    try:
-        tree = ast.parse(textwrap.dedent(source))
-    except (RecursionError, SyntaxError, ValueError):
+    tree = _parse_dedented_statement(line.lstrip(b"\x00\xff"))
+    if tree is None:
         return None
     alias_names = {alias.decode("utf-8") for alias in aliases}
     for node in ast.walk(tree):
@@ -7994,10 +7608,7 @@ def _runpy_priority_deleted_member_key(
         if not isinstance(node, ast.Call):
             continue
         helper_reference = _simple_reference_name(node.func)
-        canonical_helpers = canonical_builtin_helper_aliases or {
-            "delattr": "delattr",
-            "builtins.delattr": "delattr",
-        }
+        canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("delattr")
         shadowed_helpers = shadowed_builtin_helper_names or set()
         if (
             canonical_helpers.get(helper_reference or "") == "delattr"
@@ -8189,10 +7800,8 @@ def _runpy_priority_member_update_dependency_names(
     normalized_statement = statement.lstrip(b"\x00\xff")
     dependencies = _assignment_value_dependency_names(normalized_statement)
     member_name = member_key.removeprefix("runpy.")
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(normalized_statement)
-    try:
-        tree = ast.parse(textwrap.dedent(source))
-    except (RecursionError, SyntaxError, ValueError):
+    tree = _parse_dedented_statement(normalized_statement)
+    if tree is None:
         return dependencies
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
@@ -8213,17 +7822,10 @@ def _runpy_priority_member_update_dependency_names(
         if not isinstance(node, ast.Call):
             continue
         helper_reference = _simple_reference_name(node.func)
-        canonical_helpers = canonical_builtin_helper_aliases or {
-            "setattr": "setattr",
-            "builtins.setattr": "setattr",
-        }
+        canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("setattr")
         if (
-            canonical_helpers.get(helper_reference or "") == "setattr"
-            and helper_reference not in (shadowed_builtin_helper_names or set())
-            and (
-                "." not in (helper_reference or "")
-                or "builtins.setattr" not in (shadowed_builtin_helper_names or set())
-            )
+            _canonical_builtin_helper(helper_reference, canonical_helpers, shadowed_builtin_helper_names or set())
+            == "setattr"
             and len(node.args) >= 3
             and _static_getattr_member_name(node.args[1]) == member_name
         ):
@@ -8292,16 +7894,9 @@ def _runpy_priority_member_update_dependency_names(
         ):
             if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Call):
                 helper_reference = _simple_reference_name(node.func.value.func)
-                canonical_helper_name = canonical_helpers.get(helper_reference or "")
-                helper_is_canonical = (
-                    canonical_helper_name in {"getattr", "vars"}
-                    and helper_reference not in (shadowed_builtin_helper_names or set())
-                    and (
-                        "." not in (helper_reference or "")
-                        or f"builtins.{canonical_helper_name}" not in (shadowed_builtin_helper_names or set())
-                    )
-                )
-                if not helper_is_canonical:
+                if _canonical_builtin_helper(
+                    helper_reference, canonical_helpers, shadowed_builtin_helper_names or set()
+                ) not in {"getattr", "vars"}:
                     dependencies.update(_alias_reference_root_names(node.func.value.func))
             if isinstance(node.func, ast.Name) and node.func.id in (update_aliases or {}):
                 dependencies.add(node.func.id)
@@ -8438,26 +8033,17 @@ def _priority_getattr_alias_member(
     shadowed_builtin_helper_names: set[str] | None = None,
     canonical_builtin_helper_aliases: dict[str, str] | None = None,
 ) -> tuple[str, ast.AST, str] | None:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(line.lstrip(b"\x00\xff"))
-    try:
-        tree = ast.parse(textwrap.dedent(source))
-    except (RecursionError, SyntaxError, ValueError):
+    tree = _parse_dedented_statement(line.lstrip(b"\x00\xff"))
+    if tree is None:
         return None
     alias_names = {alias.decode("utf-8") for alias in aliases}
-    canonical_helpers = canonical_builtin_helper_aliases or {
-        "getattr": "getattr",
-        "builtins.getattr": "getattr",
-        "vars": "vars",
-        "builtins.vars": "vars",
-    }
+    canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("getattr", "vars")
     shadowed_helpers = shadowed_builtin_helper_names or set()
 
     def is_active_helper(reference: str | None, helper_name: str) -> bool:
         return (
             reference is not None
-            and canonical_helpers.get(reference) == helper_name
-            and reference not in shadowed_helpers
-            and ("." not in reference or f"builtins.{helper_name}" not in shadowed_helpers)
+            and _canonical_builtin_helper(reference, canonical_helpers, shadowed_helpers) == helper_name
         )
 
     def vars_target(node: ast.AST) -> ast.AST | None:
@@ -8823,13 +8409,11 @@ def _target_bound_priority_aliases(target: ast.AST, aliases: frozenset[bytes]) -
 
 
 def _statement_bound_priority_aliases(statement: ast.stmt, aliases: frozenset[bytes]) -> frozenset[bytes]:
-    if isinstance(statement, ast.Assign):
+    if isinstance(statement, (ast.Assign, ast.Delete)):
         return frozenset(
             alias for target in statement.targets for alias in _target_bound_priority_aliases(target, aliases)
         )
-    if isinstance(statement, (ast.AnnAssign, ast.AugAssign)):
-        return _target_bound_priority_aliases(statement.target, aliases)
-    if isinstance(statement, (ast.For, ast.AsyncFor)):
+    if isinstance(statement, (ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
         return _target_bound_priority_aliases(statement.target, aliases)
     if isinstance(statement, (ast.With, ast.AsyncWith)):
         return frozenset(
@@ -8849,71 +8433,50 @@ def _statement_bound_priority_aliases(statement: ast.stmt, aliases: frozenset[by
         return frozenset(
             name for alias in statement.names for name in ((alias.asname or alias.name).encode(),) if name in aliases
         )
-    if isinstance(statement, ast.Delete):
-        return frozenset(
-            alias for target in statement.targets for alias in _target_bound_priority_aliases(target, aliases)
-        )
     return frozenset()
 
 
-def _definitely_executed_late_shadow_aliases(
+def _late_shadow_aliases(
     code_line: bytes, aliases: frozenset[bytes], *, nested: bool
-) -> frozenset[bytes]:
+) -> tuple[frozenset[bytes], frozenset[bytes]]:
+    """Return definite bindings and all possible with-targets from the same statement."""
     source = textwrap.dedent(code_line.decode("utf-8", errors="ignore"))
     try:
         tree = ast.parse(source)
     except SyntaxError:
         if not source.rstrip().endswith(":"):
-            return frozenset()
+            return frozenset(), frozenset()
         try:
             tree = ast.parse(f"{source.rstrip()}\n    pass\n")
         except (SyntaxError, ValueError):
-            return frozenset()
+            return frozenset(), frozenset()
     except ValueError:
-        return frozenset()
+        return frozenset(), frozenset()
     if len(tree.body) != 1:
-        return frozenset()
+        return frozenset(), frozenset()
 
     statement = tree.body[0]
-    if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Import, ast.ImportFrom, ast.Delete)):
-        return _statement_bound_priority_aliases(statement, aliases)
+    if isinstance(statement, (ast.With, ast.AsyncWith)):
+        definite = frozenset() if nested else _statement_bound_priority_aliases(statement, aliases)
+        possible = frozenset(
+            alias
+            for item in statement.items
+            if item.optional_vars is not None
+            for alias in _target_bound_priority_aliases(item.optional_vars, aliases)
+        )
+        return definite, possible
     if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-        statement_name = statement.name.encode("utf-8")
-        return frozenset({statement_name}) if statement_name in aliases else frozenset()
-    if not nested and isinstance(statement, (ast.With, ast.AsyncWith)):
-        return _statement_bound_priority_aliases(statement, aliases)
-    if not nested and isinstance(statement, ast.Expr) and isinstance(statement.value, ast.NamedExpr):
-        return _target_bound_priority_aliases(statement.value.target, aliases)
-    if (
-        isinstance(statement, (ast.For, ast.AsyncFor))
-        and isinstance(statement.iter, (ast.List, ast.Tuple, ast.Set))
-        and statement.iter.elts
-    ):
-        return _target_bound_priority_aliases(statement.target, aliases)
-    return frozenset()
-
-
-def _with_target_late_shadow_aliases(code_line: bytes, aliases: frozenset[bytes]) -> frozenset[bytes]:
-    source = textwrap.dedent(code_line.decode("utf-8", errors="ignore"))
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        if not source.rstrip().endswith(":"):
-            return frozenset()
-        try:
-            tree = ast.parse(f"{source.rstrip()}\n    pass\n")
-        except (SyntaxError, ValueError):
-            return frozenset()
-    except ValueError:
-        return frozenset()
-    if len(tree.body) != 1 or not isinstance(tree.body[0], (ast.With, ast.AsyncWith)):
-        return frozenset()
-    return frozenset(
-        alias
-        for item in tree.body[0].items
-        if item.optional_vars is not None
-        for alias in _target_bound_priority_aliases(item.optional_vars, aliases)
-    )
+        name = statement.name.encode("utf-8")
+        definite = frozenset({name}) if name in aliases else frozenset()
+    elif not nested and isinstance(statement, ast.Expr) and isinstance(statement.value, ast.NamedExpr):
+        definite = _target_bound_priority_aliases(statement.value.target, aliases)
+    elif isinstance(statement, (ast.For, ast.AsyncFor)):
+        definite = frozenset()
+        if isinstance(statement.iter, (ast.List, ast.Tuple, ast.Set)) and statement.iter.elts:
+            definite = _target_bound_priority_aliases(statement.target, aliases)
+    else:
+        definite = _statement_bound_priority_aliases(statement, aliases)
+    return definite, frozenset()
 
 
 def _line_indent_width(line: bytes) -> int:
@@ -9462,36 +9025,19 @@ def _assignment_targets(tree: ast.AST) -> list[str]:
     return targets
 
 
-def _assignment_target_names(target: ast.AST) -> list[str]:
+def _assignment_target_names(target: ast.AST, *, include_roots: bool = False) -> list[str]:
     if isinstance(target, ast.Name):
         return [target.id]
-    if isinstance(target, ast.Starred):
-        return _assignment_target_names(target.value)
+    if isinstance(target, ast.Starred) or (include_roots and isinstance(target, (ast.Attribute, ast.Subscript))):
+        return _assignment_target_names(target.value, include_roots=include_roots)
     if isinstance(target, (ast.Tuple, ast.List)):
-        return [name for element in target.elts for name in _assignment_target_names(element)]
+        return [
+            name for element in target.elts for name in _assignment_target_names(element, include_roots=include_roots)
+        ]
     return []
 
 
-def _assignment_target_root_names(target: ast.AST) -> list[str]:
-    if isinstance(target, ast.Name):
-        return [target.id]
-    if isinstance(target, ast.Starred):
-        return _assignment_target_root_names(target.value)
-    if isinstance(target, (ast.Attribute, ast.Subscript)):
-        return _assignment_target_root_names(target.value)
-    if isinstance(target, (ast.Tuple, ast.List)):
-        return [name for element in target.elts for name in _assignment_target_root_names(element)]
-    return []
-
-
-def _is_priority_assignment_context(context: bytes, statement: bytes) -> bool:
-    code_str, _byte_offsets = _decode_utf8_with_byte_offsets(context + statement)
-    statement_str, _statement_byte_offsets = _decode_utf8_with_byte_offsets(statement)
-    try:
-        statement_tree = ast.parse(statement_str)
-    except (SyntaxError, ValueError):
-        return False
-
+def _is_priority_assignment_context(context: bytes, statement: bytes, statement_tree: ast.Module) -> bool:
     targets = _assignment_targets(statement_tree)
     if not targets:
         return False
@@ -9501,6 +9047,7 @@ def _is_priority_assignment_context(context: bytes, statement: bytes) -> bool:
     ):
         return True
 
+    code_str = (context + statement).decode("utf-8", errors="ignore")
     probe = code_str + "\n" + "\n".join(call for target in targets for call in _priority_assignment_probe_calls(target))
     try:
         probe_tree = ast.parse(probe)
@@ -9538,7 +9085,7 @@ def _compact_tracked_builtins_import_statement(statement: bytes) -> bytes | None
 
 
 def _canonical_builtins_member_import_aliases(statement: bytes, member_names: frozenset[str]) -> list[ast.alias]:
-    source, _byte_offsets = _decode_utf8_with_byte_offsets(statement)
+    source = statement.decode("utf-8", errors="ignore")
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
@@ -9581,17 +9128,16 @@ def _builtins_dict_import_alias_names(statement: bytes) -> set[str]:
 
 
 def _builtins_helper_import_alias_bindings(statement: bytes) -> dict[str, str]:
-    helper_names = frozenset({"getattr", "vars", "setattr", "delattr"})
     return {
         alias.asname or alias.name: alias.name
-        for alias in _canonical_builtins_member_import_aliases(statement, helper_names)
+        for alias in _canonical_builtins_member_import_aliases(statement, _BUILTIN_HELPER_NAMES)
     }
 
 
 def _is_priority_prefix_context_statement(
     context: bytes,
     statement: bytes,
-    active_priority_names: set[str] | None = None,
+    active_priority_names: set[str],
 ) -> bool:
     descriptor_reference = _simple_late_assignment_value_reference(statement)
     if (
@@ -9609,11 +9155,7 @@ def _is_priority_prefix_context_statement(
         )
     ):
         return True
-    aliases = (
-        frozenset(name.encode("utf-8") for name in active_priority_names)
-        if active_priority_names is not None
-        else _priority_import_aliases(context)
-    )
+    aliases = frozenset(name.encode("utf-8") for name in active_priority_names)
     if (
         aliases
         and _runpy_priority_member_update_key(statement, _python_structural_line_bytes(statement), aliases) is not None
@@ -9631,7 +9173,6 @@ def _is_priority_prefix_context_statement(
             or descriptor_reference.endswith((".dict.pop", ".dict.__delitem__", ".pop", ".__delitem__"))
         ):
             return True
-        alias_names = {alias.decode("utf-8") for alias in aliases}
         saved_delete_aliases = {
             match.group(1).decode("utf-8")
             for match in re.finditer(
@@ -9646,15 +9187,12 @@ def _is_priority_prefix_context_statement(
         ):
             if forwarded_dependency.decode("utf-8") in saved_delete_aliases:
                 saved_delete_aliases.add(forwarded_alias.decode("utf-8"))
-        if _simple_late_assignment_value_reference(statement) in saved_delete_aliases:
+        if descriptor_reference in saved_delete_aliases:
             return True
         statement_identifiers = _python_identifier_names(statement)
-        if not statement_identifiers.isdisjoint(saved_delete_aliases) and not statement_identifiers.isdisjoint(
-            alias_names
-        ):
-            return True
-        if not statement_identifiers.isdisjoint(alias_names) and any(
-            marker in statement for marker in (b"del ", b".pop", b"__delitem__", b"delattr")
+        if not statement_identifiers.isdisjoint(active_priority_names) and (
+            not statement_identifiers.isdisjoint(saved_delete_aliases)
+            or any(marker in statement for marker in (b"del ", b".pop", b"__delitem__", b"delattr"))
         ):
             return True
     if aliases and (
@@ -9662,7 +9200,7 @@ def _is_priority_prefix_context_statement(
         or re.match(rb"\s*from\s+builtins\s+import\s+dict(?:\s+as\s+[A-Za-z_]\w*)?(?:\s|$)", statement) is not None
     ):
         return True
-    code_str, _byte_offsets = _decode_utf8_with_byte_offsets(statement)
+    code_str = statement.decode("utf-8", errors="ignore")
     try:
         tree = ast.parse(code_str)
     except (RecursionError, SyntaxError, ValueError):
@@ -9688,99 +9226,36 @@ def _is_priority_prefix_context_statement(
                 return True
     if _tree_imports_priority_module(tree):
         return True
-    return _is_priority_assignment_context(context, statement)
+    return _is_priority_assignment_context(context, statement, tree)
 
 
-def _is_prefix_context_shadow_statement(context: bytes, statement: bytes) -> bool:
-    if not context:
-        return False
-    context_names = _prefix_context_binding_names(context)
-    if not context_names:
-        return False
-    return not _statement_defined_names(statement).isdisjoint(context_names)
+class _StatementBindings(NamedTuple):
+    bound: set[str]
+    affected: set[str]  # Also include owners of attribute and subscript writes.
 
 
-def _statement_defined_names(statement: bytes) -> set[str]:
-    statement_str, _byte_offsets = _decode_utf8_with_byte_offsets(statement)
+def _statement_bindings(statement: bytes) -> _StatementBindings:
+    bound: set[str] = set()
+    affected: set[str] = set()
     try:
-        tree = ast.parse(statement_str)
+        tree = ast.parse(statement.decode("utf-8", errors="ignore"))
     except (SyntaxError, ValueError):
-        return set()
+        return _StatementBindings(bound, affected)
 
-    names: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names.update(alias.asname or alias.name.split(".", maxsplit=1)[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            names.update(alias.asname or alias.name for alias in node.names)
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                name = alias.asname or (alias.name.partition(".")[0] if isinstance(node, ast.Import) else alias.name)
+                bound.add(name)
+                affected.add(name)
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
-                names.update(_assignment_target_names(target))
-                names.update(_assignment_target_root_names(target))
-    return names
-
-
-def _statement_bound_names(statement: bytes) -> set[str]:
-    statement_str, _byte_offsets = _decode_utf8_with_byte_offsets(statement)
-    try:
-        tree = ast.parse(statement_str)
-    except (SyntaxError, ValueError):
-        return set()
-
-    names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names.update(alias.asname or alias.name.split(".", maxsplit=1)[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            names.update(alias.asname or alias.name for alias in node.names)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                names.update(_assignment_target_names(target))
-    return names
-
-
-def _statement_referenced_names(statement: bytes) -> set[str]:
-    statement_str, _byte_offsets = _decode_utf8_with_byte_offsets(statement)
-    try:
-        tree = ast.parse(statement_str)
-    except (SyntaxError, ValueError):
-        return set()
-    return {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
-
-
-def _drop_context_statement_index(context: list[bytes]) -> int:
-    later_references: set[str] = set()
-    for index in range(len(context) - 1, -1, -1):
-        if _is_deferred_annotations_directive(context[index]):
-            continue
-        defined_names = _statement_defined_names(context[index])
-        if defined_names.isdisjoint(later_references):
-            return index
-        later_references.difference_update(defined_names)
-        later_references.update(_statement_referenced_names(context[index]))
-    return len(context)
-
-
-def _prefix_context_binding_names(context: bytes) -> set[str]:
-    code_str, _byte_offsets = _decode_utf8_with_byte_offsets(context)
-    try:
-        tree = ast.parse(code_str)
-    except (SyntaxError, ValueError):
-        return set()
-
-    names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names.update(alias.asname or alias.name.split(".", maxsplit=1)[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            names.update(alias.asname or alias.name for alias in node.names)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                names.update(_assignment_target_names(target))
-    return names
+                direct = _assignment_target_names(target)
+                bound.update(direct)
+                affected.update(direct)
+                affected.update(_assignment_target_names(target, include_roots=True))
+    return _StatementBindings(bound, affected)
 
 
 def _is_deferred_annotations_directive(statement: bytes) -> bool:
@@ -9883,31 +9358,38 @@ def _priority_prefix_contexts_at_offsets(data: bytes, offsets: list[int]) -> dic
                 compact_alias_expressions.pop(binding_name, None)
 
         current_context = b"".join(context)
+        bindings = None
         if (
             not compact_priority_statement
             and not preserves_deferred_annotations
             and not _is_priority_prefix_context_statement(current_context, statement, active_priority_names)
-            and not _is_prefix_context_shadow_statement(current_context, statement)
         ):
-            multiline_quote = statement_line_quote
-            index += 1
-            continue
+            context_names = _statement_bindings(current_context).bound if current_context else set()
+            if not context_names or (bindings := _statement_bindings(statement)).affected.isdisjoint(context_names):
+                multiline_quote = statement_line_quote
+                index += 1
+                continue
         if len(statement) > _MAX_EMBEDDED_PYTHON_IMPORT_CONTEXT_BYTES:
             index += 1
             continue
         while context and context_size + len(statement) > _MAX_EMBEDDED_PYTHON_IMPORT_CONTEXT_BYTES:
-            drop_index = (
-                next(
+            if compact_priority_statement:
+                drop_index = next(
                     (
-                        context_index
-                        for context_index, context_statement in enumerate(context)
-                        if _simple_forwarded_alias_assignment(context_statement) is not None
+                        i
+                        for i, previous in enumerate(context)
+                        if _simple_forwarded_alias_assignment(previous) is not None
                     ),
                     len(context),
                 )
-                if compact_priority_statement
-                else _drop_context_statement_index([*context, statement])
-            )
+            elif _is_deferred_annotations_directive(statement):
+                drop_index = next(
+                    (i for i in reversed(range(len(context))) if not _is_deferred_annotations_directive(context[i])),
+                    len(context),
+                )
+            else:
+                # Keep the whole prefix when appending an ordinary import or shadowing statement.
+                break
             if drop_index >= len(context):
                 break
             context_size -= len(context.pop(drop_index))
@@ -9918,8 +9400,7 @@ def _priority_prefix_contexts_at_offsets(data: bytes, offsets: list[int]) -> dic
             bound_names = defined_names
             priority_aliases: set[str] = set()
         else:
-            defined_names = _statement_defined_names(statement)
-            bound_names = _statement_bound_names(statement)
+            bound_names, defined_names = bindings or _statement_bindings(statement)
             priority_aliases = (
                 {alias.decode("utf-8") for alias in _priority_import_aliases(statement)}
                 if re.match(rb"\s*(?:import|from)\b", statement) is not None
@@ -10220,6 +9701,57 @@ def _parsed_real_spans(
     return parsed_spans
 
 
+def _compact_mapping_write_predicate(
+    target_name: str,
+    is_mapping: Callable[[ast.AST], bool],
+    dict_descriptors: set[str],
+    update_aliases: set[str],
+    setitem_aliases: set[str],
+    *,
+    dotted_descriptors: bool = False,
+) -> Callable[[ast.Call], bool]:
+    def writes_name(call: ast.Call) -> bool:
+        arguments = call.args
+        if isinstance(call.func, ast.Attribute):
+            receiver = call.func.value
+            if not is_mapping(receiver):
+                if not dotted_descriptors and not isinstance(receiver, ast.Name):
+                    return False
+                if (
+                    _simple_reference_name(receiver) not in dict_descriptors
+                    or not arguments
+                    or not is_mapping(arguments[0])
+                ):
+                    return False
+                arguments = arguments[1:]
+            method = call.func.attr
+        elif isinstance(call.func, ast.Name) and call.func.id in update_aliases:
+            method = "update"
+        elif isinstance(call.func, ast.Name) and call.func.id in setitem_aliases:
+            method = "__setitem__"
+        else:
+            return False
+
+        if method == "update":
+            if any(keyword.arg == target_name for keyword in call.keywords):
+                return True
+            if any(name == target_name for argument in arguments for name, _ in _literal_mapping_items(argument)):
+                return True
+            return any(
+                name == target_name
+                for keyword in call.keywords
+                if keyword.arg is None
+                for name, _ in _literal_mapping_items(keyword.value)
+            )
+        return (
+            method in {"__setitem__", "setdefault"}
+            and bool(arguments)
+            and _static_getattr_member_name(arguments[0]) == target_name
+        )
+
+    return writes_name
+
+
 def _compact_snippet_mutates_module_name(
     tree: ast.Module,
     target_name: str,
@@ -10231,6 +9763,13 @@ def _compact_snippet_mutates_module_name(
     module_mapping_aliases: set[str] = set()
     module_mapping_update_aliases: set[str] = set()
     module_mapping_setitem_aliases: set[str] = set()
+    alias_groups = (
+        namespace_helper_aliases,
+        dict_descriptor_aliases,
+        module_mapping_aliases,
+        module_mapping_update_aliases,
+        module_mapping_setitem_aliases,
+    )
 
     def is_module_mapping(node: ast.AST) -> bool:
         return (isinstance(node, ast.Name) and node.id in module_mapping_aliases) or (
@@ -10241,56 +9780,24 @@ def _compact_snippet_mutates_module_name(
             and not node.keywords
         )
 
-    def static_target_key(node: ast.AST) -> bool:
-        return _static_getattr_member_name(node) == target_name
+    call_writes_target = _compact_mapping_write_predicate(
+        target_name,
+        is_module_mapping,
+        dict_descriptor_aliases,
+        module_mapping_update_aliases,
+        module_mapping_setitem_aliases,
+    )
 
-    def update_writes_target(arguments: Sequence[ast.AST], keywords: Sequence[ast.keyword]) -> bool:
-        if any(keyword.arg == target_name for keyword in keywords):
-            return True
-        if any(
-            isinstance(argument, ast.Dict) and any(key is not None and static_target_key(key) for key in argument.keys)
-            for argument in arguments
-        ):
-            return True
-        return any(
-            keyword.arg is None
-            and isinstance(keyword.value, ast.Dict)
-            and any(key is not None and static_target_key(key) for key in keyword.value.keys)
-            for keyword in keywords
+    def target_writes_name(target: ast.AST) -> bool:
+        return (
+            isinstance(target, ast.Subscript)
+            and is_module_mapping(target.value)
+            and _static_getattr_member_name(target.slice) == target_name
         )
 
-    def call_writes_print(call: ast.Call) -> bool:
-        method: str | None = None
-        arguments = call.args
-        if isinstance(call.func, ast.Attribute) and is_module_mapping(call.func.value):
-            method = call.func.attr
-        elif isinstance(call.func, ast.Name):
-            if call.func.id in module_mapping_update_aliases:
-                method = "update"
-            elif call.func.id in module_mapping_setitem_aliases:
-                method = "__setitem__"
-        elif (
-            isinstance(call.func, ast.Attribute)
-            and isinstance(call.func.value, ast.Name)
-            and call.func.value.id in dict_descriptor_aliases
-            and call.args
-            and is_module_mapping(call.args[0])
-        ):
-            method = call.func.attr
-            arguments = call.args[1:]
-        if method == "update":
-            return update_writes_target(arguments, call.keywords)
-        return method in {"__setitem__", "setdefault"} and bool(arguments) and static_target_key(arguments[0])
-
-    def target_writes_print(target: ast.AST) -> bool:
-        return isinstance(target, ast.Subscript) and is_module_mapping(target.value) and static_target_key(target.slice)
-
     def clear_alias(name: str) -> None:
-        namespace_helper_aliases.discard(name)
-        dict_descriptor_aliases.discard(name)
-        module_mapping_aliases.discard(name)
-        module_mapping_update_aliases.discard(name)
-        module_mapping_setitem_aliases.discard(name)
+        for group in alias_groups:
+            group.discard(name)
 
     def bind_alias(name: str, value: ast.AST | None) -> None:
         helper_reference = _simple_reference_name(value) if value is not None else None
@@ -10313,30 +9820,6 @@ def _compact_snippet_mutates_module_name(
         elif setitem_value:
             module_mapping_setitem_aliases.add(name)
 
-    def state_snapshot() -> tuple[set[str], set[str], set[str], set[str], set[str]]:
-        return (
-            set(namespace_helper_aliases),
-            set(dict_descriptor_aliases),
-            set(module_mapping_aliases),
-            set(module_mapping_update_aliases),
-            set(module_mapping_setitem_aliases),
-        )
-
-    def restore_state(state: tuple[set[str], set[str], set[str], set[str], set[str]]) -> None:
-        for current, saved in zip(
-            (
-                namespace_helper_aliases,
-                dict_descriptor_aliases,
-                module_mapping_aliases,
-                module_mapping_update_aliases,
-                module_mapping_setitem_aliases,
-            ),
-            state,
-            strict=True,
-        ):
-            current.clear()
-            current.update(saved)
-
     def scan_statements(statements: Sequence[ast.stmt]) -> bool:
         for statement in statements:
             targets: Sequence[ast.AST] = []
@@ -10347,31 +9830,27 @@ def _compact_snippet_mutates_module_name(
             elif isinstance(statement, (ast.AnnAssign, ast.AugAssign)):
                 targets = [statement.target]
                 value = statement.value
-            if any(target_writes_print(target) for target in targets):
+            if any(target_writes_name(target) for target in targets):
                 return True
             for expression in _deterministically_evaluated_statement_expressions(
                 statement,
                 evaluate_annotations=evaluate_annotations,
             ):
-                if any(call_writes_print(call) for call in _deterministically_executed_expression_calls(expression)):
+                if any(call_writes_target(call) for call in _deterministically_executed_expression_calls(expression)):
                     return True
             if isinstance(statement, ast.If) and _static_late_truth_value(statement.test) is None:
-                initial_state = state_snapshot()
-                branch_states: list[tuple[set[str], set[str], set[str], set[str], set[str]]] = []
-                for branch in (statement.body, statement.orelse):
-                    restore_state(initial_state)
-                    if scan_statements(_compact_deterministically_executed_statements(branch)):
-                        return True
-                    branch_states.append(state_snapshot())
-                restore_state(
-                    (
-                        set().union(*(state[0] for state in branch_states)),
-                        set().union(*(state[1] for state in branch_states)),
-                        set().union(*(state[2] for state in branch_states)),
-                        set().union(*(state[3] for state in branch_states)),
-                        set().union(*(state[4] for state in branch_states)),
-                    )
-                )
+                initial = [group.copy() for group in alias_groups]
+                if scan_statements(_compact_deterministically_executed_statements(statement.body)):
+                    return True
+                body = [group.copy() for group in alias_groups]
+                for group, saved in zip(alias_groups, initial, strict=True):
+                    group.clear()
+                    group.update(saved)
+                if scan_statements(_compact_deterministically_executed_statements(statement.orelse)):
+                    return True
+                # A name can denote different alias kinds in the two branches.
+                for group, saved in zip(alias_groups, body, strict=True):
+                    group.update(saved)
                 continue
             if len(targets) == 1 and isinstance(targets[0], ast.Name):
                 bind_alias(targets[0].id, value)
@@ -10396,44 +9875,37 @@ def _is_conditionally_evaluated_expression(
     parents: Mapping[ast.AST, ast.AST],
 ) -> bool:
     current = node
+    child: ast.AST | None = None
     while current in parents:
         parent = parents[current]
-        if isinstance(parent, ast.BoolOp):
-            branch = current
-            while branch not in parent.values and branch in parents:
-                branch = parents[branch]
-            if branch in parent.values:
-                index = parent.values.index(branch)
-                preceding = parent.values[:index]
-                if isinstance(parent.op, ast.And):
-                    if any(_static_late_truth_value(value) is not True for value in preceding):
-                        return True
-                elif any(_static_late_truth_value(value) is not False for value in preceding):
-                    return True
+        if isinstance(parent, ast.BoolOp) and isinstance(current, ast.expr):
+            preceding = parent.values[: parent.values.index(current)]
+            required = isinstance(parent.op, ast.And)
+            if any(_static_late_truth_value(value) is not required for value in preceding):
+                return True
         elif isinstance(parent, ast.IfExp) and _static_late_truth_value(parent.test) is None:
             if current is not parent.test:
                 return True
-        elif isinstance(parent, (ast.ListComp, ast.SetComp, ast.DictComp)):
-            first_iter = parent.generators[0].iter
-            if node is first_iter or node in ast.walk(first_iter):
-                current = parent
+        elif isinstance(parent, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # The first iterable is evaluated in the enclosing scope. For
+            # other inputs, child is the iterator or filter on the path.
+            first = parent.generators[0]
+            if current is first and child is first.iter:
+                child, current = current, parent
                 continue
-            definitely_reached = True
+            if isinstance(parent, ast.GeneratorExp):
+                return True
             for generator in parent.generators:
-                if node is generator.iter or node in ast.walk(generator.iter):
-                    return not definitely_reached
-                definitely_reached = definitely_reached and _static_late_iter_truth(generator.iter) is True
+                if child is generator.iter:
+                    return False
+                if _static_late_iter_truth(generator.iter) is not True:
+                    return True
                 for condition in generator.ifs:
-                    if node is condition or node in ast.walk(condition):
-                        return not definitely_reached
-                    definitely_reached = definitely_reached and _static_late_truth_value(condition) is True
-            if not definitely_reached:
-                return True
-        elif isinstance(parent, ast.GeneratorExp):
-            first_iter = parent.generators[0].iter
-            if node is not first_iter and node not in ast.walk(first_iter):
-                return True
-        current = parent
+                    if child is condition:
+                        return False
+                    if _static_late_truth_value(condition) is not True:
+                        return True
+        child, current = current, parent
     return False
 
 
@@ -10664,16 +10136,34 @@ def _compact_builtins_mutation_alias_state(
     )
 
 
+def _parse_compact_body(code_str: str) -> ast.Module | None:
+    """Parse the complete snippet, allowing leading NUL padding but no partial-source recovery."""
+    try:
+        return ast.parse(textwrap.dedent(code_str.lstrip("\x00")))
+    except (RecursionError, SyntaxError, ValueError):
+        return None
+
+
+def _compact_binds_name(node: ast.AST, name: str) -> bool:
+    if isinstance(node, ast.Name):
+        return isinstance(node.ctx, ast.Store) and node.id == name
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return node.name == name
+    return isinstance(node, (ast.Import, ast.ImportFrom)) and any(
+        (alias.asname or alias.name.split(".", maxsplit=1)[0]) == name for alias in node.names
+    )
+
+
 def _compact_snippet_has_shadowed_print(code_str: str, tree: ast.AST | None = None) -> bool:
     if tree is None:
-        try:
-            tree = ast.parse(textwrap.dedent(code_str.lstrip("\x00")))
-        except (RecursionError, SyntaxError, ValueError):
-            return True
-    if not isinstance(tree, ast.Module) or _compact_snippet_mutates_module_name(
+        tree = _parse_compact_body(code_str)
+    if not isinstance(tree, ast.Module):
+        return True
+    evaluate_annotations = not _source_defers_annotations(code_str.encode("utf-8"))
+    if _compact_snippet_mutates_module_name(
         tree,
         "print",
-        evaluate_annotations=not _source_defers_annotations(code_str.encode("utf-8")),
+        evaluate_annotations=evaluate_annotations,
     ):
         return True
     (
@@ -10685,7 +10175,7 @@ def _compact_snippet_has_shadowed_print(code_str: str, tree: ast.AST | None = No
         mapping_setitem_aliases,
     ) = _compact_builtins_mutation_alias_state(tree)
     if "print" in _late_mutated_truthy_builtin_names(
-        code_str.encode("utf-8"),
+        _parse_replay_statement(code_str.encode("utf-8")),
         builtins_aliases,
         set(),
         builtin_dict_mapping_aliases=mapping_aliases,
@@ -10701,36 +10191,31 @@ def _compact_snippet_has_shadowed_print(code_str: str, tree: ast.AST | None = No
         for statement in _compact_deterministically_executed_statements(tree.body)
         for expression in _deterministically_evaluated_statement_expressions(
             statement,
-            evaluate_annotations=not _source_defers_annotations(code_str.encode("utf-8")),
+            evaluate_annotations=evaluate_annotations,
         )
         for named_expression in _deterministic_named_expressions(expression)
     }
     for node in ast.walk(tree):
-        if not _is_compact_module_scope_node(node, parents, executed_statement_ids):
-            continue
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == "print":
-            parent = parents.get(node)
-            if isinstance(parent, ast.NamedExpr) and id(parent) not in deterministic_named_expression_ids:
-                ancestor: ast.AST = parent
-                enclosing_generator: ast.GeneratorExp | None = None
-                while ancestor in parents:
-                    ancestor = parents[ancestor]
-                    if isinstance(ancestor, ast.GeneratorExp):
-                        enclosing_generator = ancestor
-                        break
-                if enclosing_generator is None or any(
-                    _static_late_iter_truth(generator.iter) is False
-                    or any(_static_late_truth_value(condition) is False for condition in generator.ifs)
-                    for generator in enclosing_generator.generators
-                ):
-                    continue
-            return True
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == "print":
-            return True
-        if isinstance(node, (ast.Import, ast.ImportFrom)) and any(
-            (alias.asname or alias.name.split(".", maxsplit=1)[0]) == "print" for alias in node.names
+        if not _compact_binds_name(node, "print") or not _is_compact_module_scope_node(
+            node, parents, executed_statement_ids
         ):
-            return True
+            continue
+        parent = parents.get(node)
+        if isinstance(parent, ast.NamedExpr) and id(parent) not in deterministic_named_expression_ids:
+            ancestor: ast.AST = parent
+            enclosing_generator: ast.GeneratorExp | None = None
+            while ancestor in parents:
+                ancestor = parents[ancestor]
+                if isinstance(ancestor, ast.GeneratorExp):
+                    enclosing_generator = ancestor
+                    break
+            if enclosing_generator is None or any(
+                _static_late_iter_truth(generator.iter) is False
+                or any(_static_late_truth_value(condition) is False for condition in generator.ifs)
+                for generator in enclosing_generator.generators
+            ):
+                continue
+        return True
     return False
 
 
@@ -10872,63 +10357,28 @@ def _compact_snippet_shadowed_setattr_references(tree: ast.AST) -> set[str]:
 
     is_builtins_mapping = _compact_builtins_mapping_predicate(mapping_aliases, builtins_aliases, vars_helper_aliases)
 
-    def update_writes_setattr(arguments: Sequence[ast.AST], keywords: Sequence[ast.keyword]) -> bool:
-        if any(keyword.arg == "setattr" for keyword in keywords):
-            return True
-        if any(
-            isinstance(argument, ast.Dict)
-            and any(key is not None and _static_getattr_member_name(key) == "setattr" for key in argument.keys)
-            for argument in arguments
-        ):
-            return True
-        return any(
-            keyword.arg is None
-            and isinstance(keyword.value, ast.Dict)
-            and any(key is not None and _static_getattr_member_name(key) == "setattr" for key in keyword.value.keys)
-            for keyword in keywords
-        )
-
-    def call_writes_setattr(call: ast.Call) -> bool:
-        method: str | None = None
-        arguments = call.args
-        if isinstance(call.func, ast.Attribute) and is_builtins_mapping(call.func.value):
-            method = call.func.attr
-        elif isinstance(call.func, ast.Name) and call.func.id in mapping_update_aliases:
-            method = "update"
-        elif isinstance(call.func, ast.Name) and call.func.id in mapping_setitem_aliases:
-            method = "__setitem__"
-        elif (
-            isinstance(call.func, ast.Attribute)
-            and _simple_reference_name(call.func.value) in dict_descriptor_aliases
-            and call.args
-            and is_builtins_mapping(call.args[0])
-        ):
-            method = call.func.attr
-            arguments = call.args[1:]
-        if method == "update":
-            return update_writes_setattr(arguments, call.keywords)
-        return (
-            method in {"__setitem__", "setdefault"}
-            and bool(arguments)
-            and _static_getattr_member_name(arguments[0]) == "setattr"
-        )
+    call_writes_setattr = _compact_mapping_write_predicate(
+        "setattr",
+        is_builtins_mapping,
+        dict_descriptor_aliases,
+        mapping_update_aliases,
+        mapping_setitem_aliases,
+        dotted_descriptors=True,
+    )
 
     for node in ast.walk(tree):
+        local_binding = _compact_binds_name(node, "setattr")
+        member_store = isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, ast.Store)
+        if not local_binding and not member_store and not isinstance(node, ast.Call):
+            continue
         if not _is_compact_module_scope_node(node, parents, executed_statement_ids):
             continue
+        if local_binding:
+            local_setattr_shadowed = True
         if isinstance(node, ast.Call) and call_writes_setattr(node):
             builtins_setattr_shadowed = True
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == "setattr":
-            local_setattr_shadowed = True
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == "setattr":
-            local_setattr_shadowed = True
-        if isinstance(node, (ast.Import, ast.ImportFrom)) and any(
-            (alias.asname or alias.name.split(".", maxsplit=1)[0]) == "setattr" for alias in node.names
-        ):
-            local_setattr_shadowed = True
         if (
             isinstance(node, ast.Attribute)
-            and isinstance(node.ctx, ast.Store)
             and node.attr == "setattr"
             and isinstance(node.value, ast.Name)
             and node.value.id in builtins_aliases
@@ -10936,7 +10386,6 @@ def _compact_snippet_shadowed_setattr_references(tree: ast.AST) -> set[str]:
             builtins_setattr_shadowed = True
         if (
             isinstance(node, ast.Subscript)
-            and isinstance(node.ctx, ast.Store)
             and _static_getattr_member_name(node.slice) == "setattr"
             and (
                 (isinstance(node.value, ast.Name) and node.value.id == "__builtins__")
@@ -10961,10 +10410,10 @@ def _compact_snippet_shadowed_setattr_references(tree: ast.AST) -> set[str]:
     return shadowed_references
 
 
-def _compact_snippet_shadowed_setattr_references_by_statement(
-    statements: Sequence[ast.stmt],
+def _shadowed_attr_helpers_by_statement(
+    statements: Sequence[ast.stmt], helper: Literal["setattr", "delattr"]
 ) -> dict[int, set[str]]:
-    relevant_references = {"setattr", "builtins.setattr", "__builtins__.setattr"}
+    relevant_references = {helper, f"builtins.{helper}", f"__builtins__.{helper}"}
     shadowed_by_statement: dict[int, set[str]] = {}
     for index, statement in enumerate(statements):
         if not any(
@@ -10973,22 +10422,10 @@ def _compact_snippet_shadowed_setattr_references_by_statement(
         ):
             continue
         prefix_tree = ast.Module(body=list(statements[: index + 1]), type_ignores=[])
-        shadowed_by_statement[id(statement)] = _compact_snippet_shadowed_setattr_references(prefix_tree)
-    return shadowed_by_statement
-
-
-def _compact_snippet_shadowed_delattr_references_by_statement(
-    statements: Sequence[ast.stmt],
-) -> dict[int, set[str]]:
-    relevant_references = {"delattr", "builtins.delattr", "__builtins__.delattr"}
-    shadowed_by_statement: dict[int, set[str]] = {}
-    for index, statement in enumerate(statements):
-        if not any(
-            isinstance(node, ast.Call) and _simple_reference_name(node.func) in relevant_references
-            for node in ast.walk(statement)
-        ):
+        if helper == "setattr":
+            shadowed_by_statement[id(statement)] = _compact_snippet_shadowed_setattr_references(prefix_tree)
             continue
-        prefix_tree = ast.Module(body=list(statements[: index + 1]), type_ignores=[])
+
         source = ast.unparse(prefix_tree)
         parents, executed_statement_ids = _compact_module_scope_context(prefix_tree)
         local_shadowed = _compact_snippet_mutates_module_name(
@@ -10996,55 +10433,20 @@ def _compact_snippet_shadowed_delattr_references_by_statement(
             "delattr",
             evaluate_annotations=not _source_defers_annotations(source.encode("utf-8")),
         ) or any(
-            _is_compact_module_scope_node(node, parents, executed_statement_ids)
-            and (
-                (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == "delattr")
-                or (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == "delattr")
-                or (
-                    isinstance(node, (ast.Import, ast.ImportFrom))
-                    and any((alias.asname or alias.name.split(".", maxsplit=1)[0]) == "delattr" for alias in node.names)
-                )
-            )
+            _compact_binds_name(node, "delattr")
+            and _is_compact_module_scope_node(node, parents, executed_statement_ids)
             for node in ast.walk(prefix_tree)
         )
-        (
-            builtins_aliases,
-            vars_helper_aliases,
-            dict_descriptor_aliases,
-            mapping_aliases,
-            mapping_update_aliases,
-            mapping_setitem_aliases,
-        ) = _compact_builtins_mutation_alias_state(prefix_tree)
-        builtins_shadowed = "delattr" in _late_mutated_truthy_builtin_names(
-            source.encode("utf-8"),
-            builtins_aliases,
-            set(),
-            builtin_dict_mapping_aliases=mapping_aliases,
-            builtin_dict_descriptor_aliases=dict_descriptor_aliases,
-            builtin_dict_mapping_update_aliases=mapping_update_aliases,
-            builtin_dict_mapping_setitem_aliases=mapping_setitem_aliases,
-            canonical_builtin_helper_aliases=dict.fromkeys(vars_helper_aliases, "vars"),
-        )
-        shadowed_references: set[str] = set()
-        if local_shadowed or builtins_shadowed:
-            shadowed_references.add("delattr")
-        if builtins_shadowed:
-            shadowed_references.update({"builtins.delattr", "__builtins__.delattr"})
-        shadowed_by_statement[id(statement)] = shadowed_references
+        shadowed_by_statement[id(statement)] = {"delattr"} if local_shadowed else set()
     return shadowed_by_statement
 
 
 def _compact_snippet_deleted_print_setdefault_members(
-    code_str: str,
-    inherited_runpy_aliases: frozenset[str] = frozenset(),
+    code_str: str, tree: ast.Module, inherited_runpy_aliases: frozenset[str]
 ) -> set[str]:
     if "setdefault" not in code_str or "print" not in code_str:
         return set()
     source = textwrap.dedent(code_str.lstrip("\x00"))
-    try:
-        tree = ast.parse(source)
-    except (RecursionError, SyntaxError, ValueError):
-        return set()
     if _compact_snippet_has_shadowed_print(code_str, tree):
         return set()
     runpy_aliases = set(inherited_runpy_aliases)
@@ -11074,8 +10476,7 @@ def _compact_snippet_deleted_print_setdefault_members(
             )
         )
 
-    def record_item(key_node: ast.AST, _value_node: ast.AST) -> None:
-        member_name = _runpy_static_member_key(key_node)
+    def record_item(member_name: str | None, _value_node: ast.AST) -> None:
         if member_name in _RUNPY_PRIORITY_MEMBER_NAMES:
             deleted_members.discard(member_name)
             safe_members.discard(member_name)
@@ -11126,14 +10527,7 @@ def _compact_snippet_deleted_print_setdefault_members(
                 deleted_members.discard(member_name)
                 safe_members.discard(member_name)
         elif method in {"update", "__ior__"}:
-            for argument in arguments:
-                _replay_static_update_items(argument, record_item, invalidate_all)
-            for keyword in call.keywords:
-                if keyword.arg is None:
-                    _replay_static_update_items(keyword.value, record_item, invalidate_all)
-                elif keyword.arg in _RUNPY_PRIORITY_MEMBER_NAMES:
-                    deleted_members.discard(keyword.arg)
-                    safe_members.discard(keyword.arg)
+            _replay_static_update_call(arguments, call.keywords, record_item, invalidate_all)
         elif (
             method == "setdefault"
             and len(arguments) >= 2
@@ -11364,6 +10758,46 @@ def _is_sys_modules_mapping(
     )
 
 
+def _invalidate_sys_modules_assignment(
+    target: ast.AST,
+    sys_aliases: Collection[str],
+    modules_aliases: Collection[str],
+    invalidate: Callable[[str | None], None],
+) -> None:
+    if isinstance(target, ast.Subscript) and _is_sys_modules_mapping(target.value, sys_aliases, modules_aliases):
+        invalidate(_static_getattr_member_name(target.slice))
+
+
+def _invalidate_sys_modules_update(
+    call: ast.Call,
+    sys_aliases: Collection[str],
+    modules_aliases: Collection[str],
+    invalidate: Callable[[str | None], None],
+    *,
+    cached_modules: Collection[str] | None = None,
+) -> bool:
+    if not isinstance(call.func, ast.Attribute) or not _is_sys_modules_mapping(
+        call.func.value, sys_aliases, modules_aliases
+    ):
+        return False
+    method = call.func.attr
+    if method == "__setitem__" and len(call.args) >= 2:
+        invalidate(_static_getattr_member_name(call.args[0]))
+        return True
+    # Only typed replay tracks which modules already have a cached identity.
+    if method == "setdefault" and cached_modules is not None and len(call.args) >= 2:
+        name = _static_getattr_member_name(call.args[0])
+        if name not in cached_modules:
+            invalidate(name)
+        return True
+    if method not in {"update", "__ior__"}:
+        return False
+    _replay_static_update_call(
+        call.args, call.keywords, lambda name, _value: invalidate(name), lambda: invalidate(None)
+    )
+    return True
+
+
 def _module_alias_clearer(*aliases: set[str]) -> Callable[[ast.AST], None]:
     def clear_target(target: ast.AST) -> None:
         if isinstance(target, ast.Name):
@@ -11413,12 +10847,14 @@ def _reload_target_handlers(
 def _compact_snippet_runpy_print_overwrite_calls(
     code_str: str,
     inherited_runpy_aliases: frozenset[str] = frozenset(),
+    *,
+    tree: ast.Module | None = None,
 ) -> set[tuple[str, str]]:
-    source = textwrap.dedent(code_str.lstrip("\x00"))
-    try:
-        tree = ast.parse(source)
-    except (RecursionError, SyntaxError, ValueError):
+    if tree is None:
+        tree = _parse_compact_body(code_str)
+    if tree is None:
         return set()
+    source = textwrap.dedent(code_str.lstrip("\x00"))
     deferred_annotations = _source_defers_annotations(source.encode("utf-8"))
     runpy_aliases = set(inherited_runpy_aliases)
     runpy_alias_ids = dict.fromkeys(inherited_runpy_aliases, 0)
@@ -11491,72 +10927,17 @@ def _compact_snippet_runpy_print_overwrite_calls(
         record_member_value(module_id, member_name, value, conditional=conditional)
 
     def record_update(module_id: int, call: ast.Call, *, conditional: bool) -> None:
-        def record_item(key_node: ast.AST, value_node: ast.AST) -> None:
-            record_member_value(
-                module_id,
-                _runpy_static_member_key(key_node),
-                value_node,
-                conditional=conditional,
-            )
-
-        for argument in call.args:
-            _replay_static_update_items(argument, record_item, lambda: invalidate_module(module_id))
-        for keyword in call.keywords:
-            if keyword.arg is None:
-                _replay_static_update_items(keyword.value, record_item, lambda: invalidate_module(module_id))
-            else:
-                record_member_value(module_id, keyword.arg, keyword.value, conditional=conditional)
+        _replay_static_update_call(
+            call.args,
+            call.keywords,
+            lambda name, value: record_member_value(module_id, name, value, conditional=conditional),
+            lambda: invalidate_module(module_id),
+        )
 
     def invalidate_cached_runpy_name(module_name: str | None) -> None:
         nonlocal cached_runpy_id
         if module_name in {"runpy", None}:
             cached_runpy_id = None
-
-    def invalidate_cached_runpy_assignment(
-        target: ast.AST,
-        active_sys_aliases: Collection[str],
-        active_modules_aliases: Collection[str],
-    ) -> None:
-        if isinstance(target, ast.Subscript) and _is_sys_modules_mapping(
-            target.value,
-            active_sys_aliases,
-            active_modules_aliases,
-        ):
-            invalidate_cached_runpy_name(_static_getattr_member_name(target.slice))
-
-    def invalidate_cached_runpy_update(
-        call: ast.Call,
-        active_sys_aliases: Collection[str],
-        active_modules_aliases: Collection[str],
-    ) -> bool:
-        nonlocal cached_runpy_id
-        if not isinstance(call.func, ast.Attribute) or not _is_sys_modules_mapping(
-            call.func.value,
-            active_sys_aliases,
-            active_modules_aliases,
-        ):
-            return False
-        if call.func.attr == "__setitem__" and len(call.args) >= 2:
-            invalidate_cached_runpy_name(_static_getattr_member_name(call.args[0]))
-            return True
-        if call.func.attr not in {"update", "__ior__"}:
-            return False
-
-        def invalidate_item(key_node: ast.AST, _value_node: ast.AST) -> None:
-            invalidate_cached_runpy_name(_static_getattr_member_name(key_node))
-
-        def invalidate_all() -> None:
-            nonlocal cached_runpy_id
-            cached_runpy_id = None
-
-        for argument in call.args:
-            _replay_static_update_items(argument, invalidate_item, invalidate_all)
-        for keyword in call.keywords:
-            if keyword.arg is None:
-                _replay_static_update_items(keyword.value, invalidate_item, invalidate_all)
-            else:
-                invalidate_cached_runpy_name(keyword.arg)
-        return True
 
     def bind_runpy_target(target: ast.AST, value: ast.AST, aliases_before: Mapping[str, int]) -> None:
         if isinstance(target, ast.Name):
@@ -11625,9 +11006,7 @@ def _compact_snippet_runpy_print_overwrite_calls(
         (index for index, statement in enumerate(executed_statements) if id(statement) in shadowed_print_statement_ids),
         len(executed_statements),
     )
-    shadowed_setattr_references_by_statement = _compact_snippet_shadowed_setattr_references_by_statement(
-        executed_statements
-    )
+    shadowed_setattr_references_by_statement = _shadowed_attr_helpers_by_statement(executed_statements, "setattr")
     for statement_index, statement in enumerate(executed_statements):
         current_shadowed_setattr_references = shadowed_setattr_references_by_statement.get(id(statement), set())
         runpy_alias_ids_before = dict(runpy_alias_ids)
@@ -11664,7 +11043,9 @@ def _compact_snippet_runpy_print_overwrite_calls(
                 module_aliases.bind(target, statement.value, module_aliases_before, dotted_importlib=True)
                 bind_reload_target(target, statement.value, reload_aliases_before, module_aliases_before.importlib)
                 record_assignment_target(target, statement.value)
-                invalidate_cached_runpy_assignment(target, module_aliases_before.sys, module_aliases_before.modules)
+                _invalidate_sys_modules_assignment(
+                    target, module_aliases_before.sys, module_aliases_before.modules, invalidate_cached_runpy_name
+                )
         elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
             bind_runpy_target(statement.target, statement.value, runpy_alias_ids_before)
             bind_mapping_target(statement.target, statement.value, mapping_aliases_before)
@@ -11676,10 +11057,8 @@ def _compact_snippet_runpy_print_overwrite_calls(
                 module_aliases_before.importlib,
             )
             record_assignment_target(statement.target, statement.value)
-            invalidate_cached_runpy_assignment(
-                statement.target,
-                module_aliases_before.sys,
-                module_aliases_before.modules,
+            _invalidate_sys_modules_assignment(
+                statement.target, module_aliases_before.sys, module_aliases_before.modules, invalidate_cached_runpy_name
             )
         elif isinstance(statement, ast.Delete):
             for target in statement.targets:
@@ -11718,18 +11097,18 @@ def _compact_snippet_runpy_print_overwrite_calls(
             if _is_sys_modules_mapping(statement.target, module_aliases_before.sys, module_aliases_before.modules):
                 _replay_static_update_items(
                     statement.value,
-                    lambda key, _value: invalidate_cached_runpy_name(_static_getattr_member_name(key)),
+                    lambda name, _value: invalidate_cached_runpy_name(name),
                     lambda: invalidate_cached_runpy_name("runpy"),
                 )
             elif (module_id := runpy_mapping_id(statement.target)) is not None:
                 replay_module_id = module_id
 
                 def record_replay_item(
-                    key: ast.AST,
+                    name: str | None,
                     value: ast.AST,
                     module_id: int = replay_module_id,
                 ) -> None:
-                    record_member_value(module_id, _runpy_static_member_key(key), value)
+                    record_member_value(module_id, name, value)
 
                 def invalidate_replay_module(module_id: int = replay_module_id) -> None:
                     invalidate_module(module_id)
@@ -11778,7 +11157,9 @@ def _compact_snippet_runpy_print_overwrite_calls(
                     reload_aliases_before,
                     set(active_importlib_aliases),
                 )
-                if invalidate_cached_runpy_update(node, active_sys_aliases, active_sys_modules_aliases):
+                if _invalidate_sys_modules_update(
+                    node, active_sys_aliases, active_sys_modules_aliases, invalidate_cached_runpy_name
+                ):
                     continue
                 if (
                     reference in {"setattr", "builtins.setattr", "__builtins__.setattr"}
@@ -11892,13 +11273,8 @@ def _compact_snippet_runpy_print_overwrite_calls(
 
 
 def _compact_snippet_shadowed_helper_runpy_high_risk_calls(
-    code_str: str,
-    inherited_runpy_aliases: frozenset[str] = frozenset(),
+    code_str: str, tree: ast.Module, inherited_runpy_aliases: frozenset[str]
 ) -> set[tuple[str, str]]:
-    try:
-        tree = ast.parse(textwrap.dedent(code_str.lstrip("\x00")))
-    except (RecursionError, SyntaxError, ValueError):
-        return set()
     print_is_shadowed = _compact_snippet_has_shadowed_print(code_str, tree)
     shadowed_setattr_references = _compact_snippet_shadowed_setattr_references(tree)
     if not print_is_shadowed and not shadowed_setattr_references:
@@ -11909,9 +11285,7 @@ def _compact_snippet_shadowed_helper_runpy_high_risk_calls(
     parents, executed_statement_ids = _compact_module_scope_context(tree)
     executed_statements = _compact_deterministically_executed_statements(tree.body)
     shadowed_print_statement_ids = _compact_snippet_shadowed_print_statement_ids(executed_statements)
-    shadowed_setattr_references_by_statement = _compact_snippet_shadowed_setattr_references_by_statement(
-        executed_statements
-    )
+    shadowed_setattr_references_by_statement = _shadowed_attr_helpers_by_statement(executed_statements, "setattr")
     for statement in executed_statements:
         if not _is_compact_module_scope_node(statement, parents, executed_statement_ids):
             continue
@@ -11963,11 +11337,7 @@ def _compact_snippet_shadowed_helper_runpy_high_risk_calls(
     return high_risk_calls
 
 
-def _compact_snippet_shadowed_setattr_typed_high_risk_calls(code_str: str) -> set[tuple[str, str]]:
-    try:
-        tree = ast.parse(textwrap.dedent(code_str.lstrip("\x00")))
-    except (RecursionError, SyntaxError, ValueError):
-        return set()
+def _compact_snippet_shadowed_setattr_typed_high_risk_calls(tree: ast.Module) -> set[tuple[str, str]]:
     shadowed_setattr_references = _compact_snippet_shadowed_setattr_references(tree)
     if not shadowed_setattr_references:
         return set()
@@ -11990,9 +11360,7 @@ def _compact_snippet_shadowed_setattr_typed_high_risk_calls(code_str: str) -> se
                 typed_aliases.pop(target_name, None)
 
     executed_statements = _compact_deterministically_executed_statements(tree.body)
-    shadowed_setattr_references_by_statement = _compact_snippet_shadowed_setattr_references_by_statement(
-        executed_statements
-    )
+    shadowed_setattr_references_by_statement = _shadowed_attr_helpers_by_statement(executed_statements, "setattr")
     for statement in executed_statements:
         if not _is_compact_module_scope_node(statement, parents, executed_statement_ids):
             continue
@@ -12046,21 +11414,14 @@ def _compact_snippet_shadowed_setattr_typed_high_risk_calls(code_str: str) -> se
 
 
 def _compact_snippet_captured_runpy_high_risk_calls(
-    code_str: str,
-    inherited_runpy_aliases: frozenset[str] = frozenset(),
+    code_str: str, tree: ast.Module, inherited_runpy_aliases: frozenset[str]
 ) -> set[tuple[str, str]]:
     """Return runpy calls reached through aliases captured before a safe member overwrite."""
     if (not inherited_runpy_aliases and "runpy" not in code_str) or "print" not in code_str:
         return set()
-    try:
-        tree = ast.parse(textwrap.dedent(code_str.lstrip("\x00")))
-    except (RecursionError, SyntaxError, ValueError):
-        return set()
     runpy_aliases = set(inherited_runpy_aliases)
     executed_statements = _compact_deterministically_executed_statements(tree.body)
-    shadowed_setattr_references_by_statement = _compact_snippet_shadowed_setattr_references_by_statement(
-        executed_statements
-    )
+    shadowed_setattr_references_by_statement = _shadowed_attr_helpers_by_statement(executed_statements, "setattr")
     first_safe_write: dict[str, int] = {}
     captured_members: dict[str, tuple[str, int]] = {}
     dangerous_calls: set[tuple[str, str]] = set()
@@ -12464,24 +11825,19 @@ def _compact_snippet_typed_print_overwrite_replay(
             for alias in statement.names:
                 if alias.name == "builtins":
                     builtins_aliases.add(alias.asname or "builtins")
-    mutated_truthy_builtins = _late_mutated_truthy_builtin_names(source.encode("utf-8"), builtins_aliases, set())
+    mutated_truthy_builtins = _late_mutated_truthy_builtin_names(
+        _parse_replay_statement(source.encode("utf-8")), builtins_aliases, set()
+    )
     if mutated_truthy_builtins.intersection(_EAGER_LATE_GENERATOR_CONSUMERS):
         return set(), set()
-    module_parents, module_statement_ids = _compact_module_scope_context(tree)
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    executed_statement_ids = {id(statement) for statement in executed_statements}
     local_getattr_shadowed = _compact_snippet_mutates_module_name(
         tree,
         "getattr",
         evaluate_annotations=not deferred_annotations,
     ) or any(
-        _is_compact_module_scope_node(node, module_parents, module_statement_ids)
-        and (
-            (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == "getattr")
-            or (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == "getattr")
-            or (
-                isinstance(node, (ast.Import, ast.ImportFrom))
-                and any((alias.asname or alias.name.split(".", maxsplit=1)[0]) == "getattr" for alias in node.names)
-            )
-        )
+        _compact_binds_name(node, "getattr") and _is_compact_module_scope_node(node, parents, executed_statement_ids)
         for node in ast.walk(tree)
     )
     vars_helper_aliases: set[str] = set()
@@ -12525,7 +11881,6 @@ def _compact_snippet_typed_print_overwrite_replay(
     helper_aliases = {"vars": vars_helper_aliases, "setattr": setattr_helper_aliases, "dict": dict_helper_aliases}
     definite_helper_shadows: set[str] = set()
     possible_helper_shadows: set[str] = set()
-    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
 
     def set_helper_shadowed(helper: str, shadowed: bool, *, conditional: bool = False) -> None:
         if shadowed:
@@ -12685,39 +12040,22 @@ def _compact_snippet_typed_print_overwrite_replay(
                 return uncertain_helper_reference("dict", reference.removesuffix(suffix))
         return False
 
-    def active_dict_update_reference(reference: str | None) -> bool:
-        if reference in dict_update_aliases:
-            return True
-        if reference is None:
-            return False
-        for suffix in (".update", ".__ior__"):
-            if reference.endswith(suffix):
-                return active_helper_reference("dict", reference.removesuffix(suffix))
-        return False
+    def dict_mutator_reference(aliases: set[str], *suffixes: str) -> Callable[[str | None], bool]:
+        def active(reference: str | None) -> bool:
+            if reference in aliases:
+                return True
+            return (
+                reference is not None
+                and reference.endswith(suffixes)
+                and active_helper_reference("dict", reference.rpartition(".")[0])
+            )
 
-    def active_dict_setitem_reference(reference: str | None) -> bool:
-        if reference in dict_setitem_aliases:
-            return True
-        if reference is None or not reference.endswith(".__setitem__"):
-            return False
-        return active_helper_reference("dict", reference.removesuffix(".__setitem__"))
+        return active
 
-    def active_dict_setdefault_reference(reference: str | None) -> bool:
-        if reference in dict_setdefault_aliases:
-            return True
-        if reference is None or not reference.endswith(".setdefault"):
-            return False
-        return active_helper_reference("dict", reference.removesuffix(".setdefault"))
-
-    def active_dict_delete_reference(reference: str | None) -> bool:
-        if reference in dict_delete_aliases:
-            return True
-        if reference is None:
-            return False
-        for suffix in (".pop", ".__delitem__"):
-            if reference.endswith(suffix):
-                return active_helper_reference("dict", reference.removesuffix(suffix))
-        return False
+    active_dict_update_reference = dict_mutator_reference(dict_update_aliases, ".update", ".__ior__")
+    active_dict_setitem_reference = dict_mutator_reference(dict_setitem_aliases, ".__setitem__")
+    active_dict_setdefault_reference = dict_mutator_reference(dict_setdefault_aliases, ".setdefault")
+    active_dict_delete_reference = dict_mutator_reference(dict_delete_aliases, ".pop", ".__delitem__")
 
     def owner_name(
         node: ast.AST,
@@ -13002,79 +12340,18 @@ def _compact_snippet_typed_print_overwrite_replay(
 
     def record_update(owner: tuple[str, int], call: ast.Call, *, conditional: bool = False) -> None:
 
-        def record_item(key_node: ast.AST, value_node: ast.AST) -> None:
-            record_member(
-                owner,
-                _static_getattr_member_name(key_node),
-                value_node,
-                conditional=conditional,
-            )
-
-        for argument in call.args:
-            _replay_static_update_items(argument, record_item, lambda: invalidate_owner_state(owner))
-        for keyword in call.keywords:
-            if keyword.arg is not None:
-                record_member(owner, keyword.arg, keyword.value, conditional=conditional)
-            else:
-                _replay_static_update_items(keyword.value, record_item, lambda: invalidate_owner_state(owner))
+        _replay_static_update_call(
+            call.args,
+            call.keywords,
+            lambda name, value: record_member(owner, name, value, conditional=conditional),
+            lambda: invalidate_owner_state(owner),
+        )
 
     def invalidate_cached_module_name(module_name: str | None) -> None:
         if module_name is None:
             cached_typed_identities.clear()
         elif module_name in {"webbrowser", "ctypes"}:
             cached_typed_identities.pop(module_name, None)
-
-    def invalidate_sys_modules_assignment(
-        target: ast.AST,
-        active_sys_aliases: Collection[str],
-        active_modules_aliases: Collection[str],
-    ) -> None:
-        if isinstance(target, ast.Subscript) and _is_sys_modules_mapping(
-            target.value,
-            active_sys_aliases,
-            active_modules_aliases,
-        ):
-            invalidate_cached_module_name(_static_getattr_member_name(target.slice))
-
-    def invalidate_sys_modules_update(
-        call: ast.Call,
-        active_sys_aliases: Collection[str],
-        active_modules_aliases: Collection[str],
-    ) -> bool:
-        if not isinstance(call.func, ast.Attribute) or not _is_sys_modules_mapping(
-            call.func.value,
-            active_sys_aliases,
-            active_modules_aliases,
-        ):
-            return False
-        if call.func.attr in {"__setitem__", "setdefault"} and len(call.args) >= 2:
-            module_name = _static_getattr_member_name(call.args[0])
-            if call.func.attr == "__setitem__" or module_name not in cached_typed_identities:
-                invalidate_cached_module_name(module_name)
-            return True
-        if call.func.attr not in {"update", "__ior__"}:
-            return False
-        found_static_item = False
-
-        def invalidate_item(key_node: ast.AST, _value_node: ast.AST) -> None:
-            nonlocal found_static_item
-            found_static_item = True
-            invalidate_cached_module_name(_static_getattr_member_name(key_node))
-
-        def invalidate_all() -> None:
-            cached_typed_identities.clear()
-
-        for argument in call.args:
-            _replay_static_update_items(argument, invalidate_item, invalidate_all)
-        for keyword in call.keywords:
-            if keyword.arg is not None:
-                found_static_item = True
-                invalidate_cached_module_name(keyword.arg)
-            else:
-                _replay_static_update_items(keyword.value, invalidate_item, invalidate_all)
-        if not found_static_item and not call.args and not call.keywords:
-            return True
-        return True
 
     def record_typed_call(call: ast.Call, active_aliases: Mapping[str, tuple[str, int]]) -> None:
         if not isinstance(call.func, ast.Attribute) or not isinstance(call.func.value, ast.Name):
@@ -13163,28 +12440,12 @@ def _compact_snippet_typed_print_overwrite_replay(
             record_builtins_helper_assignment(member_name, value, conditional=conditional)
 
     def record_builtins_update(call: ast.Call, *, conditional: bool = False) -> None:
-        def record_item(key_node: ast.AST, value_node: ast.AST) -> None:
-            record_builtins_helper_assignment(
-                _static_getattr_member_name(key_node),
-                value_node,
-                conditional=conditional,
-            )
-
-        for argument in call.args:
-            _replay_static_update_items(
-                argument,
-                record_item,
-                lambda: invalidate_builtins_mapping_helpers(conditional=conditional),
-            )
-        for keyword in call.keywords:
-            if keyword.arg is not None:
-                record_builtins_helper_assignment(keyword.arg, keyword.value, conditional=conditional)
-            else:
-                _replay_static_update_items(
-                    keyword.value,
-                    record_item,
-                    lambda: invalidate_builtins_mapping_helpers(conditional=conditional),
-                )
+        _replay_static_update_call(
+            call.args,
+            call.keywords,
+            lambda name, value: record_builtins_helper_assignment(name, value, conditional=conditional),
+            lambda: invalidate_builtins_mapping_helpers(conditional=conditional),
+        )
 
     def invalidate_builtins_mapping_helpers(*, conditional: bool = False) -> None:
         record_builtins_helper_assignment("dict", ast.Constant(value=None), conditional=conditional)
@@ -13562,6 +12823,75 @@ def _compact_snippet_typed_print_overwrite_replay(
             elif isinstance(node, ast.MatchMapping) and node.rest is not None:
                 invalidate_rebound_target(ast.Name(id=node.rest, ctx=ast.Store()))
 
+    def record_builtins_call(node: ast.Call, reference: str | None, statement: ast.stmt) -> bool:
+        """Replay one builtin write before considering any typed member mutation."""
+        if isinstance(node.func, ast.Name) and node.func.id in builtins_mapping_update_aliases:
+            record_builtins_update(node)
+        elif (
+            isinstance(node.func, ast.Name) and node.func.id in builtins_mapping_setitem_aliases and len(node.args) >= 2
+        ):
+            record_builtins_helper_assignment(_static_getattr_member_name(node.args[0]), node.args[1])
+        elif isinstance(node.func, ast.Name) and node.func.id in builtins_mapping_delete_aliases and node.args:
+            record_builtins_helper_delete(_static_getattr_member_name(node.args[0]))
+        elif active_dict_update_reference(reference) and node.args and is_builtins_mapping(node.args[0]):
+            record_builtins_update(
+                node,
+                conditional=uncertain_dict_mutator_reference(reference),
+            )
+        elif active_dict_setitem_reference(reference) and len(node.args) >= 3 and is_builtins_mapping(node.args[0]):
+            record_builtins_helper_assignment(
+                _static_getattr_member_name(node.args[1]),
+                node.args[2],
+                conditional=uncertain_dict_mutator_reference(reference),
+            )
+        elif active_dict_delete_reference(reference) and len(node.args) >= 2 and is_builtins_mapping(node.args[0]):
+            record_builtins_helper_delete(_static_getattr_member_name(node.args[1]))
+        elif active_dict_setdefault_reference(reference) and len(node.args) >= 3 and is_builtins_mapping(node.args[0]):
+            record_builtins_setdefault(_static_getattr_member_name(node.args[1]), node.args[2])
+        elif (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"update", "__ior__"}
+            and is_builtins_mapping(node.func.value)
+        ):
+            record_builtins_update(node)
+        elif (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "__setitem__"
+            and is_builtins_mapping(node.func.value)
+            and len(node.args) >= 2
+        ):
+            record_builtins_helper_assignment(_static_getattr_member_name(node.args[0]), node.args[1])
+        elif (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"pop", "__delitem__"}
+            and is_builtins_mapping(node.func.value)
+            and node.args
+        ):
+            record_builtins_helper_delete(_static_getattr_member_name(node.args[0]))
+        elif (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "setdefault"
+            and is_builtins_mapping(node.func.value)
+            and len(node.args) >= 2
+        ):
+            record_builtins_setdefault(_static_getattr_member_name(node.args[0]), node.args[1])
+        elif active_helper_reference("setattr", reference) and len(node.args) >= 3 and is_builtins_object(node.args[0]):
+            record_builtins_helper_assignment(
+                _static_getattr_member_name(node.args[1]),
+                node.args[2],
+                conditional=uncertain_helper_reference("setattr", reference),
+            )
+        elif (
+            reference in {"delattr", "builtins.delattr", "__builtins__.delattr"}
+            and reference not in shadowed_delattr_references_by_statement.get(id(statement), set())
+            and len(node.args) >= 2
+            and is_builtins_object(node.args[0])
+        ):
+            record_builtins_helper_delete(_static_getattr_member_name(node.args[1]))
+        else:
+            return False
+        return True
+
     def invalidate_dynamic_bindings(statement: ast.stmt) -> None:
         class BindingVisitor(ast.NodeVisitor):
             def visit_If(self, node: ast.If) -> None:
@@ -13698,88 +13028,7 @@ def _compact_snippet_typed_print_overwrite_replay(
 
             def visit_Call(self, node: ast.Call) -> None:
                 self.generic_visit(node)
-                reference = _simple_reference_name(node.func)
-                if isinstance(node.func, ast.Name) and node.func.id in builtins_mapping_update_aliases:
-                    record_builtins_update(node)
-                elif (
-                    isinstance(node.func, ast.Name)
-                    and node.func.id in builtins_mapping_setitem_aliases
-                    and len(node.args) >= 2
-                ):
-                    record_builtins_helper_assignment(_static_getattr_member_name(node.args[0]), node.args[1])
-                elif isinstance(node.func, ast.Name) and node.func.id in builtins_mapping_delete_aliases and node.args:
-                    record_builtins_helper_delete(_static_getattr_member_name(node.args[0]))
-                elif active_dict_update_reference(reference) and node.args and is_builtins_mapping(node.args[0]):
-                    record_builtins_update(
-                        node,
-                        conditional=uncertain_dict_mutator_reference(reference),
-                    )
-                elif (
-                    active_dict_setitem_reference(reference)
-                    and len(node.args) >= 3
-                    and is_builtins_mapping(node.args[0])
-                ):
-                    record_builtins_helper_assignment(
-                        _static_getattr_member_name(node.args[1]),
-                        node.args[2],
-                        conditional=uncertain_dict_mutator_reference(reference),
-                    )
-                elif (
-                    active_dict_delete_reference(reference)
-                    and len(node.args) >= 2
-                    and is_builtins_mapping(node.args[0])
-                ):
-                    record_builtins_helper_delete(_static_getattr_member_name(node.args[1]))
-                elif (
-                    active_dict_setdefault_reference(reference)
-                    and len(node.args) >= 3
-                    and is_builtins_mapping(node.args[0])
-                ):
-                    record_builtins_setdefault(_static_getattr_member_name(node.args[1]), node.args[2])
-                elif (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in {"update", "__ior__"}
-                    and is_builtins_mapping(node.func.value)
-                ):
-                    record_builtins_update(node)
-                elif (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "__setitem__"
-                    and is_builtins_mapping(node.func.value)
-                    and len(node.args) >= 2
-                ):
-                    record_builtins_helper_assignment(_static_getattr_member_name(node.args[0]), node.args[1])
-                elif (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in {"pop", "__delitem__"}
-                    and is_builtins_mapping(node.func.value)
-                    and node.args
-                ):
-                    record_builtins_helper_delete(_static_getattr_member_name(node.args[0]))
-                elif (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "setdefault"
-                    and is_builtins_mapping(node.func.value)
-                    and len(node.args) >= 2
-                ):
-                    record_builtins_setdefault(_static_getattr_member_name(node.args[0]), node.args[1])
-                elif (
-                    active_helper_reference("setattr", reference)
-                    and len(node.args) >= 3
-                    and is_builtins_object(node.args[0])
-                ):
-                    record_builtins_helper_assignment(
-                        _static_getattr_member_name(node.args[1]),
-                        node.args[2],
-                        conditional=uncertain_helper_reference("setattr", reference),
-                    )
-                elif (
-                    reference in {"delattr", "builtins.delattr", "__builtins__.delattr"}
-                    and reference not in shadowed_delattr_references_by_statement.get(id(statement), set())
-                    and len(node.args) >= 2
-                    and is_builtins_object(node.args[0])
-                ):
-                    record_builtins_helper_delete(_static_getattr_member_name(node.args[1]))
+                record_builtins_call(node, _simple_reference_name(node.func), statement)
 
             def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
                 self.visit(node.iter)
@@ -13841,7 +13090,7 @@ def _compact_snippet_typed_print_overwrite_replay(
                 finally:
                     class_scope_depth -= 1
 
-            visit_Lambda = _visit_lambda_defaults
+            visit_Lambda = _visit_callable_defaults
 
         BindingVisitor().visit(statement)
 
@@ -13905,11 +13154,8 @@ def _compact_snippet_typed_print_overwrite_replay(
             [left & right for left, right in zip(body.definite, otherwise.definite, strict=True)],
         )
 
-    executed_statement_ids = {id(statement) for statement in executed_statements}
     shadowed_print_statement_ids = _compact_snippet_shadowed_print_statement_ids(executed_statements)
-    shadowed_delattr_references_by_statement = _compact_snippet_shadowed_delattr_references_by_statement(
-        executed_statements
-    )
+    shadowed_delattr_references_by_statement = _shadowed_attr_helpers_by_statement(executed_statements, "delattr")
     first_print_shadow_index = next(
         (index for index, statement in enumerate(executed_statements) if id(statement) in shadowed_print_statement_ids),
         len(executed_statements),
@@ -14020,7 +13266,9 @@ def _compact_snippet_typed_print_overwrite_replay(
                     value_builtins_mapping_aliases,
                 )
                 bind_safe_print_alias(target, statement.value)
-                invalidate_sys_modules_assignment(target, module_aliases_before.sys, module_aliases_before.modules)
+                _invalidate_sys_modules_assignment(
+                    target, module_aliases_before.sys, module_aliases_before.modules, invalidate_cached_module_name
+                )
                 if isinstance(target, ast.Name):
                     bind_local_helper_alias(target.id, statement.value)
                     bind_builtins_mapping_alias(target.id, statement.value)
@@ -14043,10 +13291,11 @@ def _compact_snippet_typed_print_overwrite_replay(
                 mapping_aliases_before,
             )
             bind_safe_print_alias(statement.target, statement.value)
-            invalidate_sys_modules_assignment(
+            _invalidate_sys_modules_assignment(
                 statement.target,
                 module_aliases_before.sys,
                 module_aliases_before.modules,
+                invalidate_cached_module_name,
             )
             if isinstance(statement.target, ast.Name):
                 bind_local_helper_alias(statement.target.id, statement.value)
@@ -14101,13 +13350,13 @@ def _compact_snippet_typed_print_overwrite_replay(
             if _is_sys_modules_mapping(statement.target, module_aliases_before.sys, module_aliases_before.modules):
                 _replay_static_update_items(
                     statement.value,
-                    lambda key, _value: invalidate_cached_module_name(_static_getattr_member_name(key)),
+                    lambda name, _value: invalidate_cached_module_name(name),
                     cached_typed_identities.clear,
                 )
             elif is_builtins_mapping(statement.target):
                 _replay_static_update_items(
                     statement.value,
-                    lambda key, value: record_builtins_helper_assignment(_static_getattr_member_name(key), value),
+                    record_builtins_helper_assignment,
                     invalidate_builtins_mapping_helpers,
                 )
             elif (target_owner := owner_name(statement.target)) is not None:
@@ -14120,7 +13369,7 @@ def _compact_snippet_typed_print_overwrite_replay(
 
                 _replay_static_update_items(
                     statement.value,
-                    lambda key, value: record_member(target_owner, _static_getattr_member_name(key), value),
+                    lambda name, value: record_member(target_owner, name, value),
                     invalidate_target_owner,
                 )
         elif isinstance(statement, (ast.For, ast.AsyncFor)):
@@ -14200,7 +13449,13 @@ def _compact_snippet_typed_print_overwrite_replay(
                             safe_called_members.add((owner_name_value, imported_member_name))
                         else:
                             unsafe_called_members.add((owner_name_value, imported_member_name))
-                if invalidate_sys_modules_update(node, active_sys_aliases, active_sys_modules_aliases):
+                if _invalidate_sys_modules_update(
+                    node,
+                    active_sys_aliases,
+                    active_sys_modules_aliases,
+                    invalidate_cached_module_name,
+                    cached_modules=cached_typed_identities,
+                ):
                     continue
                 if (
                     (reload_argument := _static_call_argument(node, 0, "module")) is not None
@@ -14233,99 +13488,7 @@ def _compact_snippet_typed_print_overwrite_replay(
                 }:
                     cached_typed_identities.pop(evicted_owner, None)
                     continue
-                if isinstance(node.func, ast.Name) and node.func.id in builtins_mapping_update_aliases:
-                    record_builtins_update(node)
-                    continue
-                if (
-                    isinstance(node.func, ast.Name)
-                    and node.func.id in builtins_mapping_setitem_aliases
-                    and len(node.args) >= 2
-                ):
-                    record_builtins_helper_assignment(_static_getattr_member_name(node.args[0]), node.args[1])
-                    continue
-                if isinstance(node.func, ast.Name) and node.func.id in builtins_mapping_delete_aliases and node.args:
-                    record_builtins_helper_delete(_static_getattr_member_name(node.args[0]))
-                    continue
-                if active_dict_update_reference(reference) and node.args and is_builtins_mapping(node.args[0]):
-                    record_builtins_update(
-                        node,
-                        conditional=uncertain_dict_mutator_reference(reference),
-                    )
-                    continue
-                if (
-                    active_dict_setitem_reference(reference)
-                    and len(node.args) >= 3
-                    and is_builtins_mapping(node.args[0])
-                ):
-                    record_builtins_helper_assignment(
-                        _static_getattr_member_name(node.args[1]),
-                        node.args[2],
-                        conditional=uncertain_dict_mutator_reference(reference),
-                    )
-                    continue
-                if (
-                    active_dict_delete_reference(reference)
-                    and len(node.args) >= 2
-                    and is_builtins_mapping(node.args[0])
-                ):
-                    record_builtins_helper_delete(_static_getattr_member_name(node.args[1]))
-                    continue
-                if (
-                    active_dict_setdefault_reference(reference)
-                    and len(node.args) >= 3
-                    and is_builtins_mapping(node.args[0])
-                ):
-                    record_builtins_setdefault(_static_getattr_member_name(node.args[1]), node.args[2])
-                    continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in {"update", "__ior__"}
-                    and is_builtins_mapping(node.func.value)
-                ):
-                    record_builtins_update(node)
-                    continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "__setitem__"
-                    and is_builtins_mapping(node.func.value)
-                    and len(node.args) >= 2
-                ):
-                    record_builtins_helper_assignment(_static_getattr_member_name(node.args[0]), node.args[1])
-                    continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in {"pop", "__delitem__"}
-                    and is_builtins_mapping(node.func.value)
-                    and node.args
-                ):
-                    record_builtins_helper_delete(_static_getattr_member_name(node.args[0]))
-                    continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "setdefault"
-                    and is_builtins_mapping(node.func.value)
-                    and len(node.args) >= 2
-                ):
-                    record_builtins_setdefault(_static_getattr_member_name(node.args[0]), node.args[1])
-                    continue
-                if (
-                    active_helper_reference("setattr", reference)
-                    and len(node.args) >= 3
-                    and is_builtins_object(node.args[0])
-                ):
-                    record_builtins_helper_assignment(
-                        _static_getattr_member_name(node.args[1]),
-                        node.args[2],
-                        conditional=uncertain_helper_reference("setattr", reference),
-                    )
-                    continue
-                if (
-                    reference in {"delattr", "builtins.delattr", "__builtins__.delattr"}
-                    and reference not in shadowed_delattr_references_by_statement.get(id(statement), set())
-                    and len(node.args) >= 2
-                    and is_builtins_object(node.args[0])
-                ):
-                    record_builtins_helper_delete(_static_getattr_member_name(node.args[1]))
+                if record_builtins_call(node, reference, statement):
                     continue
                 if (
                     active_helper_reference("setattr", reference)
@@ -14628,7 +13791,8 @@ def _compact_snippet_typed_print_overwrite_replay(
 
 def _compact_snippet_inactive_restore_high_risk_calls(
     code_str: str,
-    inherited_runpy_aliases: frozenset[str] = frozenset(),
+    inherited_runpy_aliases: frozenset[str],
+    direct_overwrite_calls: set[tuple[str, str]],
 ) -> set[tuple[str, str]]:
     source = textwrap.dedent(code_str)
     try:
@@ -14643,22 +13807,8 @@ def _compact_snippet_inactive_restore_high_risk_calls(
     builtins_mapping_update_names: set[str] = set()
     builtins_mapping_setitem_names: set[str] = set()
     runpy_mapping_names: set[str] = set()
-    runpy_mapping_update_names: set[str] = set()
-    runpy_mapping_setitem_names: set[str] = set()
-    runpy_mapping_setdefault_names: set[str] = set()
-    runpy_mapping_delete_names: set[str] = set()
-    dict_descriptor_update_names: set[str] = set()
-    dict_descriptor_setitem_names: set[str] = set()
-    dict_descriptor_setdefault_names: set[str] = set()
-    dict_descriptor_delete_names: set[str] = set()
-    builtins_dict_descriptor_update_names: set[str] = set()
-    builtins_dict_descriptor_setitem_names: set[str] = set()
-    builtins_dict_descriptor_setdefault_names: set[str] = set()
-    builtins_dict_descriptor_delete_names: set[str] = set()
-    inactive_builtins_dict_descriptor_update_names: set[str] = set()
-    inactive_builtins_dict_descriptor_setitem_names: set[str] = set()
-    inactive_builtins_dict_descriptor_setdefault_names: set[str] = set()
-    inactive_builtins_dict_descriptor_delete_names: set[str] = set()
+    mutator_min_args = {"update": 0, "__setitem__": 2, "setdefault": 2, "pop": 1, "__delitem__": 1}
+    runpy_mutator_aliases: dict[str, tuple[_RunpyMutatorOwner, str]] = {}
     builtins_dict_shadowed = False
     local_dict_shadowed = False
     getattr_shadowed = False
@@ -14773,32 +13923,6 @@ def _compact_snippet_inactive_restore_high_risk_calls(
         if module_name in {"runpy", None}:
             runpy_cache_evicted = True
 
-    def record_sys_modules_update(call: ast.Call) -> bool:
-        nonlocal runpy_cache_evicted
-        if not isinstance(call.func, ast.Attribute) or not is_sys_modules_mapping(call.func.value):
-            return False
-        if call.func.attr == "__setitem__" and len(call.args) >= 2:
-            mark_runpy_cache_replaced(_static_getattr_member_name(call.args[0]))
-            return True
-        if call.func.attr not in {"update", "__ior__"}:
-            return False
-
-        def record_item(key_node: ast.AST, _value_node: ast.AST) -> None:
-            mark_runpy_cache_replaced(_static_getattr_member_name(key_node))
-
-        def invalidate_all() -> None:
-            nonlocal runpy_cache_evicted
-            runpy_cache_evicted = True
-
-        for argument in call.args:
-            _replay_static_update_items(argument, record_item, invalidate_all)
-        for keyword in call.keywords:
-            if keyword.arg is None:
-                _replay_static_update_items(keyword.value, record_item, invalidate_all)
-            else:
-                mark_runpy_cache_replaced(keyword.arg)
-        return True
-
     def record_builtins_member_value(member_name: str, value: ast.AST) -> None:
         nonlocal builtins_dict_shadowed, builtins_getattr_shadowed, builtins_vars_shadowed
         value_reference = _simple_reference_name(value)
@@ -14822,7 +13946,7 @@ def _compact_snippet_inactive_restore_high_risk_calls(
                     if dict_key_node is not None and (member_name := builtins_member_name(dict_key_node)) is not None:
                         record_builtins_member_value(member_name, dict_value_node)
 
-    def record_runpy_member_value(member_name: str, value: ast.AST, *, inactive: bool) -> None:
+    def record_runpy_member_value(member_name: str | None, value: ast.AST, *, inactive: bool) -> None:
         if member_name not in _RUNPY_PRIORITY_MEMBER_NAMES:
             return
         if inactive:
@@ -14855,36 +13979,83 @@ def _compact_snippet_inactive_restore_high_risk_calls(
         if member_name in deleted_runpy_members:
             record_runpy_member_value(member_name, value, inactive=inactive)
 
-    def record_runpy_update(
-        call: ast.Call,
-        *,
-        inactive: bool,
-        arguments: list[ast.expr] | None = None,
-    ) -> None:
-        def invalidate_unknown() -> None:
-            if not inactive:
-                safe_runpy_members.clear()
-                deleted_runpy_members.clear()
-                active_state_members_seen.update(_RUNPY_PRIORITY_MEMBER_NAMES)
-
-        def record_item(key_node: ast.AST, value_node: ast.AST) -> None:
-            member_name = _runpy_static_member_key(key_node)
-            if member_name is not None:
-                record_runpy_member_value(member_name, value_node, inactive=inactive)
-
-        update_arguments = call.args if arguments is None else arguments
-        for argument in update_arguments:
-            _replay_static_update_items(argument, record_item, invalidate_unknown)
-        for keyword in call.keywords:
-            if keyword.arg is not None:
-                record_runpy_member_value(keyword.arg, keyword.value, inactive=inactive)
-            else:
-                _replay_static_update_items(keyword.value, record_item, invalidate_unknown)
-
     def invalidate_runpy_mapping_update() -> None:
         safe_runpy_members.clear()
         deleted_runpy_members.clear()
         active_state_members_seen.update(_RUNPY_PRIORITY_MEMBER_NAMES)
+
+    def captured_mutator_owner(node: ast.AST) -> _RunpyMutatorOwner | None:
+        return "mapping" if is_runpy_mapping(node) else dict_descriptor_owner(node)
+
+    def dict_descriptor_owner(node: ast.AST) -> _RunpyMutatorOwner | None:
+        if isinstance(node, ast.Name) and node.id == "dict":
+            return "dict"
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "dict"
+            and isinstance(node.value, ast.Name)
+            and node.value.id in builtins_aliases
+        ):
+            return "builtins.dict"
+        if (
+            isinstance(node, ast.Call)
+            and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id in builtins_aliases
+            and _static_getattr_member_name(node.args[1]) == "dict"
+        ):
+            helper_shadowed = is_shadowed_getattr_helper(_simple_reference_name(node.func))
+            if builtins_dict_shadowed or helper_shadowed:
+                return "inactive"
+            return "builtins.dict"
+        return None
+
+    def record_captured_mutator_call(
+        call: ast.Call, owner: _RunpyMutatorOwner, method: str, *, conditional: bool
+    ) -> None:
+        deleting = method in {"pop", "__delitem__"}
+        # Delete honors capture-time inactivity. Later dict shadowing only affects writes.
+        if deleting and (conditional or owner == "inactive"):
+            return
+        arguments = call.args if owner == "mapping" else call.args[1:]
+        if len(arguments) < mutator_min_args[method]:
+            return
+        if owner != "mapping" and (not call.args or mapping_owner_name(call.args[0]) not in runpy_aliases):
+            return
+        record_mutation(owner, method, arguments, call.keywords)
+
+    def record_mutation(
+        owner: _RunpyMutatorOwner, method: str, arguments: list[ast.expr], keywords: list[ast.keyword]
+    ) -> None:
+        inactive = (
+            owner == "inactive"
+            or (owner == "dict" and local_dict_shadowed)
+            or (owner == "builtins.dict" and builtins_dict_shadowed)
+        )
+        if method == "update":
+
+            def invalidate_unknown() -> None:
+                if not inactive:
+                    invalidate_runpy_mapping_update()
+
+            _replay_static_update_call(
+                arguments,
+                keywords,
+                lambda name, value: record_runpy_member_value(name, value, inactive=inactive),
+                invalidate_unknown,
+            )
+        elif method in {"pop", "__delitem__"}:
+            if (member := _runpy_static_member_key(arguments[0])) is not None:
+                record_runpy_delete(member)
+        else:
+            member = _runpy_static_member_key(arguments[0])
+            if member is None:
+                if method == "__setitem__" and owner == "mapping":
+                    invalidate_runpy_mapping_update()
+            elif method == "setdefault":
+                record_runpy_setdefault(member, arguments[1], inactive=inactive)
+            else:
+                record_runpy_member_value(member, arguments[1], inactive=inactive)
 
     def clear_local_alias_state(name: str) -> None:
         builtins_aliases.discard(name)
@@ -14893,22 +14064,7 @@ def _compact_snippet_inactive_restore_high_risk_calls(
         builtins_mapping_update_names.discard(name)
         builtins_mapping_setitem_names.discard(name)
         runpy_mapping_names.discard(name)
-        runpy_mapping_update_names.discard(name)
-        runpy_mapping_setitem_names.discard(name)
-        runpy_mapping_setdefault_names.discard(name)
-        runpy_mapping_delete_names.discard(name)
-        dict_descriptor_update_names.discard(name)
-        dict_descriptor_setitem_names.discard(name)
-        dict_descriptor_setdefault_names.discard(name)
-        dict_descriptor_delete_names.discard(name)
-        builtins_dict_descriptor_update_names.discard(name)
-        builtins_dict_descriptor_setitem_names.discard(name)
-        builtins_dict_descriptor_setdefault_names.discard(name)
-        builtins_dict_descriptor_delete_names.discard(name)
-        inactive_builtins_dict_descriptor_update_names.discard(name)
-        inactive_builtins_dict_descriptor_setitem_names.discard(name)
-        inactive_builtins_dict_descriptor_setdefault_names.discard(name)
-        inactive_builtins_dict_descriptor_delete_names.discard(name)
+        runpy_mutator_aliases.pop(name, None)
         canonical_getattr_names.discard(name)
         vars_helper_names.discard(name)
         importlib_aliases.discard(name)
@@ -15015,8 +14171,7 @@ def _compact_snippet_inactive_restore_high_risk_calls(
                         dangerous_runpy_value_names[target.id] = source_dangerous_member
                     else:
                         dangerous_runpy_value_names.pop(target.id, None)
-                if isinstance(target, ast.Subscript) and is_sys_modules_mapping(target.value):
-                    mark_runpy_cache_replaced(_static_getattr_member_name(target.slice))
+                _invalidate_sys_modules_assignment(target, sys_aliases, sys_modules_names, mark_runpy_cache_replaced)
                 if (
                     isinstance(target, ast.Name)
                     and value_reference is not None
@@ -15055,38 +14210,8 @@ def _compact_snippet_inactive_restore_high_risk_calls(
                         builtins_mapping_setitem_names.add(target.id)
                     elif statement.value.id in runpy_mapping_names:
                         runpy_mapping_names.add(target.id)
-                    elif statement.value.id in runpy_mapping_update_names:
-                        runpy_mapping_update_names.add(target.id)
-                    elif statement.value.id in runpy_mapping_setitem_names:
-                        runpy_mapping_setitem_names.add(target.id)
-                    elif statement.value.id in runpy_mapping_setdefault_names:
-                        runpy_mapping_setdefault_names.add(target.id)
-                    elif statement.value.id in runpy_mapping_delete_names:
-                        runpy_mapping_delete_names.add(target.id)
-                    elif statement.value.id in dict_descriptor_update_names:
-                        dict_descriptor_update_names.add(target.id)
-                    elif statement.value.id in dict_descriptor_setitem_names:
-                        dict_descriptor_setitem_names.add(target.id)
-                    elif statement.value.id in dict_descriptor_setdefault_names:
-                        dict_descriptor_setdefault_names.add(target.id)
-                    elif statement.value.id in dict_descriptor_delete_names:
-                        dict_descriptor_delete_names.add(target.id)
-                    elif statement.value.id in builtins_dict_descriptor_update_names:
-                        builtins_dict_descriptor_update_names.add(target.id)
-                    elif statement.value.id in builtins_dict_descriptor_setitem_names:
-                        builtins_dict_descriptor_setitem_names.add(target.id)
-                    elif statement.value.id in builtins_dict_descriptor_setdefault_names:
-                        builtins_dict_descriptor_setdefault_names.add(target.id)
-                    elif statement.value.id in builtins_dict_descriptor_delete_names:
-                        builtins_dict_descriptor_delete_names.add(target.id)
-                    elif statement.value.id in inactive_builtins_dict_descriptor_update_names:
-                        inactive_builtins_dict_descriptor_update_names.add(target.id)
-                    elif statement.value.id in inactive_builtins_dict_descriptor_setitem_names:
-                        inactive_builtins_dict_descriptor_setitem_names.add(target.id)
-                    elif statement.value.id in inactive_builtins_dict_descriptor_setdefault_names:
-                        inactive_builtins_dict_descriptor_setdefault_names.add(target.id)
-                    elif statement.value.id in inactive_builtins_dict_descriptor_delete_names:
-                        inactive_builtins_dict_descriptor_delete_names.add(target.id)
+                    elif statement.value.id in runpy_mutator_aliases:
+                        runpy_mutator_aliases[target.id] = runpy_mutator_aliases[statement.value.id]
                     elif target.id == "dict":
                         local_dict_shadowed = statement.value.id not in canonical_dict_names
                     elif target.id == "getattr":
@@ -15110,77 +14235,10 @@ def _compact_snippet_inactive_restore_high_risk_calls(
                 elif (
                     isinstance(target, ast.Name)
                     and isinstance(statement.value, ast.Attribute)
-                    and statement.value.attr in {"update", "__setitem__", "setdefault", "pop", "__delitem__"}
-                    and is_runpy_mapping(statement.value.value)
+                    and statement.value.attr in mutator_min_args
+                    and (mutator_owner := captured_mutator_owner(statement.value.value)) is not None
                 ):
-                    if statement.value.attr == "update":
-                        runpy_mapping_update_names.add(target.id)
-                    elif statement.value.attr == "__setitem__":
-                        runpy_mapping_setitem_names.add(target.id)
-                    elif statement.value.attr == "setdefault":
-                        runpy_mapping_setdefault_names.add(target.id)
-                    else:
-                        runpy_mapping_delete_names.add(target.id)
-                elif (
-                    isinstance(target, ast.Name)
-                    and isinstance(statement.value, ast.Attribute)
-                    and statement.value.attr in {"update", "__setitem__", "setdefault", "pop", "__delitem__"}
-                    and isinstance(statement.value.value, ast.Name)
-                    and statement.value.value.id == "dict"
-                ):
-                    if statement.value.attr == "update":
-                        dict_descriptor_update_names.add(target.id)
-                    elif statement.value.attr == "__setitem__":
-                        dict_descriptor_setitem_names.add(target.id)
-                    elif statement.value.attr == "setdefault":
-                        dict_descriptor_setdefault_names.add(target.id)
-                    else:
-                        dict_descriptor_delete_names.add(target.id)
-                elif (
-                    isinstance(target, ast.Name)
-                    and isinstance(statement.value, ast.Attribute)
-                    and statement.value.attr in {"update", "__setitem__", "setdefault", "pop", "__delitem__"}
-                    and isinstance(statement.value.value, ast.Attribute)
-                    and statement.value.value.attr == "dict"
-                    and isinstance(statement.value.value.value, ast.Name)
-                    and statement.value.value.value.id in builtins_aliases
-                ):
-                    if statement.value.attr == "update":
-                        builtins_dict_descriptor_update_names.add(target.id)
-                    elif statement.value.attr == "__setitem__":
-                        builtins_dict_descriptor_setitem_names.add(target.id)
-                    elif statement.value.attr == "setdefault":
-                        builtins_dict_descriptor_setdefault_names.add(target.id)
-                    else:
-                        builtins_dict_descriptor_delete_names.add(target.id)
-                elif (
-                    isinstance(target, ast.Name)
-                    and isinstance(statement.value, ast.Attribute)
-                    and statement.value.attr in {"update", "__setitem__", "setdefault", "pop", "__delitem__"}
-                    and isinstance(statement.value.value, ast.Call)
-                    and len(statement.value.value.args) >= 2
-                    and isinstance(statement.value.value.args[0], ast.Name)
-                    and statement.value.value.args[0].id in builtins_aliases
-                    and _static_getattr_member_name(statement.value.value.args[1]) == "dict"
-                ):
-                    helper_shadowed = is_shadowed_getattr_helper(_simple_reference_name(statement.value.value.func))
-                    if builtins_dict_shadowed or helper_shadowed:
-                        if statement.value.attr == "update":
-                            inactive_builtins_dict_descriptor_update_names.add(target.id)
-                        elif statement.value.attr == "__setitem__":
-                            inactive_builtins_dict_descriptor_setitem_names.add(target.id)
-                        elif statement.value.attr == "setdefault":
-                            inactive_builtins_dict_descriptor_setdefault_names.add(target.id)
-                        else:
-                            inactive_builtins_dict_descriptor_delete_names.add(target.id)
-                    elif statement.value.attr == "update":
-                        builtins_dict_descriptor_update_names.add(target.id)
-                    elif statement.value.attr == "__setitem__":
-                        builtins_dict_descriptor_setitem_names.add(target.id)
-                    elif statement.value.attr == "setdefault":
-                        builtins_dict_descriptor_setdefault_names.add(target.id)
-                    else:
-                        builtins_dict_descriptor_delete_names.add(target.id)
+                    runpy_mutator_aliases[target.id] = (mutator_owner, statement.value.attr)
                 elif (
                     isinstance(target, ast.Name)
                     and value_reference in vars_helper_names
@@ -15263,13 +14321,15 @@ def _compact_snippet_inactive_restore_high_risk_calls(
                     sys_aliases.add(statement.target.id)
                 elif is_sys_modules_mapping(statement.value):
                     sys_modules_names.add(statement.target.id)
-            elif isinstance(statement.target, ast.Subscript) and is_sys_modules_mapping(statement.target.value):
-                mark_runpy_cache_replaced(_static_getattr_member_name(statement.target.slice))
+            else:
+                _invalidate_sys_modules_assignment(
+                    statement.target, sys_aliases, sys_modules_names, mark_runpy_cache_replaced
+                )
         elif isinstance(statement, ast.AugAssign) and isinstance(statement.op, ast.BitOr):
             if is_sys_modules_mapping(statement.target):
                 _replay_static_update_items(
                     statement.value,
-                    lambda key, _value: mark_runpy_cache_replaced(_static_getattr_member_name(key)),
+                    lambda name, _value: mark_runpy_cache_replaced(name),
                     lambda: mark_runpy_cache_replaced("runpy"),
                 )
             elif is_builtins_mapping(statement.target):
@@ -15279,9 +14339,7 @@ def _compact_snippet_inactive_restore_high_risk_calls(
             elif is_runpy_mapping(statement.target):
                 _replay_static_update_items(
                     statement.value,
-                    lambda key, value: record_runpy_member_value(
-                        _runpy_static_member_key(key) or "", value, inactive=False
-                    ),
+                    lambda name, value: record_runpy_member_value(name, value, inactive=False),
                     invalidate_runpy_mapping_update,
                 )
         elif isinstance(statement, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -15339,7 +14397,7 @@ def _compact_snippet_inactive_restore_high_risk_calls(
                 high_risk_calls.add((f"runpy.{member_name}", "S108"))
                 continue
             reference = _simple_reference_name(node.func)
-            if record_sys_modules_update(node):
+            if _invalidate_sys_modules_update(node, sys_aliases, sys_modules_names, mark_runpy_cache_replaced):
                 continue
             if (
                 node.args
@@ -15364,108 +14422,10 @@ def _compact_snippet_inactive_restore_high_risk_calls(
                 if len(node.args) >= 2 and (member_name := builtins_member_name(node.args[0])) is not None:
                     record_builtins_member_value(member_name, node.args[1])
                 continue
-            if isinstance(node.func, ast.Name) and node.func.id in runpy_mapping_update_names:
-                record_runpy_update(node, inactive=False)
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id in runpy_mapping_setitem_names:
-                if len(node.args) >= 2:
-                    member_name = _runpy_static_member_key(node.args[0])
-                    if member_name is None:
-                        invalidate_runpy_mapping_update()
-                    else:
-                        record_runpy_member_value(member_name, node.args[1], inactive=False)
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id in runpy_mapping_setdefault_names:
-                if len(node.args) >= 2 and (member_name := _runpy_static_member_key(node.args[0])) is not None:
-                    record_runpy_setdefault(member_name, node.args[1], inactive=False)
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id in runpy_mapping_delete_names:
-                if (
-                    not conditionally_evaluated
-                    and node.args
-                    and (member_name := _runpy_static_member_key(node.args[0])) is not None
-                ):
-                    record_runpy_delete(member_name)
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id in dict_descriptor_update_names:
-                if node.args and mapping_owner_name(node.args[0]) in runpy_aliases:
-                    record_runpy_update(node, inactive=local_dict_shadowed, arguments=node.args[1:])
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id in dict_descriptor_setitem_names:
-                if (
-                    len(node.args) >= 3
-                    and mapping_owner_name(node.args[0]) in runpy_aliases
-                    and (member_name := _runpy_static_member_key(node.args[1])) is not None
-                ):
-                    record_runpy_member_value(member_name, node.args[2], inactive=local_dict_shadowed)
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id in dict_descriptor_setdefault_names:
-                if (
-                    len(node.args) >= 3
-                    and mapping_owner_name(node.args[0]) in runpy_aliases
-                    and (member_name := _runpy_static_member_key(node.args[1])) is not None
-                ):
-                    record_runpy_setdefault(member_name, node.args[2], inactive=local_dict_shadowed)
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id in dict_descriptor_delete_names:
-                if (
-                    not conditionally_evaluated
-                    and len(node.args) >= 2
-                    and mapping_owner_name(node.args[0]) in runpy_aliases
-                    and (member_name := _runpy_static_member_key(node.args[1])) is not None
-                ):
-                    record_runpy_delete(member_name)
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id in builtins_dict_descriptor_update_names:
-                if node.args and mapping_owner_name(node.args[0]) in runpy_aliases:
-                    record_runpy_update(node, inactive=builtins_dict_shadowed, arguments=node.args[1:])
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id in builtins_dict_descriptor_setitem_names:
-                if (
-                    len(node.args) >= 3
-                    and mapping_owner_name(node.args[0]) in runpy_aliases
-                    and (member_name := _runpy_static_member_key(node.args[1])) is not None
-                ):
-                    record_runpy_member_value(member_name, node.args[2], inactive=builtins_dict_shadowed)
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id in builtins_dict_descriptor_setdefault_names:
-                if (
-                    len(node.args) >= 3
-                    and mapping_owner_name(node.args[0]) in runpy_aliases
-                    and (member_name := _runpy_static_member_key(node.args[1])) is not None
-                ):
-                    record_runpy_setdefault(member_name, node.args[2], inactive=builtins_dict_shadowed)
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id in builtins_dict_descriptor_delete_names:
-                if (
-                    not conditionally_evaluated
-                    and len(node.args) >= 2
-                    and mapping_owner_name(node.args[0]) in runpy_aliases
-                    and (member_name := _runpy_static_member_key(node.args[1])) is not None
-                ):
-                    record_runpy_delete(member_name)
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id in inactive_builtins_dict_descriptor_update_names:
-                if node.args and mapping_owner_name(node.args[0]) in runpy_aliases:
-                    record_runpy_update(node, inactive=True, arguments=node.args[1:])
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id in inactive_builtins_dict_descriptor_setitem_names:
-                if (
-                    len(node.args) >= 3
-                    and mapping_owner_name(node.args[0]) in runpy_aliases
-                    and (member_name := _runpy_static_member_key(node.args[1])) is not None
-                ):
-                    record_runpy_member_value(member_name, node.args[2], inactive=True)
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id in inactive_builtins_dict_descriptor_setdefault_names:
-                if (
-                    len(node.args) >= 3
-                    and mapping_owner_name(node.args[0]) in runpy_aliases
-                    and (member_name := _runpy_static_member_key(node.args[1])) is not None
-                ):
-                    record_runpy_setdefault(member_name, node.args[2], inactive=True)
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id in inactive_builtins_dict_descriptor_delete_names:
+            if isinstance(node.func, ast.Name) and node.func.id in runpy_mutator_aliases:
+                record_captured_mutator_call(
+                    node, *runpy_mutator_aliases[node.func.id], conditional=conditionally_evaluated
+                )
                 continue
             if not isinstance(node.func, ast.Attribute):
                 continue
@@ -15478,147 +14438,59 @@ def _compact_snippet_inactive_restore_high_risk_calls(
             ):
                 pending_direct_calls.add(node.func.attr)
                 continue
-            if node.func.attr == "__setitem__":
-                descriptor = node.func.value
-                if is_builtins_mapping(descriptor):
-                    if len(node.args) >= 2 and (member_name := builtins_member_name(node.args[0])) is not None:
-                        record_builtins_member_value(member_name, node.args[1])
-                    continue
-                if is_runpy_mapping(descriptor):
-                    if len(node.args) >= 2:
-                        member_name = _runpy_static_member_key(node.args[0])
-                        if member_name is None:
-                            invalidate_runpy_mapping_update()
-                        else:
-                            record_runpy_member_value(member_name, node.args[1], inactive=False)
-                    continue
-                if (
-                    isinstance(descriptor, ast.Name)
-                    and descriptor.id == "dict"
-                    and len(node.args) >= 3
-                    and mapping_owner_name(node.args[0]) in runpy_aliases
-                    and (member_name := _runpy_static_member_key(node.args[1])) is not None
-                ):
-                    record_runpy_member_value(member_name, node.args[2], inactive=local_dict_shadowed)
-                    continue
-                if (
-                    isinstance(descriptor, ast.Attribute)
-                    and descriptor.attr == "dict"
-                    and isinstance(descriptor.value, ast.Name)
-                    and descriptor.value.id in builtins_aliases
-                    and len(node.args) >= 3
-                    and mapping_owner_name(node.args[0]) in runpy_aliases
-                    and (member_name := _runpy_static_member_key(node.args[1])) is not None
-                ):
-                    record_runpy_member_value(member_name, node.args[2], inactive=builtins_dict_shadowed)
-                    continue
-                if (
-                    isinstance(descriptor, ast.Call)
-                    and len(descriptor.args) >= 2
-                    and isinstance(descriptor.args[0], ast.Name)
-                    and descriptor.args[0].id in builtins_aliases
-                    and _static_getattr_member_name(descriptor.args[1]) == "dict"
-                    and len(node.args) >= 3
-                    and mapping_owner_name(node.args[0]) in runpy_aliases
-                    and (member_name := _runpy_static_member_key(node.args[1])) is not None
-                ):
-                    helper_shadowed = is_shadowed_getattr_helper(_simple_reference_name(descriptor.func))
-                    record_runpy_member_value(
-                        member_name,
-                        node.args[2],
-                        inactive=builtins_dict_shadowed or helper_shadowed,
-                    )
-                    continue
-            if node.func.attr == "setdefault":
-                descriptor = node.func.value
-                if is_runpy_mapping(descriptor):
-                    if len(node.args) >= 2 and (member_name := _runpy_static_member_key(node.args[0])) is not None:
-                        record_runpy_setdefault(member_name, node.args[1], inactive=False)
-                    continue
-            if node.func.attr == "clear" and is_runpy_mapping(node.func.value):
-                invalidate_runpy_mapping_update()
-                deleted_runpy_members.update(_RUNPY_PRIORITY_MEMBER_NAMES)
-                continue
-            if node.func.attr in {"pop", "__delitem__"}:
-                descriptor = node.func.value
-                if is_runpy_mapping(descriptor):
-                    if (
-                        not conditionally_evaluated
-                        and node.args
-                        and (member_name := _runpy_static_member_key(node.args[0])) is not None
-                    ):
-                        record_runpy_delete(member_name)
-                    continue
-                if (
-                    not conditionally_evaluated
-                    and isinstance(descriptor, ast.Name)
-                    and descriptor.id == "dict"
-                    and len(node.args) >= 2
-                    and mapping_owner_name(node.args[0]) in runpy_aliases
-                    and (member_name := _runpy_static_member_key(node.args[1])) is not None
-                ):
-                    record_runpy_delete(member_name)
-                    continue
-            if node.func.attr in {"update", "__ior__"}:
-                descriptor = node.func.value
-                if is_builtins_mapping(descriptor):
+            descriptor = node.func.value
+            method = "update" if node.func.attr == "__ior__" else node.func.attr
+            if method in {"update", "__setitem__"} and is_builtins_mapping(descriptor):
+                if method == "update":
                     apply_builtins_mapping_update(node)
-                elif is_runpy_mapping(descriptor):
-                    record_runpy_update(node, inactive=False)
-                elif (
-                    isinstance(descriptor, ast.Name)
-                    and descriptor.id == "dict"
-                    and node.args
-                    and mapping_owner_name(node.args[0]) in runpy_aliases
-                ):
-                    record_runpy_update(node, inactive=local_dict_shadowed, arguments=node.args[1:])
-                elif (
-                    isinstance(descriptor, ast.Attribute)
-                    and descriptor.attr == "dict"
-                    and isinstance(descriptor.value, ast.Name)
-                    and descriptor.value.id in builtins_aliases
-                    and node.args
-                    and mapping_owner_name(node.args[0]) in runpy_aliases
-                ):
-                    record_runpy_update(node, inactive=builtins_dict_shadowed, arguments=node.args[1:])
-                elif (
-                    isinstance(descriptor, ast.Call)
-                    and len(descriptor.args) >= 2
-                    and isinstance(descriptor.args[0], ast.Name)
-                    and descriptor.args[0].id in builtins_aliases
-                    and _static_getattr_member_name(descriptor.args[1]) == "dict"
-                    and node.args
-                    and mapping_owner_name(node.args[0]) in runpy_aliases
-                ):
-                    helper_shadowed = is_shadowed_getattr_helper(_simple_reference_name(descriptor.func))
-                    record_runpy_update(
-                        node,
-                        inactive=builtins_dict_shadowed or helper_shadowed,
-                        arguments=node.args[1:],
-                    )
-                elif (
-                    isinstance(descriptor, ast.Call)
-                    and isinstance(descriptor.func, ast.Name)
-                    and descriptor.func.id == "vars"
-                    and descriptor.args
-                    and isinstance(descriptor.args[0], ast.Name)
-                    and descriptor.args[0].id in builtins_aliases
-                ):
-                    if not is_active_vars_reference(_simple_reference_name(descriptor.func)):
-                        continue
-                    for keyword in node.keywords:
-                        if keyword.arg == "dict":
-                            value_reference = _simple_reference_name(keyword.value)
-                            builtins_dict_shadowed = value_reference not in canonical_dict_names
+                elif len(node.args) >= 2 and (member_name := builtins_member_name(node.args[0])) is not None:
+                    record_builtins_member_value(member_name, node.args[1])
+                continue
+            if method == "clear":
+                if is_runpy_mapping(descriptor):
+                    invalidate_runpy_mapping_update()
+                    deleted_runpy_members.update(_RUNPY_PRIORITY_MEMBER_NAMES)
+                continue
+            if method not in mutator_min_args:
+                continue
+            bound = is_runpy_mapping(descriptor)
+            deleting = method in {"pop", "__delitem__"}
+            if deleting and conditionally_evaluated:
+                continue
+            if bound:
+                if len(node.args) >= mutator_min_args[method]:
+                    record_mutation("mapping", method, node.args, node.keywords)
+                continue
+            # Direct descriptor deletes accept bare dict only. Descriptor
+            # setdefault is tracked only through a captured method.
+            if method == "setdefault":
+                continue
+            if deleting and not (isinstance(descriptor, ast.Name) and descriptor.id == "dict"):
+                continue
+            owner = dict_descriptor_owner(descriptor)
+            if (
+                owner is not None
+                and len(node.args) > mutator_min_args[method]
+                and mapping_owner_name(node.args[0]) in runpy_aliases
+            ):
+                record_mutation(owner, method, node.args[1:], node.keywords)
+            elif (
+                method == "update"
+                and isinstance(descriptor, ast.Call)
+                and isinstance(descriptor.func, ast.Name)
+                and descriptor.func.id == "vars"
+                and descriptor.args
+                and isinstance(descriptor.args[0], ast.Name)
+                and descriptor.args[0].id in builtins_aliases
+                and is_active_vars_reference("vars")
+            ):
+                for keyword in node.keywords:
+                    if keyword.arg == "dict":
+                        value_reference = _simple_reference_name(keyword.value)
+                        builtins_dict_shadowed = value_reference not in canonical_dict_names
         _update_compact_runpy_aliases(statement, runpy_aliases)
         _update_compact_runpy_aliases(statement, proven_runpy_aliases, for_suppression=True)
-    proved_safe_direct_members = {
-        reference.rpartition(".")[2]
-        for reference, _rule_code in _compact_snippet_runpy_print_overwrite_calls(
-            code_str,
-            inherited_runpy_aliases,
-        )
-    }
+    proved_safe_direct_members = {reference.rpartition(".")[2] for reference, _rule_code in direct_overwrite_calls}
     high_risk_calls.update(
         (f"runpy.{member_name}", "S108")
         for member_name in pending_direct_calls
@@ -15626,6 +14498,33 @@ def _compact_snippet_inactive_restore_high_risk_calls(
         if has_local_runpy_import or member_name in active_state_members_seen
     )
     return high_risk_calls
+
+
+def _replay_compact_calls(
+    code_str: str,
+    runpy_aliases: frozenset[str],
+    suppressed_calls: set[tuple[str, str]],
+    *,
+    check_runpy_risks: bool,
+) -> set[tuple[str, str]]:
+    """Collect runpy suppressions and return explicit risks for this complete source."""
+    suppressed_calls.update(_compact_snippet_shadowed_delattr_runpy_print_overwrite_calls(code_str, runpy_aliases))
+    tree = _parse_compact_body(code_str)
+    if tree is None:
+        return set()
+    direct = _compact_snippet_runpy_print_overwrite_calls(code_str, runpy_aliases, tree=tree)
+    suppressed_calls.update(direct)
+    suppressed_calls.update(
+        (f"runpy.{member}", "S108")
+        for member in _compact_snippet_deleted_print_setdefault_members(code_str, tree, runpy_aliases)
+        if member in _RUNPY_PRIORITY_MEMBER_NAMES
+    )
+    risks = _compact_snippet_shadowed_setattr_typed_high_risk_calls(tree)
+    if check_runpy_risks and any(member in code_str for member in _RUNPY_PRIORITY_MEMBER_NAMES):
+        risks.update(_compact_snippet_inactive_restore_high_risk_calls(code_str, runpy_aliases, direct))
+        risks.update(_compact_snippet_captured_runpy_high_risk_calls(code_str, tree, runpy_aliases))
+        risks.update(_compact_snippet_shadowed_helper_runpy_high_risk_calls(code_str, tree, runpy_aliases))
+    return risks
 
 
 def _is_span_inside_parsed_spans(span: tuple[int, int], parsed_spans: list[tuple[int, int]]) -> bool:
@@ -15686,6 +14585,13 @@ CODE_EXECUTION_PATTERNS = [
     (rb"lambda\s+.*:\s*exec", "Lambda with exec detected"),
     (rb"type\s*\(\s*['\"].*['\"],.*exec", "Dynamic type creation with exec"),
 ]
+_CODE_EXECUTION_PATTERN_RULES = {
+    _SUBPROCESS_CODE_EXECUTION_DESCRIPTION: "S103",
+    _OS_CODE_EXECUTION_DESCRIPTION: "S101",
+    _RUNPY_CODE_EXECUTION_DESCRIPTION: "S108",
+    _WEBBROWSER_LAUNCH_DESCRIPTION: "S109",
+    _CTYPES_NATIVE_LOADING_DESCRIPTION: "S110",
+}
 _CODE_EXECUTION_PATTERN_BUILTINS = {
     "exec() call detected": "exec",
     "eval() call detected": "eval",
@@ -15755,7 +14661,7 @@ class JITScriptDetector:
                     if prioritized_snippets_by_window is not None:
                         prioritized_snippets_by_window[window_index] = [(candidate, span, real_ranges)]
                     return True
-                code_str, _byte_offsets = _decode_utf8_with_byte_offsets(candidate)
+                code_str = candidate.decode("utf-8", errors="ignore")
                 parsed_snippet = _parse_embedded_python_snippet(code_str)
                 if parsed_snippet is None:
                     continue
@@ -15856,7 +14762,7 @@ class JITScriptDetector:
         for contextual_source, include_full_source in _embedded_python_extraction_windows(data):
             if not include_full_source:
                 continue
-            code_str, _byte_offsets = _decode_utf8_with_byte_offsets(contextual_source)
+            code_str = contextual_source.decode("utf-8", errors="ignore")
             parsed_snippet = _parse_embedded_python_snippet(code_str)
             if parsed_snippet is None:
                 continue
@@ -16222,56 +15128,17 @@ class JITScriptDetector:
                 bounded_source = bounded.decode("utf-8")
                 bounded_tree = ast.parse(textwrap.dedent(bounded_source))
                 bounded_high_risk_calls = _resolve_alias_aware_high_risk_calls(bounded_tree)
-                (
-                    bounded_suppressed_calls,
-                    bounded_typed_high_risk_calls,
-                ) = _compact_snippet_typed_print_overwrite_replay(bounded_source)
-                bounded_suppressed_calls.update(
-                    _compact_snippet_shadowed_delattr_runpy_print_overwrite_calls(
-                        bounded_source,
-                        inherited_runpy_aliases,
-                    )
+                bounded_suppressed_calls, bounded_explicit_high_risk_calls = (
+                    _compact_snippet_typed_print_overwrite_replay(bounded_source)
                 )
-                bounded_suppressed_calls.update(
-                    _compact_snippet_runpy_print_overwrite_calls(
-                        bounded_source,
-                        inherited_runpy_aliases,
-                    )
-                )
-                bounded_suppressed_calls.update(
-                    (f"runpy.{member_name}", "S108")
-                    for member_name in _compact_snippet_deleted_print_setdefault_members(
-                        bounded_source,
-                        inherited_runpy_aliases,
-                    )
-                    if member_name in _RUNPY_PRIORITY_MEMBER_NAMES
-                )
-                bounded_explicit_high_risk_calls: set[tuple[str, str]] = set()
-                bounded_explicit_high_risk_calls.update(bounded_typed_high_risk_calls)
                 bounded_explicit_high_risk_calls.update(
-                    _compact_snippet_shadowed_setattr_typed_high_risk_calls(bounded_source)
+                    _replay_compact_calls(
+                        bounded_source,
+                        inherited_runpy_aliases,
+                        bounded_suppressed_calls,
+                        check_runpy_risks="runpy" in bounded_source,
+                    )
                 )
-                if "runpy" in bounded_source and any(
-                    member_name in bounded_source for member_name in _RUNPY_PRIORITY_MEMBER_NAMES
-                ):
-                    bounded_explicit_high_risk_calls.update(
-                        _compact_snippet_inactive_restore_high_risk_calls(
-                            bounded_source,
-                            inherited_runpy_aliases,
-                        )
-                    )
-                    bounded_explicit_high_risk_calls.update(
-                        _compact_snippet_captured_runpy_high_risk_calls(
-                            bounded_source,
-                            inherited_runpy_aliases,
-                        )
-                    )
-                    bounded_explicit_high_risk_calls.update(
-                        _compact_snippet_shadowed_helper_runpy_high_risk_calls(
-                            bounded_source,
-                            inherited_runpy_aliases,
-                        )
-                    )
                 bounded_suppressed_calls.difference_update(bounded_explicit_high_risk_calls)
                 if bounded_suppressed_calls:
                     replay_proven_codes = _compact_snippet_replay_proven_rule_codes(bounded_source)
@@ -16393,72 +15260,31 @@ class JITScriptDetector:
                         bounded[: span[0]],
                         typed_aliases_before_snippet,
                     )
-                    typed_suppressed_calls, typed_high_risk_calls = _compact_snippet_typed_print_overwrite_replay(
+                    typed_suppressed_calls, explicit_high_risk_calls = _compact_snippet_typed_print_overwrite_replay(
                         code_str,
                         builtins_aliases_before_snippet,
                         typed_member_aliases_before_snippet,
                         shadowed_builtins_aliases_before_snippet,
                     )
-                    inactive_restore_high_risk_calls: set[tuple[str, str]] = set()
-                    inactive_restore_high_risk_calls.update(typed_high_risk_calls)
-                    inactive_restore_high_risk_calls.update(
-                        _compact_snippet_shadowed_setattr_typed_high_risk_calls(code_str)
-                    )
-                    has_proven_high_risk_probe = any(
-                        probe in match for _rule_code, (_call_name, probe) in _PROVEN_HIGH_RISK_CALL_PROBES.items()
-                    )
-                    if not has_proven_high_risk_probe and any(
-                        member_name in code_str for member_name in _RUNPY_PRIORITY_MEMBER_NAMES
-                    ):
-                        inactive_restore_high_risk_calls.update(
-                            _compact_snippet_inactive_restore_high_risk_calls(
-                                code_str,
-                                inherited_runpy_aliases,
-                            )
-                        )
-                        inactive_restore_high_risk_calls.update(
-                            _compact_snippet_captured_runpy_high_risk_calls(
-                                code_str,
-                                inherited_runpy_aliases,
-                            )
-                        )
-                        inactive_restore_high_risk_calls.update(
-                            _compact_snippet_shadowed_helper_runpy_high_risk_calls(
-                                code_str,
-                                inherited_runpy_aliases,
-                            )
-                        )
-                    setdefault_suppressed_calls = {
-                        (f"runpy.{member_name}", "S108")
-                        for member_name in _compact_snippet_deleted_print_setdefault_members(
+                    runpy_suppressed_calls: set[tuple[str, str]] = set()
+                    explicit_high_risk_calls.update(
+                        _replay_compact_calls(
                             code_str,
                             inherited_runpy_aliases,
-                        )
-                        if member_name in _RUNPY_PRIORITY_MEMBER_NAMES
-                    }
-                    runpy_suppressed_calls = setdefault_suppressed_calls
-                    runpy_suppressed_calls.update(
-                        _compact_snippet_shadowed_delattr_runpy_print_overwrite_calls(
-                            code_str,
-                            inherited_runpy_aliases,
+                            runpy_suppressed_calls,
+                            check_runpy_risks=not proven_high_risk_calls,
                         )
                     )
-                    runpy_suppressed_calls.update(
-                        _compact_snippet_runpy_print_overwrite_calls(
-                            code_str,
-                            inherited_runpy_aliases,
-                        )
-                    )
-                    runpy_suppressed_calls.difference_update(inactive_restore_high_risk_calls)
+                    runpy_suppressed_calls.difference_update(explicit_high_risk_calls)
                     candidate_suppressed_calls = typed_suppressed_calls | runpy_suppressed_calls
-                    if candidate_suppressed_calls and not has_proven_high_risk_probe:
+                    if candidate_suppressed_calls and not proven_high_risk_calls:
                         replay_proven_codes = _compact_snippet_replay_proven_rule_codes(code_str)
                         candidate_suppressed_calls = {
                             call for call in candidate_suppressed_calls if call[1] not in replay_proven_codes
                         }
                     else:
                         candidate_suppressed_calls = set()
-                    ast_high_risk_calls.update(inactive_restore_high_risk_calls)
+                    ast_high_risk_calls.update(explicit_high_risk_calls)
                     ast_high_risk_calls.difference_update(candidate_suppressed_calls)
                     snippet_high_risk_calls.update(ast_high_risk_calls)
                     snippet_builtin_calls.update(parsed_builtin_calls or set())
@@ -16529,6 +15355,7 @@ class JITScriptDetector:
         # Check for common code execution patterns in binary
         resolved_high_risk_calls = (bounded_high_risk_calls or set()) | snippet_high_risk_calls
         resolved_high_risk_calls.difference_update(bounded_suppressed_calls)
+        resolved_rule_codes = {code for _, code in resolved_high_risk_calls}
         resolved_builtin_calls = (bounded_builtin_calls or set()) | snippet_builtin_calls
         for pattern, description in CODE_EXECUTION_PATTERNS:
             raw_pattern_spans = [match.span() for match in re.finditer(pattern, bounded)]
@@ -16542,33 +15369,9 @@ class JITScriptDetector:
                     pattern_match = True
                 elif bounded_builtin_calls is not None or raw_match_only_in_parsed_snippets:
                     continue
-            if description == _SUBPROCESS_CODE_EXECUTION_DESCRIPTION:
-                resolved_subprocess_call = any(code == "S103" for _, code in resolved_high_risk_calls)
-                if resolved_subprocess_call:
-                    pattern_match = True
-                elif bounded_high_risk_calls is not None or raw_match_only_in_parsed_snippets:
-                    continue
-            if description == _OS_CODE_EXECUTION_DESCRIPTION:
-                resolved_os_process_call = any(code == "S101" for _, code in resolved_high_risk_calls)
-                if resolved_os_process_call:
-                    pattern_match = True
-                elif bounded_high_risk_calls is not None or raw_match_only_in_parsed_snippets:
-                    continue
-            if description == _RUNPY_CODE_EXECUTION_DESCRIPTION:
-                resolved_runpy_call = any(code == "S108" for _, code in resolved_high_risk_calls)
-                if resolved_runpy_call:
-                    pattern_match = True
-                elif bounded_high_risk_calls is not None or raw_match_only_in_parsed_snippets:
-                    continue
-            if description == _WEBBROWSER_LAUNCH_DESCRIPTION:
-                resolved_webbrowser_call = any(code == "S109" for _, code in resolved_high_risk_calls)
-                if resolved_webbrowser_call:
-                    pattern_match = True
-                elif bounded_high_risk_calls is not None or raw_match_only_in_parsed_snippets:
-                    continue
-            if description == _CTYPES_NATIVE_LOADING_DESCRIPTION:
-                resolved_ctypes_call = any(code == "S110" for _, code in resolved_high_risk_calls)
-                if resolved_ctypes_call:
+            pattern_rule = _CODE_EXECUTION_PATTERN_RULES.get(description)
+            if pattern_rule is not None:
+                if pattern_rule in resolved_rule_codes:
                     pattern_match = True
                 elif bounded_high_risk_calls is not None or raw_match_only_in_parsed_snippets:
                     continue
