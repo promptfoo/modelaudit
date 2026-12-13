@@ -52,12 +52,11 @@ class MetadataScanner(BaseScanner):
 
     def scan(self, path: str) -> ScanResult:
         """Scan metadata file for security issues."""
-        preflight_result = self._run_preflight_checks(path, on_unreadable=self._read_failure)
-        if preflight_result:
-            return preflight_result
+        result = self._run_preflight_checks(path, on_unreadable=self._read_failure)
+        if not result.success or result.has_errors:
+            return result
 
         self._start_scan_timer()
-        result = self._create_result()
         p = Path(path)
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size

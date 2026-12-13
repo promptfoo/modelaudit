@@ -9,7 +9,9 @@ from unittest.mock import patch
 import pytest
 
 from modelaudit.analysis.unified_context import UnifiedMLContext
+from modelaudit.config import ModelAuditConfig, set_config
 from modelaudit.detectors.network_comm import NetworkCommDetector
+from modelaudit.rules import Severity
 from modelaudit.scanner_results import mark_inconclusive_scan_result
 from modelaudit.scanners.base import (
     FORMAT_VALIDATION_CONFIG_KEY,
@@ -125,7 +127,10 @@ def test_preflight_accepts_directories_without_file_type_validation(tmp_path: Pa
     assert not any(c.name == "File Type Validation" for c in result.checks)
 
 
-def test_preflight_does_not_reuse_another_files_validated_format(tmp_path: Path) -> None:
+@pytest.mark.parametrize("critical", [False, True])
+def test_preflight_does_not_reuse_another_files_validated_format(tmp_path: Path, critical: bool) -> None:
+    if critical:
+        set_config(ModelAuditConfig(severity={"S901": Severity.HIGH}))
     archive = tmp_path / "model.zip"
     with zipfile.ZipFile(archive, "w") as zf:
         zf.writestr("payload", "data")
@@ -135,7 +140,14 @@ def test_preflight_does_not_reuse_another_files_validated_format(tmp_path: Path)
 
     mismatch = scanner.scan(str(disguised))
     assert mismatch.success
-    assert [(i.rule_code, i.severity) for i in mismatch.issues] == [("S901", IssueSeverity.INFO)]
+    severity = IssueSeverity.CRITICAL if critical else IssueSeverity.INFO
+    assert [(i.rule_code, i.severity) for i in mismatch.issues] == [("S901", severity)]
+    if critical:
+        assert mismatch.end_time is None and "file_size" not in mismatch.metadata
+        assert scanner.current_file_path == ""
+    else:
+        assert mismatch.metadata["file_size"] == disguised.stat().st_size
+        assert scanner.current_file_path == str(disguised)
     issue = mismatch.issues[0]
     assert (issue.details["extension_format"], issue.details["header_format"]) == ("hdf5", "pickle")
 
@@ -143,12 +155,13 @@ def test_preflight_does_not_reuse_another_files_validated_format(tmp_path: Path)
     assert scanner.current_file_path == str(archive)
     assert result.scanner_name == "test_scanner" and result.success and not result.issues
     assert result.metadata["file_size"] == archive.stat().st_size
-    assert {c.name for c in result.checks if c.status == CheckStatus.PASSED} >= {
+    assert [c.name for c in result.checks] == [
         "Path Exists",
         "Path Readable",
         "File Type Validation",
         "File Size Limit",
-    }
+    ]
+    assert all(c.status == CheckStatus.PASSED for c in result.checks)
 
 
 def test_tiny_header_does_not_prevent_preflight(tmp_path: Path) -> None:

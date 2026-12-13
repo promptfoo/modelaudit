@@ -405,15 +405,10 @@ class TorchServeMarScanner(BaseScanner):
             return False
 
     def scan(self, path: str) -> ScanResult:
-        path_check_result = self._check_path(path)
-        if path_check_result:
-            return path_check_result
+        result = self._run_preflight_checks(path)
+        if not result.success or result.has_errors:
+            return result
 
-        size_check_result = self._check_size_limit(path)
-        if size_check_result:
-            return size_check_result
-
-        result = self._create_result()
         result.metadata["file_size"] = self.get_file_size(path)
         self.add_file_integrity_check(path, result)
 

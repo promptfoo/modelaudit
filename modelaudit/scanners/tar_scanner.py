@@ -504,11 +504,10 @@ class TarScanner(BaseScanner):
 
     @tokenizer_audit_scope()
     def scan(self, path: str) -> ScanResult:
-        path_check = self._check_path(path)
-        if path_check:
-            return path_check
+        result = self._check_path(path)
+        if not result.success or result.has_errors:
+            return result
 
-        result = self._create_result()
         result.metadata["file_size"] = self.get_file_size(path)
 
         self._add_streaming_safe_integrity_check(path, result)

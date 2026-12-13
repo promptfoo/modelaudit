@@ -3783,15 +3783,10 @@ class LlamafileScanner(BaseScanner):
             return None
 
     def scan(self, path: str) -> ScanResult:
-        path_check_result = self._check_path(path)
-        if path_check_result:
-            return path_check_result
+        result = self._run_preflight_checks(path)
+        if not result.success or result.has_errors:
+            return result
 
-        size_check = self._check_size_limit(path)
-        if size_check:
-            return size_check
-
-        result = self._create_result()
         self.current_file_path = path
         self.add_file_integrity_check(path, result)
 

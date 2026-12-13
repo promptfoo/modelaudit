@@ -1140,15 +1140,10 @@ class OciLayerScanner(BaseScanner):
         return cls._DETECTED_FORMAT_SUFFIXES.get(detected_format)
 
     def scan(self, path: str) -> ScanResult:
-        path_check = self._check_path(path)
-        if path_check:
-            return path_check
+        result = self._run_preflight_checks(path)
+        if not result.success or result.has_errors:
+            return result
 
-        size_check = self._check_size_limit(path)
-        if size_check:
-            return size_check
-
-        result = self._create_result()
         manifest_data: Any = None
 
         try:

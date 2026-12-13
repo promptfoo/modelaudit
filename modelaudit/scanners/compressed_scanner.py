@@ -1204,20 +1204,19 @@ class CompressedScanner(BaseScanner):
 
     @tokenizer_audit_scope()
     def scan(self, path: str) -> ScanResult:
-        path_check_result = self._check_path(path)
-        if path_check_result:
-            return path_check_result
+        result = self._check_path(path)
+        if not result.success or result.has_errors:
+            return result
 
         source_size = self._source_size(path)
         source_size_limited = self._source_size_limit_exceeded(source_size)
         preserve_limited_prefix = bool(self.config.get(PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY))
         if source_size_limited and not preserve_limited_prefix:
-            size_check_result = self._check_source_size_limit(path, source_size)
-            assert size_check_result is not None
-            return size_check_result
+            self._record_source_size_limit_failure(result, path, source_size)
+            result.finish(success=False)
+            return result
         scan_source_size = min(source_size, int(self.max_file_read_size)) if source_size_limited else source_size
 
-        result = self._create_result()
         result.metadata["file_size"] = self.get_file_size(path)
         if self.source_size_limit is None:
             self.add_file_integrity_check(path, result)

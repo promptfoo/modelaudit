@@ -714,12 +714,17 @@ class PyTorchZipScanner(BaseScanner):
         self._start_scan_timer()
         self._relaxed_crc_tracker.reset()
         result: ScanResult | None = None
+        critical_preflight: ScanResult | None = None
 
         try:
             # Initial validation and setup
             result = self._initialize_scan(path)
             if result.success is False:  # Early return for validation failures
                 return result
+
+            # Preserve a critical format mismatch if BadZipFile later replaces the working result.
+            if result.has_errors:
+                critical_preflight = result
 
             # Store the file path for use in issue locations
             self.current_file_path = path
@@ -820,7 +825,7 @@ class PyTorchZipScanner(BaseScanner):
         except ZipPreflightRejected as exc:
             return exc.result
         except zipfile.BadZipFile:
-            return self._handle_bad_zip_error(path)
+            return self._handle_bad_zip_error(path, critical_preflight)
         except Exception as e:
             return self._handle_scan_error(path, e, result)
 
@@ -1261,12 +1266,10 @@ class PyTorchZipScanner(BaseScanner):
 
     def _initialize_scan(self, path: str) -> ScanResult:
         """Initialize scan with basic validation and setup"""
-        # Check if path is valid
-        path_check_result = self._check_path(path)
-        if path_check_result:
-            return path_check_result
+        result = self._check_path(path)
+        if not result.success or result.has_errors:
+            return result
 
-        result = self._create_result()
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size
 
@@ -9789,9 +9792,10 @@ class PyTorchZipScanner(BaseScanner):
             },
         )
 
-    def _handle_bad_zip_error(self, path: str) -> ScanResult:
-        """Handle BadZipFile errors"""
+    def _handle_bad_zip_error(self, path: str, critical_preflight: ScanResult | None) -> ScanResult:
         result = self._create_result()
+        if critical_preflight is not None:
+            result.merge(critical_preflight)
         result.add_check(
             name="PyTorch ZIP Format Validation",
             passed=False,

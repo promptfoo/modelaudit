@@ -41,6 +41,7 @@ from modelaudit.scanners.gguf_scanner import (
 from modelaudit.utils import _path_hardening
 from tests.cache_lifecycle import IsolatedCacheManager
 from tests.helpers import create_malicious_pickle, create_mock_gguf
+from tests.helpers.assertions import _failed_checks
 from tests.helpers.cache import single_file_metadata as _single_file_metadata
 
 
@@ -230,11 +231,7 @@ def _assert_no_warning_or_critical_issues(result: Any) -> None:
 
 
 def _failed_metadata_value_checks(result: Any) -> list[Any]:
-    return [
-        check
-        for check in result.checks
-        if check.name == "Metadata Value Security Check" and check.status == CheckStatus.FAILED
-    ]
+    return _failed_checks(result, "Metadata Value Security Check")
 
 
 def _assert_uncached_rerun_preserves_inconclusive_exit2(
@@ -605,10 +602,7 @@ def test_gguf_scanner_does_not_misclassify_corrupted_zip_directory_near_match(tm
 
     result = GgufScanner().scan(str(path))
 
-    assert any(
-        check.name == "ZIP Central Directory Preflight" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "ZIP Central Directory Preflight")
     assert "zip_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
     assert not any(issue.rule_code == "S908" for issue in result.issues)
     assert not any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
@@ -718,10 +712,7 @@ def test_gguf_scanner_delegates_malicious_chat_templates_to_jinja_analysis(tmp_p
 
     result = GgufScanner().scan(str(path))
 
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_gguf_scanner_delegates_named_chat_templates_to_jinja_analysis(tmp_path: Path) -> None:
@@ -733,10 +724,8 @@ def test_gguf_scanner_delegates_named_chat_templates_to_jinja_analysis(tmp_path:
     result = GgufScanner().scan(str(path))
 
     assert any(
-        check.name == "Jinja2 Template Injection Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details["template_location"] == "tokenizer.chat_template.tool"
-        for check in result.checks
+        check.details["template_location"] == "tokenizer.chat_template.tool"
+        for check in _failed_checks(result, "Jinja2 Template Injection Detection")
     )
 
 
@@ -768,10 +757,7 @@ def test_gguf_scanner_detects_malicious_chat_template_hidden_by_duplicate_key(tm
     assert direct.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert GGUF_DUPLICATE_METADATA_INCONCLUSIVE_REASON in direct.metadata["scan_outcome_reasons"]
     assert any(check.name == "GGUF Duplicate Metadata Keys" for check in direct.checks)
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in direct.checks
-    )
+    assert _failed_checks(direct, "Jinja2 Template Injection Detection")
     assert determine_exit_code(aggregate) == 1
 
 
@@ -872,10 +858,7 @@ def test_gguf_scanner_scans_malicious_template_before_truncated_metadata(tmp_pat
 
     assert direct.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert GGUF_PARSE_INCONCLUSIVE_REASON in direct.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in direct.checks
-    )
+    assert _failed_checks(direct, "Jinja2 Template Injection Detection")
     assert determine_exit_code(aggregate) == 1
 
 
@@ -1037,10 +1020,7 @@ def test_gguf_scanner_keeps_malicious_template_found_before_array_limit(tmp_path
     )
 
     assert GGUF_METADATA_LIMIT_INCONCLUSIVE_REASON in direct.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in direct.checks
-    )
+    assert _failed_checks(direct, "Jinja2 Template Injection Detection")
     assert determine_exit_code(aggregate) == 1
 
 
@@ -1060,10 +1040,7 @@ def test_gguf_scanner_keeps_malicious_template_found_before_key_count_limit(tmp_
     )
 
     assert GGUF_METADATA_LIMIT_INCONCLUSIVE_REASON in direct.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in direct.checks
-    )
+    assert _failed_checks(direct, "Jinja2 Template Injection Detection")
     assert determine_exit_code(aggregate) == 1
 
 
@@ -1193,11 +1170,9 @@ def test_gguf_scanner_fails_closed_on_oversized_chat_templates(tmp_path: Path) -
     assert direct.success is False
     assert direct.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert any(
-        check.name == "Template Size Limit"
-        and check.status == CheckStatus.FAILED
-        and "analysis incomplete" in check.message.lower()
+        "analysis incomplete" in check.message.lower()
         and check.details["reason"] == "jinja2_template_size_limit_exceeded"
-        for check in direct.checks
+        for check in _failed_checks(direct, "Template Size Limit")
     )
     assert not any(check.name == "Jinja2 SSTI Analysis" for check in direct.checks)
     assert _failed_metadata_value_checks(direct) == []
@@ -1229,7 +1204,7 @@ def test_gguf_oversized_chat_template_with_ssti_primitive_keeps_metadata_evidenc
         check.details["evidence_type"] == "template_injection" and check.details["pattern"] == expected_pattern
         for check in checks
     )
-    assert any(check.name == "Template Size Limit" and check.status == CheckStatus.FAILED for check in result.checks)
+    assert _failed_checks(result, "Template Size Limit")
 
 
 def test_gguf_oversized_chat_template_ignores_inert_injection_examples(tmp_path: Path) -> None:
@@ -1246,7 +1221,7 @@ def test_gguf_oversized_chat_template_ignores_inert_injection_examples(tmp_path:
     aggregate = scan_model_directory_or_file(str(path), cache_enabled=False, max_template_size=64)
 
     assert _failed_metadata_value_checks(direct) == []
-    assert any(check.name == "Template Size Limit" and check.status == CheckStatus.FAILED for check in direct.checks)
+    assert _failed_checks(direct, "Template Size Limit")
     _assert_inconclusive_exit2(aggregate, "jinja2_template_size_limit_exceeded")
 
 
@@ -1317,10 +1292,8 @@ def test_gguf_scanner_propagates_jinja_sandbox_budget_inconclusive(tmp_path: Pat
     assert direct.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "jinja2_sandbox_render_budget_exceeded" in direct.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Template Sandbox Safety Probe"
-        and check.status == CheckStatus.FAILED
-        and check.details["template_location"].endswith(":tokenizer.chat_template")
-        for check in direct.checks
+        check.details["template_location"].endswith(":tokenizer.chat_template")
+        for check in _failed_checks(direct, "Template Sandbox Safety Probe")
     )
     _assert_inconclusive_exit2(aggregate, "jinja2_sandbox_render_budget_exceeded")
 
@@ -1341,7 +1314,7 @@ def test_gguf_scanner_preserves_duplicate_reason_with_oversized_chat_template(tm
     reasons = direct.metadata["scan_outcome_reasons"]
     assert GGUF_DUPLICATE_METADATA_INCONCLUSIVE_REASON in reasons
     assert "jinja2_template_size_limit_exceeded" in reasons
-    assert any(check.name == "Template Size Limit" and check.status == CheckStatus.FAILED for check in direct.checks)
+    assert _failed_checks(direct, "Template Size Limit")
     _assert_inconclusive_exit2(aggregate, GGUF_DUPLICATE_METADATA_INCONCLUSIVE_REASON)
     assert "jinja2_template_size_limit_exceeded" in _single_file_metadata(aggregate)["scan_outcome_reasons"]
 
@@ -1655,11 +1628,7 @@ def test_gguf_metadata_key_slashes_without_traversal_are_not_flagged(tmp_path: P
 
     result = GgufScanner().scan(str(path))
 
-    assert not [
-        check
-        for check in result.checks
-        if check.name == "Metadata Key Security Check" and check.status == CheckStatus.FAILED
-    ]
+    assert not _failed_checks(result, "Metadata Key Security Check")
 
 
 @pytest.mark.parametrize(
@@ -2286,10 +2255,7 @@ def test_gguf_chat_template_command_payload_still_uses_jinja_analysis(tmp_path: 
     result = GgufScanner().scan(str(path))
 
     assert _failed_metadata_value_checks(result) == []
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_gguf_scanner_string_length_security(tmp_path: Path) -> None:
@@ -2375,10 +2341,8 @@ def test_ggml_polyglot_with_appended_empty_eocd_fails_closed(tmp_path: Path) -> 
     assert direct.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "zip_analysis_incomplete" in direct.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "ZIP Central Directory Preflight"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("analysis_incomplete") is True
-        for check in direct.checks
+        check.details.get("analysis_incomplete") is True
+        for check in _failed_checks(direct, "ZIP Central Directory Preflight")
     )
     assert not any(issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in direct.issues)
     assert determine_exit_code(aggregate) == 2
@@ -2409,11 +2373,7 @@ def test_ggml_polyglot_with_empty_eocd_in_comment_fails_closed(tmp_path: Path) -
     assert "zip_analysis_incomplete" in direct.metadata["scan_outcome_reasons"]
     for result in (direct, aggregate):
         assert result.success is False
-        mismatch_checks = [
-            check
-            for check in result.checks
-            if check.name == "ZIP Central Directory Preflight" and check.status == CheckStatus.FAILED
-        ]
+        mismatch_checks = _failed_checks(result, "ZIP Central Directory Preflight")
         assert len(mismatch_checks) == 1
         assert mismatch_checks[0].details == {
             "preflight_entries": 1,
@@ -2462,11 +2422,7 @@ def test_malformed_zip_near_match_preserves_preflight_rejection(
     assert "zip_analysis_incomplete" in direct.metadata["scan_outcome_reasons"]
     for result in (direct, aggregate):
         assert result.success is False
-        preflight_checks = [
-            check
-            for check in result.checks
-            if check.name == "ZIP Central Directory Preflight" and check.status == CheckStatus.FAILED
-        ]
+        preflight_checks = _failed_checks(result, "ZIP Central Directory Preflight")
         assert len(preflight_checks) == 1
         assert "ZIP central-directory validation failed" in preflight_checks[0].message
         assert preflight_checks[0].details["analysis_incomplete"] is True
@@ -2667,11 +2623,7 @@ def test_ggml_polyglot_with_post_preflight_bad_zip_fails_closed(tmp_path: Path) 
     assert "zip_analysis_incomplete" in direct.metadata["scan_outcome_reasons"]
     for result in (direct, aggregate):
         assert result.success is False
-        format_checks = [
-            check
-            for check in result.checks
-            if check.name == "ZIP File Format Validation" and check.status == CheckStatus.FAILED
-        ]
+        format_checks = _failed_checks(result, "ZIP File Format Validation")
         assert len(format_checks) == 1
         assert format_checks[0].message == f"Unable to parse ZIP archive: {path}"
         assert not any(issue.rule_code == "S908" for issue in result.issues)
@@ -2722,11 +2674,7 @@ def test_ggml_polyglot_with_rejected_zip_encoding_or_version_fails_closed(
     assert direct.metadata["scan_outcome_reasons"] == ["zip_analysis_incomplete"]
     for result in (direct, aggregate):
         assert result.success is False
-        format_checks = [
-            check
-            for check in result.checks
-            if check.name == "ZIP File Format Validation" and check.status == CheckStatus.FAILED
-        ]
+        format_checks = _failed_checks(result, "ZIP File Format Validation")
         assert len(format_checks) == 1
         assert format_checks[0].message == f"Unable to parse ZIP archive: {path}"
         assert format_checks[0].details["exception_type"] == expected_error.__name__
@@ -2765,11 +2713,7 @@ def test_ggml_polyglot_with_post_preflight_oserror_fails_closed(
     assert "zip_analysis_incomplete" in direct.metadata["scan_outcome_reasons"]
     for result in (direct, aggregate):
         assert result.success is False
-        format_checks = [
-            check
-            for check in result.checks
-            if check.name == "ZIP File Format Validation" and check.status == CheckStatus.FAILED
-        ]
+        format_checks = _failed_checks(result, "ZIP File Format Validation")
         assert len(format_checks) == 1
         assert format_checks[0].message == f"Unable to parse ZIP archive: {path}"
         assert not any(issue.rule_code == "S908" for issue in result.issues)
@@ -3103,10 +3047,7 @@ def _assert_gguf_benign_template(tmp_path: Path, filename: str, template: str) -
     result = GgufScanner().scan(str(path))
 
     assert any(check.name == "Jinja2 SSTI Analysis" and check.status == CheckStatus.PASSED for check in result.checks)
-    assert not any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert not _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def _assert_remote_fetch_alias(tmp_path: Path, value: str, filename: str) -> None:
@@ -3118,3 +3059,28 @@ def _assert_remote_fetch_alias(tmp_path: Path, value: str, filename: str) -> Non
     assert checks
     assert any(check.details["evidence_type"] == "remote_fetch" for check in checks)
     assert all(check.rule_code == "S902" for check in checks)
+
+
+def test_gguf_reads_nonzero_bool_and_empty_array_with_unknown_subtype(tmp_path: Path) -> None:
+    path = tmp_path / "empty-array.gguf"
+    _write_gguf_raw_metadata_entries(
+        path, [("general.file_type", 7, b"\xff"), ("tokenizer.ggml.tokens", 9, _encode_gguf_array(400, b"", 0))]
+    )
+
+    scanner = GgufScanner()
+    direct = scanner.scan(str(path))
+    assert direct.metadata["metadata"]["general.file_type"] is True
+    assert direct.metadata["metadata"]["tokenizer.ggml.tokens"] == []
+    assert scanner.extract_metadata(str(path))["model_info"]["tokenizer_ggml_tokens"] == []
+
+
+@pytest.mark.parametrize(("remaining", "error"), [(11, "bytes exceed limit"), (12, "exceeds per-array limit 2")])
+def test_gguf_charges_array_header_before_enforcing_item_count(tmp_path: Path, remaining: int, error: str) -> None:
+    path = tmp_path / "array-header.gguf"
+    _write_gguf_raw_metadata_entries(path, [("test", 9, _encode_gguf_array(400, b"", 3))])
+    limit = len(_encode_gguf_string("test")) + 4 + remaining
+    scanner = GgufScanner(config={"gguf_max_metadata_bytes": limit, "gguf_max_metadata_array_items": 2})
+
+    direct = scanner.scan(str(path))
+    assert error in _failed_checks(direct, "GGUF Metadata Resource Limits")[0].message
+    assert error in scanner.extract_metadata(str(path))["error_reading_metadata"]

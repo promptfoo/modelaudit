@@ -281,19 +281,55 @@ class _GgufTensorLimitExceeded(ValueError):
     """Raised when declared GGUF tensor information would exceed bounded parsing."""
 
 
-class _GgufByteBudget:
-    """Track bounded parser input before allocating decoded GGUF values."""
+# GGUF metadata scalar tags. Strings (8) and arrays (9) have variable lengths.
+_GGUF_SCALARS = {
+    0: struct.Struct("<B"),
+    1: struct.Struct("<b"),
+    2: struct.Struct("<H"),
+    3: struct.Struct("<h"),
+    4: struct.Struct("<I"),
+    5: struct.Struct("<i"),
+    6: struct.Struct("<f"),
+    7: struct.Struct("<?"),
+    10: struct.Struct("<Q"),
+    11: struct.Struct("<q"),
+    12: struct.Struct("<d"),
+}
 
-    def __init__(self, limit: int, section: str, error_type: type[ValueError]) -> None:
+
+class _GgufSectionReader:
+    """Charge a GGUF section's byte limit before every read or skip."""
+
+    def __init__(self, stream: BinaryIO, limit: int, section: str, error_type: type[ValueError]) -> None:
+        self._stream = stream
         self.limit = limit
         self.section = section
         self.error_type = error_type
         self.consumed = 0
+        self.array_items = 0
 
-    def consume(self, size: int) -> None:
+    def _consume(self, size: int) -> None:
         if size > self.limit - self.consumed:
-            raise self.error_type(f"{self.section.capitalize()} bytes exceed limit {self.limit}")
+            raise self.error_type(f"{self.section} bytes exceed limit {self.limit}")
         self.consumed += size
+
+    def read(self, size: int) -> bytes:
+        self._consume(size)
+        return self._stream.read(size)
+
+    def skip(self, size: int) -> None:
+        self._consume(size)
+        self._stream.seek(size, os.SEEK_CUR)
+
+    def read_string(self) -> str:
+        (length,) = struct.unpack("<Q", self.read(8))
+        max_length = 1024 * 1024
+        if length > max_length:
+            raise ValueError(f"String length {length} exceeds maximum {max_length}")
+        data = self.read(length)
+        if len(data) != length:
+            raise ValueError("Unexpected end of file while reading string")
+        return data.decode("utf-8")
 
 
 class _GgufTensorInfo(NamedTuple):
@@ -427,15 +463,10 @@ class GgufScanner(BaseScanner):
             return False
 
     def scan(self, path: str) -> ScanResult:
-        path_check_result = self._check_path(path)
-        if path_check_result:
-            return path_check_result
+        result = self._run_preflight_checks(path)
+        if not result.success or result.has_errors:
+            return result
 
-        size_check = self._check_size_limit(path)
-        if size_check:
-            return size_check
-
-        result = self._create_result()
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size
 
@@ -503,38 +534,6 @@ class GgufScanner(BaseScanner):
         self._finish_result(result)
         return result
 
-    @staticmethod
-    def _read_bytes(f: BinaryIO, size: int, budget: _GgufByteBudget | None = None) -> bytes:
-        if budget is not None:
-            budget.consume(size)
-        return f.read(size)
-
-    def _read_string(
-        self,
-        f: BinaryIO,
-        max_length: int = 1024 * 1024,
-        budget: _GgufByteBudget | None = None,
-    ) -> str:
-        """Read a string with length checking for security.
-
-        Args:
-            f: Binary file to read from
-            max_length: Maximum allowed string length (default 1MB)
-
-        Returns:
-            Decoded UTF-8 string
-
-        Raises:
-            ValueError: String length exceeds limit, unexpected EOF, or other parsing error
-        """
-        (length,) = struct.unpack("<Q", self._read_bytes(f, 8, budget))
-        if length > max_length:
-            raise ValueError(f"String length {length} exceeds maximum {max_length}")
-        data = self._read_bytes(f, length, budget)
-        if len(data) != length:
-            raise ValueError("Unexpected end of file while reading string")
-        return data.decode("utf-8")
-
     def _scan_gguf(self, f: BinaryIO, file_size: int, result: ScanResult) -> None:
         """Comprehensive GGUF file scanning with security checks."""
         is_zip_polyglot = self._scan_zip_polyglot(result)
@@ -578,15 +577,10 @@ class GgufScanner(BaseScanner):
         metadata: dict[str, Any] = {}
         chat_templates: dict[str, str] = {}
         metadata_key_occurrences: dict[str, int] = {}
-        metadata_array_items_read = [0]
-        metadata_byte_budget = _GgufByteBudget(
-            self.max_metadata_bytes,
-            "metadata",
-            _GgufMetadataLimitExceeded,
-        )
+        reader = _GgufSectionReader(f, self.max_metadata_bytes, "Metadata", _GgufMetadataLimitExceeded)
         try:
             for _i in range(min(n_kv, self.max_metadata_keys)):
-                key = self._read_string(f, budget=metadata_byte_budget)
+                key = reader.read_string()
                 occurrence = metadata_key_occurrences.get(key, 0) + 1
                 metadata_key_occurrences[key] = occurrence
 
@@ -602,20 +596,16 @@ class GgufScanner(BaseScanner):
                         rule_code="S405",
                     )
 
-                (value_type,) = struct.unpack("<I", self._read_bytes(f, 4, metadata_byte_budget))
-                value = self._read_value(
-                    f,
-                    value_type,
-                    array_items_read=metadata_array_items_read,
-                    byte_budget=metadata_byte_budget,
-                )
+                (value_type,) = struct.unpack("<I", reader.read(4))
+                value = self._read_value(reader, value_type)
                 if self._is_chat_template_key(key) and isinstance(value, str) and value.strip():
                     self._record_chat_template_occurrence(chat_templates, key, value, occurrence)
                 metadata[key] = value
 
                 self._report_metadata_value_security_checks(key, value, result)
 
-            result.metadata["metadata"] = self._metadata_for_reporting(metadata, result)
+            self._truncate_reported_metadata(metadata, result.metadata)
+            result.metadata["metadata"] = metadata
             self._report_duplicate_metadata_keys(metadata_key_occurrences, result)
             self._scan_embedded_chat_templates(chat_templates, result)
             if metadata_key_limit_exceeded:
@@ -626,17 +616,7 @@ class GgufScanner(BaseScanner):
             self._scan_embedded_chat_templates(chat_templates, result)
             return
         except Exception as e:
-            # Parsing errors are informational - indicate corruption/format issues, not security threats
-            result.add_check(
-                name="GGUF Metadata Parsing",
-                passed=False,
-                message=f"GGUF metadata parse error: {e}",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
-                details={"error": str(e), "error_type": type(e).__name__},
-                rule_code="S902",
-            )
-            self._mark_inconclusive(result, GGUF_PARSE_INCONCLUSIVE_REASON)
+            self._report_parse_error(result, "Metadata", e)
             self._report_duplicate_metadata_keys(metadata_key_occurrences, result)
             self._scan_embedded_chat_templates(chat_templates, result)
             return
@@ -680,14 +660,10 @@ class GgufScanner(BaseScanner):
         tensor_info_start = f.tell()
         reported_tensors: list[dict[str, Any]] = []
         tensor_metadata_truncated = False
-        tensor_byte_budget = _GgufByteBudget(
-            self.max_tensor_info_bytes,
-            "tensor information",
-            _GgufTensorLimitExceeded,
-        )
+        tensors = _GgufSectionReader(f, self.max_tensor_info_bytes, "Tensor information", _GgufTensorLimitExceeded)
         try:
             for _i in range(n_tensors):
-                tensor = self._read_tensor_info(f, tensor_byte_budget, result, record_checks=False)
+                tensor = self._read_tensor_info(tensors)
                 if tensor is None:
                     continue
                 if len(reported_tensors) < self.max_reported_tensors:
@@ -704,17 +680,7 @@ class GgufScanner(BaseScanner):
             self._report_tensor_limit(result, n_tensors, message=str(e))
             return
         except Exception as e:
-            # Parsing errors are informational - indicate corruption/format issues, not security threats
-            result.add_check(
-                name="GGUF Tensor Parsing",
-                passed=False,
-                message=f"GGUF tensor parse error: {e}",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
-                details={"error": str(e), "error_type": type(e).__name__},
-                rule_code="S902",
-            )
-            self._mark_inconclusive(result, GGUF_PARSE_INCONCLUSIVE_REASON)
+            self._report_parse_error(result, "Tensor", e)
             return
 
         # Calculate tensor data section start (offsets in tensor info are relative to this)
@@ -739,17 +705,13 @@ class GgufScanner(BaseScanner):
         # Validate tensor sizes and offsets in a second streaming pass so large
         # GGUFs do not require retaining every tensor record in memory.
         f.seek(tensor_info_start)
-        validation_budget = _GgufByteBudget(
-            self.max_tensor_info_bytes,
-            "tensor information",
-            _GgufTensorLimitExceeded,
-        )
+        tensors = _GgufSectionReader(f, self.max_tensor_info_bytes, "Tensor information", _GgufTensorLimitExceeded)
         previous_tensor: _GgufTensorInfo | None = None
         control_vector_candidate = True
         control_vector_width: int | None = None
         try:
             for _i in range(n_tensors):
-                tensor = self._read_tensor_info(f, validation_budget, result, record_checks=True)
+                tensor = self._read_tensor_info(tensors, result)
                 if tensor is None:
                     control_vector_candidate = False
                     continue
@@ -789,16 +751,7 @@ class GgufScanner(BaseScanner):
             self._report_tensor_limit(result, n_tensors, message=str(e))
             return
         except Exception as e:
-            result.add_check(
-                name="GGUF Tensor Parsing",
-                passed=False,
-                message=f"GGUF tensor parse error: {e}",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
-                details={"error": str(e), "error_type": type(e).__name__},
-                rule_code="S902",
-            )
-            self._mark_inconclusive(result, GGUF_PARSE_INCONCLUSIVE_REASON)
+            self._report_parse_error(result, "Tensor", e)
             return
 
         if tensor_data_section_out_of_bounds:
@@ -1024,19 +977,13 @@ class GgufScanner(BaseScanner):
             rule_code="S804",
         )
 
-    def _read_tensor_info(
-        self,
-        f: BinaryIO,
-        budget: _GgufByteBudget,
-        result: ScanResult,
-        *,
-        record_checks: bool,
-    ) -> _GgufTensorInfo | None:
-        t_name = self._read_string(f, budget=budget)
-        (nd,) = struct.unpack("<I", self._read_bytes(f, 4, budget))
+    def _read_tensor_info(self, reader: _GgufSectionReader, result: ScanResult | None = None) -> _GgufTensorInfo | None:
+        """Read one descriptor. Only the validation pass provides a result for findings."""
+        t_name = reader.read_string()
+        (nd,) = struct.unpack("<I", reader.read(4))
 
         if nd > 1000:
-            if record_checks:
+            if result is not None:
                 result.add_check(
                     name="Tensor Dimension Validation",
                     passed=False,
@@ -1046,11 +993,10 @@ class GgufScanner(BaseScanner):
                     location=self.current_file_path,
                     details={"tensor_name": t_name, "dimensions": nd, "max_allowed": 1000},
                 )
-            budget.consume(nd * 8 + 4 + 8)
-            f.seek(nd * 8 + 4 + 8, os.SEEK_CUR)
+            reader.skip(nd * 8 + 4 + 8)
             return None
 
-        if nd > 8 and record_checks:
+        if nd > 8 and result is not None:
             result.add_check(
                 name="Tensor Dimension Count Check",
                 passed=False,
@@ -1061,9 +1007,9 @@ class GgufScanner(BaseScanner):
                 rule_code="S804",
             )
 
-        dims = tuple(struct.unpack("<Q", self._read_bytes(f, 8, budget))[0] for _ in range(nd))
-        (tensor_type,) = struct.unpack("<I", self._read_bytes(f, 4, budget))
-        (offset,) = struct.unpack("<Q", self._read_bytes(f, 8, budget))
+        dims = tuple(struct.unpack("<Q", reader.read(8))[0] for _ in range(nd))
+        (tensor_type,) = struct.unpack("<I", reader.read(4))
+        (offset,) = struct.unpack("<Q", reader.read(8))
         return _GgufTensorInfo(name=t_name, dims=dims, tensor_type=tensor_type, offset=offset)
 
     def _validate_tensor_info(
@@ -1305,72 +1251,33 @@ class GgufScanner(BaseScanner):
                 rule_code="S902",
             )
 
-    def _read_value(
-        self,
-        f: BinaryIO,
-        vtype: int,
-        *,
-        array_depth: int = 0,
-        array_items_read: list[int] | None = None,
-        byte_budget: _GgufByteBudget | None = None,
-    ) -> Any:
-        """Read a value of the specified type with security checks."""
-        if vtype == 0:  # UINT8
-            return struct.unpack("<B", self._read_bytes(f, 1, byte_budget))[0]
-        if vtype == 1:  # INT8
-            return struct.unpack("<b", self._read_bytes(f, 1, byte_budget))[0]
-        if vtype == 2:  # UINT16
-            return struct.unpack("<H", self._read_bytes(f, 2, byte_budget))[0]
-        if vtype == 3:  # INT16
-            return struct.unpack("<h", self._read_bytes(f, 2, byte_budget))[0]
-        if vtype == 4:  # UINT32
-            return struct.unpack("<I", self._read_bytes(f, 4, byte_budget))[0]
-        if vtype == 5:  # INT32
-            return struct.unpack("<i", self._read_bytes(f, 4, byte_budget))[0]
-        if vtype == 6:  # FLOAT32
-            return struct.unpack("<f", self._read_bytes(f, 4, byte_budget))[0]
-        if vtype == 7:  # BOOL
-            return struct.unpack("<B", self._read_bytes(f, 1, byte_budget))[0] != 0
-        if vtype == 8:  # STRING
-            return self._read_string(f, budget=byte_budget)
-        if vtype == 9:  # ARRAY
-            subtype = struct.unpack("<I", self._read_bytes(f, 4, byte_budget))[0]
-            (count,) = struct.unpack("<Q", self._read_bytes(f, 8, byte_budget))
-            next_depth = array_depth + 1
-            if next_depth > self.max_metadata_array_depth:
-                raise _GgufMetadataLimitExceeded(
-                    f"Metadata array depth {next_depth} exceeds limit {self.max_metadata_array_depth}"
-                )
-            if count > self.max_metadata_array_items:
-                raise _GgufMetadataLimitExceeded(
-                    f"Metadata array item count {count} exceeds per-array limit {self.max_metadata_array_items}"
-                )
+    def _read_value(self, reader: _GgufSectionReader, vtype: int, *, array_depth: int = 0) -> Any:
+        """Read one metadata value, counting every nested array item across keys."""
+        scalar = _GGUF_SCALARS.get(vtype)
+        if scalar is not None:
+            return scalar.unpack(reader.read(scalar.size))[0]
+        if vtype == 8:
+            return reader.read_string()
+        if vtype != 9:
+            raise ValueError(f"Unknown metadata type {vtype}")
 
-            if array_items_read is None:
-                array_items_read = [0]
-            if count > self.max_total_metadata_array_items - array_items_read[0]:
-                raise _GgufMetadataLimitExceeded(
-                    f"Metadata array item count exceeds aggregate limit {self.max_total_metadata_array_items}"
-                )
-            array_items_read[0] += count
-            return [
-                self._read_value(
-                    f,
-                    subtype,
-                    array_depth=next_depth,
-                    array_items_read=array_items_read,
-                    byte_budget=byte_budget,
-                )
-                for _ in range(count)
-            ]
-        if vtype == 10:  # UINT64
-            return struct.unpack("<Q", self._read_bytes(f, 8, byte_budget))[0]
-        if vtype == 11:  # INT64
-            return struct.unpack("<q", self._read_bytes(f, 8, byte_budget))[0]
-        if vtype == 12:  # FLOAT64
-            return struct.unpack("<d", self._read_bytes(f, 8, byte_budget))[0]
-
-        raise ValueError(f"Unknown metadata type {vtype}")
+        (subtype,) = struct.unpack("<I", reader.read(4))
+        (count,) = struct.unpack("<Q", reader.read(8))
+        next_depth = array_depth + 1
+        if next_depth > self.max_metadata_array_depth:
+            raise _GgufMetadataLimitExceeded(
+                f"Metadata array depth {next_depth} exceeds limit {self.max_metadata_array_depth}"
+            )
+        if count > self.max_metadata_array_items:
+            raise _GgufMetadataLimitExceeded(
+                f"Metadata array item count {count} exceeds per-array limit {self.max_metadata_array_items}"
+            )
+        if count > self.max_total_metadata_array_items - reader.array_items:
+            raise _GgufMetadataLimitExceeded(
+                f"Metadata array item count exceeds aggregate limit {self.max_total_metadata_array_items}"
+            )
+        reader.array_items += count
+        return [self._read_value(reader, subtype, array_depth=next_depth) for _ in range(count)]
 
     @staticmethod
     def _is_chat_template_key(key: str) -> bool:
@@ -1380,35 +1287,25 @@ class GgufScanner(BaseScanner):
     def _is_inert_tokenizer_array_key(key: str, value: Any) -> bool:
         return key in _GGUF_INERT_TOKENIZER_ARRAY_KEYS and isinstance(value, list)
 
-    def _metadata_report_view(self, metadata: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str, int]]]:
-        reported: dict[str, Any] = {}
+    def _truncate_reported_metadata(self, metadata: dict[str, Any], output: dict[str, Any]) -> None:
+        """Cap tokenizer arrays in the local metadata after inspecting all their entries."""
         truncation: dict[str, dict[str, int]] = {}
         limit = self.max_reported_tokenizer_metadata_array_items
 
         for key, value in metadata.items():
             if key in _GGUF_REPORT_BOUNDED_TOKENIZER_ARRAY_KEYS and isinstance(value, list) and len(value) > limit:
-                reported[key] = value[:limit]
+                metadata[key] = value[:limit]
                 truncation[key] = {
                     "original_count": len(value),
                     "reported_count": limit,
                     "truncated_count": len(value) - limit,
                     "max_reported_items": limit,
                 }
-                continue
-            reported[key] = value
 
-        return reported, truncation
-
-    def _metadata_for_reporting(self, metadata: dict[str, Any], result: ScanResult) -> dict[str, Any]:
-        reported, truncation = self._metadata_report_view(metadata)
         if truncation:
-            result.metadata["metadata_arrays_truncated"] = True
-            result.metadata["metadata_array_truncation"] = truncation
-            result.metadata["max_reported_tokenizer_metadata_array_items"] = (
-                self.max_reported_tokenizer_metadata_array_items
-            )
-
-        return reported
+            output["metadata_arrays_truncated"] = True
+            output["metadata_array_truncation"] = truncation
+            output["max_reported_tokenizer_metadata_array_items"] = limit
 
     @staticmethod
     def _metadata_decode_variants(value: str) -> tuple[str, ...]:
@@ -2634,6 +2531,19 @@ class GgufScanner(BaseScanner):
             rule_code=None,
         )
 
+    def _report_parse_error(self, result: ScanResult, section: str, error: Exception) -> None:
+        """Record an incomplete parse independently of actionable security findings."""
+        result.add_check(
+            name=f"GGUF {section} Parsing",
+            passed=False,
+            message=f"GGUF {section.lower()} parse error: {error}",
+            severity=IssueSeverity.INFO,
+            location=self.current_file_path,
+            details={"error": str(error), "error_type": type(error).__name__},
+            rule_code="S902",
+        )
+        self._mark_inconclusive(result, GGUF_PARSE_INCONCLUSIVE_REASON)
+
     def _report_metadata_limit(self, result: ScanResult, message: str, **details: Any) -> None:
         self._mark_inconclusive(result, GGUF_METADATA_LIMIT_INCONCLUSIVE_REASON)
         result.add_check(
@@ -2717,40 +2627,17 @@ class GgufScanner(BaseScanner):
                         f"File declares {metadata_count} metadata keys, exceeding limit {self.max_metadata_keys}"
                     )
                     return metadata
-                metadata_array_items_read = [0]
-                metadata_byte_budget = _GgufByteBudget(
-                    self.max_metadata_bytes,
-                    "metadata",
-                    _GgufMetadataLimitExceeded,
-                )
+                reader = _GgufSectionReader(f, self.max_metadata_bytes, "Metadata", _GgufMetadataLimitExceeded)
                 for _ in range(metadata_count):
                     try:
-                        # Read key
-                        key = self._read_string(f, budget=metadata_byte_budget)
-
-                        # Read value type
-                        vtype = struct.unpack("<I", self._read_bytes(f, 4, metadata_byte_budget))[0]
-
-                        # Read value
-                        value = self._read_value(
-                            f,
-                            vtype,
-                            array_items_read=metadata_array_items_read,
-                            byte_budget=metadata_byte_budget,
-                        )
-                        gguf_metadata[key] = value
-
+                        key = reader.read_string()
+                        (vtype,) = struct.unpack("<I", reader.read(4))
+                        gguf_metadata[key] = self._read_value(reader, vtype)
                     except Exception as e:
                         metadata["error_reading_metadata"] = str(e)
                         break
 
-                reported_gguf_metadata, truncation = self._metadata_report_view(gguf_metadata)
-                if truncation:
-                    metadata["metadata_arrays_truncated"] = True
-                    metadata["metadata_array_truncation"] = truncation
-                    metadata["max_reported_tokenizer_metadata_array_items"] = (
-                        self.max_reported_tokenizer_metadata_array_items
-                    )
+                self._truncate_reported_metadata(gguf_metadata, metadata)
 
                 # Extract key model information
                 model_info = {}
@@ -2769,8 +2656,8 @@ class GgufScanner(BaseScanner):
                 ]
 
                 for field in key_fields:
-                    if field in reported_gguf_metadata:
-                        model_info[field.replace(".", "_")] = reported_gguf_metadata[field]
+                    if field in gguf_metadata:
+                        model_info[field.replace(".", "_")] = gguf_metadata[field]
 
                 if model_info:
                     metadata["model_info"] = model_info

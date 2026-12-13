@@ -10,25 +10,13 @@ from typing import Any, ClassVar
 
 from ..detectors.network_comm import METADATA_NETWORK_CALL_PATTERN
 from ..utils.helpers.evidence import format_evidence_string
+from ._tree_model_indicators import BASE64_PATTERN, HEX_ESCAPE_PATTERN, IndicatorHits, command_reason
 from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, IssueSeverity, ScanResult
 
 CATBOOST_MAGIC = b"CBM1"
 _SIZE_SENTINEL = 0xFFFFFFFF
 
 _PRINTABLE_TEXT_PATTERN = re.compile(rb"[\x20-\x7E]{6,}")
-_COMMAND_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\bos\.system\s*\(", re.IGNORECASE), "os.system invocation"),
-    (
-        re.compile(r"\bsubprocess\.(?:popen|run|call|check_output|check_call)\s*\(", re.IGNORECASE),
-        "subprocess invocation",
-    ),
-    (re.compile(r"\b(?:eval|exec)\s*\(", re.IGNORECASE), "dynamic code execution"),
-    (re.compile(r"\b__import__\s*\(", re.IGNORECASE), "dynamic import invocation"),
-    (
-        re.compile(r"\b(?:cmd\.exe\s*/c|powershell(?:\.exe)?\b|bash\s+-c|sh\s+-c)\b", re.IGNORECASE),
-        "shell interpreter invocation",
-    ),
-]
 _PROCESS_CONTEXT_PATTERN = re.compile(
     r"\b(?:cmd\.exe|powershell(?:\.exe)?|/bin/sh|/bin/bash|bash\s+-c|sh\s+-c|curl\s+|wget\s+|nc\s+|netcat\s+)\b",
     re.IGNORECASE,
@@ -39,8 +27,7 @@ _SCRIPT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"<script\b", re.IGNORECASE), "embedded HTML script"),
     (re.compile(r"\b(?:import\s+os|import\s+subprocess|from\s+os\s+import)\b", re.IGNORECASE), "python import block"),
 ]
-_BASE64_PAYLOAD_PATTERN = re.compile(r"(?:[A-Za-z0-9+/]{100,}={0,2})")
-_HEX_ESCAPE_PATTERN = re.compile(r"(?:\\x[0-9a-fA-F]{2}){8,}")
+_EXAMPLE_LIMIT = 5
 
 _BENIGN_METADATA_KEYS = {
     "feature_names",
@@ -55,14 +42,8 @@ _BENIGN_METADATA_KEYS = {
 }
 
 
-def _decode_hex_escape_payload(payload: str) -> str:
-    try:
-        return bytes(int(item[2:], 16) for item in re.findall(r"\\x[0-9a-fA-F]{2}", payload)).decode(
-            "utf-8",
-            errors="ignore",
-        )
-    except ValueError:
-        return ""
+def _has_network_call(text: str) -> bool:
+    return bool(_NETWORK_COMMAND_PATTERN.search(text) or METADATA_NETWORK_CALL_PATTERN.search(text))
 
 
 class _CatBoostParseError(ValueError):
@@ -134,15 +115,10 @@ class CatBoostScanner(BaseScanner):
         return int(size64), 16
 
     def scan(self, path: str) -> ScanResult:
-        path_check = self._check_path(path)
-        if path_check:
-            return path_check
+        result = self._run_preflight_checks(path)
+        if not result.success or result.has_errors:
+            return result
 
-        size_check = self._check_size_limit(path)
-        if size_check:
-            return size_check
-
-        result = self._create_result()
         self.current_file_path = path
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size
@@ -340,195 +316,120 @@ class CatBoostScanner(BaseScanner):
         return fragments, False
 
     @staticmethod
-    def _summarize_matches(matches: list[dict[str, str]], limit: int = 5) -> list[dict[str, str]]:
-        summarized: list[dict[str, str]] = []
-        for item in matches[:limit]:
-            summarized.append(
-                {
-                    "section": item.get("section", "unknown"),
-                    "pattern": item.get("pattern", ""),
-                    "excerpt": _format_evidence_for_display(item.get("text", "")),
-                },
-            )
-        return summarized
+    def _summarize_matches(matches: list[dict[str, str]]) -> list[dict[str, str]]:
+        return [
+            {
+                "section": item["section"],
+                "pattern": item["pattern"],
+                "excerpt": _format_evidence_for_display(item["text"]),
+            }
+            for item in matches[:_EXAMPLE_LIMIT]
+        ]
 
     def _analyze_text_fragments(self, fragments: list[dict[str, str]], result: ScanResult, path: str) -> None:
-        command_matches: list[dict[str, str]] = []
-        process_context_matches: list[dict[str, str]] = []
-        network_matches: list[dict[str, str]] = []
-        script_matches: list[dict[str, str]] = []
-        encoded_matches: list[dict[str, str]] = []
+        commands = IndicatorHits(_EXAMPLE_LIMIT)
+        processes = IndicatorHits(_EXAMPLE_LIMIT)
+        network = IndicatorHits(_EXAMPLE_LIMIT)
+        scripts = IndicatorHits(_EXAMPLE_LIMIT)
+        encoded = IndicatorHits(_EXAMPLE_LIMIT)
+        same_fragment = False
 
-        for fragment_index, fragment in enumerate(fragments):
+        for fragment in fragments:
             text = fragment["text"]
-            lowered = text.lower().strip()
-            fragment_id = str(fragment_index)
-
-            if lowered in _BENIGN_METADATA_KEYS:
+            if text.lower().strip() in _BENIGN_METADATA_KEYS:
                 continue
 
-            for pattern, reason in _COMMAND_PATTERNS:
-                if pattern.search(text):
-                    command_matches.append(
-                        {
-                            "text": text,
-                            "section": fragment["section"],
-                            "pattern": reason,
-                            "fragment_id": fragment_id,
-                        },
-                    )
-                    break
+            section = fragment["section"]
+            command = command_reason(text)
+            if command:
+                commands.add(text=text, section=section, pattern=command)
 
-            if _PROCESS_CONTEXT_PATTERN.search(text):
-                process_context_matches.append(
-                    {
-                        "text": text,
-                        "section": fragment["section"],
-                        "pattern": "shell/process context",
-                        "fragment_id": fragment_id,
-                    },
-                )
+            process = _PROCESS_CONTEXT_PATTERN.search(text)
+            if process:
+                processes.add(text=text, section=section, pattern="shell/process context")
 
-            if _NETWORK_COMMAND_PATTERN.search(text) or METADATA_NETWORK_CALL_PATTERN.search(text):
-                network_matches.append(
-                    {
-                        "text": text,
-                        "section": fragment["section"],
-                        "pattern": "network invocation",
-                        "fragment_id": fragment_id,
-                    }
-                )
+            invocation = _has_network_call(text)
+            if invocation:
+                network.add(text=text, section=section, pattern="network invocation")
+            if command and (process or invocation):
+                same_fragment = True
 
             for pattern, reason in _SCRIPT_PATTERNS:
                 if pattern.search(text):
-                    script_matches.append({"text": text, "section": fragment["section"], "pattern": reason})
+                    scripts.add(text=text, section=section, pattern=reason)
                     break
 
-            if hex_match := _HEX_ESCAPE_PATTERN.search(text):
-                decoded_hex = _decode_hex_escape_payload(hex_match.group(0))
-                encoded_matches.append(
-                    {
-                        "text": decoded_hex or text,
-                        "section": fragment["section"],
-                        "pattern": "hex-escaped payload pattern",
-                    },
-                )
+            if hex_match := HEX_ESCAPE_PATTERN.search(text):
+                decoded_hex = bytes.fromhex(hex_match[0].replace(r"\x", "")).decode("utf-8", errors="ignore")
+                encoded.add(text=decoded_hex or text, section=section, pattern="hex-escaped payload pattern")
                 continue
 
-            for match in _BASE64_PAYLOAD_PATTERN.finditer(text):
+            for match in BASE64_PATTERN.finditer(text):
                 payload = match.group(0)
                 if len(payload) < 120:
                     continue
                 padded_payload = payload + "=" * ((4 - (len(payload) % 4)) % 4)
-                decoded_text = ""
                 try:
                     decoded_text = base64.b64decode(padded_payload, validate=False).decode("utf-8", errors="ignore")
                 except Exception:
-                    decoded_text = ""
+                    continue
 
                 decoded_lower = decoded_text.lower()
-                if (
-                    any(token in decoded_lower for token in ["os.system", "subprocess", "bash -c"])
-                    or _NETWORK_COMMAND_PATTERN.search(decoded_text)
-                    or METADATA_NETWORK_CALL_PATTERN.search(decoded_text)
+                if any(token in decoded_lower for token in ["os.system", "subprocess", "bash -c"]) or _has_network_call(
+                    decoded_text
                 ):
-                    encoded_matches.append(
-                        {
-                            "text": decoded_text or payload,
-                            "section": fragment["section"],
-                            "pattern": "base64 payload with executable/network indicators",
-                        },
+                    encoded.add(
+                        text=decoded_text,
+                        section=section,
+                        pattern="base64 payload with executable/network indicators",
                     )
                     break
 
-        if command_matches:
-            result.add_check(
-                name="Command Primitive Check",
-                passed=False,
-                message="Suspicious command execution primitives detected in CatBoost text-bearing sections",
-                severity=IssueSeverity.WARNING,
-                location=path,
-                details={
-                    "matches": self._summarize_matches(command_matches),
-                    "total_matches": len(command_matches),
-                },
-                why="Model artifacts should not embed command-execution primitives.",
-            )
-        else:
-            result.add_check(
-                name="Command Primitive Check",
-                passed=True,
-                message="No command execution primitives detected",
-                location=path,
-            )
+        def report(hits: IndicatorHits, name: str, warning: str, clean: str, why: str) -> None:
+            if hits.count:
+                result.add_check(
+                    name=name,
+                    passed=False,
+                    message=warning,
+                    severity=IssueSeverity.WARNING,
+                    location=path,
+                    details={"matches": self._summarize_matches(hits.examples), "total_matches": hits.count},
+                    why=why,
+                )
+            else:
+                result.add_check(name=name, passed=True, message=clean, location=path)
 
-        if network_matches:
-            result.add_check(
-                name="Network Indicator Check",
-                passed=False,
-                message="Suspicious network indicators detected in CatBoost text-bearing sections",
-                severity=IssueSeverity.WARNING,
-                location=path,
-                details={
-                    "matches": self._summarize_matches(network_matches),
-                    "total_matches": len(network_matches),
-                },
-                why="Hardcoded exfiltration endpoints in model metadata can indicate malicious intent.",
-            )
-        else:
-            result.add_check(
-                name="Network Indicator Check",
-                passed=True,
-                message="No suspicious network indicators detected",
-                location=path,
-            )
+        report(
+            commands,
+            "Command Primitive Check",
+            "Suspicious command execution primitives detected in CatBoost text-bearing sections",
+            "No command execution primitives detected",
+            "Model artifacts should not embed command-execution primitives.",
+        )
+        report(
+            network,
+            "Network Indicator Check",
+            "Suspicious network indicators detected in CatBoost text-bearing sections",
+            "No suspicious network indicators detected",
+            "Hardcoded exfiltration endpoints in model metadata can indicate malicious intent.",
+        )
+        report(
+            encoded,
+            "Encoded Payload Indicator Check",
+            "Encoded payload indicators detected in CatBoost text-bearing sections",
+            "No encoded payload indicators detected",
+            "Encoded payloads can be used to conceal executable instructions in model metadata.",
+        )
+        report(
+            scripts,
+            "Script Fragment Check",
+            "Executable script fragments detected in CatBoost text-bearing sections",
+            "No executable script fragments detected",
+            "Embedded scripts are atypical in CatBoost model files and should be treated as suspicious.",
+        )
 
-        if encoded_matches:
-            result.add_check(
-                name="Encoded Payload Indicator Check",
-                passed=False,
-                message="Encoded payload indicators detected in CatBoost text-bearing sections",
-                severity=IssueSeverity.WARNING,
-                location=path,
-                details={
-                    "matches": self._summarize_matches(encoded_matches),
-                    "total_matches": len(encoded_matches),
-                },
-                why="Encoded payloads can be used to conceal executable instructions in model metadata.",
-            )
-        else:
-            result.add_check(
-                name="Encoded Payload Indicator Check",
-                passed=True,
-                message="No encoded payload indicators detected",
-                location=path,
-            )
-
-        if script_matches:
-            result.add_check(
-                name="Script Fragment Check",
-                passed=False,
-                message="Executable script fragments detected in CatBoost text-bearing sections",
-                severity=IssueSeverity.WARNING,
-                location=path,
-                details={
-                    "matches": self._summarize_matches(script_matches),
-                    "total_matches": len(script_matches),
-                },
-                why="Embedded scripts are atypical in CatBoost model files and should be treated as suspicious.",
-            )
-        else:
-            result.add_check(
-                name="Script Fragment Check",
-                passed=True,
-                message="No executable script fragments detected",
-                location=path,
-            )
-
-        if command_matches and (process_context_matches or network_matches):
-            context_matches = process_context_matches + network_matches
-            command_fragment_ids = {match["fragment_id"] for match in command_matches}
-            context_fragment_ids = {match["fragment_id"] for match in context_matches}
+        context_count = processes.count + network.count
+        if commands.count and context_count:
             result.add_check(
                 name="Command/Network Correlation Check",
                 passed=False,
@@ -536,11 +437,11 @@ class CatBoostScanner(BaseScanner):
                 severity=IssueSeverity.CRITICAL,
                 location=path,
                 details={
-                    "command_examples": self._summarize_matches(command_matches),
-                    "context_examples": self._summarize_matches(context_matches),
-                    "command_match_count": len(command_matches),
-                    "context_match_count": len(context_matches),
-                    "same_fragment_correlation": bool(command_fragment_ids & context_fragment_ids),
+                    "command_examples": self._summarize_matches(commands.examples),
+                    "context_examples": self._summarize_matches(processes.examples + network.examples),
+                    "command_match_count": commands.count,
+                    "context_match_count": context_count,
+                    "same_fragment_correlation": same_fragment,
                 },
                 why="Correlated command primitives plus process/network context strongly indicate exploit intent.",
             )

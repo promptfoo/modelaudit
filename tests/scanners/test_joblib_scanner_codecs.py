@@ -584,6 +584,20 @@ def test_joblib_clears_only_origin_reviews_for_the_validated_control_occurrences
     assert len(result._private_metadata[ACTIONABLE_FAILED_CHECKS_METADATA_KEY]) == 2
 
 
+@pytest.mark.usefixtures("trusted_array_origins")
+def test_joblib_counts_tied_zero_positions_once_per_reference(tmp_path: Path) -> None:
+    report = _inconclusive_report()
+    for name, position in [("dtype", 4), ("ndarray", 0), ("dtype", 0), ("ndarray", 0), ("dtype", 4)]:
+        _record_origin_review(report, f"numpy.{name}", position)
+
+    result = _scan_with_embedded_report(tmp_path, _joblib_numpy_list_payload(), report)
+
+    assert [issue.details["position"] for issue in result.issues] == [4, 4]
+    assert [check.details["position"] for check in result.checks if check.status == CheckStatus.FAILED] == [4, 4]
+    assert len(result._private_metadata[ACTIONABLE_FAILED_CHECKS_METADATA_KEY]) == 2
+    assert "trusted_incomplete_tail" not in result.metadata
+
+
 def test_joblib_detects_distinct_malicious_reductions_before_and_after_array(tmp_path: Path) -> None:
     payload = _joblib_numpy_list_payload(
         leading_ops=b"cbuiltins\neval\n(S'1'\ntR0",
@@ -615,6 +629,7 @@ def test_scan_preserves_unvalidated_codec_encode_after_numpy_array_payload(tmp_p
     [
         (False, ["validated dtype", "ambiguous dtype"], ["ambiguous dtype"]),
         (False, ["duplicate", "duplicate"], ["duplicate", "duplicate"]),
+        (False, ["duplicate", "duplicate", "unique"], ["duplicate", "duplicate"]),
         (True, ["validated dtype"], []),
         (True, ["first", "second"], ["first", "second"]),
         (True, ["duplicate", "duplicate"], ["duplicate", "duplicate"]),
@@ -666,6 +681,21 @@ def test_mixed_present_and_missing_positions_cannot_identify_validated_dtype_occ
     assert [issue.details["position"] for issue in result.issues] == [4, None]
     assert [check.details["position"] for check in result.checks] == [4, None]
     assert result.metadata["scan_outcome"] == "inconclusive"
+
+
+@pytest.mark.usefixtures("trusted_array_origins")
+def test_mixed_dtype_positions_block_source_notices_but_not_other_validated_globals() -> None:
+    result = _inconclusive_report()
+    _record_origin_review(result, "numpy.dtype", True, "unknown position")
+    _record_origin_review(result, "numpy.dtype", 0, "known position")
+    _record_origin_review(result, "numpy.ndarray", 0, "source notice", source_notice=True)
+    _record_origin_review(result, "numpy.ndarray", 0, "validated global")
+    controls = {"numpy.dtype": frozenset({1, 2}), "numpy.ndarray": frozenset({1})}
+    JoblibScanner._remove_validated_numpy_array_wrapper_findings(result, controls)
+
+    expected = ["unknown position", "known position", "source notice"]
+    assert [issue.message for issue in result.issues] == expected
+    assert [check.message for check in result.checks] == expected
 
 
 @pytest.mark.parametrize("reason", ["pickle_analysis_incomplete", "base64_text_alignment_ambiguous"])

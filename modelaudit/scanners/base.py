@@ -218,7 +218,6 @@ class BaseScanner(ABC):
             DEFAULT_READ_CHUNK_SIZE,
         )
         self.max_file_read_size = self._resolve_max_file_read_size()
-        self._path_validation_result: ScanResult | None = None
         self.context: UnifiedMLContext | None = None  # Will be initialized when scanning a file
         self.scan_start_time: float | None = None  # Track scan start time for timeout
 
@@ -550,15 +549,7 @@ class BaseScanner(ABC):
 
     def _create_result(self) -> ScanResult:
         """Create a new ScanResult instance for this scanner"""
-        result = ScanResult(scanner_name=self.name, scanner=self)
-
-        # Automatically merge any stored path validation warnings
-        if hasattr(self, "_path_validation_result") and self._path_validation_result:
-            result.merge(self._path_validation_result)
-            # Clear the stored result to avoid duplicate merging
-            self._path_validation_result = None
-
-        return result
+        return ScanResult(scanner_name=self.name, scanner=self)
 
     def _run_preflight_checks(
         self,
@@ -566,20 +557,12 @@ class BaseScanner(ABC):
         *,
         check_size_limit: bool = True,
         on_unreadable: _ReadFailureHandler | None = None,
-    ) -> ScanResult | None:
-        """Run shared path and optional size validation before a scanner's heavy parsing starts."""
-        path_check_result = (
-            self._check_path(path) if on_unreadable is None else self._check_path(path, on_unreadable=on_unreadable)
-        )
-        if path_check_result:
-            return path_check_result
-
-        if check_size_limit:
-            size_check_result = self._check_size_limit(path)
-            if size_check_result:
-                return size_check_result
-
-        return None
+    ) -> ScanResult:
+        """Collect path and optional size evidence on the result owned by this scan."""
+        result = self._check_path(path, on_unreadable=on_unreadable)
+        if check_size_limit and result.success and not result.has_errors:
+            return self._check_size_limit(path, result)
+        return result
 
     def _create_scan_result_after_preflight(
         self,
@@ -588,18 +571,11 @@ class BaseScanner(ABC):
         check_size_limit: bool = True,
         on_unreadable: _ReadFailureHandler | None = None,
     ) -> ScanResult:
-        """Create a scan result after shared preflight, or return the failing preflight result."""
-        if on_unreadable is None:
-            preflight_result = self._run_preflight_checks(path, check_size_limit=check_size_limit)
-        else:
-            preflight_result = self._run_preflight_checks(
-                path, check_size_limit=check_size_limit, on_unreadable=on_unreadable
-            )
-        if preflight_result:
-            return preflight_result
-
-        self.current_file_path = path
-        return self._create_result()
+        """Set the current path only after passing preflight."""
+        result = self._run_preflight_checks(path, check_size_limit=check_size_limit, on_unreadable=on_unreadable)
+        if result.success and not result.has_errors:
+            self.current_file_path = path
+        return result
 
     def _start_scan_timer(self) -> None:
         """Start the scan timer for timeout tracking"""
@@ -641,32 +617,6 @@ class BaseScanner(ABC):
         elapsed = time.time() - self.scan_start_time
         remaining = self.timeout - elapsed
         return max(0, remaining)
-
-    def _add_timeout_warning(self, result: ScanResult, bytes_scanned: int, total_bytes: int) -> None:
-        """Add a warning to the result indicating the scan was incomplete due to timeout.
-
-        Args:
-            result: The scan result to add the warning to
-            bytes_scanned: Number of bytes scanned before timeout
-            total_bytes: Total bytes in the file
-        """
-        percentage = (bytes_scanned / total_bytes * 100) if total_bytes > 0 else 0
-        result.add_check(
-            name="Scan Timeout Check",
-            passed=False,
-            message=(
-                f"Scan incomplete: Timeout after scanning {bytes_scanned:,} "
-                f"of {total_bytes:,} bytes ({percentage:.1f}%)"
-            ),
-            severity=IssueSeverity.WARNING,
-            location=self.current_file_path,
-            details={
-                "bytes_scanned": bytes_scanned,
-                "total_bytes": total_bytes,
-                "percentage_complete": percentage,
-                "timeout_seconds": self.timeout,
-            },
-        )
 
     def add_file_integrity_check(self, path: str, result: ScanResult) -> None:
         """Add file integrity check with hashes to the scan result.
@@ -1437,58 +1387,38 @@ class BaseScanner(ABC):
 
         return len(findings)
 
-    def _check_path(self, path: str, *, on_unreadable: _ReadFailureHandler | None = None) -> ScanResult | None:
-        """Common path checks and validation
-
-        Returns:
-            None if scanning can continue, otherwise the failed path or read result.
-        """
+    def _check_path(self, path: str, *, on_unreadable: _ReadFailureHandler | None = None) -> ScanResult:
+        """Check path access and file type. A critical mismatch can still have success=True."""
         result = self._create_result()
 
-        # Check if path exists
-        if not os.path.exists(path):
-            result.add_check(
-                name="Path Exists",
-                passed=False,
-                message=f"Path does not exist: {path}",
-                severity=IssueSeverity.CRITICAL,
-                location=path,
-                details={"path": path},
-            )
+        exists = os.path.exists(path)
+        result.add_check(
+            name="Path Exists",
+            passed=exists,
+            message="Path exists" if exists else f"Path does not exist: {path}",
+            severity=None if exists else IssueSeverity.CRITICAL,
+            location=path,
+            details={"path": path},
+        )
+        if not exists:
             result.finish(success=False)
             return result
-        else:
-            result.add_check(
-                name="Path Exists",
-                passed=True,
-                message="Path exists",
-                location=path,
-                details={"path": path},
-            )
 
-        # Check if path is readable
-        if not os.access(path, os.R_OK):
-            if on_unreadable is not None:
-                # Report an operational error without emitting a spurious critical finding.
-                return on_unreadable(self._create_result(), path, PermissionError(f"Path is not readable: {path}"))
-            result.add_check(
-                name="Path Readable",
-                passed=False,
-                message=f"Path is not readable: {path}",
-                severity=IssueSeverity.CRITICAL,
-                location=path,
-                details={"path": path},
-            )
+        readable = os.access(path, os.R_OK)
+        if not readable and on_unreadable is not None:
+            # Report an operational error without emitting a spurious critical finding.
+            return on_unreadable(self._create_result(), path, PermissionError(f"Path is not readable: {path}"))
+        result.add_check(
+            name="Path Readable",
+            passed=readable,
+            message="Path is readable" if readable else f"Path is not readable: {path}",
+            severity=None if readable else IssueSeverity.CRITICAL,
+            location=path,
+            details={"path": path},
+        )
+        if not readable:
             result.finish(success=False)
             return result
-        else:
-            result.add_check(
-                name="Path Readable",
-                passed=True,
-                message="Path is readable",
-                location=path,
-                details={"path": path},
-            )
 
         # Validate file type consistency for files (security check)
         if os.path.isfile(path):
@@ -1548,15 +1478,7 @@ class BaseScanner(ABC):
                     details={"exception": str(e), "exception_type": type(e).__name__},
                 )
 
-        # Store validation checks or warnings for the scanner to merge later
-        self._path_validation_result = result if (result.issues or result.checks) else None
-
-        # Only return result for CRITICAL issues that should stop the scan
-        critical_issues = [issue for issue in result.issues if issue.severity == IssueSeverity.CRITICAL]
-        if critical_issues:
-            return result
-
-        return None  # Path is valid, scanner should continue and merge warnings if any
+        return result
 
     def get_file_size(self, path: str) -> int:
         """Get the size of a file in bytes."""
@@ -1601,52 +1523,61 @@ class BaseScanner(ABC):
 
         return hashes
 
-    def _check_size_limit(self, path: str) -> ScanResult | None:
-        """Check if the file exceeds the configured size limit."""
+    def _check_size_limit(self, path: str, result: ScanResult) -> ScanResult:
+        """Record the file size and enforce a positive read limit."""
         file_size = self.get_file_size(path)
-
-        if self.max_file_read_size and self.max_file_read_size > 0 and file_size > self.max_file_read_size:
-            result = self._create_result()
-            result.metadata["file_size"] = file_size
-            result.metadata["analysis_incomplete"] = True
-            result.metadata["scan_outcome"] = INCONCLUSIVE_SCAN_OUTCOME
-            result.metadata["scan_outcome_reasons"] = ["max_file_read_size_exceeded"]
-            result.add_check(
-                name="File Size Limit",
-                passed=False,
-                message=f"File too large: {file_size} bytes (max: {self.max_file_read_size})",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "file_size": file_size,
-                    "max_file_read_size": self.max_file_read_size,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "max_file_read_size_exceeded",
-                },
-                why=(
-                    "Large files may consume excessive memory or processing time. "
-                    "Consider whether this file size is expected for your use case."
-                ),
-            )
-            result.finish(success=False)
+        result.metadata["file_size"] = file_size
+        if not self.max_file_read_size or self.max_file_read_size <= 0:
             return result
 
-        if self._path_validation_result is None:
-            self._path_validation_result = ScanResult(scanner_name=self.name, scanner=self)
-        self._path_validation_result.metadata["file_size"] = file_size
-        if self.max_file_read_size and self.max_file_read_size > 0:
-            self._path_validation_result.add_check(
-                name="File Size Limit",
-                passed=True,
-                message="File size within limit",
-                location=path,
-                details={
-                    "file_size": file_size,
-                    "max_file_read_size": self.max_file_read_size,
-                },
-            )
+        if file_size <= self.max_file_read_size:
+            self._record_size_limit_pass(result, path, file_size)
+            return result
 
-        return None
+        result.metadata["analysis_incomplete"] = True
+        result.metadata["scan_outcome"] = INCONCLUSIVE_SCAN_OUTCOME
+        result.metadata["scan_outcome_reasons"] = ["max_file_read_size_exceeded"]
+        self._finish_size_limit_failure(
+            result,
+            path,
+            file_size,
+            why=(
+                "Large files may consume excessive memory or processing time. "
+                "Consider whether this file size is expected for your use case."
+            ),
+        )
+        return result
+
+    def _record_size_limit_pass(self, result: ScanResult, path: str, file_size: int) -> None:
+        result.add_check(
+            name="File Size Limit",
+            passed=True,
+            message="File size within limit",
+            location=path,
+            details={
+                "file_size": file_size,
+                "max_file_read_size": self.max_file_read_size,
+            },
+        )
+
+    def _finish_size_limit_failure(
+        self, result: ScanResult, source: str, file_size: int, *, why: str | None = None
+    ) -> None:
+        result.add_check(
+            name="File Size Limit",
+            passed=False,
+            message=f"File too large: {file_size} bytes (max: {self.max_file_read_size})",
+            severity=IssueSeverity.INFO,
+            location=source,
+            details={
+                "file_size": file_size,
+                "max_file_read_size": self.max_file_read_size,
+                "analysis_incomplete": True,
+                "scan_outcome_reason": "max_file_read_size_exceeded",
+            },
+            why=why,
+        )
+        result.finish(success=False)
 
     def _read_file_safely(self, path: str) -> bytes:
         """Read a file with size validation and chunking."""
