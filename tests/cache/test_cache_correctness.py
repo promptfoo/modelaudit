@@ -2062,9 +2062,17 @@ def _install_portable_darwin_monitor(
 ) -> None:
     original_open = os.open
     original_darwin_monitor = scan_results_cache_module._DarwinPathMonitor
+    previous_descriptor: int | None = None
 
-    def open_regular_file(_path: str, _flags: int) -> int:
-        return original_open(file_path, os.O_RDONLY)
+    def open_regular_file(path: str, _flags: int) -> int:
+        nonlocal previous_descriptor
+        descriptor = original_open(file_path, os.O_RDONLY)
+        if path != str(file_path):
+            return descriptor
+        # Make stale file registrations observable even when the OS recycles a descriptor.
+        with os.fdopen(descriptor, "rb") if descriptor == previous_descriptor else nullcontext() as recycled:
+            previous_descriptor = os.dup(recycled.fileno()) if recycled is not None else descriptor
+        return previous_descriptor
 
     def create_darwin_monitor(monitored_path: str, ancestor_identity: tuple[Any, ...]) -> Any:
         with monkeypatch.context() as constructor_patch:
@@ -5725,11 +5733,9 @@ def test_darwin_read_attribute_queue_tracks_new_descriptor_after_capture_retry(
     pending_ancestor_change = False
     injected_changes = 0
 
-    def monitor_with_descriptor_reuse(file_path: str, identity: AncestorIdentity) -> AncestorIdentity:
+    def monitor_with_retry(file_path: str, identity: AncestorIdentity) -> AncestorIdentity:
         nonlocal pending_ancestor_change
-        # Occupy the released descriptor while the retry opens its replacement.
-        with Path(file_path).open("rb") if len(monitor_descriptors) == 1 else nullcontext():
-            monitored = original_monitor(file_path, identity)
+        monitored = original_monitor(file_path, identity)
         descriptor = getattr(monitored.monitor, "_file_descriptor", None)
         assert isinstance(descriptor, int)
         monitor_descriptors.append(descriptor)
@@ -5745,7 +5751,7 @@ def test_darwin_read_attribute_queue_tracks_new_descriptor_after_capture_retry(
             return False
         return original_matches(expected, current)
 
-    monkeypatch.setattr(ScanResultsCache, "_monitor_ancestor_identity", staticmethod(monitor_with_descriptor_reuse))
+    monkeypatch.setattr(ScanResultsCache, "_monitor_ancestor_identity", staticmethod(monitor_with_retry))
     monkeypatch.setattr(ScanResultsCache, "_ancestor_identity_matches", staticmethod(matches_after_transient_change))
     test_darwin_path_monitor_allows_read_between_capture_and_store(tmp_path, monkeypatch)
 
