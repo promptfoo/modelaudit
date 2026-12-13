@@ -21,6 +21,7 @@ from modelaudit.scanners.manifest_scanner import _PARSE_FAILED, ManifestScanner
 from modelaudit.utils.helpers import cache_decorator
 from modelaudit.utils.sources.cloud_storage import _build_safe_local_path
 from tests.cache_lifecycle import IsolatedCacheManager
+from tests.helpers.assertions import _failed_checks
 
 
 def _write_json_manifest(path: Path, /, **fields: object) -> None:
@@ -418,10 +419,7 @@ def test_manifest_scanner_delegates_malicious_chat_templates_to_jinja_analysis(t
 
     result = ManifestScanner().scan(str(config_path))
 
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_manifest_scanner_delegates_nested_chat_template_containers_to_jinja_analysis(tmp_path: Path) -> None:
@@ -439,10 +437,8 @@ def test_manifest_scanner_delegates_nested_chat_template_containers_to_jinja_ana
     result = ManifestScanner().scan(str(config_path))
 
     assert any(
-        check.name == "Jinja2 Template Injection Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details["template_location"] == "chat_template.default"
-        for check in result.checks
+        check.details["template_location"] == "chat_template.default"
+        for check in _failed_checks(result, "Jinja2 Template Injection Detection")
     )
 
 
@@ -507,15 +503,10 @@ def test_manifest_scanner_jinja_collection_budget_preserves_malicious_template_d
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "manifest_jinja_template_collection_budget_exceeded" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Embedded Jinja Collection Budget"
-        and check.status == CheckStatus.FAILED
-        and check.details["templates_collected"] == 1
-        for check in result.checks
+        check.details["templates_collected"] == 1
+        for check in _failed_checks(result, "Embedded Jinja Collection Budget")
     )
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_manifest_scanner_shared_jinja_aliases_expand_once_per_mode() -> None:
@@ -566,10 +557,7 @@ def test_manifest_scanner_recursive_yaml_alias_reaches_jinja_analysis(tmp_path: 
 
     result = ManifestScanner().scan(str(config_path))
 
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
     assert not any(check.name == "Manifest File Scan" for check in result.checks)
 
 
@@ -638,10 +626,7 @@ z:
 
     result = ManifestScanner().scan(str(config_path))
 
-    assert not any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert not _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_manifest_scanner_reexpands_alias_at_shallower_depth(tmp_path: Path) -> None:
@@ -661,15 +646,9 @@ later: *shared
 
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert any(
-        check.name == "Embedded Jinja Collection Budget"
-        and check.status == CheckStatus.FAILED
-        and check.details["limit_type"] == "depth"
-        for check in result.checks
+        check.details["limit_type"] == "depth" for check in _failed_checks(result, "Embedded Jinja Collection Budget")
     )
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_manifest_scanner_depth_budget_skips_only_overdeep_branch(tmp_path: Path) -> None:
@@ -688,16 +667,10 @@ def test_manifest_scanner_depth_budget_skips_only_overdeep_branch(tmp_path: Path
 
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert any(
-        check.name == "Embedded Jinja Collection Budget"
-        and check.status == CheckStatus.FAILED
-        and check.details["limit_type"] == "depth"
-        and check.details["templates_collected"] == 1
-        for check in result.checks
+        check.details["limit_type"] == "depth" and check.details["templates_collected"] == 1
+        for check in _failed_checks(result, "Embedded Jinja Collection Budget")
     )
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_manifest_scanner_prioritizes_template_fields_before_item_budget(tmp_path: Path) -> None:
@@ -713,16 +686,10 @@ def test_manifest_scanner_prioritizes_template_fields_before_item_budget(tmp_pat
 
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert any(
-        check.name == "Embedded Jinja Collection Budget"
-        and check.status == CheckStatus.FAILED
-        and check.details["limit_type"] == "items"
-        and check.details["templates_collected"] == 1
-        for check in result.checks
+        check.details["limit_type"] == "items" and check.details["templates_collected"] == 1
+        for check in _failed_checks(result, "Embedded Jinja Collection Budget")
     )
-    assert any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_manifest_scanner_invalid_jinja_budget_values_use_defaults() -> None:
@@ -753,11 +720,8 @@ def test_manifest_scanner_wide_jinja_collection_item_budget_fails_closed(tmp_pat
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "manifest_jinja_template_collection_budget_exceeded" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Embedded Jinja Collection Budget"
-        and check.status == CheckStatus.FAILED
-        and check.details["limit_type"] == "items"
-        and check.details["max_items"] == 4
-        for check in result.checks
+        check.details["limit_type"] == "items" and check.details["max_items"] == 4
+        for check in _failed_checks(result, "Embedded Jinja Collection Budget")
     )
 
 
@@ -860,10 +824,7 @@ def test_manifest_scanner_nested_near_match_jinja_template_still_scanned(tmp_pat
     )
     assert not any(check.name == "Embedded Jinja Collection Budget" for check in result.checks)
     assert any(check.name == "Jinja2 SSTI Analysis" and check.status == CheckStatus.PASSED for check in result.checks)
-    assert not any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert not _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_manifest_scanner_ignores_plain_nested_template_metadata() -> None:
@@ -956,10 +917,7 @@ def test_manifest_scanner_keeps_benign_chat_templates_clean(tmp_path: Path) -> N
     result = ManifestScanner().scan(str(config_path))
 
     assert any(check.name == "Jinja2 SSTI Analysis" and check.status == CheckStatus.PASSED for check in result.checks)
-    assert not any(
-        check.name == "Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert not _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_manifest_scanner_propagates_jinja_sandbox_budget_inconclusive(tmp_path: Path) -> None:
@@ -981,10 +939,8 @@ def test_manifest_scanner_propagates_jinja_sandbox_budget_inconclusive(tmp_path:
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "jinja2_sandbox_render_budget_exceeded" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Template Sandbox Safety Probe"
-        and check.status == CheckStatus.FAILED
-        and check.details["reason"] == "jinja2_sandbox_render_budget_exceeded"
-        for check in result.checks
+        check.details["reason"] == "jinja2_sandbox_render_budget_exceeded"
+        for check in _failed_checks(result, "Template Sandbox Safety Probe")
     )
 
     aggregate_result = scan_model_directory_or_file(
@@ -1057,9 +1013,7 @@ def test_manifest_scanner_top_level_list_weak_hash_detected(tmp_path: Path) -> N
     scanner = ManifestScanner()
     result = scanner.scan(str(test_file))
 
-    failed_hash_checks = [
-        check for check in result.checks if check.name == "Weak Hash Detection" and check.status == CheckStatus.FAILED
-    ]
+    failed_hash_checks = _failed_checks(result, "Weak Hash Detection")
     assert result.success is True
     assert result.metadata["root_type"] == "list"
     assert result.metadata["entry_count"] == 1
@@ -1288,9 +1242,7 @@ def test_manifest_scanner_scalar_root_is_inconclusive(tmp_path: Path) -> None:
     scanner = ManifestScanner()
     result = scanner.scan(str(test_file))
 
-    structure_checks = [
-        check for check in result.checks if check.name == "Manifest Structure" and check.status == CheckStatus.FAILED
-    ]
+    structure_checks = _failed_checks(result, "Manifest Structure")
     assert result.success is False
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert result.metadata["scan_outcome_reasons"] == ["manifest_unsupported_root_type"]
@@ -1362,9 +1314,7 @@ def test_manifest_scanner_parses_config_json_array_for_weak_hash(tmp_path: Path)
     scanner = ManifestScanner()
     result = scanner.scan(str(test_file))
 
-    failed_hash_checks = [
-        check for check in result.checks if check.name == "Weak Hash Detection" and check.status == CheckStatus.FAILED
-    ]
+    failed_hash_checks = _failed_checks(result, "Weak Hash Detection")
     assert result.success is True
     assert result.metadata["root_type"] == "list"
     assert len(failed_hash_checks) == 1
@@ -1548,9 +1498,7 @@ def _assert_manifest_weak_hash(tmp_path: Path, filename: str, contents: str, has
     scanner = ManifestScanner()
     result = scanner.scan(str(test_file))
 
-    failed_hash_checks = [
-        check for check in result.checks if check.name == "Weak Hash Detection" and check.status == CheckStatus.FAILED
-    ]
+    failed_hash_checks = _failed_checks(result, "Weak Hash Detection")
     assert result.success is True
     assert result.metadata["root_type"] == "dict"
     assert len(failed_hash_checks) == 1

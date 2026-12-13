@@ -36,6 +36,7 @@ from modelaudit.scanners.tar_scanner import (
 )
 from modelaudit.utils.file import detection as file_detection
 from tests.cache_lifecycle import IsolatedCacheManager
+from tests.helpers.assertions import _failed_checks
 from tests.helpers.file_creators import SystemCommandPayload
 from tests.helpers.scanners import scan_nested_critical_finding as nested_scan
 from tests.helpers.scanners import scan_nested_unsuccessful
@@ -377,11 +378,7 @@ class TestTarScanner:
 
         result = self._scan_python_tar_member(archive_path, payload, "bin/run.sh")
 
-        executable_checks = [
-            check
-            for check in result.checks
-            if check.name == "Executable Archive Member Detection" and check.status == CheckStatus.FAILED
-        ]
+        executable_checks = _failed_checks(result, "Executable Archive Member Detection")
         assert len(executable_checks) == 1
         assert executable_checks[0].severity == IssueSeverity.WARNING
         assert executable_checks[0].details["entry"] == "bin/run.sh"
@@ -393,11 +390,7 @@ class TestTarScanner:
 
         result = self._scan_python_tar_member(archive_path, payload, "bin/runme")
 
-        executable_checks = [
-            check
-            for check in result.checks
-            if check.name == "Executable Archive Member Detection" and check.status == CheckStatus.FAILED
-        ]
+        executable_checks = _failed_checks(result, "Executable Archive Member Detection")
         assert len(executable_checks) == 1
         assert executable_checks[0].severity == IssueSeverity.WARNING
         assert executable_checks[0].details["entry"] == "bin/runme"
@@ -849,9 +842,7 @@ class TestTarScanner:
         assert integrity_checks[0].details.get("analysis_incomplete") is not True
         assert result.metadata["file_hashes_skipped"] is True
         assert "file_hashes" not in result.metadata
-        assert not any(
-            check.name == "File Size Limit" and check.status == CheckStatus.FAILED for check in result.checks
-        )
+        assert not _failed_checks(result, "File Size Limit")
         entry_checks = [check for check in result.checks if check.name == "Entry Count Limit Check"]
         assert len(entry_checks) == 1
         assert entry_checks[0].status == CheckStatus.PASSED
@@ -953,10 +944,7 @@ class TestTarScanner:
         assert result.success is False
         assert "tar_special_member_unsupported" in result.metadata["scan_outcome_reasons"]
         assert any(
-            check.name == "TAR Member Coverage"
-            and check.status == CheckStatus.FAILED
-            and check.details["entry"] == "metadata-entry"
-            for check in result.checks
+            check.details["entry"] == "metadata-entry" for check in _failed_checks(result, "TAR Member Coverage")
         )
         assert not any(
             check.name == "TAR Aggregate Size Limit Check" and check.status == CheckStatus.PASSED
@@ -1115,16 +1103,10 @@ class TestTarScanner:
         assert result.success is False
         assert "nemo_link_semantics_incomplete" in result.metadata["scan_outcome_reasons"]
         assert any(
-            check.name == "NeMo Link Semantics"
-            and check.status == CheckStatus.FAILED
-            and check.details["scan_outcome_reason"] == "nemo_link_semantics_incomplete"
-            for check in result.checks
+            check.details["scan_outcome_reason"] == "nemo_link_semantics_incomplete"
+            for check in _failed_checks(result, "NeMo Link Semantics")
         )
-        hydra_findings = [
-            check
-            for check in result.checks
-            if check.name == "CVE-2025-23304: Dangerous Hydra _target_" and check.status == CheckStatus.FAILED
-        ]
+        hydra_findings = _failed_checks(result, "CVE-2025-23304: Dangerous Hydra _target_")
         assert bool(hydra_findings) is expects_hydra_finding
         if hydra_findings:
             assert hydra_findings[0].location == f"{archive_path}:model_config.yaml"
@@ -1227,10 +1209,8 @@ class TestTarScanner:
         assert len(dispatched_paths) == 2
         assert "tar_total_size_limit_exceeded" in result.metadata["scan_outcome_reasons"]
         assert any(
-            check.name == "TAR Aggregate Size Limit Check"
-            and check.status == CheckStatus.FAILED
-            and check.details.get("entry") == "over-budget-payload.pkl"
-            for check in result.checks
+            check.details.get("entry") == "over-budget-payload.pkl"
+            for check in _failed_checks(result, "TAR Aggregate Size Limit Check")
         )
         assert not any(
             issue.severity == IssueSeverity.CRITICAL and issue.location == f"{archive_path}:over-budget-payload.pkl"
@@ -1264,11 +1244,7 @@ class TestTarScanner:
             }
         ).scan(str(outer_path))
 
-        aggregate_checks = [
-            check
-            for check in result.checks
-            if check.name == "TAR Aggregate Size Limit Check" and check.status == CheckStatus.FAILED
-        ]
+        aggregate_checks = _failed_checks(result, "TAR Aggregate Size Limit Check")
         assert result.success is False
         assert len(aggregate_checks) == 1
         assert aggregate_checks[0].location == f"{outer_path}:inner.tar:inner-1.bin"
@@ -1293,9 +1269,7 @@ class TestTarScanner:
 
         assert result.scanner_name == "size_check"
         assert result.success is False
-        assert any(
-            check.name == "File Size Limit Check" and check.status == CheckStatus.FAILED for check in result.checks
-        )
+        assert _failed_checks(result, "File Size Limit Check")
 
     @pytest.mark.slow
     @pytest.mark.integration
@@ -1650,12 +1624,7 @@ class TestTarScanner:
         result = scanner.scan(str(archive_path))
 
         assert result.success is False
-        assert any(
-            check.name == "TAR Entry Scan"
-            and check.status == CheckStatus.FAILED
-            and check.details.get("entry") == "huge.bin"
-            for check in result.checks
-        )
+        assert any(check.details.get("entry") == "huge.bin" for check in _failed_checks(result, "TAR Entry Scan"))
         assert "tar_entry_extraction_incomplete" in result.metadata["scan_outcome_reasons"]
         assert any(entry["path"].endswith("payload.txt") for entry in result.metadata["contents"])
         assert any(
@@ -1709,10 +1678,7 @@ class TestTarScanner:
         assert result.success is False
         assert "tar_entry_extraction_incomplete" in result.metadata["scan_outcome_reasons"]
         assert any(
-            check.name == "TAR Entry Scan"
-            and check.status == CheckStatus.FAILED
-            and check.details.get("entry") == "large-weights.bin"
-            for check in result.checks
+            check.details.get("entry") == "large-weights.bin" for check in _failed_checks(result, "TAR Entry Scan")
         )
         assert any(entry["path"].endswith("late-payload.pkl") for entry in result.metadata["contents"])
         assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues) is malicious
@@ -2387,11 +2353,7 @@ class TestTarScanner:
             }
         ).scan(str(archive_path))
 
-        failed_ratio_checks = [
-            check
-            for check in result.checks
-            if check.name == "Compressed Wrapper Decompression Limits" and check.status == CheckStatus.FAILED
-        ]
+        failed_ratio_checks = _failed_checks(result, "Compressed Wrapper Decompression Limits")
         assert failed_ratio_checks
         assert failed_ratio_checks[-1].details["actual_ratio"] > 20.0
         assert failed_ratio_checks[-1].details["compressed_size"] < padding_size
@@ -2776,7 +2738,7 @@ class TestTarScanner:
 
         assert result.success is False
         assert "tar_metadata_read_limit_exceeded" in result.metadata["scan_outcome_reasons"]
-        assert any(check.name == "TAR Stream Budget" and check.status == CheckStatus.FAILED for check in result.checks)
+        assert _failed_checks(result, "TAR Stream Budget")
 
     def test_cumulative_gnu_longname_metadata_budget_fails_closed(self, tmp_path: Path) -> None:
         archive_path = tmp_path / "many-longnames.tar.gz"

@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from tests.cache_lifecycle import IsolatedCacheManager
+from tests.helpers.assertions import _failed_checks
 from tests.helpers.cache import assert_inconclusive_not_cached as _assert_inconclusive_keras_h5_scan_not_cached
 
 # Skip if h5py is not available before importing it
@@ -159,7 +160,7 @@ def inflate_h5_file_to_size(path: Path, minimum_size: int = DEFAULT_MAX_FILE_REA
 def assert_not_rejected_by_read_cap(result: Any) -> None:
     reasons = result.metadata.get("scan_outcome_reasons", [])
     assert "max_file_read_size_exceeded" not in reasons
-    assert not any(check.name == "File Size Limit" and check.status == CheckStatus.FAILED for check in result.checks)
+    assert not _failed_checks(result, "File Size Limit")
 
 
 def create_h5_with_external_link(
@@ -573,7 +574,7 @@ def test_large_malicious_keras_h5_still_detects_lambda_payload(tmp_path: Path) -
     result = core_module.scan_model_directory_or_file(str(model_path), cache_enabled=False)
 
     assert result.file_metadata[str(model_path)]["file_backed_scan"] is True
-    assert any(c.name == "Lambda Layer Code Analysis" and c.status == CheckStatus.FAILED for c in result.checks)
+    assert _failed_checks(result, "Lambda Layer Code Analysis")
     assert any(
         i.details.get("cve_id") == "CVE-2025-9905" and i.severity == IssueSeverity.CRITICAL for i in result.issues
     )
@@ -589,7 +590,7 @@ def test_large_malformed_keras_h5_fails_closed_without_size_limit(tmp_path: Path
     assert metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "keras_h5_model_config_parse_failed" in metadata["scan_outcome_reasons"]
     assert "max_file_read_size_exceeded" not in metadata["scan_outcome_reasons"]
-    assert any(c.name == "Keras H5 Config Parse" and c.status == CheckStatus.FAILED for c in result.checks)
+    assert _failed_checks(result, "Keras H5 Config Parse")
     assert not any(i.severity in (IssueSeverity.WARNING, IssueSeverity.CRITICAL) for i in result.issues)
     assert not result.success and core_module.determine_exit_code(result) == 2
 
@@ -1184,9 +1185,7 @@ def test_keras_h5_oversized_config_attribute_fails_closed_before_json_parse(
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "keras_h5_model_config_size_limit_exceeded" in result.metadata["scan_outcome_reasons"]
     assert_not_rejected_by_read_cap(result)
-    assert any(
-        check.name == "Keras H5 Config Size Limit" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert _failed_checks(result, "Keras H5 Config Size Limit")
 
 
 def test_generic_hdf5_dangling_layers_soft_link_stays_clean(tmp_path: Path) -> None:
@@ -1292,9 +1291,7 @@ def test_large_variable_string_model_config_uses_json_budget(tmp_path: Path) -> 
     assert_not_rejected_by_read_cap(result)
     assert "keras_h5_model_config_parse_failed" not in result.metadata.get("scan_outcome_reasons", [])
     assert "keras_h5_model_config_size_limit_exceeded" not in result.metadata.get("scan_outcome_reasons", [])
-    assert any(
-        check.name == "Lambda Layer Code Analysis" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert _failed_checks(result, "Lambda Layer Code Analysis")
     assert any(
         issue.message == "Lambda layer contains dangerous Python code" and issue.severity == IssueSeverity.CRITICAL
         for issue in result.issues
@@ -2944,12 +2941,7 @@ def test_malicious_code_is_critical_even_without_version_metadata(tmp_path: Path
     path = create_mock_h5_file(tmp_path, malicious=True)
     result = KerasH5Scanner().scan(str(path))
     assert not result.success
-    assert any(
-        c.name == "Lambda Layer Code Analysis"
-        and c.status == CheckStatus.FAILED
-        and c.severity == IssueSeverity.CRITICAL
-        for c in result.checks
-    )
+    assert any(c.severity == IssueSeverity.CRITICAL for c in _failed_checks(result, "Lambda Layer Code Analysis"))
     assert any(
         i.details.get("parse_status") == "unknown" and i.severity == IssueSeverity.WARNING for i in result.issues
     )
@@ -3091,10 +3083,8 @@ def test_lambda_malformed_source_fails_closed_without_echoing_source(tmp_path: P
 
     malformed_checks = [
         check
-        for check in result.checks
-        if check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("validation_status") == "invalid_python"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
+        if check.details.get("validation_status") == "invalid_python"
     ]
     assert len(malformed_checks) == 1
     assert malformed_checks[0].severity == IssueSeverity.WARNING
@@ -3110,10 +3100,8 @@ def test_lambda_empty_source_fails_closed(tmp_path: Path) -> None:
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("validation_status") == "invalid_python"
-        for check in result.checks
+        check.details.get("validation_status") == "invalid_python"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
     )
 
 
@@ -3127,10 +3115,8 @@ def test_lambda_malformed_safe_pattern_lookalike_fails_closed(tmp_path: Path, ma
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("validation_status") == "invalid_python"
-        for check in result.checks
+        check.details.get("validation_status") == "invalid_python"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
     )
     assert not any(
         check.name == "Lambda Layer Code Analysis"
@@ -3153,10 +3139,8 @@ def test_lambda_zero_divisor_is_not_allowlisted(tmp_path: Path, unsafe_source: s
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("allowlist_status") == "not_allowlisted"
-        for check in result.checks
+        check.details.get("allowlist_status") == "not_allowlisted"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
     )
     assert not any(
         check.name == "Lambda Layer Code Analysis"
@@ -3188,22 +3172,17 @@ def test_lambda_deep_unary_number_fails_closed_without_aborting_scan(tmp_path: P
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
+        check.severity == IssueSeverity.WARNING
         and (
             check.details.get("allowlist_status") == "not_allowlisted"
             or check.details.get("validation_status") == "invalid_python"
         )
-        for check in result.checks
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
     )
     assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL for check in _failed_checks(result, "Lambda Layer Code Analysis")
     )
-    assert not any(check.name == "Scan Completion" and check.status == CheckStatus.FAILED for check in result.checks)
+    assert not _failed_checks(result, "Scan Completion")
 
 
 @pytest.mark.parametrize("function_value", [7, True])
@@ -3222,10 +3201,8 @@ def test_lambda_non_code_function_metadata_fails_closed_without_echoing_value(
 
     malformed_checks = [
         check
-        for check in result.checks
-        if check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("function_type") == type(function_value).__name__
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
+        if check.details.get("function_type") == type(function_value).__name__
     ]
     assert len(malformed_checks) == 1
     assert malformed_checks[0].severity == IssueSeverity.WARNING
@@ -3279,11 +3256,8 @@ def test_lambda_dict_bytecode_with_dangerous_pattern_still_critical(tmp_path: Pa
 
     dangerous_checks = [
         check
-        for check in result.checks
-        if check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details.get("layer_name") == "lambda_1"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
+        if check.severity == IssueSeverity.CRITICAL and check.details.get("layer_name") == "lambda_1"
     ]
     assert len(dangerous_checks) == 1
     assert {"eval", "__import__", "os.system"}.issubset(set(dangerous_checks[0].details["dangerous_patterns"]))
@@ -3413,24 +3387,20 @@ def test_lambda_code_details_omit_sensitive_previews_in_json_and_sarif(tmp_path:
         for check in scanner_result.checks
     )
     assert any(
-        check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("module_omitted") == "artifact_controlled_lambda_reference"
+        check.details.get("module_omitted") == "artifact_controlled_lambda_reference"
         and check.details.get("function_omitted") == "artifact_controlled_lambda_reference"
-        and "module" not in check.details
-        and "function" not in check.details
-        for check in scanner_result.checks
+        and ("module" not in check.details)
+        and ("function" not in check.details)
+        for check in _failed_checks(scanner_result, "Lambda Layer Module Reference Check")
     )
     assert any(
-        check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
+        check.severity == IssueSeverity.WARNING
         and check.details.get("module_omitted") == "artifact_controlled_lambda_reference"
-        and check.details.get("function_omitted") == "artifact_controlled_lambda_reference"
-        and check.details.get("allowlist_status") == "not_allowlisted"
-        and "module" not in check.details
-        and "function" not in check.details
-        for check in scanner_result.checks
+        and (check.details.get("function_omitted") == "artifact_controlled_lambda_reference")
+        and (check.details.get("allowlist_status") == "not_allowlisted")
+        and ("module" not in check.details)
+        and ("function" not in check.details)
+        for check in _failed_checks(scanner_result, "Lambda Layer Module Reference Check")
     )
 
     audit_result = core_module.scan_model_directory_or_file(str(model_path), cache_enabled=False)
@@ -3567,10 +3537,8 @@ def test_lambda_scalar_function_metadata_fails_closed_without_echoing_value(tmp_
 
     malformed_checks = [
         check
-        for check in result.checks
-        if check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("function_type") == "int"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
+        if check.details.get("function_type") == "int"
     ]
     assert len(malformed_checks) == 1
     assert malformed_checks[0].severity == IssueSeverity.WARNING
@@ -3622,11 +3590,8 @@ def test_lambda_dict_bytecode_with_benign_module_fields_still_critical(tmp_path:
 
     dangerous_checks = [
         check
-        for check in result.checks
-        if check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details.get("layer_name") == "lambda_1"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
+        if check.severity == IssueSeverity.CRITICAL and check.details.get("layer_name") == "lambda_1"
     ]
     assert len(dangerous_checks) == 1
     assert {"eval", "__import__", "os.system"}.issubset(set(dangerous_checks[0].details["dangerous_patterns"]))
@@ -3683,10 +3648,8 @@ def test_lambda_dict_malformed_config_does_not_echo_payload(tmp_path: Path) -> N
 
     malformed_checks = [
         check
-        for check in result.checks
-        if check.name == "Lambda Layer Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("parse_status") == "invalid_config"
+        for check in _failed_checks(result, "Lambda Layer Detection")
+        if check.details.get("parse_status") == "invalid_config"
     ]
     assert len(malformed_checks) == 1
     assert malformed_checks[0].details["config_type"] == "str"
@@ -3712,11 +3675,8 @@ def test_lambda_list_bytecode_with_dangerous_pattern_is_critical(tmp_path: Path)
 
     dangerous_checks = [
         check
-        for check in result.checks
-        if check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details.get("layer_name") == "lambda_1"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
+        if check.severity == IssueSeverity.CRITICAL and check.details.get("layer_name") == "lambda_1"
     ]
     assert len(dangerous_checks) == 1
     assert dangerous_checks[0].details["function_format"] == "list_bytecode"
@@ -3775,10 +3735,8 @@ def test_lambda_list_missing_encoded_code_stays_warning(tmp_path: Path, function
 
     malformed_checks = [
         check
-        for check in result.checks
-        if check.name == "Lambda Layer Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("function_format") == "list"
+        for check in _failed_checks(result, "Lambda Layer Detection")
+        if check.details.get("function_format") == "list"
     ]
     assert len(malformed_checks) == 1
     assert malformed_checks[0].severity == IssueSeverity.WARNING
@@ -3802,12 +3760,10 @@ def test_unrecognized_lambda_function_dict_still_uses_module_reference_check(tmp
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
+        check.severity == IssueSeverity.CRITICAL
         and check.details.get("module_omitted") == "artifact_controlled_lambda_reference"
-        and check.details.get("function_omitted") == "artifact_controlled_lambda_reference"
-        for check in result.checks
+        and (check.details.get("function_omitted") == "artifact_controlled_lambda_reference")
+        for check in _failed_checks(result, "Lambda Layer Module Reference Check")
     )
 
 
@@ -3831,11 +3787,8 @@ def test_lambda_function_dict_function_key_uses_module_reference_check(tmp_path:
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details.get("reference_source") == "function_dict"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details.get("reference_source") == "function_dict"
+        for check in _failed_checks(result, "Lambda Layer Module Reference Check")
     )
 
 
@@ -3867,10 +3820,8 @@ def test_lambda_function_dict_safe_function_key_is_allowlisted(tmp_path: Path) -
         for check in result.checks
     )
     assert not any(
-        check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL
+        for check in _failed_checks(result, "Lambda Layer Module Reference Check")
     )
 
 
@@ -3896,17 +3847,12 @@ def test_lambda_encoded_dict_with_embedded_function_metadata_checks_both_paths(t
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("function_format") == "dict_bytecode"
-        for check in result.checks
+        check.details.get("function_format") == "dict_bytecode"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
     )
     assert any(
-        check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details.get("reference_source") == "function_dict"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details.get("reference_source") == "function_dict"
+        for check in _failed_checks(result, "Lambda Layer Module Reference Check")
     )
 
 
@@ -3933,17 +3879,12 @@ def test_lambda_encoded_dict_with_safe_embedded_function_metadata_is_not_critica
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        and check.details.get("function_format") == "dict_bytecode"
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING and check.details.get("function_format") == "dict_bytecode"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
     )
     assert not any(
-        check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL
+        for check in _failed_checks(result, "Lambda Layer Module Reference Check")
     )
 
 
@@ -3963,11 +3904,8 @@ def test_unrecognized_lambda_function_dict_without_module_fails_closed(tmp_path:
 
     malformed_checks = [
         check
-        for check in result.checks
-        if check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("function_format") == "dict"
-        and check.details.get("parse_status") == "unrecognized"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
+        if check.details.get("function_format") == "dict" and check.details.get("parse_status") == "unrecognized"
     ]
     assert len(malformed_checks) == 1
     assert malformed_checks[0].severity == IssueSeverity.WARNING
@@ -4001,10 +3939,8 @@ def test_lambda_malformed_module_reference_is_not_marked_safe(
 
     malformed_checks = [
         check
-        for check in result.checks
-        if check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("module_type") == type(module_name).__name__
+        for check in _failed_checks(result, "Lambda Layer Module Reference Check")
+        if check.details.get("module_type") == type(module_name).__name__
         and check.details.get("function_type") == type(function_name).__name__
     ]
     assert len(malformed_checks) == 1
@@ -4038,12 +3974,10 @@ def test_lambda_dict_bytecode_with_dangerous_module_fields_still_checks_module_r
         for issue in result.issues
     )
     assert any(
-        check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
+        check.severity == IssueSeverity.CRITICAL
         and check.details.get("module_omitted") == "artifact_controlled_lambda_reference"
-        and check.details.get("function_omitted") == "artifact_controlled_lambda_reference"
-        for check in result.checks
+        and (check.details.get("function_omitted") == "artifact_controlled_lambda_reference")
+        for check in _failed_checks(result, "Lambda Layer Module Reference Check")
     )
 
 
@@ -4071,12 +4005,10 @@ def test_lambda_safe_string_with_dangerous_module_fields_still_checks_module_ref
         for check in result.checks
     )
     assert any(
-        check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
+        check.severity == IssueSeverity.CRITICAL
         and check.details.get("module_omitted") == "artifact_controlled_lambda_reference"
-        and check.details.get("function_omitted") == "artifact_controlled_lambda_reference"
-        for check in result.checks
+        and (check.details.get("function_omitted") == "artifact_controlled_lambda_reference")
+        for check in _failed_checks(result, "Lambda Layer Module Reference Check")
     )
 
 
@@ -4097,17 +4029,11 @@ def test_lambda_dict_bytecode_does_not_match_dangerous_substrings_inside_identif
     result = KerasH5Scanner().scan(str(model_path))
 
     assert not any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL for check in _failed_checks(result, "Lambda Layer Code Analysis")
     )
     assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        and check.details.get("analysis_status") == "opaque_bytecode"
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING and check.details.get("analysis_status") == "opaque_bytecode"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
     )
 
 
@@ -4256,11 +4182,7 @@ def test_lambda_module_reference_uses_token_boundaries_for_benign_modules(tmp_pa
     result = KerasH5Scanner().scan(str(model_path))
 
     assert result.success is True
-    matching_checks = [
-        check
-        for check in result.checks
-        if check.name == "Lambda Layer Module Reference Check" and check.status == CheckStatus.FAILED
-    ]
+    matching_checks = _failed_checks(result, "Lambda Layer Module Reference Check")
     assert len(matching_checks) == 1
     assert matching_checks[0].severity == IssueSeverity.WARNING
     assert matching_checks[0].details["allowlist_status"] == "not_allowlisted"
@@ -4374,10 +4296,8 @@ def test_lambda_legacy_named_framework_function_still_passes(
         for check in result.checks
     )
     assert not any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("allowlist_status") == "not_allowlisted"
-        for check in result.checks
+        check.details.get("allowlist_status") == "not_allowlisted"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
     )
 
 
@@ -4432,11 +4352,8 @@ def test_lambda_serialized_auxiliary_callback_is_scanned(tmp_path: Path, callbac
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details.get("layer_name") == f"lambda_1.{callback_field}"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details.get("layer_name") == f"lambda_1.{callback_field}"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
     )
 
 
@@ -4455,11 +4372,8 @@ def test_lambda_callback_without_legacy_type_marker_is_scanned(tmp_path: Path, f
     path = create_custom_h5_file(tmp_path, config, keras_version="3.11.3")
     result = KerasH5Scanner().scan(str(path))
     assert any(
-        c.name == "Lambda Layer Code Analysis"
-        and c.status == CheckStatus.FAILED
-        and c.severity == IssueSeverity.CRITICAL
-        and c.details.get("layer_name") == f"lambda_1.{field}"
-        for c in result.checks
+        c.severity == IssueSeverity.CRITICAL and c.details.get("layer_name") == f"lambda_1.{field}"
+        for c in _failed_checks(result, "Lambda Layer Code Analysis")
     )
 
 
@@ -4484,11 +4398,8 @@ def test_trusted_keras_submodule_lambda_path_scans_dict_bytecode(tmp_path: Path)
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details.get("layer_name") == "lambda_1"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details.get("layer_name") == "lambda_1"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
     )
 
 
@@ -4544,10 +4455,8 @@ def test_lambda_empty_legacy_named_function_fails_closed(tmp_path: Path, functio
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("validation_status") == "invalid_python"
-        for check in result.checks
+        check.details.get("validation_status") == "invalid_python"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
     )
     assert not any(
         check.name == "Lambda Layer Module Reference Check" and check.status == CheckStatus.PASSED
@@ -4575,10 +4484,7 @@ def test_lambda_named_reference_metadata_does_not_suppress_source_analysis(tmp_p
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL for check in _failed_checks(result, "Lambda Layer Code Analysis")
     )
     assert not any(
         check.name == "Lambda Layer Module Reference Check" and check.status == CheckStatus.PASSED
@@ -4619,11 +4525,7 @@ def test_lambda_legacy_named_function_reference_fails_closed(
 
     result = KerasH5Scanner().scan(str(model_path))
 
-    matching_checks = [
-        check
-        for check in result.checks
-        if check.name == "Lambda Layer Module Reference Check" and check.status == CheckStatus.FAILED
-    ]
+    matching_checks = _failed_checks(result, "Lambda Layer Module Reference Check")
     assert len(matching_checks) == 1
     assert matching_checks[0].severity == expected_severity
     assert matching_checks[0].details["module_omitted"] == "artifact_controlled_lambda_reference"
@@ -4654,11 +4556,7 @@ def test_lambda_moduleless_legacy_function_reference_is_case_insensitive(
 
     result = KerasH5Scanner().scan(str(model_path))
 
-    matching_checks = [
-        check
-        for check in result.checks
-        if check.name == "Lambda Layer Module Reference Check" and check.status == CheckStatus.FAILED
-    ]
+    matching_checks = _failed_checks(result, "Lambda Layer Module Reference Check")
     assert len(matching_checks) == 1
     assert matching_checks[0].severity == expected_severity
 
@@ -4693,11 +4591,8 @@ def test_lambda_trusted_looking_module_reference_is_not_allowlisted(
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        and check.details.get("allowlist_status") == "not_allowlisted"
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING and check.details.get("allowlist_status") == "not_allowlisted"
+        for check in _failed_checks(result, "Lambda Layer Module Reference Check")
     )
     assert not any(
         check.name == "Lambda Layer Module Reference Check" and check.status == CheckStatus.PASSED
@@ -4737,12 +4632,10 @@ def test_lambda_exact_native_module_reference_is_critical(tmp_path: Path, module
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
+        check.severity == IssueSeverity.CRITICAL
         and check.details.get("module_omitted") == "artifact_controlled_lambda_reference"
-        and check.details.get("function_omitted") == "artifact_controlled_lambda_reference"
-        for check in result.checks
+        and (check.details.get("function_omitted") == "artifact_controlled_lambda_reference")
+        for check in _failed_checks(result, "Lambda Layer Module Reference Check")
     )
 
 
@@ -4780,12 +4673,10 @@ def test_lambda_allowlisted_framework_root_does_not_hide_code_loader(tmp_path: P
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
+        check.severity == IssueSeverity.CRITICAL
         and check.details.get("module_omitted") == "artifact_controlled_lambda_reference"
-        and check.details.get("function_omitted") == "artifact_controlled_lambda_reference"
-        for check in result.checks
+        and (check.details.get("function_omitted") == "artifact_controlled_lambda_reference")
+        for check in _failed_checks(result, "Lambda Layer Module Reference Check")
     )
     assert not any(
         check.name == "Lambda Layer Module Reference Check" and check.status == CheckStatus.PASSED
@@ -4809,11 +4700,7 @@ def test_lambda_trusted_framework_unknown_callback_stays_warning(tmp_path: Path)
 
     result = KerasH5Scanner().scan(str(model_path))
 
-    matching_checks = [
-        check
-        for check in result.checks
-        if check.name == "Lambda Layer Module Reference Check" and check.status == CheckStatus.FAILED
-    ]
+    matching_checks = _failed_checks(result, "Lambda Layer Module Reference Check")
     assert len(matching_checks) == 1
     assert matching_checks[0].severity == IssueSeverity.WARNING
     assert matching_checks[0].details["allowlist_status"] == "not_allowlisted"
@@ -4848,12 +4735,10 @@ def test_lambda_dotted_function_reference_uses_callback_semantics(
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == expected_severity
+        check.severity == expected_severity
         and check.details.get("module_omitted") == "artifact_controlled_lambda_reference"
-        and check.details.get("function_omitted") == "artifact_controlled_lambda_reference"
-        for check in result.checks
+        and (check.details.get("function_omitted") == "artifact_controlled_lambda_reference")
+        for check in _failed_checks(result, "Lambda Layer Module Reference Check")
     )
 
 
@@ -4873,11 +4758,7 @@ def test_lambda_dotted_function_reference_uses_token_boundaries(tmp_path: Path) 
 
     result = KerasH5Scanner().scan(str(model_path))
 
-    matching_checks = [
-        check
-        for check in result.checks
-        if check.name == "Lambda Layer Module Reference Check" and check.status == CheckStatus.FAILED
-    ]
+    matching_checks = _failed_checks(result, "Lambda Layer Module Reference Check")
     assert len(matching_checks) == 1
     assert matching_checks[0].severity == IssueSeverity.WARNING
     assert matching_checks[0].details["allowlist_status"] == "not_allowlisted"
@@ -4900,12 +4781,10 @@ def test_lambda_allowlisted_framework_root_does_not_hide_python_callback_helper(
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
+        check.severity == IssueSeverity.CRITICAL
         and check.details.get("module_omitted") == "artifact_controlled_lambda_reference"
-        and check.details.get("function_omitted") == "artifact_controlled_lambda_reference"
-        for check in result.checks
+        and (check.details.get("function_omitted") == "artifact_controlled_lambda_reference")
+        for check in _failed_checks(result, "Lambda Layer Module Reference Check")
     )
     assert not any(
         check.name == "Lambda Layer Module Reference Check"
@@ -4927,12 +4806,10 @@ def test_lambda_tensorflow_raw_python_callback_alias_is_critical(tmp_path: Path,
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
+        check.severity == IssueSeverity.CRITICAL
         and check.details.get("module_omitted") == "artifact_controlled_lambda_reference"
-        and check.details.get("function_omitted") == "artifact_controlled_lambda_reference"
-        for check in result.checks
+        and (check.details.get("function_omitted") == "artifact_controlled_lambda_reference")
+        for check in _failed_checks(result, "Lambda Layer Module Reference Check")
     )
 
 
@@ -4973,10 +4850,8 @@ def test_lambda_safe_source_does_not_suppress_dangerous_module_reference(tmp_pat
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Module Reference Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL
+        for check in _failed_checks(result, "Lambda Layer Module Reference Check")
     )
 
 
@@ -5000,11 +4875,8 @@ def test_lambda_allowlisted_module_does_not_suppress_dict_bytecode_analysis(tmp_
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Lambda Layer Code Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details.get("layer_name") == "lambda_1"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details.get("layer_name") == "lambda_1"
+        for check in _failed_checks(result, "Lambda Layer Code Analysis")
     )
 
 
@@ -5026,10 +4898,8 @@ def test_suspicious_config_string_check_detects_dunder_import_call(tmp_path: Pat
     result = KerasH5Scanner().scan(str(model_path))
 
     assert any(
-        check.name == "Suspicious Configuration String Check"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("suspicious_term") == "import"
-        for check in result.checks
+        check.details.get("suspicious_term") == "import"
+        for check in _failed_checks(result, "Suspicious Configuration String Check")
     ), f"Expected '__import__' to match the import token check. Checks: {result.checks}"
 
 
@@ -5081,10 +4951,8 @@ def test_wrapped_layer_config_layer_is_scanned_for_custom_inner_layers(tmp_path:
 
     assert result.success is True
     assert any(
-        check.name == "Custom Layer Class Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("layer_class") == "MaliciousLayer"
-        for check in result.checks
+        check.details.get("layer_class") == "MaliciousLayer"
+        for check in _failed_checks(result, "Custom Layer Class Detection")
     )
 
 

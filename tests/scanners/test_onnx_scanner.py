@@ -42,6 +42,7 @@ from modelaudit.utils.file.detection import PROTOBUF_MODEL_CANDIDATE_FORMAT
 from modelaudit.utils.helpers.file_hash import compute_sha256_hash
 from modelaudit.utils.helpers.secure_hasher import compute_aggregate_hash
 from tests.helpers import is_huggingface_rate_limit_error
+from tests.helpers.assertions import _failed_checks
 from tests.helpers.file_creators import _encode_protobuf_varint
 from tests.helpers.file_creators import write_binary_fixture as _write_onnx_payload
 
@@ -576,7 +577,7 @@ def create_onnx_model_with_function_body_external_initializer(
 
 
 def _failed_custom_domain_checks(result: Any) -> list[Any]:
-    return [c for c in result.checks if c.name == "Custom Operator Domain Check" and c.status == CheckStatus.FAILED]
+    return _failed_checks(result, "Custom Operator Domain Check")
 
 
 def _scan_and_extract_custom_domains(model_path: Path) -> tuple[Any, list[Any], list[str]]:
@@ -1125,11 +1126,7 @@ def test_onnx_scanner_custom_domains_survive_core_check_consolidation(tmp_path: 
         max_array_size=1,
     )
 
-    custom_checks = [
-        check
-        for check in result.checks
-        if check.name == "Custom Operator Domain Check" and check.status == CheckStatus.FAILED
-    ]
+    custom_checks = _failed_checks(result, "Custom Operator Domain Check")
     checks_by_domain = {check.details["domain"]: check for check in custom_checks}
 
     assert sorted(checks_by_domain) == ["ai.onnx.ml.malicious", "com.attacker", "com.vendor.alpha"]
@@ -1277,11 +1274,7 @@ def test_onnx_scanner_custom_domain_dedup_preserves_external_data_findings(tmp_p
     assert custom_domain_checks[0].details["domain"] == "com.external"
     assert custom_domain_checks[0].details["occurrence_count"] == 2
     assert metadata_custom_domains == ["com.external"]
-    missing_external_checks = [
-        check
-        for check in result.checks
-        if check.name == "External Data Reference Check" and check.status == CheckStatus.FAILED
-    ]
+    missing_external_checks = _failed_checks(result, "External Data Reference Check")
     assert missing_external_checks
 
 
@@ -1300,11 +1293,7 @@ def test_onnx_scanner_custom_domain_dedup_preserves_python_operator_detection(tm
     assert custom_domain_checks[0].details["domain"] == "com.attacker"
     assert custom_domain_checks[0].details["occurrence_count"] == 3
     assert metadata_custom_domains == ["com.attacker"]
-    python_operator_checks = [
-        check
-        for check in result.checks
-        if check.name == "Python Operator Detection" and check.status == CheckStatus.FAILED
-    ]
+    python_operator_checks = _failed_checks(result, "Python Operator Detection")
     assert len(python_operator_checks) == 1
     assert python_operator_checks[0].severity == IssueSeverity.CRITICAL
     assert python_operator_checks[0].details["op_type"] == "PyOp"
@@ -1333,10 +1322,8 @@ def test_onnx_scanner_custom_domain_dedup_preserves_multi_file_evidence(tmp_path
 
     custom_checks = [
         check
-        for check in result.checks
-        if check.name == "Custom Operator Domain Check"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("domain") == "com.shared"
+        for check in _failed_checks(result, "Custom Operator Domain Check")
+        if check.details.get("domain") == "com.shared"
     ]
     assert len(custom_checks) == 2
     assert {Path(str(check.location)).name for check in custom_checks} == {"first.onnx", "second.onnx"}
@@ -1642,11 +1629,7 @@ def test_onnx_scanner_microsoft_python_operator_still_critical(tmp_path: Path) -
 
     result = OnnxScanner().scan(str(model_path))
 
-    python_checks = [
-        check
-        for check in result.checks
-        if check.name == "Python Operator Detection" and check.status == CheckStatus.FAILED
-    ]
+    python_checks = _failed_checks(result, "Python Operator Detection")
     assert result.success is False
     assert len(python_checks) == 1
     assert python_checks[0].rule_code == "S902"
@@ -2017,9 +2000,7 @@ def test_onnx_scanner_pyfunc_operator_flagged(tmp_path: Path) -> None:
     result = OnnxScanner().scan(str(model_path))
 
     assert result.success is False
-    python_op_checks = [
-        c for c in result.checks if c.name == "Python Operator Detection" and c.status == CheckStatus.FAILED
-    ]
+    python_op_checks = _failed_checks(result, "Python Operator Detection")
     assert len(python_op_checks) > 0
     assert python_op_checks[0].severity == IssueSeverity.CRITICAL
     assert python_op_checks[0].details.get("op_type") == "PyFunc"
@@ -2036,12 +2017,7 @@ def test_onnx_scanner_camel_case_python_op_wrapper_flagged(tmp_path: Path) -> No
     result = OnnxScanner().scan(str(model_path))
 
     assert result.success is False
-    assert any(
-        c.name == "Python Operator Detection"
-        and c.status == CheckStatus.FAILED
-        and c.details.get("op_type") == "MyPythonOp"
-        for c in result.checks
-    )
+    assert any(c.details.get("op_type") == "MyPythonOp" for c in _failed_checks(result, "Python Operator Detection"))
 
 
 @pytest.mark.parametrize("custom_op_type", ["MY_PYTHON_OP", "MY_PY_FUNC"])
@@ -2056,12 +2032,7 @@ def test_onnx_scanner_uppercase_snake_python_op_wrapper_flagged(tmp_path: Path, 
     result = OnnxScanner().scan(str(model_path))
 
     assert result.success is False
-    assert any(
-        c.name == "Python Operator Detection"
-        and c.status == CheckStatus.FAILED
-        and c.details.get("op_type") == custom_op_type
-        for c in result.checks
-    )
+    assert any(c.details.get("op_type") == custom_op_type for c in _failed_checks(result, "Python Operator Detection"))
 
 
 def test_onnx_scanner_python_substring_near_match_not_flagged(tmp_path: Path) -> None:
@@ -2082,7 +2053,7 @@ def test_onnx_scanner_python_doc_string_metadata_not_flagged_as_python_operator(
         for issue in result.issues
         if issue.details.get("type") == "python_operator" or "Python operator" in issue.message
     ]
-    assert not [c for c in result.checks if c.name == "JIT Script Detection" and c.status == CheckStatus.FAILED]
+    assert not _failed_checks(result, "JIT Script Detection")
 
 
 def test_onnx_scanner_uppercase_snake_python_near_match_not_flagged(tmp_path: Path) -> None:
@@ -2283,10 +2254,7 @@ def test_onnx_scanner_subgraph_snake_python_op_still_flagged(tmp_path: Path) -> 
 
     assert result.success is False
     assert any(
-        check.name == "Python Operator Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("op_type") == "Python_Op"
-        for check in result.checks
+        check.details.get("op_type") == "Python_Op" for check in _failed_checks(result, "Python Operator Detection")
     )
 
 
@@ -2348,10 +2316,7 @@ def test_onnx_scanner_function_default_graph_python_op_still_flagged(tmp_path: P
 
     assert result.success is False
     assert any(
-        check.name == "Python Operator Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("op_type") == "Python_Op"
-        for check in result.checks
+        check.details.get("op_type") == "Python_Op" for check in _failed_checks(result, "Python Operator Detection")
     )
 
 
@@ -2557,9 +2522,7 @@ class TestCVE202634447SymlinkTraversal:
 
         result = OnnxScanner().scan(str(model_path))
 
-        missing_checks = [
-            c for c in result.checks if c.name == "External Data Reference Check" and c.status == CheckStatus.FAILED
-        ]
+        missing_checks = _failed_checks(result, "External Data Reference Check")
         resolved_checks = [
             c
             for c in result.checks
@@ -2654,9 +2617,7 @@ class TestCVE202634447SymlinkTraversal:
         assert result.success is False
         assert len(cve_checks) == 1
         assert cve_checks[0].details["resolved_path"] == str(outside_weights.resolve())
-        assert not [
-            c for c in result.checks if c.name == "External Data Reference Check" and c.status == CheckStatus.FAILED
-        ]
+        assert not _failed_checks(result, "External Data Reference Check")
 
     def test_huggingface_cache_snapshot_directory_symlink_to_blob_still_flagged(
         self,
@@ -2858,9 +2819,7 @@ class TestCVE202634447SymlinkTraversal:
         assert ONNX_SCHEMA_INCONCLUSIVE_REASON in result.metadata["scan_outcome_reasons"]
         assert not [c for c in result.checks if c.details.get("cve_id") == "CVE-2026-34447"]
         assert not [c for c in result.checks if c.details.get("cve_id") == "CVE-2025-51480"]
-        missing_checks = [
-            c for c in result.checks if c.name == "External Data Reference Check" and c.status == CheckStatus.FAILED
-        ]
+        missing_checks = _failed_checks(result, "External Data Reference Check")
         assert len(missing_checks) == 1
         assert missing_checks[0].severity == IssueSeverity.WARNING
 
@@ -3197,9 +3156,7 @@ class TestCVE202427318NestedPathTraversal:
 
         result = OnnxScanner().scan(str(model_path))
 
-        missing_checks = [
-            c for c in result.checks if c.name == "External Data Reference Check" and c.status == CheckStatus.FAILED
-        ]
+        missing_checks = _failed_checks(result, "External Data Reference Check")
         assert len(missing_checks) == 1
         assert missing_checks[0].severity == IssueSeverity.WARNING
         assert missing_checks[0].details["sample_tensors"] == ["nested_W"]
@@ -3275,9 +3232,7 @@ class TestExternalDataSizeValidation:
         result = OnnxScanner().scan(str(model_path))
 
         assert result.success is False
-        size_checks = [
-            c for c in result.checks if c.name == "External Data Size Validation" and c.status == CheckStatus.FAILED
-        ]
+        size_checks = _failed_checks(result, "External Data Size Validation")
         assert len(size_checks) > 0
         assert size_checks[0].severity == IssueSeverity.CRITICAL
         assert size_checks[0].details["offset"] == 4
@@ -3326,9 +3281,7 @@ class TestExternalDataSizeValidation:
         assert direct.has_errors is False
         assert direct.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert "onnx_structure_validation_failed" in direct.metadata["scan_outcome_reasons"]
-        size_checks = [
-            c for c in direct.checks if c.name == "External Data Size Validation" and c.status == CheckStatus.FAILED
-        ]
+        size_checks = _failed_checks(direct, "External Data Size Validation")
         assert len(size_checks) > 0
         assert size_checks[0].severity == IssueSeverity.INFO
         assert size_checks[0].details["data_type"] == 9999
@@ -3835,7 +3788,7 @@ class TestLargeOnnxFileBackedInspection:
         assert result.success is False
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert result.metadata["scan_outcome_reasons"] == ["max_file_read_size_exceeded"]
-        assert any(check.name == "File Size Limit" and check.status == CheckStatus.FAILED for check in result.checks)
+        assert _failed_checks(result, "File Size Limit")
 
     def test_file_backed_large_onnx_still_flags_python_operator(self, tmp_path: Path) -> None:
         model_path = _write_sparse_raw_onnx_model(
@@ -3976,10 +3929,8 @@ class TestLargeOnnxFileBackedInspection:
         assert state.coverage_gaps == {}
         assert result.metadata["onnx_structure_parse"]["parse_mode"] == "file_backed_structure"
         assert not any(
-            check.name == "ONNX Model Parsing"
-            and check.status == CheckStatus.FAILED
-            and "tensor_data_sequence_limit_exceeded" in str(check.details)
-            for check in result.checks
+            "tensor_data_sequence_limit_exceeded" in str(check.details)
+            for check in _failed_checks(result, "ONNX Model Parsing")
         )
 
     def test_file_backed_large_string_data_payload_matches_native_parser(self, tmp_path: Path) -> None:
@@ -4025,16 +3976,10 @@ class TestLargeOnnxFileBackedInspection:
         assert in_memory.metadata["onnx_structure_parse"]["parse_mode"] == "in_memory_model_proto"
         assert file_backed.metadata["onnx_structure_parse"]["parse_mode"] == "file_backed_structure"
         assert any(
-            check.name == "Python Operator Detection"
-            and check.status == CheckStatus.FAILED
-            and check.details["op_type"] == "PythonOp"
-            for check in in_memory.checks
+            check.details["op_type"] == "PythonOp" for check in _failed_checks(in_memory, "Python Operator Detection")
         )
         assert any(
-            check.name == "Python Operator Detection"
-            and check.status == CheckStatus.FAILED
-            and check.details["op_type"] == "PythonOp"
-            for check in file_backed.checks
+            check.details["op_type"] == "PythonOp" for check in _failed_checks(file_backed, "Python Operator Detection")
         )
 
     def test_function_proto_unknown_tensor_field_matches_onnx_1_21_schema(self, tmp_path: Path) -> None:
@@ -5856,9 +5801,7 @@ def _assert_onnx_invalid_external_offset(tmp_path: Path, offset: str, message: s
     result = OnnxScanner().scan(str(model_path))
 
     assert result.success is False
-    size_checks = [
-        c for c in result.checks if c.name == "External Data Size Validation" and c.status == CheckStatus.FAILED
-    ]
+    size_checks = _failed_checks(result, "External Data Size Validation")
     assert len(size_checks) > 0
     assert size_checks[0].severity == IssueSeverity.CRITICAL
     assert message in size_checks[0].message.lower()
@@ -5877,7 +5820,7 @@ def _assert_onnx_python_near_match_clean(tmp_path: Path, operator: str) -> None:
     assert result.success is False
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert ONNX_SCHEMA_INCONCLUSIVE_REASON in result.metadata["scan_outcome_reasons"]
-    assert not [c for c in result.checks if c.name == "Python Operator Detection" and c.status == CheckStatus.FAILED]
+    assert not _failed_checks(result, "Python Operator Detection")
 
 
 def _assert_onnx_domain(tmp_path: Path, domain: str, message: str) -> None:

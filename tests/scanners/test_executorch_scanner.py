@@ -21,6 +21,7 @@ from modelaudit.scanners.executorch_scanner import (
 from modelaudit.scanners.pytorch_binary_scanner import PyTorchBinaryScanner
 from modelaudit.utils.file.detection import detect_file_format
 from tests.cache_lifecycle import IsolatedCacheManager
+from tests.helpers.assertions import _failed_checks
 from tests.helpers.file_creators import EvalPayload
 
 _ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets"
@@ -263,10 +264,8 @@ def test_executorch_scanner_analyzes_raw_payload_in_valid_binary_program(tmp_pat
     assert result.metadata["supplemental_scanners"] == ["pytorch_binary"]
     assert result.bytes_scanned == file_path.stat().st_size
     assert any(
-        check.name == "Embedded Code Pattern Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("pattern") == "os.system"
-        for check in result.checks
+        check.details.get("pattern") == "os.system"
+        for check in _failed_checks(result, "Embedded Code Pattern Detection")
     )
     assert any(
         issue.rule_code == "S501" and "Linux executable" in issue.message and issue.severity == IssueSeverity.CRITICAL
@@ -294,10 +293,8 @@ def test_executorch_scanner_analyzes_raw_payload_in_direct_bin_scan(tmp_path: Pa
     assert result.scanner_name == "executorch"
     assert result.metadata["supplemental_scanners"] == ["pytorch_binary"]
     assert any(
-        check.name == "Embedded Code Pattern Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("pattern") == "os.system"
-        for check in result.checks
+        check.details.get("pattern") == "os.system"
+        for check in _failed_checks(result, "Embedded Code Pattern Detection")
     )
 
 
@@ -586,10 +583,8 @@ def test_executorch_scanner_analyzes_raw_payload_in_executable_prefixed_zip(
 
     assert "pytorch_binary" in result.metadata["supplemental_scanners"]
     assert any(
-        check.name == "Embedded Code Pattern Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("pattern") == "os.system"
-        for check in result.checks
+        check.details.get("pattern") == "os.system"
+        for check in _failed_checks(result, "Embedded Code Pattern Detection")
     )
     assert any(
         issue.rule_code == "S501" and "Linux executable" in issue.message and issue.severity == IssueSeverity.CRITICAL
@@ -613,10 +608,7 @@ def test_executorch_scanner_raw_payload_ignores_benign_prefixed_zip_near_match(
 
     assert "pytorch_binary" in result.metadata["supplemental_scanners"]
     assert result.success is True
-    assert not any(
-        check.name == "Embedded Code Pattern Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert not _failed_checks(result, "Embedded Code Pattern Detection")
     assert not any(issue.rule_code == "S501" for issue in result.issues)
 
 
@@ -674,12 +666,8 @@ def test_executorch_zip_entry_preflight_fails_before_archive_open(
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "executorch_zip_entry_limit" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "ExecuTorch ZIP Entry Count Preflight"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == "S410"
-        and check.details["entry_count"] == 3
-        and check.details["phase"] == "pre_open"
-        for check in result.checks
+        check.rule_code == "S410" and check.details["entry_count"] == 3 and (check.details["phase"] == "pre_open")
+        for check in _failed_checks(result, "ExecuTorch ZIP Entry Count Preflight")
     )
 
 
@@ -744,12 +732,8 @@ def test_executorch_zip_entry_preflight_rejects_truncated_central_directory(
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "executorch_zip_central_directory_invalid" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "ExecuTorch ZIP Central Directory Preflight"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == "S902"
-        and check.details["entry_count"] == 1
-        and check.details["phase"] == "pre_open"
-        for check in result.checks
+        check.rule_code == "S902" and check.details["entry_count"] == 1 and (check.details["phase"] == "pre_open")
+        for check in _failed_checks(result, "ExecuTorch ZIP Central Directory Preflight")
     )
 
 
@@ -830,10 +814,7 @@ def test_executorch_zip_entry_preflight_rejects_eocd_shaped_comment_suffix(
     assert result.success is False
     assert "executorch_zip_central_directory_invalid" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "ExecuTorch ZIP Central Directory Preflight"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == "S902"
-        for check in result.checks
+        check.rule_code == "S902" for check in _failed_checks(result, "ExecuTorch ZIP Central Directory Preflight")
     )
 
 
@@ -1042,13 +1023,11 @@ def test_executorch_zip_central_directory_size_fails_before_archive_open(
     assert "executorch_zip_central_directory_size_limit" in result.metadata["scan_outcome_reasons"]
     assert result.metadata["executorch_zip_central_directory_size"] > 128
     assert any(
-        check.name == "ExecuTorch ZIP Central Directory Size Preflight"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == "S410"
+        check.rule_code == "S410"
         and check.details["central_directory_size"] > 128
-        and check.details["max_central_directory_size"] == 128
-        and check.details["phase"] == "pre_open"
-        for check in result.checks
+        and (check.details["max_central_directory_size"] == 128)
+        and (check.details["phase"] == "pre_open")
+        for check in _failed_checks(result, "ExecuTorch ZIP Central Directory Size Preflight")
     )
 
 
@@ -1150,12 +1129,8 @@ def test_executorch_zip_entry_limit_fails_after_open_when_preflight_unavailable(
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "executorch_zip_entry_limit" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "ExecuTorch ZIP Entry Count Limit"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == "S410"
-        and check.details["entry_count"] == 3
-        and check.details["phase"] == "post_open"
-        for check in result.checks
+        check.rule_code == "S410" and check.details["entry_count"] == 3 and (check.details["phase"] == "post_open")
+        for check in _failed_checks(result, "ExecuTorch ZIP Entry Count Limit")
     )
 
 
@@ -1183,11 +1158,8 @@ def test_executorch_zip_rechecks_size_from_opened_descriptor(
     assert result.metadata["file_size"] == opened_size
     assert "max_file_read_size_exceeded" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "File Size Limit"
-        and check.status == CheckStatus.FAILED
-        and check.details["file_size"] == opened_size
-        and check.details["max_file_read_size"] == opened_size - 1
-        for check in result.checks
+        check.details["file_size"] == opened_size and check.details["max_file_read_size"] == opened_size - 1
+        for check in _failed_checks(result, "File Size Limit")
     )
 
 
@@ -1228,10 +1200,7 @@ def test_executorch_zip_private_snapshot_rejects_in_place_source_mutation(
     assert result.success is False
     assert result.metadata["file_size"] == original_size
     assert "executorch_file_changed_during_scan" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "ExecuTorch File Stability" and check.status == CheckStatus.FAILED and check.rule_code == "S902"
-        for check in result.checks
-    )
+    assert any(check.rule_code == "S902" for check in _failed_checks(result, "ExecuTorch File Stability"))
 
 
 @pytest.mark.parametrize("malicious_first", [True, False])
@@ -1266,12 +1235,10 @@ def test_executorch_zip_aggregate_limit_preserves_scannable_member_detection(
     assert result.bytes_scanned == len(malicious_payload)
     assert any(issue.severity == IssueSeverity.CRITICAL and "eval" in issue.message.lower() for issue in result.issues)
     assert any(
-        check.name == "ExecuTorch ZIP Aggregate Size Limit"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == "S410"
+        check.rule_code == "S410"
         and check.details["archive_uncompressed_size"] > len(malicious_payload)
-        and check.details["max_total_uncompressed_size"] == len(malicious_payload)
-        for check in result.checks
+        and (check.details["max_total_uncompressed_size"] == len(malicious_payload))
+        for check in _failed_checks(result, "ExecuTorch ZIP Aggregate Size Limit")
     )
 
 
@@ -1354,11 +1321,8 @@ def test_executorch_zip_pickle_compression_ratio_fails_before_member_scan(
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "executorch_zip_compression_ratio_limit" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "ExecuTorch ZIP Pickle Compression Ratio Limit"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == "S410"
-        and check.details["compression_ratio"] > check.details["max_compression_ratio"]
-        for check in result.checks
+        check.rule_code == "S410" and check.details["compression_ratio"] > check.details["max_compression_ratio"]
+        for check in _failed_checks(result, "ExecuTorch ZIP Pickle Compression Ratio Limit")
     )
 
 
@@ -1440,11 +1404,8 @@ def test_executorch_zip_pickle_member_size_fails_before_member_scan(
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "executorch_zip_pickle_member_size_limit" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "ExecuTorch ZIP Pickle Member Size Limit"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == "S410"
-        and check.details["uncompressed_size"] > check.details["max_pickle_member_size"]
-        for check in result.checks
+        check.rule_code == "S410" and check.details["uncompressed_size"] > check.details["max_pickle_member_size"]
+        for check in _failed_checks(result, "ExecuTorch ZIP Pickle Member Size Limit")
     )
 
 
