@@ -94,13 +94,6 @@ def _metadata_has_incomplete_coverage(metadata: Any, *, allow_bare_analysis_inco
     return False
 
 
-def _metadata_has_explicit_incomplete_coverage_marker(metadata: Any) -> bool:
-    """Return True when record details explicitly identify incomplete coverage."""
-    if _metadata_has_incomplete_coverage(metadata, allow_bare_analysis_incomplete=False):
-        return True
-    return _metadata_value(metadata, "analysis_incomplete") is True
-
-
 def _details_have_incomplete_coverage(
     details: Any,
     *,
@@ -108,10 +101,11 @@ def _details_have_incomplete_coverage(
     _depth: int = 0,
 ) -> bool:
     """Return True when details or consolidated detail findings identify incomplete coverage."""
-    if allow_bare_analysis_incomplete:
-        if _metadata_has_explicit_incomplete_coverage_marker(details):
-            return True
-    elif _metadata_has_incomplete_coverage(details, allow_bare_analysis_incomplete=False):
+    # Resolve the flag before reading metadata, then check explicit outcomes and reasons first.
+    check_bare_marker = bool(allow_bare_analysis_incomplete)
+    if _metadata_has_incomplete_coverage(details, allow_bare_analysis_incomplete=False):
+        return True
+    if check_bare_marker and _metadata_value(details, "analysis_incomplete") is True:
         return True
     if _depth >= 4:
         return False
@@ -188,6 +182,7 @@ def _record_has_incomplete_coverage(
     *,
     allow_skipped_check_exemption: bool = False,
 ) -> bool:
+    """Return True when a retained issue/check detail object identifies incomplete coverage."""
     if allow_skipped_check_exemption and _record_is_clean_runtime_version_skip(record):
         return False
     return _details_have_incomplete_coverage(_metadata_value(record, "details"))

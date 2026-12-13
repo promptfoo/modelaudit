@@ -151,6 +151,62 @@ DEFAULT_READ_CHUNK_SIZE: Final[int] = 8 * 1024 * 1024
 _ReadFailureHandler = Callable[[ScanResult, str, OSError], ScanResult]
 
 
+_DETECTOR_SEVERITIES = {
+    "CRITICAL": IssueSeverity.CRITICAL,
+    "WARNING": IssueSeverity.WARNING,
+    "INFO": IssueSeverity.INFO,
+}
+_NETWORK_SEVERITIES = {
+    **_DETECTOR_SEVERITIES,
+    "HIGH": IssueSeverity.CRITICAL,
+    "MEDIUM": IssueSeverity.WARNING,
+    "LOW": IssueSeverity.INFO,
+    "DEBUG": IssueSeverity.DEBUG,
+}
+_RAW_DETECTOR_LOGS = {
+    "embedded_secrets": (
+        "SecretsDetector not available, skipping secrets check",
+        "Error checking for embedded secrets: %s",
+    ),
+    "jit_script": (
+        "JITScriptDetector not available, skipping JIT/Script check",
+        "Error checking for JIT/Script code: %s",
+    ),
+    "network_communication": (
+        "NetworkCommDetector not available, skipping network comm check",
+        "Error checking for network communication: %s",
+    ),
+}
+
+
+def _log_raw_detector_failure(detector: str, context: str, error: Exception) -> dict[str, Any]:
+    """Log a failure and return its coverage fields for callers with a scan result."""
+    unavailable, failed = _RAW_DETECTOR_LOGS[detector]
+    # Match the actual exception type, as an except ImportError clause would.
+    if issubclass(type(error), ImportError):
+        logger.debug(unavailable)
+        return {"detector": detector, "context": context, "coverage_gap": "detector_unavailable"}
+
+    logger.warning(failed, redact_untrusted_error_message(error))
+    return {"detector": detector, "context": context, "error": error}
+
+
+def _detector_summary_examples(findings: list[dict]) -> list[dict[str, Any]]:
+    """Bound summary examples without modifying the full detector findings."""
+    examples = []
+    for finding in findings[:10]:
+        try:
+            example = dict(finding)
+        except Exception:
+            example = {"value": str(finding)}
+        example.pop("matched_text", None)
+        for key, value in example.items():
+            if isinstance(value, str) and len(value) > 200:
+                example[key] = value[:200] + "..."
+        examples.append(example)
+    return examples
+
+
 @lru_cache(maxsize=16)
 def _warn_if_whitelist_is_stale(generated_at: str) -> None:
     try:
@@ -784,23 +840,9 @@ class BaseScanner(ABC):
                 enable_check=enable_check,
                 raise_on_error=True,
             )
-        except ImportError:
-            logger.debug("SecretsDetector not available, skipping secrets check")
-            self._mark_raw_detector_analysis_incomplete(
-                result,
-                detector="embedded_secrets",
-                context=context,
-                coverage_gap="detector_unavailable",
-            )
-            return 0
-        except Exception as e:
-            logger.warning("Error checking for embedded secrets: %s", redact_untrusted_error_message(e))
-            self._mark_raw_detector_analysis_incomplete(
-                result,
-                detector="embedded_secrets",
-                context=context,
-                error=e,
-            )
+        except Exception as error:
+            failure = _log_raw_detector_failure("embedded_secrets", context, error)
+            self._mark_raw_detector_analysis_incomplete(result, **failure)
             return 0
 
         return self.add_embedded_secret_findings(findings, result, context=context)
@@ -830,17 +872,10 @@ class BaseScanner(ABC):
             detector = SecretsDetector(detector_config, complete_input=complete_input)
             findings = detector.scan_model_weights(data, context)
             return [dict(finding) for finding in findings]
-
-        except ImportError:
+        except Exception as error:
             if raise_on_error:
                 raise
-            # SecretsDetector not available, log as debug
-            logger.debug("SecretsDetector not available, skipping secrets check")
-            return []
-        except Exception as e:
-            if raise_on_error:
-                raise
-            logger.warning("Error checking for embedded secrets: %s", redact_untrusted_error_message(e))
+            _log_raw_detector_failure("embedded_secrets", context, error)
             return []
 
     def add_embedded_secret_findings(
@@ -853,12 +888,7 @@ class BaseScanner(ABC):
     ) -> int:
         """Emit explicit embedded secret checks from detector findings and return the count."""
         for finding in findings:
-            severity_map = {
-                "CRITICAL": IssueSeverity.CRITICAL,
-                "WARNING": IssueSeverity.WARNING,
-                "INFO": IssueSeverity.INFO,
-            }
-            severity = severity_map.get(finding.get("severity", "WARNING"), IssueSeverity.WARNING)
+            severity = _DETECTOR_SEVERITIES.get(finding.get("severity", "WARNING"), IssueSeverity.WARNING)
             secret_descriptor = str(
                 finding.get("secret_type") or finding.get("type") or finding.get("message") or "embedded_secret"
             )
@@ -942,30 +972,12 @@ class BaseScanner(ABC):
                     )
 
             return standardized_findings
-
-        except ImportError:
+        except Exception as error:
             if raise_on_error:
                 raise
-            logger.debug("JITScriptDetector not available, skipping JIT/Script check")
+            failure = _log_raw_detector_failure("jit_script", context, error)
             if result is not None:
-                self._mark_raw_detector_analysis_incomplete(
-                    result,
-                    detector="jit_script",
-                    context=context,
-                    coverage_gap="detector_unavailable",
-                )
-            return []
-        except Exception as e:
-            if raise_on_error:
-                raise
-            logger.warning("Error checking for JIT/Script code: %s", redact_untrusted_error_message(e))
-            if result is not None:
-                self._mark_raw_detector_analysis_incomplete(
-                    result,
-                    detector="jit_script",
-                    context=context,
-                    error=e,
-                )
+                self._mark_raw_detector_analysis_incomplete(result, **failure)
             return []
 
     def summarize_jit_script_findings(
@@ -982,34 +994,13 @@ class BaseScanner(ABC):
             context: Context string for reporting
         """
         if findings:
-            # Map severity to IssueSeverity enum
-            severity_map = {
-                "CRITICAL": IssueSeverity.CRITICAL,
-                "WARNING": IssueSeverity.WARNING,
-                "INFO": IssueSeverity.INFO,
-            }
-
-            # Get highest severity across all findings
             max_severity = IssueSeverity.INFO
             for finding in findings:
-                finding_severity = severity_map.get(finding.get("severity", "WARNING"), IssueSeverity.WARNING)
-                if (finding_severity.value == "critical" and max_severity.value != "critical") or (
-                    finding_severity.value == "warning" and max_severity.value == "info"
-                ):
-                    max_severity = finding_severity
+                severity = _DETECTOR_SEVERITIES.get(finding.get("severity", "WARNING"), IssueSeverity.WARNING)
+                if severity == IssueSeverity.CRITICAL or max_severity == IssueSeverity.INFO:
+                    max_severity = severity
 
-            # Sanitize example findings to reduce PII/oversized fields
-            sanitized_findings: list[dict] = []
-            for f in findings[:10]:
-                try:
-                    d = dict(f)
-                except Exception:
-                    d = {"value": str(f)}
-                d.pop("matched_text", None)
-                for k, v in list(d.items()):
-                    if isinstance(v, str) and len(v) > 200:
-                        d[k] = v[:200] + "..."
-                sanitized_findings.append(d)
+            examples = _detector_summary_examples(findings)
 
             result.add_check(
                 name="JIT/Script Code Execution Summary",
@@ -1019,7 +1010,7 @@ class BaseScanner(ABC):
                 location=context,
                 details={
                     "findings_count": len(findings),
-                    "findings": sanitized_findings,  # Redacted examples
+                    "findings": examples,
                     "total_findings": len(findings),
                     "aggregated": True,
                     "aggregation_type": "summary",
@@ -1067,25 +1058,9 @@ class BaseScanner(ABC):
             detector = JITScriptDetector(self.config.get("jit_script_config"))
             findings = detector.scan_model(data, model_type, context)
             return self.add_jit_script_findings(findings, result, model_type=model_type, context=context)
-
-        except ImportError:
-            # JITScriptDetector not available, log as debug
-            logger.debug("JITScriptDetector not available, skipping JIT/Script check")
-            self._mark_raw_detector_analysis_incomplete(
-                result,
-                detector="jit_script",
-                context=context,
-                coverage_gap="detector_unavailable",
-            )
-            return 0
-        except Exception as e:
-            logger.warning("Error checking for JIT/Script code: %s", redact_untrusted_error_message(e))
-            self._mark_raw_detector_analysis_incomplete(
-                result,
-                detector="jit_script",
-                context=context,
-                error=e,
-            )
+        except Exception as error:
+            failure = _log_raw_detector_failure("jit_script", context, error)
+            self._mark_raw_detector_analysis_incomplete(result, **failure)
             return 0
 
     def add_jit_script_findings(
@@ -1096,30 +1071,24 @@ class BaseScanner(ABC):
         context: str = "",
     ) -> int:
         """Emit explicit JIT/Script checks from detector findings and return the count."""
-        severity_map = {
-            "CRITICAL": IssueSeverity.CRITICAL,
-            "WARNING": IssueSeverity.WARNING,
-            "INFO": IssueSeverity.INFO,
-        }
-
         for finding in findings:
             # Handle both dict and Pydantic model findings.
             if hasattr(finding, "model_dump"):
                 severity_value = finding.severity if isinstance(finding.severity, str) else finding.severity.value
-                severity = severity_map.get(severity_value, IssueSeverity.WARNING)
+                severity = _DETECTOR_SEVERITIES.get(severity_value, IssueSeverity.WARNING)
                 message = finding.message
                 location = finding.context
                 recommendation = finding.recommendation or "Review JIT/Script code for security"
                 details = finding.model_dump()
             elif hasattr(finding, "get"):
-                severity = severity_map.get(finding.get("severity", "WARNING"), IssueSeverity.WARNING)
+                severity = _DETECTOR_SEVERITIES.get(finding.get("severity", "WARNING"), IssueSeverity.WARNING)
                 message = finding.get("message", "JIT/Script code risk detected")
                 location = finding.get("context", context)
                 recommendation = finding.get("recommendation", "Review JIT/Script code for security")
                 details = dict(finding)
             else:
                 severity_value = getattr(finding, "severity", "WARNING")
-                severity = severity_map.get(severity_value, IssueSeverity.WARNING)
+                severity = _DETECTOR_SEVERITIES.get(severity_value, IssueSeverity.WARNING)
                 message = getattr(finding, "message", "JIT/Script code risk detected")
                 location = getattr(finding, "context", context)
                 recommendation = getattr(finding, "recommendation", "Review JIT/Script code for security")
@@ -1212,30 +1181,12 @@ class BaseScanner(ABC):
             else:
                 findings = detector.scan(data, context)
             return [dict(finding) for finding in findings]
-
-        except ImportError:
+        except Exception as error:
             if raise_on_error:
                 raise
-            logger.debug("NetworkCommDetector not available, skipping network comm check")
+            failure = _log_raw_detector_failure("network_communication", context, error)
             if result is not None:
-                self._mark_raw_detector_analysis_incomplete(
-                    result,
-                    detector="network_communication",
-                    context=context,
-                    coverage_gap="detector_unavailable",
-                )
-            return []
-        except Exception as e:
-            if raise_on_error:
-                raise
-            logger.warning("Error checking for network communication: %s", redact_untrusted_error_message(e))
-            if result is not None:
-                self._mark_raw_detector_analysis_incomplete(
-                    result,
-                    detector="network_communication",
-                    context=context,
-                    error=e,
-                )
+                self._mark_raw_detector_analysis_incomplete(result, **failure)
             return []
 
     def summarize_network_communication_findings(
@@ -1252,47 +1203,29 @@ class BaseScanner(ABC):
             context: Context string for reporting
         """
         if findings:
-            # Downgrade URL detections to INFO severity since URLs in model data
-            # (vocabularies, training text) are not active security threats
+            # URL matches stay informational. Read every severity so that malformed
+            # records beyond the example limit still fail here.
             severity_map = {
-                "CRITICAL": IssueSeverity.INFO,  # Downgraded from CRITICAL
-                "HIGH": IssueSeverity.INFO,  # Downgraded from CRITICAL
-                "MEDIUM": IssueSeverity.INFO,  # Downgraded from WARNING
+                "CRITICAL": IssueSeverity.INFO,
+                "HIGH": IssueSeverity.INFO,
+                "MEDIUM": IssueSeverity.INFO,
                 "LOW": IssueSeverity.INFO,
             }
-
-            # All URL detections now use INFO severity
             max_severity = IssueSeverity.INFO
             for finding in findings:
-                finding_severity = severity_map.get(finding.get("severity", "INFO"), IssueSeverity.INFO)
-                # All findings are now INFO level
-                max_severity = finding_severity
+                max_severity = severity_map.get(finding.get("severity", "INFO"), IssueSeverity.INFO)
 
-            # Extract unique patterns for the message
             unique_patterns: set[str] = set()
-            for finding in findings[:10]:  # Check first 10 findings for patterns
-                # Check multiple fields for pattern information
-                # Exclude 'matched_text' to reduce PII leakage
-                for field in ["pattern", "domain", "url", "message"]:
+            for finding in findings[:10]:
+                for field in ("pattern", "domain", "url", "message"):
                     pattern = str(finding.get(field, "") or "").strip()
                     if pattern and len(pattern) < 50:
-                        # Add short, meaningful patterns (avoid very long strings)
                         unique_patterns.add(pattern)
 
-            # Sanitize example findings to reduce PII/oversized fields
-            sanitized_findings: list[dict] = []
-            for f in findings[:10]:
-                try:
-                    d = dict(f)
-                except Exception:
-                    d = {"value": str(f)}
-                d.pop("matched_text", None)
-                for k, v in list(d.items()):
-                    if isinstance(v, str) and len(v) > 200:
-                        d[k] = v[:200] + "..."
-                sanitized_findings.append(d)
+            examples = _detector_summary_examples(findings)
 
-            pattern_summary = ", ".join(sorted(unique_patterns)[:5]) if unique_patterns else "various patterns"
+            patterns = sorted(unique_patterns)[:10]
+            pattern_summary = ", ".join(patterns[:5]) if patterns else "various patterns"
             result.add_check(
                 name="Network Communication Summary",
                 passed=False,
@@ -1301,9 +1234,9 @@ class BaseScanner(ABC):
                 location=context,
                 details={
                     "findings_count": len(findings),
-                    "findings": sanitized_findings,  # Redacted examples
+                    "findings": examples,
                     "total_findings": len(findings),
-                    "patterns": sorted(unique_patterns)[:10],
+                    "patterns": patterns,
                     "aggregated": True,
                     "aggregation_type": "summary",
                 },
@@ -1348,25 +1281,9 @@ class BaseScanner(ABC):
             detector = NetworkCommDetector(self.config.get("network_comm_config"))
             findings = detector.scan(data, context)
             return self.add_network_communication_findings(findings, result, context=context)
-
-        except ImportError:
-            # NetworkCommDetector not available, log as debug
-            logger.debug("NetworkCommDetector not available, skipping network comm check")
-            self._mark_raw_detector_analysis_incomplete(
-                result,
-                detector="network_communication",
-                context=context,
-                coverage_gap="detector_unavailable",
-            )
-            return 0
-        except Exception as e:
-            logger.warning("Error checking for network communication: %s", redact_untrusted_error_message(e))
-            self._mark_raw_detector_analysis_incomplete(
-                result,
-                detector="network_communication",
-                context=context,
-                error=e,
-            )
+        except Exception as error:
+            failure = _log_raw_detector_failure("network_communication", context, error)
+            self._mark_raw_detector_analysis_incomplete(result, **failure)
             return 0
 
     def add_network_communication_findings(
@@ -1379,17 +1296,8 @@ class BaseScanner(ABC):
     ) -> int:
         """Emit explicit network communication checks from detector findings and return the count."""
         for finding in findings:
-            severity_map = {
-                "CRITICAL": IssueSeverity.CRITICAL,
-                "HIGH": IssueSeverity.CRITICAL,
-                "WARNING": IssueSeverity.WARNING,
-                "MEDIUM": IssueSeverity.WARNING,
-                "LOW": IssueSeverity.INFO,
-                "INFO": IssueSeverity.INFO,
-                "DEBUG": IssueSeverity.DEBUG,
-            }
             finding_severity = str(finding.get("severity", "WARNING")).upper()
-            severity = severity_map.get(finding_severity, IssueSeverity.WARNING)
+            severity = _NETWORK_SEVERITIES.get(finding_severity, IssueSeverity.WARNING)
             if readme_advisories:
                 detector_severity = severity
                 if finding.get("contains_credentials"):
