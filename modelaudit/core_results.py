@@ -60,10 +60,12 @@ _SHARD_FAMILY_PATH_DETAIL_KEYS = frozenset(
 )
 _SHARD_FAMILY_NESTED_DETAIL_KEYS = frozenset({"details", "findings"})
 
-
-def metadata_has_coverage_only_operational_error(metadata: Any) -> bool:
-    """Return True when operational_error marks fail-closed coverage, not a scanner failure."""
-    return _metadata_has_coverage_only_operational_error(metadata)
+# Keep the core entry points bound to the same result and coverage rules used by the models.
+metadata_has_coverage_only_operational_error = _metadata_has_coverage_only_operational_error
+mark_inconclusive_scan_outcome = mark_inconclusive_scan_result
+metadata_has_incomplete_coverage = _metadata_has_incomplete_coverage
+details_have_incomplete_coverage = _details_have_incomplete_coverage
+record_details_have_incomplete_coverage = _record_has_incomplete_coverage
 
 
 def mark_operational_scan_error(scan_result: ScanResult, reason: str) -> None:
@@ -71,11 +73,6 @@ def mark_operational_scan_error(scan_result: ScanResult, reason: str) -> None:
     scan_result.metadata[OPERATIONAL_ERROR_METADATA_KEY] = True
     scan_result.metadata[OPERATIONAL_ERROR_REASON_METADATA_KEY] = reason
     scan_result._refresh_metadata_dependent_state()
-
-
-def mark_inconclusive_scan_outcome(scan_result: ScanResult, reason: str) -> None:
-    """Mark a scan result as explicitly inconclusive for exit-code aggregation."""
-    mark_inconclusive_scan_result(scan_result, reason)
 
 
 def scan_result_has_operational_error(scan_result: ScanResult) -> bool:
@@ -94,23 +91,6 @@ def results_have_operational_error(results: ModelAuditResultModel) -> bool:
         bool(metadata.get(OPERATIONAL_ERROR_METADATA_KEY))
         and not metadata_has_coverage_only_operational_error(metadata)
         for metadata in (results.file_metadata or {}).values()
-    )
-
-
-def metadata_has_incomplete_coverage(metadata: Any, *, allow_bare_analysis_incomplete: bool = True) -> bool:
-    """Return True when metadata identifies incomplete scan coverage."""
-    return _metadata_has_incomplete_coverage(metadata, allow_bare_analysis_incomplete=allow_bare_analysis_incomplete)
-
-
-def details_have_incomplete_coverage(
-    details: Any,
-    *,
-    allow_bare_analysis_incomplete: bool = True,
-    _depth: int = 0,
-) -> bool:
-    """Return True when details or consolidated detail findings identify incomplete coverage."""
-    return _details_have_incomplete_coverage(
-        details, allow_bare_analysis_incomplete=allow_bare_analysis_incomplete, _depth=_depth
     )
 
 
@@ -136,15 +116,6 @@ def details_match_shard_family_paths(
         ) and details_match_shard_family_paths(value, path_matches, _depth=_depth + 1):
             return True
     return False
-
-
-def record_details_have_incomplete_coverage(
-    record: Any,
-    *,
-    allow_skipped_check_exemption: bool = False,
-) -> bool:
-    """Return True when a retained issue/check detail object identifies incomplete coverage."""
-    return _record_has_incomplete_coverage(record, allow_skipped_check_exemption=allow_skipped_check_exemption)
 
 
 def _location_matches_file_path(location: str, file_path: str) -> bool:

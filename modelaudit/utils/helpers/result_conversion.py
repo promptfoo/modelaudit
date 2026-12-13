@@ -134,57 +134,5 @@ def scan_result_from_dict(result_dict: dict[str, Any]) -> "ScanResult":
 
 
 def scan_result_to_dict(scan_result: "ScanResult") -> dict[str, Any]:
-    """
-    Convert a ScanResult object to a dictionary representation.
-
-    This is used when storing scan results in cache.
-
-    Args:
-        scan_result: ScanResult object to convert
-
-    Returns:
-        Dictionary representation of the ScanResult
-    """
-    if hasattr(scan_result, "to_dict"):
-        return scan_result.to_dict()  # type: ignore[no-any-return]
-
-    # Fallback manual conversion if to_dict() method doesn't exist
-    result_dict: dict[str, Any] = {
-        "scanner": getattr(scan_result, "scanner_name", "unknown"),
-        "success": getattr(scan_result, "success", True),
-        "bytes_scanned": getattr(scan_result, "bytes_scanned", 0),
-        "start_time": getattr(scan_result, "start_time", time.time()),
-        "end_time": getattr(scan_result, "end_time", time.time()),
-        "metadata": getattr(scan_result, "metadata", {}),
-        "issues": [],
-        "checks": [],
-    }
-
-    # Convert issues
-    for issue in getattr(scan_result, "issues", []):
-        issue_dict = {
-            "message": getattr(issue, "message", ""),
-            "severity": getattr(issue, "severity", "warning"),
-            "location": getattr(issue, "location", ""),
-            "details": getattr(issue, "details", {}),
-            "why": getattr(issue, "why", ""),
-            "rule_code": getattr(issue, "rule_code", None),
-        }
-        result_dict["issues"].append(issue_dict)
-
-    # Convert checks
-    for check in getattr(scan_result, "checks", []):
-        check_dict = {
-            "name": getattr(check, "name", ""),
-            "status": getattr(check, "status", "passed"),
-            "message": getattr(check, "message", ""),
-            "severity": getattr(check, "severity", None),
-            "location": getattr(check, "location", ""),
-            "details": getattr(check, "details", {}),
-            "why": getattr(check, "why", ""),
-            "rule_code": getattr(check, "rule_code", None),
-            "timestamp": getattr(check, "timestamp", time.time()),
-        }
-        result_dict["checks"].append(check_dict)
-
-    return result_dict
+    """Use the ScanResult serializer without including private cache metadata."""
+    return scan_result.to_dict()
