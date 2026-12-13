@@ -1,4 +1,3 @@
-import io
 import json
 import os
 import struct
@@ -31,8 +30,8 @@ from modelaudit.scanners.flax_msgpack_scanner import (
     _STREAM_TEXT_OVERLAP_CHARS,
     _UNBOUNDED_GETATTR_PATTERN,
     FlaxMsgpackScanner,
+    _FlaxStreamSummary,
     _matching_jax_transforms,
-    _MsgpackStreamCursor,
     _pattern_has_stream_unsafe_repeat,
 )
 from modelaudit.utils.file.detection import FLAX_MSGPACK_STRUCTURE_READ_BYTES
@@ -121,28 +120,18 @@ def test_flax_msgpack_valid_checkpoint(tmp_path: Path) -> None:
     assert result.metadata["top_level_keys"] == ["params", "opt_state"]
 
 
-def test_flax_scan_reuses_ml_structure_analysis(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One scan should reuse the same deep ML-structure analysis result."""
+def test_flax_scan_reuses_ml_structure_analysis(tmp_path: Path) -> None:
+    """Analyze the bounded summary once without materializing a checkpoint tree."""
     path = tmp_path / "converted.msgpack"
     create_msgpack_file(path, {"tensor": b"0" * 4096, "payload": "x" * 4096})
 
     scanner = FlaxMsgpackScanner()
-    analyze_calls = 0
-    original_analyze = scanner._analyze_ml_structure
+    with patch.object(scanner, "_analyze_ml_structure", wraps=scanner._analyze_ml_structure) as analyze:
+        result = scanner.scan(str(path))
 
-    def count_analyze(obj: Any, result: ScanResult) -> dict[str, Any]:
-        nonlocal analyze_calls
-        analyze_calls += 1
-        return original_analyze(obj, result)
-
-    monkeypatch.setattr(scanner, "_analyze_ml_structure", count_analyze)
-
-    scanner.scan(str(path))
-
-    assert analyze_calls == 1
+    analyze.assert_called_once()
+    assert isinstance(analyze.call_args.args[0], _FlaxStreamSummary)
+    assert result.metadata["jax_metadata"]["tensor_count"] == 1
 
 
 def test_flax_streamed_metadata_respects_text_budget(tmp_path: Path) -> None:
@@ -158,24 +147,6 @@ def test_flax_streamed_metadata_respects_text_budget(tmp_path: Path) -> None:
     assert "attention" not in bounded.metadata["jax_metadata"]["architecture_hints"]
     assert "attention" in visible.metadata["jax_metadata"]["architecture_hints"]
     assert bounded.metadata["estimated_parameters"] == visible.metadata["estimated_parameters"] == 1024
-
-
-def test_flax_ml_structure_uses_bounded_text_without_whole_object_stringification() -> None:
-    """Layer-keyword analysis should not stringify the whole checkpoint object."""
-
-    class StringCountingDict(dict[str, Any]):
-        stringify_calls = 0
-
-        def __str__(self) -> str:
-            self.stringify_calls += 1
-            return super().__str__()
-
-    obj = StringCountingDict({"tensor": b"0" * 4096, "payload": "x" * 4096})
-    scanner = FlaxMsgpackScanner()
-
-    scanner._analyze_ml_structure(obj, scanner._create_result())
-
-    assert obj.stringify_calls == 0
 
 
 def test_flax_msgpack_malicious_content_marks_scan_unsuccessful(tmp_path: Path) -> None:
@@ -954,102 +925,55 @@ def test_flax_msgpack_large_binary_fails_closed_for_unresolved_unbounded_pattern
     assert coverage_check.details["stream_overlap_chars"] == 4096
 
 
-def test_flax_msgpack_large_binary_benign_getattr_prose_is_not_inconclusive(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("prefix", "decode_limit"),
+    [(b"x" * 100, FlaxMsgpackScanner.DEFAULT_MAX_MSGPACK_DECODE_BYTES), (b"\x00" * 128, _STREAM_TEXT_CHUNK_BYTES)],
+)
+def test_flax_msgpack_large_binary_benign_getattr_prose_is_not_inconclusive(
+    tmp_path: Path, prefix: bytes, decode_limit: int
+) -> None:
     path = tmp_path / "large_binary_benign_getattr.msgpack"
-    payload = (b"x" * (64 * 1024 + 100)) + b" documentation mentions getattr helper only"
+    payload = prefix + b"x" * _STREAM_TEXT_CHUNK_BYTES + b" documentation mentions getattr helper only"
+    if len(payload) > decode_limit:
+        payload += b" " * (-len(payload) % 4)
     create_msgpack_file(path, {"params": {"blob": payload}})
 
-    result = FlaxMsgpackScanner().scan(str(path))
+    result = FlaxMsgpackScanner(config={"max_msgpack_decode_bytes": decode_limit}).scan(str(path))
 
     assert result.success is True
-    assert FlaxMsgpackScanner.BINARY_PATTERN_INCONCLUSIVE_REASON not in result.metadata.get("scan_outcome_reasons", [])
-
-
-def test_flax_msgpack_binary_anchor_scanner_ignores_benign_getattr_prose() -> None:
-    first_chunk = b"\x00" * 128
-    remaining = b" documentation mentions getattr helper only"
-    cursor = _MsgpackStreamCursor(io.BytesIO(remaining), len(remaining))
-    scanner = FlaxMsgpackScanner()
-    result = ScanResult("flax_msgpack")
-
-    scanner._analyze_streamed_binary_anchor_chunks(
-        first_chunk,
-        cursor,
-        len(remaining),
-        len(first_chunk) + len(remaining),
-        "root.params.blob",
-        result,
-    )
-
     assert FlaxMsgpackScanner.BINARY_PATTERN_INCONCLUSIVE_REASON not in result.metadata.get("scan_outcome_reasons", [])
     assert all(check.name != "Flax MessagePack Binary Pattern Coverage" for check in result.checks)
 
 
-def test_flax_msgpack_binary_anchor_scanner_fails_closed_for_split_getattr_dunder() -> None:
-    first_chunk = (b"\x00" * 128) + b"getattr(object"
-    remaining = (b"x" * (64 * 1024 + 4096 + 100)) + b", '__custom_hook__')"
-    cursor = _MsgpackStreamCursor(io.BytesIO(remaining), len(remaining))
-    scanner = FlaxMsgpackScanner()
-    result = ScanResult("flax_msgpack")
+@pytest.mark.parametrize(
+    "decode_limit", [_STREAM_TEXT_CHUNK_BYTES, FlaxMsgpackScanner.DEFAULT_MAX_MSGPACK_DECODE_BYTES]
+)
+@pytest.mark.parametrize(
+    ("gap", "attribute_size"),
+    [
+        pytest.param(65536 + 4096 + 100, 0, id="split-call"),
+        pytest.param(65536, 65536, id="split-attribute"),
+        pytest.param(0, 65536 + 5000, id="unclosed-first-window"),
+    ],
+)
+def test_flax_msgpack_binary_split_getattr_fails_closed(
+    tmp_path: Path, decode_limit: int, gap: int, attribute_size: int
+) -> None:
+    path = tmp_path / "split_getattr.msgpack"
+    attribute = b"a" * attribute_size if attribute_size else b"custom_hook"
+    call = b"getattr(object" + b"x" * gap + b", '__" + attribute + b"__')"
+    # Align the blob so the decoder can treat it as a tensor above the byte limit.
+    payload = b"\x00" * 128 + call + b" " * (-len(call) % 4)
+    create_msgpack_file(path, {"params": {"blob": payload}})
 
-    scanner._analyze_streamed_binary_anchor_chunks(
-        first_chunk,
-        cursor,
-        len(remaining),
-        len(first_chunk) + len(remaining),
-        "root.params.blob",
-        result,
-    )
+    result = FlaxMsgpackScanner(config={"max_msgpack_decode_bytes": decode_limit}).scan(str(path))
 
+    assert result.success is False
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert FlaxMsgpackScanner.BINARY_PATTERN_INCONCLUSIVE_REASON in result.metadata["scan_outcome_reasons"]
+    assert result.metadata["scan_outcome_reasons"] == [FlaxMsgpackScanner.BINARY_PATTERN_INCONCLUSIVE_REASON]
     coverage_check = next(check for check in result.checks if check.name == "Flax MessagePack Binary Pattern Coverage")
     assert coverage_check.details["pattern"] == _UNBOUNDED_GETATTR_PATTERN
     assert coverage_check.details["stream_overlap_chars"] == 4096
-
-
-def test_flax_msgpack_binary_anchor_scanner_fails_closed_for_unclosed_split_getattr_dunder() -> None:
-    first_chunk = (b"\x00" * 128) + b"getattr(object"
-    remaining = (b"x" * (64 * 1024)) + b", '__" + (b"a" * (64 * 1024)) + b"__')"
-    cursor = _MsgpackStreamCursor(io.BytesIO(remaining), len(remaining))
-    scanner = FlaxMsgpackScanner()
-    result = ScanResult("flax_msgpack")
-
-    scanner._analyze_streamed_binary_anchor_chunks(
-        first_chunk,
-        cursor,
-        len(remaining),
-        len(first_chunk) + len(remaining),
-        "root.params.blob",
-        result,
-    )
-
-    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert FlaxMsgpackScanner.BINARY_PATTERN_INCONCLUSIVE_REASON in result.metadata["scan_outcome_reasons"]
-    coverage_check = next(check for check in result.checks if check.name == "Flax MessagePack Binary Pattern Coverage")
-    assert coverage_check.details["pattern"] == _UNBOUNDED_GETATTR_PATTERN
-
-
-def test_flax_msgpack_binary_anchor_scanner_fails_closed_for_same_window_unclosed_getattr_dunder() -> None:
-    first_chunk = (b"\x00" * 128) + b"getattr(object, '__" + (b"a" * 5000)
-    remaining = (b"a" * (64 * 1024)) + b"__')"
-    cursor = _MsgpackStreamCursor(io.BytesIO(remaining), len(remaining))
-    scanner = FlaxMsgpackScanner()
-    result = ScanResult("flax_msgpack")
-
-    scanner._analyze_streamed_binary_anchor_chunks(
-        first_chunk,
-        cursor,
-        len(remaining),
-        len(first_chunk) + len(remaining),
-        "root.params.blob",
-        result,
-    )
-
-    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert FlaxMsgpackScanner.BINARY_PATTERN_INCONCLUSIVE_REASON in result.metadata["scan_outcome_reasons"]
-    coverage_check = next(check for check in result.checks if check.name == "Flax MessagePack Binary Pattern Coverage")
-    assert coverage_check.details["pattern"] == _UNBOUNDED_GETATTR_PATTERN
 
 
 def test_flax_msgpack_text_stream_fails_closed_for_ordered_anchor_split_across_overlap() -> None:
@@ -1254,6 +1178,26 @@ def test_flax_msgpack_unicode_unsafe_pattern_near_match_remains_clean(tmp_path: 
 
     assert result.success is True
     assert FlaxMsgpackScanner.BINARY_PATTERN_INCONCLUSIVE_REASON not in result.metadata.get("scan_outcome_reasons", [])
+
+
+def test_flax_msgpack_shape_precedence_and_marker_require_visible_evidence(tmp_path: Path) -> None:
+    path = tmp_path / "mixed_shape.msgpack"
+    shape = [True, 1, 10**9 + 1, -2]
+    create_msgpack_file(path, {b"params": {b"__jax_array__": True, b"shape": shape}})
+
+    complete = FlaxMsgpackScanner().scan(str(path))
+    limited = FlaxMsgpackScanner(config={"max_items_per_container": 3}).scan(str(path))
+
+    findings = [check for check in complete.checks if check.status == CheckStatus.FAILED]
+    assert [check.name for check in findings] == ["Tensor Shape Validation", "JAX Array Metadata Check"]
+    assert findings[0].details == {"shape": shape}
+    assert limited.success is False
+    assert limited.metadata["scan_outcome_reasons"] == [FlaxMsgpackScanner.DECODE_LIMIT_INCONCLUSIVE_REASON]
+    partial = [check for check in limited.checks if check.status == CheckStatus.FAILED]
+    assert [check.name for check in partial] == ["Msgpack Decode Budget", "Tensor Dimension Check"]
+    assert partial[1].details["shape"] == shape[:3]
+    assert partial[1].details["dimension_index"] == 2
+    assert partial[1].details["shape_evidence_truncated"] is True
 
 
 def test_flax_msgpack_streams_shape_validation_beyond_evidence_limit(tmp_path: Path) -> None:
@@ -1599,9 +1543,13 @@ def test_flax_msgpack_flax_ndarray_ext_rejects_shape_dtype_length_mismatch(tmp_p
     assert "Flax ndarray shape and dtype" in parse_check.details["parse_error"]
 
 
-def test_flax_msgpack_non_text_tensor_like_raw_bin_with_hidden_text_tail_is_incomplete(tmp_path: Path) -> None:
+@pytest.mark.parametrize("printable", [0, 55_705])  # Just below 85% of the first 64 KiB.
+def test_flax_msgpack_non_text_tensor_like_raw_bin_with_hidden_text_tail_is_incomplete(
+    tmp_path: Path, printable: int
+) -> None:
     path = tmp_path / "hidden_tail_tensor_like_bin.msgpack"
-    payload = (b"\0" * (64 * 1024)) + b"eval('x')" + (b"\0" * 3)
+    sample = (b"x" * printable).ljust(64 * 1024, b"\0")
+    payload = sample + b"eval('x')" + (b"\0" * 3)
     create_msgpack_file(path, {"params": {"blob": payload}})
 
     result = FlaxMsgpackScanner(config={"max_msgpack_decode_bytes": 128}).scan(str(path))
@@ -1613,6 +1561,21 @@ def test_flax_msgpack_non_text_tensor_like_raw_bin_with_hidden_text_tail_is_inco
         for issue in result.issues
         if issue.severity == IssueSeverity.CRITICAL
     )
+
+
+def test_flax_msgpack_text_like_tensor_detects_getattr_beyond_the_probe(tmp_path: Path) -> None:
+    path = tmp_path / "visible_tail.msgpack"
+    sample = (b"x" * 55_706).ljust(64 * 1024, b"\0")  # Just above 85% printable.
+    payload = sample + b"getattr(object, '__custom_hook__')".ljust(36)
+    create_msgpack_file(path, {"params": {"blob": payload}})
+
+    result = FlaxMsgpackScanner(config={"max_msgpack_decode_bytes": 128}).scan(str(path))
+
+    assert result.success is False
+    assert "scan_outcome" not in result.metadata
+    finding = next(check for check in result.checks if check.name == "Code Pattern Security Check")
+    assert finding.severity == IssueSeverity.CRITICAL
+    assert finding.details["pattern"] == _UNBOUNDED_GETATTR_PATTERN
 
 
 @pytest.mark.parametrize("payload_size", [64 * 1024 - 4, 64 * 1024])
@@ -1894,11 +1857,8 @@ def test_flax_msgpack_renamed_hidden_pattern_beyond_recursion_limit_is_inconclus
     )
 
 
-def test_flax_msgpack_preanalysis_depth_limit_skips_unbounded_ml_helpers(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Deep structures should fail closed before ML metadata helpers recurse over them."""
+def test_flax_msgpack_preanalysis_depth_limit_skips_ml_analysis(tmp_path: Path) -> None:
+    """A depth limit should stop traversal before analysis of an incomplete summary."""
     path = tmp_path / "preanalysis_deep.msgpack"
     nested: object = "benign"
     for _ in range(6):
@@ -1907,13 +1867,10 @@ def test_flax_msgpack_preanalysis_depth_limit_skips_unbounded_ml_helpers(
 
     scanner = FlaxMsgpackScanner(config={"max_recursion_depth": 2})
 
-    def fail_analyze(_obj: Any, _result: ScanResult) -> dict[str, Any]:
-        raise AssertionError("ML structure helper should be skipped once preanalysis depth is exhausted")
+    with patch.object(scanner, "_analyze_ml_structure") as analyze:
+        result = scanner.scan(str(path))
 
-    monkeypatch.setattr(scanner, "_analyze_ml_structure", fail_analyze)
-
-    result = scanner.scan(str(path))
-
+    analyze.assert_not_called()
     assert result.success is False
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert FlaxMsgpackScanner.RECURSION_LIMIT_INCONCLUSIVE_REASON in result.metadata["scan_outcome_reasons"]
@@ -2572,16 +2529,13 @@ def test_flax_msgpack_redacts_unexpected_processing_error_evidence(
     secret = "PROCESSINGERRORSECRET123456789"
     create_msgpack_file(path, {"params": {"w": [1, 2, 3]}})
 
-    def raise_processing_error(
-        _self: FlaxMsgpackScanner,
-        _obj: Any,
-        _result: ScanResult,
-    ) -> dict[str, Any]:
+    def raise_processing_error(_summary: _FlaxStreamSummary) -> dict[str, Any]:
         raise RuntimeError(f"client_secret={secret}")
 
-    monkeypatch.setattr(FlaxMsgpackScanner, "_analyze_ml_structure", raise_processing_error)
+    scanner = FlaxMsgpackScanner()
+    monkeypatch.setattr(scanner, "_analyze_ml_structure", raise_processing_error)
 
-    result = FlaxMsgpackScanner().scan(str(path))
+    result = scanner.scan(str(path))
     processing_check = next(check for check in result.checks if check.name == "Flax Msgpack Processing")
 
     assert processing_check.details["error_message"] == "client_secret=<redacted>"
