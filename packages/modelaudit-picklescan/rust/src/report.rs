@@ -3,15 +3,17 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use std::borrow::Cow;
 
+pub(crate) type Detail = (&'static str, DetailValue);
+
 #[derive(Clone)]
 pub(crate) enum DetailValue {
     String(String),
     Int(i64),
-    UInt(u64),
+    UInt(usize),
     Float(f64),
     Bool(bool),
     List(Vec<DetailValue>),
-    Dict(Vec<(String, DetailValue)>),
+    Dict(Vec<Detail>),
     None,
 }
 
@@ -43,7 +45,7 @@ pub(crate) struct Finding {
     pub(crate) location: Option<String>,
     pub(crate) rule_code: Option<&'static str>,
     #[pyo3(into_py_with = detail_field_to_py)]
-    pub(crate) details: Vec<(String, DetailValue)>,
+    pub(crate) details: Vec<Detail>,
     pub(crate) why: Option<&'static str>,
 }
 
@@ -62,7 +64,7 @@ pub(crate) struct Notice {
     pub(crate) location: Option<String>,
     pub(crate) code: Option<&'static str>,
     #[pyo3(into_py_with = detail_field_to_py)]
-    pub(crate) details: Vec<(String, DetailValue)>,
+    pub(crate) details: Vec<Detail>,
 }
 
 pub(crate) type NoticeDedupeKey = (Option<&'static str>, Option<String>, String);
@@ -80,12 +82,12 @@ pub(crate) struct ScanError {
     pub(crate) location: Option<String>,
     pub(crate) exception_type: Option<&'static str>,
     #[pyo3(into_py_with = detail_field_to_py)]
-    pub(crate) details: Vec<(String, DetailValue)>,
+    pub(crate) details: Vec<Detail>,
 }
 
-pub(crate) fn detail_string(details: &[(String, DetailValue)], key: &str) -> Option<String> {
+pub(crate) fn detail_string(details: &[Detail], key: &str) -> Option<String> {
     details.iter().find_map(|(detail_key, value)| {
-        if detail_key == key {
+        if *detail_key == key {
             if let DetailValue::String(value) = value {
                 return Some(value.clone());
             }
@@ -94,11 +96,11 @@ pub(crate) fn detail_string(details: &[(String, DetailValue)], key: &str) -> Opt
     })
 }
 
-pub(crate) fn detail_usize(details: &[(String, DetailValue)], key: &str) -> Option<usize> {
+pub(crate) fn detail_usize(details: &[Detail], key: &str) -> Option<usize> {
     details.iter().find_map(|(detail_key, value)| {
-        if detail_key == key {
+        if *detail_key == key {
             match value {
-                DetailValue::UInt(value) => return Some(*value as usize),
+                DetailValue::UInt(value) => return Some(*value),
                 DetailValue::Int(value) if *value >= 0 => return Some(*value as usize),
                 _ => {}
             }
@@ -107,9 +109,16 @@ pub(crate) fn detail_usize(details: &[(String, DetailValue)], key: &str) -> Opti
     })
 }
 
-pub(crate) fn text_field(key: &str, value: Option<impl Into<String>>) -> (String, DetailValue) {
+pub(crate) fn detail_bool(details: &[Detail], key: &str) -> Option<bool> {
+    details.iter().find_map(|(name, value)| match value {
+        DetailValue::Bool(value) if *name == key => Some(*value),
+        _ => None,
+    })
+}
+
+pub(crate) fn text_field(key: &'static str, value: Option<impl Into<String>>) -> Detail {
     (
-        key.to_string(),
+        key,
         value.map_or(DetailValue::None, |s| DetailValue::String(s.into())),
     )
 }
@@ -120,7 +129,7 @@ pub(crate) fn scan_error_to_detail_value(error: ScanError) -> DetailValue {
         text_field("category", Some(error.category)),
         text_field("location", error.location),
         text_field("exception_type", error.exception_type),
-        ("details".to_string(), DetailValue::Dict(error.details)),
+        ("details", DetailValue::Dict(error.details)),
     ])
 }
 
@@ -130,12 +139,12 @@ pub(crate) fn notice_to_detail_value(notice: Notice) -> DetailValue {
         text_field("severity", Some(notice.severity)),
         text_field("location", notice.location),
         text_field("code", notice.code),
-        ("details".to_string(), DetailValue::Dict(notice.details)),
+        ("details", DetailValue::Dict(notice.details)),
     ])
 }
 
 fn detail_field_to_py<'py>(
-    details: Cow<'_, [(String, DetailValue)]>,
+    details: Cow<'_, [Detail]>,
     py: Python<'py>,
 ) -> PyResult<Bound<'py, PyAny>> {
     Ok(detail_dict_to_py(py, &details)?.into_any())
@@ -143,7 +152,7 @@ fn detail_field_to_py<'py>(
 
 pub(crate) fn detail_dict_to_py<'py>(
     py: Python<'py>,
-    details: &[(String, DetailValue)],
+    details: &[Detail],
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
     for (key, value) in details {
@@ -160,12 +169,13 @@ mod tests {
     fn detail_accessors_extract_typed_values() {
         let details = vec![
             (
-                "import_reference".to_string(),
+                "import_reference",
                 DetailValue::String("os.system".to_string()),
             ),
-            ("position".to_string(), DetailValue::UInt(42)),
-            ("signed_position".to_string(), DetailValue::Int(7)),
-            ("negative".to_string(), DetailValue::Int(-1)),
+            ("position", DetailValue::UInt(42)),
+            ("signed_position", DetailValue::Int(7)),
+            ("negative", DetailValue::Int(-1)),
+            ("invoked", DetailValue::Bool(false)),
         ];
 
         assert_eq!(
@@ -175,6 +185,8 @@ mod tests {
         assert_eq!(detail_usize(&details, "position"), Some(42));
         assert_eq!(detail_usize(&details, "signed_position"), Some(7));
         assert_eq!(detail_usize(&details, "negative"), None);
+        assert_eq!(detail_bool(&details, "invoked"), Some(false));
+        assert_eq!(detail_bool(&details, "position"), None);
     }
 
     #[test]
@@ -184,14 +196,14 @@ mod tests {
             severity: "info",
             location: Some("nested.pkl".to_string()),
             code: Some("parse_incomplete"),
-            details: vec![("analysis_incomplete".to_string(), DetailValue::Bool(true))],
+            details: vec![("analysis_incomplete", DetailValue::Bool(true))],
         };
         let error = ScanError {
             message: "bad opcode".to_string(),
             category: "parse_error",
             location: None,
             exception_type: Some("ValueError"),
-            details: vec![("position".to_string(), DetailValue::UInt(3))],
+            details: vec![("position", DetailValue::UInt(3))],
         };
 
         match notice_to_detail_value(notice) {

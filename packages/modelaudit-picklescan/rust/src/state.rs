@@ -15,16 +15,13 @@ use crate::nested::{
     encoded_literal_may_contain_pickle, encoded_nested_literal_probe_coverage_incomplete,
     encoded_nested_literal_probe_windows_with_limit, encoded_nested_window_char_limit,
     encoded_pickle_consumes_literal, has_binary_pickle_prefix, has_execution_opcode,
-    has_pickle_prefix, nested_pickle_probe_offsets, pickle_payload_extent_result,
-    protocol0_global_or_inst_prefix_has_import_reference_lines,
-    strict_base64_literal_has_encoded_pickle_candidate,
-    strict_base64_literal_raw_execution_probe_offsets, DecodedNestedPayload, NestedProbeOffsets,
-    MAX_NESTED_PAYLOAD_PROBES,
+    has_pickle_prefix, is_strict_base64_literal, is_unicode_nested_probe,
+    nested_pickle_probe_offsets, pickle_payload_extent_result,
+    protocol0_global_or_inst_prefix_has_import_reference_lines, strict_base64_execution_probe,
+    DecodedNestedPayload, MAX_NESTED_PAYLOAD_PROBES,
 };
 use crate::nested_surface::{
-    encoded_nested_payload_finding, is_allowlisted_nested_constructor_ref,
-    nested_rule_code_for_encoding, raw_nested_payload_finding, NestedPayloadFinding,
-    NestedSurfaceOutcome,
+    is_allowlisted_nested_constructor_ref, nested_rule_code_for_encoding, NestedSurfaceOutcome,
 };
 use crate::opcode::{
     parse_opcode, ArgValue, ParseError, ParsedOpcode, STACK_GLOBAL_STRING_OPCODES,
@@ -35,8 +32,8 @@ use crate::policy::{
 };
 use crate::post_budget::post_budget_global_matches;
 use crate::report::{
-    detail_dict_to_py, detail_string, detail_usize, notice_to_detail_value,
-    scan_error_to_detail_value, text_field, DetailValue, Finding, FindingDedupeKey, Notice,
+    detail_bool, detail_dict_to_py, detail_string, detail_usize, notice_to_detail_value,
+    scan_error_to_detail_value, text_field, Detail, DetailValue, Finding, FindingDedupeKey, Notice,
     NoticeDedupeKey, ScanError,
 };
 use crate::stack::{
@@ -55,6 +52,7 @@ use crate::strings_policy::MAX_BASE64_TEXT_CANDIDATES;
 
 const MIN_SUSPICIOUS_LITERAL_SCAN_WINDOW_CHARS: usize = 8192;
 const SUSPICIOUS_LITERAL_SCAN_OVERLAP_CHARS: usize = 4096;
+const RAW_NESTED_LIMIT_MESSAGE: &str = "Nested pickle payload exceeds deep-scan byte limit";
 const MAX_STR_FORMAT_FIELD_NESTING: usize = 4;
 static RUNTIME_PYTHON_MINOR_VERSION: AtomicU8 = AtomicU8::new(13);
 const STR_FORMAT_DECIMAL_ZERO_CODEPOINTS: &[u32] = &[
@@ -67,10 +65,10 @@ const STR_FORMAT_DECIMAL_ZERO_CODEPOINTS: &[u32] = &[
 ];
 const PYTHON_3_12_PLUS_STR_FORMAT_DECIMAL_ZERO_CODEPOINTS: &[u32] = &[0x11F50, 0x16AC0, 0x1E4F0];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum FormatFieldNumbering {
     Unset,
-    Auto,
+    Auto(usize),
     Manual,
 }
 
@@ -83,10 +81,6 @@ enum TrackedDictMutationKind {
 
 type TrackedDictSnapshot = (Vec<(String, StackValue)>, Vec<StackValue>, bool);
 
-enum StrFormatRootItemLookup {
-    Invalid,
-    Path(Vec<Option<String>>),
-}
 const TIME_CHECK_INTERVAL_OPCODES: usize = 4096;
 const MAX_IMPORT_REFERENCES: usize = 10_000;
 // A large state dict can reference over 1,200 tensors. Aggregate tracked bytes
@@ -300,40 +294,40 @@ impl ScanVerdict {
     }
 }
 
+fn ascii_scan_text(value: &[u8]) -> String {
+    value
+        .iter()
+        .map(|&byte| {
+            if byte.is_ascii() {
+                char::from(byte)
+            } else {
+                '!'
+            }
+        })
+        .collect()
+}
+
 fn global_ref_details(
     reference: &GlobalRef,
     symbol: String,
     op_name: &'static str,
-    position_field: &str,
-    extra: Option<(&str, DetailValue)>,
-) -> Vec<(String, DetailValue)> {
+    position_field: &'static str,
+    extra: Option<Detail>,
+) -> Vec<Detail> {
     let mut details = Vec::with_capacity(5 + usize::from(extra.is_some()));
     details.extend([
-        (
-            "opcode".to_string(),
-            DetailValue::String(op_name.to_string()),
-        ),
-        (
-            "module".to_string(),
-            DetailValue::String(reference.module.clone()),
-        ),
-        (
-            "name".to_string(),
-            DetailValue::String(reference.name.clone()),
-        ),
-        ("import_reference".to_string(), DetailValue::String(symbol)),
-        (
-            position_field.to_string(),
-            DetailValue::UInt(reference.position as u64),
-        ),
+        ("opcode", DetailValue::String(op_name.to_string())),
+        ("module", DetailValue::String(reference.module.clone())),
+        ("name", DetailValue::String(reference.name.clone())),
+        ("import_reference", DetailValue::String(symbol)),
+        (position_field, DetailValue::UInt(reference.position)),
     ]);
-    if let Some((key, value)) = extra {
-        details.push((key.to_string(), value));
+    if let Some(detail) = extra {
+        details.push(detail);
     }
     details
 }
 
-type GlobalReferenceDedupeKey = (usize, String, &'static str, bool);
 type ImportReferenceDedupeKey = (String, String, String);
 type CallableInvocationDedupeKey = (
     String,
@@ -347,7 +341,7 @@ type CallableInvocationDedupeKey = (
     Option<bool>,
     Option<bool>,
 );
-type PendingGlobalImportFinding = (String, usize, Vec<(String, DetailValue)>);
+type PendingGlobalImportFinding = (String, usize, Vec<Detail>);
 
 fn detail_value_content_bytes(value: &DetailValue) -> usize {
     match value {
@@ -426,57 +420,54 @@ fn safe_static_getattr_attribute(attribute_name: &str) -> bool {
 
 fn static_getattr_reconstruction_details(
     reconstruction: &StaticGetattrReconstruction,
-) -> Vec<(String, DetailValue)> {
+) -> Vec<Detail> {
     let mut details = vec![
+        ("getattr_reconstruction", DetailValue::Bool(true)),
         (
-            "getattr_reconstruction".to_string(),
-            DetailValue::Bool(true),
-        ),
-        (
-            "getattr_target_module".to_string(),
+            "getattr_target_module",
             DetailValue::String(reconstruction.target.module.clone()),
         ),
         (
-            "getattr_target_name".to_string(),
+            "getattr_target_name",
             DetailValue::String(reconstruction.target.name.clone()),
         ),
         (
-            "getattr_target_import_reference".to_string(),
+            "getattr_target_import_reference",
             DetailValue::String(reconstruction.target.symbol()),
         ),
         (
-            "getattr_target_global_position".to_string(),
-            DetailValue::UInt(reconstruction.target.position as u64),
+            "getattr_target_global_position",
+            DetailValue::UInt(reconstruction.target.position),
         ),
         (
-            "getattr_attribute_name".to_string(),
+            "getattr_attribute_name",
             DetailValue::String(reconstruction.attribute_name.clone()),
         ),
         (
-            "getattr_attribute_is_safe_identifier".to_string(),
+            "getattr_attribute_is_safe_identifier",
             DetailValue::Bool(reconstruction.attribute_is_safe_identifier),
         ),
         (
-            "getattr_callable_is_direct".to_string(),
+            "getattr_callable_is_direct",
             DetailValue::Bool(reconstruction.callable_is_direct),
         ),
         (
-            "getattr_target_is_direct".to_string(),
+            "getattr_target_is_direct",
             DetailValue::Bool(reconstruction.target_is_direct),
         ),
     ];
     if let Some(resolved) = &reconstruction.resolved {
         details.extend([
             (
-                "getattr_resolved_module".to_string(),
+                "getattr_resolved_module",
                 DetailValue::String(resolved.module.clone()),
             ),
             (
-                "getattr_resolved_name".to_string(),
+                "getattr_resolved_name",
                 DetailValue::String(resolved.name.clone()),
             ),
             (
-                "getattr_resolved_import_reference".to_string(),
+                "getattr_resolved_import_reference",
                 DetailValue::String(resolved.symbol()),
             ),
         ]);
@@ -557,9 +548,9 @@ pub(crate) struct ScanState<'a> {
     notices: Vec<Notice>,
     errors: Vec<ScanError>,
     protocols: Vec<i64>,
-    import_references: Vec<Vec<(String, DetailValue)>>,
+    import_references: Vec<Vec<Detail>>,
     import_reference_keys: HashSet<ImportReferenceDedupeKey>,
-    callable_invocations: Vec<Vec<(String, DetailValue)>>,
+    callable_invocations: Vec<Vec<Detail>>,
     callable_invocation_keys: HashSet<CallableInvocationDedupeKey>,
     template_receiver_may_have_mutated: bool,
     template_execution_may_be_unmodeled: bool,
@@ -588,7 +579,6 @@ pub(crate) struct ScanState<'a> {
     verdict: ScanVerdict,
     seen_finding_keys: HashSet<FindingDedupeKey>,
     seen_notice_keys: HashSet<NoticeDedupeKey>,
-    seen_global_reference_keys: HashSet<GlobalReferenceDedupeKey>,
     import_references_truncated: bool,
     callable_invocations_truncated: bool,
     tracked_state_bytes: usize,
@@ -659,7 +649,6 @@ impl<'a> ScanState<'a> {
             verdict: ScanVerdict::Clean,
             seen_finding_keys: HashSet::new(),
             seen_notice_keys: HashSet::new(),
-            seen_global_reference_keys: HashSet::new(),
             import_references_truncated: false,
             callable_invocations_truncated: false,
             tracked_state_bytes: 0,
@@ -758,7 +747,7 @@ impl<'a> ScanState<'a> {
                             ),
                             "opcode_budget",
                             "max_opcodes",
-                            DetailValue::UInt(self.options.max_opcodes as u64),
+                            DetailValue::UInt(self.options.max_opcodes),
                         ),
                         LimitError::Timeout => (
                             format!(
@@ -776,12 +765,9 @@ impl<'a> ScanState<'a> {
                         location: Some(self.source.clone()),
                         code: Some(code),
                         details: vec![
-                            (
-                                "opcode_count".to_string(),
-                                DetailValue::UInt(self.opcode_count as u64),
-                            ),
-                            (limit_key.to_string(), limit_value),
-                            ("analysis_incomplete".to_string(), DetailValue::Bool(true)),
+                            ("opcode_count", DetailValue::UInt(self.opcode_count)),
+                            (limit_key, limit_value),
+                            ("analysis_incomplete", DetailValue::Bool(true)),
                         ],
                     });
                     self.scan_post_budget_tail(parsed.pos);
@@ -1116,16 +1102,10 @@ impl<'a> ScanState<'a> {
             location: Some(self.source.clone()),
             code: Some("tracked_state_budget"),
             details: vec![
-                (
-                    "reason".to_string(),
-                    DetailValue::String(reason.to_string()),
-                ),
-                (
-                    observed_field.to_string(),
-                    DetailValue::UInt(observed as u64),
-                ),
-                (limit_field.to_string(), DetailValue::UInt(limit as u64)),
-                ("analysis_incomplete".to_string(), DetailValue::Bool(true)),
+                ("reason", DetailValue::String(reason.to_string())),
+                (observed_field, DetailValue::UInt(observed)),
+                (limit_field, DetailValue::UInt(limit)),
+                ("analysis_incomplete", DetailValue::Bool(true)),
             ],
         });
     }
@@ -1151,10 +1131,7 @@ impl<'a> ScanState<'a> {
                     self.position_offset + report_index
                 )),
                 exception_type: Some(error.exception_type),
-                details: vec![(
-                    "opcode_count".to_string(),
-                    DetailValue::UInt(self.opcode_count as u64),
-                )],
+                details: vec![("opcode_count", DetailValue::UInt(self.opcode_count))],
             });
         } else {
             self.status = ScanStatus::Inconclusive;
@@ -1171,16 +1148,13 @@ impl<'a> ScanState<'a> {
                 )),
                 code: Some("parse_incomplete"),
                 details: vec![
+                    ("opcode_count", DetailValue::UInt(self.opcode_count)),
+                    ("exception", DetailValue::String(error.message)),
                     (
-                        "opcode_count".to_string(),
-                        DetailValue::UInt(self.opcode_count as u64),
-                    ),
-                    ("exception".to_string(), DetailValue::String(error.message)),
-                    (
-                        "exception_type".to_string(),
+                        "exception_type",
                         DetailValue::String(error.exception_type.to_string()),
                     ),
-                    ("analysis_incomplete".to_string(), DetailValue::Bool(true)),
+                    ("analysis_incomplete", DetailValue::Bool(true)),
                 ],
             });
         }
@@ -1214,18 +1188,9 @@ impl<'a> ScanState<'a> {
             location: Some(self.source.clone()),
             exception_type: None,
             details: vec![
-                (
-                    "expected_size".to_string(),
-                    DetailValue::UInt(expected_size as u64),
-                ),
-                (
-                    "bytes_read".to_string(),
-                    DetailValue::UInt(self.payload.len() as u64),
-                ),
-                (
-                    "position_offset".to_string(),
-                    DetailValue::UInt(self.position_offset as u64),
-                ),
+                ("expected_size", DetailValue::UInt(expected_size)),
+                ("bytes_read", DetailValue::UInt(self.payload.len())),
+                ("position_offset", DetailValue::UInt(self.position_offset)),
             ],
         });
     }
@@ -1303,161 +1268,11 @@ impl<'a> ScanState<'a> {
             "BINBYTES" | "BINBYTES8" | "SHORT_BINBYTES" | "BYTEARRAY8" => {
                 if let Some((start, end)) = opcode.arg.byte_span(self.payload.len()) {
                     let bytes = &self.payload[start..end];
-                    let encoded_nested_pickle_outcome =
-                        self.scan_encoded_nested_pickle_bytes_literal(bytes, position);
-                    let sanitize = |slice: &[u8]| {
-                        slice
-                            .iter()
-                            .map(|byte| {
-                                if byte.is_ascii() {
-                                    char::from(*byte)
-                                } else {
-                                    '!'
-                                }
-                            })
-                            .collect::<String>()
-                    };
-                    let scan_limit = bytes.len().min(self.options.max_string_literal_scan_chars);
-                    let strict_base64_literal =
-                        bytes.len() <= scan_limit && crate::nested::is_strict_base64_literal(bytes);
-                    let strict_base64_has_encoded_candidate = strict_base64_literal
-                        && (encoded_nested_pickle_outcome.0
-                            || strict_base64_literal_has_encoded_pickle_candidate(bytes));
-                    let raw_execution_probes = if strict_base64_has_encoded_candidate {
-                        strict_base64_literal_raw_execution_probe_offsets(
-                            bytes,
-                            self.options.max_nested_pickle_bytes,
-                        )
-                    } else {
-                        NestedProbeOffsets {
-                            offsets: Vec::new(),
-                            limit_exceeded: false,
-                        }
-                    };
-                    let mut excluded_spans = if bytes.len() <= scan_limit
-                        && (encoded_nested_pickle_outcome.0 || strict_base64_has_encoded_candidate)
-                    {
-                        let sanitized_bytes = sanitize(bytes);
-                        confirmed_base64_pickle_spans(
-                            sanitized_bytes.as_bytes(),
-                            self.options.max_nested_pickle_bytes,
-                        )
-                    } else {
-                        Vec::new()
-                    };
-                    let strict_text = strict_base64_literal
-                        .then(|| std::str::from_utf8(bytes).ok())
-                        .flatten();
-                    let mut raw_execution_probe_offset = raw_execution_probes
-                        .offsets
-                        .iter()
-                        .copied()
-                        .find(|raw_offset| {
-                            let encoded_before = strict_text.is_some_and(|text| {
-                                *raw_offset > 0
-                                    && encoded_pickle_consumes_literal(&text[..*raw_offset])
-                            });
-                            let encoded_after = excluded_spans
-                                .iter()
-                                .any(|(span_start, _)| *span_start > *raw_offset);
-                            let near_encoded_start =
-                                *raw_offset <= 16 && strict_base64_has_encoded_candidate;
-                            encoded_before || encoded_after || near_encoded_start
-                        });
-                    if raw_execution_probe_offset.is_none() && raw_execution_probes.limit_exceeded {
-                        raw_execution_probe_offset =
-                            raw_execution_probes.offsets.first().copied().or(Some(0));
-                    }
-                    if let Some(raw_offset) = raw_execution_probe_offset {
-                        excluded_spans.retain(|(span_start, span_end)| {
-                            !(*span_start <= raw_offset
-                                && raw_offset < *span_end
-                                && raw_offset <= span_start.saturating_add(16))
-                        });
-                    }
-                    let has_raw_execution_probe = raw_execution_probe_offset.is_some();
-                    let skip_raw_scan = if strict_base64_literal {
-                        !has_raw_execution_probe
-                    } else {
-                        encoded_nested_pickle_outcome.1
-                    };
-                    if !skip_raw_scan {
-                        let raw_position = self.position_offset.saturating_add(start);
-                        let persistent_id_findings_before = self
-                            .findings
-                            .iter()
-                            .filter(|finding| finding.rule_code == Some("PERSISTENT_ID"))
-                            .count();
-                        if bytes.len() <= scan_limit {
-                            let mut cursor = 0usize;
-                            for (span_start, span_end) in excluded_spans.iter().copied() {
-                                if cursor < span_start {
-                                    self.scan_raw_nested_pickle_bytes(
-                                        &bytes[cursor..span_start],
-                                        raw_position.saturating_add(cursor),
-                                    );
-                                }
-                                cursor = cursor.max(span_end);
-                            }
-                            if cursor < bytes.len() {
-                                self.scan_raw_nested_pickle_bytes(
-                                    &bytes[cursor..],
-                                    raw_position.saturating_add(cursor),
-                                );
-                            }
-                        } else if scan_limit > 0 {
-                            self.scan_raw_nested_pickle_bytes(&bytes[..scan_limit], raw_position);
-                            let suffix_start =
-                                bytes.len().saturating_sub(scan_limit).max(scan_limit);
-                            if suffix_start < bytes.len() {
-                                self.scan_raw_nested_pickle_bytes(
-                                    &bytes[suffix_start..],
-                                    raw_position.saturating_add(suffix_start),
-                                );
-                            }
-                        }
-                        if let Some(raw_offset) = raw_execution_probe_offset {
-                            let raw_probe_is_excluded =
-                                excluded_spans.iter().any(|(span_start, span_end)| {
-                                    *span_start <= raw_offset && raw_offset < *span_end
-                                });
-                            let persistent_id_findings_after = self
-                                .findings
-                                .iter()
-                                .filter(|finding| finding.rule_code == Some("PERSISTENT_ID"))
-                                .count();
-                            if !raw_probe_is_excluded
-                                && persistent_id_findings_after == persistent_id_findings_before
-                            {
-                                let probe_end = excluded_spans
-                                    .iter()
-                                    .find_map(|(span_start, _)| {
-                                        (*span_start > raw_offset).then_some(*span_start)
-                                    })
-                                    .unwrap_or(bytes.len());
-                                if raw_offset < probe_end {
-                                    let probe = &bytes[raw_offset..probe_end];
-                                    let probe_position = raw_position.saturating_add(raw_offset);
-                                    let surface_outcome = self.surface_nested_pickle_findings(
-                                        probe,
-                                        "raw",
-                                        probe_position,
-                                    );
-                                    if !surface_outcome.depth_limited {
-                                        self.add_nested_payload_finding(
-                                            raw_nested_payload_finding(
-                                                probe.len(),
-                                                probe_position,
-                                                true,
-                                                true,
-                                            ),
-                                            true,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    self.scan_nested_pickle_bytes_literal(
+                        bytes,
+                        position,
+                        self.position_offset.saturating_add(start),
+                    );
                     self.push_stack_value(StackValue::Bytes { start, end });
                 } else {
                     self.push_stack_value(StackValue::Bytes { start: 0, end: 0 });
@@ -1594,9 +1409,9 @@ impl<'a> ScanState<'a> {
                     location: Some(format!("{} (pos {})", self.source, position)),
                     rule_code: Some("EXTENSION_REF"),
                     details: vec![
-                        ("opcode".to_string(), DetailValue::String(opcode.name.to_string())),
-                        ("extension_code".to_string(), DetailValue::Int(extension_code)),
-                        ("symbol".to_string(), DetailValue::String(reference.symbol())),
+                        ("opcode", DetailValue::String(opcode.name.to_string())),
+                        ("extension_code", DetailValue::Int(extension_code)),
+                        ("symbol", DetailValue::String(reference.symbol())),
                     ],
                     why: Some(
                         "Pickle extension opcodes resolve through a process-global registry and can obscure call targets.",
@@ -1667,7 +1482,7 @@ impl<'a> ScanState<'a> {
                 "invoking dangerous global",
                 "This pickle opcode can invoke attacker-controlled callables during deserialization.",
                 severity,
-                Some(("opcode_position", DetailValue::UInt(position as u64))),
+                Some(("opcode_position", DetailValue::UInt(position))),
             )
         } else {
             return;
@@ -1746,31 +1561,31 @@ impl<'a> ScanState<'a> {
             code: Some("buffer_opcode"),
             details: vec![
                 (
-                    "buffer_opcode_count".to_string(),
-                    DetailValue::UInt(buffer_opcode_count as u64),
+                    "buffer_opcode_count",
+                    DetailValue::UInt(buffer_opcode_count),
                 ),
                 (
-                    "next_buffer_count".to_string(),
-                    DetailValue::UInt(self.next_buffer_count as u64),
+                    "next_buffer_count",
+                    DetailValue::UInt(self.next_buffer_count),
                 ),
                 (
-                    "readonly_buffer_count".to_string(),
-                    DetailValue::UInt(self.readonly_buffer_count as u64),
+                    "readonly_buffer_count",
+                    DetailValue::UInt(self.readonly_buffer_count),
                 ),
                 (
-                    "readonly_buffer_empty_stack_count".to_string(),
-                    DetailValue::UInt(self.readonly_buffer_empty_stack_count as u64),
+                    "readonly_buffer_empty_stack_count",
+                    DetailValue::UInt(self.readonly_buffer_empty_stack_count),
                 ),
                 (
-                    "readonly_buffer_invalid_stack_count".to_string(),
-                    DetailValue::UInt(self.readonly_buffer_invalid_stack_count as u64),
+                    "readonly_buffer_invalid_stack_count",
+                    DetailValue::UInt(self.readonly_buffer_invalid_stack_count),
                 ),
                 (
-                    "requires_external_buffer_context".to_string(),
+                    "requires_external_buffer_context",
                     DetailValue::Bool(requires_external_buffer_context),
                 ),
                 (
-                    "analysis_incomplete".to_string(),
+                    "analysis_incomplete",
                     DetailValue::Bool(analysis_incomplete),
                 ),
             ],
@@ -2381,7 +2196,7 @@ impl<'a> ScanState<'a> {
             .callable
             .as_ref()
             .map_or(DetailValue::None, |callable| {
-                DetailValue::UInt(callable.position as u64)
+                DetailValue::UInt(callable.position)
             });
         self.add_finding(Finding {
             message: format!(
@@ -2391,28 +2206,28 @@ impl<'a> ScanState<'a> {
             location: Some(format!("{} (pos {})", self.source, position)),
             rule_code: Some("DYNAMIC_TYPE_CALLABLE_ATTRIBUTE"),
             details: vec![
-                ("opcode".to_string(), DetailValue::String(op_name.to_string())),
+                ("opcode", DetailValue::String(op_name.to_string())),
                 (
-                    "type_name".to_string(),
+                    "type_name",
                     type_name.map_or(DetailValue::None, DetailValue::String),
                 ),
                 (
-                    "attribute_name".to_string(),
+                    "attribute_name",
                     DetailValue::String(attribute_name),
                 ),
                 (
-                    "dynamic_attribute_name".to_string(),
+                    "dynamic_attribute_name",
                     DetailValue::Bool(dynamic_attribute_name),
                 ),
-                ("callable_module".to_string(), callable_module),
-                ("callable_name".to_string(), callable_name),
+                ("callable_module", callable_module),
+                ("callable_name", callable_name),
                 (
-                    "callable_import_reference".to_string(),
+                    "callable_import_reference",
                     callable_import_reference,
                 ),
-                ("global_position".to_string(), global_position),
+                ("global_position", global_position),
                 (
-                    "tracked_dynamic_key_value_overflow".to_string(),
+                    "tracked_dynamic_key_value_overflow",
                     DetailValue::Bool(attribute.unknown_key_values_overflowed),
                 ),
             ],
@@ -2821,24 +2636,24 @@ impl<'a> ScanState<'a> {
         match (
             callable_reference.module.as_str(),
             callable_reference.name.as_str(),
+            arguments,
         ) {
-            ("builtins", "format") => {
+            ("builtins", "format", _) => {
                 Self::builtins_format_invocations(arguments, op_name, position)
             }
-            ("builtins", "str.format") => self.str_format_invocations(arguments, op_name, position),
-            ("builtins", "str.format_map") => {
-                self.str_format_map_invocations(arguments, op_name, position)
+            ("builtins", "str.format", _) => {
+                self.str_format_invocations(arguments, op_name, position)
             }
-            ("operator", "mod" | "imod") => {
+            ("builtins", "str.format_map", [format, mapping])
+            | ("string", "Formatter.vformat", [_, format, _, mapping])
+            | ("string", "Formatter._vformat", [_, format, _, mapping, _, _])
+            | ("string", "Formatter._vformat", [_, format, _, mapping, _, _, _]) => {
+                self.named_format_invocations(format, mapping, op_name, position)
+            }
+            ("operator", "mod" | "imod", _) => {
                 self.operator_mod_invocations(arguments, op_name, position)
             }
-            ("string", "Formatter.vformat") => {
-                self.formatter_vformat_invocations(arguments, op_name, position)
-            }
-            ("string", "Formatter._vformat") => {
-                self.formatter_private_vformat_invocations(arguments, op_name, position)
-            }
-            ("string", "Template.substitute" | "Template.safe_substitute") => {
+            ("string", "Template.substitute" | "Template.safe_substitute", _) => {
                 self.template_substitute_invocations(arguments, op_name, position)
             }
             _ => Vec::new(),
@@ -3311,9 +3126,12 @@ impl<'a> ScanState<'a> {
         op_name: &'static str,
         position: usize,
     ) -> Vec<CallableInvocation> {
-        if arguments.len() < 2 || !self.brace_format_string_may_use_field(arguments.first()) {
+        if arguments.len() < 2 {
             return Vec::new();
         }
+        let Some(format_string) = self.brace_format_string(&arguments[0]) else {
+            return Vec::new();
+        };
         let mut invocations: Vec<CallableInvocation> = arguments
             .iter()
             .skip(1)
@@ -3325,68 +3143,92 @@ impl<'a> ScanState<'a> {
             })
             .collect();
 
-        let Some(format_string) = resolve_global_operand(arguments.first(), self.payload) else {
-            return invocations;
-        };
-        let lookups = Self::str_format_positional_lookups(&format_string);
-
-        for (index, path) in lookups {
-            invocations.extend(self.mapping_lookup_path_invocations(
-                arguments.get(index + 1),
-                &path,
-                op_name,
-                position,
-            ));
-        }
+        let mut numbering = FormatFieldNumbering::Unset;
+        let _ = Self::visit_format_fields(&format_string, 0, &mut |root, suffix| {
+            let index = if root.is_empty() {
+                let index = match numbering {
+                    FormatFieldNumbering::Unset => 0,
+                    FormatFieldNumbering::Auto(next) => next,
+                    FormatFieldNumbering::Manual => return None,
+                };
+                numbering = FormatFieldNumbering::Auto(index + 1);
+                index
+            } else if let Some(index) = Self::parse_str_format_decimal_index(root) {
+                if matches!(numbering, FormatFieldNumbering::Auto(_)) {
+                    return None;
+                }
+                numbering = FormatFieldNumbering::Manual;
+                index
+            } else {
+                return Some(());
+            };
+            if let Some(path) = Self::format_item_path(suffix) {
+                invocations.extend(self.mapping_lookup_path_invocations(
+                    arguments.get(index + 1),
+                    &path,
+                    op_name,
+                    position,
+                ));
+            }
+            Some(())
+        });
         invocations
     }
 
-    fn str_format_positional_lookups(format_string: &str) -> Vec<(usize, Vec<Option<String>>)> {
-        let mut numbering = FormatFieldNumbering::Unset;
-        let mut next_auto_index = 0;
-        let mut lookups = Vec::new();
-        let _ = Self::collect_str_format_lookup_indices(
-            format_string,
-            0,
-            &mut numbering,
-            &mut next_auto_index,
-            &mut lookups,
-        );
-        lookups
+    fn named_format_invocations(
+        &mut self,
+        format: &StackValue,
+        mapping: &StackValue,
+        op_name: &'static str,
+        position: usize,
+    ) -> Vec<CallableInvocation> {
+        let Some(format_string) = self.brace_format_string(format) else {
+            return Vec::new();
+        };
+        let mut invocations = Vec::new();
+        let _ = Self::visit_format_fields(&format_string, 0, &mut |root, suffix| {
+            if !root.is_empty() && Self::parse_str_format_decimal_index(root).is_none() {
+                // A named root is resolved even if its item suffix is malformed.
+                let mut path = vec![Some(root)];
+                if let Some(items) = Self::format_item_path(suffix) {
+                    path.extend(items);
+                }
+                invocations.extend(self.mapping_lookup_path_invocations(
+                    Some(mapping),
+                    &path,
+                    op_name,
+                    position,
+                ));
+            }
+            Some(())
+        });
+        invocations
     }
 
-    fn collect_str_format_lookup_indices(
+    // A malformed field or numbering conflict stops the walk without undoing earlier lookups.
+    fn visit_format_fields(
         format_string: &str,
         depth: usize,
-        numbering: &mut FormatFieldNumbering,
-        next_auto_index: &mut usize,
-        lookups: &mut Vec<(usize, Vec<Option<String>>)>,
+        visit: &mut impl FnMut(&str, &str) -> Option<()>,
     ) -> Option<()> {
         if depth > MAX_STR_FORMAT_FIELD_NESTING {
             return Some(());
         }
-
         let bytes = format_string.as_bytes();
         let mut cursor = 0;
         while cursor < bytes.len() {
             match bytes[cursor] {
-                b'{' if bytes.get(cursor + 1) == Some(&b'{') => {
-                    cursor += 2;
-                }
+                brace @ (b'{' | b'}') if bytes.get(cursor + 1) == Some(&brace) => cursor += 2,
                 b'{' => {
                     let (field, next_cursor) =
                         Self::extract_str_format_field(format_string, cursor + 1)?;
-                    Self::collect_str_format_field_lookup_indices(
-                        field,
-                        depth,
-                        numbering,
-                        next_auto_index,
-                        lookups,
-                    )?;
+                    let (name, spec) = Self::str_format_field_name_and_spec(field);
+                    let end = name.find(['[', '.']).unwrap_or(name.len());
+                    visit(&name[..end], &name[end..])?;
+                    if let Some(spec) = spec {
+                        Self::visit_format_fields(spec, depth + 1, visit)?;
+                    }
                     cursor = next_cursor;
-                }
-                b'}' if bytes.get(cursor + 1) == Some(&b'}') => {
-                    cursor += 2;
                 }
                 b'}' => return None,
                 _ => cursor += 1,
@@ -3422,62 +3264,10 @@ impl<'a> ScanState<'a> {
         None
     }
 
-    fn collect_str_format_field_lookup_indices(
-        field: &str,
-        depth: usize,
-        numbering: &mut FormatFieldNumbering,
-        next_auto_index: &mut usize,
-        lookups: &mut Vec<(usize, Vec<Option<String>>)>,
-    ) -> Option<()> {
-        let (field_name, format_spec_index) = Self::str_format_field_name_and_spec(field);
-        let root_end = field_name.find(['[', '.']).unwrap_or(field_name.len());
-        let root = &field_name[..root_end];
-        let has_item_lookup = field_name[root_end..].contains('[');
-
-        let positional_index = if root.is_empty() {
-            if *numbering == FormatFieldNumbering::Manual {
-                return None;
-            }
-            *numbering = FormatFieldNumbering::Auto;
-            let index = *next_auto_index;
-            *next_auto_index += 1;
-            Some(index)
-        } else if let Some(index) = Self::parse_str_format_decimal_index(root) {
-            if *numbering == FormatFieldNumbering::Auto {
-                return None;
-            }
-            *numbering = FormatFieldNumbering::Manual;
-            Some(index)
-        } else {
-            None
-        };
-
-        if has_item_lookup {
-            if let Some(index) = positional_index {
-                if let StrFormatRootItemLookup::Path(path) =
-                    Self::str_format_root_item_key(field_name, root_end)
-                {
-                    lookups.push((index, path));
-                }
-            }
-        }
-
-        if let Some(spec_start) = format_spec_index {
-            Self::collect_str_format_lookup_indices(
-                &field[spec_start..],
-                depth + 1,
-                numbering,
-                next_auto_index,
-                lookups,
-            )?;
-        }
-        Some(())
-    }
-
-    fn str_format_field_name_and_spec(field: &str) -> (&str, Option<usize>) {
+    fn str_format_field_name_and_spec(field: &str) -> (&str, Option<&str>) {
         let bytes = field.as_bytes();
         let mut delimiter_index = bytes.len();
-        let mut format_spec_index = None;
+        let mut format_spec = None;
         let mut item_depth = 0usize;
         for (index, byte) in bytes.iter().enumerate() {
             match byte {
@@ -3488,7 +3278,7 @@ impl<'a> ScanState<'a> {
                         delimiter_index = index;
                     }
                     if *byte == b':' {
-                        format_spec_index = Some(index + 1);
+                        format_spec = Some(&field[index + 1..]);
                         break;
                     }
                 }
@@ -3496,45 +3286,24 @@ impl<'a> ScanState<'a> {
             }
         }
 
-        (&field[..delimiter_index], format_spec_index)
+        (&field[..delimiter_index], format_spec)
     }
 
-    fn str_format_root_item_key(field_name: &str, root_end: usize) -> StrFormatRootItemLookup {
-        let Some(suffix) = field_name.get(root_end..) else {
-            return StrFormatRootItemLookup::Invalid;
-        };
-        let mut remaining = suffix;
+    fn format_item_path(mut suffix: &str) -> Option<Vec<Option<&str>>> {
         let mut path = Vec::new();
-
-        while !remaining.is_empty() {
-            if remaining.starts_with('.') {
-                break;
-            }
-            let Some(after_open) = remaining.strip_prefix('[') else {
-                return StrFormatRootItemLookup::Invalid;
-            };
-            let Some((key, after_close)) = after_open.split_once(']') else {
-                return StrFormatRootItemLookup::Invalid;
-            };
+        while !suffix.is_empty() && !suffix.starts_with('.') {
+            let (key, remaining) = suffix.strip_prefix('[')?.split_once(']')?;
             if key.is_empty() {
                 path.push(None);
             } else if Self::is_str_format_decimal_syntax(key) {
-                if Self::parse_str_format_decimal_index(key).is_some() {
-                    path.push(None);
-                } else {
-                    return StrFormatRootItemLookup::Invalid;
-                }
+                Self::parse_str_format_decimal_index(key)?;
+                path.push(None);
             } else {
-                path.push(Some(key.to_string()));
+                path.push(Some(key));
             }
-            remaining = after_close;
+            suffix = remaining;
         }
-
-        if path.is_empty() {
-            StrFormatRootItemLookup::Invalid
-        } else {
-            StrFormatRootItemLookup::Path(path)
-        }
+        (!path.is_empty()).then_some(path)
     }
 
     fn parse_str_format_decimal_index(value: &str) -> Option<usize> {
@@ -3587,94 +3356,6 @@ impl<'a> ScanState<'a> {
         })
     }
 
-    fn str_format_map_invocations(
-        &mut self,
-        arguments: &[StackValue],
-        op_name: &'static str,
-        position: usize,
-    ) -> Vec<CallableInvocation> {
-        if arguments.len() != 2 || !self.brace_format_string_may_use_field(arguments.first()) {
-            return Vec::new();
-        }
-        let Some(format_string) = resolve_global_operand(arguments.first(), self.payload) else {
-            return self.mapping_lookup_invocations(arguments.get(1), None, op_name, position);
-        };
-        let mut invocations = Vec::new();
-        for path in Self::str_format_named_lookups(&format_string) {
-            invocations.extend(self.mapping_lookup_path_invocations(
-                arguments.get(1),
-                &path,
-                op_name,
-                position,
-            ));
-        }
-        invocations
-    }
-
-    fn str_format_named_lookups(format_string: &str) -> Vec<Vec<Option<String>>> {
-        let mut lookups = Vec::new();
-        let _ = Self::collect_str_format_named_lookup_paths(format_string, 0, &mut lookups);
-        lookups
-    }
-
-    fn collect_str_format_named_lookup_paths(
-        format_string: &str,
-        depth: usize,
-        lookups: &mut Vec<Vec<Option<String>>>,
-    ) -> Option<()> {
-        if depth > MAX_STR_FORMAT_FIELD_NESTING {
-            return Some(());
-        }
-
-        let bytes = format_string.as_bytes();
-        let mut cursor = 0;
-        while cursor < bytes.len() {
-            match bytes[cursor] {
-                b'{' if bytes.get(cursor + 1) == Some(&b'{') => {
-                    cursor += 2;
-                }
-                b'{' => {
-                    let (field, next_cursor) =
-                        Self::extract_str_format_field(format_string, cursor + 1)?;
-                    Self::collect_str_format_field_named_lookup_paths(field, depth, lookups)?;
-                    cursor = next_cursor;
-                }
-                b'}' if bytes.get(cursor + 1) == Some(&b'}') => {
-                    cursor += 2;
-                }
-                b'}' => return None,
-                _ => cursor += 1,
-            }
-        }
-        Some(())
-    }
-
-    fn collect_str_format_field_named_lookup_paths(
-        field: &str,
-        depth: usize,
-        lookups: &mut Vec<Vec<Option<String>>>,
-    ) -> Option<()> {
-        let (field_name, format_spec_index) = Self::str_format_field_name_and_spec(field);
-        let root_end = field_name.find(['[', '.']).unwrap_or(field_name.len());
-        let root = &field_name[..root_end];
-        if !root.is_empty() && Self::parse_str_format_decimal_index(root).is_none() {
-            let mut path = vec![Some(root.to_string())];
-            if field_name[root_end..].contains('[') {
-                if let StrFormatRootItemLookup::Path(item_path) =
-                    Self::str_format_root_item_key(field_name, root_end)
-                {
-                    path.extend(item_path);
-                }
-            }
-            lookups.push(path);
-        }
-
-        if let Some(spec_start) = format_spec_index {
-            Self::collect_str_format_named_lookup_paths(&field[spec_start..], depth + 1, lookups)?;
-        }
-        Some(())
-    }
-
     fn operator_mod_invocations(
         &mut self,
         arguments: &[StackValue],
@@ -3718,7 +3399,7 @@ impl<'a> ScanState<'a> {
     fn mapping_lookup_path_invocations(
         &mut self,
         mapping: Option<&StackValue>,
-        path: &[Option<String>],
+        path: &[Option<&str>],
         op_name: &'static str,
         position: usize,
     ) -> Vec<CallableInvocation> {
@@ -3754,7 +3435,7 @@ impl<'a> ScanState<'a> {
     fn mapping_lookup_default_factory_path<'b>(
         &'b self,
         mapping: Option<&'b StackValue>,
-        path: &[Option<String>],
+        path: &[Option<&str>],
     ) -> Option<MappingLookup<'b>> {
         let mut visited = HashSet::new();
         let mut visited_nodes = 0;
@@ -3806,20 +3487,13 @@ impl<'a> ScanState<'a> {
                 mappings,
             } if reference.module == "collections" && reference.name == "ChainMap" => {
                 for mapping in mappings {
-                    match self.mapping_lookup_default_factory_inner(
+                    if let Some(result) = self.mapping_lookup_default_factory_inner(
                         mapping,
                         key,
                         visited,
                         visited_nodes,
                     ) {
-                        Some(MappingLookup::Found(default_factory)) => {
-                            return Some(MappingLookup::Found(default_factory));
-                        }
-                        Some(MappingLookup::Shadowed) => return Some(MappingLookup::Shadowed),
-                        Some(MappingLookup::BudgetExceeded) => {
-                            return Some(MappingLookup::BudgetExceeded);
-                        }
-                        None => {}
+                        return Some(result);
                     }
                 }
                 None
@@ -3839,7 +3513,7 @@ impl<'a> ScanState<'a> {
     fn mapping_lookup_default_factory_path_inner<'b>(
         &'b self,
         mapping: &'b StackValue,
-        path: &[Option<String>],
+        path: &[Option<&str>],
         visited: &mut HashSet<(i64, usize)>,
         visited_nodes: &mut usize,
     ) -> Option<MappingLookup<'b>> {
@@ -3863,7 +3537,7 @@ impl<'a> ScanState<'a> {
                     return Some(MappingLookup::BudgetExceeded);
                 }
                 let result = if let Some((key, remaining_path)) = path.split_first() {
-                    if let Some(key) = key.as_deref() {
+                    if let Some(key) = *key {
                         if let Some((_, value)) =
                             entries.iter().find(|(candidate, _)| candidate == key)
                         {
@@ -3901,20 +3575,13 @@ impl<'a> ScanState<'a> {
                 mappings,
             } if reference.module == "collections" && reference.name == "ChainMap" => {
                 for mapping in mappings {
-                    match self.mapping_lookup_default_factory_path_inner(
+                    if let Some(result) = self.mapping_lookup_default_factory_path_inner(
                         mapping,
                         path,
                         visited,
                         visited_nodes,
                     ) {
-                        Some(MappingLookup::Found(default_factory)) => {
-                            return Some(MappingLookup::Found(default_factory));
-                        }
-                        Some(MappingLookup::Shadowed) => return Some(MappingLookup::Shadowed),
-                        Some(MappingLookup::BudgetExceeded) => {
-                            return Some(MappingLookup::BudgetExceeded);
-                        }
-                        None => {}
+                        return Some(result);
                     }
                 }
                 None
@@ -3952,51 +3619,6 @@ impl<'a> ScanState<'a> {
     // Traversals use the original alias's memo index as their visit key.
     fn resolve_tracked_dict_alias<'b>(&'b self, value: &'b StackValue) -> &'b StackValue {
         self.memoized_tracked_dict(value).unwrap_or(value)
-    }
-
-    fn formatter_vformat_invocations(
-        &mut self,
-        arguments: &[StackValue],
-        op_name: &'static str,
-        position: usize,
-    ) -> Vec<CallableInvocation> {
-        self.formatter_defaultdict_kwargs_invocations(arguments, &[4], op_name, position)
-    }
-
-    fn formatter_private_vformat_invocations(
-        &mut self,
-        arguments: &[StackValue],
-        op_name: &'static str,
-        position: usize,
-    ) -> Vec<CallableInvocation> {
-        self.formatter_defaultdict_kwargs_invocations(arguments, &[6, 7], op_name, position)
-    }
-
-    fn formatter_defaultdict_kwargs_invocations(
-        &mut self,
-        arguments: &[StackValue],
-        expected_arg_counts: &[usize],
-        op_name: &'static str,
-        position: usize,
-    ) -> Vec<CallableInvocation> {
-        if !expected_arg_counts.contains(&arguments.len())
-            || !self.brace_format_string_may_use_field(arguments.get(1))
-        {
-            return Vec::new();
-        }
-        let Some(format_string) = resolve_global_operand(arguments.get(1), self.payload) else {
-            return self.mapping_lookup_invocations(arguments.get(3), None, op_name, position);
-        };
-        let mut invocations = Vec::new();
-        for path in Self::str_format_named_lookups(&format_string) {
-            invocations.extend(self.mapping_lookup_path_invocations(
-                arguments.get(3),
-                &path,
-                op_name,
-                position,
-            ));
-        }
-        invocations
     }
 
     fn template_substitute_invocations(
@@ -4138,15 +3760,9 @@ impl<'a> ScanState<'a> {
         false
     }
 
-    fn brace_format_string_may_use_field(&self, value: Option<&StackValue>) -> bool {
-        if !Self::is_format_string_argument(value) {
-            return false;
-        }
-        let Some(format_string) = value.and_then(|value| stack_value_string(value, self.payload))
-        else {
-            return false;
-        };
-        Self::brace_format_literal_contains_field(&format_string)
+    fn brace_format_string(&self, value: &StackValue) -> Option<String> {
+        resolve_global_operand(Some(value), self.payload)
+            .filter(|text| Self::brace_format_literal_contains_field(text))
     }
 
     fn brace_format_literal_contains_field(format_string: &str) -> bool {
@@ -4187,13 +3803,6 @@ impl<'a> ScanState<'a> {
             }
         }
         false
-    }
-
-    fn is_format_string_argument(value: Option<&StackValue>) -> bool {
-        matches!(
-            value,
-            Some(StackValue::Text { .. } | StackValue::TextSpan { .. })
-        )
     }
 
     fn is_definitely_non_empty_iterable_argument(value: Option<&StackValue>) -> bool {
@@ -4479,7 +4088,10 @@ impl<'a> ScanState<'a> {
         }
         let receiver = arguments.first();
         let receiver_matches = match name {
-            "str.join" => Self::is_format_string_argument(receiver),
+            "str.join" => matches!(
+                receiver,
+                Some(StackValue::Text { .. } | StackValue::TextSpan { .. })
+            ),
             "bytes.join" => Self::is_bytes_like_argument(receiver),
             "bytearray.join" => Self::is_constructed_builtin_instance(receiver, "bytearray"),
             _ => false,
@@ -4617,7 +4229,6 @@ impl<'a> ScanState<'a> {
             name: format!("{}.{}", reference.name, method_name),
             position: reference.position,
             malformed: reference.malformed,
-            memo_index: reference.memo_index,
             memo_read: reference.memo_read,
         }
     }
@@ -4629,9 +4240,6 @@ impl<'a> ScanState<'a> {
 
     fn set_memo_index(mut value: StackValue, index: i64) -> StackValue {
         let memo_index = match &mut value {
-            StackValue::Global(reference) | StackValue::Constructed { reference, .. } => {
-                &mut reference.memo_index
-            }
             StackValue::FutureCallbacks(callbacks) => &mut callbacks.memo_index,
             StackValue::DynamicType { memo_index, .. }
             | StackValue::TrackedDict { memo_index, .. } => memo_index,
@@ -4857,13 +4465,12 @@ impl<'a> ScanState<'a> {
         let callable_is_direct = !callable.memo_read;
         let target_is_direct = !target.memo_read;
         let resolved = (attribute_is_safe_identifier && callable_is_direct && target_is_direct)
-            .then(|| GlobalRef {
-                module: target.module.clone(),
-                name: format!("{}.{}", target.name, attribute_name),
-                position: target.position,
-                malformed: false,
-                memo_index: None,
-                memo_read: false,
+            .then(|| {
+                GlobalRef::new(
+                    target.module.clone(),
+                    format!("{}.{}", target.name, attribute_name),
+                    target.position,
+                )
             });
         Some(StaticGetattrReconstruction {
             target: target.clone(),
@@ -5187,16 +4794,11 @@ impl<'a> ScanState<'a> {
             }
             Some(StackValue::DynamicType { type_name, .. }) => {
                 self.push_stack_value(StackValue::Constructed {
-                    reference: GlobalRef {
-                        module: "__dynamic_type__".to_string(),
-                        name: type_name
-                            .clone()
-                            .unwrap_or_else(|| "__dynamic__".to_string()),
-                        position: 0,
-                        malformed: false,
-                        memo_index: None,
-                        memo_read: false,
-                    },
+                    reference: GlobalRef::new(
+                        "__dynamic_type__".into(),
+                        type_name.clone().unwrap_or_else(|| "__dynamic__".into()),
+                        0,
+                    ),
                     defaultdict_without_factory: false,
                 });
             }
@@ -5224,11 +4826,11 @@ impl<'a> ScanState<'a> {
                 rule_code: Some("MALFORMED_STACK_GLOBAL"),
                 details: vec![
                     (
-                        "module_operand".to_string(),
+                        "module_operand",
                         DetailValue::String(operand_preview(module)),
                     ),
                     (
-                        "name_operand".to_string(),
+                        "name_operand",
                         DetailValue::String(operand_preview(name)),
                     ),
                 ],
@@ -5373,8 +4975,8 @@ impl<'a> ScanState<'a> {
                 location: Some(format!("{} (pos {})", self.source, position)),
                 rule_code: Some("SUSPICIOUS_STRING"),
                 details: vec![
-                    ("opcode".to_string(), DetailValue::String(op_name.to_string())),
-                    ("pattern".to_string(), DetailValue::String(matched_pattern)),
+                    ("opcode", DetailValue::String(op_name.to_string())),
+                    ("pattern", DetailValue::String(matched_pattern)),
                 ],
                 why: Some(
                     "Suspicious code-like strings embedded in pickle payloads can be used by downstream loaders or helper code during deserialization workflows.",
@@ -5398,22 +5000,23 @@ impl<'a> ScanState<'a> {
         allow_ambiguous_malformed_prefix: bool,
     ) {
         let mut skip_offsets_before = 0usize;
-        let probe_offsets = if allow_ambiguous_malformed_prefix {
-            nested_pickle_probe_offsets(value)
-        } else {
-            self.raw_nested_unicode_probe_offsets(value)
-        };
-        let limit_exceeded = probe_offsets.limit_exceeded;
-        for offset in probe_offsets.offsets {
+        let max_bytes = self.options.max_nested_pickle_bytes;
+        let offsets = nested_pickle_probe_offsets(value).filter(|&offset| {
+            allow_ambiguous_malformed_prefix || is_unicode_nested_probe(&value[offset..], max_bytes)
+        });
+        for (index, offset) in offsets.enumerate() {
+            // Starts inside a consumed span still count toward the probe budget.
+            if index == MAX_NESTED_PAYLOAD_PROBES {
+                self.record_nested_probe_limit_exceeded("raw", value.len(), position);
+                return;
+            }
             if offset < skip_offsets_before {
                 continue;
             }
             let remaining_len = value.len().saturating_sub(offset);
-            let end = value
-                .len()
-                .min(offset.saturating_add(self.options.max_nested_pickle_bytes));
+            let end = value.len().min(offset.saturating_add(max_bytes));
             let probe = &value[offset..end];
-            match pickle_payload_extent_result(probe, self.options.max_nested_pickle_bytes) {
+            match pickle_payload_extent_result(probe, max_bytes) {
                 Ok(Some(payload_len)) => {
                     let candidate = &probe[..payload_len];
                     let nested_has_execution_opcode = has_execution_opcode(candidate);
@@ -5422,14 +5025,12 @@ impl<'a> ScanState<'a> {
                     if surface_outcome.depth_limited {
                         return;
                     }
-                    self.add_nested_payload_finding(
-                        raw_nested_payload_finding(
-                            candidate.len(),
-                            position + offset,
-                            false,
-                            nested_has_execution_opcode,
-                        ),
-                        surface_outcome.promote_complete_payload(nested_has_execution_opcode),
+                    self.record_complete_nested_payload(
+                        "raw",
+                        candidate.len(),
+                        position + offset,
+                        nested_has_execution_opcode,
+                        &surface_outcome,
                     );
                     if surface_outcome.should_stop_raw_probe_scan() {
                         return;
@@ -5449,87 +5050,16 @@ impl<'a> ScanState<'a> {
                     || has_binary_pickle_prefix(probe)
                     || protocol0_global_or_inst_prefix_has_import_reference_lines(probe))
             {
-                let surface_outcome =
-                    self.surface_nested_pickle_findings(probe, "raw", position + offset);
-                if surface_outcome.depth_limited {
-                    return;
-                }
-                self.add_nested_payload_finding(
-                    raw_nested_payload_finding(probe.len(), position + offset, true, true),
-                    true,
-                );
+                self.scan_raw_execution_prefix(probe, position + offset);
                 return;
             }
-            let candidate_truncated = remaining_len > self.options.max_nested_pickle_bytes;
+            let candidate_truncated = remaining_len > max_bytes;
             if candidate_truncated
-                && bounded_truncated_pickle_prefix_requires_fail_closed(
-                    &value[offset..],
-                    self.options.max_nested_pickle_bytes,
-                )
+                && bounded_truncated_pickle_prefix_requires_fail_closed(&value[offset..], max_bytes)
             {
-                self.add_nested_payload_finding(
-                    raw_nested_payload_finding(remaining_len, position + offset, true, false),
-                    true,
-                );
-                self.record_raw_nested_payload_truncated(remaining_len, position + offset);
+                self.record_oversized_nested_payload("raw", remaining_len, position + offset);
                 return;
             }
-        }
-        if limit_exceeded {
-            self.record_nested_probe_limit_exceeded("raw", value.len(), position);
-        }
-    }
-
-    fn raw_nested_unicode_probe_offsets(&self, value: &[u8]) -> NestedProbeOffsets {
-        let mut offsets = Vec::new();
-        let mut search_start = 0usize;
-        while search_start < value.len().saturating_sub(1) {
-            let probe_offsets = nested_pickle_probe_offsets(&value[search_start..]);
-            for relative_offset in probe_offsets.offsets.iter().copied() {
-                let offset = search_start.saturating_add(relative_offset);
-                let remaining_len = value.len().saturating_sub(offset);
-                let end = value
-                    .len()
-                    .min(offset.saturating_add(self.options.max_nested_pickle_bytes));
-                let probe = &value[offset..end];
-                let candidate_is_pickle =
-                    pickle_payload_extent_result(probe, self.options.max_nested_pickle_bytes)
-                        .map_or_else(
-                            |error| error.scan_incomplete_prefix,
-                            |length| length.is_some(),
-                        );
-                let malformed_payload = has_execution_opcode(probe)
-                    && (has_binary_pickle_prefix(probe)
-                        || protocol0_global_or_inst_prefix_has_import_reference_lines(probe));
-                let truncated_payload = remaining_len > self.options.max_nested_pickle_bytes
-                    && bounded_truncated_pickle_prefix_requires_fail_closed(
-                        &value[offset..],
-                        self.options.max_nested_pickle_bytes,
-                    );
-                if !candidate_is_pickle && !malformed_payload && !truncated_payload {
-                    continue;
-                }
-                if offsets.len() >= MAX_NESTED_PAYLOAD_PROBES {
-                    return NestedProbeOffsets {
-                        offsets,
-                        limit_exceeded: true,
-                    };
-                }
-                offsets.push(offset);
-            }
-            let Some(last_relative_offset) = probe_offsets.offsets.last() else {
-                break;
-            };
-            if !probe_offsets.limit_exceeded {
-                break;
-            }
-            search_start = search_start
-                .saturating_add(*last_relative_offset)
-                .saturating_add(1);
-        }
-        NestedProbeOffsets {
-            offsets,
-            limit_exceeded: false,
         }
     }
 
@@ -5598,29 +5128,84 @@ impl<'a> ScanState<'a> {
             && is_repeated_single_byte(value.as_bytes())
     }
 
-    fn scan_encoded_nested_pickle_bytes_literal(
+    fn scan_nested_pickle_bytes_literal(
         &mut self,
         value: &[u8],
         position: usize,
-    ) -> (bool, bool) {
-        let scan_limit = value.len().min(self.options.max_string_literal_scan_chars);
-        if scan_limit == value.len() {
-            return self.scan_encoded_nested_pickle_bytes_slice(value, position);
+        raw_position: usize,
+    ) {
+        let limit = self.options.max_string_literal_scan_chars;
+        if value.len() > limit {
+            // Encoded windows can overlap. Raw bytes are scanned only once.
+            if limit > 0 {
+                self.scan_encoded_nested_pickle_bytes_slice(&value[..limit], position);
+                self.scan_encoded_nested_pickle_bytes_slice(
+                    &value[value.len() - limit..],
+                    position,
+                );
+            }
+            self.record_literal_scan_truncated(
+                "bytes",
+                value.len(),
+                "encoded_nested_pickle",
+                position,
+            );
+            if limit > 0 {
+                self.scan_raw_nested_pickle_bytes(&value[..limit], raw_position);
+                let suffix = (value.len() - limit).max(limit);
+                self.scan_raw_nested_pickle_bytes(
+                    &value[suffix..],
+                    raw_position.saturating_add(suffix),
+                );
+            }
+            return;
         }
 
-        let mut found_candidate = false;
-        if scan_limit > 0 {
-            for slice in [
-                &value[..scan_limit],
-                &value[value.len().saturating_sub(scan_limit)..],
-            ] {
-                found_candidate |= self
-                    .scan_encoded_nested_pickle_bytes_slice(slice, position)
-                    .0;
+        let (found_encoded, whole_encoded) =
+            self.scan_encoded_nested_pickle_bytes_slice(value, position);
+        if is_strict_base64_literal(value) {
+            // A strict literal with a raw execution probe never has excluded Base64 spans.
+            let Some(offset) = strict_base64_execution_probe(value, found_encoded) else {
+                return;
+            };
+            let before = self.findings.len();
+            self.scan_raw_nested_pickle_bytes(value, raw_position);
+            if self.findings[before..]
+                .iter()
+                .any(|f| f.rule_code == Some("PERSISTENT_ID"))
+            {
+                return;
+            }
+            self.scan_raw_execution_prefix(&value[offset..], raw_position.saturating_add(offset));
+            return;
+        }
+        if whole_encoded {
+            return;
+        }
+
+        let mut cursor = 0;
+        if found_encoded {
+            // Span positions are byte offsets, even for valid multi-byte UTF-8.
+            let sanitized = ascii_scan_text(value);
+            for (start, end) in confirmed_base64_pickle_spans(
+                sanitized.as_bytes(),
+                self.options.max_nested_pickle_bytes,
+            ) {
+                if cursor < start {
+                    self.scan_raw_nested_pickle_bytes(
+                        &value[cursor..start],
+                        raw_position.saturating_add(cursor),
+                    );
+                }
+                cursor = cursor.max(end);
             }
         }
-        self.record_literal_scan_truncated("bytes", value.len(), "encoded_nested_pickle", position);
-        (found_candidate, false)
+        if cursor < value.len() {
+            self.scan_raw_nested_pickle_bytes(
+                &value[cursor..],
+                raw_position.saturating_add(cursor),
+            );
+        }
     }
 
     fn scan_encoded_nested_pickle_bytes_slice(
@@ -5628,31 +5213,13 @@ impl<'a> ScanState<'a> {
         value: &[u8],
         position: usize,
     ) -> (bool, bool) {
-        match std::str::from_utf8(value) {
-            Ok(value) => {
-                if self.is_large_uninteresting_repeated_literal(value) {
-                    (false, false)
-                } else {
-                    self.scan_encoded_nested_pickle_literal_outcome(value, position)
-                }
-            }
-            Err(_) => {
-                let sanitized = value
-                    .iter()
-                    .map(|byte| {
-                        if byte.is_ascii() {
-                            char::from(*byte)
-                        } else {
-                            '!'
-                        }
-                    })
-                    .collect::<String>();
-                if self.is_large_uninteresting_repeated_literal(&sanitized) {
-                    (false, false)
-                } else {
-                    self.scan_encoded_nested_pickle_literal_outcome(&sanitized, position)
-                }
-            }
+        let text = std::str::from_utf8(value)
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|_| std::borrow::Cow::Owned(ascii_scan_text(value)));
+        if self.is_large_uninteresting_repeated_literal(&text) {
+            (false, false)
+        } else {
+            self.scan_encoded_nested_pickle_literal_outcome(&text, position)
         }
     }
 
@@ -5782,15 +5349,12 @@ impl<'a> ScanState<'a> {
             if analysis_incomplete || surface_outcome.depth_limited {
                 continue;
             }
-            self.add_nested_payload_finding(
-                encoded_nested_payload_finding(
-                    encoding,
-                    decoded.len(),
-                    position,
-                    false,
-                    nested_has_execution_opcode,
-                ),
-                surface_outcome.promote_complete_payload(nested_has_execution_opcode),
+            self.record_complete_nested_payload(
+                encoding,
+                decoded.len(),
+                position,
+                nested_has_execution_opcode,
+                &surface_outcome,
             );
         }
         let mut oversized_prefix_found = false;
@@ -5799,38 +5363,9 @@ impl<'a> ScanState<'a> {
         {
             oversized_prefix_found = true;
             let payload_size = encoded_payload_size.saturating_sub(synthetic_prefix_bytes);
-            self.add_nested_payload_finding(
-                encoded_nested_payload_finding(encoding, payload_size, position, true, false),
-                true,
-            );
-            self.record_encoded_nested_payload_truncated(encoding, payload_size, position);
+            self.record_oversized_nested_payload(encoding, payload_size, position);
         }
         decoded_payload_found || oversized_prefix_found
-    }
-
-    fn record_raw_nested_payload_truncated(&mut self, payload_size: usize, position: usize) {
-        self.status.mark_inconclusive_if_complete();
-        self.add_notice(Notice {
-            message: "Nested pickle payload exceeds configured deep-scan byte limit".to_string(),
-            severity: "info",
-            location: Some(format!("{} (pos {})", self.source, position)),
-            code: Some("nested_payload_truncated"),
-            details: vec![
-                (
-                    "encoding".to_string(),
-                    DetailValue::String("raw".to_string()),
-                ),
-                (
-                    "payload_size".to_string(),
-                    DetailValue::UInt(payload_size as u64),
-                ),
-                (
-                    "max_nested_pickle_bytes".to_string(),
-                    DetailValue::UInt(self.options.max_nested_pickle_bytes as u64),
-                ),
-                ("analysis_incomplete".to_string(), DetailValue::Bool(true)),
-            ],
-        });
     }
 
     fn record_nested_probe_limit_exceeded(
@@ -5841,19 +5376,13 @@ impl<'a> ScanState<'a> {
     ) {
         self.status.mark_inconclusive_if_complete();
         let details = vec![
+            ("encoding", DetailValue::String(encoding.to_string())),
+            ("payload_size", DetailValue::UInt(payload_size)),
             (
-                "encoding".to_string(),
-                DetailValue::String(encoding.to_string()),
+                "max_nested_payload_probes",
+                DetailValue::UInt(MAX_NESTED_PAYLOAD_PROBES),
             ),
-            (
-                "payload_size".to_string(),
-                DetailValue::UInt(payload_size as u64),
-            ),
-            (
-                "max_nested_payload_probes".to_string(),
-                DetailValue::UInt(MAX_NESTED_PAYLOAD_PROBES as u64),
-            ),
-            ("analysis_incomplete".to_string(), DetailValue::Bool(true)),
+            ("analysis_incomplete", DetailValue::Bool(true)),
         ];
         let location = Some(format!("{} (pos {})", self.source, position));
         self.add_finding(Finding {
@@ -5875,93 +5404,119 @@ impl<'a> ScanState<'a> {
         });
     }
 
-    fn add_nested_payload_finding(
-        &mut self,
-        finding: NestedPayloadFinding,
-        promote_complete_payload: bool,
-    ) {
+    fn nested_payload_details(&self, encoding: &str, size: usize, incomplete: bool) -> Vec<Detail> {
         let mut details = vec![
-            (
-                "encoding".to_string(),
-                DetailValue::String(finding.encoding.to_string()),
-            ),
-            (
-                "payload_size".to_string(),
-                DetailValue::UInt(finding.payload_size as u64),
-            ),
+            ("encoding", DetailValue::String(encoding.to_string())),
+            ("payload_size", DetailValue::UInt(size)),
         ];
-        if finding.analysis_incomplete || finding.include_limit_when_complete {
+        if incomplete || encoding == "raw" {
             details.push((
-                "max_nested_pickle_bytes".to_string(),
-                DetailValue::UInt(self.options.max_nested_pickle_bytes as u64),
+                "max_nested_pickle_bytes",
+                DetailValue::UInt(self.options.max_nested_pickle_bytes),
             ));
-            details.push((
-                "analysis_incomplete".to_string(),
-                DetailValue::Bool(finding.analysis_incomplete),
-            ));
+            details.push(("analysis_incomplete", DetailValue::Bool(incomplete)));
         }
-        details.push((
-            "nested_has_execution_opcode".to_string(),
-            DetailValue::Bool(finding.nested_has_execution_opcode),
-        ));
+        details
+    }
 
-        let location = Some(format!("{} (pos {})", self.source, finding.position));
-        if !finding.analysis_incomplete && !promote_complete_payload {
+    fn record_complete_nested_payload(
+        &mut self,
+        encoding: &'static str,
+        size: usize,
+        position: usize,
+        has_execution: bool,
+        outcome: &NestedSurfaceOutcome,
+    ) {
+        let mut details = self.nested_payload_details(encoding, size, false);
+        details.push((
+            "nested_has_execution_opcode",
+            DetailValue::Bool(has_execution),
+        ));
+        let (message, code) = if encoding == "raw" {
+            ("Nested pickle payload detected", "nested_payload_detected")
+        } else {
+            (
+                "Encoded pickle payload detected",
+                "encoded_nested_payload_detected",
+            )
+        };
+        if outcome.promote_complete_payload(has_execution) {
+            self.add_nested_payload_finding(encoding, position, message, details);
+        } else {
             self.add_notice(Notice {
-                message: finding.complete_message.to_string(),
+                message: message.to_string(),
                 severity: "info",
-                location,
-                code: Some(if finding.encoding == "raw" {
-                    "nested_payload_detected"
-                } else {
-                    "encoded_nested_payload_detected"
-                }),
+                location: Some(format!("{} (pos {})", self.source, position)),
+                code: Some(code),
                 details,
             });
+        }
+    }
+
+    fn scan_raw_execution_prefix(&mut self, probe: &[u8], position: usize) {
+        if self
+            .surface_nested_pickle_findings(probe, "raw", position)
+            .depth_limited
+        {
             return;
         }
+        // Preserve the incomplete finding for a malformed prefix without a size-limit notice.
+        let mut details = self.nested_payload_details("raw", probe.len(), true);
+        details.push(("nested_has_execution_opcode", DetailValue::Bool(true)));
+        self.add_nested_payload_finding("raw", position, RAW_NESTED_LIMIT_MESSAGE, details);
+    }
 
-        self.add_finding(Finding {
-            message: if finding.analysis_incomplete {
-                finding.incomplete_message.to_string()
-            } else {
-                finding.complete_message.to_string()
-            },
-            severity: "critical",
-            location,
-            rule_code: Some(finding.rule_code),
+    fn record_oversized_nested_payload(
+        &mut self,
+        encoding: &'static str,
+        size: usize,
+        position: usize,
+    ) {
+        let (message, notice, code) = if encoding == "raw" {
+            (
+                RAW_NESTED_LIMIT_MESSAGE,
+                "Nested pickle payload exceeds configured deep-scan byte limit",
+                "nested_payload_truncated",
+            )
+        } else {
+            (
+                "Encoded pickle payload exceeds deep-scan byte limit",
+                "Encoded pickle payload exceeds configured deep-scan byte limit",
+                "encoded_nested_payload_truncated",
+            )
+        };
+        let details = self.nested_payload_details(encoding, size, true);
+        let mut finding_details = details.clone();
+        finding_details.push(("nested_has_execution_opcode", DetailValue::Bool(false)));
+        self.add_nested_payload_finding(encoding, position, message, finding_details);
+        self.status.mark_inconclusive_if_complete();
+        self.add_notice(Notice {
+            message: notice.to_string(),
+            severity: "info",
+            location: Some(format!("{} (pos {})", self.source, position)),
+            code: Some(code),
             details,
-            why: Some(finding.why),
         });
     }
 
-    fn record_encoded_nested_payload_truncated(
+    fn add_nested_payload_finding(
         &mut self,
         encoding: &'static str,
-        payload_size: usize,
         position: usize,
+        message: &'static str,
+        details: Vec<Detail>,
     ) {
-        self.status.mark_inconclusive_if_complete();
-        self.add_notice(Notice {
-            message: "Encoded pickle payload exceeds configured deep-scan byte limit".to_string(),
-            severity: "info",
+        self.add_finding(Finding {
+            message: message.to_string(),
+            severity: "critical",
             location: Some(format!("{} (pos {})", self.source, position)),
-            code: Some("encoded_nested_payload_truncated"),
-            details: vec![
-                (
-                    "encoding".to_string(),
-                    DetailValue::String(encoding.to_string()),
-                ),
-                (
-                    "payload_size".to_string(),
-                    DetailValue::UInt(payload_size as u64),
-                ),
-                (
-                    "max_nested_pickle_bytes".to_string(),
-                    DetailValue::UInt(self.options.max_nested_pickle_bytes as u64),
-                ),
-                ("analysis_incomplete".to_string(), DetailValue::Bool(true)),
-            ],
+            rule_code: Some(nested_rule_code_for_encoding(encoding)),
+            details,
+            why: Some(if encoding == "raw" {
+                "This pickle contains another serialized pickle payload inside a byte field. Nested payloads can hide code execution paths from shallow scanners."
+            } else {
+                "Encoded nested pickle payloads can hide deserialization gadgets inside apparently inert metadata strings."
+            }),
         });
     }
 
@@ -5991,24 +5546,14 @@ impl<'a> ScanState<'a> {
         let symbol = reference.symbol();
         let severity = global_severity(&reference.module, &reference.name);
         let is_dangerous = severity.is_some();
-        // The parser advances to a new byte position for each opcode. Only references
-        // from the current opcode can still be duplicates.
-        self.seen_global_reference_keys
-            .retain(|(position, ..)| *position == reference.position);
-        let key = (reference.position, symbol.clone(), op_name, is_dangerous);
         let details = global_ref_details(reference, symbol.clone(), op_name, "position", None);
-        if self.seen_global_reference_keys.insert(key) {
-            let mut import_reference_details = details.clone();
+        let mut import_reference_details = details.clone();
+        import_reference_details.push(("is_dangerous", DetailValue::Bool(is_dangerous)));
+        if !is_dangerous && global_import_is_allowlisted(&reference.module, &reference.name) {
             import_reference_details
-                .push(("is_dangerous".to_string(), DetailValue::Bool(is_dangerous)));
-            if !is_dangerous && global_import_is_allowlisted(&reference.module, &reference.name) {
-                import_reference_details.push((
-                    "requires_origin_verification".to_string(),
-                    DetailValue::Bool(true),
-                ));
-            }
-            self.push_import_reference(import_reference_details);
+                .push(("requires_origin_verification", DetailValue::Bool(true)));
         }
+        self.push_import_reference(import_reference_details);
 
         if let Some(global_severity) = severity {
             self.add_finding(Finding {
@@ -6016,7 +5561,7 @@ impl<'a> ScanState<'a> {
                 severity: global_severity,
                 location: Some(format!("{} (pos {})", self.source, reference.position)),
                 rule_code: Some("DANGEROUS_GLOBAL"),
-                details: details.clone(),
+                details,
                 why: Some(
                     "Dangerous globals can execute code or access sensitive system resources when unpickled.",
                 ),
@@ -6028,7 +5573,7 @@ impl<'a> ScanState<'a> {
             self.add_finding(Finding {
                 message: format!(
                     "Found non-allowlisted __main__ global reference: {}",
-                    reference.symbol()
+                    symbol
                 ),
                 severity: "warning",
                 location: Some(format!("{} (pos {})", self.source, reference.position)),
@@ -6070,22 +5615,16 @@ impl<'a> ScanState<'a> {
             return;
         }
 
-        let mut details = vec![(
-            "opcode".to_string(),
-            DetailValue::String(opcode.name.to_string()),
-        )];
+        let mut details = vec![("opcode", DetailValue::String(opcode.name.to_string()))];
         if let Some(value) = persistent_id.as_ref() {
             details.push((
-                "persistent_id_preview".to_string(),
+                "persistent_id_preview",
                 DetailValue::String(stack_value_preview(value, 0)),
             ));
             if let Some(storage_id) = storage_id {
+                details.push(("pytorch_storage_persistent_id", DetailValue::Bool(true)));
                 details.push((
-                    "pytorch_storage_persistent_id".to_string(),
-                    DetailValue::Bool(true),
-                ));
-                details.push((
-                    "pytorch_storage_key".to_string(),
+                    "pytorch_storage_key",
                     DetailValue::String(storage_id.key.into_owned()),
                 ));
             }
@@ -6115,12 +5654,9 @@ impl<'a> ScanState<'a> {
             }
             if !details
                 .iter()
-                .any(|(key, _)| key == "pytorch_storage_persistent_id")
+                .any(|(key, _)| *key == "pytorch_storage_persistent_id")
             {
-                details.push((
-                    "pytorch_storage_persistent_id".to_string(),
-                    DetailValue::Bool(true),
-                ));
+                details.push(("pytorch_storage_persistent_id", DetailValue::Bool(true)));
             }
             break;
         }
@@ -6139,12 +5675,12 @@ impl<'a> ScanState<'a> {
             code: Some("persistent_id_summary"),
             details: vec![
                 (
-                    "persistent_id_count".to_string(),
-                    DetailValue::UInt(self.persistent_id_count as u64),
+                    "persistent_id_count",
+                    DetailValue::UInt(self.persistent_id_count),
                 ),
                 (
-                    "first_persistent_id_position".to_string(),
-                    DetailValue::UInt(self.first_persistent_id_position.unwrap_or_default() as u64),
+                    "first_persistent_id_position",
+                    DetailValue::UInt(self.first_persistent_id_position.unwrap_or_default()),
                 ),
             ],
         });
@@ -6162,7 +5698,7 @@ impl<'a> ScanState<'a> {
         }
     }
 
-    fn push_import_reference(&mut self, details: Vec<(String, DetailValue)>) {
+    fn push_import_reference(&mut self, details: Vec<Detail>) {
         let dedupe_key = Self::import_reference_detail_key(&details);
         if self.import_references.len() < MAX_IMPORT_REFERENCES {
             if let Some(key) = dedupe_key.as_ref() {
@@ -6180,9 +5716,7 @@ impl<'a> ScanState<'a> {
         self.record_import_references_truncated_notice();
     }
 
-    fn import_reference_detail_key(
-        details: &[(String, DetailValue)],
-    ) -> Option<ImportReferenceDedupeKey> {
+    fn import_reference_detail_key(details: &[Detail]) -> Option<ImportReferenceDedupeKey> {
         let module = detail_string(details, "module")?;
         let name = detail_string(details, "name")?;
         if is_known_pytorch_storage_global(&module, &name) {
@@ -6204,10 +5738,10 @@ impl<'a> ScanState<'a> {
             code: Some("import_references_truncated"),
             details: vec![
                 (
-                    "max_import_references".to_string(),
-                    DetailValue::UInt(MAX_IMPORT_REFERENCES as u64),
+                    "max_import_references",
+                    DetailValue::UInt(MAX_IMPORT_REFERENCES),
                 ),
-                ("analysis_incomplete".to_string(), DetailValue::Bool(true)),
+                ("analysis_incomplete", DetailValue::Bool(true)),
             ],
         });
     }
@@ -6237,18 +5771,18 @@ impl<'a> ScanState<'a> {
             code: Some("non_allowlisted_global_imports_truncated"),
             details: vec![
                 (
-                    "max_non_allowlisted_global_imports".to_string(),
-                    DetailValue::UInt(MAX_IMPORT_REFERENCES as u64),
+                    "max_non_allowlisted_global_imports",
+                    DetailValue::UInt(MAX_IMPORT_REFERENCES),
                 ),
                 (
-                    "max_non_allowlisted_global_import_bytes".to_string(),
-                    DetailValue::UInt(MAX_NON_ALLOWLISTED_GLOBAL_IMPORT_BYTES as u64),
+                    "max_non_allowlisted_global_import_bytes",
+                    DetailValue::UInt(MAX_NON_ALLOWLISTED_GLOBAL_IMPORT_BYTES),
                 ),
                 (
-                    "observed_non_allowlisted_global_import_bytes".to_string(),
-                    DetailValue::UInt(observed_bytes as u64),
+                    "observed_non_allowlisted_global_import_bytes",
+                    DetailValue::UInt(observed_bytes),
                 ),
-                ("analysis_incomplete".to_string(), DetailValue::Bool(true)),
+                ("analysis_incomplete", DetailValue::Bool(true)),
             ],
         });
     }
@@ -6353,41 +5887,41 @@ impl<'a> ScanState<'a> {
             "global_position",
             Some((
                 "opcode_position",
-                DetailValue::UInt(invocation.opcode_position as u64),
+                DetailValue::UInt(invocation.opcode_position),
             )),
         );
         if let Some(proven) = template_receiver_state_unmodified {
             details.push((
-                "template_receiver_state_unmodified".to_string(),
+                "template_receiver_state_unmodified",
                 DetailValue::Bool(proven),
             ));
         }
         if let Some(proven) = template_mapping_callbacks_complete {
             details.push((
-                "template_mapping_callbacks_complete".to_string(),
+                "template_mapping_callbacks_complete",
                 DetailValue::Bool(proven),
             ));
         }
         if let Some(positional_arg_count) = invocation.positional_arg_count {
             details.push((
-                "positional_arg_count".to_string(),
-                DetailValue::UInt(positional_arg_count as u64),
+                "positional_arg_count",
+                DetailValue::UInt(positional_arg_count),
             ));
         }
         if let Some(build_uses_slot_state) = invocation.build_uses_slot_state {
             details.push((
-                "build_uses_slot_state".to_string(),
+                "build_uses_slot_state",
                 DetailValue::Bool(build_uses_slot_state),
             ));
         }
         if invocation.op_name == "NEWOBJ_EX" {
             details.push((
-                "keyword_args_complete".to_string(),
+                "keyword_args_complete",
                 DetailValue::Bool(invocation.keyword_arg_names.is_some()),
             ));
             if let Some(keyword_arg_names) = &invocation.keyword_arg_names {
                 details.push((
-                    "keyword_arg_names".to_string(),
+                    "keyword_arg_names",
                     DetailValue::List(
                         keyword_arg_names
                             .iter()
@@ -6414,8 +5948,8 @@ impl<'a> ScanState<'a> {
             if pending_symbol != &symbol || *position != invocation.reference.position {
                 continue;
             }
-            if !details.iter().any(|(key, _)| key == "invoked") {
-                details.push(("invoked".to_string(), DetailValue::Bool(true)));
+            if !details.iter().any(|(key, _)| *key == "invoked") {
+                details.push(("invoked", DetailValue::Bool(true)));
             }
             if symbol == "_codecs.encode"
                 && detail_usize(details, "latin1_reduce_position").is_none()
@@ -6429,10 +5963,10 @@ impl<'a> ScanState<'a> {
                         break;
                     }
                     self.non_allowlisted_global_import_bytes += extra_bytes;
-                    details.push(("requested_encoding".to_string(), DetailValue::String(name)));
+                    details.push(("requested_encoding", DetailValue::String(name)));
                     details.push((
-                        "latin1_reduce_position".to_string(),
-                        DetailValue::UInt(invocation.opcode_position as u64),
+                        "latin1_reduce_position",
+                        DetailValue::UInt(invocation.opcode_position),
                     ));
                 }
             }
@@ -6454,10 +5988,10 @@ impl<'a> ScanState<'a> {
             code: Some("callable_invocations_truncated"),
             details: vec![
                 (
-                    "max_callable_invocations".to_string(),
-                    DetailValue::UInt(MAX_IMPORT_REFERENCES as u64),
+                    "max_callable_invocations",
+                    DetailValue::UInt(MAX_IMPORT_REFERENCES),
                 ),
-                ("analysis_incomplete".to_string(), DetailValue::Bool(true)),
+                ("analysis_incomplete", DetailValue::Bool(true)),
             ],
         });
     }
@@ -6480,17 +6014,14 @@ impl<'a> ScanState<'a> {
         if position != self.stream_start_offset {
             let mut details = vec![
                 (
-                    "tamper_type".to_string(),
+                    "tamper_type",
                     DetailValue::String("misplaced_proto".to_string()),
                 ),
-                ("position".to_string(), DetailValue::UInt(position as u64)),
-                (
-                    "stream_offset".to_string(),
-                    DetailValue::UInt(self.stream_start_offset as u64),
-                ),
+                ("position", DetailValue::UInt(position)),
+                ("stream_offset", DetailValue::UInt(self.stream_start_offset)),
             ];
             if let Some(protocol) = protocol {
-                details.push(("protocol".to_string(), DetailValue::Int(protocol)));
+                details.push(("protocol", DetailValue::Int(protocol)));
             }
             self.add_finding(Finding {
                 message: format!("Misplaced PROTO opcode in pickle stream at byte position {position}"),
@@ -6507,21 +6038,15 @@ impl<'a> ScanState<'a> {
         if let Some(previous_protocol) = self.stream_proto_version {
             let mut details = vec![
                 (
-                    "tamper_type".to_string(),
+                    "tamper_type",
                     DetailValue::String("duplicate_proto".to_string()),
                 ),
-                ("position".to_string(), DetailValue::UInt(position as u64)),
-                (
-                    "stream_offset".to_string(),
-                    DetailValue::UInt(self.stream_start_offset as u64),
-                ),
-                (
-                    "previous_protocol".to_string(),
-                    DetailValue::Int(previous_protocol),
-                ),
+                ("position", DetailValue::UInt(position)),
+                ("stream_offset", DetailValue::UInt(self.stream_start_offset)),
+                ("previous_protocol", DetailValue::Int(previous_protocol)),
             ];
             if let Some(protocol) = protocol {
-                details.push(("protocol".to_string(), DetailValue::Int(protocol)));
+                details.push(("protocol", DetailValue::Int(protocol)));
             }
             self.add_finding(Finding {
                 message: format!(
@@ -6556,19 +6081,10 @@ impl<'a> ScanState<'a> {
         }
 
         let details = vec![
-            ("position".to_string(), DetailValue::UInt(position as u64)),
-            (
-                "stream_offset".to_string(),
-                DetailValue::UInt(self.stream_start_offset as u64),
-            ),
-            (
-                "frame_length".to_string(),
-                DetailValue::UInt(*frame_len as u64),
-            ),
-            (
-                "remaining_bytes".to_string(),
-                DetailValue::UInt(remaining_bytes as u64),
-            ),
+            ("position", DetailValue::UInt(position)),
+            ("stream_offset", DetailValue::UInt(self.stream_start_offset)),
+            ("frame_length", DetailValue::UInt(*frame_len)),
+            ("remaining_bytes", DetailValue::UInt(remaining_bytes)),
         ];
 
         self.add_finding(Finding {
@@ -6578,7 +6094,7 @@ impl<'a> ScanState<'a> {
             rule_code: Some("STRUCTURAL_TAMPER"),
             details: {
                 let mut finding_details = vec![(
-                    "tamper_type".to_string(),
+                    "tamper_type",
                     DetailValue::String("oversized_frame".to_string()),
                 )];
                 finding_details.extend(details.clone());
@@ -6666,24 +6182,12 @@ impl<'a> ScanState<'a> {
         let location = format!("{} (pos {})", self.source, active_frame.position);
         self.remove_oversized_frame_warning(&location);
         let details = vec![
+            ("position", DetailValue::UInt(active_frame.position)),
+            ("stream_offset", DetailValue::UInt(self.stream_start_offset)),
+            ("frame_length", DetailValue::UInt(active_frame.frame_len)),
+            ("remaining_bytes", DetailValue::UInt(remaining_bytes)),
             (
-                "position".to_string(),
-                DetailValue::UInt(active_frame.position as u64),
-            ),
-            (
-                "stream_offset".to_string(),
-                DetailValue::UInt(self.stream_start_offset as u64),
-            ),
-            (
-                "frame_length".to_string(),
-                DetailValue::UInt(active_frame.frame_len as u64),
-            ),
-            (
-                "remaining_bytes".to_string(),
-                DetailValue::UInt(remaining_bytes as u64),
-            ),
-            (
-                "overrun_boundary".to_string(),
+                "overrun_boundary",
                 DetailValue::String(boundary.to_string()),
             ),
         ];
@@ -6694,7 +6198,7 @@ impl<'a> ScanState<'a> {
             rule_code: Some("STRUCTURAL_TAMPER"),
             details: {
                 let mut finding_details = vec![(
-                    "tamper_type".to_string(),
+                    "tamper_type",
                     DetailValue::String("oversized_frame".to_string()),
                 )];
                 finding_details.extend(details.clone());
@@ -6767,7 +6271,7 @@ impl<'a> ScanState<'a> {
             }
             let invoked = details
                 .iter()
-                .any(|(key, value)| key == "invoked" && matches!(value, DetailValue::Bool(true)));
+                .any(|(key, value)| *key == "invoked" && matches!(value, DetailValue::Bool(true)));
             let (message, why) = if invoked {
                 (
                     format!("Found non-allowlisted global used by a pickle invocation: {symbol}"),
@@ -6853,7 +6357,7 @@ impl<'a> ScanState<'a> {
         };
         let mut details = vec![
             (
-                "findings".to_string(),
+                "findings",
                 DetailValue::List(
                     expansion_findings
                         .iter()
@@ -6862,12 +6366,12 @@ impl<'a> ScanState<'a> {
                 ),
             ),
             (
-                "suspicious_streams".to_string(),
-                DetailValue::UInt(expansion_findings.len() as u64),
+                "suspicious_streams",
+                DetailValue::UInt(expansion_findings.len()),
             ),
         ];
         if post_budget {
-            details.push(("post_budget".to_string(), DetailValue::Bool(true)));
+            details.push(("post_budget", DetailValue::Bool(true)));
         }
 
         self.add_finding(Finding {
@@ -6899,23 +6403,17 @@ impl<'a> ScanState<'a> {
             location: Some(format!("{} (pos {})", self.source, position)),
             code: Some("literal_scan_truncated"),
             details: vec![
+                ("opcode", DetailValue::String(op_name.to_string())),
                 (
-                    "opcode".to_string(),
-                    DetailValue::String(op_name.to_string()),
-                ),
-                (
-                    "literal_type".to_string(),
+                    "literal_type",
                     DetailValue::String(literal_type.to_string()),
                 ),
+                ("literal_length", DetailValue::UInt(literal_length)),
                 (
-                    "literal_length".to_string(),
-                    DetailValue::UInt(literal_length as u64),
+                    "max_string_literal_scan_chars",
+                    DetailValue::UInt(self.options.max_string_literal_scan_chars),
                 ),
-                (
-                    "max_string_literal_scan_chars".to_string(),
-                    DetailValue::UInt(self.options.max_string_literal_scan_chars as u64),
-                ),
-                ("analysis_incomplete".to_string(), DetailValue::Bool(true)),
+                ("analysis_incomplete", DetailValue::Bool(true)),
             ],
         });
     }
@@ -6936,12 +6434,9 @@ impl<'a> ScanState<'a> {
             location: Some(format!("{} (pos {})", self.source, position)),
             code: Some(code),
             details: vec![
-                (
-                    "opcode".to_string(),
-                    DetailValue::String(op_name.to_string()),
-                ),
-                (limit_name.to_string(), DetailValue::UInt(limit as u64)),
-                ("analysis_incomplete".to_string(), DetailValue::Bool(true)),
+                ("opcode", DetailValue::String(op_name.to_string())),
+                (limit_name, DetailValue::UInt(limit)),
+                ("analysis_incomplete", DetailValue::Bool(true)),
             ],
         });
     }
@@ -6959,27 +6454,21 @@ impl<'a> ScanState<'a> {
         if self.nested_depth >= self.options.max_nested_depth {
             self.status.mark_inconclusive_if_complete();
             let details = vec![
+                ("nested_encoding", DetailValue::String(encoding.to_string())),
                 (
-                    "nested_encoding".to_string(),
-                    DetailValue::String(encoding.to_string()),
-                ),
-                (
-                    "nested_status".to_string(),
+                    "nested_status",
                     DetailValue::String(ScanStatus::Inconclusive.as_str().to_string()),
                 ),
+                ("nested_depth", DetailValue::UInt(self.nested_depth)),
                 (
-                    "nested_depth".to_string(),
-                    DetailValue::UInt(self.nested_depth as u64),
+                    "max_nested_depth",
+                    DetailValue::UInt(self.options.max_nested_depth),
                 ),
                 (
-                    "max_nested_depth".to_string(),
-                    DetailValue::UInt(self.options.max_nested_depth as u64),
-                ),
-                (
-                    "incomplete_reason".to_string(),
+                    "incomplete_reason",
                     DetailValue::String("max_nested_depth".to_string()),
                 ),
-                ("analysis_incomplete".to_string(), DetailValue::Bool(true)),
+                ("analysis_incomplete", DetailValue::Bool(true)),
             ];
             self.add_finding(Finding {
                 message: "Nested pickle analysis did not complete".to_string(),
@@ -6992,8 +6481,8 @@ impl<'a> ScanState<'a> {
                 ),
             });
             let mut notice_details = details;
-            notice_details.push(("nested_errors".to_string(), DetailValue::List(Vec::new())));
-            notice_details.push(("nested_notices".to_string(), DetailValue::List(Vec::new())));
+            notice_details.push(("nested_errors", DetailValue::List(Vec::new())));
+            notice_details.push(("nested_notices", DetailValue::List(Vec::new())));
             self.add_notice(Notice {
                 message: "Nested pickle analysis did not complete".to_string(),
                 severity: "info",
@@ -7048,16 +6537,13 @@ impl<'a> ScanState<'a> {
             }
             let import_details = ["import_reference", "module", "name", "opcode"].map(|key| {
                 detail_string(&nested_finding.details, key)
-                    .map(|value| (key.to_string(), DetailValue::String(value)))
+                    .map(|value| (key, DetailValue::String(value)))
             });
             let mut details = vec![
                 text_field("nested_encoding", Some(encoding)),
                 text_field("nested_source", Some(nested_source.as_str())),
                 text_field("nested_rule_code", nested_finding.rule_code),
-                (
-                    "nested_details".to_string(),
-                    DetailValue::Dict(nested_finding.details),
-                ),
+                ("nested_details", DetailValue::Dict(nested_finding.details)),
             ];
             details.extend(import_details.into_iter().flatten());
             self.add_finding(Finding {
@@ -7079,14 +6565,14 @@ impl<'a> ScanState<'a> {
                 rule_code: Some(nested_rule_code_for_encoding(encoding)),
                 details: vec![
                     (
-                        "nested_encoding".to_string(),
+                        "nested_encoding",
                         DetailValue::String(encoding.to_string()),
                     ),
                     (
-                        "nested_status".to_string(),
+                        "nested_status",
                         DetailValue::String(nested_scan.status.as_str().to_string()),
                     ),
-                    ("analysis_incomplete".to_string(), DetailValue::Bool(true)),
+                    ("analysis_incomplete", DetailValue::Bool(true)),
                 ],
                 why: Some(
                     "Incomplete nested pickle analysis is treated as unsafe because truncated or budget-limited nested payloads can hide deserialization gadgets.",
@@ -7108,23 +6594,14 @@ impl<'a> ScanState<'a> {
                 location: Some(nested_source),
                 code: Some("nested_pickle_incomplete"),
                 details: vec![
+                    ("nested_encoding", DetailValue::String(encoding.to_string())),
                     (
-                        "nested_encoding".to_string(),
-                        DetailValue::String(encoding.to_string()),
-                    ),
-                    (
-                        "nested_status".to_string(),
+                        "nested_status",
                         DetailValue::String(nested_scan.status.as_str().to_string()),
                     ),
-                    (
-                        "nested_errors".to_string(),
-                        DetailValue::List(nested_errors),
-                    ),
-                    (
-                        "nested_notices".to_string(),
-                        DetailValue::List(nested_notices),
-                    ),
-                    ("analysis_incomplete".to_string(), DetailValue::Bool(true)),
+                    ("nested_errors", DetailValue::List(nested_errors)),
+                    ("nested_notices", DetailValue::List(nested_notices)),
+                    ("analysis_incomplete", DetailValue::Bool(true)),
                 ],
             });
         }
@@ -7169,20 +6646,20 @@ impl<'a> ScanState<'a> {
                 rule_code: Some("POST_BUDGET_GLOBAL"),
                 details: vec![
                     (
-                        "pattern".to_string(),
+                        "pattern",
                         DetailValue::String(global_match.pattern()),
                     ),
                     (
-                        "module".to_string(),
+                        "module",
                         DetailValue::String(global_match.module),
                     ),
-                    ("name".to_string(), DetailValue::String(global_match.name)),
+                    ("name", DetailValue::String(global_match.name)),
                     (
-                        "position".to_string(),
-                        DetailValue::UInt(global_match.position as u64),
+                        "position",
+                        DetailValue::UInt(global_match.position),
                     ),
                     (
-                        "reduce_proximate".to_string(),
+                        "reduce_proximate",
                         DetailValue::Bool(global_match.reduce_proximate),
                     ),
                 ],
@@ -7223,9 +6700,8 @@ impl<'a> ScanState<'a> {
             .len()
             .min(start_index.saturating_add(self.options.post_budget_scan_bytes));
         let tail = &self.payload[start_index..scan_end];
-        let probe_offsets = nested_pickle_probe_offsets(tail);
         let mut skip_offsets_before = start_index;
-        for relative_offset in probe_offsets.offsets {
+        for relative_offset in nested_pickle_probe_offsets(tail).take(MAX_NESTED_PAYLOAD_PROBES) {
             let absolute_offset = start_index.saturating_add(relative_offset);
             if absolute_offset <= start_index || absolute_offset < skip_offsets_before {
                 continue;
@@ -7295,10 +6771,10 @@ impl<'a> ScanState<'a> {
                     code: Some("follow_on_stream_detected"),
                     details: vec![
                         (
-                            "position".to_string(),
-                            DetailValue::UInt((self.position_offset + absolute_offset) as u64),
+                            "position",
+                            DetailValue::UInt(self.position_offset + absolute_offset),
                         ),
-                        ("analysis_incomplete".to_string(), DetailValue::Bool(true)),
+                        ("analysis_incomplete", DetailValue::Bool(true)),
                     ],
                 });
                 return;
@@ -7322,7 +6798,7 @@ impl<'a> ScanState<'a> {
 
     fn merge_follow_on_import_references(
         &mut self,
-        follow_on_references: Vec<Vec<(String, DetailValue)>>,
+        follow_on_references: Vec<Vec<Detail>>,
         follow_on_references_truncated: bool,
     ) {
         if follow_on_references_truncated {
@@ -7335,7 +6811,7 @@ impl<'a> ScanState<'a> {
 
     fn merge_follow_on_callable_invocations(
         &mut self,
-        follow_on_invocations: Vec<Vec<(String, DetailValue)>>,
+        follow_on_invocations: Vec<Vec<Detail>>,
         follow_on_invocations_truncated: bool,
     ) {
         if follow_on_invocations_truncated {
@@ -7357,9 +6833,7 @@ impl<'a> ScanState<'a> {
         }
     }
 
-    fn callable_invocation_detail_key(
-        details: &[(String, DetailValue)],
-    ) -> Option<CallableInvocationDedupeKey> {
+    fn callable_invocation_detail_key(details: &[Detail]) -> Option<CallableInvocationDedupeKey> {
         let module = detail_string(details, "module").unwrap_or_default();
         let name = detail_string(details, "name").unwrap_or_default();
         if module.is_empty() || name.is_empty() {
@@ -7379,17 +6853,9 @@ impl<'a> ScanState<'a> {
         .then(|| detail_usize(details, "opcode_position"))
         .flatten();
         let positional_arg_count = detail_usize(details, "positional_arg_count");
-        let build_uses_slot_state = details.iter().find_map(|(key, value)| {
-            if key != "build_uses_slot_state" {
-                return None;
-            }
-            match value {
-                DetailValue::Bool(value) => Some(*value),
-                _ => None,
-            }
-        });
+        let build_uses_slot_state = detail_bool(details, "build_uses_slot_state");
         let keyword_arg_names = details.iter().find_map(|(key, value)| {
-            if key != "keyword_arg_names" {
+            if *key != "keyword_arg_names" {
                 return None;
             }
             let DetailValue::List(values) = value else {
@@ -7404,23 +6870,9 @@ impl<'a> ScanState<'a> {
                 .collect::<Option<Vec<_>>>()
         });
         let template_receiver_state_unmodified =
-            details
-                .iter()
-                .find_map(|(key, value)| match (key.as_str(), value) {
-                    ("template_receiver_state_unmodified", DetailValue::Bool(value)) => {
-                        Some(*value)
-                    }
-                    _ => None,
-                });
+            detail_bool(details, "template_receiver_state_unmodified");
         let template_mapping_callbacks_complete =
-            details
-                .iter()
-                .find_map(|(key, value)| match (key.as_str(), value) {
-                    ("template_mapping_callbacks_complete", DetailValue::Bool(value)) => {
-                        Some(*value)
-                    }
-                    _ => None,
-                });
+            detail_bool(details, "template_mapping_callbacks_complete");
         Some((
             module,
             name,
@@ -7677,14 +7129,7 @@ mod tests {
 
     fn factoryless_defaultdict() -> StackValue {
         StackValue::Constructed {
-            reference: GlobalRef {
-                module: "collections".to_string(),
-                name: "defaultdict".to_string(),
-                position: 0,
-                malformed: false,
-                memo_index: None,
-                memo_read: false,
-            },
+            reference: GlobalRef::new("collections".into(), "defaultdict".into(), 0),
             defaultdict_without_factory: true,
         }
     }
@@ -7732,7 +7177,9 @@ mod tests {
             };
             assert_eq!(defaultdict_without_factory, expected);
             assert!(reference.memo_read);
-            assert_eq!(reference.memo_index, Some(7));
+            assert_eq!(reference.symbol(), "collections.defaultdict");
+            assert_eq!(reference.position, 0);
+            assert!(!reference.malformed);
         }
         let values = [
             StackValue::Global(reference.clone()),
@@ -7817,7 +7264,7 @@ mod tests {
                     .find(|details| detail_string(details, "name").as_deref() == Some(method))
                     .expect("Template invocation");
                 assert!(invocation.iter().any(|(key, value)| {
-                    key == "template_mapping_callbacks_complete"
+                    *key == "template_mapping_callbacks_complete"
                         && matches!(value, DetailValue::Bool(proven) if *proven != *lookup)
                 }));
                 assert_ne!(scan.template_execution_is_complete(), *lookup);
@@ -7851,7 +7298,7 @@ mod tests {
                 })
                 .expect("real REDUCE must be recorded");
             assert!(invocation.iter().any(|(key, value)| {
-                key == "template_mapping_callbacks_complete"
+                *key == "template_mapping_callbacks_complete"
                     && matches!(value, DetailValue::Bool(proven) if *proven == expected)
             }));
         }
@@ -7966,14 +7413,7 @@ mod tests {
         let options = default_test_options();
         let mut scan = new_test_scan("template-dedupe", b"", &options);
         let invocation = CallableInvocation {
-            reference: GlobalRef {
-                module: "builtins".to_string(),
-                name: "str".to_string(),
-                position: 0,
-                malformed: false,
-                memo_index: None,
-                memo_read: false,
-            },
+            reference: GlobalRef::new("builtins".into(), "str".into(), 0),
             op_name: "REDUCE",
             opcode_position: 0,
             positional_arg_count: Some(0),
@@ -8000,6 +7440,7 @@ mod tests {
         scan.import_references
             .resize(MAX_IMPORT_REFERENCES, Vec::new());
         scan.template_execution_may_be_unmodeled = false;
+        distinct.reference.position += 1;
         scan.record_global_ref(&distinct.reference, "GLOBAL");
         assert!(scan.template_execution_may_be_unmodeled);
     }
@@ -8008,14 +7449,7 @@ mod tests {
     fn template_mapping_proof_preserves_unproven_metadata_and_factory_callbacks() {
         let options = default_test_options();
         let mut scan = new_test_scan("template-proof", b"", &options);
-        let reference = GlobalRef {
-            module: "string".to_string(),
-            name: "Template.safe_substitute".to_string(),
-            position: 0,
-            malformed: false,
-            memo_index: None,
-            memo_read: false,
-        };
+        let reference = GlobalRef::new("string".into(), "Template.safe_substitute".into(), 0);
         let mut invocation = CallableInvocation {
             reference,
             op_name: "REDUCE",
@@ -8064,14 +7498,7 @@ mod tests {
             assert!(!scan.template_mapping_callbacks_complete(&invocation));
         }
         invocation.args[1] = StackValue::DefaultDict {
-            default_factory: GlobalRef {
-                module: "builtins".to_string(),
-                name: "help".to_string(),
-                position: 0,
-                malformed: false,
-                memo_index: None,
-                memo_read: false,
-            },
+            default_factory: GlobalRef::new("builtins".into(), "help".into(), 0),
         };
         assert!(!scan.template_mapping_callbacks_complete(&invocation));
         let callbacks = scan.template_substitute_invocations(&invocation.args, "REDUCE", 0);
@@ -8083,7 +7510,7 @@ mod tests {
         let complete = scan.callable_invocations[0].clone();
         let mut incomplete = complete.clone();
         for (name, value) in &mut incomplete {
-            if name == "template_mapping_callbacks_complete" {
+            if *name == "template_mapping_callbacks_complete" {
                 *value = DetailValue::Bool(false);
             }
         }
@@ -8196,14 +7623,7 @@ mod tests {
     #[test]
     fn inert_tracked_dict_overwrite_replaces_security_relevant_entry_with_shadow() {
         let options = default_test_options();
-        let callable = StackValue::Global(GlobalRef {
-            module: "os".to_string(),
-            name: "system".to_string(),
-            position: 0,
-            malformed: false,
-            memo_index: None,
-            memo_read: false,
-        });
+        let callable = StackValue::Global(GlobalRef::new("os".into(), "system".into(), 0));
         let key = StackValue::Text {
             value: "callback".to_string(),
             memo_read: false,
@@ -8350,14 +7770,7 @@ mod tests {
             });
             scan.record_top_tracked_dict_entry(
                 "callback",
-                StackValue::Global(GlobalRef {
-                    module: large_module.clone(),
-                    name: "call".to_string(),
-                    position: 0,
-                    malformed: false,
-                    memo_index: None,
-                    memo_read: false,
-                }),
+                StackValue::Global(GlobalRef::new(large_module.clone(), "call".into(), 0)),
             );
             scan.pop_stack_value();
         }
@@ -8455,14 +7868,7 @@ mod tests {
         for _ in 0..(MAX_TRACKED_STATE_BYTES / large_module.len() + 2) {
             scan.record_top_tracked_dict_entry(
                 "callback",
-                StackValue::Global(GlobalRef {
-                    module: large_module.clone(),
-                    name: "call".to_string(),
-                    position: 0,
-                    malformed: false,
-                    memo_index: None,
-                    memo_read: false,
-                }),
+                StackValue::Global(GlobalRef::new(large_module.clone(), "call".into(), 0)),
             );
         }
 
@@ -8504,24 +7910,10 @@ mod tests {
             })
             .collect::<Vec<_>>();
         mappings.push(StackValue::DefaultDict {
-            default_factory: GlobalRef {
-                module: "os".to_string(),
-                name: "system".to_string(),
-                position: 0,
-                malformed: false,
-                memo_index: None,
-                memo_read: false,
-            },
+            default_factory: GlobalRef::new("os".into(), "system".into(), 0),
         });
         let mapping = StackValue::MappingWrapper {
-            reference: GlobalRef {
-                module: "collections".to_string(),
-                name: "ChainMap".to_string(),
-                position: 0,
-                malformed: false,
-                memo_index: None,
-                memo_read: false,
-            },
+            reference: GlobalRef::new("collections".into(), "ChainMap".into(), 0),
             mappings,
         };
 
@@ -8557,25 +7949,11 @@ mod tests {
         };
         assert!(*unknown_key_values_overflowed);
         let mapping = StackValue::MappingWrapper {
-            reference: GlobalRef {
-                module: "collections".to_string(),
-                name: "ChainMap".to_string(),
-                position: 0,
-                malformed: false,
-                memo_index: None,
-                memo_read: false,
-            },
+            reference: GlobalRef::new("collections".into(), "ChainMap".into(), 0),
             mappings: vec![
                 first_mapping,
                 StackValue::DefaultDict {
-                    default_factory: GlobalRef {
-                        module: "os".to_string(),
-                        name: "system".to_string(),
-                        position: 0,
-                        malformed: false,
-                        memo_index: None,
-                        memo_read: false,
-                    },
+                    default_factory: GlobalRef::new("os".into(), "system".into(), 0),
                 },
             ],
         };
@@ -8594,14 +7972,7 @@ mod tests {
         let payload = b".";
         let mut scan = new_test_scan("unknown-key-entry.pkl", payload, &options);
         let mapping = StackValue::MappingWrapper {
-            reference: GlobalRef {
-                module: "collections".to_string(),
-                name: "ChainMap".to_string(),
-                position: 0,
-                malformed: false,
-                memo_index: None,
-                memo_read: false,
-            },
+            reference: GlobalRef::new("collections".into(), "ChainMap".into(), 0),
             mappings: vec![
                 StackValue::TrackedDict {
                     entries: Vec::new(),
@@ -8610,14 +7981,7 @@ mod tests {
                     memo_index: None,
                 },
                 StackValue::DefaultDict {
-                    default_factory: GlobalRef {
-                        module: "os".to_string(),
-                        name: "system".to_string(),
-                        position: 0,
-                        malformed: false,
-                        memo_index: None,
-                        memo_read: false,
-                    },
+                    default_factory: GlobalRef::new("os".into(), "system".into(), 0),
                 },
             ],
         };
@@ -8659,14 +8023,7 @@ mod tests {
             },
         );
         let mapping = StackValue::MappingWrapper {
-            reference: GlobalRef {
-                module: "collections".to_string(),
-                name: "ChainMap".to_string(),
-                position: 0,
-                malformed: false,
-                memo_index: None,
-                memo_read: false,
-            },
+            reference: GlobalRef::new("collections".into(), "ChainMap".into(), 0),
             mappings: vec![
                 StackValue::TrackedDict {
                     entries: Vec::new(),
@@ -8675,18 +8032,11 @@ mod tests {
                     memo_index: Some(0),
                 },
                 StackValue::DefaultDict {
-                    default_factory: GlobalRef {
-                        module: "os".to_string(),
-                        name: "system".to_string(),
-                        position: 0,
-                        malformed: false,
-                        memo_index: None,
-                        memo_read: false,
-                    },
+                    default_factory: GlobalRef::new("os".into(), "system".into(), 0),
                 },
             ],
         };
-        let path = [Some("a".to_string()), Some("x".to_string())];
+        let path = [Some("a"), Some("x")];
 
         let invocations = scan.mapping_lookup_path_invocations(Some(&mapping), &path, "REDUCE", 0);
 
@@ -8714,14 +8064,7 @@ mod tests {
         let mut value = StackValue::Other;
         for _ in 0..=MAX_TRACKED_VALUE_DEPTH {
             value = StackValue::MappingWrapper {
-                reference: GlobalRef {
-                    module: "types".to_string(),
-                    name: "MappingProxyType".to_string(),
-                    position: 0,
-                    malformed: false,
-                    memo_index: None,
-                    memo_read: false,
-                },
+                reference: GlobalRef::new("types".into(), "MappingProxyType".into(), 0),
                 mappings: vec![value],
             };
         }
@@ -8780,14 +8123,7 @@ mod tests {
         for _ in 0..=MAX_TRACKED_FUTURE_CALLBACKS {
             scan.memoized_future_add_callback(
                 0,
-                GlobalRef {
-                    module: "builtins".to_string(),
-                    name: "help".to_string(),
-                    position: 0,
-                    malformed: false,
-                    memo_index: None,
-                    memo_read: false,
-                },
+                GlobalRef::new("builtins".into(), "help".into(), 0),
             );
         }
 
@@ -8820,6 +8156,36 @@ mod tests {
     }
 
     #[test]
+    fn brace_lookups_preserve_earlier_callbacks_and_named_roots() {
+        let options = default_test_options();
+        let mut scan = new_test_scan("brace-lookup", b"", &options);
+        for (method, text, count) in [
+            ("str.format", "{[x]} {0}", 1),
+            ("str.format", "{[x]} }", 1),
+            ("str.format", "{} {[x]}", 0),
+            ("str.format", "{0[x]oops}", 0),
+            ("str.format_map", "{x[y]oops}", 1),
+            ("str.format_map", "{99999999999999999999999999}", 1),
+            ("str.format_map", "{1}", 0),
+        ] {
+            let format = StackValue::Text {
+                value: text.into(),
+                memo_read: false,
+            };
+            let mapping = StackValue::DefaultDict {
+                default_factory: GlobalRef::new("builtins".into(), "help".into(), 2),
+            };
+            let callable = GlobalRef::new("builtins".into(), method.into(), 0);
+            let calls =
+                scan.protocol_dispatch_invocations(&callable, &[format, mapping], "REDUCE", 5);
+            assert_eq!(calls.len(), count, "{method}: {text}");
+            assert!(calls
+                .iter()
+                .all(|call| call.reference.symbol() == "builtins.help"));
+        }
+    }
+
+    #[test]
     fn str_format_decimal_syntax_rejects_non_digits_without_underflow() {
         assert_eq!(ScanState::str_format_decimal_digit_value('x'), None);
     }
@@ -8829,14 +8195,7 @@ mod tests {
         let options = default_test_options();
         let payload = b"";
         let mut scan = new_test_scan("str-join-bound.pkl", payload, &options);
-        let callable = StackValue::Global(GlobalRef {
-            module: "builtins".to_string(),
-            name: "str.join".to_string(),
-            position: 0,
-            malformed: false,
-            memo_index: None,
-            memo_read: false,
-        });
+        let callable = StackValue::Global(GlobalRef::new("builtins".into(), "str.join".into(), 0));
 
         let within_bound = vec![
             callable.clone(),
@@ -8887,41 +8246,23 @@ mod tests {
     #[test]
     fn malformed_global_does_not_shadow_a_well_formed_reference() {
         let options = default_test_options();
-        let payload = b".";
-        let mut scan = new_test_scan("global-dedupe.pkl", payload, &options);
-        let malformed = GlobalRef {
-            module: "os".to_string(),
-            name: "system".to_string(),
-            position: 7,
-            malformed: true,
-            memo_index: None,
-            memo_read: false,
-        };
-        let well_formed = GlobalRef {
-            malformed: false,
-            memo_index: None,
-            memo_read: false,
-            ..malformed.clone()
-        };
+        let payload = b"\x80\x04NN\x930cos\nsystem\n0cos\nsystem\n.";
+        let mut scan = new_test_scan("global-references.pkl", payload, &options);
+        scan.run();
 
-        let distinct = GlobalRef::new(
-            "builtins".to_string(),
-            "list".to_string(),
-            well_formed.position,
-        );
-        for reference in [
-            &malformed,
-            &well_formed,
-            &distinct,
-            &malformed,
-            &well_formed,
-        ] {
-            scan.record_global_ref(reference, "STACK_GLOBAL");
-        }
-
-        assert_eq!(scan.seen_global_reference_keys.len(), 2);
+        assert_eq!(scan.global_count, 2);
         assert_eq!(scan.import_references.len(), 2);
-        assert_eq!(scan.global_count, 3);
+        for (details, position) in scan.import_references.iter().zip([6, 18]) {
+            assert_eq!(detail_usize(details, "position"), Some(position));
+            assert_eq!(
+                detail_string(details, "import_reference").as_deref(),
+                Some("os.system")
+            );
+        }
+        assert!(scan.findings.iter().any(|finding| {
+            finding.rule_code == Some("MALFORMED_STACK_GLOBAL")
+                && finding.location.as_deref() == Some("global-references.pkl (pos 4)")
+        }));
         assert!(scan.findings.iter().any(|finding| {
             finding.rule_code == Some("DANGEROUS_GLOBAL")
                 && detail_string(&finding.details, "import_reference").as_deref()
@@ -8998,10 +8339,10 @@ mod tests {
             rule_code: Some("DANGEROUS_CALL"),
             details: vec![
                 (
-                    "import_reference".to_string(),
+                    "import_reference",
                     DetailValue::String("os.system".to_string()),
                 ),
-                ("global_position".to_string(), DetailValue::UInt(4)),
+                ("global_position", DetailValue::UInt(4)),
             ],
             why: None,
         };
@@ -9011,7 +8352,7 @@ mod tests {
             location: Some("source-with-text-(pos 4).pkl (pos 4)".to_string()),
             rule_code: Some("DANGEROUS_GLOBAL"),
             details: vec![(
-                "import_reference".to_string(),
+                "import_reference",
                 DetailValue::String("os.system".to_string()),
             )],
             why: None,
@@ -9022,10 +8363,10 @@ mod tests {
         let global_with_position = Finding {
             details: vec![
                 (
-                    "import_reference".to_string(),
+                    "import_reference",
                     DetailValue::String("os.system".to_string()),
                 ),
-                ("position".to_string(), DetailValue::UInt(4)),
+                ("position", DetailValue::UInt(4)),
             ],
             ..call_finding.clone()
         };
@@ -9042,7 +8383,7 @@ mod tests {
             for _ in 0..2 {
                 scan.non_allowlisted_global_imports.push((
                     "os.system".to_string(),
-                    position as usize,
+                    position,
                     details.clone(),
                 ));
             }
@@ -9189,10 +8530,10 @@ mod tests {
             .find(|details| detail_string(details, "opcode").as_deref() == Some("NEWOBJ_EX"))
             .expect("NEWOBJ_EX should emit callable metadata");
         assert!(invocation.iter().any(|(key, value)| {
-            key == "keyword_args_complete" && matches!(value, DetailValue::Bool(true))
+            *key == "keyword_args_complete" && matches!(value, DetailValue::Bool(true))
         }));
         assert!(invocation.iter().any(|(key, value)| {
-            key == "keyword_arg_names"
+            *key == "keyword_arg_names"
                 && matches!(
                     value,
                     DetailValue::List(values)
@@ -9252,7 +8593,7 @@ mod tests {
         assert!(notice
             .details
             .iter()
-            .any(|(key, value)| key == "analysis_incomplete"
+            .any(|(key, value)| *key == "analysis_incomplete"
                 && matches!(value, DetailValue::Bool(true))));
         assert_eq!(scan.status, ScanStatus::Inconclusive);
         assert_eq!(scan.verdict.as_str(), "unknown");
@@ -9281,10 +8622,10 @@ mod tests {
             Some(0)
         );
         assert!(notice.details.iter().any(|(key, value)| {
-            key == "requires_external_buffer_context" && matches!(value, DetailValue::Bool(false))
+            *key == "requires_external_buffer_context" && matches!(value, DetailValue::Bool(false))
         }));
         assert!(notice.details.iter().any(|(key, value)| {
-            key == "analysis_incomplete" && matches!(value, DetailValue::Bool(false))
+            *key == "analysis_incomplete" && matches!(value, DetailValue::Bool(false))
         }));
     }
 
@@ -9348,7 +8689,7 @@ mod tests {
         assert!(notice
             .details
             .iter()
-            .any(|(key, value)| key == "analysis_incomplete"
+            .any(|(key, value)| *key == "analysis_incomplete"
                 && matches!(value, DetailValue::Bool(true))));
     }
 
@@ -9403,7 +8744,7 @@ mod tests {
         assert!(scan.findings.iter().any(|finding| {
             finding.rule_code == Some("S213")
                 && finding.details.iter().any(|(key, value)| {
-                    key == "analysis_incomplete" && matches!(value, DetailValue::Bool(true))
+                    *key == "analysis_incomplete" && matches!(value, DetailValue::Bool(true))
                 })
         }));
         assert!(scan
@@ -9430,7 +8771,7 @@ mod tests {
                 && detail_usize(&finding.details, "max_nested_payload_probes")
                     == Some(MAX_NESTED_PAYLOAD_PROBES)
                 && finding.details.iter().any(|(key, value)| {
-                    key == "analysis_incomplete" && matches!(value, DetailValue::Bool(true))
+                    *key == "analysis_incomplete" && matches!(value, DetailValue::Bool(true))
                 })
         }));
         assert!(scan
@@ -9503,10 +8844,7 @@ mod tests {
         let mut scan = new_test_scan("import-cap.pkl", b"", &options);
 
         for index in 0..=MAX_IMPORT_REFERENCES {
-            scan.push_import_reference(vec![(
-                "position".to_string(),
-                DetailValue::UInt(index as u64),
-            )]);
+            scan.push_import_reference(vec![("position", DetailValue::UInt(index))]);
         }
 
         assert_eq!(scan.import_references.len(), MAX_IMPORT_REFERENCES);
@@ -9529,7 +8867,7 @@ mod tests {
             scan.push_non_allowlisted_global_import((
                 format!("custom.module.Gadget{index}"),
                 index,
-                vec![("position".to_string(), DetailValue::UInt(index as u64))],
+                vec![("position", DetailValue::UInt(index))],
             ));
         }
 
@@ -9545,6 +8883,22 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn global_import_byte_limit_includes_detail_keys() {
+        let options = default_test_options();
+        let mut scan = new_test_scan("global-byte-cap.pkl", b"", &options);
+        scan.push_non_allowlisted_global_import((
+            "x".repeat(MAX_NON_ALLOWLISTED_GLOBAL_IMPORT_BYTES - "position".len()),
+            0,
+            vec![("position", DetailValue::UInt(0))],
+        ));
+        assert_eq!(
+            scan.non_allowlisted_global_import_bytes,
+            MAX_NON_ALLOWLISTED_GLOBAL_IMPORT_BYTES
+        );
+        assert!(!scan.non_allowlisted_global_imports_truncated);
     }
 
     #[test]
@@ -9587,16 +8941,10 @@ mod tests {
 
         for index in 0..=MAX_IMPORT_REFERENCES {
             scan.push_import_reference(vec![
-                (
-                    "module".to_string(),
-                    DetailValue::String("cmath".to_string()),
-                ),
-                ("name".to_string(), DetailValue::String("sin".to_string())),
-                (
-                    "opcode".to_string(),
-                    DetailValue::String("GLOBAL".to_string()),
-                ),
-                ("position".to_string(), DetailValue::UInt(index as u64)),
+                ("module", DetailValue::String("cmath".to_string())),
+                ("name", DetailValue::String("sin".to_string())),
+                ("opcode", DetailValue::String("GLOBAL".to_string())),
+                ("position", DetailValue::UInt(index)),
             ]);
         }
 
@@ -9629,14 +8977,11 @@ mod tests {
                 scan.record_global_ref(&reference, "GLOBAL");
             }
 
-            // Repeating the reference at the current opcode must not trigger truncation.
-            scan.record_global_ref(&reference, "GLOBAL");
+            assert_eq!(scan.import_references.len(), MAX_IMPORT_REFERENCES);
             assert!(!scan.import_references_truncated, "{module}.{name}");
             reference.position = MAX_IMPORT_REFERENCES;
             scan.record_global_ref(&reference, overflow_opcode);
-            scan.record_global_ref(&reference, overflow_opcode);
 
-            assert_eq!(scan.seen_global_reference_keys.len(), 1);
             assert!(scan.import_references_truncated, "{module}.{name}");
             assert_eq!(scan.status, ScanStatus::Inconclusive, "{module}.{name}");
         }
@@ -9649,14 +8994,7 @@ mod tests {
 
         for index in 0..=MAX_IMPORT_REFERENCES {
             let invocation = ScanState::callable_invocation(
-                GlobalRef {
-                    module: "module".to_string(),
-                    name: format!("call_{index}"),
-                    position: index,
-                    malformed: false,
-                    memo_index: None,
-                    memo_read: false,
-                },
+                GlobalRef::new("module".into(), format!("call_{index}"), index),
                 "REDUCE",
                 index,
                 Some(0),
@@ -9694,40 +9032,19 @@ mod tests {
         let options = default_test_options();
         let mut scan = new_test_scan("repeated-invocations.pkl", b"", &options);
         let first = ScanState::callable_invocation(
-            GlobalRef {
-                module: "module".to_string(),
-                name: "Gadget".to_string(),
-                position: 4,
-                malformed: false,
-                memo_index: None,
-                memo_read: false,
-            },
+            GlobalRef::new("module".into(), "Gadget".into(), 4),
             "NEWOBJ",
             20,
             Some(0),
         );
         let second = ScanState::callable_invocation(
-            GlobalRef {
-                module: "module".to_string(),
-                name: "Gadget".to_string(),
-                position: 24,
-                malformed: false,
-                memo_index: None,
-                memo_read: false,
-            },
+            GlobalRef::new("module".into(), "Gadget".into(), 24),
             "REDUCE",
             40,
             Some(0),
         );
         let duplicate_reduce = ScanState::callable_invocation(
-            GlobalRef {
-                module: "module".to_string(),
-                name: "Gadget".to_string(),
-                position: 44,
-                malformed: false,
-                memo_index: None,
-                memo_read: false,
-            },
+            GlobalRef::new("module".into(), "Gadget".into(), 44),
             "REDUCE",
             60,
             Some(0),
@@ -9751,7 +9068,6 @@ mod tests {
         scan.record_global_ref(&reference, "GLOBAL");
 
         assert_eq!(scan.import_references.len(), 1);
-        assert_eq!(scan.seen_global_reference_keys.len(), 1);
         assert!(scan.import_references_truncated);
         assert_eq!(scan.status, ScanStatus::Inconclusive);
         assert!(scan
@@ -9767,14 +9083,7 @@ mod tests {
 
         for index in 0..MAX_IMPORT_REFERENCES {
             let invocation = ScanState::callable_invocation(
-                GlobalRef {
-                    module: "module".to_string(),
-                    name: format!("call_{index}"),
-                    position: index,
-                    malformed: false,
-                    memo_index: None,
-                    memo_read: false,
-                },
+                GlobalRef::new("module".into(), format!("call_{index}"), index),
                 "REDUCE",
                 index,
                 Some(0),
@@ -9876,8 +9185,25 @@ mod tests {
         assert!(notice
             .details
             .iter()
-            .any(|(key, value)| key == "nested_has_execution_opcode"
+            .any(|(key, value)| *key == "nested_has_execution_opcode"
                 && matches!(value, DetailValue::Bool(true))));
+    }
+
+    #[test]
+    fn raw_probe_budget_counts_eligible_starts_inside_consumed_spans() {
+        let options = default_test_options();
+        let value = format!("V{}\n.", "(".repeat(MAX_NESTED_PAYLOAD_PROBES));
+        for raw_bytes in [true, false] {
+            let mut scan = new_test_scan("probe-budget", b"", &options);
+            scan.scan_raw_nested_pickle_bytes_with_policy(value.as_bytes(), 0, raw_bytes);
+            assert_eq!(
+                scan.notices
+                    .iter()
+                    .any(|n| n.code == Some("nested_probe_limit")),
+                raw_bytes
+            );
+            assert_eq!(scan.status.is_complete(), !raw_bytes);
+        }
     }
 
     #[test]
@@ -10061,7 +9387,7 @@ mod tests {
             finding.rule_code == Some("S213")
                 && detail_string(&finding.details, "encoding").as_deref() == Some("raw")
                 && finding.details.iter().any(|(key, value)| {
-                    key == "analysis_incomplete" && matches!(value, DetailValue::Bool(true))
+                    *key == "analysis_incomplete" && matches!(value, DetailValue::Bool(true))
                 })
         }));
     }
@@ -10573,7 +9899,7 @@ mod tests {
             assert_eq!(detail_usize(&finding.details, "position"), Some(160));
             assert_eq!(finding.location.as_deref(), Some("distant.pkl (pos 160)"));
             assert!(finding.details.iter().any(|(key, value)| {
-                key == "reduce_proximate"
+                *key == "reduce_proximate"
                     && matches!(value, DetailValue::Bool(flag) if *flag == invoke)
             }));
             assert_eq!(scan.bytes_scanned, payload.len());
