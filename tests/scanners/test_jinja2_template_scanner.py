@@ -1766,7 +1766,7 @@ class TestJinja2TemplateScannerEdgeCases:
             "{% set ns=namespace() %}{% set x %}{% set ns.r=range %}{% endset %}" + "{{ ns.r(100001)|min }}",
             "{% set ns=namespace() %}{% with %}{% set ns.r=range %}{% endwith %}" + "{{ ns.r(100001)|min }}",
             "{% set ns=namespace() %}{% set alias=ns %}{% with %}{% set alias.r=range %}{% endwith %}"
-            "{{ ns.r(100001)|min }}",
+            + "{{ ns.r(100001)|min }}",
             "{{ range((10 ** 1000 + 1) - 10 ** 999)|min }}",
             "{{ range(3 ** 1000 - 2 ** 1000)|min }}",
             "{{ range((-(10 ** 1000)) ** 3, 0)|min }}",
@@ -1921,7 +1921,7 @@ class TestJinja2TemplateScannerEdgeCases:
             + "{% macro wrapper(value) %}{{ (value|default(bad))() }}{% endmacro %}{{ wrapper(1) }}",
             "{% set kwargs=range %}{% macro m() %}{{ kwargs(100001)|min }}{% endmacro %}{{ m() }}",
             "{% set ns=namespace() %}{% set alias=ns %}{% with %}{% set alias=namespace() %}"
-            "{% set alias.r=range %}{% endwith %}{{ ns.r(100001)|min }}",
+            + "{% set alias.r=range %}{% endwith %}{{ ns.r(100001)|min }}",
             "{% set varargs=range %}{% macro m() %}{{ varargs(100001)|min }}{% endmacro %}{{ m() }}",
             "{% macro m() %}{{ (kwargs|default(range))(100001)|min }}{% endmacro %}{{ m() }}",
             "{{ range((-(10 ** 1000)) ** 2, 0)|min }}",
