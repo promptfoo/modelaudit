@@ -43,6 +43,7 @@ from modelaudit.scanners.llamafile_scanner import (
     LLAMAFILE_TORCH7_CANDIDATE_PROBE_LIMIT_REASON,
     LLAMAFILE_TORCH7_MAX_MARKER_CANDIDATES,
     LlamafileScanner,
+    _RuntimeAnalysis,
     find_structural_torch7_offset,
 )
 from tests.cache_lifecycle import IsolatedCacheManager
@@ -1278,33 +1279,41 @@ def test_llamafile_runtime_evidence_retention_is_bounded(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(llamafile_scanner_module, "redact_evidence_string", counting_redact)
 
-    (
-        command_hits,
-        network_hits,
-        string_scan_limited,
-        candidate_scan_limited,
-        transfer_token_scan_limited,
-        transfer_option_ambiguous,
-        interpreter_token_scan_limited,
-        command_attempts,
-        network_attempts,
-        candidates_scanned,
-        correlated_signal_seen,
-    ) = LlamafileScanner()._runtime_string_hits(blob)
+    analysis = _RuntimeAnalysis()
+    LlamafileScanner()._runtime_string_hits(blob, analysis)
 
-    assert len(command_hits) == LLAMAFILE_RUNTIME_MAX_EVIDENCE
-    assert len(network_hits) == LLAMAFILE_RUNTIME_MAX_EVIDENCE
-    assert sorted(command_hits) == sorted(network_hits)
-    assert string_scan_limited is False
-    assert candidate_scan_limited is False
-    assert transfer_token_scan_limited is False
-    assert transfer_option_ambiguous is False
-    assert interpreter_token_scan_limited is False
-    assert command_attempts == LLAMAFILE_RUNTIME_MAX_EVIDENCE
-    assert network_attempts == LLAMAFILE_RUNTIME_MAX_EVIDENCE
-    assert candidates_scanned == 100
-    assert correlated_signal_seen is True
+    assert len(analysis.command_hits) == len(analysis.network_hits) == LLAMAFILE_RUNTIME_MAX_EVIDENCE
+    assert analysis.command_hits == analysis.network_hits
+    assert not analysis.string_scan_limited
+    assert not analysis.candidate_scan_limited
+    assert not analysis.transfer_token_scan_limited
+    assert not analysis.transfer_option_ambiguous
+    assert not analysis.interpreter_token_scan_limited
+    assert analysis.command_attempts == analysis.network_attempts == LLAMAFILE_RUNTIME_MAX_EVIDENCE
+    assert analysis.candidates_scanned == 100
+    assert analysis.correlated_signal_seen
     assert redaction_calls == LLAMAFILE_RUNTIME_MAX_EVIDENCE
+
+
+def test_llamafile_late_correlation_survives_duplicate_evidence_saturation(tmp_path: Path) -> None:
+    command, url = b"bash -c echo ok", b"https://external.example"
+    binary = tmp_path / "saturated.llamafile"
+    binary.write_bytes(b"\0".join([command] * 5 + [url] * 5 + [b"curl " + url]))
+    result = ScanResult("llamafile")
+
+    _, error, analysis = LlamafileScanner()._scan_runtime_strings_streaming(
+        binary, binary.stat().st_size, [], result, include_preview_fallback=False
+    )
+
+    assert error is None and analysis.candidates_scanned == 11
+    assert analysis.command_attempts == analysis.network_attempts == 5
+    (check,) = result.checks
+    assert check.severity == IssueSeverity.CRITICAL
+    assert check.details == {
+        "command_evidence": [command.decode()],
+        "network_evidence": [url.decode()],
+        "correlated_evidence": [],
+    }
 
 
 def test_llamafile_remote_transfer_short_circuits_repeated_command_contexts(
@@ -2022,9 +2031,9 @@ def test_llamafile_runtime_stream_failures_are_inconclusive_and_not_cached(
         _result: ScanResult,
         *,
         include_preview_fallback: bool,
-    ) -> tuple[int, OSError | None, bool, bool, bool, bool, bool, bool]:
+    ) -> tuple[int, OSError | None, _RuntimeAnalysis]:
         assert include_preview_fallback is False
-        return max(0, end_offset - 1), read_error, False, False, False, False, False, False
+        return max(0, end_offset - 1), read_error, _RuntimeAnalysis()
 
     monkeypatch.setattr(LlamafileScanner, "_scan_runtime_strings_streaming", incomplete_stream)
 
@@ -2060,13 +2069,13 @@ def test_llamafile_runtime_stream_failure_retains_only_pre_boundary_preview_find
         result: ScanResult,
         *,
         include_preview_fallback: bool,
-    ) -> tuple[int, OSError | None, bool, bool, bool, bool, bool, bool]:
+    ) -> tuple[int, OSError | None, _RuntimeAnalysis]:
         assert include_preview_fallback is False
         preview = b"\n".join(preview_blobs)
         assert b"runtime-evil.example" in preview
         assert b"model-data.example" not in preview
         self._scan_runtime_strings(str(path), preview, result)
-        return 0, OSError("simulated trusted-boundary stream failure"), False, False, False, False, False, False
+        return 0, OSError("simulated trusted-boundary stream failure"), _RuntimeAnalysis()
 
     monkeypatch.setattr(LlamafileScanner, "_scan_runtime_strings_streaming", fail_after_previews)
 
@@ -2543,6 +2552,27 @@ def test_llamafile_scanner_ignores_crossing_utf16_phantom_command(tmp_path: Path
     result = LlamafileScanner().scan(str(binary))
 
     assert not any(check.name == "Llamafile Runtime String Analysis" for check in result.checks)
+
+
+def test_llamafile_charges_each_utf16_run_once_even_without_a_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary = tmp_path / "budget.llamafile"
+    runtime = "benign str\x01curl https://external.example".encode("utf-16le")
+    binary.write_bytes(_build_llamafile_blob(runtime_lines=[runtime.decode("latin-1")]))
+    scanner = LlamafileScanner()
+
+    monkeypatch.setattr(llamafile_scanner_module, "LLAMAFILE_RUNTIME_MAX_STRING_CANDIDATES", 1)
+    limited = scanner.scan(str(binary))
+    reason = llamafile_scanner_module.LLAMAFILE_RUNTIME_STRING_CANDIDATE_LIMIT_REASON
+    assert reason in limited.metadata["scan_outcome_reasons"]
+    assert not any(check.name == "Llamafile Runtime String Analysis" for check in limited.checks)
+
+    monkeypatch.setattr(llamafile_scanner_module, "LLAMAFILE_RUNTIME_MAX_STRING_CANDIDATES", 2)
+    complete = scanner.scan(str(binary))
+    assert not complete.metadata.get("analysis_incomplete")
+    hits = [check for check in complete.checks if check.name == "Llamafile Runtime String Analysis"]
+    assert len(hits) == 1 and hits[0].severity == IssueSeverity.CRITICAL
 
 
 def test_llamafile_streaming_preserves_utf16_disambiguation_context(tmp_path: Path) -> None:
@@ -3112,9 +3142,9 @@ def test_llamafile_scanner_evidence_prefers_correlated_command_over_local_url(tm
 )
 def test_llamafile_scanner_ignores_bundled_runtime_command_near_matches(tmp_path: Path, runtime_line: str) -> None:
     assert _runtime_checks(tmp_path, runtime_line) == []
-    command_hits: set[str] = set()
-    LlamafileScanner()._merge_oversized_runtime_command_hits(runtime_line.encode(), command_hits, set())
-    assert not command_hits
+    analysis = _RuntimeAnalysis()
+    LlamafileScanner()._merge_oversized_runtime_command_hits(runtime_line.encode(), analysis)
+    assert not analysis.command_hits
 
 
 @pytest.mark.parametrize(

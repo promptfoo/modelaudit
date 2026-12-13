@@ -1297,6 +1297,30 @@ class TestOciLayerScanner:
         assert "oci_layer_gzip_structure_limit_exceeded" in result.metadata["scan_outcome_reasons"]
         assert any(expected_message in check.message for check in result.checks)
 
+    def test_prefix_ratio_failure_precedes_hidden_entry_cutoff(self, tmp_path: Path) -> None:
+        directory = tarfile.TarInfo("x" * 120)
+        directory.type = tarfile.DIRTYPE
+        layer = tmp_path / "pax.tar.gz"
+        layer.write_bytes(gzip.compress(_tar_block(directory) + bytes(128 * 1024)))
+        manifest = tmp_path / "pax.manifest"
+        manifest.write_text(json.dumps({"layers": [layer.name]}))
+
+        scanner = OciLayerScanner({"compressed_max_decompression_ratio": 100, "max_oci_layer_entries": 1})
+        with patch("modelaudit.scanners.oci_layer_scanner.tarfile.open") as mock_tar_open:
+            result = scanner.scan(str(manifest))
+
+        mock_tar_open.assert_not_called()
+        assert not result.success
+        assert result.metadata["scan_outcome_reasons"] == [
+            "oci_layer_decompression_ratio_exceeded",
+            "oci_layer_entry_count_exceeded",
+        ]
+        ratio, entries = [c.details for c in result.checks if c.name == "Layer Decompression Budget Check"]
+        assert 0 < ratio["compressed_size"] < layer.stat().st_size
+        assert 0 < ratio["decompressed_size"] < 128 * 1024
+        assert ratio["actual_ratio"] == ratio["decompressed_size"] / ratio["compressed_size"]
+        assert entries["entries"] == 2 and entries["hidden_entries"] == 1
+
     def test_scan_layer_counts_hidden_pax_headers_against_entry_budget(self, tmp_path: Path) -> None:
         """PAX headers consumed internally by tarfile must still count toward raw entry limits."""
         payload = tmp_path / "payload.bin"

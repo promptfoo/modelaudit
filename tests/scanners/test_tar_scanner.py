@@ -2288,6 +2288,22 @@ class TestTarScanner:
         assert len(limit_checks) == 1
         assert limit_checks[0].status == CheckStatus.PASSED
 
+    def test_tar_eof_settles_member_limits_even_if_wrapper_drain_fails(self, tmp_path: Path) -> None:
+        directory = tarfile.TarInfo("model")
+        directory.type = tarfile.DIRTYPE
+        path = tmp_path / "tail.tar.gz"
+        path.write_bytes(gzip.compress(directory.tobuf() + bytes(128 * 1024)))
+
+        result = TarScanner({"compressed_max_decompressed_bytes": 1024}).scan(str(path))
+
+        assert not result.success
+        assert "tar_decompressed_size_limit_exceeded" in result.metadata["scan_outcome_reasons"]
+        assert [(check.name, check.status) for check in result.checks[-3:]] == [
+            ("Compressed Wrapper Decompression Limits", CheckStatus.FAILED),
+            ("Entry Count Limit Check", CheckStatus.PASSED),
+            ("TAR Aggregate Size Limit Check", CheckStatus.PASSED),
+        ]
+
     def test_scan_compressed_tar_counts_concatenated_wrapper_tail_toward_size_limit(self, tmp_path: Path) -> None:
         archive_path = tmp_path / "concatenated_tail.tar.gz"
         with tarfile.open(archive_path, "w:gz") as archive:
