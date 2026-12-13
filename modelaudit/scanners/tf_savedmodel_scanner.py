@@ -45,24 +45,6 @@ from .keras_utils import find_case_insensitive_substrings, find_lambda_dangerous
 logger = logging.getLogger(__name__)
 
 
-def _add_keras_metadata_field(
-    message: Any,
-    *,
-    name: str,
-    number: int,
-    field_type: int,
-    label: int = descriptor_pb2.FieldDescriptorProto.LABEL_OPTIONAL,
-    type_name: str | None = None,
-) -> None:
-    field = message.field.add()
-    field.name = name
-    field.number = number
-    field.type = field_type
-    field.label = label
-    if type_name is not None:
-        field.type_name = type_name
-
-
 def _build_keras_saved_metadata_message_type() -> type[Message]:
     """Build the small Keras metadata schema missing from the vendored TensorFlow stubs."""
     package = "third_party.tensorflow.python.keras.protobuf"
@@ -72,59 +54,29 @@ def _build_keras_saved_metadata_message_type() -> type[Message]:
         syntax="proto3",
     )
 
-    version_def = file_descriptor.message_type.add()
-    version_def.name = "VersionDef"
-    _add_keras_metadata_field(
-        version_def, name="producer", number=1, field_type=descriptor_pb2.FieldDescriptorProto.TYPE_INT32
-    )
-    _add_keras_metadata_field(
-        version_def,
-        name="min_consumer",
-        number=2,
-        field_type=descriptor_pb2.FieldDescriptorProto.TYPE_INT32,
-    )
-    _add_keras_metadata_field(
-        version_def,
-        name="bad_consumers",
-        number=3,
-        field_type=descriptor_pb2.FieldDescriptorProto.TYPE_INT32,
-        label=descriptor_pb2.FieldDescriptorProto.LABEL_REPEATED,
-    )
+    field = descriptor_pb2.FieldDescriptorProto
+    version_def = file_descriptor.message_type.add(name="VersionDef")
+    version_def.field.add(name="producer", number=1, type=field.TYPE_INT32, label=field.LABEL_OPTIONAL)
+    version_def.field.add(name="min_consumer", number=2, type=field.TYPE_INT32, label=field.LABEL_OPTIONAL)
+    version_def.field.add(name="bad_consumers", number=3, type=field.TYPE_INT32, label=field.LABEL_REPEATED)
 
-    saved_object = file_descriptor.message_type.add()
-    saved_object.name = "SavedObject"
-    reserved_range = saved_object.reserved_range.add()
-    reserved_range.start = 1
-    reserved_range.end = 2
-    _add_keras_metadata_field(
-        saved_object, name="node_id", number=2, field_type=descriptor_pb2.FieldDescriptorProto.TYPE_INT32
-    )
-    _add_keras_metadata_field(
-        saved_object, name="node_path", number=3, field_type=descriptor_pb2.FieldDescriptorProto.TYPE_STRING
-    )
-    _add_keras_metadata_field(
-        saved_object, name="identifier", number=4, field_type=descriptor_pb2.FieldDescriptorProto.TYPE_STRING
-    )
-    _add_keras_metadata_field(
-        saved_object, name="metadata", number=5, field_type=descriptor_pb2.FieldDescriptorProto.TYPE_STRING
-    )
-    _add_keras_metadata_field(
-        saved_object,
+    saved_object = file_descriptor.message_type.add(name="SavedObject")
+    saved_object.reserved_range.add(start=1, end=2)
+    saved_object.field.add(name="node_id", number=2, type=field.TYPE_INT32, label=field.LABEL_OPTIONAL)
+    saved_object.field.add(name="node_path", number=3, type=field.TYPE_STRING, label=field.LABEL_OPTIONAL)
+    saved_object.field.add(name="identifier", number=4, type=field.TYPE_STRING, label=field.LABEL_OPTIONAL)
+    saved_object.field.add(name="metadata", number=5, type=field.TYPE_STRING, label=field.LABEL_OPTIONAL)
+    saved_object.field.add(
         name="version",
         number=6,
-        field_type=descriptor_pb2.FieldDescriptorProto.TYPE_MESSAGE,
+        type=field.TYPE_MESSAGE,
+        label=field.LABEL_OPTIONAL,
         type_name=f".{package}.VersionDef",
     )
 
-    saved_metadata = file_descriptor.message_type.add()
-    saved_metadata.name = "SavedMetadata"
-    _add_keras_metadata_field(
-        saved_metadata,
-        name="nodes",
-        number=1,
-        field_type=descriptor_pb2.FieldDescriptorProto.TYPE_MESSAGE,
-        label=descriptor_pb2.FieldDescriptorProto.LABEL_REPEATED,
-        type_name=f".{package}.SavedObject",
+    saved_metadata = file_descriptor.message_type.add(name="SavedMetadata")
+    saved_metadata.field.add(
+        name="nodes", number=1, type=field.TYPE_MESSAGE, label=field.LABEL_REPEATED, type_name=f".{package}.SavedObject"
     )
 
     pool = descriptor_pool.DescriptorPool()
@@ -175,8 +127,7 @@ _MAX_PROTOBUF_STRING_FULL_SCAN_CHARS = 32 * 1024
 _PROTOBUF_STRING_SCAN_WINDOW_CHARS = 16 * 1024
 _PROTOBUF_STRING_INCOMPLETE_REASON = "savedmodel_protobuf_string_scan_incomplete"
 _CORE_ROOT_MODEL_FILES = frozenset({"saved_model.pb", "keras_metadata.pb", "fingerprint.pb"})
-_CORE_ROOT_MODEL_DIRS = frozenset({"assets", "assets.extra", "variables"})
-_CORE_ROOT_ASSET_DIRS = frozenset({"assets", "assets.extra"})
+_CORE_ROOT_ASSET_DIRS = ("assets", "assets.extra")
 _ASSET_PYTHON_PATTERN = re.compile(
     r"(?m)(^\s*(?:"
     r"from\s+[A-Za-z_][\w.]*\s+import\s+"
@@ -196,6 +147,11 @@ def _regular_file_identity(file_stat: os.stat_result) -> tuple[int, int, int, in
         file_stat.st_mtime_ns,
         file_stat.st_ctime_ns,
     )
+
+
+def _asset_content_identity(file_stat: os.stat_result) -> tuple[int, int, int, int, int]:
+    # The enclosing descriptor guard also checks mode. The inner samples check content stability.
+    return file_stat.st_dev, file_stat.st_ino, file_stat.st_size, file_stat.st_mtime_ns, file_stat.st_ctime_ns
 
 
 def _is_link_like(file_stat: os.stat_result) -> bool:
@@ -403,6 +359,38 @@ def _looks_like_pe_executable(content_head: bytes) -> bool:
     return content_head[pe_offset : pe_offset + 4] == b"PE\x00\x00"
 
 
+def _companion_content_types(content_head: bytes, content_head_is_prefix: bool) -> list[str]:
+    detected_types: list[str] = []
+
+    if content_head.startswith(_ASSET_SCRIPT_SHEBANG):
+        detected_types.append("script_shebang")
+    if content_head.startswith(_ASSET_ELF_HEADER):
+        detected_types.append("elf_binary")
+    if _looks_like_pe_executable(content_head):
+        detected_types.append("pe_executable")
+    if content_head.startswith(_ASSET_MACHO_HEADERS):
+        detected_types.append("macho_binary")
+
+    def is_legacy_pickle(sample: bytes) -> bool:
+        return _looks_like_proto0_or_1_pickle(
+            sample, sample_is_prefix=content_head_is_prefix, max_probe_opcodes=len(sample) + 1
+        )
+
+    stripped = _strip_leading_comment_lines(content_head)
+    if (
+        is_legacy_pickle(content_head)
+        or (stripped and is_legacy_pickle(stripped))
+        or content_head.startswith(_ASSET_PICKLE_PREFIXES)
+    ):
+        detected_types.append("pickle_payload")
+
+    decoded_head = content_head.decode("utf-8", errors="ignore")
+    if decoded_head and _ASSET_PYTHON_PATTERN.search(decoded_head):
+        detected_types.append("python_source_pattern")
+
+    return detected_types
+
+
 def _strip_leading_comment_lines(content: bytes) -> bytes:
     """Remove leading comment/blank lines before protocol 0/1 pickle probing."""
     offset = 0
@@ -476,15 +464,13 @@ class TensorFlowSavedModelScanner(BaseScanner):
         if not relative_parts:
             return False
         root_name = relative_parts[0]
-        if root_name in _CORE_ROOT_ASSET_DIRS:
-            return True
         if root_name == "variables":
             return (
                 relative_parts[-1].lower().endswith((".txt", ".md", ".json", ".yaml", ".yml", ".py", ".cfg", ".conf"))
             )
         if root_name in _CORE_ROOT_MODEL_FILES:
             return len(relative_parts) == 1 and root_name in {"saved_model.pb", "keras_metadata.pb"}
-        return root_name not in _CORE_ROOT_MODEL_DIRS
+        return True
 
     @classmethod
     def directory_owner_source_counts_toward_limits(cls, relative_parts: tuple[str, ...]) -> bool:
@@ -942,7 +928,7 @@ class TensorFlowSavedModelScanner(BaseScanner):
                 if (
                     any(
                         file_path.is_relative_to(model_root / asset_dir_name)
-                        for asset_dir_name in ("assets", "assets.extra")
+                        for asset_dir_name in _CORE_ROOT_ASSET_DIRS
                     )
                     and file_path.is_symlink()
                 ):
@@ -1042,133 +1028,12 @@ class TensorFlowSavedModelScanner(BaseScanner):
 
     def _scan_saved_model_assets(self, model_root: Path, result: ScanResult) -> None:
         """Scan SavedModel asset directories for suspicious executable content."""
-        for assets_dir_name in ("assets", "assets.extra"):
-            assets_dir = model_root / assets_dir_name
-            if not assets_dir.exists() and not assets_dir.is_symlink():
+        for name in _CORE_ROOT_ASSET_DIRS:
+            path = model_root / name
+            if not path.exists() and not path.is_symlink():
                 continue
-
-            try:
-                assets_dir_stat = assets_dir.lstat()
-            except OSError as exc:
-                redacted_error = redact_untrusted_error_message(exc)
-                result.add_check(
-                    name="SavedModel Assets Security Check",
-                    passed=False,
-                    message=(
-                        f"Cannot inspect asset directory for security analysis: {assets_dir_name}: {redacted_error}"
-                    ),
-                    severity=IssueSeverity.WARNING,
-                    location=str(assets_dir),
-                    details={
-                        "file_name": assets_dir_name,
-                        "detected_content_type": "unscannable_asset_dir",
-                        "asset_kind": "stat_error",
-                        "exception": redacted_error,
-                        "exception_type": type(exc).__name__,
-                    },
-                    rule_code="S902",
-                )
-                continue
-
-            if _is_link_like(assets_dir_stat):
-                result.add_check(
-                    name="SavedModel Assets Security Check",
-                    passed=False,
-                    message=f"Symlinked asset directory is not traversed during security analysis: {assets_dir_name}",
-                    severity=IssueSeverity.WARNING,
-                    location=str(assets_dir),
-                    details={
-                        "file_name": assets_dir_name,
-                        "detected_content_type": "unscannable_asset_dir",
-                        "asset_kind": "symlink_directory",
-                    },
-                    rule_code="S902",
-                )
-                continue
-
-            if not stat.S_ISDIR(int(getattr(assets_dir_stat, "st_mode", 0) or 0)):
-                continue
-
-            for root, dir_names, files in os.walk(assets_dir):
-                retained_dirs: list[str] = []
-                for dir_name in dir_names:
-                    child_dir = Path(root) / dir_name
-                    redacted_dir_name = _redact_savedmodel_detail_string(dir_name)
-                    redacted_relative_dir = _redact_savedmodel_relative_path(child_dir, model_root)
-                    redacted_dir_location = str(model_root / _redact_savedmodel_relative_path(child_dir, model_root))
-                    try:
-                        child_stat = child_dir.lstat()
-                    except OSError as exc:
-                        redacted_error = redact_untrusted_error_message(exc)
-                        result.add_check(
-                            name="SavedModel Assets Security Check",
-                            passed=False,
-                            message=(
-                                "Cannot inspect nested asset directory for security analysis: "
-                                f"{redacted_relative_dir}: {redacted_error}"
-                            ),
-                            severity=IssueSeverity.WARNING,
-                            location=redacted_dir_location,
-                            details={
-                                "file_name": redacted_dir_name,
-                                "detected_content_type": "unscannable_asset_dir",
-                                "asset_kind": "stat_error",
-                                "exception": redacted_error,
-                                "exception_type": type(exc).__name__,
-                            },
-                            rule_code="S902",
-                        )
-                        continue
-
-                    if _is_link_like(child_stat):
-                        result.add_check(
-                            name="SavedModel Assets Security Check",
-                            passed=False,
-                            message=(
-                                "Symlinked nested asset directory is not traversed during security analysis: "
-                                f"{redacted_relative_dir}"
-                            ),
-                            severity=IssueSeverity.WARNING,
-                            location=redacted_dir_location,
-                            details={
-                                "file_name": redacted_dir_name,
-                                "detected_content_type": "unscannable_asset_dir",
-                                "asset_kind": "symlink_directory",
-                            },
-                            rule_code="S902",
-                        )
-                        continue
-
-                    if stat.S_ISDIR(int(getattr(child_stat, "st_mode", 0) or 0)):
-                        retained_dirs.append(dir_name)
-
-                dir_names[:] = retained_dirs
-
-                for file_name in files:
-                    file_path = Path(root) / file_name
-                    detected_types = self._detect_suspicious_asset_content(file_path, result, model_root=model_root)
-                    if not detected_types:
-                        continue
-
-                    file_size = self.get_file_size(str(file_path))
-                    redacted_file_name = _redact_savedmodel_detail_string(file_name)
-                    redacted_relative_path = _redact_savedmodel_relative_path(file_path, model_root)
-                    result.add_check(
-                        name="SavedModel Assets Security Check",
-                        passed=False,
-                        message=(
-                            "Suspicious executable-like content detected in SavedModel assets: "
-                            f"{redacted_relative_path}"
-                        ),
-                        severity=IssueSeverity.WARNING,
-                        location=str(model_root / _redact_savedmodel_relative_path(file_path, model_root)),
-                        details={
-                            "file_name": redacted_file_name,
-                            "detected_content_type": ", ".join(detected_types),
-                            "size": file_size,
-                        },
-                        rule_code="S902",
-                    )
+            if self._is_companion_directory(model_root, path, result, asset=True):
+                self._scan_companion_directory(model_root, path, result, asset=True)
 
     def _scan_saved_model_root_siblings(self, model_root: Path, result: ScanResult) -> None:
         """Scan non-canonical root entries that can accompany a SavedModel."""
@@ -1196,191 +1061,128 @@ class TensorFlowSavedModelScanner(BaseScanner):
                 )
                 continue
 
-            if child_path.name in _CORE_ROOT_MODEL_FILES and stat.S_ISREG(int(getattr(child_stat, "st_mode", 0) or 0)):
+            mode = int(getattr(child_stat, "st_mode", 0) or 0)
+            if child_path.name in _CORE_ROOT_MODEL_FILES and stat.S_ISREG(mode):
                 continue
-            if child_path.name in _CORE_ROOT_ASSET_DIRS and (
-                stat.S_ISDIR(int(getattr(child_stat, "st_mode", 0) or 0)) or _is_link_like(child_stat)
-            ):
+            if child_path.name in _CORE_ROOT_ASSET_DIRS and (stat.S_ISDIR(mode) or _is_link_like(child_stat)):
                 continue
-            if child_path.name in _CORE_ROOT_MODEL_DIRS and stat.S_ISDIR(int(getattr(child_stat, "st_mode", 0) or 0)):
-                continue
-            if stat.S_ISDIR(int(getattr(child_stat, "st_mode", 0) or 0)):
-                self._scan_saved_model_supplemental_directory(model_root, child_path, result)
-                continue
+            if stat.S_ISDIR(mode):
+                if child_path.name != "variables":
+                    self._scan_companion_directory(model_root, child_path, result, asset=False)
+            else:
+                self._scan_companion_file(model_root, child_path, result, asset=False)
 
-            self._scan_saved_model_supplemental_file(model_root, child_path, result)
+    @staticmethod
+    def _is_companion_directory(model_root: Path, path: Path, result: ScanResult, *, asset: bool) -> bool:
+        """Only descend into inspected directories. Report inaccessible or linked entries."""
+        relative = _redact_savedmodel_relative_path(path, model_root)
+        details = {
+            "file_name": _redact_savedmodel_detail_string(path.name),
+            "detected_content_type": "unscannable_asset_dir" if asset else "unscannable_supplemental_dir",
+        }
+        kind = "asset_kind" if asset else "entry_kind"
+        label = "asset directory" if path.parent == model_root else "nested asset directory"
+        try:
+            directory_stat = path.lstat()
+        except OSError as exc:
+            error = redact_untrusted_error_message(exc)
+            message = (
+                f"Cannot inspect {label} for security analysis: {relative}: {error}"
+                if asset
+                else f"Cannot inspect nested SavedModel supplemental directory: {relative}: {error}"
+            )
+            details[kind] = "stat_error"
+            details.update(exception=error, exception_type=type(exc).__name__)
+        else:
+            if not _is_link_like(directory_stat):
+                return stat.S_ISDIR(int(getattr(directory_stat, "st_mode", 0) or 0))
+            if not asset:
+                label = "SavedModel supplemental directory"
+            message = f"Symlinked {label} is not traversed during security analysis: {relative}"
+            details[kind] = "symlink_directory"
 
-    def _scan_saved_model_supplemental_directory(
-        self,
-        model_root: Path,
-        directory_path: Path,
-        result: ScanResult,
-    ) -> None:
-        """Scan a non-canonical SavedModel sibling directory without following symlinks."""
-        for root, dir_names, files in os.walk(directory_path):
-            retained_dirs: list[str] = []
-            for dir_name in dir_names:
-                child_dir = Path(root) / dir_name
-                redacted_dir_name = _redact_savedmodel_detail_string(dir_name)
-                redacted_relative_dir = _redact_savedmodel_relative_path(child_dir, model_root)
-                redacted_dir_location = str(model_root / _redact_savedmodel_relative_path(child_dir, model_root))
-                try:
-                    child_stat = child_dir.lstat()
-                except OSError as exc:
-                    redacted_error = redact_untrusted_error_message(exc)
-                    result.add_check(
-                        name="SavedModel Supplemental Directory Security Check",
-                        passed=False,
-                        message=(
-                            "Cannot inspect nested SavedModel supplemental directory: "
-                            f"{redacted_relative_dir}: {redacted_error}"
-                        ),
-                        severity=IssueSeverity.WARNING,
-                        location=redacted_dir_location,
-                        details={
-                            "file_name": redacted_dir_name,
-                            "detected_content_type": "unscannable_supplemental_dir",
-                            "entry_kind": "stat_error",
-                            "exception": redacted_error,
-                            "exception_type": type(exc).__name__,
-                        },
-                        rule_code="S902",
-                    )
-                    continue
-
-                if _is_link_like(child_stat):
-                    result.add_check(
-                        name="SavedModel Supplemental Directory Security Check",
-                        passed=False,
-                        message=(
-                            "Symlinked SavedModel supplemental directory is not traversed during security analysis: "
-                            f"{redacted_relative_dir}"
-                        ),
-                        severity=IssueSeverity.WARNING,
-                        location=redacted_dir_location,
-                        details={
-                            "file_name": redacted_dir_name,
-                            "detected_content_type": "unscannable_supplemental_dir",
-                            "entry_kind": "symlink_directory",
-                        },
-                        rule_code="S902",
-                    )
-                    continue
-
-                if stat.S_ISDIR(int(getattr(child_stat, "st_mode", 0) or 0)):
-                    retained_dirs.append(dir_name)
-
-            dir_names[:] = retained_dirs
-
-            for file_name in files:
-                self._scan_saved_model_supplemental_file(model_root, Path(root) / file_name, result)
-
-    def _scan_saved_model_supplemental_file(
-        self,
-        model_root: Path,
-        file_path: Path,
-        result: ScanResult,
-    ) -> None:
-        """Scan one supplemental SavedModel file-like entry."""
-        detected_types = self._detect_suspicious_asset_content(
-            file_path,
-            result,
-            model_root=model_root,
-            check_name="SavedModel Supplemental File Security Check",
-            file_label="supplemental file",
-        )
-        if not detected_types:
-            return
-
-        file_size = self.get_file_size(str(file_path))
-        redacted_file_name = _redact_savedmodel_detail_string(file_path.name)
         result.add_check(
-            name="SavedModel Supplemental File Security Check",
+            name="SavedModel Assets Security Check" if asset else "SavedModel Supplemental Directory Security Check",
             passed=False,
-            message=(
-                f"Suspicious executable-like content detected in SavedModel supplemental file: {redacted_file_name}"
-            ),
+            message=message,
             severity=IssueSeverity.WARNING,
-            location=str(model_root / _redact_savedmodel_relative_path(file_path, model_root)),
-            details={
-                "file_name": redacted_file_name,
-                "detected_content_type": ", ".join(detected_types),
-                "size": file_size,
-            },
+            location=str(model_root / relative),
+            details=details,
             rule_code="S902",
         )
+        return False
 
-    def _detect_suspicious_asset_content(
-        self,
-        file_path: Path,
-        result: ScanResult,
-        *,
-        model_root: Path,
-        check_name: str = "SavedModel Assets Security Check",
-        file_label: str = "asset file",
-    ) -> list[str]:
-        """Return suspicious content types found in a SavedModel asset file."""
+    def _scan_companion_directory(self, model_root: Path, path: Path, result: ScanResult, *, asset: bool) -> None:
+        for root, dir_names, files in os.walk(path):
+            directory = Path(root)
+            dir_names[:] = [
+                name
+                for name in dir_names
+                if self._is_companion_directory(model_root, directory / name, result, asset=asset)
+            ]
+            for name in files:
+                self._scan_companion_file(model_root, directory / name, result, asset=asset)
+
+    def _scan_companion_file(self, model_root: Path, file_path: Path, result: ScanResult, *, asset: bool) -> None:
+        """Inspect an asset or supplemental file with a bounded, identity-checked read."""
+        check_name = "SavedModel Assets Security Check" if asset else "SavedModel Supplemental File Security Check"
+        file_label = "asset file" if asset else "supplemental file"
         redacted_file_name = _redact_savedmodel_detail_string(file_path.name)
-        redacted_location = str(model_root / _redact_savedmodel_relative_path(file_path, model_root))
-        try:
-            file_stat = file_path.lstat()
-        except OSError as exc:
-            redacted_error = redact_untrusted_error_message(exc)
+        relative = _redact_savedmodel_relative_path(file_path, model_root)
+        redacted_location = str(model_root / relative)
+
+        def read_failure(exc: OSError, size: int | None = None) -> None:
+            error = redact_untrusted_error_message(exc)
             reason = "savedmodel_asset_read_failed"
             mark_inconclusive_scan_result(result, reason)
             mark_operational_scan_error(result, reason)
+            operation = "inspect" if size is None else "read"
             result.add_check(
                 name=check_name,
                 passed=False,
-                message=f"Cannot inspect {file_label} for security analysis: {redacted_file_name}: {redacted_error}",
+                message=f"Cannot {operation} {file_label} for security analysis: {redacted_file_name}: {error}",
                 severity=IssueSeverity.WARNING,
                 location=redacted_location,
                 details={
                     "file_name": redacted_file_name,
                     "detected_content_type": "unscannable_asset",
-                    "asset_kind": "stat_error",
-                    "exception": redacted_error,
+                    "asset_kind": "stat_error" if size is None else "unreadable",
+                    **({"size": size} if size is not None else {}),
+                    "exception": error,
                     "exception_type": type(exc).__name__,
                     "analysis_incomplete": True,
                     "scan_outcome_reason": reason,
                 },
                 rule_code="S902",
             )
-            return []
-        if _is_link_like(file_stat):
-            result.add_check(
-                name=check_name,
-                passed=False,
-                message=f"Symlink {file_label} is not followed during security analysis: {redacted_file_name}",
-                severity=IssueSeverity.WARNING,
-                location=redacted_location,
-                details={
-                    "file_name": redacted_file_name,
-                    "detected_content_type": "unscannable_asset",
-                    "asset_kind": "symlink",
-                    "size": file_stat.st_size,
-                },
-                rule_code="S902",
-            )
-            return []
-        if not stat.S_ISREG(int(getattr(file_stat, "st_mode", 0) or 0)):
-            result.add_check(
-                name=check_name,
-                passed=False,
-                message=f"Non-regular {file_label} is not scanned during security analysis: {redacted_file_name}",
-                severity=IssueSeverity.WARNING,
-                location=redacted_location,
-                details={
-                    "file_name": redacted_file_name,
-                    "detected_content_type": "unscannable_asset",
-                    "asset_kind": "non_regular",
-                    "size": file_stat.st_size,
-                },
-                rule_code="S902",
-            )
-            return []
 
-        source_changed = False
+        try:
+            file_stat = file_path.lstat()
+        except OSError as exc:
+            read_failure(exc)
+            return
+        linked = _is_link_like(file_stat)
+        if linked or not stat.S_ISREG(int(getattr(file_stat, "st_mode", 0) or 0)):
+            result.add_check(
+                name=check_name,
+                passed=False,
+                message=(
+                    f"Symlink {file_label} is not followed during security analysis: {redacted_file_name}"
+                    if linked
+                    else f"Non-regular {file_label} is not scanned during security analysis: {redacted_file_name}"
+                ),
+                severity=IssueSeverity.WARNING,
+                location=redacted_location,
+                details={
+                    "file_name": redacted_file_name,
+                    "detected_content_type": "unscannable_asset",
+                    "asset_kind": "symlink" if linked else "non_regular",
+                    "size": file_stat.st_size,
+                },
+                rule_code="S902",
+            )
+            return
+
         try:
             with _open_bound_regular_file(file_path, file_stat) as file_obj:
                 opened_stat = os.fstat(file_obj.fileno())
@@ -1400,74 +1202,20 @@ class TensorFlowSavedModelScanner(BaseScanner):
                     content_head = content_sample[:_ASSET_TRIVIAL_PADDING_COMPLETE_BYTES]
                 final_stat = os.fstat(file_obj.fileno())
                 final_file_size = final_stat.st_size
-                initial_identity = (
-                    file_stat.st_dev,
-                    file_stat.st_ino,
-                    file_stat.st_size,
-                    file_stat.st_mtime_ns,
-                    file_stat.st_ctime_ns,
-                )
-                opened_identity = (
-                    opened_stat.st_dev,
-                    opened_stat.st_ino,
-                    opened_stat.st_size,
-                    opened_stat.st_mtime_ns,
-                    opened_stat.st_ctime_ns,
-                )
-                final_identity = (
-                    final_stat.st_dev,
-                    final_stat.st_ino,
-                    final_stat.st_size,
-                    final_stat.st_mtime_ns,
-                    final_stat.st_ctime_ns,
-                )
-                source_changed = initial_identity != opened_identity or opened_identity != final_identity
+                initial = _asset_content_identity(file_stat)
+                opened = _asset_content_identity(opened_stat)
+                final = _asset_content_identity(final_stat)
+                source_changed = initial != opened or opened != final
         except OSError as exc:
-            if "identity changed" in str(exc):
-                try:
-                    changed_size = file_path.lstat().st_size
-                except OSError:
-                    changed_size = file_stat.st_size
-                mark_inconclusive_scan_result(result, "savedmodel_asset_source_changed")
-                mark_operational_scan_error(result, "savedmodel_asset_source_changed")
-                result.add_check(
-                    name="SavedModel Asset Source Stability",
-                    passed=False,
-                    message=f"Asset changed during bounded security analysis: {redacted_file_name}",
-                    severity=IssueSeverity.INFO,
-                    location=redacted_location,
-                    details={
-                        "file_name": redacted_file_name,
-                        "initial_size": file_stat.st_size,
-                        "final_size": changed_size,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": "savedmodel_asset_source_changed",
-                    },
-                )
-                return []
-            redacted_error = redact_untrusted_error_message(exc)
-            reason = "savedmodel_asset_read_failed"
-            mark_inconclusive_scan_result(result, reason)
-            mark_operational_scan_error(result, reason)
-            result.add_check(
-                name=check_name,
-                passed=False,
-                message=f"Cannot read {file_label} for security analysis: {redacted_file_name}: {redacted_error}",
-                severity=IssueSeverity.WARNING,
-                location=redacted_location,
-                details={
-                    "file_name": redacted_file_name,
-                    "detected_content_type": "unscannable_asset",
-                    "asset_kind": "unreadable",
-                    "size": file_stat.st_size,
-                    "exception": redacted_error,
-                    "exception_type": type(exc).__name__,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": reason,
-                },
-                rule_code="S902",
-            )
-            return []
+            if "identity changed" not in str(exc):
+                read_failure(exc, file_stat.st_size)
+                return
+            try:
+                final_file_size = file_path.lstat().st_size
+            except OSError:
+                final_file_size = file_stat.st_size
+            source_changed = True
+
         if source_changed:
             mark_inconclusive_scan_result(result, "savedmodel_asset_source_changed")
             mark_operational_scan_error(result, "savedmodel_asset_source_changed")
@@ -1485,45 +1233,26 @@ class TensorFlowSavedModelScanner(BaseScanner):
                     "scan_outcome_reason": "savedmodel_asset_source_changed",
                 },
             )
-            return []
+            return
+
         content_head_is_prefix = len(content_sample) > len(content_head) or final_file_size > len(content_head)
-
-        detected_types: list[str] = []
-
-        def _record_detected_type(content_type: str) -> None:
-            if content_type not in detected_types:
-                detected_types.append(content_type)
-
-        if content_head.startswith(_ASSET_SCRIPT_SHEBANG):
-            _record_detected_type("script_shebang")
-        if content_head.startswith(_ASSET_ELF_HEADER):
-            _record_detected_type("elf_binary")
-        if _looks_like_pe_executable(content_head):
-            _record_detected_type("pe_executable")
-        if any(content_head.startswith(header) for header in _ASSET_MACHO_HEADERS):
-            _record_detected_type("macho_binary")
-        if any(content_head.startswith(prefix) for prefix in _ASSET_PICKLE_PREFIXES):
-            _record_detected_type("pickle_payload")
-        proto0_probe = _strip_leading_comment_lines(content_head)
-        if _looks_like_proto0_or_1_pickle(
-            content_head,
-            sample_is_prefix=content_head_is_prefix,
-            max_probe_opcodes=len(content_head) + 1,
-        ) or (
-            proto0_probe
-            and _looks_like_proto0_or_1_pickle(
-                proto0_probe,
-                sample_is_prefix=content_head_is_prefix,
-                max_probe_opcodes=len(proto0_probe) + 1,
+        detected_types = _companion_content_types(content_head, content_head_is_prefix)
+        if detected_types:
+            summary = f"assets: {relative}" if asset else f"supplemental file: {redacted_file_name}"
+            result.add_check(
+                name=check_name,
+                passed=False,
+                message=f"Suspicious executable-like content detected in SavedModel {summary}",
+                severity=IssueSeverity.WARNING,
+                location=redacted_location,
+                details={
+                    "file_name": redacted_file_name,
+                    "detected_content_type": ", ".join(detected_types),
+                    "size": self.get_file_size(str(file_path)),
+                },
+                rule_code="S902",
             )
-        ):
-            _record_detected_type("pickle_payload")
-
-        decoded_head = content_head.decode("utf-8", errors="ignore")
-        if decoded_head and _ASSET_PYTHON_PATTERN.search(decoded_head):
-            _record_detected_type("python_source_pattern")
-
-        if content_head_is_prefix and not detected_types:
+        elif content_head_is_prefix:
             mark_inconclusive_scan_result(result, "savedmodel_asset_probe_incomplete")
             result.add_check(
                 name="SavedModel Asset Probe Limit",
@@ -1538,8 +1267,6 @@ class TensorFlowSavedModelScanner(BaseScanner):
                     "analysis_incomplete": True,
                 },
             )
-
-        return detected_types
 
     def _get_meta_graph_tag(self, meta_graph: Any) -> str:
         """Return a stable label for a MetaGraphDef."""
