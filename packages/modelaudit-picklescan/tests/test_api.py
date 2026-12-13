@@ -7939,7 +7939,7 @@ def test_import_report_copies_reset_private_metadata_only_when_changed(monkeypat
         private_metadata={"call_graph_source_fingerprints": {"reusable": True}},
     )
     monkeypatch.setattr(package_api, "_non_allowlisted_import_finding_is_proven_safe", lambda *args, **kwargs: True)
-    proofs: tuple[frozenset[Any], ...] = (frozenset(),) * 9
+    proofs: tuple[frozenset[Any], ...] = (frozenset(),) * 7
     removed = package_api._without_proven_safe_import_findings(report, *proofs, suppress_safe_numpy_reconstruct=False)
     appended = package_api._append_untrusted_import_findings(report, [finding])
     assert removed.findings == ()
@@ -14102,10 +14102,10 @@ def test_with_call_graph_findings_keeps_import_warning_when_metadata_truncated(
 def test_with_call_graph_findings_keeps_import_warning_when_invocation_classification_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def raise_classification_error(_callable_invocations: object) -> frozenset[int]:
+    def raise_classification_error(_callable_invocations: object) -> tuple[frozenset[int], frozenset[int]]:
         raise RuntimeError("invocation classification failed")
 
-    monkeypatch.setattr(package_api, "_invoked_global_positions", raise_classification_error)
+    monkeypatch.setattr(package_api, "_classify_invocation_positions", raise_classification_error)
     monkeypatch.setattr(
         package_api,
         "_proven_inert_initialization_modules",
@@ -14144,7 +14144,30 @@ def test_with_call_graph_findings_keeps_import_warning_when_invocation_classific
     )
 
 
-def test_safe_import_suppression_does_not_cross_invocation_positions() -> None:
+def test_invalid_position_on_a_duplicate_call_still_reports_incomplete_analysis() -> None:
+    call = {"module": "weakref", "name": "ref", "opcode": "REDUCE", "global_position": 0}
+    report = PickleReport(
+        source="invalid-position.pkl",
+        status=ScanStatus.COMPLETE,
+        verdict=SafetyVerdict.CLEAN,
+        metadata={"callable_invocations": [call, {**call, "global_position": False}]},
+    )
+
+    updated = package_api._with_call_graph_findings(report)
+
+    assert updated.status == ScanStatus.INCONCLUSIVE
+    assert updated.verdict == SafetyVerdict.UNKNOWN
+    assert [error.details["analysis"] for error in updated.errors] == [
+        "python_import_invocation_classification",
+        "python_import_invocation_analysis",
+        "python_import_invocation_loaded_identity",
+        "python_import_invocation_initialization",
+    ]
+    assert all(error.exception_type == "TypeError" and error.details["analysis_incomplete"] for error in updated.errors)
+
+
+@pytest.mark.parametrize("position", [100, None, False, "0"])
+def test_safe_import_suppression_does_not_cross_invocation_positions(position: int | str | None) -> None:
     reference = ("_xxsubinterpreters", "create")
     finding = Finding(
         message="separate incomplete invocation",
@@ -14155,7 +14178,7 @@ def test_safe_import_suppression_does_not_cross_invocation_positions() -> None:
             "module": reference[0],
             "name": reference[1],
             "import_reference": ".".join(reference),
-            "position": 100,
+            **({"position": position} if position is not None else {}),
             "invoked": True,
         },
     )
@@ -14166,10 +14189,8 @@ def test_safe_import_suppression_does_not_cross_invocation_positions() -> None:
         trusted_import_references=frozenset({reference}),
         invoked_global_positions=frozenset({100}),
         analyzed_invocation_global_positions=frozenset({0}),
-        analyzed_invocation_references=frozenset({reference}),
         invocation_load_safe_modules=frozenset({reference[0]}),
-        trusted_reconstruction_global_positions=frozenset(),
-        trusted_reconstruction_references=frozenset(),
+        trusted_reconstruction_global_positions=frozenset({0}),
     )
 
     assert proven_safe is False
@@ -14197,10 +14218,8 @@ def test_source_backed_framework_suppression_requires_contextual_invocation_trus
         trusted_import_references=frozenset({reference}),
         invoked_global_positions=frozenset({42}),
         analyzed_invocation_global_positions=frozenset({42}),
-        analyzed_invocation_references=frozenset({reference}),
         invocation_load_safe_modules=frozenset({reference[0]}),
         trusted_reconstruction_global_positions=frozenset(),
-        trusted_reconstruction_references=frozenset(),
     )
     assert package_api._non_allowlisted_import_finding_is_proven_safe(
         finding,
@@ -14208,10 +14227,8 @@ def test_source_backed_framework_suppression_requires_contextual_invocation_trus
         trusted_import_references=frozenset(),
         invoked_global_positions=frozenset({42}),
         analyzed_invocation_global_positions=frozenset({42}),
-        analyzed_invocation_references=frozenset({reference}),
         invocation_load_safe_modules=frozenset({reference[0]}),
         trusted_reconstruction_global_positions=frozenset(),
-        trusted_reconstruction_references=frozenset(),
         trusted_invocation_global_positions=frozenset({42}),
     )
 
