@@ -13,7 +13,7 @@ from modelaudit import core
 from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.scanners import get_scanner_for_file
 from modelaudit.scanners import r_serialized_scanner as r_scanner_module
-from modelaudit.scanners._evidence_redaction import REDACTED_EVIDENCE_VALUE, _r_non_code_spans
+from modelaudit.scanners._evidence_redaction import REDACTED_EVIDENCE_VALUE
 from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, CheckStatus, IssueSeverity, ScanResult
 from modelaudit.scanners.r_serialized_scanner import RSerializedScanner
 from modelaudit.utils.file.detection import (
@@ -768,11 +768,8 @@ def test_r_named_argument_helper_stops_function_body_at_completed_statement() ->
     text = 'function(token = "standard") "body"\nvalue'
     equals_position = text.index("=")
 
-    assert r_scanner_module._r_named_argument_equals_positions(
-        text,
-        {equals_position},
-        _r_non_code_spans(text),
-    ) == {equals_position}
+    source = r_scanner_module._RSource(text)
+    assert r_scanner_module._r_named_argument_equals_positions(source, {equals_position}) == {equals_position}
 
 
 @pytest.mark.parametrize(
@@ -1262,11 +1259,11 @@ def test_scan_batches_repeated_named_argument_validation(tmp_path: Path, monkeyp
     validate = r_scanner_module._r_named_argument_equals_positions
     examined_chars = 0
 
-    def counted(text: str, positions: set[int], non_code_spans: list[tuple[int, int]]) -> set[int]:
+    def counted(source: r_scanner_module._RSource, positions: set[int]) -> set[int]:
         nonlocal examined_chars
         if positions:
-            examined_chars += len(text)
-        return validate(text, positions, non_code_spans)
+            examined_chars += len(source.text)
+        return validate(source, positions)
 
     monkeypatch.setattr(r_scanner_module, "_r_named_argument_equals_positions", counted)
     _assert_r_credential_control(tmp_path / "batch.rds", metadata)
@@ -1274,6 +1271,19 @@ def test_scan_batches_repeated_named_argument_validation(tmp_path: Path, monkeyp
     # Quoted, raw and expression checks may each traverse the input. A full
     # traversal per named argument would make untrusted metadata quadratic.
     assert examined_chars <= 8 * len(metadata)
+
+
+def test_scan_repeated_subscripts_share_span_and_statement_indexes(tmp_path: Path) -> None:
+    metadata = ";".join(['x[token = "standard"]'] * 256)
+    with (
+        patch.object(r_scanner_module, "_r_non_code_spans", wraps=r_scanner_module._r_non_code_spans) as spans,
+        patch.object(r_scanner_module, "_r_statement_starts", wraps=r_scanner_module._r_statement_starts) as statements,
+    ):
+        _assert_r_credential_control(tmp_path / "subscripts.rds", metadata)
+
+    # The serialization header can be examined as a short continuation prefix.
+    for analysis in (spans, statements):
+        assert sum(call.args[0] == metadata for call in analysis.call_args_list) == 1
 
 
 def test_scan_deep_repeat_prefix_is_bounded_without_recursion_error(tmp_path: Path) -> None:
