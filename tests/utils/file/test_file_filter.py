@@ -237,13 +237,14 @@ class TestFileFilter:
     @pytest.mark.parametrize(
         ("filename", "payload"),
         [
+            ("duplicate-ihdr.png", valid_png_bytes()[:33] + valid_png_bytes()[8:]),
             ("bad-crc.png", bytes(bytearray(valid_png_bytes())[:-1] + bytes([valid_png_bytes()[-1] ^ 0x01]))),
             (
                 "forged-tail.jpg",
                 b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00" + b"\0" * 32 + b"\xff\xd9",
             ),
         ],
-        ids=["png-crc", "jpeg-tail"],
+        ids=["png-duplicate-ihdr", "png-crc", "jpeg-tail"],
     )
     def test_malformed_media_headers_bypass_default_prefilter(
         self,

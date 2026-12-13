@@ -1,0 +1,1 @@
+Hugging Face model selection skips an unused 64 KiB tail request for files larger than 64 KiB with a `.png`, `.jpg` or `.jpeg` extension and no PNG or JPEG signature. Denial of that request no longer interrupts selection.

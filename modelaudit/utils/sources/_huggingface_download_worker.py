@@ -49,6 +49,8 @@ def _run_operation(operation: str, operation_kwargs: dict[str, Any]) -> dict[str
     elif operation == "get_path_sizes":
         from huggingface_hub import HfApi
 
+        from modelaudit.utils.sources.huggingface import _huggingface_path_info
+
         api = HfApi()
         resolved_revision = operation_kwargs.get("resolved_revision")
         if resolved_revision is None:
@@ -60,17 +62,9 @@ def _run_operation(operation: str, operation_kwargs: dict[str, Any]) -> dict[str
                 path_repo_info_kwargs["revision"] = requested_revision
             repo_info = api.repo_info(operation_kwargs["repo_id"], **path_repo_info_kwargs)
             resolved_revision = getattr(repo_info, "sha", None)
-        filenames = operation_kwargs["filenames"]
-        path_info = []
-        batch_size = 512
-        for start in range(0, len(filenames), batch_size):
-            path_info.extend(
-                api.get_paths_info(
-                    operation_kwargs["repo_id"],
-                    filenames[start : start + batch_size],
-                    revision=resolved_revision,
-                )
-            )
+        path_info = _huggingface_path_info(
+            api, operation_kwargs["repo_id"], operation_kwargs["filenames"], resolved_revision
+        )
         return {
             "value": {
                 "revision": resolved_revision,
