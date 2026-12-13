@@ -692,15 +692,11 @@ class TarScanner(BaseScanner):
                 yield archive, None, None
                 return
 
-            if compression_codec in {"gzip", "bzip2", "xz"}:
-                decompressed: Any = _StrictConcatenatedDecompressionReader(
-                    raw,
-                    compression_codec=compression_codec,
-                    max_xz_padding_bytes=self.max_xz_padding_bytes,
-                )
-            else:  # pragma: no cover - _detect_compressed_tar_wrapper returns only supported codecs.
-                return
-
+            decompressed = _StrictConcatenatedDecompressionReader(
+                raw,
+                compression_codec=compression_codec,
+                max_xz_padding_bytes=self.max_xz_padding_bytes,
+            )
             bounded_stream = _TarBoundedStream(
                 decompressed,
                 max_bytes=self.max_decompressed_bytes,
@@ -904,9 +900,7 @@ class TarScanner(BaseScanner):
         is_symlink: bool,
     ) -> tuple[str, bool]:
         """Resolve TAR symlinks from their parent and hardlinks from the archive root."""
-        if not is_symlink:
-            return sanitize_archive_path(target, extraction_root)
-        if is_absolute_archive_path(target):
+        if not is_symlink or is_absolute_archive_path(target):
             return sanitize_archive_path(target, extraction_root)
 
         normalized_target = target.replace("\\", os.sep).replace("/", os.sep)
@@ -1226,14 +1220,13 @@ class TarScanner(BaseScanner):
         self,
         result: ScanResult,
         *,
-        passed: bool,
         path: str,
         message: str,
         decompressed_size: int,
         compressed_size: int,
         compression_codec: str,
-        actual_ratio: float | None = None,
-        incomplete_reason: str | None = None,
+        actual_ratio: float,
+        incomplete_reason: str | None,
     ) -> None:
         """Record compressed-wrapper policy checks with consistent details."""
         details: dict[str, Any] = {
@@ -1242,10 +1235,10 @@ class TarScanner(BaseScanner):
             "max_decompressed_size": self.max_decompressed_bytes,
             "max_ratio": self.max_decompression_ratio,
             "compression": compression_codec,
+            "actual_ratio": actual_ratio,
         }
-        if actual_ratio is not None:
-            details["actual_ratio"] = actual_ratio
-        if not passed and incomplete_reason is not None:
+        passed = incomplete_reason is None
+        if incomplete_reason is not None:
             details["analysis_incomplete"] = True
             details["scan_outcome_reason"] = incomplete_reason
 
@@ -1264,10 +1257,11 @@ class TarScanner(BaseScanner):
         result: ScanResult,
         path: str,
         *,
-        passed: bool,
         archive_uncompressed_size: int,
-        member_name: str | None = None,
+        failed_member: tarfile.TarInfo | None = None,
     ) -> None:
+        passed = failed_member is None
+        member_name = failed_member.name if failed_member is not None else None
         details: dict[str, Any] = {
             "archive_uncompressed_size": archive_uncompressed_size,
             "max_tar_total_uncompressed_size": self._get_max_total_uncompressed_size(),
@@ -1304,10 +1298,10 @@ class TarScanner(BaseScanner):
         shared_budget: _TarSharedScanBudget,
         archive_uncompressed_size: int,
         *,
-        work_size: int | None = None,
+        work_size: int,
     ) -> tuple[int, bool]:
         """Reserve declared member work before traversal can consume its body."""
-        member_size = max(member.size if work_size is None else work_size, 0)
+        member_size = max(work_size, 0)
         archive_uncompressed_size += member_size
         if shared_budget.exhausted:
             return archive_uncompressed_size, False
@@ -1322,9 +1316,8 @@ class TarScanner(BaseScanner):
             self._add_tar_aggregate_size_check(
                 result,
                 path,
-                passed=False,
                 archive_uncompressed_size=projected_total,
-                member_name=member.name,
+                failed_member=member,
             )
             return archive_uncompressed_size, False
 
@@ -1373,15 +1366,12 @@ class TarScanner(BaseScanner):
     ) -> bool:
         actual_ratio = (stream_size / compressed_size) if compressed_size > 0 else 0.0
         if stream_size > self.max_decompressed_bytes:
-            passed = False
             incomplete_reason = TAR_DECOMPRESSED_SIZE_LIMIT_INCOMPLETE_REASON
             message = f"Decompressed size exceeded limit ({stream_size} > {self.max_decompressed_bytes})"
         elif compressed_size > 0 and actual_ratio > self.max_decompression_ratio:
-            passed = False
             incomplete_reason = TAR_DECOMPRESSION_RATIO_LIMIT_INCOMPLETE_REASON
             message = f"Decompression ratio exceeded limit ({actual_ratio:.1f}x > {self.max_decompression_ratio:.1f}x)"
         elif emit_pass:
-            passed = True
             incomplete_reason = None
             message = f"Decompressed size/ratio are within limits ({stream_size} bytes, {actual_ratio:.1f}x)"
         else:
@@ -1389,7 +1379,6 @@ class TarScanner(BaseScanner):
 
         self._add_compressed_wrapper_limit_check(
             result,
-            passed=passed,
             path=path,
             message=message,
             decompressed_size=stream_size,
@@ -1398,10 +1387,9 @@ class TarScanner(BaseScanner):
             actual_ratio=actual_ratio,
             incomplete_reason=incomplete_reason,
         )
-        if not passed:
-            assert incomplete_reason is not None
+        if incomplete_reason is not None:
             mark_archive_scan_incomplete(result, incomplete_reason)
-        return not passed
+        return incomplete_reason is not None
 
     def _record_tar_stream_budget_exceeded(
         self,
@@ -1416,7 +1404,6 @@ class TarScanner(BaseScanner):
             actual_ratio = (exc.bytes_read / compressed_size) if compressed_size > 0 else 0.0
             self._add_compressed_wrapper_limit_check(
                 result,
-                passed=False,
                 path=path,
                 message=f"Decompressed size exceeded limit ({exc.bytes_read} > {exc.max_bytes})",
                 decompressed_size=exc.bytes_read,
@@ -1520,6 +1507,39 @@ class TarScanner(BaseScanner):
         self._record_compressed_tar_trailing_data(result, path)
         return False
 
+    def _add_entry_count_failure(self, result: ScanResult, path: str, entry_count: int) -> None:
+        result.add_check(
+            name="Entry Count Limit Check",
+            passed=False,
+            message=f"TAR file contains too many entries ({entry_count} > {self.max_entries})",
+            rule_code="S902",
+            severity=IssueSeverity.INFO,
+            location=path,
+            details={
+                "entries": entry_count,
+                "max_entries": self.max_entries,
+                "analysis_incomplete": True,
+                "scan_outcome_reason": TAR_ENTRY_COUNT_INCOMPLETE_REASON,
+            },
+        )
+
+    def _record_completed_limits(
+        self, result: ScanResult, path: str, entry_count: int, archive_uncompressed_size: int
+    ) -> None:
+        result.add_check(
+            name="Entry Count Limit Check",
+            passed=True,
+            message=f"Entry count ({entry_count}) is within limits",
+            location=path,
+            details={"entries": entry_count, "max_entries": self.max_entries},
+            rule_code=None,
+        )
+        self._add_tar_aggregate_size_check(
+            result,
+            path,
+            archive_uncompressed_size=archive_uncompressed_size,
+        )
+
     def _preflight_tar_archive(
         self,
         path: str,
@@ -1533,7 +1553,6 @@ class TarScanner(BaseScanner):
         compressed_size = self._effective_source_size(path, raw_file)
         projected_compressed_size = compressed_size
         compression_codec: str | None = None
-        consumed_size = 0
         archive_uncompressed_size = 0
         shared_budget = self._get_or_create_shared_budget()
         initial_member_bytes = shared_budget.member_bytes_consumed
@@ -1579,20 +1598,7 @@ class TarScanner(BaseScanner):
                     entry_count += 1
                     if entry_count > self.max_entries:
                         mark_archive_scan_incomplete(result, TAR_ENTRY_COUNT_INCOMPLETE_REASON)
-                        result.add_check(
-                            name="Entry Count Limit Check",
-                            passed=False,
-                            message=f"TAR file contains too many entries ({entry_count} > {self.max_entries})",
-                            rule_code="S902",
-                            severity=IssueSeverity.INFO,
-                            location=path,
-                            details={
-                                "entries": entry_count,
-                                "max_entries": self.max_entries,
-                                "analysis_incomplete": True,
-                                "scan_outcome_reason": TAR_ENTRY_COUNT_INCOMPLETE_REASON,
-                            },
-                        )
+                        self._add_entry_count_failure(result, path, entry_count)
                         return False
 
                     if member.size > 0:
@@ -1620,8 +1626,7 @@ class TarScanner(BaseScanner):
                             compressed_size=projected_compressed_size,
                         ):
                             return False
-                        consumed_size = max(consumed_size, bounded_stream.bytes_read)
-                        estimated_stream_size = self._finalize_tar_stream_size(consumed_size)
+                        estimated_stream_size = self._finalize_tar_stream_size(bounded_stream.bytes_read)
                         if self._record_compressed_stream_limit(
                             result,
                             path,
@@ -1634,35 +1639,23 @@ class TarScanner(BaseScanner):
                         ):
                             return False
 
-                if bounded_stream is not None:
-                    consumed_size = max(consumed_size, bounded_stream.bytes_read)
+                final_stream_size = bounded_stream.bytes_read if bounded_stream is not None else 0
 
-            result.add_check(
-                name="Entry Count Limit Check",
-                passed=True,
-                message=f"Entry count ({entry_count}) is within limits",
-                location=path,
-                details={"entries": entry_count, "max_entries": self.max_entries},
-                rule_code=None,
-            )
-            self._add_tar_aggregate_size_check(
-                result,
-                path,
-                passed=True,
-                archive_uncompressed_size=archive_uncompressed_size,
-            )
+            self._record_completed_limits(result, path, entry_count, archive_uncompressed_size)
 
-            if compression_codec is not None and bounded_stream is not None:
-                final_stream_size = consumed_size
-                if self._record_compressed_stream_limit(
+            if (
+                compression_codec is not None
+                and bounded_stream is not None
+                and self._record_compressed_stream_limit(
                     result,
-                    path=path,
+                    path,
                     stream_size=final_stream_size,
                     compressed_size=self._payload_compressed_size(bounded_stream, compressed_size),
                     compression_codec=compression_codec,
                     emit_pass=True,
-                ):
-                    return False
+                )
+            ):
+                return False
 
         except _TarStreamBudgetExceeded as exc:
             self._record_tar_stream_budget_exceeded(
@@ -1795,40 +1788,41 @@ class TarScanner(BaseScanner):
         )
 
         if self._is_empty_tar_archive(path, raw_file=raw_file):
-            result.add_check(
-                name="Entry Count Limit Check",
-                passed=True,
-                message="Entry count (0) is within limits",
-                location=path,
-                details={"entries": 0, "max_entries": self.max_entries},
-                rule_code=None,
-            )
-            self._add_tar_aggregate_size_check(
-                result,
-                path,
-                passed=True,
-                archive_uncompressed_size=0,
-            )
+            self._record_completed_limits(result, path, 0, 0)
             result.metadata["contents"] = contents
             result.finish(success=True)
             return result
 
         entry_count = 0
         archive_uncompressed_size = 0
-        entry_count_check_recorded = False
-        aggregate_size_check_recorded = False
         compressed_size = self._effective_source_size(path, raw_file)
         projected_compressed_size = compressed_size
         compression_codec: str | None = None
         bounded_stream: _TarBoundedStream | None = None
         shared_budget = self._get_or_create_shared_budget()
-        stream_budget_failed = False
         reached_eof = False
-        wrapper_integrity_failed = False
+        compressed_tail_complete = False
         symlink_targets: dict[str, str] = {}
         materialized_symlinks: dict[str, tarfile.TarInfo] = {}
         reachable_nemo_link_targets: dict[str, str] = {}
         link_resolution_budget = [_NEMO_ROUTE_MAX_LINK_RESOLUTION_VISITS]
+
+        def reserve(member: tarfile.TarInfo, work_size: int) -> bool:
+            nonlocal archive_uncompressed_size
+            archive_uncompressed_size, reserved = self._reserve_member_work(
+                result, path, member, shared_budget, archive_uncompressed_size, work_size=work_size
+            )
+            return reserved
+
+        def projection_exceeded(member: tarfile.TarInfo) -> bool:
+            return self._record_projected_compressed_member_limit(
+                result,
+                path,
+                member,
+                bounded_stream,
+                compression_codec=compression_codec,
+                compressed_size=projected_compressed_size,
+            )
 
         try:
             compressed_size = self._effective_compressed_source_size(path, raw_file)
@@ -1856,7 +1850,6 @@ class TarScanner(BaseScanner):
                         break
                     except _TarStreamBudgetExceeded as exc:
                         scan_complete = False
-                        stream_budget_failed = True
                         self._record_tar_stream_budget_exceeded(
                             result,
                             path,
@@ -1867,7 +1860,6 @@ class TarScanner(BaseScanner):
                         break
                     except _TarCompressedPhysicalTrailingData:
                         scan_complete = False
-                        wrapper_integrity_failed = True
                         self._record_compressed_tar_trailing_data(result, path)
                         break
                     except tarfile.TarError:
@@ -1896,11 +1888,10 @@ class TarScanner(BaseScanner):
                                     ),
                                 )
                                 break
+                        # Member limits are settled at EOF, even if draining the wrapper fails.
                         reached_eof = True
-                        if (
-                            compression_codec is not None
-                            and bounded_stream is not None
-                            and not self._drain_compressed_tar_tail(
+                        if compression_codec is not None and bounded_stream is not None:
+                            compressed_tail_complete = self._drain_compressed_tar_tail(
                                 tar,
                                 bounded_stream,
                                 result,
@@ -1908,29 +1899,14 @@ class TarScanner(BaseScanner):
                                 compressed_size=compressed_size,
                                 compression_codec=compression_codec,
                             )
-                        ):
-                            scan_complete = False
-                            wrapper_integrity_failed = True
+                            if not compressed_tail_complete:
+                                scan_complete = False
                         break
 
                     entry_count += 1
                     if entry_count > self.max_entries:
                         scan_complete = False
-                        entry_count_check_recorded = True
-                        result.add_check(
-                            name="Entry Count Limit Check",
-                            passed=False,
-                            message=f"TAR file contains too many entries ({entry_count} > {self.max_entries})",
-                            rule_code="S902",
-                            severity=IssueSeverity.INFO,
-                            location=path,
-                            details={
-                                "entries": entry_count,
-                                "max_entries": self.max_entries,
-                                "analysis_incomplete": True,
-                                "scan_outcome_reason": TAR_ENTRY_COUNT_INCOMPLETE_REASON,
-                            },
-                        )
+                        self._add_entry_count_failure(result, path, entry_count)
                         mark_archive_scan_incomplete(result, TAR_ENTRY_COUNT_INCOMPLETE_REASON)
                         break
 
@@ -1949,33 +1925,14 @@ class TarScanner(BaseScanner):
                             rule_code="S405",
                         )
                         if member.size > 0:
-                            archive_uncompressed_size, budget_reserved = self._reserve_member_work(
-                                result,
-                                path,
-                                member,
-                                shared_budget,
-                                archive_uncompressed_size,
-                                work_size=max(member.size, tar.offset - member.offset_data),
-                            )
-                            if not budget_reserved:
+                            work_size = max(member.size, tar.offset - member.offset_data)
+                            if not reserve(member, work_size) or projection_exceeded(member):
                                 scan_complete = False
-                                aggregate_size_check_recorded = True
-                                break
-
-                            if self._record_projected_compressed_member_limit(
-                                result,
-                                path,
-                                member,
-                                bounded_stream,
-                                compression_codec=compression_codec,
-                                compressed_size=projected_compressed_size,
-                            ):
-                                scan_complete = False
-                                stream_budget_failed = True
                                 break
                         continue
 
-                    if member.issym() or member.islnk():
+                    is_link = member.issym() or member.islnk()
+                    if is_link:
                         target = member.linkname
                         link_kind = "Symlink" if member.issym() else "Hard link"
                         if target:
@@ -1987,9 +1944,7 @@ class TarScanner(BaseScanner):
                             )
                         else:
                             target_safe = False
-                        link_rejected = False
                         if not target_safe:
-                            link_rejected = True
                             if is_absolute_archive_path(target) and is_critical_system_path(
                                 target, CRITICAL_SYSTEM_PATHS
                             ):
@@ -2007,27 +1962,14 @@ class TarScanner(BaseScanner):
                                 details={"target": target, "entry": name},
                                 rule_code="S406",
                             )
-                        elif is_absolute_archive_path(target) and is_critical_system_path(
-                            target, CRITICAL_SYSTEM_PATHS
-                        ):
-                            link_rejected = True
-                            result.add_check(
-                                name="Symlink Safety Validation",
-                                passed=False,
-                                message=f"{link_kind} {name} points to critical system path: {target}",
-                                severity=IssueSeverity.CRITICAL,
-                                location=f"{path}:{name}",
-                                details={"target": target, "entry": name},
-                                rule_code="S406",
-                            )
                         contents.append(
                             self._member_inventory_entry(
                                 path,
                                 member,
-                                scan_status="rejected" if link_rejected else "link_validated",
+                                scan_status="link_validated" if target_safe else "rejected",
                             )
                         )
-                        if not link_rejected and member.issym():
+                        if target_safe and member.issym():
                             try:
                                 destination_name = _resolve_safe_tar_path_through_symlinks(
                                     member.name,
@@ -2056,7 +1998,7 @@ class TarScanner(BaseScanner):
                                 materialized_symlinks[destination_name] = member
                                 if self._is_reachable_nemo_root_config(destination_name):
                                     reachable_nemo_link_targets[destination_name] = target_name
-                        elif not link_rejected:
+                        elif target_safe:
                             try:
                                 destination_name = _resolve_safe_tar_path_through_symlinks(
                                     member.name,
@@ -2118,42 +2060,21 @@ class TarScanner(BaseScanner):
                                 reachable_nemo_link_targets[destination_name] = (
                                     redirected_target or resolved_target_name
                                 )
-                        if not link_rejected and self._record_reachable_nemo_link_incomplete(
+                        if target_safe and self._record_reachable_nemo_link_incomplete(
                             result,
                             archive_path=path,
                             member=member,
                             effective_name=destination_name,
                         ):
                             scan_complete = False
-                        if member.size > 0:
-                            scan_complete = False
-                            self._record_unsupported_member_body(result, path, member)
-                            archive_uncompressed_size, budget_reserved = self._reserve_member_work(
-                                result,
-                                path,
-                                member,
-                                shared_budget,
-                                archive_uncompressed_size,
-                            )
-                            if not budget_reserved:
-                                aggregate_size_check_recorded = True
-                            break
-                        continue
 
-                    if member.isdir():
-                        contents.append(self._member_inventory_entry(path, member, scan_status="directory"))
+                    if is_link or member.isdir():
+                        if not is_link:
+                            contents.append(self._member_inventory_entry(path, member, scan_status="directory"))
                         if member.size > 0:
                             scan_complete = False
                             self._record_unsupported_member_body(result, path, member)
-                            archive_uncompressed_size, budget_reserved = self._reserve_member_work(
-                                result,
-                                path,
-                                member,
-                                shared_budget,
-                                archive_uncompressed_size,
-                            )
-                            if not budget_reserved:
-                                aggregate_size_check_recorded = True
+                            reserve(member, member.size)
                             break
                         continue
 
@@ -2167,27 +2088,8 @@ class TarScanner(BaseScanner):
                             reason=TAR_SPARSE_MEMBER_INCOMPLETE_REASON,
                             message=f"TAR sparse entry {name} was not extracted; sparse member coverage is incomplete",
                         )
-                        sparse_work_size = max(member.size, tar.offset - member.offset_data)
-                        archive_uncompressed_size, budget_reserved = self._reserve_member_work(
-                            result,
-                            path,
-                            member,
-                            shared_budget,
-                            archive_uncompressed_size,
-                            work_size=sparse_work_size,
-                        )
-                        if not budget_reserved:
-                            aggregate_size_check_recorded = True
-                            break
-                        if self._record_projected_compressed_member_limit(
-                            result,
-                            path,
-                            member,
-                            bounded_stream,
-                            compression_codec=compression_codec,
-                            compressed_size=projected_compressed_size,
-                        ):
-                            stream_budget_failed = True
+                        work_size = max(member.size, tar.offset - member.offset_data)
+                        if not reserve(member, work_size) or projection_exceeded(member):
                             break
                         if compression_codec is not None:
                             break
@@ -2207,40 +2109,15 @@ class TarScanner(BaseScanner):
                             ),
                         )
                         if member.size > 0:
-                            archive_uncompressed_size, budget_reserved = self._reserve_member_work(
-                                result,
-                                path,
-                                member,
-                                shared_budget,
-                                archive_uncompressed_size,
-                            )
-                            if not budget_reserved:
-                                aggregate_size_check_recorded = True
-
-                            stream_budget_exceeded = self._record_projected_compressed_member_limit(
-                                result,
-                                path,
-                                member,
-                                bounded_stream,
-                                compression_codec=compression_codec,
-                                compressed_size=projected_compressed_size,
-                            )
-                            if stream_budget_exceeded:
-                                stream_budget_failed = True
-                            if aggregate_size_check_recorded or stream_budget_exceeded:
+                            # Report both aggregate and stream failures for unsupported bodies.
+                            budget_reserved = reserve(member, member.size)
+                            stream_budget_exceeded = projection_exceeded(member)
+                            if not budget_reserved or stream_budget_exceeded:
                                 break
                         continue
 
-                    archive_uncompressed_size, budget_reserved = self._reserve_member_work(
-                        result,
-                        path,
-                        member,
-                        shared_budget,
-                        archive_uncompressed_size,
-                    )
-                    if not budget_reserved:
+                    if not reserve(member, member.size):
                         scan_complete = False
-                        aggregate_size_check_recorded = True
                         contents.append(
                             self._member_inventory_entry(
                                 path,
@@ -2251,16 +2128,8 @@ class TarScanner(BaseScanner):
                         )
                         break
 
-                    if self._record_projected_compressed_member_limit(
-                        result,
-                        path,
-                        member,
-                        bounded_stream,
-                        compression_codec=compression_codec,
-                        compressed_size=projected_compressed_size,
-                    ):
+                    if projection_exceeded(member):
                         scan_complete = False
-                        stream_budget_failed = True
                         contents.append(
                             self._member_inventory_entry(
                                 path,
@@ -2398,7 +2267,6 @@ class TarScanner(BaseScanner):
                                     os.rmdir(tmp_dir)
                     except _TarStreamBudgetExceeded as exc:
                         scan_complete = False
-                        stream_budget_failed = True
                         self._record_tar_stream_budget_exceeded(
                             result,
                             path,
@@ -2455,7 +2323,7 @@ class TarScanner(BaseScanner):
                         )
         except _TarStreamBudgetExceeded as exc:
             scan_complete = False
-            stream_budget_failed = True
+            compressed_tail_complete = False
             self._record_tar_stream_budget_exceeded(
                 result,
                 path,
@@ -2469,31 +2337,10 @@ class TarScanner(BaseScanner):
             scan_complete = False
             self._record_incomplete_tar_scan(result, path, exc)
 
-        if reached_eof and not entry_count_check_recorded:
-            result.add_check(
-                name="Entry Count Limit Check",
-                passed=True,
-                message=f"Entry count ({entry_count}) is within limits",
-                location=path,
-                details={"entries": entry_count, "max_entries": self.max_entries},
-                rule_code=None,
-            )
+        if reached_eof:
+            self._record_completed_limits(result, path, entry_count, archive_uncompressed_size)
 
-        if reached_eof and not aggregate_size_check_recorded:
-            self._add_tar_aggregate_size_check(
-                result,
-                path,
-                passed=True,
-                archive_uncompressed_size=archive_uncompressed_size,
-            )
-
-        if (
-            reached_eof
-            and compression_codec is not None
-            and bounded_stream is not None
-            and not stream_budget_failed
-            and not wrapper_integrity_failed
-        ):
+        if compressed_tail_complete and compression_codec is not None and bounded_stream is not None:
             final_stream_size = bounded_stream.bytes_read
             if self._record_compressed_stream_limit(
                 result,

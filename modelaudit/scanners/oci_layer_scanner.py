@@ -65,11 +65,7 @@ class _TarStreamMetrics:
     _payload_bytes_remaining: int = 0
     _payload_is_visible: bool = False
     _sparse_extension_pending: bool = False
-    _sparse_payload_bytes: int = 0
-    _payload_is_within_entry_limit: bool = False
-    _pax_payload: bytearray = field(default_factory=bytearray)
-    _pax_payload_bytes_remaining: int = 0
-    _pax_payload_type: bytes | None = None
+    _pax_payload: bytearray | None = None
     _ended: bool = False
     _invalid: bool = False
     pax_size_override_seen: bool = False
@@ -117,17 +113,19 @@ class _TarStreamMetrics:
             offset = record_end
         return size_override_seen
 
-    def _finish_pax_payload(self) -> None:
-        if self._pax_payload_type is None:
-            return
-        size_override = self._pax_payload_has_size_override(bytes(self._pax_payload))
-        if size_override is None:
-            self._invalid = True
-        elif size_override:
-            self.pax_size_override_seen = True
-        self._pax_payload.clear()
-        self._pax_payload_bytes_remaining = 0
-        self._pax_payload_type = None
+    def _record_entry(self) -> None:
+        if self._pax_payload is not None:
+            size_override = self._pax_payload_has_size_override(bytes(self._pax_payload))
+            if size_override is None:
+                self._invalid = True
+            elif size_override:
+                self.pax_size_override_seen = True
+            self._pax_payload = None
+        elif self._payload_is_visible:
+            self.visible_entries_completed += 1
+            if self.raw_entries <= self.max_entries:
+                self.visible_entries_within_limit += 1
+            self._payload_is_visible = False
 
     @property
     def is_complete(self) -> bool:
@@ -138,7 +136,7 @@ class _TarStreamMetrics:
             and not self._header
             and self._payload_bytes_remaining == 0
             and not self._sparse_extension_pending
-            and self._pax_payload_type is None
+            and self._pax_payload is None
         )
 
     def feed(self, data: bytes) -> None:
@@ -164,30 +162,17 @@ class _TarStreamMetrics:
                 if self.metadata_bytes > self.max_metadata_bytes:
                     self.metadata_limit_exceeded = True
                 self._sparse_extension_pending = bool(extension[504])
-                if not self._sparse_extension_pending:
-                    self._payload_bytes_remaining = self._sparse_payload_bytes
-                    self._sparse_payload_bytes = 0
-                    if self._payload_bytes_remaining == 0 and self._payload_is_visible:
-                        self.visible_entries_completed += 1
-                        self._payload_is_visible = False
                 continue
 
             if self._payload_bytes_remaining:
                 consumed = min(self._payload_bytes_remaining, len(data) - offset)
-                if self._pax_payload_bytes_remaining:
-                    pax_consumed = min(consumed, self._pax_payload_bytes_remaining)
-                    self._pax_payload.extend(data[offset : offset + pax_consumed])
-                    self._pax_payload_bytes_remaining -= pax_consumed
+                if self._pax_payload is not None:
+                    # tarfile may read PAX records in the padding too.
+                    self._pax_payload.extend(data[offset : offset + consumed])
                 self._payload_bytes_remaining -= consumed
                 offset += consumed
                 if self._payload_bytes_remaining == 0:
-                    self._finish_pax_payload()
-                    if self._payload_is_visible:
-                        self.visible_entries_completed += 1
-                        if self._payload_is_within_entry_limit:
-                            self.visible_entries_within_limit += 1
-                        self._payload_is_visible = False
-                        self._payload_is_within_entry_limit = False
+                    self._record_entry()
                 continue
 
             needed = tarfile.BLOCKSIZE - len(self._header)
@@ -224,15 +209,8 @@ class _TarStreamMetrics:
                 and not self.metadata_limit_exceeded
                 and payload_size <= self.max_metadata_bytes
             ):
-                self._pax_payload_type = info.type
-                self._pax_payload_bytes_remaining = padded_payload_size
-                self._pax_payload.clear()
-            else:
-                self._pax_payload_type = None
-                self._pax_payload_bytes_remaining = 0
-                self._pax_payload.clear()
+                self._pax_payload = bytearray()
             self._payload_is_visible = not is_hidden
-            self._payload_is_within_entry_limit = self.raw_entries <= self.max_entries
             self._payload_bytes_remaining = padded_payload_size
             sparse_structs: Any = getattr(info, "_sparse_structs", ())
             if (
@@ -242,32 +220,23 @@ class _TarStreamMetrics:
                 and bool(sparse_structs[1])
             ):
                 self._sparse_extension_pending = True
-                self._sparse_payload_bytes = self._payload_bytes_remaining
-                self._payload_bytes_remaining = 0
-            if self._payload_bytes_remaining == 0:
-                self._finish_pax_payload()
-                if self._payload_is_visible:
-                    self.visible_entries_completed += 1
-                    if self._payload_is_within_entry_limit:
-                        self.visible_entries_within_limit += 1
-                    self._payload_is_visible = False
-                    self._payload_is_within_entry_limit = False
+            # Extended GNU sparse headers occupy a visible slot before the
+            # extension blocks and physical body, which still consume their budgets.
+            if self._sparse_extension_pending or not self._payload_bytes_remaining:
+                self._record_entry()
 
 
 @dataclass
 class _GzipStreamMetrics:
     """Security-relevant metrics for a validated gzip stream."""
 
+    tar: _TarStreamMetrics
     compressed_size: int = 0
     decompressed_size: int = 0
     size_exceeded: bool = False
     ratio_exceeded: bool = False
-    ratio_compressed_size: int = 0
-    ratio_decompressed_size: int = 0
     member_count: int = 0
-    safe_tar_entries: int = 0
     failure: str | None = None
-    tar: _TarStreamMetrics | None = None
 
 
 @dataclass
@@ -572,27 +541,22 @@ class OciLayerScanner(BaseScanner):
 
                         ratio_compressed_size = metrics.compressed_size + member_compressed
                         if metrics.decompressed_size > self.max_decompressed_bytes:
-                            if metrics.tar is not None:
-                                safe_output_size = max(0, self.max_decompressed_bytes - decompressed_before)
-                                metrics.tar.feed(output[:safe_output_size])
-                                metrics.safe_tar_entries = metrics.tar.visible_entries_completed
+                            safe_output_size = max(0, self.max_decompressed_bytes - decompressed_before)
+                            metrics.tar.feed(output[:safe_output_size])
                             metrics.compressed_size = ratio_compressed_size
                             metrics.size_exceeded = True
                             return metrics
 
-                        if metrics.tar is not None:
-                            metrics.tar.feed(output)
+                        metrics.tar.feed(output)
                         if ratio_compressed_size > 0:
                             ratio = metrics.decompressed_size / ratio_compressed_size
                             if (
                                 metrics.decompressed_size >= self._MIN_PREFIX_RATIO_BYTES
                                 and ratio > self.max_decompression_ratio
                             ):
+                                # A prefix limit includes the consumed part of the current member.
+                                metrics.compressed_size = ratio_compressed_size
                                 metrics.ratio_exceeded = True
-                                metrics.ratio_compressed_size = ratio_compressed_size
-                                metrics.ratio_decompressed_size = metrics.decompressed_size
-                                if metrics.tar is not None:
-                                    metrics.safe_tar_entries = metrics.tar.visible_entries_completed
                                 return metrics
 
                         if decompressor.eof:
@@ -621,10 +585,6 @@ class OciLayerScanner(BaseScanner):
                     ratio = metrics.decompressed_size / metrics.compressed_size
                     if ratio > self.max_decompression_ratio:
                         metrics.ratio_exceeded = True
-                        metrics.ratio_compressed_size = metrics.compressed_size
-                        metrics.ratio_decompressed_size = metrics.decompressed_size
-                        if metrics.tar is not None:
-                            metrics.safe_tar_entries = metrics.tar.visible_entries_completed
                         return metrics
 
     @staticmethod
@@ -1314,7 +1274,7 @@ class OciLayerScanner(BaseScanner):
 
                 tar_metrics = gzip_metrics.tar
                 preflight_member_limit: int | None = None
-                if tar_metrics is not None and tar_metrics.pax_size_override_seen:
+                if tar_metrics.pax_size_override_seen:
                     scan_complete = False
                     _add_inconclusive_format_check(
                         result,
@@ -1334,7 +1294,7 @@ class OciLayerScanner(BaseScanner):
                     preflight_member_limit = tar_metrics.visible_entries_completed
                     if preflight_member_limit == 0:
                         continue
-                if tar_metrics is not None and tar_metrics.metadata_limit_exceeded:
+                if tar_metrics.metadata_limit_exceeded:
                     scan_complete = False
                     _add_inconclusive_format_check(
                         result,
@@ -1353,15 +1313,10 @@ class OciLayerScanner(BaseScanner):
                             "hidden_entries": tar_metrics.hidden_entries,
                         },
                     )
-                    metadata_member_limit = tar_metrics.visible_entries_completed
-                    if metadata_member_limit == 0:
+                    preflight_member_limit = tar_metrics.visible_entries_completed
+                    if preflight_member_limit == 0:
                         continue
-                    if preflight_member_limit is None:
-                        preflight_member_limit = metadata_member_limit
-                    else:
-                        preflight_member_limit = min(preflight_member_limit, metadata_member_limit)
 
-                compressed_budget_size = gzip_metrics.compressed_size or layer_size
                 if gzip_metrics.size_exceeded:
                     scan_complete = False
                     _add_inconclusive_format_check(
@@ -1376,17 +1331,17 @@ class OciLayerScanner(BaseScanner):
                         ),
                         details={
                             "decompressed_size": gzip_metrics.decompressed_size,
-                            "compressed_size": compressed_budget_size,
+                            "compressed_size": gzip_metrics.compressed_size or layer_size,
                             "max_decompressed_size": self.max_decompressed_bytes,
                         },
                     )
-                    preflight_member_limit = gzip_metrics.safe_tar_entries
+                    preflight_member_limit = tar_metrics.visible_entries_completed
                     if preflight_member_limit == 0:
                         continue
 
                 if gzip_metrics.ratio_exceeded:
                     scan_complete = False
-                    ratio = gzip_metrics.ratio_decompressed_size / gzip_metrics.ratio_compressed_size
+                    ratio = gzip_metrics.decompressed_size / gzip_metrics.compressed_size
                     _add_inconclusive_format_check(
                         result,
                         layer_location,
@@ -1398,24 +1353,17 @@ class OciLayerScanner(BaseScanner):
                             f"({ratio:.1f}x > {self.max_decompression_ratio:.1f}x)"
                         ),
                         details={
-                            "decompressed_size": gzip_metrics.ratio_decompressed_size,
-                            "compressed_size": gzip_metrics.ratio_compressed_size,
+                            "decompressed_size": gzip_metrics.decompressed_size,
+                            "compressed_size": gzip_metrics.compressed_size,
                             "max_ratio": self.max_decompression_ratio,
                             "actual_ratio": ratio,
                         },
                     )
-                    preflight_member_limit = gzip_metrics.safe_tar_entries
+                    preflight_member_limit = tar_metrics.visible_entries_completed
                     if preflight_member_limit == 0:
                         continue
 
-                if (
-                    tar_metrics is not None
-                    and not gzip_metrics.size_exceeded
-                    and not gzip_metrics.ratio_exceeded
-                    and not tar_metrics.pax_size_override_seen
-                    and not tar_metrics.metadata_limit_exceeded
-                    and not tar_metrics.is_complete
-                ):
+                if preflight_member_limit is None and not tar_metrics.is_complete:
                     scan_complete = False
                     _add_inconclusive_format_check(
                         result,
@@ -1432,23 +1380,11 @@ class OciLayerScanner(BaseScanner):
                             "hidden_entries": tar_metrics.hidden_entries,
                         },
                     )
-                    structure_member_limit = tar_metrics.visible_entries_completed
-                    if structure_member_limit == 0:
+                    preflight_member_limit = tar_metrics.visible_entries_completed
+                    if preflight_member_limit == 0:
                         continue
-                    if preflight_member_limit is None:
-                        preflight_member_limit = structure_member_limit
-                    else:
-                        preflight_member_limit = min(preflight_member_limit, structure_member_limit)
 
-                raw_entries_exceeded_limit = (
-                    tar_metrics is not None and tar_metrics.raw_entries > self.max_layer_entries
-                )
-                hidden_entry_hard_limit = max(self.max_layer_entries, self._MIN_MAX_HIDDEN_TAR_ENTRIES)
-                hidden_entry_hard_limit_exceeded = (
-                    tar_metrics is not None and tar_metrics.hidden_entries > hidden_entry_hard_limit
-                )
-                if raw_entries_exceeded_limit or hidden_entry_hard_limit_exceeded:
-                    assert tar_metrics is not None
+                if tar_metrics.raw_entries > self.max_layer_entries:
                     scan_complete = False
                     _add_inconclusive_format_check(
                         result,
@@ -1466,15 +1402,12 @@ class OciLayerScanner(BaseScanner):
                             "max_entries": self.max_layer_entries,
                         },
                     )
-                    if hidden_entry_hard_limit_exceeded:
+                    if tar_metrics.hidden_entries > max(self.max_layer_entries, self._MIN_MAX_HIDDEN_TAR_ENTRIES):
                         continue
-                    entry_member_limit = tar_metrics.visible_entries_within_limit
-                    if entry_member_limit == 0:
+                    # Only now narrow the completed prefix to entries within the raw header budget.
+                    preflight_member_limit = tar_metrics.visible_entries_within_limit
+                    if preflight_member_limit == 0:
                         continue
-                    if preflight_member_limit is None:
-                        preflight_member_limit = entry_member_limit
-                    else:
-                        preflight_member_limit = min(preflight_member_limit, entry_member_limit)
 
                 layer_entry_count = 0
                 extracted_member_bytes = 0

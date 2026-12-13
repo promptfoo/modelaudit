@@ -15,6 +15,7 @@ import zipfile
 from bisect import bisect_left
 from collections import deque
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar
 from urllib.parse import urlsplit
@@ -3174,24 +3175,96 @@ def _utf16_printable_suffix_start(blob: bytes, *, little_endian: bool) -> int:
     return pair_end - 2 * min(printable_count, null_count)
 
 
-def _iter_utf16_runtime_strings(
-    blob: bytes,
-    *,
-    little_endian: bool | None = None,
-    max_candidates: int | None = None,
-    ambiguity_state: list[bool] | None = None,
-) -> Iterator[bytes]:
-    byte_orders = (little_endian,) if little_endian is not None else (True, False)
+@dataclass
+class _RuntimeAnalysis:
+    """Evidence and independent work limits for one executable runtime."""
+
+    command_hits: set[str] = field(default_factory=set)
+    network_hits: set[str] = field(default_factory=set)
+    command_attempts: int = 0
+    network_attempts: int = 0
+    candidates_scanned: int = 0
+    correlated_signal_seen: bool = False
+    string_scan_limited: bool = False
+    candidate_scan_limited: bool = False
+    transfer_token_scan_limited: bool = False
+    transfer_option_ambiguous: bool = False
+    interpreter_token_scan_limited: bool = False
+    utf16_ambiguous: bool = False
+
+    def take_candidate(self) -> bool:
+        if self.candidates_scanned >= LLAMAFILE_RUNTIME_MAX_STRING_CANDIDATES:
+            self.candidate_scan_limited = True
+            return False
+        self.candidates_scanned += 1
+        return True
+
+    def retain(self, text: str, *, command: bool, network: bool) -> None:
+        # Duplicate evidence costs an attempt too. Render a shared hit only once.
+        command = command and self.command_attempts < LLAMAFILE_RUNTIME_MAX_EVIDENCE
+        network = network and self.network_attempts < LLAMAFILE_RUNTIME_MAX_EVIDENCE
+        if not command and not network:
+            return
+        self.command_attempts += int(command)
+        self.network_attempts += int(network)
+        evidence = _redacted_runtime_evidence(text)
+        if command:
+            self.command_hits.add(evidence)
+        if network:
+            self.network_hits.add(evidence)
+
+    def report(self, path: str, result: ScanResult) -> None:
+        if not self.command_hits and not self.network_hits:
+            return
+
+        correlated_hits = self.command_hits.intersection(self.network_hits)
+        if self.correlated_signal_seen:
+            severity = IssueSeverity.CRITICAL
+            message = "Executable runtime contains command execution and network indicators"
+        elif self.command_hits:
+            severity = IssueSeverity.WARNING
+            message = "Executable runtime contains command execution indicators"
+        else:
+            severity = IssueSeverity.INFO
+            message = "Executable runtime contains network indicators"
+
+        result.add_check(
+            name="Llamafile Runtime String Analysis",
+            passed=False,
+            message=message,
+            severity=severity,
+            location=path,
+            details={
+                "command_evidence": sorted(self.command_hits)[:5],
+                "network_evidence": sorted(self.network_hits)[:5],
+                "correlated_evidence": sorted(correlated_hits)[:5],
+            },
+        )
+
+
+def _visible_runtime_strings(blob: bytes, heredocs: list[tuple[int, int]]) -> Iterator[bytes]:
+    """Skip commands inside quoted heredoc bodies in both ordinary and oversized runs."""
+    index = 0
+    for start, raw_text in _iter_runtime_strings(blob):
+        while index < len(heredocs) and start >= heredocs[index][1]:
+            index += 1
+        if index < len(heredocs) and heredocs[index][0] <= start < heredocs[index][1]:
+            continue
+        yield raw_text
+
+
+def _iter_utf16_runtime_strings(blob: bytes, analysis: _RuntimeAnalysis) -> Iterator[bytes]:
+    # Keep one extra candidate per order to detect exhaustion after resolving overlaps.
+    max_candidates = max(0, LLAMAFILE_RUNTIME_MAX_STRING_CANDIDATES - analysis.candidates_scanned)
     candidates: list[tuple[int, int, bytes, bool]] = []
-    for byte_order in byte_orders:
+    for byte_order in (True, False):
         pattern = UTF16LE_PRINTABLE_TEXT_RE if byte_order else UTF16BE_PRINTABLE_TEXT_RE
         character_offset = 0 if byte_order else 1
         for order_candidates, match in enumerate(pattern.finditer(blob), start=1):
             candidates.append((match.start(), match.end(), match.group()[character_offset::2], byte_order))
-            if max_candidates is not None and order_candidates > max_candidates:
+            if order_candidates > max_candidates:
                 break
 
-    selected_count = 0
     previous_byte_order: bool | None = None
     previous_end = -1
     group_end = -1
@@ -3239,8 +3312,7 @@ def _iter_utf16_runtime_strings(
                         outer = [min(outer, key=lambda candidate: (candidate[0], candidate[1]))]
                         equivalent_decoding = True
                     else:
-                        if ambiguity_state is not None:
-                            ambiguity_state[0] = True
+                        analysis.utf16_ambiguous = True
                         outer = []
 
         byte_orders_seen = {candidate[3] for candidate in outer}
@@ -3256,9 +3328,6 @@ def _iter_utf16_runtime_strings(
             if group:
                 for selected in select_group():
                     yield selected[2]
-                    selected_count += 1
-                    if max_candidates is not None and selected_count > max_candidates:
-                        return
             group = [candidate]
             group_end = end
             continue
@@ -3267,9 +3336,6 @@ def _iter_utf16_runtime_strings(
     if group:
         for selected in select_group():
             yield selected[2]
-            selected_count += 1
-            if max_candidates is not None and selected_count > max_candidates:
-                return
 
 
 class LlamafileScanner(BaseScanner):
@@ -3940,6 +4006,17 @@ class LlamafileScanner(BaseScanner):
                 else:
                     result.metadata[key] = value
 
+        def record_coverage_gap(reason: str, name: str, message: str, **details: Any) -> None:
+            self._mark_inconclusive(result, reason)
+            result.add_check(
+                name=name,
+                passed=False,
+                message=message,
+                severity=IssueSeverity.INFO,
+                location=path,
+                details={"analysis_incomplete": True, "scan_outcome_reason": reason, **details},
+            )
+
         if not gguf_candidates and zip_payload is None:
             payload_bytes_scanned, _, _ = self._scan_embedded_payload(
                 path_obj,
@@ -3950,82 +4027,47 @@ class LlamafileScanner(BaseScanner):
             result.metadata["embedded_payload_candidate_offsets"] = gguf_candidates
         if len(boundary_candidates) > 1:
             result.metadata["embedded_payload_boundary_candidates"] = boundary_candidates
-            self._mark_inconclusive(result, LLAMAFILE_GGUF_AMBIGUOUS_PAYLOAD_REASON)
-            result.add_check(
-                name="Llamafile Embedded Payload Disambiguation",
-                passed=False,
-                message="Multiple plausible embedded GGUF payload boundaries were found",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": LLAMAFILE_GGUF_AMBIGUOUS_PAYLOAD_REASON,
-                    "candidate_count": len(boundary_candidates),
-                    "candidate_offsets": boundary_candidates[:LLAMAFILE_GGUF_MAX_PAYLOAD_CANDIDATE_SCANS],
-                },
+            record_coverage_gap(
+                LLAMAFILE_GGUF_AMBIGUOUS_PAYLOAD_REASON,
+                "Llamafile Embedded Payload Disambiguation",
+                "Multiple plausible embedded GGUF payload boundaries were found",
+                candidate_count=len(boundary_candidates),
+                candidate_offsets=boundary_candidates[:LLAMAFILE_GGUF_MAX_PAYLOAD_CANDIDATE_SCANS],
             )
         if gguf_header_limit_exceeded:
-            self._mark_inconclusive(result, LLAMAFILE_GGUF_HEADER_LIMIT_REASON)
-            result.add_check(
-                name="Llamafile Embedded GGUF Header Resource Limits",
-                passed=False,
-                message="Embedded GGUF header declares resource counts above the structural probe limit",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": LLAMAFILE_GGUF_HEADER_LIMIT_REASON,
-                    "max_tensor_count": 10_000_000,
-                    "max_metadata_count": 10_000_000,
-                },
+            record_coverage_gap(
+                LLAMAFILE_GGUF_HEADER_LIMIT_REASON,
+                "Llamafile Embedded GGUF Header Resource Limits",
+                "Embedded GGUF header declares resource counts above the structural probe limit",
+                max_tensor_count=10_000_000,
+                max_metadata_count=10_000_000,
             )
         if gguf_header_incomplete and not gguf_candidates:
-            self._mark_inconclusive(result, LLAMAFILE_GGUF_HEADER_INCOMPLETE_REASON)
-            result.add_check(
-                name="Llamafile Embedded GGUF Header Integrity",
-                passed=False,
-                message="Embedded GGUF marker is truncated before its complete header",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": LLAMAFILE_GGUF_HEADER_INCOMPLETE_REASON,
-                    "required_header_bytes": 24,
-                },
+            record_coverage_gap(
+                LLAMAFILE_GGUF_HEADER_INCOMPLETE_REASON,
+                "Llamafile Embedded GGUF Header Integrity",
+                "Embedded GGUF marker is truncated before its complete header",
+                required_header_bytes=24,
             )
         zip_member_scan_incomplete = compressed_zip_gguf or (
             payload_size is not None and selected_payload_bytes_scanned < payload_size
         )
         if zip_member_scan_incomplete:
-            self._mark_inconclusive(result, LLAMAFILE_GGUF_ZIP_MEMBER_INCOMPLETE_REASON)
-            result.add_check(
-                name="Llamafile Embedded ZIP GGUF Polyglot Coverage",
-                passed=False,
-                message="Embedded ZIP GGUF member could not be fully probed for trailing polyglot payloads",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": LLAMAFILE_GGUF_ZIP_MEMBER_INCOMPLETE_REASON,
-                    "compressed_member": compressed_zip_gguf,
-                    "max_scan_bytes": self.max_payload_scan_bytes,
-                },
+            record_coverage_gap(
+                LLAMAFILE_GGUF_ZIP_MEMBER_INCOMPLETE_REASON,
+                "Llamafile Embedded ZIP GGUF Polyglot Coverage",
+                "Embedded ZIP GGUF member could not be fully probed for trailing polyglot payloads",
+                compressed_member=compressed_zip_gguf,
+                max_scan_bytes=self.max_payload_scan_bytes,
             )
         if gguf_candidate_scan_limited:
-            self._mark_inconclusive(result, LLAMAFILE_GGUF_CANDIDATE_SCAN_LIMIT_REASON)
-            result.add_check(
-                name="Llamafile Embedded Payload Candidate Coverage",
-                passed=False,
-                message="Embedded GGUF candidate count exceeded the bounded structural probe limit",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": LLAMAFILE_GGUF_CANDIDATE_SCAN_LIMIT_REASON,
-                    "max_candidates": LLAMAFILE_GGUF_MAX_HEADER_CANDIDATES,
-                    "max_header_candidates": LLAMAFILE_GGUF_MAX_HEADER_CANDIDATES,
-                    "max_payload_candidate_scans": LLAMAFILE_GGUF_MAX_PAYLOAD_CANDIDATE_SCANS,
-                },
+            record_coverage_gap(
+                LLAMAFILE_GGUF_CANDIDATE_SCAN_LIMIT_REASON,
+                "Llamafile Embedded Payload Candidate Coverage",
+                "Embedded GGUF candidate count exceeded the bounded structural probe limit",
+                max_candidates=LLAMAFILE_GGUF_MAX_HEADER_CANDIDATES,
+                max_header_candidates=LLAMAFILE_GGUF_MAX_HEADER_CANDIDATES,
+                max_payload_candidate_scans=LLAMAFILE_GGUF_MAX_PAYLOAD_CANDIDATE_SCANS,
             )
         trusted_zip_boundary = (
             zip_payload is not None
@@ -4048,19 +4090,12 @@ class LlamafileScanner(BaseScanner):
             and zip_payload is None
             and not trusted_mapped_boundary
         ):
-            self._mark_inconclusive(result, LLAMAFILE_PAYLOAD_SCAN_LIMIT_REASON)
-            result.add_check(
-                name="Llamafile Embedded Payload Coverage",
-                passed=False,
-                message="Embedded payload discovery stopped at the bounded scan window",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": LLAMAFILE_PAYLOAD_SCAN_LIMIT_REASON,
-                    "max_scan_bytes": self.max_payload_scan_bytes,
-                    "payload_bytes_omitted": file_size - payload_discovery_end,
-                },
+            record_coverage_gap(
+                LLAMAFILE_PAYLOAD_SCAN_LIMIT_REASON,
+                "Llamafile Embedded Payload Coverage",
+                "Embedded payload discovery stopped at the bounded scan window",
+                max_scan_bytes=self.max_payload_scan_bytes,
+                payload_bytes_omitted=file_size - payload_discovery_end,
             )
         if gguf_offset is not None and torch7_offset is None:
             torch7_offset = self._find_embedded_torch7_offset(
@@ -4092,20 +4127,9 @@ class LlamafileScanner(BaseScanner):
             runtime_end = file_size
         runtime_scan_end = min(runtime_end, max(0, self.max_payload_scan_bytes))
         runtime_preview_blobs = [
-            blob[: runtime_scan_end - start]
-            for start, blob in runtime_blobs
-            if start < runtime_scan_end and runtime_scan_end - start > 0
+            blob[: runtime_scan_end - start] for start, blob in runtime_blobs if start < runtime_scan_end
         ]
-        (
-            runtime_stream_bytes,
-            runtime_stream_error,
-            runtime_string_scan_limited,
-            runtime_string_candidate_limited,
-            runtime_transfer_token_limited,
-            runtime_transfer_option_ambiguous,
-            runtime_interpreter_token_limited,
-            runtime_utf16_ambiguous,
-        ) = self._scan_runtime_strings_streaming(
+        runtime_stream_bytes, runtime_stream_error, runtime = self._scan_runtime_strings_streaming(
             path_obj,
             runtime_scan_end,
             runtime_preview_blobs,
@@ -4138,110 +4162,61 @@ class LlamafileScanner(BaseScanner):
                 details=details,
             )
 
-        if runtime_string_scan_limited:
-            self._mark_inconclusive(result, LLAMAFILE_RUNTIME_STRING_SCAN_LIMIT_REASON)
-            result.add_check(
-                name="Llamafile Runtime String Coverage",
-                passed=False,
-                message="Runtime printable string exceeded the bounded cross-chunk analysis window",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": LLAMAFILE_RUNTIME_STRING_SCAN_LIMIT_REASON,
-                    "max_string_bytes": LLAMAFILE_RUNTIME_STREAM_MAX_STRING_BYTES,
-                },
+        if runtime.string_scan_limited:
+            record_coverage_gap(
+                LLAMAFILE_RUNTIME_STRING_SCAN_LIMIT_REASON,
+                "Llamafile Runtime String Coverage",
+                "Runtime printable string exceeded the bounded cross-chunk analysis window",
+                max_string_bytes=LLAMAFILE_RUNTIME_STREAM_MAX_STRING_BYTES,
             )
 
-        if runtime_string_candidate_limited:
-            self._mark_inconclusive(result, LLAMAFILE_RUNTIME_STRING_CANDIDATE_LIMIT_REASON)
-            result.add_check(
-                name="Llamafile Runtime String Candidate Coverage",
-                passed=False,
-                message="Runtime printable-string candidate count exceeded the bounded analysis limit",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": LLAMAFILE_RUNTIME_STRING_CANDIDATE_LIMIT_REASON,
-                    "max_candidates": LLAMAFILE_RUNTIME_MAX_STRING_CANDIDATES,
-                },
+        if runtime.candidate_scan_limited:
+            record_coverage_gap(
+                LLAMAFILE_RUNTIME_STRING_CANDIDATE_LIMIT_REASON,
+                "Llamafile Runtime String Candidate Coverage",
+                "Runtime printable-string candidate count exceeded the bounded analysis limit",
+                max_candidates=LLAMAFILE_RUNTIME_MAX_STRING_CANDIDATES,
             )
 
-        if runtime_transfer_token_limited:
-            self._mark_inconclusive(result, LLAMAFILE_RUNTIME_TRANSFER_TOKEN_LIMIT_REASON)
-            result.add_check(
-                name="Llamafile Runtime Transfer Command Coverage",
-                passed=False,
-                message="Runtime transfer command exceeded the bounded token analysis limit",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": LLAMAFILE_RUNTIME_TRANSFER_TOKEN_LIMIT_REASON,
-                    "max_tokens": LLAMAFILE_RUNTIME_MAX_TRANSFER_TOKENS,
-                },
+        if runtime.transfer_token_scan_limited:
+            record_coverage_gap(
+                LLAMAFILE_RUNTIME_TRANSFER_TOKEN_LIMIT_REASON,
+                "Llamafile Runtime Transfer Command Coverage",
+                "Runtime transfer command exceeded the bounded token analysis limit",
+                max_tokens=LLAMAFILE_RUNTIME_MAX_TRANSFER_TOKENS,
             )
 
-        if runtime_transfer_option_ambiguous:
-            self._mark_inconclusive(result, LLAMAFILE_RUNTIME_TRANSFER_OPTION_AMBIGUOUS_REASON)
-            result.add_check(
-                name="Llamafile Runtime Transfer Option Analysis",
-                passed=False,
-                message="Runtime transfer command used an option with ambiguous argument arity",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": LLAMAFILE_RUNTIME_TRANSFER_OPTION_AMBIGUOUS_REASON,
-                },
+        if runtime.transfer_option_ambiguous:
+            record_coverage_gap(
+                LLAMAFILE_RUNTIME_TRANSFER_OPTION_AMBIGUOUS_REASON,
+                "Llamafile Runtime Transfer Option Analysis",
+                "Runtime transfer command used an option with ambiguous argument arity",
             )
 
-        if runtime_interpreter_token_limited:
-            self._mark_inconclusive(result, LLAMAFILE_RUNTIME_INTERPRETER_TOKEN_LIMIT_REASON)
-            result.add_check(
-                name="Llamafile Runtime Interpreter Command Coverage",
-                passed=False,
-                message="Runtime interpreter command exceeded the bounded argument analysis limit",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": LLAMAFILE_RUNTIME_INTERPRETER_TOKEN_LIMIT_REASON,
-                    "max_tokens": LLAMAFILE_RUNTIME_MAX_INTERPRETER_TOKENS,
-                },
+        if runtime.interpreter_token_scan_limited:
+            record_coverage_gap(
+                LLAMAFILE_RUNTIME_INTERPRETER_TOKEN_LIMIT_REASON,
+                "Llamafile Runtime Interpreter Command Coverage",
+                "Runtime interpreter command exceeded the bounded argument analysis limit",
+                max_tokens=LLAMAFILE_RUNTIME_MAX_INTERPRETER_TOKENS,
             )
 
-        if runtime_utf16_ambiguous:
-            self._mark_inconclusive(result, LLAMAFILE_RUNTIME_UTF16_AMBIGUOUS_REASON)
-            result.add_check(
-                name="Llamafile Runtime UTF-16 Analysis",
-                passed=False,
-                message="Runtime bytes had conflicting UTF-16 byte-order interpretations",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": LLAMAFILE_RUNTIME_UTF16_AMBIGUOUS_REASON,
-                },
+        if runtime.utf16_ambiguous:
+            record_coverage_gap(
+                LLAMAFILE_RUNTIME_UTF16_AMBIGUOUS_REASON,
+                "Llamafile Runtime UTF-16 Analysis",
+                "Runtime bytes had conflicting UTF-16 byte-order interpretations",
             )
 
         if runtime_scan_end < runtime_end:
-            self._mark_inconclusive(result, LLAMAFILE_RUNTIME_SCAN_LIMIT_REASON)
-            result.add_check(
-                name="Llamafile Runtime Coverage",
-                passed=False,
-                message="Executable runtime extends beyond the bounded streaming scan window",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": LLAMAFILE_RUNTIME_SCAN_LIMIT_REASON,
-                    "max_scan_bytes": self.max_payload_scan_bytes,
-                    "runtime_bytes_scanned": runtime_stream_bytes,
-                    "runtime_bytes_total": runtime_end,
-                    "runtime_bytes_omitted": runtime_end - runtime_scan_end,
-                },
+            record_coverage_gap(
+                LLAMAFILE_RUNTIME_SCAN_LIMIT_REASON,
+                "Llamafile Runtime Coverage",
+                "Executable runtime extends beyond the bounded streaming scan window",
+                max_scan_bytes=self.max_payload_scan_bytes,
+                runtime_bytes_scanned=runtime_stream_bytes,
+                runtime_bytes_total=runtime_end,
+                runtime_bytes_omitted=runtime_end - runtime_scan_end,
             )
 
         raw_gguf_zip_dispatched = zip_payload is None and selected_gguf_zip_dispatched
@@ -4260,14 +4235,11 @@ class LlamafileScanner(BaseScanner):
         return result
 
     @staticmethod
-    def _is_known_runtime_string(text: str, *, command_signal: bool | None = None) -> bool:
+    def _is_known_runtime_string(text: str, *, command_signal: bool) -> bool:
         """Return True if the string matches a known-safe llamafile runtime pattern."""
         lowered = text.lower()
         if lowered in LLAMAFILE_RUNTIME_SAFE_EXACT_LOWER:
             return True
-        if command_signal is None:
-            # Return whether text contains command-shaped execution syntax.
-            command_signal = _runtime_text_signals(text)[0]
         if command_signal:
             return False
 
@@ -4292,39 +4264,24 @@ class LlamafileScanner(BaseScanner):
                 return True
         return False
 
-    @staticmethod
-    def _add_bounded_runtime_evidence(hits: set[str], evidence: str) -> None:
-        if len(hits) < LLAMAFILE_RUNTIME_MAX_EVIDENCE:
-            hits.add(evidence)
-
     def _runtime_string_hits(
         self,
         blob: bytes,
+        analysis: _RuntimeAnalysis,
         *,
         max_string_bytes: int | None = None,
-        command_evidence_budget: int = LLAMAFILE_RUNTIME_MAX_EVIDENCE,
-        network_evidence_budget: int = LLAMAFILE_RUNTIME_MAX_EVIDENCE,
-        candidate_budget: int = LLAMAFILE_RUNTIME_MAX_STRING_CANDIDATES,
-    ) -> tuple[set[str], set[str], bool, bool, bool, bool, bool, int, int, int, bool]:
-        command_hits: set[str] = set()
-        network_hits: set[str] = set()
+        candidate_precounted: bool = False,
+    ) -> bool:
+        """Analyze one blob and report whether this blob needs oversized-string recovery."""
         runtime_text = _normalize_shell_line_continuations(blob.decode("latin-1"))
         analysis_blob = runtime_text.encode("latin-1")
         string_scan_limited = bool(
             max_string_bytes == LLAMAFILE_RUNTIME_STREAM_MAX_STRING_BYTES
             and OVERSIZED_PRINTABLE_TEXT_RE.search(analysis_blob)
         )
-        candidate_scan_limited = False
-        transfer_token_scan_limited = False
-        transfer_option_ambiguous = False
-        interpreter_token_scan_limited = False
-        command_evidence_attempts = 0
-        network_evidence_attempts = 0
-        candidates_scanned = 0
-        correlated_signal_seen = False
+        analysis.string_scan_limited |= string_scan_limited
         lowered_blob = analysis_blob.lower()
         quoted_heredoc_spans = _quoted_heredoc_body_spans(runtime_text)
-        heredoc_span_index = 0
         has_transfer_hint = TRANSFER_COMMAND_WORD_RE.search(runtime_text) is not None
         interpreter_start, interpreter_hint_limited = _interpreter_command_analysis(runtime_text)
         has_command_signal = any(hint in lowered_blob for hint in COMMAND_HINTS) and (
@@ -4341,37 +4298,19 @@ class LlamafileScanner(BaseScanner):
             or has_transfer_hint
             or _remote_runtime_fragment_analysis(runtime_text)[0]
         )
-        if not has_command_signal:
-            command_evidence_budget = 0
-        if not has_network_signal:
-            network_evidence_budget = 0
-        if (
-            command_evidence_budget <= 0
-            and network_evidence_budget <= 0
-            and not (has_command_signal and has_network_signal)
-            and not interpreter_hint_limited
+        if not (
+            (has_command_signal and analysis.command_attempts < LLAMAFILE_RUNTIME_MAX_EVIDENCE)
+            or (has_network_signal and analysis.network_attempts < LLAMAFILE_RUNTIME_MAX_EVIDENCE)
+            or (has_command_signal and has_network_signal)
+            or interpreter_hint_limited
         ):
-            return set(), set(), string_scan_limited, candidate_scan_limited, False, False, False, 0, 0, 0, False
+            return string_scan_limited
 
-        for match_start, raw_text in _iter_runtime_strings(analysis_blob):
-            while (
-                heredoc_span_index < len(quoted_heredoc_spans)
-                and match_start >= quoted_heredoc_spans[heredoc_span_index][1]
-            ):
-                heredoc_span_index += 1
-            if (
-                heredoc_span_index < len(quoted_heredoc_spans)
-                and quoted_heredoc_spans[heredoc_span_index][0]
-                <= match_start
-                < quoted_heredoc_spans[heredoc_span_index][1]
-            ):
-                continue
-            if candidates_scanned >= candidate_budget:
-                candidate_scan_limited = True
+        for raw_text in _visible_runtime_strings(analysis_blob, quoted_heredoc_spans):
+            if not candidate_precounted and not analysis.take_candidate():
                 break
-            candidates_scanned += 1
             if max_string_bytes is not None and len(raw_text) > max_string_bytes:
-                string_scan_limited = True
+                analysis.string_scan_limited = string_scan_limited = True
                 raw_text = raw_text[:max_string_bytes]
             text = raw_text.decode("utf-8", errors="ignore").strip()
             (
@@ -4381,202 +4320,39 @@ class LlamafileScanner(BaseScanner):
                 option_ambiguous,
                 interpreter_tokens_limited,
             ) = _runtime_text_signals(text)
-            transfer_token_scan_limited |= token_scan_limited
-            transfer_option_ambiguous |= option_ambiguous
-            interpreter_token_scan_limited |= interpreter_tokens_limited
+            analysis.transfer_token_scan_limited |= token_scan_limited
+            analysis.transfer_option_ambiguous |= option_ambiguous
+            analysis.interpreter_token_scan_limited |= interpreter_tokens_limited
             if self._is_known_runtime_string(text, command_signal=has_command_token):
                 continue
-            correlated_signal_seen |= has_command_token and has_network_token
-            if not has_command_token and not has_network_token:
-                continue
-
-            retain_command = has_command_token and command_evidence_attempts < command_evidence_budget
-            retain_network = has_network_token and network_evidence_attempts < network_evidence_budget
-            if not retain_command and not retain_network:
-                continue
-            command_evidence_attempts += int(retain_command)
-            network_evidence_attempts += int(retain_network)
-            redacted_text = _redacted_runtime_evidence(text)
-            if retain_command:
-                self._add_bounded_runtime_evidence(command_hits, redacted_text)
-            if retain_network:
-                self._add_bounded_runtime_evidence(network_hits, redacted_text)
-
-        return (
-            command_hits,
-            network_hits,
-            string_scan_limited,
-            candidate_scan_limited,
-            transfer_token_scan_limited,
-            transfer_option_ambiguous,
-            interpreter_token_scan_limited,
-            command_evidence_attempts,
-            network_evidence_attempts,
-            candidates_scanned,
-            correlated_signal_seen,
-        )
-
-    def _merge_runtime_string_hits(
-        self,
-        blob: bytes,
-        command_hits: set[str],
-        network_hits: set[str],
-        *,
-        max_string_bytes: int | None = None,
-        command_evidence_budget: int = LLAMAFILE_RUNTIME_MAX_EVIDENCE,
-        network_evidence_budget: int = LLAMAFILE_RUNTIME_MAX_EVIDENCE,
-        candidate_budget: int = LLAMAFILE_RUNTIME_MAX_STRING_CANDIDATES,
-    ) -> tuple[bool, bool, bool, bool, bool, int, int, int, bool]:
-        (
-            new_command_hits,
-            new_network_hits,
-            string_scan_limited,
-            candidate_scan_limited,
-            transfer_token_scan_limited,
-            transfer_option_ambiguous,
-            interpreter_token_scan_limited,
-            command_attempts,
-            network_attempts,
-            candidates_scanned,
-            correlated_signal_seen,
-        ) = self._runtime_string_hits(
-            blob,
-            max_string_bytes=max_string_bytes,
-            command_evidence_budget=command_evidence_budget,
-            network_evidence_budget=network_evidence_budget,
-            candidate_budget=candidate_budget,
-        )
-        for evidence in new_command_hits:
-            self._add_bounded_runtime_evidence(command_hits, evidence)
-        for evidence in new_network_hits:
-            self._add_bounded_runtime_evidence(network_hits, evidence)
-        return (
-            string_scan_limited,
-            candidate_scan_limited,
-            transfer_token_scan_limited,
-            transfer_option_ambiguous,
-            interpreter_token_scan_limited,
-            command_attempts,
-            network_attempts,
-            candidates_scanned,
-            correlated_signal_seen,
-        )
-
-    def _merge_utf16_runtime_string_hits(
-        self,
-        blob: bytes,
-        command_hits: set[str],
-        network_hits: set[str],
-        *,
-        little_endian: bool | None = None,
-        command_evidence_budget: int = LLAMAFILE_RUNTIME_MAX_EVIDENCE,
-        network_evidence_budget: int = LLAMAFILE_RUNTIME_MAX_EVIDENCE,
-        candidate_budget: int = LLAMAFILE_RUNTIME_MAX_STRING_CANDIDATES,
-    ) -> tuple[bool, bool, bool, bool, bool, bool, int, int, int, bool]:
-        string_scan_limited = False
-        candidate_scan_limited = False
-        transfer_token_scan_limited = False
-        transfer_option_ambiguous = False
-        interpreter_token_scan_limited = False
-        utf16_ambiguity_state = [False]
-        command_attempts = 0
-        network_attempts = 0
-        candidates_scanned = 0
-        correlated_signal_seen = False
-        for decoded in _iter_utf16_runtime_strings(
-            blob,
-            little_endian=little_endian,
-            max_candidates=candidate_budget,
-            ambiguity_state=utf16_ambiguity_state,
-        ):
-            if candidates_scanned >= candidate_budget:
-                candidate_scan_limited = True
-                return (
-                    string_scan_limited,
-                    candidate_scan_limited,
-                    transfer_token_scan_limited,
-                    transfer_option_ambiguous,
-                    interpreter_token_scan_limited,
-                    utf16_ambiguity_state[0],
-                    command_attempts,
-                    network_attempts,
-                    candidates_scanned,
-                    correlated_signal_seen,
-                )
-            (
-                limited,
-                candidates_limited,
-                tokens_limited,
-                option_ambiguous,
-                interpreter_tokens_limited,
-                new_command_attempts,
-                new_network_attempts,
-                _,
-                correlated,
-            ) = self._merge_runtime_string_hits(
-                decoded,
-                command_hits,
-                network_hits,
-                max_string_bytes=LLAMAFILE_RUNTIME_STREAM_MAX_STRING_BYTES,
-                command_evidence_budget=max(0, command_evidence_budget - command_attempts),
-                network_evidence_budget=max(0, network_evidence_budget - network_attempts),
-                candidate_budget=1,
+            analysis.correlated_signal_seen |= has_command_token and has_network_token
+            analysis.retain(
+                text,
+                command=has_command_signal and has_command_token,
+                network=has_network_signal and has_network_token,
             )
-            string_scan_limited |= limited
-            candidate_scan_limited |= candidates_limited
-            transfer_token_scan_limited |= tokens_limited
-            transfer_option_ambiguous |= option_ambiguous
-            interpreter_token_scan_limited |= interpreter_tokens_limited
-            command_attempts += new_command_attempts
-            network_attempts += new_network_attempts
-            candidates_scanned += 1
-            correlated_signal_seen |= correlated
-        return (
-            string_scan_limited,
-            candidate_scan_limited,
-            transfer_token_scan_limited,
-            transfer_option_ambiguous,
-            interpreter_token_scan_limited,
-            utf16_ambiguity_state[0],
-            command_attempts,
-            network_attempts,
-            candidates_scanned,
-            correlated_signal_seen,
-        )
+        return string_scan_limited
 
-    def _merge_oversized_runtime_command_hits(
-        self,
-        blob: bytes,
-        command_hits: set[str],
-        network_hits: set[str],
-        *,
-        command_evidence_budget: int = LLAMAFILE_RUNTIME_MAX_EVIDENCE,
-        network_evidence_budget: int = LLAMAFILE_RUNTIME_MAX_EVIDENCE,
-    ) -> tuple[int, int, bool]:
+    def _merge_utf16_runtime_string_hits(self, blob: bytes, analysis: _RuntimeAnalysis) -> None:
+        for decoded in _iter_utf16_runtime_strings(blob, analysis):
+            # Each decoded run is one ASCII candidate, even if it misses the hint filter.
+            if not analysis.take_candidate():
+                break
+            self._runtime_string_hits(
+                decoded,
+                analysis,
+                max_string_bytes=LLAMAFILE_RUNTIME_STREAM_MAX_STRING_BYTES,
+                candidate_precounted=True,
+            )
+
+    def _merge_oversized_runtime_command_hits(self, blob: bytes, analysis: _RuntimeAnalysis) -> None:
         """Retain command evidence even when a printable run exceeds the bounded carry."""
         runtime_text = _normalize_shell_line_continuations(blob.decode("latin-1"))
         analysis_blob = runtime_text.encode("latin-1")
         lowered_blob = analysis_blob.lower()
         if not any(hint in lowered_blob for hint in COMMAND_HINTS):
-            return 0, 0, False
-        command_evidence_attempts = 0
-        network_evidence_attempts = 0
-        correlated_signal_seen = False
-        quoted_heredoc_spans = _quoted_heredoc_body_spans(runtime_text)
-        heredoc_span_index = 0
-        for match_start, raw_text in _iter_runtime_strings(analysis_blob):
-            while (
-                heredoc_span_index < len(quoted_heredoc_spans)
-                and match_start >= quoted_heredoc_spans[heredoc_span_index][1]
-            ):
-                heredoc_span_index += 1
-            if (
-                heredoc_span_index < len(quoted_heredoc_spans)
-                and quoted_heredoc_spans[heredoc_span_index][0]
-                <= match_start
-                < quoted_heredoc_spans[heredoc_span_index][1]
-            ):
-                continue
+            return
+        for raw_text in _visible_runtime_strings(analysis_blob, _quoted_heredoc_body_spans(runtime_text)):
             text = raw_text.decode("utf-8", errors="ignore").strip()
             analysis_text = text
             (
@@ -4606,86 +4382,14 @@ class LlamafileScanner(BaseScanner):
             if not has_command_token:
                 continue
 
-            retain_command = (
-                len(command_hits) < LLAMAFILE_RUNTIME_MAX_EVIDENCE
-                and command_evidence_attempts < command_evidence_budget
-            )
-            correlated_signal_seen |= has_network_token
-            retain_network = (
-                has_network_token
-                and len(network_hits) < LLAMAFILE_RUNTIME_MAX_EVIDENCE
-                and network_evidence_attempts < network_evidence_budget
-            )
-            if not retain_command and not retain_network:
-                continue
-            command_evidence_attempts += int(retain_command)
-            network_evidence_attempts += int(retain_network)
-            redacted_text = _redacted_runtime_evidence(analysis_text)
-            if retain_command:
-                self._add_bounded_runtime_evidence(command_hits, redacted_text)
-            if retain_network:
-                self._add_bounded_runtime_evidence(network_hits, redacted_text)
-        return command_evidence_attempts, network_evidence_attempts, correlated_signal_seen
-
-    @staticmethod
-    def _add_runtime_string_analysis(
-        path: str,
-        result: ScanResult,
-        command_hits: set[str],
-        network_hits: set[str],
-        correlated_signal_seen: bool,
-    ) -> None:
-        if not command_hits and not network_hits:
-            return
-
-        correlated_hits = command_hits.intersection(network_hits)
-        if correlated_signal_seen:
-            severity = IssueSeverity.CRITICAL
-            message = "Executable runtime contains command execution and network indicators"
-        elif command_hits:
-            severity = IssueSeverity.WARNING
-            message = "Executable runtime contains command execution indicators"
-        else:
-            severity = IssueSeverity.INFO
-            message = "Executable runtime contains network indicators"
-
-        result.add_check(
-            name="Llamafile Runtime String Analysis",
-            passed=False,
-            message=message,
-            severity=severity,
-            location=path,
-            details={
-                "command_evidence": sorted(command_hits)[:5],
-                "network_evidence": sorted(network_hits)[:5],
-                "correlated_evidence": sorted(correlated_hits)[:5],
-            },
-        )
+            analysis.correlated_signal_seen |= has_network_token
+            analysis.retain(analysis_text, command=True, network=has_network_token)
 
     def _scan_runtime_strings(self, path: str, blob: bytes, result: ScanResult) -> None:
-        (
-            command_hits,
-            network_hits,
-            _,
-            _,
-            _,
-            _,
-            _,
-            command_attempts,
-            network_attempts,
-            candidates_scanned,
-            correlated_signal_seen,
-        ) = self._runtime_string_hits(blob)
-        _, _, _, _, _, _, _, _, _, utf16_correlated = self._merge_utf16_runtime_string_hits(
-            blob,
-            command_hits,
-            network_hits,
-            command_evidence_budget=max(0, LLAMAFILE_RUNTIME_MAX_EVIDENCE - command_attempts),
-            network_evidence_budget=max(0, LLAMAFILE_RUNTIME_MAX_EVIDENCE - network_attempts),
-            candidate_budget=max(0, LLAMAFILE_RUNTIME_MAX_STRING_CANDIDATES - candidates_scanned),
-        )
-        correlated_signal_seen |= utf16_correlated
-        self._add_runtime_string_analysis(path, result, command_hits, network_hits, correlated_signal_seen)
+        analysis = _RuntimeAnalysis()
+        self._runtime_string_hits(blob, analysis)
+        self._merge_utf16_runtime_string_hits(blob, analysis)
+        analysis.report(path, result)
 
     def _scan_runtime_strings_streaming(
         self,
@@ -4695,124 +4399,21 @@ class LlamafileScanner(BaseScanner):
         result: ScanResult,
         *,
         include_preview_fallback: bool,
-    ) -> tuple[int, OSError | None, bool, bool, bool, bool, bool, bool]:
-        command_hits: set[str] = set()
-        network_hits: set[str] = set()
+    ) -> tuple[int, OSError | None, _RuntimeAnalysis]:
+        analysis = _RuntimeAnalysis()
         scanned = 0
         carry = b""
         utf16_carry = b""
         utf16_context = b""
         read_error: OSError | None = None
-        string_scan_limited = False
-        candidate_scan_limited = False
-        transfer_token_scan_limited = False
-        transfer_option_ambiguous = False
-        interpreter_token_scan_limited = False
-        utf16_ambiguous = False
-        command_evidence_attempts = 0
-        network_evidence_attempts = 0
-        runtime_string_candidates = 0
-        correlated_signal_seen = False
         heredoc_filter = _LiteralHeredocStreamFilter()
 
-        def merge_blob(blob: bytes) -> bool:
-            nonlocal candidate_scan_limited
-            nonlocal command_evidence_attempts
-            nonlocal correlated_signal_seen
-            nonlocal network_evidence_attempts
-            nonlocal runtime_string_candidates
-            nonlocal interpreter_token_scan_limited
-            nonlocal transfer_option_ambiguous
-            nonlocal transfer_token_scan_limited
-            (
-                limited,
-                candidates_limited,
-                tokens_limited,
-                option_ambiguous,
-                interpreter_tokens_limited,
-                command_attempts,
-                network_attempts,
-                candidates_scanned,
-                correlated,
-            ) = self._merge_runtime_string_hits(
-                blob,
-                command_hits,
-                network_hits,
-                max_string_bytes=LLAMAFILE_RUNTIME_STREAM_MAX_STRING_BYTES,
-                command_evidence_budget=max(0, LLAMAFILE_RUNTIME_MAX_EVIDENCE - command_evidence_attempts),
-                network_evidence_budget=max(0, LLAMAFILE_RUNTIME_MAX_EVIDENCE - network_evidence_attempts),
-                candidate_budget=max(
-                    0,
-                    LLAMAFILE_RUNTIME_MAX_STRING_CANDIDATES - runtime_string_candidates,
-                ),
+        def merge_blob(blob: bytes) -> None:
+            limited = self._runtime_string_hits(
+                blob, analysis, max_string_bytes=LLAMAFILE_RUNTIME_STREAM_MAX_STRING_BYTES
             )
-            command_evidence_attempts += command_attempts
-            network_evidence_attempts += network_attempts
-            runtime_string_candidates += candidates_scanned
-            correlated_signal_seen |= correlated
-            candidate_scan_limited |= candidates_limited
-            transfer_token_scan_limited |= tokens_limited
-            transfer_option_ambiguous |= option_ambiguous
-            interpreter_token_scan_limited |= interpreter_tokens_limited
             if limited and OVERSIZED_PRINTABLE_TEXT_RE.search(blob):
-                command_attempts, network_attempts, correlated = self._merge_oversized_runtime_command_hits(
-                    blob,
-                    command_hits,
-                    network_hits,
-                    command_evidence_budget=max(0, LLAMAFILE_RUNTIME_MAX_EVIDENCE - command_evidence_attempts),
-                    network_evidence_budget=max(0, LLAMAFILE_RUNTIME_MAX_EVIDENCE - network_evidence_attempts),
-                )
-                command_evidence_attempts += command_attempts
-                network_evidence_attempts += network_attempts
-                correlated_signal_seen |= correlated
-            return limited
-
-        def merge_utf16_blob(blob: bytes, *, continue_stream: bool = False) -> bool:
-            nonlocal candidate_scan_limited
-            nonlocal command_evidence_attempts
-            nonlocal correlated_signal_seen
-            nonlocal network_evidence_attempts
-            nonlocal runtime_string_candidates
-            nonlocal interpreter_token_scan_limited
-            nonlocal transfer_option_ambiguous
-            nonlocal transfer_token_scan_limited
-            nonlocal utf16_ambiguous
-            nonlocal utf16_context
-            analysis_blob = utf16_context + blob if continue_stream else blob
-            if continue_stream and blob:
-                utf16_context = analysis_blob[-64:]
-            (
-                limited,
-                candidates_limited,
-                tokens_limited,
-                option_ambiguous,
-                interpreter_tokens_limited,
-                decoded_ambiguous,
-                command_attempts,
-                network_attempts,
-                candidates_scanned,
-                correlated,
-            ) = self._merge_utf16_runtime_string_hits(
-                analysis_blob,
-                command_hits,
-                network_hits,
-                command_evidence_budget=max(0, LLAMAFILE_RUNTIME_MAX_EVIDENCE - command_evidence_attempts),
-                network_evidence_budget=max(0, LLAMAFILE_RUNTIME_MAX_EVIDENCE - network_evidence_attempts),
-                candidate_budget=max(
-                    0,
-                    LLAMAFILE_RUNTIME_MAX_STRING_CANDIDATES - runtime_string_candidates,
-                ),
-            )
-            command_evidence_attempts += command_attempts
-            network_evidence_attempts += network_attempts
-            runtime_string_candidates += candidates_scanned
-            correlated_signal_seen |= correlated
-            candidate_scan_limited |= candidates_limited
-            transfer_token_scan_limited |= tokens_limited
-            transfer_option_ambiguous |= option_ambiguous
-            interpreter_token_scan_limited |= interpreter_tokens_limited
-            utf16_ambiguous |= decoded_ambiguous
-            return limited
+                self._merge_oversized_runtime_command_hits(blob, analysis)
 
         try:
             with path.open("rb") as handle:
@@ -4831,7 +4432,7 @@ class LlamafileScanner(BaseScanner):
                         complete = combined[:trailing_start]
                         carry = combined[trailing_start:]
 
-                    string_scan_limited |= merge_blob(complete)
+                    merge_blob(complete)
                     utf16_combined = utf16_carry + chunk
                     if scanned >= end_offset:
                         utf16_complete = utf16_combined
@@ -4843,68 +4444,41 @@ class LlamafileScanner(BaseScanner):
                         )
                         utf16_complete = utf16_combined[:utf16_trailing_start]
                         utf16_carry = utf16_combined[utf16_trailing_start:]
-                    string_scan_limited |= merge_utf16_blob(utf16_complete, continue_stream=True)
+                    analysis_blob = utf16_context + utf16_complete
+                    if utf16_complete:
+                        utf16_context = analysis_blob[-64:]
+                    self._merge_utf16_runtime_string_hits(analysis_blob, analysis)
                     max_utf16_carry = 2 * LLAMAFILE_RUNTIME_STREAM_MAX_STRING_BYTES
                     if len(utf16_carry) > max_utf16_carry:
-                        string_scan_limited = True
+                        analysis.string_scan_limited = True
                         overflow = len(utf16_carry) - max_utf16_carry
                         probe_end = min(len(utf16_carry), overflow + 8192)
                         probe_end -= probe_end % 2
-                        string_scan_limited |= merge_utf16_blob(utf16_carry[:probe_end])
+                        self._merge_utf16_runtime_string_hits(utf16_carry[:probe_end], analysis)
                         retain_start = max(0, probe_end - 8192)
                         retain_start -= retain_start % 2
                         utf16_carry = utf16_carry[retain_start:]
                     if len(carry) > LLAMAFILE_RUNTIME_STREAM_MAX_STRING_BYTES:
-                        string_scan_limited = True
+                        analysis.string_scan_limited = True
                         overflow = len(carry) - LLAMAFILE_RUNTIME_STREAM_MAX_STRING_BYTES
                         probe_end = min(len(carry), overflow + 4096)
-                        command_attempts, network_attempts, correlated = self._merge_oversized_runtime_command_hits(
-                            carry[:probe_end],
-                            command_hits,
-                            network_hits,
-                            command_evidence_budget=max(
-                                0,
-                                LLAMAFILE_RUNTIME_MAX_EVIDENCE - command_evidence_attempts,
-                            ),
-                            network_evidence_budget=max(
-                                0,
-                                LLAMAFILE_RUNTIME_MAX_EVIDENCE - network_evidence_attempts,
-                            ),
-                        )
-                        command_evidence_attempts += command_attempts
-                        network_evidence_attempts += network_attempts
-                        correlated_signal_seen |= correlated
+                        self._merge_oversized_runtime_command_hits(carry[:probe_end], analysis)
                         carry = carry[-LLAMAFILE_RUNTIME_STREAM_MAX_STRING_BYTES:]
         except OSError as exc:
             read_error = exc
 
         if carry:
-            string_scan_limited |= merge_blob(carry)
+            merge_blob(carry)
         if utf16_carry:
-            string_scan_limited |= merge_utf16_blob(utf16_carry, continue_stream=True)
+            self._merge_utf16_runtime_string_hits(utf16_context + utf16_carry, analysis)
 
         if include_preview_fallback or read_error is not None or scanned < end_offset:
             for blob in preview_blobs:
-                string_scan_limited |= merge_blob(blob)
-                string_scan_limited |= merge_utf16_blob(blob)
+                merge_blob(blob)
+                self._merge_utf16_runtime_string_hits(blob, analysis)
 
-        self._add_runtime_string_analysis(
-            str(path),
-            result,
-            command_hits,
-            network_hits,
-            correlated_signal_seen,
-        )
-        return (
-            scanned,
-            read_error,
-            string_scan_limited,
-            candidate_scan_limited,
-            transfer_token_scan_limited,
-            transfer_option_ambiguous,
-            interpreter_token_scan_limited,
-            utf16_ambiguous,
-        )
+        analysis.report(str(path), result)
+        return scanned, read_error, analysis
 
     def _scan_embedded_payload(
         self,
