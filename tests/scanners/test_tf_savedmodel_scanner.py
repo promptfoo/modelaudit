@@ -2618,12 +2618,22 @@ def test_savedmodel_dangling_asset_directory_symlink_is_reported(
 
 
 @pytest.mark.skipif(not has_tf_protos(), reason="TensorFlow protobuf stubs unavailable")
-def test_savedmodel_nested_asset_directory_symlink_is_reported_without_traversal(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("folder", "label", "kind_key", "content_type"),
+    [
+        ("assets", "nested asset directory", "asset_kind", "unscannable_asset_dir"),
+        ("extra", "savedmodel supplemental directory", "entry_kind", "unscannable_supplemental_dir"),
+    ],
+)
+def test_savedmodel_nested_asset_directory_symlink_is_reported_without_traversal(
+    tmp_path: Path, folder: str, label: str, kind_key: str, content_type: str
+) -> None:
     model_dir = Path(create_tf_savedmodel(tmp_path))
     external_dir = tmp_path / "outside-nested-assets"
     external_dir.mkdir()
     (external_dir / "outside.sh").write_text("#!/bin/bash\necho escape\n", encoding="utf-8")
-    nested_dir = model_dir / "assets" / "nested"
+    nested_dir = model_dir / folder / "nested"
+    nested_dir.parent.mkdir(exist_ok=True)
     try:
         nested_dir.symlink_to(external_dir, target_is_directory=True)
     except (NotImplementedError, OSError, PermissionError) as exc:
@@ -2636,9 +2646,9 @@ def test_savedmodel_nested_asset_directory_symlink_is_reported_without_traversal
 
     assert nested_dir_issues
     assert all(issue.severity == IssueSeverity.WARNING for issue in nested_dir_issues)
-    assert all("symlinked nested asset directory" in issue.message.lower() for issue in nested_dir_issues)
-    assert all(issue.details.get("detected_content_type") == "unscannable_asset_dir" for issue in nested_dir_issues)
-    assert all(issue.details.get("asset_kind") == "symlink_directory" for issue in nested_dir_issues)
+    assert all(f"symlinked {label}" in issue.message.lower() for issue in nested_dir_issues)
+    assert all(issue.details.get("detected_content_type") == content_type for issue in nested_dir_issues)
+    assert all(issue.details.get(kind_key) == "symlink_directory" for issue in nested_dir_issues)
     assert traversed_issues == []
 
 
@@ -2834,12 +2844,22 @@ def test_savedmodel_asset_growth_during_extended_probe_is_inconclusive(
 
 
 @pytest.mark.skipif(not has_tf_protos(), reason="TensorFlow protobuf stubs unavailable")
+@pytest.mark.parametrize(
+    ("folder", "check_name"),
+    [
+        ("assets", "SavedModel Assets Security Check"),
+        ("extra", "SavedModel Supplemental File Security Check"),
+    ],
+)
 def test_savedmodel_asset_open_failure_is_operationally_incomplete(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    folder: str,
+    check_name: str,
 ) -> None:
     model_dir = Path(create_tf_savedmodel(tmp_path))
-    asset_path = model_dir / "assets" / "unreadable.dat"
+    asset_path = model_dir / folder / "unreadable.dat"
+    asset_path.parent.mkdir(exist_ok=True)
     asset_path.write_bytes(b"benign asset")
     real_open = tf_savedmodel_module.os.open
 
@@ -2857,7 +2877,10 @@ def test_savedmodel_asset_open_failure_is_operationally_incomplete(
     assert "savedmodel_asset_read_failed" in result.metadata["scan_outcome_reasons"]
     assert result.metadata["operational_error"] is True
     assert any(
-        check.location == str(asset_path) and check.details.get("scan_outcome_reason") == "savedmodel_asset_read_failed"
+        check.name == check_name
+        and check.location == str(asset_path)
+        and check.details.get("scan_outcome_reason") == "savedmodel_asset_read_failed"
+        and check.details.get("asset_kind") == "unreadable"
         for check in result.checks
     )
 
