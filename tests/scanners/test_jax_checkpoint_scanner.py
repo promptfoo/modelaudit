@@ -18,6 +18,7 @@ from modelaudit.utils.file.detection import (
     is_confirmed_jax_json_checkpoint_file,
     is_jax_json_checkpoint_file,
 )
+from tests.helpers.assertions import _failed_checks
 from tests.helpers.cache import assert_inconclusive_not_cached as _assert_file_inconclusive_not_cached
 from tests.helpers.file_creators import (
     pickle_binunicode_text as _proto4_binunicode,
@@ -27,11 +28,8 @@ from tests.helpers.file_creators import (
 def _assert_stack_global_system_detected(result: ScanResult) -> None:
     assert result.success
     assert any(
-        check.name == "Pickle Opcode Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["opcode"] == "STACK_GLOBAL"
-        and check.details["global"] == "os.system"
-        for check in result.checks
+        check.details["opcode"] == "STACK_GLOBAL" and check.details["global"] == "os.system"
+        for check in _failed_checks(result, "Pickle Opcode Security Check")
     )
 
 
@@ -84,11 +82,8 @@ def test_orbax_dangerous_restore_fn_is_flagged_as_critical(tmp_path: Path) -> No
 
     assert result.success
     assert any(
-        check.name == "Orbax Restore Function Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details["restore_fn"] == "lambda x: eval(x.decode())"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details["restore_fn"] == "lambda x: eval(x.decode())"
+        for check in _failed_checks(result, "Orbax Restore Function Check")
     )
 
 
@@ -139,11 +134,8 @@ def test_orbax_benign_restore_fn_is_flagged_as_warning(tmp_path: Path) -> None:
 
     assert result.success
     assert any(
-        check.name == "Orbax Restore Function Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        and check.details["restore_fn"] == "custom_deserialize"
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING and check.details["restore_fn"] == "custom_deserialize"
+        for check in _failed_checks(result, "Orbax Restore Function Check")
     )
 
 
@@ -210,11 +202,9 @@ def test_orbax_metadata_doc_like_keys_with_executable_content_do_not_bypass_patt
 
     assert result.success
     assert any(
-        check.name == "Orbax Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["context"] == "orbax_metadata.notes"
-        and check.details["pattern"] == r"jax\.experimental\.host_callback\.call"
-        for check in result.checks
+        check.details["context"] == "orbax_metadata.notes"
+        and check.details["pattern"] == "jax\\.experimental\\.host_callback\\.call"
+        for check in _failed_checks(result, "Orbax Pattern Security Check")
     )
 
 
@@ -234,16 +224,8 @@ def test_orbax_metadata_pattern_findings_are_capped_for_repeated_strings(tmp_pat
     scanner = JaxCheckpointScanner(config={"jax_metadata_max_pattern_findings": 3})
     result = scanner.scan(str(checkpoint_dir))
 
-    pattern_findings = [
-        check
-        for check in result.checks
-        if check.name == "Orbax Pattern Security Check" and check.status == CheckStatus.FAILED
-    ]
-    limit_checks = [
-        check
-        for check in result.checks
-        if check.name == "Orbax Pattern Finding Limit" and check.status == CheckStatus.FAILED
-    ]
+    pattern_findings = _failed_checks(result, "Orbax Pattern Security Check")
+    limit_checks = _failed_checks(result, "Orbax Pattern Finding Limit")
 
     assert result.success
     assert len(pattern_findings) == 3
@@ -284,14 +266,12 @@ def test_oversized_orbax_metadata_fails_closed_without_full_json_load(
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "jax_orbax_metadata_analysis_size_limit" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Orbax Metadata Analysis Limit"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.INFO
+        check.severity == IssueSeverity.INFO
         and check.details["file"] == metadata_filename
-        and check.details["file_size"] == metadata_path.stat().st_size
-        and check.details["max_json_analysis_bytes"] == JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES
-        and check.details["analysis_incomplete"] is True
-        for check in result.checks
+        and (check.details["file_size"] == metadata_path.stat().st_size)
+        and (check.details["max_json_analysis_bytes"] == JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES)
+        and (check.details["analysis_incomplete"] is True)
+        for check in _failed_checks(result, "Orbax Metadata Analysis Limit")
     )
     assert not [check for check in result.checks if check.severity == IssueSeverity.CRITICAL]
 
@@ -317,11 +297,8 @@ def test_oversized_orbax_metadata_reports_visible_bounded_pattern_before_failing
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "jax_orbax_metadata_analysis_size_limit" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Orbax Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details["context"] == "orbax_metadata_bounded_prefix.payload"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details["context"] == "orbax_metadata_bounded_prefix.payload"
+        for check in _failed_checks(result, "Orbax Pattern Security Check")
     )
 
 
@@ -377,11 +354,8 @@ def test_oversized_orbax_metadata_preserves_visible_nested_restore_fn_detection(
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "jax_orbax_metadata_analysis_size_limit" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Orbax Restore Function Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details["restore_fn"] == "eval"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details["restore_fn"] == "eval"
+        for check in _failed_checks(result, "Orbax Restore Function Check")
     )
 
 
@@ -402,11 +376,7 @@ def test_oversized_orbax_metadata_reports_strongest_visible_nested_restore_fn(tm
 
     result = JaxCheckpointScanner().scan(str(checkpoint_dir))
 
-    restore_checks = [
-        check
-        for check in result.checks
-        if check.name == "Orbax Restore Function Check" and check.status == CheckStatus.FAILED
-    ]
+    restore_checks = _failed_checks(result, "Orbax Restore Function Check")
     assert result.success is False
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "jax_orbax_metadata_analysis_size_limit" in result.metadata["scan_outcome_reasons"]
@@ -430,11 +400,7 @@ def test_oversized_orbax_metadata_duplicate_restore_fn_reports_once(tmp_path: Pa
 
     result = JaxCheckpointScanner().scan(str(checkpoint_dir))
 
-    restore_checks = [
-        check
-        for check in result.checks
-        if check.name == "Orbax Restore Function Check" and check.status == CheckStatus.FAILED
-    ]
+    restore_checks = _failed_checks(result, "Orbax Restore Function Check")
     assert result.success is False
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "jax_orbax_metadata_analysis_size_limit" in result.metadata["scan_outcome_reasons"]
@@ -504,12 +470,10 @@ def test_orbax_directory_entry_count_limit_fails_closed(tmp_path: Path) -> None:
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "jax_orbax_directory_entry_count_limit" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Orbax Directory Entry Count Limit"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.INFO
+        check.severity == IssueSeverity.INFO
         and check.details["max_orbax_directory_entries"] == 1
-        and check.details["analysis_incomplete"] is True
-        for check in result.checks
+        and (check.details["analysis_incomplete"] is True)
+        for check in _failed_checks(result, "Orbax Directory Entry Count Limit")
     )
 
 
@@ -563,12 +527,10 @@ def test_orbax_checkpoint_file_count_limit_fails_closed(tmp_path: Path) -> None:
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "jax_orbax_checkpoint_file_count_limit" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Orbax Checkpoint File Count Limit"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.INFO
+        check.severity == IssueSeverity.INFO
         and check.details["max_orbax_checkpoint_files"] == 1
-        and check.details["analysis_incomplete"] is True
-        for check in result.checks
+        and (check.details["analysis_incomplete"] is True)
+        for check in _failed_checks(result, "Orbax Checkpoint File Count Limit")
     )
 
 
@@ -584,11 +546,8 @@ def test_orbax_prefixed_checkpoint_file_is_scanned(tmp_path: Path, checkpoint_fi
 
     assert result.success
     assert any(
-        check.name == "Pickle Opcode Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details["global"] == "posix.system"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details["global"] == "posix.system"
+        for check in _failed_checks(result, "Pickle Opcode Security Check")
     )
 
 
@@ -666,13 +625,11 @@ def test_orbax_nested_checkpoint_directory_fails_closed(tmp_path: Path) -> None:
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "jax_orbax_checkpoint_entry_uninspected" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Orbax Checkpoint Entry Coverage"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.INFO
+        check.severity == IssueSeverity.INFO
         and check.details["entry"] == "step_0"
-        and check.details["entry_type"] == "directory"
-        and check.details["analysis_incomplete"] is True
-        for check in result.checks
+        and (check.details["entry_type"] == "directory")
+        and (check.details["analysis_incomplete"] is True)
+        for check in _failed_checks(result, "Orbax Checkpoint Entry Coverage")
     )
 
 
@@ -767,11 +724,9 @@ def test_protocol_zero_jax_checkpoint_pickle_global_opcode_is_detected(tmp_path:
         for check in result.checks
     )
     assert any(
-        check.name == "Pickle Opcode Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
+        check.severity == IssueSeverity.CRITICAL
         and check.details["global"] in {"os.system", "posix.system", "nt.system"}
-        for check in result.checks
+        for check in _failed_checks(result, "Pickle Opcode Security Check")
     )
 
 
@@ -795,11 +750,9 @@ def test_orbax_protocol_one_checkpoint_without_jax_marker_scans_pickle(tmp_path:
         for check in result.checks
     )
     assert any(
-        check.name == "Pickle Opcode Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
+        check.severity == IssueSeverity.CRITICAL
         and check.details["global"] in {"os.system", "posix.system", "nt.system"}
-        for check in result.checks
+        for check in _failed_checks(result, "Pickle Opcode Security Check")
     )
 
 
@@ -940,11 +893,8 @@ def test_orbax_legacy_pickle_dangerous_global_after_probe_boundary_is_detected(t
         for check in result.checks
     )
     assert any(
-        check.name == "Pickle Opcode Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details["global"] == "posix.system"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details["global"] == "posix.system"
+        for check in _failed_checks(result, "Pickle Opcode Security Check")
     )
 
 
@@ -973,11 +923,8 @@ def test_orbax_protocol_zero_long_unicode_prefix_scans_pickle(tmp_path: Path) ->
         for check in result.checks
     )
     assert any(
-        check.name == "Pickle Opcode Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details["global"] == "posix.system"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details["global"] == "posix.system"
+        for check in _failed_checks(result, "Pickle Opcode Security Check")
     )
 
 
@@ -996,11 +943,8 @@ def test_eof_truncated_orbax_legacy_pickle_is_scanned_inconclusive(tmp_path: Pat
         for check in result.checks
     )
     assert any(
-        check.name == "Pickle Opcode Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details["global"] == "posix.system"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details["global"] == "posix.system"
+        for check in _failed_checks(result, "Pickle Opcode Security Check")
     )
     assert "jax_pickle_scan_failed" in result.metadata.get("scan_outcome_reasons", [])
 
@@ -1022,11 +966,8 @@ def test_orbax_binbytes_prefix_scans_pickle(tmp_path: Path, bytes_prefix: bytes)
         for check in result.checks
     )
     assert any(
-        check.name == "Pickle Opcode Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details["global"] == "posix.system"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details["global"] == "posix.system"
+        for check in _failed_checks(result, "Pickle Opcode Security Check")
     )
 
 
@@ -1047,11 +988,8 @@ def test_orbax_frame_prefix_scans_pickle(tmp_path: Path) -> None:
         for check in result.checks
     )
     assert any(
-        check.name == "Pickle Opcode Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details["global"] == "posix.system"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details["global"] == "posix.system"
+        for check in _failed_checks(result, "Pickle Opcode Security Check")
     )
 
 
@@ -1074,11 +1012,8 @@ def test_orbax_truncated_binstring_prefix_scans_pickle(tmp_path: Path) -> None:
         for check in result.checks
     )
     assert any(
-        check.name == "Pickle Opcode Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details["global"] == "posix.system"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details["global"] == "posix.system"
+        for check in _failed_checks(result, "Pickle Opcode Security Check")
     )
 
 
@@ -1115,9 +1050,7 @@ def test_benign_protocol_zero_jax_checkpoint_is_scanned_as_pickle(tmp_path: Path
         check.name == "Checkpoint Format Detection" and check.details.get("format") == "unknown"
         for check in result.checks
     )
-    assert not any(
-        check.name == "Pickle Opcode Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert not _failed_checks(result, "Pickle Opcode Security Check")
 
 
 def test_stack_global_opcode_is_detected_after_interleaved_unhandled_stack_push(tmp_path: Path) -> None:
@@ -1341,16 +1274,8 @@ def test_pickle_opcode_findings_are_capped_for_repeated_dangerous_globals(tmp_pa
 
     result = scanner.scan(str(pickle_path))
 
-    opcode_findings = [
-        check
-        for check in result.checks
-        if check.name == "Pickle Opcode Security Check" and check.status == CheckStatus.FAILED
-    ]
-    finding_limit_checks = [
-        check
-        for check in result.checks
-        if check.name == "Pickle Opcode Finding Limit" and check.status == CheckStatus.FAILED
-    ]
+    opcode_findings = _failed_checks(result, "Pickle Opcode Security Check")
+    finding_limit_checks = _failed_checks(result, "Pickle Opcode Finding Limit")
 
     assert result.success
     assert len(opcode_findings) == 3
@@ -1383,16 +1308,10 @@ def test_truncated_large_pickle_prefix_keeps_dangerous_global_without_scan_error
     assert result.metadata["scan_outcome"] == "inconclusive"
     assert "jax_pickle_scan_limit_exceeded" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Pickle Checkpoint Prefix Scan Limit"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.INFO
-        for check in result.checks
+        check.severity == IssueSeverity.INFO for check in _failed_checks(result, "Pickle Checkpoint Prefix Scan Limit")
     )
     assert any(
-        check.name == "Pickle Opcode Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["global"] == "os.system"
-        for check in result.checks
+        check.details["global"] == "os.system" for check in _failed_checks(result, "Pickle Opcode Security Check")
     )
     assert all(check.name != "Pickle Checkpoint Scan" for check in result.checks)
 
@@ -1421,10 +1340,7 @@ def test_truncated_benign_large_pickle_prefix_does_not_emit_scan_error(tmp_path:
     assert "jax_pickle_scan_limit_exceeded" in result.metadata["scan_outcome_reasons"]
     assert all(check.name != "Pickle Checkpoint Scan" for check in result.checks)
     assert any(
-        check.name == "Pickle Checkpoint Prefix Scan Limit"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.INFO
-        for check in result.checks
+        check.severity == IssueSeverity.INFO for check in _failed_checks(result, "Pickle Checkpoint Prefix Scan Limit")
     )
     assert all(
         check.name != "Pickle Opcode Security Check" or check.status != CheckStatus.FAILED for check in result.checks
@@ -1465,9 +1381,7 @@ def test_late_dangerous_pickle_opcode_beyond_prefix_is_inconclusive(tmp_path: Pa
         and check.details["analysis_incomplete"] is True
         for check in result.checks
     )
-    assert not any(
-        check.name == "Pickle Opcode Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert not _failed_checks(result, "Pickle Opcode Security Check")
 
 
 @pytest.mark.parametrize(
@@ -1506,10 +1420,8 @@ def test_dangerous_loader_globals_are_detected(tmp_path: Path, module_name: str,
 
     assert result.success
     assert any(
-        check.name == "Pickle Opcode Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["global"] == f"{module_name}.{global_name}"
-        for check in result.checks
+        check.details["global"] == f"{module_name}.{global_name}"
+        for check in _failed_checks(result, "Pickle Opcode Security Check")
     )
 
 
@@ -1585,11 +1497,9 @@ def test_oversized_renamed_jax_json_checkpoint_fails_closed_without_routing_ajax
     assert result.metadata["scan_outcome"] == "inconclusive"
     assert "jax_json_checkpoint_analysis_size_limit" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "JSON Checkpoint Analysis Limit"
-        and check.status == CheckStatus.FAILED
-        and check.message == "JSON checkpoint analysis incomplete because the file exceeds the bounded parsing limit"
+        check.message == "JSON checkpoint analysis incomplete because the file exceeds the bounded parsing limit"
         and check.details["analysis_incomplete"] is True
-        for check in result.checks
+        for check in _failed_checks(result, "JSON Checkpoint Analysis Limit")
     )
     _assert_file_inconclusive_not_cached(
         checkpoint_path,
@@ -1616,11 +1526,9 @@ def test_oversized_jax_json_checkpoint_reports_visible_bounded_pattern_before_fa
     assert result.success is False
     assert result.metadata["scan_outcome"] == "inconclusive"
     assert any(
-        check.name == "JSON Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
+        check.severity == IssueSeverity.CRITICAL
         and check.details["context"] == "json_checkpoint_bounded_prefix.payload"
-        for check in result.checks
+        for check in _failed_checks(result, "JSON Pattern Security Check")
     )
 
 
@@ -1671,10 +1579,8 @@ def test_oversized_jax_json_checkpoint_reports_visible_nested_payload_pattern(tm
     result = JaxCheckpointScanner().scan(str(checkpoint_path))
 
     assert any(
-        check.name == "JSON Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["context"] == "json_checkpoint_bounded_prefix.runtime.payload"
-        for check in result.checks
+        check.details["context"] == "json_checkpoint_bounded_prefix.runtime.payload"
+        for check in _failed_checks(result, "JSON Pattern Security Check")
     )
 
 
@@ -1699,10 +1605,8 @@ def test_oversized_jax_json_checkpoint_reports_visible_payload_after_depth_cappe
 
     assert result.success is False
     assert any(
-        check.name == "JSON Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["context"] == "json_checkpoint_bounded_prefix.payload"
-        for check in result.checks
+        check.details["context"] == "json_checkpoint_bounded_prefix.payload"
+        for check in _failed_checks(result, "JSON Pattern Security Check")
     )
     assert any(check.name == "JSON Metadata Traversal Depth Limit" for check in result.checks)
 
@@ -1727,10 +1631,8 @@ def test_oversized_jax_json_checkpoint_reports_visible_payload_after_json_parser
 
     assert result.success is False
     assert any(
-        check.name == "JSON Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["context"] == "json_checkpoint_bounded_prefix.payload"
-        for check in result.checks
+        check.details["context"] == "json_checkpoint_bounded_prefix.payload"
+        for check in _failed_checks(result, "JSON Pattern Security Check")
     )
     assert all(check.name != "Checkpoint File Scan" for check in result.checks)
 
@@ -1750,11 +1652,9 @@ def test_oversized_jax_json_checkpoint_reports_pattern_in_truncated_visible_stri
     result = JaxCheckpointScanner().scan(str(checkpoint_path))
 
     assert any(
-        check.name == "JSON Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["pattern"] == r"jax\.experimental\.io_callback"
+        check.details["pattern"] == "jax\\.experimental\\.io_callback"
         and check.details["context"] == "json_checkpoint_bounded_prefix.payload"
-        for check in result.checks
+        for check in _failed_checks(result, "JSON Pattern Security Check")
     )
 
 
@@ -1770,11 +1670,9 @@ def test_oversized_jax_json_checkpoint_decodes_pattern_in_truncated_string_value
     result = JaxCheckpointScanner().scan(str(checkpoint_path))
 
     assert any(
-        check.name == "JSON Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["pattern"] == r"jax\.experimental\.io_callback"
+        check.details["pattern"] == "jax\\.experimental\\.io_callback"
         and check.details["context"] == "json_checkpoint_bounded_prefix.payload"
-        for check in result.checks
+        for check in _failed_checks(result, "JSON Pattern Security Check")
     )
 
 
@@ -1806,10 +1704,8 @@ def test_oversized_jax_json_checkpoint_scans_visible_first_root_before_trailing_
 
     assert result.success is False
     assert any(
-        check.name == "JSON Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["context"] == "json_checkpoint_bounded_prefix.payload"
-        for check in result.checks
+        check.details["context"] == "json_checkpoint_bounded_prefix.payload"
+        for check in _failed_checks(result, "JSON Pattern Security Check")
     )
 
 
@@ -1840,10 +1736,8 @@ def test_oversized_jax_json_checkpoint_reports_visible_duplicate_value_when_root
     result = JaxCheckpointScanner().scan(str(checkpoint_path))
 
     assert any(
-        check.name == "JSON Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["context"] == "json_checkpoint_bounded_prefix.payload"
-        for check in result.checks
+        check.details["context"] == "json_checkpoint_bounded_prefix.payload"
+        for check in _failed_checks(result, "JSON Pattern Security Check")
     )
 
 
@@ -1862,10 +1756,8 @@ def test_oversized_jax_json_array_reports_visible_nested_pattern(tmp_path: Path)
     result = JaxCheckpointScanner().scan(str(checkpoint_path))
 
     assert any(
-        check.name == "JSON Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["context"] == "json_checkpoint_bounded_prefix[0]"
-        for check in result.checks
+        check.details["context"] == "json_checkpoint_bounded_prefix[0]"
+        for check in _failed_checks(result, "JSON Pattern Security Check")
     )
 
 
@@ -1922,10 +1814,8 @@ def test_can_handle_json_checkpoint_with_jax_marker_after_initial_header(tmp_pat
 
     assert result.success
     assert any(
-        check.name == "JSON Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["context"] == "json_checkpoint.payload"
-        for check in result.checks
+        check.details["context"] == "json_checkpoint.payload"
+        for check in _failed_checks(result, "JSON Pattern Security Check")
     )
 
 
@@ -1947,11 +1837,8 @@ def test_can_handle_json_checkpoint_with_utf8_bom_prefix_and_jax_payload(tmp_pat
 
     assert result.success
     assert any(
-        check.name == "JSON Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details["context"] == "json_checkpoint.payload"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details["context"] == "json_checkpoint.payload"
+        for check in _failed_checks(result, "JSON Pattern Security Check")
     )
 
 
@@ -1974,10 +1861,7 @@ def test_scan_json_checkpoint_with_leading_whitespace_array_metadata(tmp_path: P
 
     assert result.success
     assert any(
-        check.name == "JSON Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL for check in _failed_checks(result, "JSON Pattern Security Check")
     )
 
 
@@ -2090,10 +1974,7 @@ def test_can_handle_letter_prefixed_jax_payload_still_routes_malicious_json(tmp_
 
     assert result.success
     assert any(
-        check.name == "JSON Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL for check in _failed_checks(result, "JSON Pattern Security Check")
     )
 
 
@@ -2155,13 +2036,11 @@ def test_deep_orbax_metadata_reports_depth_limit_without_silent_truncation(tmp_p
     assert result.metadata["scan_outcome"] == "inconclusive"
     assert "jax_metadata_traversal_depth_limit" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Orbax Metadata Traversal Depth Limit"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.INFO
+        check.severity == IssueSeverity.INFO
         and check.details["traversal_depth_cap_reached"] is True
-        and check.details["max_metadata_traversal_depth"] == JaxCheckpointScanner._MAX_METADATA_TRAVERSAL_DEPTH
+        and (check.details["max_metadata_traversal_depth"] == JaxCheckpointScanner._MAX_METADATA_TRAVERSAL_DEPTH)
         and check.details["context"].startswith("orbax_metadata.payload")
-        for check in result.checks
+        for check in _failed_checks(result, "Orbax Metadata Traversal Depth Limit")
     )
 
 
@@ -2183,13 +2062,11 @@ def test_deep_json_checkpoint_reports_depth_limit_without_silent_truncation(tmp_
     assert result.metadata["scan_outcome"] == "inconclusive"
     assert "jax_metadata_traversal_depth_limit" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "JSON Metadata Traversal Depth Limit"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.INFO
+        check.severity == IssueSeverity.INFO
         and check.details["traversal_depth_cap_reached"] is True
-        and check.details["max_metadata_traversal_depth"] == JaxCheckpointScanner._MAX_METADATA_TRAVERSAL_DEPTH
+        and (check.details["max_metadata_traversal_depth"] == JaxCheckpointScanner._MAX_METADATA_TRAVERSAL_DEPTH)
         and check.details["context"].startswith("json_checkpoint.payload")
-        for check in result.checks
+        for check in _failed_checks(result, "JSON Metadata Traversal Depth Limit")
     )
 
     _assert_file_inconclusive_not_cached(
@@ -2210,12 +2087,7 @@ def test_malformed_jax_json_checkpoint_is_inconclusive(tmp_path: Path) -> None:
     assert result.success is False
     assert result.metadata["scan_outcome"] == "inconclusive"
     assert "jax_json_parse_failed" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "JSON Checkpoint Validation"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.INFO
-        for check in result.checks
-    )
+    assert any(check.severity == IssueSeverity.INFO for check in _failed_checks(result, "JSON Checkpoint Validation"))
 
     _assert_file_inconclusive_not_cached(
         checkpoint_path,
@@ -2416,10 +2288,7 @@ def test_malformed_orbax_metadata_is_inconclusive(tmp_path: Path) -> None:
     assert result.metadata["scan_outcome"] == "inconclusive"
     assert "jax_orbax_metadata_parse_failed" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Orbax Metadata JSON Validation"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.INFO
-        for check in result.checks
+        check.severity == IssueSeverity.INFO for check in _failed_checks(result, "Orbax Metadata JSON Validation")
     )
     owner_metadata = aggregate.file_metadata[str(checkpoint_dir)]
     assert owner_metadata["directory_owner_scan"] is True
@@ -2464,10 +2333,8 @@ def test_dangling_metadata_symlink_fails_closed_during_direct_scan(tmp_path: Pat
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "jax_orbax_metadata_read_failed" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Orbax Metadata Read Check"
-        and check.status == CheckStatus.FAILED
-        and check.location == str(checkpoint_dir / "metadata.json")
-        for check in result.checks
+        check.location == str(checkpoint_dir / "metadata.json")
+        for check in _failed_checks(result, "Orbax Metadata Read Check")
     )
 
 
@@ -2548,11 +2415,8 @@ def test_late_jax_identity_routes_visible_dangerous_restore_fn(tmp_path: Path) -
     assert result.success is False
     assert "jax_orbax_metadata_analysis_size_limit" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Orbax Restore Function Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.rule_code == "S302"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.rule_code == "S302"
+        for check in _failed_checks(result, "Orbax Restore Function Check")
     )
 
 
@@ -2672,10 +2536,8 @@ def test_oversized_orbax_metadata_fails_closed_without_json_load(
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "jax_orbax_metadata_analysis_size_limit" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Orbax Metadata Analysis Limit"
-        and check.status == CheckStatus.FAILED
-        and check.details["analysis_incomplete"] is True
-        for check in result.checks
+        check.details["analysis_incomplete"] is True
+        for check in _failed_checks(result, "Orbax Metadata Analysis Limit")
     )
     assert all(check.name != "Orbax Pattern Security Check" for check in result.checks)
 
@@ -2740,11 +2602,8 @@ def test_orbax_metadata_read_failure_is_inconclusive(
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "jax_orbax_metadata_read_failed" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Orbax Metadata Read Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.INFO
-        and check.details["analysis_incomplete"] is True
-        for check in result.checks
+        check.severity == IssueSeverity.INFO and check.details["analysis_incomplete"] is True
+        for check in _failed_checks(result, "Orbax Metadata Read Check")
     )
 
 
@@ -2775,12 +2634,7 @@ def test_orbax_object_numpy_checkpoint_is_inconclusive(tmp_path: Path) -> None:
     assert result.success is False
     assert result.metadata["scan_outcome"] == "inconclusive"
     assert "jax_numpy_load_failed" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "NumPy Checkpoint Load"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.INFO
-        for check in result.checks
-    )
+    assert any(check.severity == IssueSeverity.INFO for check in _failed_checks(result, "NumPy Checkpoint Load"))
 
 
 def test_orbax_numeric_numpy_checkpoint_remains_clean(tmp_path: Path) -> None:
@@ -2812,11 +2666,8 @@ def _assert_orbax_checkpoint_pickle(tmp_path: Path, directory_name: str, payload
         for check in result.checks
     )
     assert any(
-        check.name == "Pickle Opcode Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details["global"] == "posix.system"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details["global"] == "posix.system"
+        for check in _failed_checks(result, "Pickle Opcode Security Check")
     )
 
 

@@ -1,4 +1,3 @@
-import asyncio
 import hashlib
 import io
 import json
@@ -9,26 +8,16 @@ import shutil
 import tempfile
 import unicodedata
 import zipfile
-from collections.abc import Callable, Collection, Coroutine, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Collection, Iterator, Mapping
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Any, TypeVar
+from typing import Any
 from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
 
 import click
 from yaspin import yaspin
 
 from modelaudit._size_format import _format_size_scaled
-from modelaudit.config.constants import SCANNABLE_MODEL_EXTENSIONS
-from modelaudit.scanner_selection import (
-    SCANNER_SELECTION_CONFIG_KEY,
-    ScannerSelectionPolicy,
-    _matching_path_extensions,
-    policy_from_config,
-    scanner_ids_for_detected_format,
-    scanner_ids_for_extension,
-)
 from modelaudit.utils.helpers.auto_defaults import (
     _S3_ACCELERATE_VIRTUAL_HOSTED_HTTPS_HOST_RE,
     _S3_FIPS_PATH_STYLE_HTTPS_HOST_RE,
@@ -43,9 +32,9 @@ from modelaudit.utils.helpers.evidence import format_terminal_text
 from modelaudit.utils.helpers.retry import retry_with_backoff
 
 from ..helpers.disk_space import check_disk_space
+from ._routing import _allows_detected_format, _filter_by_name, _has_mixed_suffix_owners, _selection_policy
 
 logger = logging.getLogger(__name__)
-_T = TypeVar("_T")
 _CLOUD_DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 _CLEARTEXT_CLOUD_ERROR = "Cleartext cloud storage URL is not supported"
 _CACHE_ENTRY_NAMESPACE = ".entries-v2"
@@ -76,19 +65,6 @@ _CLOUD_LOCAL_GENERATED_IDENTITY_RE = re.compile(
 
 class _CloudObjectMetadataSizeError(ValueError):
     """Raised when strict directory sizing finds an unmeasurable listed object."""
-
-
-def _run_coroutine_sync(coro_factory: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
-    """Run a coroutine from sync code without deadlocking an active event loop."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro_factory())
-
-    # A loop is already running in this thread. Running the coroutine in a worker
-    # thread avoids blocking that loop while still giving synchronous call semantics.
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        return executor.submit(lambda: asyncio.run(coro_factory())).result()
 
 
 def _http_cloud_protocol(url: str) -> str | None:
@@ -758,7 +734,17 @@ async def analyze_cloud_target(
     max_size: int | None = None,
     max_objects: int = _MAX_CLOUD_DIRECTORY_ANALYSIS_OBJECTS,
 ) -> dict[str, Any]:
-    """Analyze cloud target before downloading."""
+    """Analyze a cloud target before downloading."""
+    return _analyze_cloud_target(url, max_size=max_size, max_objects=max_objects)
+
+
+def _analyze_cloud_target(
+    url: str,
+    *,
+    max_size: int | None = None,
+    max_objects: int = _MAX_CLOUD_DIRECTORY_ANALYSIS_OBJECTS,
+) -> dict[str, Any]:
+    """Use fsspec's synchronous interface for metadata and directory listing."""
     try:
         import fsspec
     except ImportError as e:
@@ -868,7 +854,6 @@ async def analyze_cloud_target(
             directory_metadata["etag"] = etag
         return directory_metadata
     except Exception as e:
-        # If we can't get info, assume it's a file
         return {"type": "unknown", "error": str(e)}
 
 
@@ -1086,52 +1071,18 @@ class GCSCache:
             click.echo(f"Cleaned {len(keys_to_remove)} old cache entries")
 
 
+def _cloud_listing_path(path: str) -> Path:
+    file_path = str(path)
+    return Path(_cloud_url_basename(file_path) if is_cloud_url(file_path) else file_path)
+
+
 def filter_scannable_files(
     files: list[dict[str, Any]],
     scannable_extensions: Collection[str] | None = None,
     scannable_filenames: Collection[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Filter files to only include scannable model types."""
-    extensions = SCANNABLE_MODEL_EXTENSIONS if scannable_extensions is None else frozenset(scannable_extensions)
-    filenames = frozenset(str(filename).lower() for filename in (scannable_filenames or ()))
-    scannable = []
-    for file in files:
-        file_path = str(file["path"])
-        path = Path(_cloud_url_basename(file_path) if is_cloud_url(file_path) else file_path)
-        if path.name.lower() in filenames:
-            scannable.append(file)
-            continue
-        suffixes = [s.lower() for s in path.suffixes]
-        if not suffixes and "" in extensions:
-            scannable.append(file)
-            continue
-        for i in range(1, len(suffixes) + 1):
-            if "".join(suffixes[-i:]) in extensions:
-                scannable.append(file)
-                break
-
-    return scannable
-
-
-def _selected_suffix_needs_content_validation(
-    file_path: str,
-    extensions: Collection[str] | None,
-    scanner_policy: ScannerSelectionPolicy | None,
-) -> bool:
-    if extensions is None or scanner_policy is None or not scanner_policy.active:
-        return False
-    owners = {
-        scanner_id
-        for extension in _matching_path_extensions(
-            Path(_cloud_url_basename(file_path) if is_cloud_url(file_path) else file_path), extensions
-        )
-        for scanner_id in scanner_ids_for_extension(extension)
-    }
-    return (
-        bool(owners)
-        and any(scanner_policy.allows(scanner_id) for scanner_id in owners)
-        and any(not scanner_policy.allows(scanner_id) for scanner_id in owners)
-    )
+    return _filter_by_name(files, _cloud_listing_path, scannable_extensions, scannable_filenames)
 
 
 def _cloud_directory_cache_scope(
@@ -1161,9 +1112,7 @@ def _cloud_directory_cache_scope(
                     else sorted(str(filename).lower() for filename in scannable_filenames)
                 ),
                 "scanner_selection": (
-                    None
-                    if scanner_selection is None
-                    else policy_from_config({SCANNER_SELECTION_CONFIG_KEY: scanner_selection}).to_config()
+                    None if scanner_selection is None else _selection_policy(scanner_selection).to_config()
                 ),
             }
         )
@@ -1171,7 +1120,7 @@ def _cloud_directory_cache_scope(
 
 
 def _read_bounded_cloud_content(
-    remote_file: Any, max_bytes: int, budget: "_CloudContentSniffBudget | None" = None
+    remote_file: Any, max_bytes: int, budget: "_CloudDownloadBudget | None" = None
 ) -> bytes:
     """Read through short transport reads without exceeding the requested bound."""
     payload = bytearray()
@@ -1192,16 +1141,73 @@ class _CloudContentSniffBudgetExceeded(ValueError):
     """Raised when a random-access classifier needs bytes beyond its sniff budget."""
 
 
-class _CloudContentSniffBudget:
-    """Bound aggregate reads used to route suffix-skipped cloud objects."""
+class _CloudDownloadBudgetExceeded(ValueError):
+    """Raised when a cloud transfer exceeds its bounded acquisition budget."""
 
-    def __init__(self, max_bytes: int):
+
+class _UnsafeCloudDownloadDestination(ValueError):
+    """Raised when a local cloud download destination is unsafe to write."""
+
+
+def _required_cloud_size(fs: Any, path: str, error: str) -> int:
+    try:
+        size = get_cloud_object_size(fs, path, strict=True)
+    except ValueError as exc:
+        raise ValueError(error) from exc
+    if size is None:
+        raise ValueError(error)
+    return size
+
+
+class _CloudDownloadBudget:
+    """Charge content probes, selected objects and retries against one transfer limit."""
+
+    def __init__(self, max_bytes: int) -> None:
         self.max_bytes = max_bytes
         self.remaining_bytes = max_bytes
         # Prefix bytes already transferred, and prefixes observed through EOF.
         self._prefixes: dict[str, bytes] = {}
         self._complete_prefixes: set[str] = set()
         self.incomplete_stream_reads = 0
+
+    def consume(self, byte_count: int) -> None:
+        """Charge transferred bytes to the shared acquisition budget."""
+        if byte_count > self.remaining_bytes:
+            raise _CloudDownloadBudgetExceeded(
+                f"Cloud download exceeds maximum allowed size ({format_size(self.max_bytes)})"
+            )
+        self.remaining_bytes -= byte_count
+
+    def _check_size(self, size: int) -> None:
+        if size > self.remaining_bytes:
+            total = self.max_bytes - self.remaining_bytes + size
+            raise ValueError(
+                f"File size ({format_size(total)}) exceeds maximum allowed size ({format_size(self.max_bytes)})"
+            )
+
+    def object_size(self, fs: Any, fs_url: str, url: str) -> int:
+        """Verify a single object immediately before download or streaming preview."""
+        size = _required_cloud_size(
+            fs,
+            fs_url,
+            f"Unable to enforce maximum cloud download size for {url} because the object size could not be determined",
+        )
+        self._check_size(size)
+        return size
+
+    def selected_size(self, fs: Any, files: list[dict[str, Any]]) -> int:
+        """Include probe bytes in the transfer limit, but only selected files in the disk check."""
+        size = 0
+        for file_info in files:
+            path = str(file_info["path"])
+            size += _required_cloud_size(
+                fs,
+                path,
+                "Unable to enforce maximum cloud download size for selected object "
+                f"{path} because its size could not be determined",
+            )
+            self._check_size(size)
+        return size
 
     def read_prefix(self, fs: Any, file_url: str, max_bytes: int) -> bytes:
         """Return a cached prefix, extending it without rereading transferred bytes."""
@@ -1263,7 +1269,7 @@ class _BudgetedCloudContentReader:
     def __init__(
         self,
         remote_file: Any,
-        budget: _CloudContentSniffBudget,
+        budget: _CloudDownloadBudget,
         file_url: str,
         file_size: int,
     ):
@@ -1368,7 +1374,7 @@ def _read_cloud_content_prefix(
     fs: Any,
     file_url: str,
     max_bytes: int,
-    sniff_budget: _CloudContentSniffBudget | None = None,
+    sniff_budget: _CloudDownloadBudget | None = None,
 ) -> bytes:
     """Read a bounded remote prefix or fail closed with an error."""
     try:
@@ -1387,7 +1393,7 @@ def _read_cloud_content_range(
     file_url: str,
     offset: int,
     max_bytes: int,
-    sniff_budget: _CloudContentSniffBudget | None = None,
+    sniff_budget: _CloudDownloadBudget | None = None,
 ) -> bytes:
     """Read a bounded remote byte range or fail closed with an error."""
     try:
@@ -1421,7 +1427,7 @@ def _detect_cloud_shared_skip_filter_route(
     size: int,
     *,
     size_is_known: bool,
-    sniff_budget: _CloudContentSniffBudget | None = None,
+    sniff_budget: _CloudDownloadBudget | None = None,
 ) -> str | None:
     """Route skipped cloud objects through the same bounded detector as local skips."""
     from modelaudit.utils.file.detection import (
@@ -1509,7 +1515,7 @@ def _detect_cloud_mxnet_symbol_route(
     size: int,
     *,
     size_is_known: bool,
-    sniff_budget: _CloudContentSniffBudget | None = None,
+    sniff_budget: _CloudDownloadBudget | None = None,
 ) -> str | None:
     """Return a bounded MXNet JSON route for a suffix-skipped remote object."""
     from modelaudit.utils.file.detection import MXNET_SYMBOL_SIGNATURE_READ_BYTES, _detect_mxnet_symbol_prefix_route
@@ -1545,7 +1551,7 @@ def _detect_cloud_mxnet_symbol_route(
 def _detect_cloud_content_route_format(
     fs: Any,
     file_info: dict[str, Any],
-    sniff_budget: _CloudContentSniffBudget | None = None,
+    sniff_budget: _CloudDownloadBudget | None = None,
 ) -> str | None:
     """Return a content-routed model format for a remote object, if cheaply identifiable."""
     file_url = str(file_info["path"])
@@ -1725,15 +1731,21 @@ def _detect_cloud_content_route_format(
 
 
 def _filter_scannable_cloud_files(
-    files: list[dict[str, Any]],
+    files: object,
     *,
     fs: Any,
+    selective: bool = True,
     scannable_extensions: Collection[str] | None = None,
     scannable_filenames: Collection[str] | None = None,
     scanner_selection: Mapping[str, Any] | None = None,
-    max_sniff_bytes: int | None = None,
-    sniff_budget: _CloudContentSniffBudget | None = None,
+    sniff_budget: _CloudDownloadBudget | None = None,
 ) -> list[dict[str, Any]]:
+    if files is None:
+        files = []
+    if not isinstance(files, list):
+        raise ValueError(f"Invalid metadata for 'files': expected list, got {type(files).__name__}")
+    if not selective:
+        return files
     scannable = filter_scannable_files(
         files,
         scannable_extensions=scannable_extensions,
@@ -1743,18 +1755,15 @@ def _filter_scannable_cloud_files(
         return scannable
 
     scannable_by_path = {str(file["path"]): file for file in scannable}
-    if sniff_budget is None and max_sniff_bytes:
-        sniff_budget = _CloudContentSniffBudget(max_sniff_bytes)
-    scanner_policy = (
-        policy_from_config({SCANNER_SELECTION_CONFIG_KEY: scanner_selection}) if scanner_selection is not None else None
-    )
+    scanner_policy = _selection_policy(scanner_selection) if scanner_selection is not None else None
     for file_info in files:
         file_path = str(file_info["path"])
         suffix_selected = file_path in scannable_by_path
-        if suffix_selected and not _selected_suffix_needs_content_validation(
-            file_path,
-            scannable_extensions,
-            scanner_policy,
+        if suffix_selected and (
+            scannable_extensions is None
+            or scanner_policy is None
+            or not scanner_policy.active
+            or not _has_mixed_suffix_owners(scanner_policy, _cloud_listing_path(file_path), scannable_extensions)
         ):
             continue
         try:
@@ -1766,14 +1775,7 @@ def _filter_scannable_cloud_files(
             raise
         if detected_format is None:
             continue
-        allowed = not (
-            scanner_policy is not None
-            and scanner_policy.active
-            and not any(
-                scanner_policy.allows(scanner_id) for scanner_id in scanner_ids_for_detected_format(detected_format)
-            )
-        )
-        if not allowed:
+        if scanner_policy is not None and not _allows_detected_format(scanner_policy, detected_format):
             scannable_by_path.pop(file_path, None)
             continue
         routed_file_info = dict(file_info)
@@ -1981,62 +1983,6 @@ def _cached_path_within_size_limit(path: Path, max_size: int) -> bool:
         return False
 
 
-def _selected_cloud_download_size(
-    fs: Any,
-    files: list[dict[str, Any]],
-    max_size: int,
-    *,
-    acquired_bytes: int = 0,
-) -> int:
-    """Return the late-bound size of selected objects, failing closed on unknown sizes."""
-    selected_size = 0
-    for file_info in files:
-        file_url = str(file_info["path"])
-        try:
-            file_size = get_cloud_object_size(fs, file_url, strict=True)
-        except ValueError as exc:
-            raise ValueError(
-                "Unable to enforce maximum cloud download size for selected object "
-                f"{file_url} because its size could not be determined"
-            ) from exc
-        if file_size is None:
-            raise ValueError(
-                "Unable to enforce maximum cloud download size for selected object "
-                f"{file_url} because its size could not be determined"
-            )
-        selected_size += file_size
-        if acquired_bytes + selected_size > max_size:
-            raise ValueError(
-                f"File size ({format_size(acquired_bytes + selected_size)}) exceeds maximum allowed size "
-                f"({format_size(max_size)})"
-            )
-    return selected_size
-
-
-class _CloudDownloadBudgetExceeded(ValueError):
-    """Raised when a cloud transfer exceeds its bounded acquisition budget."""
-
-
-class _UnsafeCloudDownloadDestination(ValueError):
-    """Raised when a local cloud download destination is unsafe to write."""
-
-
-class _CloudDownloadBudget:
-    """Track a cloud acquisition budget across objects and retry attempts."""
-
-    def __init__(self, max_bytes: int):
-        self.max_bytes = max_bytes
-        self.remaining_bytes = max_bytes
-
-    def consume(self, byte_count: int) -> None:
-        """Charge transferred bytes to the shared acquisition budget."""
-        if byte_count > self.remaining_bytes:
-            raise _CloudDownloadBudgetExceeded(
-                f"Cloud download exceeds maximum allowed size ({format_size(self.max_bytes)})"
-            )
-        self.remaining_bytes -= byte_count
-
-
 def _ensure_cloud_download_destination_is_safe(local_path: Path, base_dir: Path) -> None:
     """Reject escaped parents and final-component symlinks before writing an object."""
     if not _is_resolved_path_within_base(base_dir.resolve(), local_path.parent.resolve()):
@@ -2091,6 +2037,65 @@ def _download_cloud_object(
         raise
 
 
+def _cloud_download_metadata(url: str, max_size: int | None, selective: bool) -> dict[str, Any]:
+    # Selective downloads are bounded after filtering, not by the entire prefix.
+    metadata = _analyze_cloud_target(url, max_size=None if selective else max_size)
+    if "error" in metadata or metadata.get("type") == "unknown":
+        error = metadata.get("error", "Unknown cloud target type")
+        raise ValueError(f"Failed to analyze cloud target {url}: {error}")
+    return metadata
+
+
+def _check_cloud_summary_size(
+    metadata: dict[str, Any], url: str, max_size: int | None, selective: bool, label: str
+) -> int:
+    limit = None if selective and metadata.get("type") == "directory" else max_size
+    try:
+        size = _parse_size_value(metadata.get("total_size", metadata.get("size", 0)))
+    except (TypeError, ValueError) as exc:
+        if limit:
+            raise ValueError(f"Unable to enforce maximum cloud download size for {url}: invalid size metadata") from exc
+        return 0
+    if limit and size > limit:
+        raise ValueError(f"{label} size ({format_size(size)}) exceeds maximum allowed size ({format_size(limit)})")
+    return size
+
+
+def _download_cloud_files(
+    fs: Any,
+    fs_url: str,
+    files: list[dict[str, Any]],
+    directory: Path,
+    budget: _CloudDownloadBudget | None,
+    *,
+    show_progress: bool,
+    streaming: bool,
+) -> Iterator[tuple[Path, bool]]:
+    """Validate all destinations before transferring the first object."""
+    plan = _build_cloud_download_plan(fs_url, files, directory)
+    for _, _, local_path in plan:
+        _ensure_cloud_download_destination_is_safe(local_path, directory)
+
+    @retry_with_backoff(
+        max_retries=3,
+        do_not_retry_on=(_CloudDownloadBudgetExceeded, _UnsafeCloudDownloadDestination),
+        verbose=show_progress,
+    )
+    def download_file(url: str, path: Path) -> None:
+        _download_cloud_object(fs, url, path, budget, directory)
+
+    for index, (info, file_url, local_path) in enumerate(plan, start=1):
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        if show_progress:
+            if streaming:
+                name = info.get("name") or _cloud_url_basename(file_url)
+                click.echo(f"⬇️  Downloading {name} ({info.get('human_size', 'unknown size')})")
+            else:
+                click.echo(f"Downloading {info['name']} ({info['human_size']})")
+        download_file(file_url, local_path)
+        yield local_path, index == len(plan)
+
+
 def download_from_cloud(
     url: str,
     cache_dir: Path | None = None,
@@ -2121,18 +2126,7 @@ def download_from_cloud(
     # Initialize cache
     cache = GCSCache(cache_dir) if use_cache else None
 
-    # Analyze target
-    analysis_max_size = max_size if not selective else None
-    if analysis_max_size is None:
-        metadata = _run_coroutine_sync(lambda: analyze_cloud_target(url))
-    else:
-        metadata = _run_coroutine_sync(lambda: analyze_cloud_target(url, max_size=analysis_max_size))
-
-    # Ensure target was analyzed successfully
-    if "error" in metadata or metadata.get("type") == "unknown":
-        error_msg = str(metadata.get("error", "Unknown cloud target type"))
-        raise ValueError(f"Failed to analyze cloud target {url}: {error_msg}")
-
+    metadata = _cloud_download_metadata(url, max_size, selective)
     etag = _metadata_etag(metadata)
     cache_scope = _cloud_directory_cache_scope(
         metadata,
@@ -2155,15 +2149,8 @@ def download_from_cloud(
                     click.echo(f"✓ Using cached version from {cached_path}")
                 return cached_path
 
-    # Check size limits
-    try:
-        size = _parse_size_value(metadata.get("total_size", metadata.get("size", 0)))
-    except (TypeError, ValueError) as exc:
-        if max_size and not (metadata["type"] == "directory" and selective):
-            raise ValueError(f"Unable to enforce maximum cloud download size for {url}: invalid size metadata") from exc
-        size = 0
-    if max_size and size > max_size and not (metadata["type"] == "directory" and selective):
-        raise ValueError(f"File size ({format_size(size)}) exceeds maximum allowed size ({format_size(max_size)})")
+    size = _check_cloud_summary_size(metadata, url, max_size, selective, "File")
+    budget = _CloudDownloadBudget(max_size) if max_size else None
 
     # Show warning for large files
     if size > 100_000_000 and show_progress:  # 100MB
@@ -2177,24 +2164,8 @@ def download_from_cloud(
     # Check if we can use streaming analysis. Preview reads are still cloud
     # acquisition and must stay inside the same maximum-transfer budget.
     if stream_analyze and metadata.get("type") == "file":
-        if max_size:
-            try:
-                stream_object_size = get_cloud_object_size(fs, fs_url, strict=True)
-            except ValueError as exc:
-                raise ValueError(
-                    "Unable to enforce maximum cloud download size for "
-                    f"{url} because the object size could not be determined"
-                ) from exc
-            if stream_object_size is None:
-                raise ValueError(
-                    "Unable to enforce maximum cloud download size for "
-                    f"{url} because the object size could not be determined"
-                )
-            if stream_object_size > max_size:
-                raise ValueError(
-                    f"File size ({format_size(stream_object_size)}) exceeds maximum allowed size "
-                    f"({format_size(max_size)})"
-                )
+        if budget is not None:
+            budget.object_size(fs, fs_url, url)
 
         # Import here to avoid circular dependency
         from modelaudit.utils.file.streaming import get_streaming_preview
@@ -2221,59 +2192,33 @@ def download_from_cloud(
     should_cleanup_temp_dir = cache is None and cache_dir is None
     try:
         files: list[dict[str, Any]] | None = None
-        content_sniff_budget = _CloudContentSniffBudget(max_size) if max_size else None
         if metadata["type"] == "directory":
-            raw_files = metadata.get("files")
-            if raw_files is None:
-                files = []
-            elif isinstance(raw_files, list):
-                files = raw_files
-            else:
-                raise ValueError(f"Invalid metadata for 'files': expected list, got {type(raw_files).__name__}")
-
-            if selective:
-                # Content-route skipped objects before enforcing acquisition budgets.
-                files = _filter_scannable_cloud_files(
-                    files,
-                    fs=fs,
-                    scannable_extensions=scannable_extensions,
-                    scannable_filenames=scannable_filenames,
-                    scanner_selection=scanner_selection,
-                    sniff_budget=content_sniff_budget,
-                )
-                if show_progress:
-                    total = metadata.get("file_count", 0)
-                    if files:
-                        click.echo(f"Found {len(files)} scannable files out of {total} total files")
-                    else:
-                        click.echo(f"No scannable files found out of {total} total files")
+            files = _filter_scannable_cloud_files(
+                metadata.get("files"),
+                fs=fs,
+                sniff_budget=budget,
+                selective=selective,
+                scannable_extensions=scannable_extensions,
+                scannable_filenames=scannable_filenames,
+                scanner_selection=scanner_selection,
+            )
+            if selective and show_progress:
+                total = metadata.get("file_count", 0)
+                if files:
+                    click.echo(f"Found {len(files)} scannable files out of {total} total files")
+                else:
+                    click.echo(f"No scannable files found out of {total} total files")
 
             if not files:
                 raise ValueError("No scannable model files found in directory")
 
-        # Check available disk space before downloading
         object_size: int | None
-        acquired_probe_bytes = (
-            content_sniff_budget.max_bytes - content_sniff_budget.remaining_bytes
-            if content_sniff_budget is not None
-            else 0
-        )
-        if max_size and files is not None:
-            object_size = _selected_cloud_download_size(
-                fs,
-                files,
-                max_size,
-                acquired_bytes=acquired_probe_bytes,
-            )
+        if budget is not None:
+            object_size = budget.selected_size(fs, files) if files is not None else budget.object_size(fs, fs_url, url)
         else:
             try:
                 object_size = get_cloud_object_size(fs, fs_url, strict=True)
             except ValueError as exc:
-                if max_size:
-                    raise ValueError(
-                        "Unable to enforce maximum cloud download size for "
-                        f"{url} because the object size could not be determined"
-                    ) from exc
                 # Fall back to metadata-derived size when available. If no reliable size is
                 # available, continue without a pre-download disk check (legacy behavior).
                 if size > 0:
@@ -2292,22 +2237,11 @@ def download_from_cloud(
                         )
 
         if object_size is not None:
-            if max_size and object_size > max_size:
-                raise ValueError(
-                    f"File size ({format_size(object_size)}) exceeds maximum allowed size ({format_size(max_size)})"
-                )
             has_space, message = check_disk_space(download_path, object_size)
             if not has_space:
                 raise Exception(f"Cannot download from {url}: {message}")
-        elif max_size:
-            raise ValueError(
-                "Unable to enforce maximum cloud download size for "
-                f"{url} because the object size could not be determined"
-            )
 
-        # Download based on type
-        if metadata["type"] == "directory":
-            assert files is not None
+        if files is not None:
             if cache:
                 with tempfile.TemporaryDirectory(
                     prefix="modelaudit_cloud_plan_",
@@ -2316,35 +2250,16 @@ def download_from_cloud(
                     _build_cloud_download_plan(fs_url, files, Path(preflight_dir))
                 _clear_directory_contents(download_path)
 
-            download_plan = _build_cloud_download_plan(fs_url, files, download_path)
-            for _, _, local_path in download_plan:
-                _ensure_cloud_download_destination_is_safe(local_path, download_path)
-
-            # Download files
-            download_budget = _CloudDownloadBudget(max_size) if max_size else None
-            if download_budget is not None:
-                download_budget.consume(acquired_probe_bytes)
-            for file_info, file_url, local_path in download_plan:
-                local_path.parent.mkdir(parents=True, exist_ok=True)
-
-                if show_progress:
-                    click.echo(f"Downloading {file_info['name']} ({file_info['human_size']})")
-
-                @retry_with_backoff(
-                    max_retries=3,
-                    do_not_retry_on=(_CloudDownloadBudgetExceeded, _UnsafeCloudDownloadDestination),
-                    verbose=show_progress,
-                )
-                def download_file(url=file_url, path=local_path, budget=download_budget):
-                    return _download_cloud_object(fs, url, path, budget, download_path)
-
-                download_file()
+            # Complete every transfer before publishing the directory to the cache.
+            for _ in _download_cloud_files(
+                fs, fs_url, files, download_path, budget, show_progress=show_progress, streaming=False
+            ):
+                pass
         else:
             # Single file download
             local_file = _build_safe_local_path(url, url, download_path)
             file_name = local_file.name
             local_file.parent.mkdir(parents=True, exist_ok=True)
-            download_budget = _CloudDownloadBudget(max_size) if max_size else None
             if cache:
                 _remove_path(local_file)
             _ensure_cloud_download_destination_is_safe(local_file, download_path)
@@ -2354,8 +2269,8 @@ def download_from_cloud(
                 do_not_retry_on=(_CloudDownloadBudgetExceeded, _UnsafeCloudDownloadDestination),
                 verbose=show_progress,
             )
-            def download_single_file():
-                return _download_cloud_object(fs, fs_url, local_file, download_budget, download_path)
+            def download_single_file() -> None:
+                _download_cloud_object(fs, fs_url, local_file, budget, download_path)
 
             if show_progress and size > 100 * 1024 * 1024 * 1024:  # Show progress for files > 100GB
                 with yaspin(text=f"Downloading {file_name}") as spinner:
@@ -2414,105 +2329,39 @@ def download_from_cloud_streaming(
             "fsspec package is required for cloud storage URL support. Install with 'pip install modelaudit[cloud]'"
         ) from e
 
-    # Analyze target to get file list
-    analysis_max_size = max_size if not selective else None
-    if analysis_max_size is None:
-        metadata = _run_coroutine_sync(lambda: analyze_cloud_target(url))
-    else:
-        metadata = _run_coroutine_sync(lambda: analyze_cloud_target(url, max_size=analysis_max_size))
-
-    if "error" in metadata or metadata.get("type") == "unknown":
-        error_msg = metadata.get("error", "Unknown cloud target type")
-        raise ValueError(f"Failed to analyze cloud target {url}: {error_msg}")
-
-    # Check size limits. Selective directory downloads are capped after filtering
-    # so unrelated prefix contents do not reject a bounded acquisition.
-    try:
-        size = _parse_size_value(metadata.get("total_size", metadata.get("size", 0)))
-    except (TypeError, ValueError) as exc:
-        if max_size and not (metadata["type"] == "directory" and selective):
-            raise ValueError(f"Unable to enforce maximum cloud download size for {url}: invalid size metadata") from exc
-        size = 0
-    if max_size and size > max_size and not (metadata["type"] == "directory" and selective):
-        raise ValueError(f"Total size ({format_size(size)}) exceeds maximum allowed size ({format_size(max_size)})")
+    metadata = _cloud_download_metadata(url, max_size, selective)
+    _check_cloud_summary_size(metadata, url, max_size, selective, "Total")
 
     # Get filesystem
     fs_protocol, fs_url, fs_args = get_cloud_filesystem_config(url)
     fs = fsspec.filesystem(fs_protocol, **fs_args)
 
-    # Get list of files to download
-    content_sniff_budget = _CloudContentSniffBudget(max_size) if max_size else None
+    budget = _CloudDownloadBudget(max_size) if max_size else None
     if metadata["type"] == "directory":
-        raw_files = metadata.get("files")
-        if raw_files is None:
-            files = []
-        elif isinstance(raw_files, list):
-            files = raw_files
-        else:
-            raise ValueError(f"Invalid metadata for 'files': expected list, got {type(raw_files).__name__}")
-
-        if selective:
-            files = _filter_scannable_cloud_files(
-                files,
-                fs=fs,
-                scannable_extensions=scannable_extensions,
-                scannable_filenames=scannable_filenames,
-                scanner_selection=scanner_selection,
-                sniff_budget=content_sniff_budget,
-            )
-            if show_progress and files:
-                click.echo(f"Found {len(files)} scannable files to stream")
-
+        files = _filter_scannable_cloud_files(
+            metadata.get("files"),
+            fs=fs,
+            sniff_budget=budget,
+            selective=selective,
+            scannable_extensions=scannable_extensions,
+            scannable_filenames=scannable_filenames,
+            scanner_selection=scanner_selection,
+        )
+        if selective and show_progress and files:
+            click.echo(f"Found {len(files)} scannable files to stream")
         if not files:
             raise ValueError("No scannable model files found")
     else:
-        # Single file
         files = [{"path": fs_url, "name": _cloud_url_basename(url), "size": metadata.get("size", 0)}]
 
-    acquired_probe_bytes = (
-        content_sniff_budget.max_bytes - content_sniff_budget.remaining_bytes if content_sniff_budget is not None else 0
-    )
-    if max_size:
-        _selected_cloud_download_size(
-            fs,
-            files,
-            max_size,
-            acquired_bytes=acquired_probe_bytes,
-        )
+    if budget is not None:
+        budget.selected_size(fs, files)
 
-    # Create temp directory for downloads
     temp_dir = Path(tempfile.mkdtemp(prefix="modelaudit_stream_"))
-
     try:
-        # Download files one at a time
-        total_files = len(files)
-        download_budget = _CloudDownloadBudget(max_size) if max_size else None
-        if download_budget is not None:
-            download_budget.consume(acquired_probe_bytes)
-        download_plan = _build_cloud_download_plan(fs_url, files, temp_dir)
-        for _, _, local_path in download_plan:
-            _ensure_cloud_download_destination_is_safe(local_path, temp_dir)
-        for i, (file_info, file_url, local_path) in enumerate(download_plan):
-            file_name = file_info.get("name") or _cloud_url_basename(file_url)
-            is_last = i == total_files - 1
-
-            local_path.parent.mkdir(parents=True, exist_ok=True)
-
-            if show_progress:
-                click.echo(f"⬇️  Downloading {file_name} ({file_info.get('human_size', 'unknown size')})")
-
-            @retry_with_backoff(
-                max_retries=3,
-                do_not_retry_on=(_CloudDownloadBudgetExceeded, _UnsafeCloudDownloadDestination),
-                verbose=show_progress,
-            )
-            def download_file(url=file_url, path=local_path, budget=download_budget):
-                return _download_cloud_object(fs, url, path, budget, temp_dir)
-
-            download_file()
-
-            yield (local_path, is_last)
-
+        yield from _download_cloud_files(
+            fs, fs_url, files, temp_dir, budget, show_progress=show_progress, streaming=True
+        )
     finally:
         # Clean up temp directory after all files are processed
         if temp_dir.exists():

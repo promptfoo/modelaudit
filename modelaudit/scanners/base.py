@@ -2,15 +2,13 @@ import hashlib
 import logging
 import os
 import re
-
-# Progress tracking imports with circular dependency detection
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
-from typing import Any, ClassVar, Final, Literal
+from typing import Any, ClassVar, Final
 
 from ..analysis.unified_context import UnifiedMLContext
 from ..scanner_results import (
@@ -33,18 +31,12 @@ from ..utils.helpers.interrupt_handler import check_interrupted
 from ._evidence_redaction import redact_evidence_string, redact_untrusted_error_message
 from .rule_mapper import get_embedded_code_rule_code, get_network_rule_code, get_secret_rule_code
 
-# Progress tracking imports with circular dependency detection
-PROGRESS_AVAILABLE = False
-ProgressTracker = None
-
-# Try to import progress tracking, handle circular import gracefully
 try:
-    from ..progress import ProgressTracker  # type: ignore
-
-    PROGRESS_AVAILABLE = True
+    from ..progress import ProgressTracker
 except (ImportError, RecursionError):
-    # Keep None values to indicate unavailable
-    pass
+    ProgressTracker = None  # type: ignore[assignment, misc]
+
+PROGRESS_AVAILABLE = ProgressTracker is not None
 
 # Configure logging
 logger = logging.getLogger("modelaudit.scanners")
@@ -151,6 +143,62 @@ DEFAULT_READ_CHUNK_SIZE: Final[int] = 8 * 1024 * 1024
 _ReadFailureHandler = Callable[[ScanResult, str, OSError], ScanResult]
 
 
+_DETECTOR_SEVERITIES = {
+    "CRITICAL": IssueSeverity.CRITICAL,
+    "WARNING": IssueSeverity.WARNING,
+    "INFO": IssueSeverity.INFO,
+}
+_NETWORK_SEVERITIES = {
+    **_DETECTOR_SEVERITIES,
+    "HIGH": IssueSeverity.CRITICAL,
+    "MEDIUM": IssueSeverity.WARNING,
+    "LOW": IssueSeverity.INFO,
+    "DEBUG": IssueSeverity.DEBUG,
+}
+_RAW_DETECTOR_LOGS = {
+    "embedded_secrets": (
+        "SecretsDetector not available, skipping secrets check",
+        "Error checking for embedded secrets: %s",
+    ),
+    "jit_script": (
+        "JITScriptDetector not available, skipping JIT/Script check",
+        "Error checking for JIT/Script code: %s",
+    ),
+    "network_communication": (
+        "NetworkCommDetector not available, skipping network comm check",
+        "Error checking for network communication: %s",
+    ),
+}
+
+
+def _log_raw_detector_failure(detector: str, context: str, error: Exception) -> dict[str, Any]:
+    """Log a failure and return its coverage fields for callers with a scan result."""
+    unavailable, failed = _RAW_DETECTOR_LOGS[detector]
+    # Match the actual exception type, as an except ImportError clause would.
+    if issubclass(type(error), ImportError):
+        logger.debug(unavailable)
+        return {"detector": detector, "context": context, "coverage_gap": "detector_unavailable"}
+
+    logger.warning(failed, redact_untrusted_error_message(error))
+    return {"detector": detector, "context": context, "error": error}
+
+
+def _detector_summary_examples(findings: list[dict]) -> list[dict[str, Any]]:
+    """Bound summary examples without modifying the full detector findings."""
+    examples = []
+    for finding in findings[:10]:
+        try:
+            example = dict(finding)
+        except Exception:
+            example = {"value": str(finding)}
+        example.pop("matched_text", None)
+        for key, value in example.items():
+            if isinstance(value, str) and len(value) > 200:
+                example[key] = value[:200] + "..."
+        examples.append(example)
+    return examples
+
+
 @lru_cache(maxsize=16)
 def _warn_if_whitelist_is_stale(generated_at: str) -> None:
     try:
@@ -226,7 +274,6 @@ class BaseScanner(ABC):
             DEFAULT_READ_CHUNK_SIZE,
         )
         self.max_file_read_size = self._resolve_max_file_read_size()
-        self._path_validation_result: ScanResult | None = None
         self.context: UnifiedMLContext | None = None  # Will be initialized when scanning a file
         self.scan_start_time: float | None = None  # Track scan start time for timeout
 
@@ -558,15 +605,7 @@ class BaseScanner(ABC):
 
     def _create_result(self) -> ScanResult:
         """Create a new ScanResult instance for this scanner"""
-        result = ScanResult(scanner_name=self.name, scanner=self)
-
-        # Automatically merge any stored path validation warnings
-        if hasattr(self, "_path_validation_result") and self._path_validation_result:
-            result.merge(self._path_validation_result)
-            # Clear the stored result to avoid duplicate merging
-            self._path_validation_result = None
-
-        return result
+        return ScanResult(scanner_name=self.name, scanner=self)
 
     def _run_preflight_checks(
         self,
@@ -574,20 +613,12 @@ class BaseScanner(ABC):
         *,
         check_size_limit: bool = True,
         on_unreadable: _ReadFailureHandler | None = None,
-    ) -> ScanResult | None:
-        """Run shared path and optional size validation before a scanner's heavy parsing starts."""
-        path_check_result = (
-            self._check_path(path) if on_unreadable is None else self._check_path(path, on_unreadable=on_unreadable)
-        )
-        if path_check_result:
-            return path_check_result
-
-        if check_size_limit:
-            size_check_result = self._check_size_limit(path)
-            if size_check_result:
-                return size_check_result
-
-        return None
+    ) -> ScanResult:
+        """Collect path and optional size evidence on the result owned by this scan."""
+        result = self._check_path(path, on_unreadable=on_unreadable)
+        if check_size_limit and result.success and not result.has_errors:
+            return self._check_size_limit(path, result)
+        return result
 
     def _create_scan_result_after_preflight(
         self,
@@ -596,18 +627,11 @@ class BaseScanner(ABC):
         check_size_limit: bool = True,
         on_unreadable: _ReadFailureHandler | None = None,
     ) -> ScanResult:
-        """Create a scan result after shared preflight, or return the failing preflight result."""
-        if on_unreadable is None:
-            preflight_result = self._run_preflight_checks(path, check_size_limit=check_size_limit)
-        else:
-            preflight_result = self._run_preflight_checks(
-                path, check_size_limit=check_size_limit, on_unreadable=on_unreadable
-            )
-        if preflight_result:
-            return preflight_result
-
-        self.current_file_path = path
-        return self._create_result()
+        """Set the current path only after passing preflight."""
+        result = self._run_preflight_checks(path, check_size_limit=check_size_limit, on_unreadable=on_unreadable)
+        if result.success and not result.has_errors:
+            self.current_file_path = path
+        return result
 
     def _start_scan_timer(self) -> None:
         """Start the scan timer for timeout tracking"""
@@ -649,32 +673,6 @@ class BaseScanner(ABC):
         elapsed = time.time() - self.scan_start_time
         remaining = self.timeout - elapsed
         return max(0, remaining)
-
-    def _add_timeout_warning(self, result: ScanResult, bytes_scanned: int, total_bytes: int) -> None:
-        """Add a warning to the result indicating the scan was incomplete due to timeout.
-
-        Args:
-            result: The scan result to add the warning to
-            bytes_scanned: Number of bytes scanned before timeout
-            total_bytes: Total bytes in the file
-        """
-        percentage = (bytes_scanned / total_bytes * 100) if total_bytes > 0 else 0
-        result.add_check(
-            name="Scan Timeout Check",
-            passed=False,
-            message=(
-                f"Scan incomplete: Timeout after scanning {bytes_scanned:,} "
-                f"of {total_bytes:,} bytes ({percentage:.1f}%)"
-            ),
-            severity=IssueSeverity.WARNING,
-            location=self.current_file_path,
-            details={
-                "bytes_scanned": bytes_scanned,
-                "total_bytes": total_bytes,
-                "percentage_complete": percentage,
-                "timeout_seconds": self.timeout,
-            },
-        )
 
     def add_file_integrity_check(self, path: str, result: ScanResult) -> None:
         """Add file integrity check with hashes to the scan result.
@@ -784,23 +782,9 @@ class BaseScanner(ABC):
                 enable_check=enable_check,
                 raise_on_error=True,
             )
-        except ImportError:
-            logger.debug("SecretsDetector not available, skipping secrets check")
-            self._mark_raw_detector_analysis_incomplete(
-                result,
-                detector="embedded_secrets",
-                context=context,
-                coverage_gap="detector_unavailable",
-            )
-            return 0
-        except Exception as e:
-            logger.warning("Error checking for embedded secrets: %s", redact_untrusted_error_message(e))
-            self._mark_raw_detector_analysis_incomplete(
-                result,
-                detector="embedded_secrets",
-                context=context,
-                error=e,
-            )
+        except Exception as error:
+            failure = _log_raw_detector_failure("embedded_secrets", context, error)
+            self._mark_raw_detector_analysis_incomplete(result, **failure)
             return 0
 
         return self.add_embedded_secret_findings(findings, result, context=context)
@@ -830,17 +814,10 @@ class BaseScanner(ABC):
             detector = SecretsDetector(detector_config, complete_input=complete_input)
             findings = detector.scan_model_weights(data, context)
             return [dict(finding) for finding in findings]
-
-        except ImportError:
+        except Exception as error:
             if raise_on_error:
                 raise
-            # SecretsDetector not available, log as debug
-            logger.debug("SecretsDetector not available, skipping secrets check")
-            return []
-        except Exception as e:
-            if raise_on_error:
-                raise
-            logger.warning("Error checking for embedded secrets: %s", redact_untrusted_error_message(e))
+            _log_raw_detector_failure("embedded_secrets", context, error)
             return []
 
     def add_embedded_secret_findings(
@@ -853,12 +830,7 @@ class BaseScanner(ABC):
     ) -> int:
         """Emit explicit embedded secret checks from detector findings and return the count."""
         for finding in findings:
-            severity_map = {
-                "CRITICAL": IssueSeverity.CRITICAL,
-                "WARNING": IssueSeverity.WARNING,
-                "INFO": IssueSeverity.INFO,
-            }
-            severity = severity_map.get(finding.get("severity", "WARNING"), IssueSeverity.WARNING)
+            severity = _DETECTOR_SEVERITIES.get(finding.get("severity", "WARNING"), IssueSeverity.WARNING)
             secret_descriptor = str(
                 finding.get("secret_type") or finding.get("type") or finding.get("message") or "embedded_secret"
             )
@@ -942,30 +914,12 @@ class BaseScanner(ABC):
                     )
 
             return standardized_findings
-
-        except ImportError:
+        except Exception as error:
             if raise_on_error:
                 raise
-            logger.debug("JITScriptDetector not available, skipping JIT/Script check")
+            failure = _log_raw_detector_failure("jit_script", context, error)
             if result is not None:
-                self._mark_raw_detector_analysis_incomplete(
-                    result,
-                    detector="jit_script",
-                    context=context,
-                    coverage_gap="detector_unavailable",
-                )
-            return []
-        except Exception as e:
-            if raise_on_error:
-                raise
-            logger.warning("Error checking for JIT/Script code: %s", redact_untrusted_error_message(e))
-            if result is not None:
-                self._mark_raw_detector_analysis_incomplete(
-                    result,
-                    detector="jit_script",
-                    context=context,
-                    error=e,
-                )
+                self._mark_raw_detector_analysis_incomplete(result, **failure)
             return []
 
     def summarize_jit_script_findings(
@@ -982,34 +936,13 @@ class BaseScanner(ABC):
             context: Context string for reporting
         """
         if findings:
-            # Map severity to IssueSeverity enum
-            severity_map = {
-                "CRITICAL": IssueSeverity.CRITICAL,
-                "WARNING": IssueSeverity.WARNING,
-                "INFO": IssueSeverity.INFO,
-            }
-
-            # Get highest severity across all findings
             max_severity = IssueSeverity.INFO
             for finding in findings:
-                finding_severity = severity_map.get(finding.get("severity", "WARNING"), IssueSeverity.WARNING)
-                if (finding_severity.value == "critical" and max_severity.value != "critical") or (
-                    finding_severity.value == "warning" and max_severity.value == "info"
-                ):
-                    max_severity = finding_severity
+                severity = _DETECTOR_SEVERITIES.get(finding.get("severity", "WARNING"), IssueSeverity.WARNING)
+                if severity == IssueSeverity.CRITICAL or max_severity == IssueSeverity.INFO:
+                    max_severity = severity
 
-            # Sanitize example findings to reduce PII/oversized fields
-            sanitized_findings: list[dict] = []
-            for f in findings[:10]:
-                try:
-                    d = dict(f)
-                except Exception:
-                    d = {"value": str(f)}
-                d.pop("matched_text", None)
-                for k, v in list(d.items()):
-                    if isinstance(v, str) and len(v) > 200:
-                        d[k] = v[:200] + "..."
-                sanitized_findings.append(d)
+            examples = _detector_summary_examples(findings)
 
             result.add_check(
                 name="JIT/Script Code Execution Summary",
@@ -1019,7 +952,7 @@ class BaseScanner(ABC):
                 location=context,
                 details={
                     "findings_count": len(findings),
-                    "findings": sanitized_findings,  # Redacted examples
+                    "findings": examples,
                     "total_findings": len(findings),
                     "aggregated": True,
                     "aggregation_type": "summary",
@@ -1067,25 +1000,9 @@ class BaseScanner(ABC):
             detector = JITScriptDetector(self.config.get("jit_script_config"))
             findings = detector.scan_model(data, model_type, context)
             return self.add_jit_script_findings(findings, result, model_type=model_type, context=context)
-
-        except ImportError:
-            # JITScriptDetector not available, log as debug
-            logger.debug("JITScriptDetector not available, skipping JIT/Script check")
-            self._mark_raw_detector_analysis_incomplete(
-                result,
-                detector="jit_script",
-                context=context,
-                coverage_gap="detector_unavailable",
-            )
-            return 0
-        except Exception as e:
-            logger.warning("Error checking for JIT/Script code: %s", redact_untrusted_error_message(e))
-            self._mark_raw_detector_analysis_incomplete(
-                result,
-                detector="jit_script",
-                context=context,
-                error=e,
-            )
+        except Exception as error:
+            failure = _log_raw_detector_failure("jit_script", context, error)
+            self._mark_raw_detector_analysis_incomplete(result, **failure)
             return 0
 
     def add_jit_script_findings(
@@ -1096,30 +1013,24 @@ class BaseScanner(ABC):
         context: str = "",
     ) -> int:
         """Emit explicit JIT/Script checks from detector findings and return the count."""
-        severity_map = {
-            "CRITICAL": IssueSeverity.CRITICAL,
-            "WARNING": IssueSeverity.WARNING,
-            "INFO": IssueSeverity.INFO,
-        }
-
         for finding in findings:
             # Handle both dict and Pydantic model findings.
             if hasattr(finding, "model_dump"):
                 severity_value = finding.severity if isinstance(finding.severity, str) else finding.severity.value
-                severity = severity_map.get(severity_value, IssueSeverity.WARNING)
+                severity = _DETECTOR_SEVERITIES.get(severity_value, IssueSeverity.WARNING)
                 message = finding.message
                 location = finding.context
                 recommendation = finding.recommendation or "Review JIT/Script code for security"
                 details = finding.model_dump()
             elif hasattr(finding, "get"):
-                severity = severity_map.get(finding.get("severity", "WARNING"), IssueSeverity.WARNING)
+                severity = _DETECTOR_SEVERITIES.get(finding.get("severity", "WARNING"), IssueSeverity.WARNING)
                 message = finding.get("message", "JIT/Script code risk detected")
                 location = finding.get("context", context)
                 recommendation = finding.get("recommendation", "Review JIT/Script code for security")
                 details = dict(finding)
             else:
                 severity_value = getattr(finding, "severity", "WARNING")
-                severity = severity_map.get(severity_value, IssueSeverity.WARNING)
+                severity = _DETECTOR_SEVERITIES.get(severity_value, IssueSeverity.WARNING)
                 message = getattr(finding, "message", "JIT/Script code risk detected")
                 location = getattr(finding, "context", context)
                 recommendation = getattr(finding, "recommendation", "Review JIT/Script code for security")
@@ -1212,30 +1123,12 @@ class BaseScanner(ABC):
             else:
                 findings = detector.scan(data, context)
             return [dict(finding) for finding in findings]
-
-        except ImportError:
+        except Exception as error:
             if raise_on_error:
                 raise
-            logger.debug("NetworkCommDetector not available, skipping network comm check")
+            failure = _log_raw_detector_failure("network_communication", context, error)
             if result is not None:
-                self._mark_raw_detector_analysis_incomplete(
-                    result,
-                    detector="network_communication",
-                    context=context,
-                    coverage_gap="detector_unavailable",
-                )
-            return []
-        except Exception as e:
-            if raise_on_error:
-                raise
-            logger.warning("Error checking for network communication: %s", redact_untrusted_error_message(e))
-            if result is not None:
-                self._mark_raw_detector_analysis_incomplete(
-                    result,
-                    detector="network_communication",
-                    context=context,
-                    error=e,
-                )
+                self._mark_raw_detector_analysis_incomplete(result, **failure)
             return []
 
     def summarize_network_communication_findings(
@@ -1252,47 +1145,29 @@ class BaseScanner(ABC):
             context: Context string for reporting
         """
         if findings:
-            # Downgrade URL detections to INFO severity since URLs in model data
-            # (vocabularies, training text) are not active security threats
+            # URL matches stay informational. Read every severity so that malformed
+            # records beyond the example limit still fail here.
             severity_map = {
-                "CRITICAL": IssueSeverity.INFO,  # Downgraded from CRITICAL
-                "HIGH": IssueSeverity.INFO,  # Downgraded from CRITICAL
-                "MEDIUM": IssueSeverity.INFO,  # Downgraded from WARNING
+                "CRITICAL": IssueSeverity.INFO,
+                "HIGH": IssueSeverity.INFO,
+                "MEDIUM": IssueSeverity.INFO,
                 "LOW": IssueSeverity.INFO,
             }
-
-            # All URL detections now use INFO severity
             max_severity = IssueSeverity.INFO
             for finding in findings:
-                finding_severity = severity_map.get(finding.get("severity", "INFO"), IssueSeverity.INFO)
-                # All findings are now INFO level
-                max_severity = finding_severity
+                max_severity = severity_map.get(finding.get("severity", "INFO"), IssueSeverity.INFO)
 
-            # Extract unique patterns for the message
             unique_patterns: set[str] = set()
-            for finding in findings[:10]:  # Check first 10 findings for patterns
-                # Check multiple fields for pattern information
-                # Exclude 'matched_text' to reduce PII leakage
-                for field in ["pattern", "domain", "url", "message"]:
+            for finding in findings[:10]:
+                for field in ("pattern", "domain", "url", "message"):
                     pattern = str(finding.get(field, "") or "").strip()
                     if pattern and len(pattern) < 50:
-                        # Add short, meaningful patterns (avoid very long strings)
                         unique_patterns.add(pattern)
 
-            # Sanitize example findings to reduce PII/oversized fields
-            sanitized_findings: list[dict] = []
-            for f in findings[:10]:
-                try:
-                    d = dict(f)
-                except Exception:
-                    d = {"value": str(f)}
-                d.pop("matched_text", None)
-                for k, v in list(d.items()):
-                    if isinstance(v, str) and len(v) > 200:
-                        d[k] = v[:200] + "..."
-                sanitized_findings.append(d)
+            examples = _detector_summary_examples(findings)
 
-            pattern_summary = ", ".join(sorted(unique_patterns)[:5]) if unique_patterns else "various patterns"
+            patterns = sorted(unique_patterns)[:10]
+            pattern_summary = ", ".join(patterns[:5]) if patterns else "various patterns"
             result.add_check(
                 name="Network Communication Summary",
                 passed=False,
@@ -1301,9 +1176,9 @@ class BaseScanner(ABC):
                 location=context,
                 details={
                     "findings_count": len(findings),
-                    "findings": sanitized_findings,  # Redacted examples
+                    "findings": examples,
                     "total_findings": len(findings),
-                    "patterns": sorted(unique_patterns)[:10],
+                    "patterns": patterns,
                     "aggregated": True,
                     "aggregation_type": "summary",
                 },
@@ -1348,25 +1223,9 @@ class BaseScanner(ABC):
             detector = NetworkCommDetector(self.config.get("network_comm_config"))
             findings = detector.scan(data, context)
             return self.add_network_communication_findings(findings, result, context=context)
-
-        except ImportError:
-            # NetworkCommDetector not available, log as debug
-            logger.debug("NetworkCommDetector not available, skipping network comm check")
-            self._mark_raw_detector_analysis_incomplete(
-                result,
-                detector="network_communication",
-                context=context,
-                coverage_gap="detector_unavailable",
-            )
-            return 0
-        except Exception as e:
-            logger.warning("Error checking for network communication: %s", redact_untrusted_error_message(e))
-            self._mark_raw_detector_analysis_incomplete(
-                result,
-                detector="network_communication",
-                context=context,
-                error=e,
-            )
+        except Exception as error:
+            failure = _log_raw_detector_failure("network_communication", context, error)
+            self._mark_raw_detector_analysis_incomplete(result, **failure)
             return 0
 
     def add_network_communication_findings(
@@ -1379,17 +1238,8 @@ class BaseScanner(ABC):
     ) -> int:
         """Emit explicit network communication checks from detector findings and return the count."""
         for finding in findings:
-            severity_map = {
-                "CRITICAL": IssueSeverity.CRITICAL,
-                "HIGH": IssueSeverity.CRITICAL,
-                "WARNING": IssueSeverity.WARNING,
-                "MEDIUM": IssueSeverity.WARNING,
-                "LOW": IssueSeverity.INFO,
-                "INFO": IssueSeverity.INFO,
-                "DEBUG": IssueSeverity.DEBUG,
-            }
             finding_severity = str(finding.get("severity", "WARNING")).upper()
-            severity = severity_map.get(finding_severity, IssueSeverity.WARNING)
+            severity = _NETWORK_SEVERITIES.get(finding_severity, IssueSeverity.WARNING)
             if readme_advisories:
                 detector_severity = severity
                 if finding.get("contains_credentials"):
@@ -1445,58 +1295,38 @@ class BaseScanner(ABC):
 
         return len(findings)
 
-    def _check_path(self, path: str, *, on_unreadable: _ReadFailureHandler | None = None) -> ScanResult | None:
-        """Common path checks and validation
-
-        Returns:
-            None if scanning can continue, otherwise the failed path or read result.
-        """
+    def _check_path(self, path: str, *, on_unreadable: _ReadFailureHandler | None = None) -> ScanResult:
+        """Check path access and file type. A critical mismatch can still have success=True."""
         result = self._create_result()
 
-        # Check if path exists
-        if not os.path.exists(path):
-            result.add_check(
-                name="Path Exists",
-                passed=False,
-                message=f"Path does not exist: {path}",
-                severity=IssueSeverity.CRITICAL,
-                location=path,
-                details={"path": path},
-            )
+        exists = os.path.exists(path)
+        result.add_check(
+            name="Path Exists",
+            passed=exists,
+            message="Path exists" if exists else f"Path does not exist: {path}",
+            severity=None if exists else IssueSeverity.CRITICAL,
+            location=path,
+            details={"path": path},
+        )
+        if not exists:
             result.finish(success=False)
             return result
-        else:
-            result.add_check(
-                name="Path Exists",
-                passed=True,
-                message="Path exists",
-                location=path,
-                details={"path": path},
-            )
 
-        # Check if path is readable
-        if not os.access(path, os.R_OK):
-            if on_unreadable is not None:
-                # Report an operational error without emitting a spurious critical finding.
-                return on_unreadable(self._create_result(), path, PermissionError(f"Path is not readable: {path}"))
-            result.add_check(
-                name="Path Readable",
-                passed=False,
-                message=f"Path is not readable: {path}",
-                severity=IssueSeverity.CRITICAL,
-                location=path,
-                details={"path": path},
-            )
+        readable = os.access(path, os.R_OK)
+        if not readable and on_unreadable is not None:
+            # Report an operational error without emitting a spurious critical finding.
+            return on_unreadable(self._create_result(), path, PermissionError(f"Path is not readable: {path}"))
+        result.add_check(
+            name="Path Readable",
+            passed=readable,
+            message="Path is readable" if readable else f"Path is not readable: {path}",
+            severity=None if readable else IssueSeverity.CRITICAL,
+            location=path,
+            details={"path": path},
+        )
+        if not readable:
             result.finish(success=False)
             return result
-        else:
-            result.add_check(
-                name="Path Readable",
-                passed=True,
-                message="Path is readable",
-                location=path,
-                details={"path": path},
-            )
 
         # Validate file type consistency for files (security check)
         if os.path.isfile(path):
@@ -1556,15 +1386,7 @@ class BaseScanner(ABC):
                     details={"exception": str(e), "exception_type": type(e).__name__},
                 )
 
-        # Store validation checks or warnings for the scanner to merge later
-        self._path_validation_result = result if (result.issues or result.checks) else None
-
-        # Only return result for CRITICAL issues that should stop the scan
-        critical_issues = [issue for issue in result.issues if issue.severity == IssueSeverity.CRITICAL]
-        if critical_issues:
-            return result
-
-        return None  # Path is valid, scanner should continue and merge warnings if any
+        return result
 
     def get_file_size(self, path: str) -> int:
         """Get the size of a file in bytes."""
@@ -1609,52 +1431,61 @@ class BaseScanner(ABC):
 
         return hashes
 
-    def _check_size_limit(self, path: str) -> ScanResult | None:
-        """Check if the file exceeds the configured size limit."""
+    def _check_size_limit(self, path: str, result: ScanResult) -> ScanResult:
+        """Record the file size and enforce a positive read limit."""
         file_size = self.get_file_size(path)
-
-        if self.max_file_read_size and self.max_file_read_size > 0 and file_size > self.max_file_read_size:
-            result = self._create_result()
-            result.metadata["file_size"] = file_size
-            result.metadata["analysis_incomplete"] = True
-            result.metadata["scan_outcome"] = INCONCLUSIVE_SCAN_OUTCOME
-            result.metadata["scan_outcome_reasons"] = ["max_file_read_size_exceeded"]
-            result.add_check(
-                name="File Size Limit",
-                passed=False,
-                message=f"File too large: {file_size} bytes (max: {self.max_file_read_size})",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "file_size": file_size,
-                    "max_file_read_size": self.max_file_read_size,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "max_file_read_size_exceeded",
-                },
-                why=(
-                    "Large files may consume excessive memory or processing time. "
-                    "Consider whether this file size is expected for your use case."
-                ),
-            )
-            result.finish(success=False)
+        result.metadata["file_size"] = file_size
+        if not self.max_file_read_size or self.max_file_read_size <= 0:
             return result
 
-        if self._path_validation_result is None:
-            self._path_validation_result = ScanResult(scanner_name=self.name, scanner=self)
-        self._path_validation_result.metadata["file_size"] = file_size
-        if self.max_file_read_size and self.max_file_read_size > 0:
-            self._path_validation_result.add_check(
-                name="File Size Limit",
-                passed=True,
-                message="File size within limit",
-                location=path,
-                details={
-                    "file_size": file_size,
-                    "max_file_read_size": self.max_file_read_size,
-                },
-            )
+        if file_size <= self.max_file_read_size:
+            self._record_size_limit_pass(result, path, file_size)
+            return result
 
-        return None
+        result.metadata["analysis_incomplete"] = True
+        result.metadata["scan_outcome"] = INCONCLUSIVE_SCAN_OUTCOME
+        result.metadata["scan_outcome_reasons"] = ["max_file_read_size_exceeded"]
+        self._finish_size_limit_failure(
+            result,
+            path,
+            file_size,
+            why=(
+                "Large files may consume excessive memory or processing time. "
+                "Consider whether this file size is expected for your use case."
+            ),
+        )
+        return result
+
+    def _record_size_limit_pass(self, result: ScanResult, path: str, file_size: int) -> None:
+        result.add_check(
+            name="File Size Limit",
+            passed=True,
+            message="File size within limit",
+            location=path,
+            details={
+                "file_size": file_size,
+                "max_file_read_size": self.max_file_read_size,
+            },
+        )
+
+    def _finish_size_limit_failure(
+        self, result: ScanResult, source: str, file_size: int, *, why: str | None = None
+    ) -> None:
+        result.add_check(
+            name="File Size Limit",
+            passed=False,
+            message=f"File too large: {file_size} bytes (max: {self.max_file_read_size})",
+            severity=IssueSeverity.INFO,
+            location=source,
+            details={
+                "file_size": file_size,
+                "max_file_read_size": self.max_file_read_size,
+                "analysis_incomplete": True,
+                "scan_outcome_reason": "max_file_read_size_exceeded",
+            },
+            why=why,
+        )
+        result.finish(success=False)
 
     def _read_file_safely(self, path: str) -> bytes:
         """Read a file with size validation and chunking."""
@@ -1689,41 +1520,13 @@ class BaseScanner(ABC):
         """
         check_interrupted()
 
-    def _initialize_progress_tracker(self) -> None:
-        """Initialize progress tracker for this scanner."""
-        if self._enable_progress and ProgressTracker:
-            self.progress_tracker = ProgressTracker()  # type: ignore
+    def _ensure_progress_tracker(self) -> Any | None:
+        """Create a tracker on demand or reuse one supplied by the caller."""
+        if PROGRESS_AVAILABLE and self._enable_progress and not self.progress_tracker and ProgressTracker is not None:
+            self.progress_tracker = ProgressTracker()
             logger.debug(f"Progress tracker initialized for {self.name} scanner")
+        return self.progress_tracker
 
-    def _setup_progress_for_file(self, path: str) -> None:
-        """Setup progress tracking for a specific file."""
-        if self.progress_tracker and PROGRESS_AVAILABLE:
-            file_size = self.get_file_size(path)
-            self.progress_tracker.stats.total_bytes = file_size
-            # Import locally to avoid circular import but ensure type safety
-            from ..progress import ProgressPhase
-
-            self.progress_tracker.set_phase(ProgressPhase.INITIALIZING, f"Starting scan: {path}")
-
-    def _prepare_progress_for_scan(self, path: str) -> None:
-        """Initialize progress tracking and set up file-level progress state."""
-        self.current_file_path = path
-
-        if PROGRESS_AVAILABLE and self._enable_progress and not self.progress_tracker:
-            self._initialize_progress_tracker()
-
-        if self.progress_tracker:
-            self._setup_progress_for_file(path)
-
-    def _finalize_progress_for_scan(self, error: Exception | None = None) -> None:
-        """Complete progress tracking or report a scan error."""
-        if error is None:
-            self._complete_progress()
-            return
-
-        self._report_progress_error(error)
-
-    # All progress tracking methods disabled to fix CI circular import issues
     def _update_progress_bytes(self, bytes_processed: int, current_item: str = "") -> None:
         """Update progress with bytes processed."""
         if self.progress_tracker:
@@ -1776,14 +1579,20 @@ class BaseScanner(ABC):
         This is a wrapper around the scan method that provides progress tracking.
         Subclasses should override scan() but can call this method for progress support.
         """
-        self._prepare_progress_for_scan(path)
+        self.current_file_path = path
+        tracker = self._ensure_progress_tracker()
+        if tracker and PROGRESS_AVAILABLE:
+            tracker.stats.total_bytes = self.get_file_size(path)
+            from ..progress import ProgressPhase
+
+            tracker.set_phase(ProgressPhase.INITIALIZING, f"Starting scan: {path}")
 
         try:
             result = self.scan(path)
-            self._finalize_progress_for_scan()
+            self._complete_progress()
             return result
         except Exception as e:
-            self._finalize_progress_for_scan(e)
+            self._report_progress_error(e)
             raise
 
     def get_progress_stats(self) -> dict[str, Any] | None:
@@ -1794,24 +1603,13 @@ class BaseScanner(ABC):
 
     def add_progress_reporter(self, reporter: Any) -> None:
         """Add a progress reporter to this scanner."""
-        self._add_progress_observer("add_reporter", reporter)
+        if tracker := self._ensure_progress_tracker():
+            tracker.add_reporter(reporter)
 
     def add_progress_callback(self, callback: Any) -> None:
         """Add a progress callback to this scanner."""
-        self._add_progress_observer("add_callback", callback)
-
-    def _add_progress_observer(
-        self,
-        method_name: Literal["add_reporter", "add_callback"],
-        observer: Any,
-    ) -> None:
-        """Attach a progress reporter or callback, initializing tracking if needed."""
-        # Initialize progress tracker if not already done
-        if PROGRESS_AVAILABLE and self._enable_progress and not self.progress_tracker:
-            self._initialize_progress_tracker()
-
-        if self.progress_tracker:
-            getattr(self.progress_tracker, method_name)(observer)
+        if tracker := self._ensure_progress_tracker():
+            tracker.add_callback(callback)
 
     def extract_metadata(self, file_path: str) -> dict[str, Any]:
         """Extract metadata from model file. Override in subclasses for format-specific extraction."""

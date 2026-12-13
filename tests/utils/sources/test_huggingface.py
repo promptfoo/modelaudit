@@ -65,6 +65,7 @@ from modelaudit.utils.sources.huggingface import (
     _extract_huggingface_repo_files,
     _get_huggingface_path_sizes,
     _HfStreamingStagingCleanupError,
+    _HuggingFaceProbe,
     _HuggingFaceProbeBudget,
     _HuggingFaceSafeTensorsRetentionBudget,
     _list_huggingface_repo_files_at_revision,
@@ -73,7 +74,6 @@ from modelaudit.utils.sources.huggingface import (
     _normalize_windows_hf_download_path_for_comparison,
     _private_huggingface_acquired_index_candidate,
     _range_response_validator,
-    _read_huggingface_prefix,
     _read_huggingface_strict_range,
     _remote_safetensors_filename_shard_details_by_file,
     _remote_safetensors_index_details_by_file,
@@ -137,6 +137,17 @@ def _disable_hub_telemetry() -> Iterator[None]:
         yield
 
 
+def test_hf_member_preserves_the_supplied_sample_after_expansion() -> None:
+    budget = _HuggingFaceProbeBudget(remaining_bytes=0, prefixes={"payload": b"BBBBBBBB"})
+    member = _HuggingFaceProbe("test/model", "payload", _HF_TEST_REVISION, budget)
+
+    assert member.read_prefix(4) == b"BBBB"
+    assert member.expand(b"AAAA", 4) == b"AAAA"
+    assert member.sample_is_prefix(b"BBBBBBBB", 8)
+    budget.record_file_size("test/model", "payload", 8)
+    assert not member.sample_is_prefix(b"BBBBBBBB", 8)
+
+
 def test_huggingface_rate_limit_error_walks_wrapped_statuses() -> None:
     class HttpError(RuntimeError):
         def __init__(self, status_code: int) -> None:
@@ -151,21 +162,57 @@ def test_huggingface_rate_limit_error_walks_wrapped_statuses() -> None:
     assert not is_huggingface_rate_limit_error(HttpError(404))
 
 
-def test_hf_selective_routes_preserve_inconclusive_tokenizer_candidates() -> None:
-    from modelaudit.utils.sources.huggingface import (
-        _get_hf_content_route_formats,
-        _hf_detected_format_excluded_by_selected_route_formats,
-    )
+def test_hf_inferred_route_formats_have_scanner_owners() -> None:
+    from modelaudit.utils.sources.huggingface import _get_hf_content_route_formats
 
-    assert TOKENIZER_JSON_ROUTING_INCONCLUSIVE_FORMAT in _get_hf_content_route_formats()
-    assert not _hf_detected_format_excluded_by_selected_route_formats(
-        TOKENIZER_JSON_ROUTING_INCONCLUSIVE_FORMAT,
-        {"mxnet"},
+    formats = _get_hf_content_route_formats()
+    assert TOKENIZER_JSON_ROUTING_INCONCLUSIVE_FORMAT in formats
+    assert all(scanner_ids_for_detected_format(name) for name in formats)
+
+
+@pytest.mark.parametrize(
+    ("extension", "scanners", "expected"),
+    [(".json", ["mxnet"], True), (".json", ["pickle"], False), (".ubj", None, True), (".pkl", None, False)],
+)
+def test_hf_selective_routes_preserve_inconclusive_tokenizer_candidates(
+    extension: str, scanners: list[str] | None, expected: bool
+) -> None:
+    with patch(
+        "modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format",
+        return_value=TOKENIZER_JSON_ROUTING_INCONCLUSIVE_FORMAT,
+    ):
+        selected = _select_streamable_hf_files(
+            "test/model",
+            [f"m{extension}", "renamed.data"],
+            _HF_TEST_REVISION,
+            [extension],
+            scannable_scanner_ids=scanners,
+        )
+    assert ("renamed.data" in selected.filenames) is expected
+
+
+@pytest.mark.parametrize(("scanners", "count"), [(None, 2), (["openvino"], 1), (["openvino", "metadata"], 1)])
+def test_hf_only_exact_openvino_policy_defers_bin_probe(scanners: list[str] | None, count: int) -> None:
+    with pytest.raises(ValueError, match=f"{count} unselected non-bookkeeping"):
+        _select_streamable_hf_files(
+            "test/model",
+            ["m.xml", "m.bin", "other.safetensors.index.json"],
+            _HF_TEST_REVISION,
+            [".xml"],
+            scannable_scanner_ids=scanners,
+            allow_content_probes=False,
+        )
+
+
+@pytest.mark.parametrize(("scanner", "expected"), [("compressed", ["gzip", "zlib"]), ("nemo", ["gzip"])])
+def test_hf_scanner_selection_accepts_literal_compression_routes(scanner: str, expected: list[str]) -> None:
+    samples = {"gzip.xyz": gzip.compress(b"hello", mtime=0), "zlib.xyz": zlib.compress(b"hello")}
+    budget = _HuggingFaceProbeBudget(0, file_sizes={k: len(v) for k, v in samples.items()}, prefixes=samples)
+    selected = _select_streamable_hf_files(
+        "test/model", list(samples), _HF_TEST_REVISION, [], scannable_scanner_ids=[scanner], probe_budget=budget
     )
-    assert _hf_detected_format_excluded_by_selected_route_formats(
-        TOKENIZER_JSON_ROUTING_INCONCLUSIVE_FORMAT,
-        {"pickle"},
-    )
+    assert selected.filenames == [f"{kind}.xyz" for kind in expected]
+    assert list(selected.content_route_formats.values()) == expected
 
 
 def test_hf_acquisition_interrupt_check_honors_global_cancel_and_deadline(
@@ -579,7 +626,8 @@ def _make_xgboost_ubjson_payload(*, malicious: bool = False) -> bytes:
     return b"{" + _ubjson_key(b"learner") + b"{" + learner_body + b"}" + _ubjson_key(b"version") + b"[]" + b"}"
 
 
-def _make_safetensors_frame(header: dict[str, object], data: bytes) -> tuple[bytes, int]:
+def _make_safetensors_frame(data: bytes, *, name: str = "tensor") -> tuple[bytes, int]:
+    header = {name: {"dtype": "U8", "shape": [len(data)], "data_offsets": [0, len(data)]}}
     header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
     return struct.pack("<Q", len(header_bytes)) + header_bytes + data, len(header_bytes)
 
@@ -630,6 +678,13 @@ def _strict_range_response(
     )
 
 
+def _snapshot_with_weights(tmp_path: Path, filename: str) -> Path:
+    download_path = tmp_path / "download"
+    download_path.mkdir()
+    (download_path / filename).write_bytes(b"weights")
+    return download_path
+
+
 def _mock_content_routed_snapshot(
     extensions: set[str], files: list[str]
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -654,18 +709,35 @@ def _mock_hf_inventory(extensions: set[str], files: list[str]) -> Callable[[Call
     return lambda test: extension_patch(listing_patch(test))
 
 
-def _mock_safetensors_download() -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    download = patch("huggingface_hub.hf_hub_download")
-    headers = patch("huggingface_hub.utils.build_hf_headers", return_value={})
-    url = patch(
-        "huggingface_hub.hf_hub_url", return_value="https://huggingface.co/test/model/resolve/rev/model.safetensors"
-    )
-    get = patch("requests.get")
+@pytest.fixture
+def _safetensors_headers() -> Iterator[MagicMock]:
+    with patch("huggingface_hub.utils.build_hf_headers", return_value={}) as headers:
+        yield headers
 
-    def decorate(test: Callable[..., Any]) -> Callable[..., Any]:
-        return download(headers(url(get(test))))
 
-    return decorate
+@pytest.fixture
+def safetensors_get(_safetensors_headers: MagicMock) -> Iterator[MagicMock]:
+    """Allow scripted SafeTensors range requests and forbid full download fallback."""
+    with (
+        patch("huggingface_hub.hf_hub_download") as download,
+        patch(
+            "huggingface_hub.hf_hub_url", return_value="https://huggingface.co/test/model/resolve/rev/model.safetensors"
+        ),
+        patch("requests.get") as get,
+    ):
+        yield get
+        download.assert_not_called()
+
+
+def _safetensors_overlap_responses(frame: bytes, header_len: int) -> list[_FakeRangeResponse]:
+    """Serve content detection, length, complete header and tensor overlap requests in order."""
+    start = 8 + header_len
+    return [
+        _strict_range_response(frame, len(frame)),
+        _strict_range_response(frame[:8], len(frame)),
+        _strict_range_response(frame[:start], len(frame)),
+        _strict_range_response(frame[start:], len(frame), start_offset=start),
+    ]
 
 
 def _mock_hf_files_and_sizes(
@@ -683,6 +755,23 @@ def _mock_hf_files_and_sizes(
 
 def _mock_single_file_hf_inventory(monkeypatch: pytest.MonkeyPatch, filename: str, size: int) -> None:
     _mock_hf_files_and_sizes(monkeypatch, lambda: [filename], lambda: {filename: size})
+
+
+def _assert_pinned_hf_download(download: MagicMock, filename: str) -> None:
+    download.assert_called_once_with(repo_id="test/model", filename=filename, revision=_HF_TEST_REVISION)
+
+
+def _stream_safetensors(
+    scanner_ids: set[str], *, max_size: int | None = None
+) -> Iterator[tuple[Path, bool] | tuple[Path, bool, Any] | tuple[Path, bool, Any | None, StreamedSourceByteAccounting]]:
+    limits: dict[str, Any] = {} if max_size is None else {"max_size": max_size}
+    return download_model_streaming(
+        f"hf://test/model?revision={_HF_TEST_REVISION}",
+        **limits,
+        scannable_extensions={".safetensors"},
+        scannable_scanner_ids=scanner_ids,
+        _include_scan_results=True,
+    )
 
 
 def _fake_remote_safetensors_scan(filename: str, declared_size: int = 500) -> Any:
@@ -1359,12 +1448,7 @@ class TestModelDownload:
             AssertionError("unsafe pagination link should not be followed"),
         ]
 
-        repo_files, revision, error = _list_repo_files_with_timeout("test/model", timeout_seconds=7)
-
-        assert repo_files is None
-        assert revision is None
-        assert error is not None
-        assert expected_error in error
+        _assert_listing_rejected(expected_error)
         assert mock_session.stream.call_count == 1
         requested_urls = [stream_call.args[1] for stream_call in mock_session.stream.call_args_list]
         assert next_url not in requested_urls
@@ -1392,12 +1476,7 @@ class TestModelDownload:
         mock_repo_info.return_value = SimpleNamespace(sha=_HF_TEST_REVISION)
         mock_get_session.return_value.stream.return_value = _FakeTreeResponse([{"type": "file", "path": filename}])
 
-        repo_files, revision, error = _list_repo_files_with_timeout("test/model", timeout_seconds=7)
-
-        assert repo_files is None
-        assert revision is None
-        assert error is not None
-        assert "unsafe repository filename" in error
+        _assert_listing_rejected("unsafe repository filename")
 
     @pytest.mark.parametrize(
         "tree_item",
@@ -1453,12 +1532,7 @@ class TestModelDownload:
             _FakeTreeResponse([{"type": "file", "path": "second.bin"}], links={"next": {"url": repeated_url}}),
         ]
 
-        repo_files, revision, error = _list_repo_files_with_timeout("test/model", timeout_seconds=7)
-
-        assert repo_files is None
-        assert revision is None
-        assert error is not None
-        assert "pagination cursor repeated" in error
+        _assert_listing_rejected("pagination cursor repeated")
         assert mock_session.stream.call_count == 2
 
     @patch("huggingface_hub.utils.get_session")
@@ -1478,12 +1552,7 @@ class TestModelDownload:
             RuntimeError("page 2 failed"),
         ]
 
-        repo_files, revision, error = _list_repo_files_with_timeout("test/model", timeout_seconds=7)
-
-        assert repo_files is None
-        assert revision is None
-        assert error is not None
-        assert "page 2 failed" in error
+        _assert_listing_rejected("page 2 failed")
 
     @patch("huggingface_hub.utils.get_session")
     @patch("huggingface_hub.HfApi.repo_info")
@@ -1504,12 +1573,7 @@ class TestModelDownload:
             ]
         )
 
-        repo_files, revision, error = _list_repo_files_with_timeout("test/model", timeout_seconds=7)
-
-        assert repo_files is None
-        assert revision is None
-        assert error is not None
-        assert "bounded inventory limit" in error
+        _assert_listing_rejected("bounded inventory limit")
 
     @patch("huggingface_hub.utils.get_session")
     @patch("huggingface_hub.HfApi.repo_info")
@@ -1527,12 +1591,7 @@ class TestModelDownload:
             headers={"Content-Length": "17"},
         )
 
-        repo_files, revision, error = _list_repo_files_with_timeout("test/model", timeout_seconds=7)
-
-        assert repo_files is None
-        assert revision is None
-        assert error is not None
-        assert "bounded response limit" in error
+        _assert_listing_rejected("bounded response limit")
 
     @patch("huggingface_hub.utils.get_session")
     @patch("huggingface_hub.HfApi.repo_info")
@@ -1549,12 +1608,7 @@ class TestModelDownload:
             [{"type": "file", "path": "very-long-model.bin"}]
         )
 
-        repo_files, revision, error = _list_repo_files_with_timeout("test/model", timeout_seconds=7)
-
-        assert repo_files is None
-        assert revision is None
-        assert error is not None
-        assert "bounded path length" in error
+        _assert_listing_rejected("bounded path length")
 
     @patch("huggingface_hub.utils.get_session")
     @patch("huggingface_hub.HfApi.repo_info")
@@ -1572,12 +1626,7 @@ class TestModelDownload:
             links={"next": {"url": "https://huggingface.co/api/models/test/model/tree/page-2"}},
         )
 
-        repo_files, revision, error = _list_repo_files_with_timeout("test/model", timeout_seconds=7)
-
-        assert repo_files is None
-        assert revision is None
-        assert error is not None
-        assert "bounded pagination limit" in error
+        _assert_listing_rejected("bounded pagination limit")
 
     @patch("huggingface_hub.utils.get_session")
     @patch("huggingface_hub.HfApi.repo_info")
@@ -1596,12 +1645,7 @@ class TestModelDownload:
             _FakeTreeResponse([{"type": "file", "path": "second.bin"}], links={"next": {"url": repeated_url}}),
         ]
 
-        repo_files, revision, error = _list_repo_files_with_timeout("test/model", timeout_seconds=7)
-
-        assert repo_files is None
-        assert revision is None
-        assert error is not None
-        assert "pagination cursor repeated" in error
+        _assert_listing_rejected("pagination cursor repeated")
         assert mock_session.stream.call_count == 2
 
     @patch("huggingface_hub.utils.build_hf_headers")
@@ -1709,9 +1753,7 @@ class TestModelDownload:
         tmp_path: Path,
     ) -> None:
         """Selective snapshot downloads should include renamed content-routed model files."""
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "pytorch_model.bin").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "pytorch_model.bin")
         (download_path / "evil.payload").write_bytes(b"\x08\x00\x00\x00TFL3" + b"\x00" * 16)
         mock_snapshot_download.return_value = str(download_path)
 
@@ -1834,9 +1876,7 @@ class TestModelDownload:
         expected_format: str,
     ) -> None:
         """Selective downloads should preserve renamed payloads recognized by bounded probes."""
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "pytorch_model.bin").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "pytorch_model.bin")
         (download_path / "hidden.payload").write_bytes(payload)
         mock_snapshot_download.return_value = str(download_path)
         mock_requests_get.return_value = _FakeRangeResponse(payload)
@@ -1856,9 +1896,7 @@ class TestModelDownload:
     ) -> None:
         """Extensionless XGBoost UBJSON should survive remote and local routing."""
         payload = _make_xgboost_ubjson_payload()
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "pytorch_model.bin").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "pytorch_model.bin")
         xgboost_path = download_path / "model"
         xgboost_path.write_bytes(payload)
         mock_snapshot_download.return_value = str(download_path)
@@ -1879,9 +1917,7 @@ class TestModelDownload:
     ) -> None:
         """Remote routing should match the extensionless-only local XGBoost contract."""
         payload = _make_xgboost_ubjson_payload()
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "pytorch_model.bin").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "pytorch_model.bin")
         mock_snapshot_download.return_value = str(download_path)
         mock_requests_get.return_value = _FakeRangeResponse(payload)
 
@@ -1905,9 +1941,7 @@ class TestModelDownload:
         """Remote JAX routing should preserve the local source-file exclusions."""
         payload = b'{"orbax_version":"1.0","framework":"jax"}'
         with _listed_repo_files(["pytorch_model.bin", filename]):
-            download_path = tmp_path / "download"
-            download_path.mkdir()
-            (download_path / "pytorch_model.bin").write_bytes(b"weights")
+            download_path = _snapshot_with_weights(tmp_path, "pytorch_model.bin")
             mock_snapshot_download.return_value = str(download_path)
             mock_requests_get.return_value = _FakeRangeResponse(payload)
 
@@ -1935,9 +1969,7 @@ class TestModelDownload:
     ) -> None:
         """Selective downloads should preserve renamed framework protobuf payloads."""
         payload = payload_factory(tmp_path)
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "pytorch_model.bin").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "pytorch_model.bin")
         (download_path / "hidden.payload").write_bytes(payload)
         mock_snapshot_download.return_value = str(download_path)
         mock_requests_get.return_value = _FakeRangeResponse(payload)
@@ -2001,9 +2033,7 @@ class TestModelDownload:
         payload: bytes,
     ) -> None:
         """Bounded content probes should not pull benign near-match files into snapshots."""
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "pytorch_model.bin").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "pytorch_model.bin")
         mock_snapshot_download.return_value = str(download_path)
         mock_requests_get.return_value = _FakeRangeResponse(payload)
 
@@ -2030,9 +2060,7 @@ class TestModelDownload:
     ) -> None:
         """A disclosed short file must not satisfy an attacker-sized SafeTensors header."""
         payload = struct.pack("<Q", (16 * 1024 * 1024) + 1) + b"{" + b"\x00" * (9 * 1024)
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "pytorch_model.bin").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "pytorch_model.bin")
         mock_snapshot_download.return_value = str(download_path)
         mock_requests_get.return_value = _FakeRangeResponse(
             payload,
@@ -2054,9 +2082,7 @@ class TestModelDownload:
         """A plausible oversized header should remain scannable when it fits the remote file."""
         header_len = (16 * 1024 * 1024) + 1
         payload = struct.pack("<Q", header_len) + b"{" + b"\x00" * (9 * 1024)
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "pytorch_model.bin").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "pytorch_model.bin")
         safetensors_path = download_path / "weights.payload"
         with safetensors_path.open("wb") as handle:
             handle.write(payload)
@@ -2145,9 +2171,7 @@ class TestModelDownload:
         tmp_path: Path,
     ) -> None:
         """Remote TFLite probes should match local blocked-suffix false-positive guards."""
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "pytorch_model.bin").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "pytorch_model.bin")
         mock_snapshot_download.return_value = str(download_path)
         mock_requests_get.return_value = _FakeRangeResponse(b"\x08\x00\x00\x00TFL3" + b"\x00" * 16)
 
@@ -2163,9 +2187,7 @@ class TestModelDownload:
         tmp_path: Path,
     ) -> None:
         """Remote selective filtering must retain renamed RKNN payloads for scanning."""
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "model.safetensors").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "model.safetensors")
         (download_path / "payload.jpg").write_bytes(b"RKNN\x01\x00\x00\x00description=os.system('whoami')\n")
         mock_snapshot_download.return_value = str(download_path)
         mock_requests_get.return_value = _FakeRangeResponse(b"RKNN\x01\x00\x00\x00description=os.system('whoami')\n")
@@ -2184,9 +2206,7 @@ class TestModelDownload:
         mock_requests_get: MagicMock,
         tmp_path: Path,
     ) -> None:
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "model.safetensors").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "model.safetensors")
         wave_pickle = valid_pcm_wave_bytes() + malicious_pickle_bytes()
         (download_path / "wave-pickle.wav").write_bytes(wave_pickle)
         mock_snapshot_download.return_value = str(download_path)
@@ -2208,9 +2228,7 @@ class TestModelDownload:
         mock_requests_get: MagicMock,
         tmp_path: Path,
     ) -> None:
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "model.safetensors").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "model.safetensors")
         payload = valid_png_bytes() + malicious_pickle_bytes()
         (download_path / "payload.png").write_bytes(payload)
         mock_snapshot_download.return_value = str(download_path)
@@ -2228,9 +2246,7 @@ class TestModelDownload:
         mock_requests_get: MagicMock,
         tmp_path: Path,
     ) -> None:
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "model.safetensors").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "model.safetensors")
         payload = valid_png_bytes() + malicious_pickle_bytes() + valid_png_bytes()[-12:]
         (download_path / "payload.png").write_bytes(payload)
         mock_snapshot_download.return_value = str(download_path)
@@ -2248,9 +2264,7 @@ class TestModelDownload:
         mock_requests_get: MagicMock,
         tmp_path: Path,
     ) -> None:
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "model.safetensors").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "model.safetensors")
         payload = valid_png_bytes() + malicious_pickle_bytes() + (b"\0" * (MEDIA_ROUTE_TAIL_READ_BYTES + 1))
         tail_start = len(payload) - MEDIA_ROUTE_TAIL_READ_BYTES
         (download_path / "payload.png").write_bytes(payload)
@@ -2265,6 +2279,50 @@ class TestModelDownload:
         assert mock_snapshot_download.call_args.kwargs["allow_patterns"] == ["model.safetensors", "payload.png"]
         assert detect_file_format_for_skip_filter(str(download_path / "payload.png")) == "pickle"
 
+    @pytest.mark.parametrize(
+        ("name", "prefix", "expected", "needs_tail"),
+        [
+            ("payload.jpg", malicious_pickle_bytes(), "pickle", False),
+            ("preview.PNG", b"", None, False),
+            ("preview.png", _make_large_valid_png_payload(), PICKLE_ROUTING_INCONCLUSIVE_FORMAT, True),
+            ("preview.jpeg", valid_jpeg_bytes(), PICKLE_ROUTING_INCONCLUSIVE_FORMAT, True),
+        ],
+        ids=["renamed-pickle", "non-image", "png-crc", "jpeg-trailing"],
+    )
+    @patch("requests.get")
+    def test_media_tail_failure_only_affects_image_proofs(
+        self, get: MagicMock, name: str, prefix: bytes, expected: str | None, needs_tail: bool
+    ) -> None:
+        payload = prefix.ljust(MEDIA_ROUTE_TAIL_READ_BYTES + 1, b"\0")
+        get.side_effect = [_fake_content_range_response(payload, 0, _HF_CONTENT_SNIFF_BYTES - 1), OSError("denied")]
+        budget = _HuggingFaceProbeBudget(_HF_CONTENT_SNIFF_BYTES + MEDIA_ROUTE_TAIL_READ_BYTES)
+
+        assert _detect_huggingface_content_route_format("test/model", name, _HF_TEST_REVISION, budget) == expected
+        assert get.call_count == (2 if needs_tail else 1)
+        assert budget.transferred_bytes == _HF_CONTENT_SNIFF_BYTES
+        assert budget.remaining_bytes == (0 if needs_tail else MEDIA_ROUTE_TAIL_READ_BYTES)
+
+    @patch("requests.get")
+    def test_jpeg_media_pickle_after_split_restart_marker(self, get: MagicMock) -> None:
+        # The restart marker spans the first 64 KiB entropy window. A stuffed byte and fill precede EOI.
+        jpeg = b"\xff\xd8\xff\xda\0\2" + b"x" * (64 * 1024 - 1) + b"\xff\xd0\xff\0\xff\xff\xd9"
+        get.side_effect = _fake_range_responder(jpeg + malicious_pickle_bytes())
+        budget = _HuggingFaceProbeBudget(2 * MEDIA_ROUTE_TAIL_READ_BYTES)
+
+        assert (
+            _detect_huggingface_content_route_format("test/model", "cover.jpg", _HF_TEST_REVISION, budget) == "pickle"
+        )
+
+    @patch("requests.get")
+    def test_small_nonmedia_probe_stays_within_verified_size(self, get: MagicMock) -> None:
+        payload = b"\x08\x03\x12\x05".ljust(_HF_CONTENT_SNIFF_BYTES + 1, b"\0")
+        get.side_effect = _fake_range_responder(payload)
+        budget = _HuggingFaceProbeBudget(_HF_CONTENT_SNIFF_BYTES + len(payload))
+
+        assert _detect_huggingface_content_route_format("test/model", "preview.png", _HF_TEST_REVISION, budget) is None
+        assert get.call_args.kwargs["headers"]["Range"] == f"bytes=0-{len(payload) - 1}"
+        assert budget.remaining_bytes == 0
+
     @_mock_content_routed_snapshot({".safetensors"}, ["model.safetensors", "preview.png"])
     def test_download_model_bounds_large_media_tail_probe(
         self,
@@ -2272,9 +2330,7 @@ class TestModelDownload:
         mock_requests_get: MagicMock,
         tmp_path: Path,
     ) -> None:
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "model.safetensors").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "model.safetensors")
         payload = _make_large_valid_png_payload()
         tail_start = len(payload) - MEDIA_ROUTE_TAIL_READ_BYTES
         mock_snapshot_download.return_value = str(download_path)
@@ -2298,9 +2354,7 @@ class TestModelDownload:
         mock_requests_get: MagicMock,
         tmp_path: Path,
     ) -> None:
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "model.safetensors").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "model.safetensors")
         payload = _make_forged_png_tail_payload()
         (download_path / "payload.png").write_bytes(payload)
         mock_snapshot_download.return_value = str(download_path)
@@ -2321,9 +2375,7 @@ class TestModelDownload:
         mock_requests_get: MagicMock,
         tmp_path: Path,
     ) -> None:
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "model.safetensors").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "model.safetensors")
         payload = _make_invalid_png_crc_payload()
         (download_path / "payload.png").write_bytes(payload)
         mock_snapshot_download.return_value = str(download_path)
@@ -2343,9 +2395,7 @@ class TestModelDownload:
         mock_requests_get: MagicMock,
         tmp_path: Path,
     ) -> None:
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "model.safetensors").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "model.safetensors")
         payload = _make_forged_jpeg_tail_payload()
         tail_start = len(payload) - MEDIA_ROUTE_TAIL_READ_BYTES
         (download_path / "payload.jpg").write_bytes(payload)
@@ -2369,9 +2419,7 @@ class TestModelDownload:
         mock_requests_get: MagicMock,
         tmp_path: Path,
     ) -> None:
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "model.safetensors").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "model.safetensors")
         payload = _make_large_valid_jpeg_payload()
         mock_snapshot_download.return_value = str(download_path)
         mock_requests_get.side_effect = _fake_range_responder(payload)
@@ -2388,9 +2436,7 @@ class TestModelDownload:
         tmp_path: Path,
     ) -> None:
         """Remote RKNN probes should match local renamed-binary suffix guards."""
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "model.safetensors").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "model.safetensors")
         mock_snapshot_download.return_value = str(download_path)
         mock_requests_get.return_value = _FakeRangeResponse(b"RKNN\x01\x00\x00\x00payload")
 
@@ -2419,9 +2465,7 @@ class TestModelDownload:
         tmp_path: Path,
     ) -> None:
         """Remote magic probes must preserve local filename-dependent false-positive guards."""
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "model.safetensors").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "model.safetensors")
         mock_snapshot_download.return_value = str(download_path)
         mock_requests_get.return_value = _FakeRangeResponse(payload)
 
@@ -2445,9 +2489,7 @@ class TestModelDownload:
         """Remote ExecuTorch probes should match local renamed-binary suffix guards."""
         filename = f"payload{blocked_suffix}"
         payload = b"\x0c\x00\x00\x00ET13\x04\x00\x04\x00\x04\x00\x00\x00"
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "model.safetensors").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "model.safetensors")
         mock_snapshot_download.return_value = str(download_path)
         mock_requests_get.return_value = _FakeRangeResponse(payload)
 
@@ -2570,6 +2612,10 @@ class TestModelDownload:
             "test/model",
         )
 
+        mock_run_worker.return_value["value"]["sizes"].append({"path": "model.bin", "size": True})
+        with pytest.raises(Exception, match=r"inconsistent size metadata for selected file model\.bin"):
+            _get_huggingface_path_sizes("test/model", ["model.bin"], deadline=123.0)
+
     @patch("huggingface_hub.HfApi.get_paths_info")
     def test_huggingface_path_sizes_reject_conflicting_duplicate_metadata(
         self,
@@ -2630,7 +2676,7 @@ class TestModelDownload:
         budget = _HuggingFaceProbeBudget(remaining_bytes=1024, deadline=101.0)
 
         with pytest.raises(ValueError, match=r"payload\.bin \(TimeoutError\)"):
-            _read_huggingface_prefix("test/model", "payload.bin", _HF_TEST_REVISION, budget, 1024)
+            _HuggingFaceProbe("test/model", "payload.bin", _HF_TEST_REVISION, budget).read_prefix(1024)
 
         response.raise_for_status.assert_called_once_with()
 
@@ -2973,9 +3019,7 @@ class TestModelDownload:
         tmp_path: Path,
     ) -> None:
         """A zero cap should keep the documented unlimited-size behavior."""
-        download_path = tmp_path / "download"
-        download_path.mkdir()
-        (download_path / "pytorch_model.bin").write_bytes(b"weights")
+        download_path = _snapshot_with_weights(tmp_path, "pytorch_model.bin")
         mock_snapshot_download.return_value = str(download_path)
 
         download_model("https://huggingface.co/test/model", max_size=0)
@@ -3122,10 +3166,7 @@ class TestModelDownloadStreaming:
     ) -> None:
         """Competing routes reserve the real initial probe plus the SafeTensors frame read."""
         filename = "model.safetensors"
-        frame, _header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}},
-            b"\x00",
-        )
+        frame, _header_len = _make_safetensors_frame(b"\x00")
         minimum_bytes = (2 * len(frame)) + 8
         _mock_single_file_hf_inventory(monkeypatch, filename, len(frame))
 
@@ -3159,16 +3200,7 @@ class TestModelDownloadStreaming:
         """Metadata-only previews stay conservative without blocking bounded runtime scans."""
         filename = "model.safetensors"
         tensor_data = bytes(_HF_CONTENT_SNIFF_BYTES)
-        frame, _header_len = _make_safetensors_frame(
-            {
-                "tensor": {
-                    "dtype": "U8",
-                    "shape": [len(tensor_data)],
-                    "data_offsets": [0, len(tensor_data)],
-                }
-            },
-            tensor_data,
-        )
+        frame, _header_len = _make_safetensors_frame(tensor_data)
         runtime_max_size = _HF_CONTENT_SNIFF_BYTES + 8
         dry_run_minimum = len(frame) + runtime_max_size
         _mock_single_file_hf_inventory(monkeypatch, filename, len(frame))
@@ -3197,15 +3229,7 @@ class TestModelDownloadStreaming:
                     _stream_safetensors_headers=True,
                 )
 
-            results = list(
-                download_model_streaming(
-                    f"hf://test/model?revision={_HF_TEST_REVISION}",
-                    max_size=runtime_max_size,
-                    scannable_extensions={".safetensors"},
-                    scannable_scanner_ids={"pickle", "safetensors"},
-                    _include_scan_results=True,
-                )
-            )
+            results = list(_stream_safetensors({"pickle", "safetensors"}, max_size=runtime_max_size))
 
         _path, _is_last, scan_result, _accounting = _unpack_internal_stream_item(results[0])
         assert scan_result.metadata["remote_header_only"] is True
@@ -3227,16 +3251,7 @@ class TestModelDownloadStreaming:
         """Renamed-file probes and native header reads consume one max-size budget."""
         filename = "renamed.bin"
         tensor_data = bytes(_HF_CONTENT_SNIFF_BYTES)
-        frame, header_len = _make_safetensors_frame(
-            {
-                "tensor": {
-                    "dtype": "U8",
-                    "shape": [len(tensor_data)],
-                    "data_offsets": [0, len(tensor_data)],
-                }
-            },
-            tensor_data,
-        )
+        frame, header_len = _make_safetensors_frame(tensor_data)
         max_size = _HF_CONTENT_SNIFF_BYTES + 16 + header_len + budget_adjustment
         transferred_ranges: list[int] = []
         _mock_single_file_hf_inventory(monkeypatch, filename, len(frame))
@@ -3252,15 +3267,7 @@ class TestModelDownloadStreaming:
             patch("requests.get", side_effect=range_response),
             patch("huggingface_hub.hf_hub_download") as mock_download,
         ):
-            results = list(
-                download_model_streaming(
-                    f"hf://test/model?revision={_HF_TEST_REVISION}",
-                    max_size=max_size,
-                    scannable_extensions={".safetensors"},
-                    scannable_scanner_ids={"safetensors"},
-                    _include_scan_results=True,
-                )
-            )
+            results = list(_stream_safetensors({"safetensors"}, max_size=max_size))
 
         _path, _is_last, scan_result, accounting = cast(
             tuple[Path, bool, Any, StreamedSourceByteAccounting], results[0]
@@ -3281,16 +3288,7 @@ class TestModelDownloadStreaming:
         """A renamed SafeTensors probe and its precomputed header result are both retained."""
         filename = "renamed.bin"
         tensor_data = bytes(_HF_CONTENT_SNIFF_BYTES)
-        frame, header_len = _make_safetensors_frame(
-            {
-                "a": {
-                    "dtype": "U8",
-                    "shape": [len(tensor_data)],
-                    "data_offsets": [0, len(tensor_data)],
-                }
-            },
-            tensor_data,
-        )
+        frame, header_len = _make_safetensors_frame(tensor_data, name="a")
         header_bytes = 16 + header_len
         expected_bytes = _HF_CONTENT_SNIFF_BYTES + header_bytes
         _mock_single_file_hf_inventory(monkeypatch, filename, len(frame))
@@ -3301,15 +3299,7 @@ class TestModelDownloadStreaming:
             patch("requests.get", side_effect=range_response),
             patch("huggingface_hub.hf_hub_download") as mock_download,
         ):
-            streamed_results = list(
-                download_model_streaming(
-                    f"hf://test/model?revision={_HF_TEST_REVISION}",
-                    max_size=expected_bytes,
-                    scannable_extensions={".safetensors"},
-                    scannable_scanner_ids={"safetensors"},
-                    _include_scan_results=True,
-                )
-            )
+            streamed_results = list(_stream_safetensors({"safetensors"}, max_size=expected_bytes))
 
         streamed = cast(tuple[Path, bool, Any, StreamedSourceByteAccounting], streamed_results[0])
         assert streamed[2].bytes_scanned == header_bytes
@@ -4442,7 +4432,7 @@ class TestModelDownloadStreaming:
         budget.prefixes[filename] = prefix
 
         detected_format = _detect_huggingface_flax_msgpack_route(
-            "test/model", filename, _HF_TEST_REVISION, budget, prefix
+            _HuggingFaceProbe("test/model", filename, _HF_TEST_REVISION, budget), prefix
         )
 
         assert detected_format is None
@@ -4488,10 +4478,7 @@ class TestModelDownloadStreaming:
         budget.prefixes[filename] = payload[:_HF_CONTENT_SNIFF_BYTES]
 
         detected_format = _detect_huggingface_flax_msgpack_route(
-            "test/model",
-            filename,
-            _HF_TEST_REVISION,
-            budget,
+            _HuggingFaceProbe("test/model", filename, _HF_TEST_REVISION, budget),
             payload[:_HF_CONTENT_SNIFF_BYTES],
         )
 
@@ -4770,11 +4757,7 @@ class TestModelDownloadStreaming:
 
         assert results == [(downloaded_file, True)]
         mock_get_paths_info.assert_called_once_with("test/model", ["pytorch_model.bin"], revision=_HF_TEST_REVISION)
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="pytorch_model.bin",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "pytorch_model.bin")
 
     @pytest.mark.parametrize(
         ("advertised_second", "error", "transfers"),
@@ -4927,11 +4910,7 @@ class TestModelDownloadStreaming:
 
         assert results == [(downloaded_path, True)]
         mock_scan_header.assert_not_called()
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="model.safetensors",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "model.safetensors")
 
     @_listed_repo_files(["llama"])
     @patch("huggingface_hub.hf_hub_download")
@@ -4947,11 +4926,7 @@ class TestModelDownloadStreaming:
         results = list(download_model_streaming("https://huggingface.co/test/model"))
 
         assert results == [(model_path, True)]
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="llama",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "llama")
 
     @_listed_repo_files(["README", "weights.bin"])
     @patch("huggingface_hub.hf_hub_download")
@@ -5030,11 +5005,7 @@ class TestModelDownloadStreaming:
             )
 
         assert results == [(readme_path, True)]
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="README",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "README")
 
     @_listed_repo_files(["README", "weights.bin", *(f"payloads/chunk-{idx:04d}" for idx in range(129))])
     @patch("huggingface_hub.HfApi.get_paths_info")
@@ -5062,11 +5033,7 @@ class TestModelDownloadStreaming:
 
         assert results == [(readme_path, True)]
         mock_get_paths_info.assert_called_once_with("test/model", ["README"], revision=_HF_TEST_REVISION)
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="README",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "README")
 
     @_listed_repo_files(["llama", "MODEL.UBJ"])
     @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value=None)
@@ -5089,11 +5056,7 @@ class TestModelDownloadStreaming:
         )
 
         assert results == [(model_path, True)]
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="MODEL.UBJ",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "MODEL.UBJ")
         mock_detect_content.assert_called_once_with("test/model", "llama", _HF_TEST_REVISION, ANY)
 
     @_listed_repo_files(
@@ -5134,11 +5097,7 @@ class TestModelDownloadStreaming:
 
         assert results == [(model_path, True)]
         mock_detect_content.assert_not_called()
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="MODEL.UBJ",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "MODEL.UBJ")
 
     @_listed_repo_files(
         [
@@ -5182,11 +5141,7 @@ class TestModelDownloadStreaming:
 
         assert results == [(tmp_path / "MODEL.UBJ", True)]
         mock_requests_get.assert_not_called()
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="MODEL.UBJ",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "MODEL.UBJ")
 
     @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format", return_value="safetensors")
     def test_select_streamable_hf_files_selected_non_overlap_incomplete_safetensors_shard_fails_closed(
@@ -5240,11 +5195,7 @@ class TestModelDownloadStreaming:
 
         assert results == [(model_path, True)]
         mock_detect_content.assert_not_called()
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="MODEL.UBJ",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "MODEL.UBJ")
 
     @patch(
         "modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format",
@@ -5330,11 +5281,7 @@ class TestModelDownloadStreaming:
 
         assert results == [(readme_path, True)]
         mock_requests_get.assert_not_called()
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="README",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "README")
 
     @patch("requests.get")
     @patch("huggingface_hub.hf_hub_download")
@@ -5368,11 +5315,7 @@ class TestModelDownloadStreaming:
 
         assert results == [(config_path, True)]
         mock_requests_get.assert_not_called()
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="config.json",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "config.json")
 
     @patch("modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format")
     @patch("huggingface_hub.hf_hub_download")
@@ -5488,11 +5431,7 @@ class TestModelDownloadStreaming:
         assert results == [(model_path, True)]
         mock_detect_content.assert_not_called()
         mock_get_paths_info.assert_called_once_with("test/model", ["MODEL.UBJ"], revision=_HF_TEST_REVISION)
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="MODEL.UBJ",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "MODEL.UBJ")
 
     @_listed_repo_files(
         [
@@ -5656,11 +5595,7 @@ class TestModelDownloadStreaming:
 
         assert results == [(tmp_path / "model-00001-of-00002.safetensors", True)]
         mock_requests_get.assert_called_once()
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="model-00001-of-00002.safetensors",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "model-00001-of-00002.safetensors")
 
     @pytest.mark.parametrize(
         "selection_kwargs",
@@ -5749,11 +5684,7 @@ class TestModelDownloadStreaming:
         assert request_kwargs["stream"] is True
         assert request_kwargs["headers"]["Range"] == f"bytes=0-{_HF_CONTENT_SNIFF_BYTES - 1}"
         assert request_kwargs["headers"]["Accept-Encoding"] == "identity"
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename=filename,
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, filename)
 
     @_listed_repo_files(["model-00000-of-00002.safetensors"])
     @patch("requests.get")
@@ -5813,11 +5744,7 @@ class TestModelDownloadStreaming:
 
         assert results == [(tmp_path / "model-00001-of-00002.safetensors", True)]
         assert mock_requests_get.call_count == 1
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="model-00001-of-00002.safetensors",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "model-00001-of-00002.safetensors")
 
     @_listed_repo_files(["model-00001-of-00002.safetensors"])
     @patch("requests.get")
@@ -5846,11 +5773,7 @@ class TestModelDownloadStreaming:
 
         assert results == [(tmp_path / "model-00001-of-00002.safetensors", True)]
         assert mock_requests_get.call_count == 1
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="model-00001-of-00002.safetensors",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "model-00001-of-00002.safetensors")
 
     @_listed_repo_files(["MODEL.UBJ", "model-00001-of-00002.safetensors"])
     @patch("requests.get")
@@ -5916,11 +5839,7 @@ class TestModelDownloadStreaming:
 
         assert results == [(tmp_path / "model-00001-of-00002.safetensors", True)]
         assert mock_requests_get.call_count == 1
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="model-00001-of-00002.safetensors",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "model-00001-of-00002.safetensors")
 
     @_listed_repo_files(["model-00001-of-00002.safetensors"])
     @patch("requests.get")
@@ -5950,11 +5869,7 @@ class TestModelDownloadStreaming:
 
         assert results == [(tmp_path / "model-00001-of-00002.safetensors", True)]
         assert mock_requests_get.call_count == 1
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="model-00001-of-00002.safetensors",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "model-00001-of-00002.safetensors")
 
     @_listed_repo_files(["payload.safetensors"])
     @patch("requests.get")
@@ -6109,12 +6024,7 @@ class TestModelDownloadStreaming:
             ) as mock_header_scan,
         ):
             result = scan_model_streaming(
-                download_model_streaming(
-                    f"hf://test/model?revision={_HF_TEST_REVISION}",
-                    scannable_extensions={".safetensors"},
-                    scannable_scanner_ids={"pickle", "safetensors"},
-                    _include_scan_results=True,
-                ),
+                _stream_safetensors({"pickle", "safetensors"}),
                 timeout=30,
                 delete_after_scan=False,
                 cache_enabled=False,
@@ -6163,26 +6073,10 @@ class TestModelDownloadStreaming:
             ) as mock_header_scan,
         ):
             if expected_success:
-                results = list(
-                    download_model_streaming(
-                        f"hf://test/model?revision={_HF_TEST_REVISION}",
-                        max_size=max_size,
-                        scannable_extensions={".safetensors"},
-                        scannable_scanner_ids={"pickle", "safetensors"},
-                        _include_scan_results=True,
-                    )
-                )
+                results = list(_stream_safetensors({"pickle", "safetensors"}, max_size=max_size))
             else:
                 with pytest.raises(Exception, match="minimum remote SafeTensors routing reads"):
-                    list(
-                        download_model_streaming(
-                            f"hf://test/model?revision={_HF_TEST_REVISION}",
-                            max_size=max_size,
-                            scannable_extensions={".safetensors"},
-                            scannable_scanner_ids={"pickle", "safetensors"},
-                            _include_scan_results=True,
-                        )
-                    )
+                    list(_stream_safetensors({"pickle", "safetensors"}, max_size=max_size))
                 results = []
 
         assert [(item[0], item[1]) for item in map(_unpack_internal_stream_item, results)] == (
@@ -6208,14 +6102,7 @@ class TestModelDownloadStreaming:
             patch("modelaudit.utils.sources.huggingface._scan_remote_huggingface_safetensors_header") as mock_header,
             pytest.raises(Exception, match="unable to inspect skipped file"),
         ):
-            list(
-                download_model_streaming(
-                    f"hf://test/model?revision={_HF_TEST_REVISION}",
-                    scannable_extensions={".safetensors"},
-                    scannable_scanner_ids={"pickle", "safetensors"},
-                    _include_scan_results=True,
-                )
-            )
+            list(_stream_safetensors({"pickle", "safetensors"}))
 
         mock_download.assert_not_called()
         mock_header.assert_not_called()
@@ -6254,14 +6141,7 @@ class TestModelDownloadStreaming:
                 side_effect=AssertionError("structural overlap must use normal routing"),
             ) as mock_header_scan,
         ):
-            results = list(
-                download_model_streaming(
-                    f"hf://test/model?revision={_HF_TEST_REVISION}",
-                    scannable_extensions={".safetensors"},
-                    scannable_scanner_ids={"compressed", "llamafile", "safetensors"},
-                    _include_scan_results=True,
-                )
-            )
+            results = list(_stream_safetensors({"compressed", "llamafile", "safetensors"}))
 
         assert [(item[0], item[1]) for item in map(_unpack_internal_stream_item, results)] == [(model_path, True)]
         mock_download.assert_called_once()
@@ -6294,14 +6174,7 @@ class TestModelDownloadStreaming:
                 ),
             ) as mock_header_scan,
         ):
-            results = list(
-                download_model_streaming(
-                    f"hf://test/model?revision={_HF_TEST_REVISION}",
-                    scannable_extensions={".safetensors"},
-                    scannable_scanner_ids={"compressed", "llamafile", "safetensors"},
-                    _include_scan_results=True,
-                )
-            )
+            results = list(_stream_safetensors({"compressed", "llamafile", "safetensors"}))
 
         _path, _is_last, scan_result, _accounting = _unpack_internal_stream_item(results[0])
         assert scan_result.metadata["remote_header_only"] is True
@@ -6322,10 +6195,7 @@ class TestModelDownloadStreaming:
     ) -> None:
         """Dry-run and runtime apply the same probe-plus-header max-size boundary."""
         filename = "model.safetensors"
-        frame, _header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}},
-            b"\x00",
-        )
+        frame, _header_len = _make_safetensors_frame(b"\x00")
         max_size = (2 * len(frame)) + 8 + budget_adjustment
         _mock_single_file_hf_inventory(monkeypatch, filename, len(frame))
 
@@ -6336,26 +6206,10 @@ class TestModelDownloadStreaming:
             patch("huggingface_hub.hf_hub_download") as mock_download,
         ):
             if expected_success:
-                results = list(
-                    download_model_streaming(
-                        f"hf://test/model?revision={_HF_TEST_REVISION}",
-                        max_size=max_size,
-                        scannable_extensions={".safetensors"},
-                        scannable_scanner_ids={"pickle", "safetensors"},
-                        _include_scan_results=True,
-                    )
-                )
+                results = list(_stream_safetensors({"pickle", "safetensors"}, max_size=max_size))
             else:
                 with pytest.raises(Exception, match=f"require at least {(2 * len(frame)) + 8} bytes"):
-                    list(
-                        download_model_streaming(
-                            f"hf://test/model?revision={_HF_TEST_REVISION}",
-                            max_size=max_size,
-                            scannable_extensions={".safetensors"},
-                            scannable_scanner_ids={"pickle", "safetensors"},
-                            _include_scan_results=True,
-                        )
-                    )
+                    list(_stream_safetensors({"pickle", "safetensors"}, max_size=max_size))
                 results = []
 
         if expected_success:
@@ -6375,10 +6229,7 @@ class TestModelDownloadStreaming:
         config_name = "config.json"
         filename = "model.safetensors"
         config_payload = b"{}\n"
-        frame, _header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}},
-            b"\x00",
-        )
+        frame, _header_len = _make_safetensors_frame(b"\x00")
         max_size = len(config_payload) + (2 * len(frame)) + 8
         payload_sizes = {config_name: len(config_payload), filename: len(frame)}
         monkeypatch.setattr(
@@ -6442,10 +6293,7 @@ class TestModelDownloadStreaming:
     ) -> None:
         """SafeTensors streaming should inspect bounded headers without hf_hub_download."""
         filename = "model-00001-of-00001.safetensors"
-        frame, header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}},
-            b"\x00" * 4,
-        )
+        frame, header_len = _make_safetensors_frame(b"\x00" * 4)
         declared_size = len(frame)
         _mock_single_file_hf_inventory(monkeypatch, filename, declared_size)
         _mock_build_headers.side_effect = lambda *, token=None, headers=None: {
@@ -6457,15 +6305,7 @@ class TestModelDownloadStreaming:
             _strict_range_response(frame[: 8 + header_len], declared_size),
         ]
 
-        results = list(
-            download_model_streaming(
-                f"hf://test/model?revision={_HF_TEST_REVISION}",
-                max_size=1024,
-                scannable_extensions={".safetensors"},
-                scannable_scanner_ids={"safetensors"},
-                _include_scan_results=True,
-            )
-        )
+        results = list(_stream_safetensors({"safetensors"}, max_size=1024))
 
         assert len(results) == 1
         path, is_last, scan_result = cast(tuple[Path, bool, Any], results[0])
@@ -6502,10 +6342,7 @@ class TestModelDownloadStreaming:
         """Remote names must not control the platform-specific temporary suffix."""
         import tempfile as stdlib_tempfile
 
-        frame, header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}},
-            b"\x00",
-        )
+        frame, header_len = _make_safetensors_frame(b"\x00")
         with (
             patch("huggingface_hub.utils.build_hf_headers", return_value={}),
             patch("huggingface_hub.hf_hub_url", return_value="https://huggingface.co/test/model/resolve/rev/file"),
@@ -6557,12 +6394,8 @@ class TestModelDownloadStreaming:
         local = f"model-00001-of-{total:05d}.safetensors"
         remote = ("other/" if scenario == "other-directory" else "") + f"model-00002-of-{total:05d}.safetensors"
         filenames = [local, remote]
-        frame, header_len = _make_safetensors_frame(
-            {"weight": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}}, b"\x00"
-        )
-        local_frame, _ = _make_safetensors_frame(
-            {"local_w": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}}, b"x"
-        )
+        frame, header_len = _make_safetensors_frame(b"\x00", name="weight")
+        local_frame, _ = _make_safetensors_frame(b"x", name="local_w")
         index = json.dumps(
             {"weight_map": {"wrong" if scenario == "index-mismatch" else "local_w": local, "weight": remote}}
         ).encode()
@@ -6668,10 +6501,7 @@ class TestModelDownloadStreaming:
         first = "adapter_model-00001-of-00002.safetensors"
         second = "adapter_model-00002-of-00002.safetensors"
         repo_files = [first, second] if complete else [first]
-        frame, header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}},
-            b"\x00",
-        )
+        frame, header_len = _make_safetensors_frame(b"\x00")
         _mock_hf_files_and_sizes(monkeypatch, lambda: repo_files, lambda: dict.fromkeys(repo_files, len(frame)))
 
         responses = []
@@ -6688,15 +6518,7 @@ class TestModelDownloadStreaming:
             patch("requests.get", side_effect=responses),
             patch("huggingface_hub.hf_hub_download") as mock_download,
         ):
-            streamed = list(
-                download_model_streaming(
-                    f"hf://test/model?revision={_HF_TEST_REVISION}",
-                    max_size=4096,
-                    scannable_extensions={".safetensors"},
-                    scannable_scanner_ids={"safetensors"},
-                    _include_scan_results=True,
-                )
-            )
+            streamed = list(_stream_safetensors({"safetensors"}, max_size=4096))
 
         for item in streamed:
             _path, _is_last, scan_result, _accounting = _unpack_internal_stream_item(item)
@@ -6715,24 +6537,17 @@ class TestModelDownloadStreaming:
         assert determine_exit_code(aggregate) == (0 if complete else 2)
         mock_download.assert_not_called()
 
-    @_mock_safetensors_download()
     def test_download_model_streaming_preserves_safetensors_header_limit_config(
         self,
-        mock_requests_get: MagicMock,
-        _mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
+        safetensors_get: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Remote header streaming must honor caller SafeTensors scanner limits."""
         filename = "model-00001-of-00001.safetensors"
-        frame, _header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}},
-            b"\x00" * 4,
-        )
+        frame, _header_len = _make_safetensors_frame(b"\x00" * 4)
         declared_size = len(frame)
         _mock_single_file_hf_inventory(monkeypatch, filename, declared_size)
-        mock_requests_get.return_value = _strict_range_response(frame[:8], declared_size)
+        safetensors_get.return_value = _strict_range_response(frame[:8], declared_size)
 
         results = list(
             download_model_streaming(
@@ -6749,10 +6564,8 @@ class TestModelDownloadStreaming:
         assert scan_result.success is False
         assert scan_result.metadata["remote_bytes_transferred"] == 8
         assert "safetensors_header_size_limit_exceeded" in scan_result.metadata["scan_outcome_reasons"]
-        assert mock_requests_get.call_count == 1
-        mock_hf_hub_download.assert_not_called()
+        assert safetensors_get.call_count == 1
 
-    @_mock_safetensors_download()
     @pytest.mark.parametrize(
         ("header_prefix", "overlap_scanner_id"),
         [
@@ -6763,10 +6576,7 @@ class TestModelDownloadStreaming:
     )
     def test_download_model_streaming_ignores_safetensors_header_length_overlap_near_match(
         self,
-        mock_requests_get: MagicMock,
-        _mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
+        safetensors_get: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
         header_prefix: bytes,
         overlap_scanner_id: str,
@@ -6781,7 +6591,7 @@ class TestModelDownloadStreaming:
         frame = header_prefix + header + (b" " * (header_len - len(header))) + (b"\x00" * 4)
         declared_size = len(frame)
         _mock_single_file_hf_inventory(monkeypatch, filename, declared_size)
-        mock_requests_get.side_effect = [
+        safetensors_get.side_effect = [
             _strict_range_response(frame[:_HF_CONTENT_SNIFF_BYTES], declared_size),
             _strict_range_response(frame[: 8 + header_len], declared_size),
             _strict_range_response(frame[:8], declared_size),
@@ -6790,12 +6600,8 @@ class TestModelDownloadStreaming:
         ]
 
         results = list(
-            download_model_streaming(
-                f"hf://test/model?revision={_HF_TEST_REVISION}",
-                max_size=_HF_CONTENT_SNIFF_BYTES + (2 * header_len) + 28,
-                scannable_extensions={".safetensors"},
-                scannable_scanner_ids={"safetensors", overlap_scanner_id},
-                _include_scan_results=True,
+            _stream_safetensors(
+                {"safetensors", overlap_scanner_id}, max_size=_HF_CONTENT_SNIFF_BYTES + 2 * header_len + 28
             )
         )
 
@@ -6806,10 +6612,8 @@ class TestModelDownloadStreaming:
         )
         assert "remote_overlap_scanner_ids" not in scan_result.metadata
         assert scan_result.metadata["tensor_payload_bytes_downloaded"] == 4
-        assert mock_requests_get.call_count == 5
-        mock_hf_hub_download.assert_not_called()
+        assert safetensors_get.call_count == 5
 
-    @_mock_safetensors_download()
     @pytest.mark.parametrize(
         ("overlap_scanner_id", "tensor_data"),
         [
@@ -6820,38 +6624,19 @@ class TestModelDownloadStreaming:
     )
     def test_download_model_streaming_ignores_compression_like_tensor_payloads(
         self,
-        mock_requests_get: MagicMock,
-        _mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
+        safetensors_get: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
         overlap_scanner_id: str,
         tensor_data: bytes,
     ) -> None:
         """Tensor bytes alone do not establish a whole-file compression or Torch7 route."""
         filename = "model-00001-of-00001.safetensors"
-        frame, header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [len(tensor_data)], "data_offsets": [0, len(tensor_data)]}},
-            tensor_data,
-        )
+        frame, header_len = _make_safetensors_frame(tensor_data)
         declared_size = len(frame)
         _mock_single_file_hf_inventory(monkeypatch, filename, declared_size)
-        mock_requests_get.side_effect = [
-            _strict_range_response(frame, declared_size),
-            _strict_range_response(frame[:8], declared_size),
-            _strict_range_response(frame[: 8 + header_len], declared_size),
-            _strict_range_response(frame[8 + header_len :], declared_size, start_offset=8 + header_len),
-        ]
+        safetensors_get.side_effect = _safetensors_overlap_responses(frame, header_len)
 
-        results = list(
-            download_model_streaming(
-                f"hf://test/model?revision={_HF_TEST_REVISION}",
-                max_size=1024,
-                scannable_extensions={".safetensors"},
-                scannable_scanner_ids={"safetensors", overlap_scanner_id},
-                _include_scan_results=True,
-            )
-        )
+        results = list(_stream_safetensors({"safetensors", overlap_scanner_id}, max_size=1024))
 
         _path, _is_last, scan_result, _accounting = _unpack_internal_stream_item(results[0])
         assert scan_result.success is True
@@ -6859,16 +6644,11 @@ class TestModelDownloadStreaming:
         assert "remote_safetensors_overlap_coverage_incomplete" not in scan_result.metadata.get(
             "scan_outcome_reasons", []
         )
-        assert mock_requests_get.call_count == 4
-        mock_hf_hub_download.assert_not_called()
+        assert safetensors_get.call_count == 4
 
-    @_mock_safetensors_download()
     def test_download_model_streaming_fails_closed_for_safetensors_pickle_polyglot(
         self,
-        mock_requests_get: MagicMock,
-        _mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
+        safetensors_get: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Remote header mode must preserve the local SafeTensors/pickle overlap route."""
@@ -6883,12 +6663,7 @@ class TestModelDownloadStreaming:
         frame = struct.pack("<Q", header_len) + header + (b" " * (header_len - len(header))) + pickle_tail
         declared_size = len(frame)
         _mock_single_file_hf_inventory(monkeypatch, filename, declared_size)
-        mock_requests_get.side_effect = [
-            _strict_range_response(frame, declared_size),
-            _strict_range_response(frame[:8], declared_size),
-            _strict_range_response(frame[: 8 + header_len], declared_size),
-            _strict_range_response(frame[8 + header_len :], declared_size, start_offset=8 + header_len),
-        ]
+        safetensors_get.side_effect = _safetensors_overlap_responses(frame, header_len)
 
         results = list(
             download_model_streaming(
@@ -6903,42 +6678,21 @@ class TestModelDownloadStreaming:
         assert scan_result.success is False
         assert scan_result.metadata["remote_overlap_scanner_ids"] == ["pickle"]
         assert "remote_safetensors_overlap_coverage_incomplete" in scan_result.metadata["scan_outcome_reasons"]
-        assert mock_requests_get.call_count == 4
-        mock_hf_hub_download.assert_not_called()
+        assert safetensors_get.call_count == 4
 
-    @_mock_safetensors_download()
     def test_download_model_streaming_ignores_zip_magic_only_payload_near_match(
         self,
-        mock_requests_get: MagicMock,
-        _mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
+        safetensors_get: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """ZIP magic without a valid central directory must not fail a SafeTensors scan."""
         filename = "model-00001-of-00001.safetensors"
-        frame, header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}},
-            b"PK\x03\x04",
-        )
+        frame, header_len = _make_safetensors_frame(b"PK\x03\x04")
         declared_size = len(frame)
         _mock_single_file_hf_inventory(monkeypatch, filename, declared_size)
-        mock_requests_get.side_effect = [
-            _strict_range_response(frame, declared_size),
-            _strict_range_response(frame[:8], declared_size),
-            _strict_range_response(frame[: 8 + header_len], declared_size),
-            _strict_range_response(frame[8 + header_len :], declared_size, start_offset=8 + header_len),
-        ]
+        safetensors_get.side_effect = _safetensors_overlap_responses(frame, header_len)
 
-        results = list(
-            download_model_streaming(
-                f"hf://test/model?revision={_HF_TEST_REVISION}",
-                max_size=1024,
-                scannable_extensions={".safetensors"},
-                scannable_scanner_ids={"safetensors", "zip"},
-                _include_scan_results=True,
-            )
-        )
+        results = list(_stream_safetensors({"safetensors", "zip"}, max_size=1024))
 
         _path, _is_last, scan_result, _accounting = _unpack_internal_stream_item(results[0])
         assert scan_result.success is True
@@ -6947,16 +6701,11 @@ class TestModelDownloadStreaming:
         )
         assert "remote_overlap_scanner_ids" not in scan_result.metadata
         assert scan_result.metadata["tensor_payload_bytes_downloaded"] == 4
-        assert mock_requests_get.call_count == 4
-        mock_hf_hub_download.assert_not_called()
+        assert safetensors_get.call_count == 4
 
-    @_mock_safetensors_download()
     def test_download_model_streaming_detects_route_specific_zip_overlap_after_payload_prefix(
         self,
-        mock_requests_get: MagicMock,
-        _mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
+        safetensors_get: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Tail evidence must catch ZIP overlap that starts after the 64 KiB payload prefix."""
@@ -6965,15 +6714,12 @@ class TestModelDownloadStreaming:
         with zipfile.ZipFile(archive_bytes, "w") as archive:
             archive.writestr("payload.txt", "overlap")
         tensor_data = (b"\x00" * (70 * 1024)) + archive_bytes.getvalue()
-        frame, header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [len(tensor_data)], "data_offsets": [0, len(tensor_data)]}},
-            tensor_data,
-        )
+        frame, header_len = _make_safetensors_frame(tensor_data)
         declared_size = len(frame)
         payload_start = 8 + header_len
         payload_prefix_end = payload_start + (64 * 1024)
         _mock_single_file_hf_inventory(monkeypatch, filename, declared_size)
-        mock_requests_get.side_effect = [
+        safetensors_get.side_effect = [
             _strict_range_response(frame[:_HF_CONTENT_SNIFF_BYTES], declared_size),
             _strict_range_response(frame[:8], declared_size),
             _strict_range_response(frame[:payload_start], declared_size),
@@ -7002,35 +6748,22 @@ class TestModelDownloadStreaming:
         assert scan_result.success is False
         assert scan_result.metadata.get("remote_overlap_scanner_ids") == ["pytorch_zip"], (
             scan_result.metadata,
-            mock_requests_get.call_args_list,
+            safetensors_get.call_args_list,
         )
         assert scan_result.metadata["tensor_payload_bytes_downloaded"] == len(tensor_data)
-        assert mock_requests_get.call_count == 5
-        mock_hf_hub_download.assert_not_called()
+        assert safetensors_get.call_count == 5
 
-    @_mock_safetensors_download()
     def test_download_model_streaming_default_scanners_accept_benign_payload_probe(
         self,
-        mock_requests_get: MagicMock,
-        _mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
+        safetensors_get: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Default scanner selection should not reject benign payload bytes without overlap evidence."""
         filename = "model-00001-of-00001.safetensors"
-        frame, header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}},
-            b"data",
-        )
+        frame, header_len = _make_safetensors_frame(b"data")
         declared_size = len(frame)
         _mock_single_file_hf_inventory(monkeypatch, filename, declared_size)
-        mock_requests_get.side_effect = [
-            _strict_range_response(frame, declared_size),
-            _strict_range_response(frame[:8], declared_size),
-            _strict_range_response(frame[: 8 + header_len], declared_size),
-            _strict_range_response(frame[8 + header_len :], declared_size, start_offset=8 + header_len),
-        ]
+        safetensors_get.side_effect = _safetensors_overlap_responses(frame, header_len)
 
         results = list(
             download_model_streaming(
@@ -7048,42 +6781,21 @@ class TestModelDownloadStreaming:
         )
         assert "remote_overlap_scanner_ids" not in scan_result.metadata
         assert scan_result.metadata["tensor_payload_bytes_downloaded"] == 4
-        assert mock_requests_get.call_count == 4
-        mock_hf_hub_download.assert_not_called()
+        assert safetensors_get.call_count == 4
 
-    @_mock_safetensors_download()
     def test_download_model_streaming_ignores_hdf5_magic_only_payload_near_match(
         self,
-        mock_requests_get: MagicMock,
-        _mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
+        safetensors_get: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """HDF5 magic at a non-legal offset is not structural overlap evidence."""
         filename = "model-00001-of-00001.safetensors"
-        frame, header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [8], "data_offsets": [0, 8]}},
-            b"\x89HDF\r\n\x1a\n",
-        )
+        frame, header_len = _make_safetensors_frame(b"\x89HDF\r\n\x1a\n")
         declared_size = len(frame)
         _mock_single_file_hf_inventory(monkeypatch, filename, declared_size)
-        mock_requests_get.side_effect = [
-            _strict_range_response(frame, declared_size),
-            _strict_range_response(frame[:8], declared_size),
-            _strict_range_response(frame[: 8 + header_len], declared_size),
-            _strict_range_response(frame[8 + header_len :], declared_size, start_offset=8 + header_len),
-        ]
+        safetensors_get.side_effect = _safetensors_overlap_responses(frame, header_len)
 
-        results = list(
-            download_model_streaming(
-                f"hf://test/model?revision={_HF_TEST_REVISION}",
-                max_size=1024,
-                scannable_extensions={".safetensors"},
-                scannable_scanner_ids={"safetensors", "keras_h5"},
-                _include_scan_results=True,
-            )
-        )
+        results = list(_stream_safetensors({"safetensors", "keras_h5"}, max_size=1024))
 
         _path, _is_last, scan_result, _accounting = _unpack_internal_stream_item(results[0])
         assert scan_result.success is True
@@ -7092,37 +6804,30 @@ class TestModelDownloadStreaming:
         )
         assert "remote_overlap_scanner_ids" not in scan_result.metadata
         assert scan_result.metadata["tensor_payload_bytes_downloaded"] == 8
-        mock_hf_hub_download.assert_not_called()
 
-    @_mock_safetensors_download()
     @pytest.mark.parametrize("signature_offset", [512, 16 * 1024 * 1024])
     def test_download_model_streaming_detects_delayed_hdf5_userblock_overlap(
         self,
-        mock_requests_get: MagicMock,
-        _mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
+        safetensors_get: MagicMock,
+        _safetensors_headers: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
         signature_offset: int,
     ) -> None:
         """Legal HDF5 userblock offsets beyond the payload prefix must be probed."""
         filename = "model.safetensors"
         tensor_data = bytes(signature_offset + 64)
-        frame, _header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [len(tensor_data)], "data_offsets": [0, len(tensor_data)]}},
-            tensor_data,
-        )
+        frame, _header_len = _make_safetensors_frame(tensor_data)
         frame = _embed_plausible_hdf5_superblock(frame, signature_offset)
         declared_size = len(frame)
         _mock_single_file_hf_inventory(monkeypatch, filename, declared_size)
-        _mock_build_headers.side_effect = lambda *, token=None, headers=None: headers or {}
+        _safetensors_headers.side_effect = lambda *, token=None, headers=None: headers or {}
 
         def range_response(_url: str, *, headers: dict[str, str], **_kwargs: object) -> _FakeRangeResponse:
             start_text, end_text = headers["Range"].removeprefix("bytes=").split("-", 1)
             start, end = int(start_text), min(int(end_text), declared_size - 1)
             return _strict_range_response(frame[start : end + 1], declared_size, start_offset=start)
 
-        mock_requests_get.side_effect = range_response
+        safetensors_get.side_effect = range_response
 
         results = list(
             download_model_streaming(
@@ -7140,7 +6845,6 @@ class TestModelDownloadStreaming:
             [(check.name, check.message, check.details) for check in scan_result.checks],
         )
         assert scan_result.metadata["tensor_payload_bytes_downloaded"] > 0
-        mock_hf_hub_download.assert_not_called()
 
     def test_remote_safetensors_huge_declared_shard_total_is_summarized(self) -> None:
         filename = "model-00001-of-999999999999.safetensors"
@@ -7333,14 +7037,7 @@ class TestModelDownloadStreaming:
             ) as mock_scan,
             patch("huggingface_hub.hf_hub_download") as mock_download,
         ):
-            streamed = list(
-                download_model_streaming(
-                    f"hf://test/model?revision={_HF_TEST_REVISION}",
-                    scannable_extensions={".safetensors"},
-                    scannable_scanner_ids={"safetensors"},
-                    _include_scan_results=True,
-                )
-            )
+            streamed = list(_stream_safetensors({"safetensors"}))
 
         assert len(streamed) == 2
         _first_path, first_is_last, first_result, _first_accounting = _unpack_internal_stream_item(streamed[0])
@@ -7417,12 +7114,7 @@ class TestModelDownloadStreaming:
             patch("huggingface_hub.hf_hub_download") as mock_download,
         ):
             aggregate = scan_model_streaming(
-                download_model_streaming(
-                    f"hf://test/model?revision={_HF_TEST_REVISION}",
-                    scannable_extensions={".safetensors"},
-                    scannable_scanner_ids={"safetensors"},
-                    _include_scan_results=True,
-                ),
+                _stream_safetensors({"safetensors"}),
                 timeout=60,
                 delete_after_scan=False,
                 cache_enabled=False,
@@ -7463,10 +7155,7 @@ class TestModelDownloadStreaming:
     ) -> None:
         huge_name = "benign_" + ("x" * 1_000_000)
         shard_name = "model.safetensors"
-        frame, header_len = _make_safetensors_frame(
-            {huge_name: {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}},
-            b"\x00",
-        )
+        frame, header_len = _make_safetensors_frame(b"\x00", name=huge_name)
         index_name = "model.safetensors.index.json"
         index_payload = json.dumps(
             {"weight_map": {huge_name: shard_name}},
@@ -8257,7 +7946,8 @@ class TestModelDownloadStreaming:
         mock_hf_hub_url.return_value = f"https://huggingface.co/test/model/resolve/{_HF_TEST_REVISION}/{index_name}"
         mock_requests_get.return_value = _strict_range_response(payload, len(payload))
 
-        details, transferred, acquired_indexes, unscoped_failures = _remote_safetensors_index_details_by_file(
+        retain = MagicMock(return_value=True)
+        details, transferred, acquired_indexes = _remote_safetensors_index_details_by_file(
             "test/model",
             [shard_name],
             [index_name, shard_name],
@@ -8265,11 +7955,12 @@ class TestModelDownloadStreaming:
             {index_name: len(payload), shard_name: 128},
             deadline=None,
             max_transferred_bytes=None,
+            retain_unscoped_failure=retain,
         )
 
         assert transferred == len(payload)
         assert acquired_indexes == {index_name: payload}
-        assert unscoped_failures == {}
+        retain.assert_not_called()
         invalid_entries = details[shard_name]["index_invalid_entries"]
         assert details[shard_name]["index_complete"] is False
         assert details[shard_name]["index_referenced_shard_count"] == 0
@@ -8428,10 +8119,7 @@ class TestModelDownloadStreaming:
         """A default-selected index is charged once after reconciliation reads it."""
         index_name = f"{parent_prefix}model.safetensors.index.json"
         shard_name = f"{parent_prefix}model.safetensors"
-        frame, header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}},
-            b"\x00",
-        )
+        frame, header_len = _make_safetensors_frame(b"\x00")
         index_payload = json.dumps(
             {"weight_map": {"tensor": PurePosixPath(shard_name).name}},
             separators=(",", ":"),
@@ -8544,10 +8232,7 @@ class TestModelDownloadStreaming:
         index_name = "model.safetensors.index.json"
         shard_name = "experts/alpha.safetensors"
         index_payload = b"{" + (b"!" * 39)
-        frame, header_len = _make_safetensors_frame(
-            {"a": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}},
-            b"\x00",
-        )
+        frame, header_len = _make_safetensors_frame(b"\x00", name="a")
         assert len(index_payload) == 40
         assert 16 + header_len == 69
         payloads = {index_name: index_payload, shard_name: frame}
@@ -8611,10 +8296,7 @@ class TestModelDownloadStreaming:
             {"weight_map": {"a": shard_name}},
             separators=(",", ":"),
         ).encode()
-        frame, header_len = _make_safetensors_frame(
-            {"a": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}},
-            b"\x00",
-        )
+        frame, header_len = _make_safetensors_frame(b"\x00", name="a")
         partial_index_bytes = 7
         assert len(index_payload) == 48
         assert 16 + header_len == 69
@@ -8685,11 +8367,7 @@ class TestModelDownloadStreaming:
         assert aggregate.bytes_scanned == 124
         assert aggregate.files_scanned == 3
         assert determine_exit_code(aggregate) == 2
-        mock_download.assert_called_once_with(
-            repo_id="test/model",
-            filename=index_name,
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_download, index_name)
 
     @pytest.mark.parametrize("shard_first", [False, True], ids=["index-only", "index-and-header"])
     def test_pretransferred_index_bytes_survive_early_stop_before_later_selected_index(
@@ -8701,10 +8379,7 @@ class TestModelDownloadStreaming:
         index_name = "model.safetensors.index.json"
         shard_name = "experts/alpha.safetensors"
         index_payload = json.dumps({"weight_map": {"a": shard_name}}, separators=(",", ":")).encode()
-        frame, header_len = _make_safetensors_frame(
-            {"a": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}},
-            b"\x00",
-        )
+        frame, header_len = _make_safetensors_frame(b"\x00", name="a")
         assert 16 + header_len == 69
         payloads = {index_name: index_payload, shard_name: frame}
         repo_files = [shard_name, index_name] if shard_first else [index_name, shard_name]
@@ -8867,16 +8542,15 @@ class TestModelDownloadStreaming:
         elif failure_mode == "malformed":
             read_range.return_value = SimpleNamespace(
                 data=b"{",
-                total_size=1,
                 validator='"stable"',
                 final_url="https://huggingface.co/test/model/index",
-                bytes_transferred=1,
             )
         else:
             read_range.side_effect = AssertionError("pre-read failure must not issue a range request")
         monkeypatch.setattr("modelaudit.utils.sources.huggingface._read_huggingface_strict_range", read_range)
 
-        details, _transferred, _acquired_indexes, unscoped_failures = _remote_safetensors_index_details_by_file(
+        retain = MagicMock(return_value=True)
+        details, _transferred, _acquired_indexes = _remote_safetensors_index_details_by_file(
             "test/model",
             [nested_shard, standalone],
             [index_name, nested_shard, standalone],
@@ -8884,11 +8558,14 @@ class TestModelDownloadStreaming:
             path_sizes,
             deadline=None,
             max_transferred_bytes=max_transferred_bytes,
+            retain_unscoped_failure=retain,
         )
 
         assert details == {}
-        assert unscoped_failures[index_name]["index_complete"] is False
-        assert unscoped_failures[index_name]["index_incomplete_reason"] == expected_reason
+        retain.assert_called_once_with(index_name, ANY)
+        _, failure = retain.call_args.args
+        assert failure["index_complete"] is False
+        assert failure["index_incomplete_reason"] == expected_reason
         assert read_range.call_count == int(failure_mode in {"unreadable", "malformed"})
 
     @pytest.mark.parametrize(
@@ -8928,10 +8605,7 @@ class TestModelDownloadStreaming:
         index_name = "model.safetensors.index.json"
         shard_name = "experts/alpha.safetensors"
         index_payload = b"{!"
-        frame, header_len = _make_safetensors_frame(
-            {"alpha": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}},
-            b"\x00",
-        )
+        frame, header_len = _make_safetensors_frame(b"\x00", name="alpha")
         streamed_results = _stream_indexed_shards(monkeypatch, {index_name: index_payload, shard_name: frame})
 
         assert [item[0] for item in streamed_results] == [Path(index_name), Path(shard_name)]
@@ -9019,14 +8693,8 @@ class TestModelDownloadStreaming:
         index_name = "model.safetensors.index.json"
         shard_a = "experts/alpha.safetensors"
         shard_b = "experts/beta.safetensors"
-        frame_a, header_len_a = _make_safetensors_frame(
-            {"alpha": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}},
-            b"\x00" * 4,
-        )
-        frame_b, header_len_b = _make_safetensors_frame(
-            {"beta": {"dtype": "U8", "shape": [6], "data_offsets": [0, 6]}},
-            b"\x00" * 6,
-        )
+        frame_a, header_len_a = _make_safetensors_frame(b"\x00" * 4, name="alpha")
+        frame_b, header_len_b = _make_safetensors_frame(b"\x00" * 6, name="beta")
         index_payload = json.dumps(
             {
                 "metadata": {"total_size": 10},
@@ -9119,10 +8787,7 @@ class TestModelDownloadStreaming:
     ) -> None:
         """Signed Hugging Face CDN redirects should still be bounded and validated."""
         filename = "model-00001-of-00001.safetensors"
-        frame, header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}},
-            b"\x00" * 4,
-        )
+        frame, header_len = _make_safetensors_frame(b"\x00" * 4)
         declared_size = len(frame)
         _mock_single_file_hf_inventory(monkeypatch, filename, declared_size)
         _mock_build_headers.side_effect = lambda *, token=None, headers=None: {
@@ -9137,15 +8802,7 @@ class TestModelDownloadStreaming:
             _strict_range_response(frame[: 8 + header_len], declared_size, url=cloudfront_url),
         ]
 
-        results = list(
-            download_model_streaming(
-                f"hf://test/model?revision={_HF_TEST_REVISION}",
-                max_size=1024,
-                scannable_extensions={".safetensors"},
-                scannable_scanner_ids={"safetensors"},
-                _include_scan_results=True,
-            )
-        )
+        results = list(_stream_safetensors({"safetensors"}, max_size=1024))
 
         _path, _is_last, scan_result, _accounting = _unpack_internal_stream_item(results[0])
         assert scan_result.success is True
@@ -9167,10 +8824,7 @@ class TestModelDownloadStreaming:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         filename = "model.safetensors"
-        frame, _header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}},
-            b"\x00",
-        )
+        frame, _header_len = _make_safetensors_frame(b"\x00")
         _mock_single_file_hf_inventory(monkeypatch, filename, len(frame))
         mock_requests_get.return_value = _FakeRangeResponse(
             b"",
@@ -9193,7 +8847,6 @@ class TestModelDownloadStreaming:
         assert mock_requests_get.call_count == 1
         mock_hf_hub_download.assert_not_called()
 
-    @_mock_safetensors_download()
     @pytest.mark.parametrize(
         ("budget_adjustment", "expected_bytes", "expected_request_count", "expected_reason"),
         [
@@ -9204,10 +8857,8 @@ class TestModelDownloadStreaming:
     )
     def test_download_model_streaming_charges_malformed_header_bytes(
         self,
-        mock_requests_get: MagicMock,
-        _mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
+        safetensors_get: MagicMock,
+        _safetensors_headers: MagicMock,
         budget_adjustment: int,
         expected_bytes: int | None,
         expected_request_count: int,
@@ -9224,25 +8875,16 @@ class TestModelDownloadStreaming:
 
         range_response = partial(_range_response_for_frame, frame)
 
-        _mock_build_headers.side_effect = lambda *, token=None, headers=None: headers or {}
-        mock_requests_get.side_effect = range_response
-        results = list(
-            download_model_streaming(
-                f"hf://test/model?revision={_HF_TEST_REVISION}",
-                max_size=max_size,
-                scannable_extensions={".safetensors"},
-                scannable_scanner_ids={"safetensors"},
-                _include_scan_results=True,
-            )
-        )
+        _safetensors_headers.side_effect = lambda *, token=None, headers=None: headers or {}
+        safetensors_get.side_effect = range_response
+        results = list(_stream_safetensors({"safetensors"}, max_size=max_size))
 
         _path, _is_last, scan_result = cast(tuple[Path, bool, Any], results[0])
         charged_bytes = full_transfer_bytes if expected_bytes is None else expected_bytes
         assert scan_result.success is False
         assert scan_result.metadata["remote_bytes_transferred"] == charged_bytes
         assert expected_reason in scan_result.metadata["scan_outcome_reasons"]
-        assert mock_requests_get.call_count == expected_request_count
-        mock_hf_hub_download.assert_not_called()
+        assert safetensors_get.call_count == expected_request_count
 
     @pytest.mark.parametrize(
         "reported_remote_bytes",
@@ -9288,13 +8930,7 @@ class TestModelDownloadStreaming:
             ),
             patch("huggingface_hub.hf_hub_download") as mock_download,
         ):
-            stream = download_model_streaming(
-                f"hf://test/model?revision={_HF_TEST_REVISION}",
-                max_size=max_size,
-                scannable_extensions={".safetensors"},
-                scannable_scanner_ids={"safetensors"},
-                _include_scan_results=True,
-            )
+            stream = _stream_safetensors({"safetensors"}, max_size=max_size)
             if reported_remote_bytes == 16 and not isinstance(reported_remote_bytes, bool):
                 results = cast(list[tuple[Path, bool, Any]], list(stream))
             else:
@@ -9310,89 +8946,59 @@ class TestModelDownloadStreaming:
             assert remaining_budgets == [16]
         mock_download.assert_not_called()
 
-    @_mock_safetensors_download()
     def test_download_model_streaming_stops_safetensors_header_at_remaining_max_size(
         self,
-        mock_requests_get: MagicMock,
-        _mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
+        safetensors_get: MagicMock,
+        _safetensors_headers: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A header larger than the remaining max-size budget must not be fetched."""
         filename = "model-00001-of-00001.safetensors"
-        frame, _header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [64], "data_offsets": [0, 64]}},
-            b"\x00" * 64,
-        )
+        frame, _header_len = _make_safetensors_frame(b"\x00" * 64)
         declared_size = len(frame)
         _mock_single_file_hf_inventory(monkeypatch, filename, declared_size)
-        _mock_build_headers.side_effect = lambda *, token=None, headers=None: headers or {}
-        mock_requests_get.return_value = _strict_range_response(frame[:8], declared_size)
+        _safetensors_headers.side_effect = lambda *, token=None, headers=None: headers or {}
+        safetensors_get.return_value = _strict_range_response(frame[:8], declared_size)
 
-        results = list(
-            download_model_streaming(
-                f"hf://test/model?revision={_HF_TEST_REVISION}",
-                max_size=16,
-                scannable_extensions={".safetensors"},
-                scannable_scanner_ids={"safetensors"},
-                _include_scan_results=True,
-            )
-        )
+        results = list(_stream_safetensors({"safetensors"}, max_size=16))
 
         _path, _is_last, scan_result = cast(tuple[Path, bool, Any], results[0])
         assert scan_result.success is False
         assert scan_result.metadata["remote_bytes_transferred"] == 8
         assert "remote_safetensors_header_max_size_exceeded" in scan_result.metadata["scan_outcome_reasons"]
-        assert mock_requests_get.call_count == 1
-        mock_hf_hub_download.assert_not_called()
+        assert safetensors_get.call_count == 1
 
-    @_mock_safetensors_download()
     def test_download_model_streaming_retries_transient_safetensors_range_errors(
         self,
-        mock_requests_get: MagicMock,
-        _mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
+        safetensors_get: MagicMock,
+        _safetensors_headers: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Retryable transport failures should not force an incomplete remote header scan."""
         import requests
 
         filename = "model-00001-of-00001.safetensors"
-        frame, header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}},
-            b"\x00" * 4,
-        )
+        frame, header_len = _make_safetensors_frame(b"\x00" * 4)
         declared_size = len(frame)
         _mock_single_file_hf_inventory(monkeypatch, filename, declared_size)
-        _mock_build_headers.side_effect = lambda *, token=None, headers=None: headers or {}
-        mock_requests_get.side_effect = [
+        _safetensors_headers.side_effect = lambda *, token=None, headers=None: headers or {}
+        safetensors_get.side_effect = [
             requests.exceptions.Timeout("temporary storage timeout"),
             _strict_range_response(frame[:8], declared_size),
             _strict_range_response(frame[: 8 + header_len], declared_size),
         ]
 
-        results = list(
-            download_model_streaming(
-                f"hf://test/model?revision={_HF_TEST_REVISION}",
-                max_size=1024,
-                scannable_extensions={".safetensors"},
-                scannable_scanner_ids={"safetensors"},
-                _include_scan_results=True,
-            )
-        )
+        results = list(_stream_safetensors({"safetensors"}, max_size=1024))
 
         _path, _is_last, scan_result = cast(tuple[Path, bool, Any], results[0])
         assert scan_result.success is True
         assert scan_result.metadata["range_attempts"] == 2
         assert scan_result.metadata["remote_bytes_transferred"] == 16 + header_len
-        assert [call.kwargs["headers"]["Range"] for call in mock_requests_get.call_args_list] == [
+        assert [call.kwargs["headers"]["Range"] for call in safetensors_get.call_args_list] == [
             "bytes=0-7",
             "bytes=0-7",
             f"bytes=0-{7 + header_len}",
         ]
-        mock_hf_hub_download.assert_not_called()
 
     @patch("modelaudit.utils.sources.huggingface.time.sleep", return_value=None)
     @patch("huggingface_hub.hf_hub_download")
@@ -9417,10 +9023,7 @@ class TestModelDownloadStreaming:
                 raise requests.exceptions.ChunkedEncodingError("partial body")
 
         filename = "model-00001-of-00001.safetensors"
-        frame, header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}},
-            b"\x00" * 4,
-        )
+        frame, header_len = _make_safetensors_frame(b"\x00" * 4)
         declared_size = len(frame)
         full_header_bytes = 8 + header_len
         _mock_single_file_hf_inventory(monkeypatch, filename, declared_size)
@@ -9439,15 +9042,7 @@ class TestModelDownloadStreaming:
             _strict_range_response(frame[:8], declared_size),
         ]
 
-        results = list(
-            download_model_streaming(
-                f"hf://test/model?revision={_HF_TEST_REVISION}",
-                max_size=8 + full_header_bytes,
-                scannable_extensions={".safetensors"},
-                scannable_scanner_ids={"safetensors"},
-                _include_scan_results=True,
-            )
-        )
+        results = list(_stream_safetensors({"safetensors"}, max_size=8 + full_header_bytes))
 
         _path, _is_last, scan_result = cast(tuple[Path, bool, Any], results[0])
         assert scan_result.success is False
@@ -9456,30 +9051,20 @@ class TestModelDownloadStreaming:
         assert mock_requests_get.call_count == 3
         mock_hf_hub_download.assert_not_called()
 
-    @_mock_safetensors_download()
     def test_download_model_streaming_rejects_changed_overlapping_header_prefix(
         self,
-        mock_requests_get: MagicMock,
-        _mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
+        safetensors_get: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """The full header range must contain the same framing bytes as the length preflight."""
         filename = "model.safetensors"
-        first_frame, _first_header_len = _make_safetensors_frame(
-            {"long_name": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}},
-            b"\x00" * 4,
-        )
-        second_frame, second_header_len = _make_safetensors_frame(
-            {"short": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}},
-            b"\x00" * 4,
-        )
+        first_frame, _first_header_len = _make_safetensors_frame(b"\x00" * 4, name="long_name")
+        second_frame, second_header_len = _make_safetensors_frame(b"\x00" * 4, name="short")
         declared_size = len(first_frame)
         second_payload = second_frame[: 8 + second_header_len]
         second_payload += b" " * ((8 + struct.unpack("<Q", first_frame[:8])[0]) - len(second_payload))
         _mock_single_file_hf_inventory(monkeypatch, filename, declared_size)
-        mock_requests_get.side_effect = [
+        safetensors_get.side_effect = [
             _strict_range_response(first_frame[:8], declared_size),
             _strict_range_response(second_payload, declared_size),
         ]
@@ -9496,41 +9081,25 @@ class TestModelDownloadStreaming:
         _path, _is_last, scan_result = cast(tuple[Path, bool, Any], results[0])
         assert scan_result.success is False
         assert "remote_safetensors_header_range_failed" in scan_result.metadata["scan_outcome_reasons"]
-        assert mock_requests_get.call_count == 2
-        mock_hf_hub_download.assert_not_called()
+        assert safetensors_get.call_count == 2
 
-    @_mock_safetensors_download()
     def test_download_model_streaming_ignored_safetensors_range_is_inconclusive(
         self,
-        mock_requests_get: MagicMock,
-        _mock_hf_hub_url: MagicMock,
-        _mock_build_headers: MagicMock,
-        mock_hf_hub_download: MagicMock,
+        safetensors_get: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Ignored Range responses must not be trusted as complete header coverage."""
         filename = "model-00001-of-00001.safetensors"
-        frame, _header_len = _make_safetensors_frame(
-            {"tensor": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}},
-            b"\x00" * 4,
-        )
+        frame, _header_len = _make_safetensors_frame(b"\x00" * 4)
         declared_size = len(frame)
         _mock_single_file_hf_inventory(monkeypatch, filename, declared_size)
-        mock_requests_get.return_value = _FakeRangeResponse(
+        safetensors_get.return_value = _FakeRangeResponse(
             frame,
             headers={"Content-Length": str(declared_size), "ETag": '"stable"'},
             status_code=200,
         )
 
-        results = list(
-            download_model_streaming(
-                f"hf://test/model?revision={_HF_TEST_REVISION}",
-                max_size=1024,
-                scannable_extensions={".safetensors"},
-                scannable_scanner_ids={"safetensors"},
-                _include_scan_results=True,
-            )
-        )
+        results = list(_stream_safetensors({"safetensors"}, max_size=1024))
 
         _path, _is_last, scan_result = cast(tuple[Path, bool, Any], results[0])
         assert scan_result.success is False
@@ -9538,8 +9107,7 @@ class TestModelDownloadStreaming:
         assert scan_result.metadata["operational_error"] is True
         assert scan_result.metadata["remote_bytes_transferred"] == 0
         assert "remote_safetensors_header_range_failed" in scan_result.metadata["scan_outcome_reasons"]
-        assert mock_requests_get.call_count == 1
-        mock_hf_hub_download.assert_not_called()
+        assert safetensors_get.call_count == 1
 
     @pytest.mark.parametrize(
         ("filename", "payload", "scannable_extensions", "scannable_scanner_ids", "expected_files"),
@@ -10029,11 +9597,7 @@ class TestModelDownloadStreaming:
         assert results == [(downloaded_path, True)]
         mock_requests_get.assert_not_called()
         mock_scan_header.assert_not_called()
-        mock_hf_hub_download.assert_called_once_with(
-            repo_id="test/model",
-            filename="model.safetensors",
-            revision=_HF_TEST_REVISION,
-        )
+        _assert_pinned_hf_download(mock_hf_hub_download, "model.safetensors")
 
     @patch("modelaudit.utils.sources.huggingface._get_model_extensions", return_value={".bin"})
     @patch("huggingface_hub.hf_hub_download")
@@ -11141,46 +10705,52 @@ class TestHuggingFaceFileURLs:
         )
         api.assert_not_called()
 
-    @patch(
-        "modelaudit.utils.sources.huggingface._list_huggingface_repo_files_paginated",
-        side_effect=AssertionError("direct capped file download should not list the repository tree"),
-    )
-    @patch("huggingface_hub.HfApi")
-    @patch("huggingface_hub.hf_hub_download")
+    @pytest.fixture
+    def capped_file_api(self) -> Iterator[tuple[MagicMock, MagicMock, MagicMock]]:
+        """Offer immutable metadata for a single file and forbid full tree pagination."""
+        with (
+            patch("huggingface_hub.hf_hub_download") as download,
+            patch("huggingface_hub.HfApi") as api,
+            patch(
+                "modelaudit.utils.sources.huggingface._list_huggingface_repo_files_paginated",
+                side_effect=AssertionError("direct capped file download should not list the repository tree"),
+            ) as listing,
+        ):
+            api.return_value.repo_info.return_value = SimpleNamespace(
+                sha=TEST_COMMIT_SHA,
+                siblings=[SimpleNamespace(rfilename="model.bin")],
+            )
+            yield api.return_value, download, listing
+
     def test_download_file_with_max_size_preflights_before_download(
         self,
-        mock_hf_hub_download: MagicMock,
-        mock_hf_api: MagicMock,
-        mock_paginated_listing: MagicMock,
+        capped_file_api: tuple[MagicMock, MagicMock, MagicMock],
         tmp_path: Path,
     ) -> None:
         """Direct file downloads should allow files exactly at the capped boundary."""
+        api, download, listing = capped_file_api
         downloaded_file = tmp_path / "downloaded_file.bin"
         downloaded_file.write_bytes(b"x" * 1024)
-        mock_hf_hub_download.return_value = str(downloaded_file)
-        mock_hf_api.return_value.repo_info.return_value = SimpleNamespace(
-            sha=TEST_COMMIT_SHA,
-            siblings=[SimpleNamespace(rfilename="model.bin")],
-        )
-        mock_hf_api.return_value.get_paths_info.return_value = [SimpleNamespace(path="model.bin", size=1024)]
+        download.return_value = str(downloaded_file)
+        api.get_paths_info.return_value = [SimpleNamespace(path="model.bin", size=1024)]
 
         result = download_file_from_hf(
             "https://huggingface.co/test/model/resolve/main/model.bin",
             max_size=1024,
         )
 
-        mock_hf_api.return_value.repo_info.assert_called_once_with(
+        api.repo_info.assert_called_once_with(
             "test/model",
             revision="main",
             files_metadata=False,
         )
-        mock_hf_api.return_value.get_paths_info.assert_called_once_with(
+        api.get_paths_info.assert_called_once_with(
             "test/model",
             ["model.bin"],
             revision=TEST_COMMIT_SHA,
         )
-        mock_paginated_listing.assert_not_called()
-        mock_hf_hub_download.assert_called_once_with(
+        listing.assert_not_called()
+        download.assert_called_once_with(
             repo_id="test/model",
             filename="model.bin",
             revision=TEST_COMMIT_SHA,
@@ -11249,26 +10819,13 @@ class TestHuggingFaceFileURLs:
             cache_dir=None,
         )
 
-    @patch(
-        "modelaudit.utils.sources.huggingface._list_huggingface_repo_files_paginated",
-        side_effect=AssertionError("direct capped file download should not list the repository tree"),
-    )
-    @patch("huggingface_hub.HfApi")
-    @patch("huggingface_hub.hf_hub_download")
     def test_download_file_with_max_size_rejects_oversized_before_download(
         self,
-        mock_hf_hub_download: MagicMock,
-        mock_hf_api: MagicMock,
-        mock_paginated_listing: MagicMock,
+        capped_file_api: tuple[MagicMock, MagicMock, MagicMock],
     ) -> None:
         """Oversized direct files should not reach hf_hub_download."""
-        mock_hf_api.return_value.repo_info.return_value = SimpleNamespace(
-            sha=TEST_COMMIT_SHA,
-            siblings=[SimpleNamespace(rfilename="model.bin")],
-        )
-        mock_hf_api.return_value.get_paths_info.return_value = [
-            SimpleNamespace(path="model.bin", size=11 * 1024 * 1024)
-        ]
+        api, download, listing = capped_file_api
+        api.get_paths_info.return_value = [SimpleNamespace(path="model.bin", size=11 * 1024 * 1024)]
 
         with pytest.raises(Exception, match="exceeds maximum allowed size") as exc_info:
             download_file_from_hf(
@@ -11278,29 +10835,18 @@ class TestHuggingFaceFileURLs:
 
         assert "11.0 MB" in str(exc_info.value)
         assert "10.0 MB" in str(exc_info.value)
-        mock_paginated_listing.assert_not_called()
-        mock_hf_hub_download.assert_not_called()
+        listing.assert_not_called()
+        download.assert_not_called()
 
-    @patch(
-        "modelaudit.utils.sources.huggingface._list_huggingface_repo_files_paginated",
-        side_effect=AssertionError("direct capped file download should not list the repository tree"),
-    )
-    @patch("huggingface_hub.HfApi")
-    @patch("huggingface_hub.hf_hub_download")
     @pytest.mark.parametrize("file_size", [None, -1, "1024", True])
     def test_download_file_with_max_size_rejects_invalid_size_before_download(
         self,
-        mock_hf_hub_download: MagicMock,
-        mock_hf_api: MagicMock,
-        mock_paginated_listing: MagicMock,
+        capped_file_api: tuple[MagicMock, MagicMock, MagicMock],
         file_size: object,
     ) -> None:
         """Capped direct files fail closed when HuggingFace metadata has no valid size."""
-        mock_hf_api.return_value.repo_info.return_value = SimpleNamespace(
-            sha=TEST_COMMIT_SHA,
-            siblings=[SimpleNamespace(rfilename="model.bin")],
-        )
-        mock_hf_api.return_value.get_paths_info.return_value = [SimpleNamespace(path="model.bin", size=file_size)]
+        api, download, listing = capped_file_api
+        api.get_paths_info.return_value = [SimpleNamespace(path="model.bin", size=file_size)]
 
         with pytest.raises(Exception, match="Unable to determine file size"):
             download_file_from_hf(
@@ -11308,31 +10854,20 @@ class TestHuggingFaceFileURLs:
                 max_size=10 * 1024 * 1024,
             )
 
-        mock_paginated_listing.assert_not_called()
-        mock_hf_hub_download.assert_not_called()
+        listing.assert_not_called()
+        download.assert_not_called()
 
-    @patch(
-        "modelaudit.utils.sources.huggingface._list_huggingface_repo_files_paginated",
-        side_effect=AssertionError("direct capped file download should not list the repository tree"),
-    )
-    @patch("huggingface_hub.HfApi")
-    @patch("huggingface_hub.hf_hub_download")
     def test_download_file_with_max_size_rejects_underreported_download(
         self,
-        mock_hf_hub_download: MagicMock,
-        mock_hf_api: MagicMock,
-        mock_paginated_listing: MagicMock,
+        capped_file_api: tuple[MagicMock, MagicMock, MagicMock],
         tmp_path: Path,
     ) -> None:
         """Capped direct files should verify the returned cache file before scanning."""
+        api, download, listing = capped_file_api
         downloaded_file = tmp_path / "downloaded_file.bin"
         downloaded_file.write_bytes(b"oversized")
-        mock_hf_hub_download.return_value = str(downloaded_file)
-        mock_hf_api.return_value.repo_info.return_value = SimpleNamespace(
-            sha=TEST_COMMIT_SHA,
-            siblings=[SimpleNamespace(rfilename="model.bin")],
-        )
-        mock_hf_api.return_value.get_paths_info.return_value = [SimpleNamespace(path="model.bin", size=4)]
+        download.return_value = str(downloaded_file)
+        api.get_paths_info.return_value = [SimpleNamespace(path="model.bin", size=4)]
 
         with pytest.raises(Exception, match=r"Downloaded file size .* exceeds maximum allowed size"):
             download_file_from_hf(
@@ -11340,28 +10875,17 @@ class TestHuggingFaceFileURLs:
                 max_size=4,
             )
 
-        mock_paginated_listing.assert_not_called()
+        listing.assert_not_called()
 
-    @patch(
-        "modelaudit.utils.sources.huggingface._list_huggingface_repo_files_paginated",
-        side_effect=AssertionError("direct capped file download should not list the repository tree"),
-    )
-    @patch("huggingface_hub.HfApi")
-    @patch("huggingface_hub.hf_hub_download")
     def test_download_file_with_max_size_rejects_unverifiable_download(
         self,
-        mock_hf_hub_download: MagicMock,
-        mock_hf_api: MagicMock,
-        mock_paginated_listing: MagicMock,
+        capped_file_api: tuple[MagicMock, MagicMock, MagicMock],
         tmp_path: Path,
     ) -> None:
         """Capped direct files fail closed if the downloaded cache path cannot be verified."""
-        mock_hf_hub_download.return_value = str(tmp_path / "missing.bin")
-        mock_hf_api.return_value.repo_info.return_value = SimpleNamespace(
-            sha=TEST_COMMIT_SHA,
-            siblings=[SimpleNamespace(rfilename="model.bin")],
-        )
-        mock_hf_api.return_value.get_paths_info.return_value = [SimpleNamespace(path="model.bin", size=4)]
+        api, download, listing = capped_file_api
+        download.return_value = str(tmp_path / "missing.bin")
+        api.get_paths_info.return_value = [SimpleNamespace(path="model.bin", size=4)]
 
         with pytest.raises(Exception, match="Unable to verify downloaded file size"):
             download_file_from_hf(
@@ -11369,26 +10893,15 @@ class TestHuggingFaceFileURLs:
                 max_size=4,
             )
 
-        mock_paginated_listing.assert_not_called()
+        listing.assert_not_called()
 
-    @patch(
-        "modelaudit.utils.sources.huggingface._list_huggingface_repo_files_paginated",
-        side_effect=AssertionError("direct capped file download should not list the repository tree"),
-    )
-    @patch("huggingface_hub.HfApi")
-    @patch("huggingface_hub.hf_hub_download")
     def test_download_file_with_max_size_retains_metadata_errors(
         self,
-        mock_hf_hub_download: MagicMock,
-        mock_hf_api: MagicMock,
-        mock_paginated_listing: MagicMock,
+        capped_file_api: tuple[MagicMock, MagicMock, MagicMock],
     ) -> None:
         """Metadata preflight errors retain direct URL context without starting a download."""
-        mock_hf_api.return_value.repo_info.return_value = SimpleNamespace(
-            sha=TEST_COMMIT_SHA,
-            siblings=[SimpleNamespace(rfilename="model.bin")],
-        )
-        mock_hf_api.return_value.get_paths_info.side_effect = Exception(
+        api, download, listing = capped_file_api
+        api.get_paths_info.side_effect = Exception(
             "HEAD failed for https://huggingface.co/test/model/resolve/main/model.bin?token=hf_secret"
         )
 
@@ -11400,8 +10913,8 @@ class TestHuggingFaceFileURLs:
 
         error = str(exc_info.value)
         assert "https://huggingface.co/test/model/resolve/main/model.bin?token=hf_secret" in error
-        mock_paginated_listing.assert_not_called()
-        mock_hf_hub_download.assert_not_called()
+        listing.assert_not_called()
+        download.assert_not_called()
 
     @patch("huggingface_hub.HfApi")
     @patch("huggingface_hub.hf_hub_download")
@@ -11507,7 +11020,7 @@ def _index_range_response(payloads: dict[str, bytes]) -> Callable[..., _FakeRang
 
 
 def _tensor_shard(name: str = "tensor") -> bytes:
-    frame, _ = _make_safetensors_frame({name: {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}}, b"x")
+    frame, _ = _make_safetensors_frame(b"x", name=name)
     return frame
 
 
@@ -11519,14 +11032,7 @@ def _stream_indexed_shards(
         patch("requests.get", side_effect=_index_range_response(payloads)) as get,
         patch("huggingface_hub.hf_hub_download") as download,
     ):
-        items = list(
-            download_model_streaming(
-                f"hf://test/model?revision={_HF_TEST_REVISION}",
-                scannable_extensions={".safetensors"},
-                scannable_scanner_ids={"safetensors"},
-                _include_scan_results=True,
-            )
-        )
+        items = list(_stream_safetensors({"safetensors"}))
     download.assert_not_called()
     expected_ranges = [
         (name, f"bytes=0-{len(data) - 1}")
@@ -11561,6 +11067,15 @@ def _assert_invalid_hf_file_url(url: str) -> None:
     assert is_huggingface_file_url(url) is False
 
 
+def _assert_listing_rejected(expected_error: str) -> None:
+    repo_files, revision, error = _list_repo_files_with_timeout("test/model", timeout_seconds=7)
+
+    assert repo_files is None
+    assert revision is None
+    assert error is not None
+    assert expected_error in error
+
+
 def _assert_unsupported_hf_tree_item(
     mock_repo_info: MagicMock, mock_get_session: MagicMock, tree_item: dict[str, object], case_error_message: str
 ) -> None:
@@ -11572,12 +11087,7 @@ def _assert_unsupported_hf_tree_item(
         ]
     )
 
-    repo_files, revision, error = _list_repo_files_with_timeout("test/model", timeout_seconds=7)
-
-    assert repo_files is None
-    assert revision is None
-    assert error is not None
-    assert case_error_message in error
+    _assert_listing_rejected(case_error_message)
 
 
 def _assert_streamed_pickle_control(
@@ -11600,11 +11110,7 @@ def _assert_streamed_pickle_control(
 
     assert results == [(tmp_path / case_filename, True)]
     assert mock_requests_get.call_count == 1
-    mock_hf_hub_download.assert_called_once_with(
-        repo_id="test/model",
-        filename=case_filename,
-        revision=_HF_TEST_REVISION,
-    )
+    _assert_pinned_hf_download(mock_hf_hub_download, case_filename)
 
 
 @pytest.mark.parametrize(

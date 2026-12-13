@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, TypeVar, cast
 
 from modelaudit.detectors.network_comm import redact_url_for_finding
 
@@ -64,6 +64,9 @@ from .zip_scanner import (
     ZipScanner,
 )
 
+_UNSAFE_DESERIALIZATION_SYMBOLS = frozenset(
+    {"keras.config.enable_unsafe_deserialization", "keras.src.config.enable_unsafe_deserialization"}
+)
 _SAFE_ALLOWLISTED_REGISTERED_OBJECTS: frozenset[str] = frozenset({"notequal"})
 
 _DANGEROUS_LAMBDA_MODULE_TOKENS = frozenset(
@@ -256,6 +259,10 @@ class _AmbiguousKerasArchiveMemberError(Exception):
         self.candidate_filenames = candidate_filenames
 
 
+# Queue entries start with the value, depth and evidence path. Each walk can carry its own context.
+_ConfigItem = TypeVar("_ConfigItem", bound=tuple[Any, int, str, *tuple[Any, ...]])
+
+
 @dataclass
 class _ConfigTraversalState:
     """Mutable accounting for one bounded config.json traversal."""
@@ -265,7 +272,7 @@ class _ConfigTraversalState:
     max_string_literals: int
     max_string_chars: int
     items_seen: int = 0
-    items_pending: int = 0
+    items_admitted: int = 0
     direct_items_seen: int = 0
     string_literals_seen: int = 0
     string_chars_seen: int = 0
@@ -681,16 +688,10 @@ class KerasZipScanner(BaseKerasScanner):
         self._current_keras_version = None
         self._torchmodule_version_status = None
 
-        # Check if path is valid
-        path_check_result = self._check_path(path)
-        if path_check_result:
-            return path_check_result
+        result = self._run_preflight_checks(path)
+        if not result.success or result.has_errors:
+            return result
 
-        size_check = self._check_size_limit(path)
-        if size_check:
-            return size_check
-
-        result = self._create_result()
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size
 
@@ -706,94 +707,93 @@ class KerasZipScanner(BaseKerasScanner):
         zf: zipfile.ZipFile | None = None
         try:
             zf = archive_stack.enter_context(open_preflighted_zip(path, self.config))
-            with contextlib.nullcontext():
-                result.bytes_scanned = file_size
+            result.bytes_scanned = file_size
 
-                config_info = self._get_archive_member_info(zf, _KERAS_CONFIG_ENTRY)
-                # Check for config.json
-                if config_info is None:
-                    self._mark_inconclusive_scan_result(result, "keras_zip_config_missing")
-                    result.add_check(
-                        name="Keras ZIP Format Check",
-                        passed=False,
-                        message="No config.json found in Keras ZIP file",
-                        severity=IssueSeverity.INFO,
-                        location=path,
-                        details={"files": [self._redact_archive_member_name(name) for name in zf.namelist()]},
-                    )
-                    self._load_keras_metadata(zf, result)
-                    self._check_archive_security_members(zf, path, result)
-                    self._merge_recursive_archive_scan(path, result, archive=zf)
-                    self._finish_scan_result(result)
-                    return result
-
-                # Read and parse config.json
-                raw_config_text = ""
-                try:
-                    config_data = _read_zip_member_bounded(
-                        zf,
-                        config_info,
-                        _KERAS_CONFIG_MAX_BYTES,
-                    )
-                    raw_config_text = config_data.decode("utf-8", errors="ignore")
-                    model_config = json.loads(config_data)
-                except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
-                    redacted_error = (
-                        str(e)
-                        if type(e) is ValueError and str(e) == "ZIP member exceeds bounded read size"
-                        else redact_untrusted_error_message(e)
-                    )
-                    self._mark_inconclusive_scan_result(result, "keras_zip_config_parse_failed")
-                    # Fall back to a structure-aware raw scan only when the archive
-                    # config is malformed and cannot be parsed as JSON.
-                    if raw_config_text:
-                        self._check_unsafe_deserialization_bypass_raw(raw_config_text, result)
-                    result.add_check(
-                        name="Config JSON Parsing",
-                        passed=False,
-                        message=f"Failed to parse config.json: {redacted_error}",
-                        severity=IssueSeverity.INFO,
-                        location=f"{path}/{self._redact_archive_member_name(config_info.filename)}",
-                        details={
-                            "error": redacted_error,
-                            "max_config_bytes": _KERAS_CONFIG_MAX_BYTES,
-                        },
-                    )
-                    self._load_keras_metadata(zf, result)
-                    self._check_archive_security_members(zf, path, result)
-                    self._merge_recursive_archive_scan(path, result, archive=zf)
-                    self._finish_scan_result(result)
-                    return result
-
-                # CVE-2025-9906 can be detected in any parsed JSON shape; the
-                # rest of the structured model scan requires a top-level object.
-                bounded_model_config = self._validate_config_traversal_budget(model_config, result)
-                self._check_unsafe_deserialization_bypass(model_config, result)
-                self._check_get_file_archive_extraction(model_config, result)
-                self._check_get_file_gadget(model_config, result)
+            config_info = self._get_archive_member_info(zf, _KERAS_CONFIG_ENTRY)
+            # Check for config.json
+            if config_info is None:
+                self._mark_inconclusive_scan_result(result, "keras_zip_config_missing")
+                result.add_check(
+                    name="Keras ZIP Format Check",
+                    passed=False,
+                    message="No config.json found in Keras ZIP file",
+                    severity=IssueSeverity.INFO,
+                    location=path,
+                    details={"files": [self._redact_archive_member_name(name) for name in zf.namelist()]},
+                )
                 self._load_keras_metadata(zf, result)
-
-                if not isinstance(model_config, dict):
-                    self._mark_inconclusive_scan_result(result, "keras_zip_config_invalid_type")
-                    result.add_check(
-                        name="Model Config Type Validation",
-                        passed=False,
-                        message=f"Invalid config.json type: expected dict, got {type(model_config).__name__}",
-                        severity=IssueSeverity.INFO,
-                        location=f"{path}/{self._redact_archive_member_name(config_info.filename)}",
-                        details={"actual_type": type(model_config).__name__, "expected_type": "dict"},
-                    )
-                    self._check_archive_security_members(zf, path, result)
-                    self._merge_recursive_archive_scan(path, result, archive=zf)
-                    self._finish_scan_result(result)
-                    return result
-
-                # Scan model configuration
-                self._scan_model_config(bounded_model_config, result)
-
                 self._check_archive_security_members(zf, path, result)
-
                 self._merge_recursive_archive_scan(path, result, archive=zf)
+                self._finish_scan_result(result)
+                return result
+
+            # Read and parse config.json
+            raw_config_text = ""
+            try:
+                config_data = _read_zip_member_bounded(
+                    zf,
+                    config_info,
+                    _KERAS_CONFIG_MAX_BYTES,
+                )
+                raw_config_text = config_data.decode("utf-8", errors="ignore")
+                model_config = json.loads(config_data)
+            except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
+                redacted_error = (
+                    str(e)
+                    if type(e) is ValueError and str(e) == "ZIP member exceeds bounded read size"
+                    else redact_untrusted_error_message(e)
+                )
+                self._mark_inconclusive_scan_result(result, "keras_zip_config_parse_failed")
+                # Fall back to a structure-aware raw scan only when the archive
+                # config is malformed and cannot be parsed as JSON.
+                if raw_config_text:
+                    self._check_unsafe_deserialization_bypass_raw(raw_config_text, result)
+                result.add_check(
+                    name="Config JSON Parsing",
+                    passed=False,
+                    message=f"Failed to parse config.json: {redacted_error}",
+                    severity=IssueSeverity.INFO,
+                    location=f"{path}/{self._redact_archive_member_name(config_info.filename)}",
+                    details={
+                        "error": redacted_error,
+                        "max_config_bytes": _KERAS_CONFIG_MAX_BYTES,
+                    },
+                )
+                self._load_keras_metadata(zf, result)
+                self._check_archive_security_members(zf, path, result)
+                self._merge_recursive_archive_scan(path, result, archive=zf)
+                self._finish_scan_result(result)
+                return result
+
+            # CVE-2025-9906 can be detected in any parsed JSON shape; the
+            # rest of the structured model scan requires a top-level object.
+            bounded_model_config = self._validate_config_traversal_budget(model_config, result)
+            self._check_unsafe_deserialization_bypass(model_config, result)
+            self._check_get_file_archive_extraction(model_config, result)
+            self._check_get_file_gadget(model_config, result)
+            self._load_keras_metadata(zf, result)
+
+            if not isinstance(model_config, dict):
+                self._mark_inconclusive_scan_result(result, "keras_zip_config_invalid_type")
+                result.add_check(
+                    name="Model Config Type Validation",
+                    passed=False,
+                    message=f"Invalid config.json type: expected dict, got {type(model_config).__name__}",
+                    severity=IssueSeverity.INFO,
+                    location=f"{path}/{self._redact_archive_member_name(config_info.filename)}",
+                    details={"actual_type": type(model_config).__name__, "expected_type": "dict"},
+                )
+                self._check_archive_security_members(zf, path, result)
+                self._merge_recursive_archive_scan(path, result, archive=zf)
+                self._finish_scan_result(result)
+                return result
+
+            # Scan model configuration
+            self._scan_model_config(bounded_model_config, result)
+
+            self._check_archive_security_members(zf, path, result)
+
+            self._merge_recursive_archive_scan(path, result, archive=zf)
 
         except ZipPreflightRejected as exc:
             return exc.result
@@ -819,39 +819,28 @@ class KerasZipScanner(BaseKerasScanner):
             self._merge_recursive_archive_scan(path, result, archive=zf)
             result.finish(success=False)
             return result
-        except OSError as e:
-            redacted_error = redact_untrusted_error_message(e)
-            self._mark_inconclusive_scan_result(result, "keras_zip_read_failed")
-            result.add_check(
-                name="Keras ZIP File Read",
-                passed=False,
-                message=f"Unable to read Keras ZIP content: {redacted_error}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "exception": redacted_error,
-                    "exception_type": type(e).__name__,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "keras_zip_read_failed",
-                },
-            )
-            self._merge_recursive_archive_scan_after_primary_failure(path, result, archive=zf)
-            self._finish_scan_result(result)
-            return result
         except Exception as e:
             redacted_error = redact_untrusted_error_message(e)
-            self._mark_inconclusive_scan_result(result, "keras_zip_scan_failed")
+            if isinstance(e, OSError):
+                reason = "keras_zip_read_failed"
+                name = "Keras ZIP File Read"
+                message = f"Unable to read Keras ZIP content: {redacted_error}"
+            else:
+                reason = "keras_zip_scan_failed"
+                name = "Keras ZIP File Scan"
+                message = f"Error scanning Keras ZIP file: {redacted_error}"
+            self._mark_inconclusive_scan_result(result, reason)
             result.add_check(
-                name="Keras ZIP File Scan",
+                name=name,
                 passed=False,
-                message=f"Error scanning Keras ZIP file: {redacted_error}",
+                message=message,
                 severity=IssueSeverity.INFO,
                 location=path,
                 details={
                     "exception": redacted_error,
                     "exception_type": type(e).__name__,
                     "analysis_incomplete": True,
-                    "scan_outcome_reason": "keras_zip_scan_failed",
+                    "scan_outcome_reason": reason,
                 },
             )
             self._merge_recursive_archive_scan_after_primary_failure(path, result, archive=zf)
@@ -1015,78 +1004,28 @@ class KerasZipScanner(BaseKerasScanner):
             },
         )
 
-    def _reserve_config_traversal_item(
+    def _admit_config_item(
         self,
+        pending: deque[_ConfigItem] | list[_ConfigItem],
+        item: _ConfigItem,
         state: _ConfigTraversalState,
         result: ScanResult,
         *,
-        context: str,
-        depth: int,
         allow_depth_exceeded: bool = False,
     ) -> bool:
-        depth_allowed = self._config_traversal_depth_allowed(state, result, context=context, depth=depth)
-        if not depth_allowed and not allow_depth_exceeded:
-            return False
-
-        if state.items_seen >= state.max_items:
-            self._mark_config_item_limit_exceeded(
-                state,
-                result,
-                context=context,
-                actual_items=state.items_seen + 1,
-            )
-            return False
-
-        state.items_seen += 1
-        return True
-
-    def _queue_config_traversal_item(
-        self,
-        pending: deque[Any],
-        item: Any,
-        state: _ConfigTraversalState,
-        result: ScanResult,
-        *,
-        context: str,
-        depth: int,
-        allow_depth_exceeded: bool = False,
-    ) -> bool:
-        if not self._reserve_config_traversal_pending_item(
-            state,
-            result,
-            context=context,
-            depth=depth,
-            allow_depth_exceeded=allow_depth_exceeded,
-        ):
-            return False
-
-        pending.append(item)
-        return True
-
-    def _reserve_config_traversal_pending_item(
-        self,
-        state: _ConfigTraversalState,
-        result: ScanResult,
-        *,
-        context: str,
-        depth: int,
-        allow_depth_exceeded: bool = False,
-    ) -> bool:
+        """Bound work at admission, including deferred children. Still visit admitted siblings after overflow."""
         if state.exhausted:
             return False
+        depth, context = item[1], item[2]
         depth_allowed = self._config_traversal_depth_allowed(state, result, context=context, depth=depth)
         if not depth_allowed and not allow_depth_exceeded:
             return False
-        if state.items_seen + state.items_pending >= state.max_items:
-            self._mark_config_item_limit_exceeded(
-                state,
-                result,
-                context=context,
-                actual_items=state.items_seen + state.items_pending + 1,
-            )
+        if state.items_admitted >= state.max_items:
+            self._mark_config_item_limit_exceeded(state, result, context=context, actual_items=state.items_admitted + 1)
             return False
 
-        state.items_pending += 1
+        state.items_admitted += 1
+        pending.append(item)
         return True
 
     def _reserve_config_direct_item(
@@ -1168,9 +1107,17 @@ class KerasZipScanner(BaseKerasScanner):
         literal_state = self._new_config_traversal_state()
         security_literal_state = self._new_config_traversal_state()
         root: dict[str, Any] = {}
-        pending: deque[tuple[Any, int, str, dict[Any, Any] | list[Any], Any, bool]] = deque(
-            [(model_config, 0, "root", root, "value", False)]
-        )
+        pending: deque[tuple[Any, int, str, dict[Any, Any] | list[Any], Any, bool]] = deque()
+        self._admit_config_item(pending, (model_config, 0, "root", root, "value", False), traversal_state, result)
+
+        def bounded_string(value: str, context: str, preserve: bool = False) -> str | None:
+            if not literal_state.halted:
+                literal = self._record_config_string_literal(value, literal_state, result, context=context)
+                if literal is not None:
+                    return literal
+            if preserve and not security_literal_state.halted and len(value) <= self.MAX_CONFIG_SECURITY_LITERAL_CHARS:
+                return self._record_config_string_literal(value, security_literal_state, result, context=context)
+            return None
 
         def attach(parent: dict[Any, Any] | list[Any], slot: Any, value: Any) -> None:
             if isinstance(parent, list):
@@ -1178,116 +1125,39 @@ class KerasZipScanner(BaseKerasScanner):
             else:
                 parent[slot] = value
 
-        traversal_state.items_pending = 1
         while pending:
             node, depth, context, parent, slot, preserve_security_string = pending.popleft()
-            traversal_state.items_pending -= 1
-            allow_depth_exceeded = not isinstance(node, (dict, list))
-            if not self._reserve_config_traversal_item(
-                traversal_state,
-                result,
-                context=context,
-                depth=depth,
-                allow_depth_exceeded=allow_depth_exceeded,
-            ):
-                continue
-
+            traversal_state.items_seen += 1
             if isinstance(node, str):
-                bounded_value = None
-                if not literal_state.halted:
-                    bounded_value = self._record_config_string_literal(node, literal_state, result, context=context)
-                if (
-                    bounded_value is None
-                    and preserve_security_string
-                    and not security_literal_state.halted
-                    and len(node) <= self.MAX_CONFIG_SECURITY_LITERAL_CHARS
-                ):
-                    bounded_value = self._record_config_string_literal(
-                        node,
-                        security_literal_state,
-                        result,
-                        context=context,
-                    )
-                if bounded_value is not None:
-                    attach(parent, slot, bounded_value)
+                literal = bounded_string(node, context, preserve_security_string)
+                if literal is not None:
+                    attach(parent, slot, literal)
                 continue
 
             if isinstance(node, dict):
-                bounded_node: dict[Any, Any] = {}
-                attach(parent, slot, bounded_node)
-                if traversal_state.item_limit_reached:
-                    for key, value in node.items():
-                        redacted_key = redact_evidence_string(str(key), max_chars=64)
-                        child_context = self._config_child_path(context, f".{redacted_key}")
-                        if not self._reserve_config_direct_item(
-                            traversal_state,
-                            result,
-                            context=child_context,
-                            depth=depth + 1,
-                            allow_depth_exceeded=True,
-                        ):
-                            break
-                        key_context = self._config_child_path(context, f".<key:{redacted_key}>")
-                        bounded_key = key
-                        if isinstance(key, str):
-                            bounded_key = None
-                            if not literal_state.halted:
-                                bounded_key = self._record_config_string_literal(
-                                    key,
-                                    literal_state,
-                                    result,
-                                    context=key_context,
-                                )
-                            if bounded_key is None and key in self._CONFIG_PROJECTION_KEYS_AFTER_STRING_LIMIT:
-                                bounded_key = key
-                            if bounded_key is None:
-                                continue
-                        if isinstance(value, (dict, list)):
-                            continue
-                        bounded_value = value
-                        if isinstance(value, str):
-                            bounded_value = None
-                            if not literal_state.halted:
-                                bounded_value = self._record_config_string_literal(
-                                    value,
-                                    literal_state,
-                                    result,
-                                    context=child_context,
-                                )
-                            if (
-                                bounded_value is None
-                                and isinstance(key, str)
-                                and key in self._CONFIG_SECURITY_STRING_KEYS
-                                and not security_literal_state.halted
-                                and len(value) <= self.MAX_CONFIG_SECURITY_LITERAL_CHARS
-                            ):
-                                bounded_value = self._record_config_string_literal(
-                                    value,
-                                    security_literal_state,
-                                    result,
-                                    context=child_context,
-                                )
-                            if bounded_value is None:
-                                continue
-                        bounded_node[bounded_key] = bounded_value
-                    continue
+                bounded: dict[Any, Any] = {}
+                attach(parent, slot, bounded)
+                # After overflow, charge each direct field before its key. Otherwise only omitted keys
+                # use the direct budget. A failed enqueue ends this mapping, never restarts it.
+                direct_only = traversal_state.item_limit_reached
                 for key, value in node.items():
                     redacted_key = redact_evidence_string(str(key), max_chars=64)
-                    key_context = self._config_child_path(context, f".<key:{redacted_key}>")
-                    bounded_key = key
+                    child_context = self._config_child_path(context, f".{redacted_key}")
+                    if direct_only and not self._reserve_config_direct_item(
+                        traversal_state,
+                        result,
+                        context=child_context,
+                        depth=depth + 1,
+                        allow_depth_exceeded=True,
+                    ):
+                        break
                     if isinstance(key, str):
-                        bounded_key = None
-                        if not literal_state.halted:
-                            bounded_key = self._record_config_string_literal(
-                                key,
-                                literal_state,
-                                result,
-                                context=key_context,
-                            )
-                        if bounded_key is None and key in self._CONFIG_PROJECTION_KEYS_AFTER_STRING_LIMIT:
-                            bounded_key = key
-                        if bounded_key is None:
-                            if not self._reserve_config_direct_item(
+                        key_context = self._config_child_path(context, f".<key:{redacted_key}>")
+                        if (
+                            bounded_string(key, key_context) is None
+                            and key not in self._CONFIG_PROJECTION_KEYS_AFTER_STRING_LIMIT
+                        ):
+                            if not direct_only and not self._reserve_config_direct_item(
                                 traversal_state,
                                 result,
                                 context=key_context,
@@ -1297,56 +1167,42 @@ class KerasZipScanner(BaseKerasScanner):
                                 break
                             continue
 
-                    child_context = self._config_child_path(context, f".{redacted_key}")
-                    child_is_scalar = not isinstance(value, (dict, list))
-                    if not self._queue_config_traversal_item(
+                    preserve = isinstance(key, str) and key in self._CONFIG_SECURITY_STRING_KEYS
+                    if direct_only:
+                        if isinstance(value, (dict, list)):
+                            continue
+                        if isinstance(value, str):
+                            value = bounded_string(value, child_context, preserve)
+                            if value is None:
+                                continue
+                        bounded[key] = value
+                    elif not self._admit_config_item(
                         pending,
-                        (
-                            value,
-                            depth + 1,
-                            child_context,
-                            bounded_node,
-                            bounded_key,
-                            isinstance(key, str) and key in self._CONFIG_SECURITY_STRING_KEYS,
-                        ),
+                        (value, depth + 1, child_context, bounded, key, preserve),
                         traversal_state,
                         result,
-                        context=child_context,
-                        depth=depth + 1,
-                        allow_depth_exceeded=child_is_scalar,
+                        allow_depth_exceeded=not isinstance(value, (dict, list)),
                     ):
                         break
-                continue
 
-            if isinstance(node, list):
-                bounded_node_list: list[Any] = []
-                attach(parent, slot, bounded_node_list)
+            elif isinstance(node, list):
+                entries: list[Any] = []
+                attach(parent, slot, entries)
                 if traversal_state.item_limit_reached:
                     continue
                 for index, value in enumerate(node):
                     child_context = self._config_child_path(context, f"[{index}]")
-                    child_is_scalar = not isinstance(value, (dict, list))
-                    if not self._queue_config_traversal_item(
+                    if not self._admit_config_item(
                         pending,
-                        (
-                            value,
-                            depth + 1,
-                            child_context,
-                            bounded_node_list,
-                            None,
-                            preserve_security_string,
-                        ),
+                        (value, depth + 1, child_context, entries, None, preserve_security_string),
                         traversal_state,
                         result,
-                        context=child_context,
-                        depth=depth + 1,
-                        allow_depth_exceeded=child_is_scalar,
+                        allow_depth_exceeded=not isinstance(value, (dict, list)),
                     ):
                         break
-                continue
 
-            attach(parent, slot, node)
-
+            else:
+                attach(parent, slot, node)
         return root.get("value")
 
     @staticmethod
@@ -2110,29 +1966,17 @@ class KerasZipScanner(BaseKerasScanner):
     ) -> None:
         """Inspect nested Keras object configs without recursing on attacker-controlled depth."""
         state = self._new_config_traversal_state()
-        pending: deque[tuple[Any, KerasConfigScope, int, str]] = deque(
-            [(config_value, scope, 0, f"layer:{layer_name}")]
-        )
-        state.items_pending = 1
+        pending: deque[tuple[Any, int, str, KerasConfigScope]] = deque()
+        self._admit_config_item(pending, (config_value, 0, f"layer:{layer_name}", scope), state, result)
         while pending:
-            node, scope, depth, context = pending.popleft()
-            state.items_pending -= 1
-            if not self._reserve_config_traversal_item(state, result, context=context, depth=depth):
-                continue
-
+            node, depth, context, scope = pending.popleft()
+            state.items_seen += 1
             if isinstance(node, list):
                 if state.item_limit_reached:
                     continue
                 for index, item in enumerate(node):
                     child_context = self._config_child_path(context, f"[{index}]")
-                    if not self._queue_config_traversal_item(
-                        pending,
-                        (item, scope, depth + 1, child_context),
-                        state,
-                        result,
-                        context=child_context,
-                        depth=depth + 1,
-                    ):
+                    if not self._admit_config_item(pending, (item, depth + 1, child_context, scope), state, result):
                         break
                 continue
             if not isinstance(node, dict):
@@ -2146,29 +1990,25 @@ class KerasZipScanner(BaseKerasScanner):
                 if child_scope is None:
                     continue
                 child_context = self._config_child_path(context, f".{redact_evidence_string(str(key), max_chars=64)}")
-                if not self._queue_config_traversal_item(
-                    pending,
-                    (value, child_scope, depth + 1, child_context),
-                    state,
-                    result,
-                    context=child_context,
-                    depth=depth + 1,
-                ):
+                if not self._admit_config_item(pending, (value, depth + 1, child_context, child_scope), state, result):
                     break
 
     def _get_file_fields(
         self, node: dict[str, Any], context: str, state: _ConfigTraversalState, result: ScanResult
-    ) -> Iterator[tuple[str, Any, str, bool]]:
-        """Yield fields for literal scanning, reserving direct strings before extraction."""
+    ) -> Iterator[tuple[str, Any, str, list[str]]]:
+        """Charge direct strings once, separately from the traversal of nested containers."""
         for key, value in node.items():
             value_context = self._config_child_path(context, f".{redact_evidence_string(str(key), max_chars=64)}")
-            direct = isinstance(value, str)
-            if direct or state.item_limit_reached:
+            if isinstance(value, str) or state.item_limit_reached:
                 if not self._reserve_config_direct_item(state, result, context=value_context, depth=1):
                     break
-                if not direct:
+                if not isinstance(value, str):
                     continue
-            yield key, value, value_context, direct
+                literal = self._record_config_string_literal(value, state, result, context=value_context)
+                literals = [literal] if literal is not None else []
+            else:
+                literals = self._extract_string_literals(value, result=result, state=state, context=value_context)
+            yield key, value, value_context, literals
 
     def _check_get_file_gadget(self, model_config: Any, result: ScanResult) -> None:
         """Check for CVE-2025-8747: keras.utils.get_file gadget bypass.
@@ -2189,16 +2029,11 @@ class KerasZipScanner(BaseKerasScanner):
                 direct_string_values: list[str] = []
                 url_candidate_values: list[str] = []
                 nested_url_candidates: list[tuple[Any, str]] = []
-                for key, value, value_context, reserved in self._get_file_fields(node, context, literal_state, result):
+                for key, value, value_context, extracted_literals in self._get_file_fields(
+                    node, context, literal_state, result
+                ):
                     key_lower = str(key).lower()
                     is_url_candidate_field = key_lower in {"url", "origin", "args", "kwargs"}
-                    extracted_literals = self._extract_string_literals(
-                        value,
-                        result=result,
-                        state=literal_state,
-                        context=value_context,
-                        root_reserved=reserved,
-                    )
                     if not isinstance(value, dict):
                         direct_string_values.extend(extracted_literals)
                     if is_url_candidate_field:
@@ -2272,16 +2107,8 @@ class KerasZipScanner(BaseKerasScanner):
             has_get_file = self._node_has_direct_get_file_reference(node)
             if not literal_state.halted and not literal_state.direct_item_limit_reached:
                 direct_string_values: list[str] = []
-                for _, value, value_context, reserved in self._get_file_fields(node, context, literal_state, result):
-                    direct_string_values.extend(
-                        self._extract_string_literals(
-                            value,
-                            result=result,
-                            state=literal_state,
-                            context=value_context,
-                            root_reserved=reserved,
-                        )
-                    )
+                for _, _, _, literals in self._get_file_fields(node, context, literal_state, result):
+                    direct_string_values.extend(literals)
 
                 has_get_file = has_get_file or _has_get_file_reference(direct_string_values)
             origin = self._node_get_file_origin(node)
@@ -2324,24 +2151,25 @@ class KerasZipScanner(BaseKerasScanner):
     @staticmethod
     def _node_has_direct_get_file_reference(node: dict[str, Any]) -> bool:
         """Check bounded callable fields without consuming the shared literal budget."""
-        for key in ("fn", "function", "callable", "class_name", "registered_name", "config", "module"):
-            value = node.get(key)
-            if (
+        fields = ("fn", "function", "callable", "class_name", "registered_name", "config", "module")
+
+        def references_get_file(value: Any) -> bool:
+            return (
                 isinstance(value, str)
                 and len(value) <= KerasZipScanner.MAX_CONFIG_SECURITY_LITERAL_CHARS
                 and _has_get_file_reference([value])
+            )
+
+        for key in fields:
+            value = node.get(key)
+            if references_get_file(value):
+                return True
+            if (
+                key in {"fn", "function", "callable"}
+                and isinstance(value, dict)
+                and any(references_get_file(value.get(nested_key)) for nested_key in fields)
             ):
                 return True
-            if key not in {"fn", "function", "callable"} or not isinstance(value, dict):
-                continue
-            for nested_key in ("fn", "function", "callable", "class_name", "registered_name", "config", "module"):
-                nested_value = value.get(nested_key)
-                if (
-                    isinstance(nested_value, str)
-                    and len(nested_value) <= KerasZipScanner.MAX_CONFIG_SECURITY_LITERAL_CHARS
-                    and _has_get_file_reference([nested_value])
-                ):
-                    return True
         return False
 
     @staticmethod
@@ -2421,30 +2249,7 @@ class KerasZipScanner(BaseKerasScanner):
             return
 
         if self._has_unsafe_deserialization_reference(model_config, result):
-            result.add_check(
-                name="CVE-2025-9906: Unsafe Deserialization Bypass",
-                passed=False,
-                message=(
-                    "CVE-2025-9906: config.json contains structured reference to "
-                    "keras.config.enable_unsafe_deserialization (safe_mode bypass attempt)"
-                ),
-                severity=IssueSeverity.CRITICAL,
-                location=f"{self.current_file_path}/config.json",
-                details={
-                    "cve_id": "CVE-2025-9906",
-                    "cvss": 8.6,
-                    "cwe": "CWE-502",
-                    "description": (
-                        "config.json can invoke enable_unsafe_deserialization during model loading, "
-                        "disabling safe_mode protections for subsequent deserialization."
-                    ),
-                    "remediation": "Upgrade Keras to >= 3.11.0 and remove untrusted model files",
-                    "config_path": "config.json",
-                    "matched_symbol": "enable_unsafe_deserialization",
-                    "detection_method": "structured_config_scan",
-                },
-                why=get_cve_2025_9906_explanation("config_bypass"),
-            )
+            self._report_unsafe_deserialization(result)
 
     def _check_unsafe_deserialization_bypass_raw(self, raw_config_text: str, result: ScanResult) -> None:
         """Raw-text CVE fallback for malformed JSON configs."""
@@ -2466,14 +2271,18 @@ class KerasZipScanner(BaseKerasScanner):
         if not (has_scoped_executable_pair or full_symbol_match):
             return
         matched_symbol = full_symbol_match.group(1) if full_symbol_match else "enable_unsafe_deserialization"
+        self._report_unsafe_deserialization(result, raw_symbol=matched_symbol)
 
+    def _report_unsafe_deserialization(self, result: ScanResult, *, raw_symbol: str | None = None) -> None:
+        reference = (
+            "structured reference to keras.config.enable_unsafe_deserialization"
+            if raw_symbol is None
+            else "raw executable reference to enable_unsafe_deserialization"
+        )
         result.add_check(
             name="CVE-2025-9906: Unsafe Deserialization Bypass",
             passed=False,
-            message=(
-                "CVE-2025-9906: config.json contains raw executable reference to "
-                "enable_unsafe_deserialization (safe_mode bypass attempt)"
-            ),
+            message=f"CVE-2025-9906: config.json contains {reference} (safe_mode bypass attempt)",
             severity=IssueSeverity.CRITICAL,
             location=f"{self.current_file_path}/config.json",
             details={
@@ -2486,8 +2295,8 @@ class KerasZipScanner(BaseKerasScanner):
                 ),
                 "remediation": "Upgrade Keras to >= 3.11.0 and remove untrusted model files",
                 "config_path": "config.json",
-                "matched_symbol": matched_symbol,
-                "detection_method": "raw_config_scan",
+                "matched_symbol": raw_symbol or "enable_unsafe_deserialization",
+                "detection_method": "structured_config_scan" if raw_symbol is None else "raw_config_scan",
             },
             why=get_cve_2025_9906_explanation("config_bypass"),
         )
@@ -2495,24 +2304,18 @@ class KerasZipScanner(BaseKerasScanner):
     def _has_unsafe_deserialization_reference(self, obj: Any, result: ScanResult) -> bool:
         """Detect object-scoped unsafe-deserialization references with bounded traversal."""
         state = self._new_config_traversal_state()
-        pending: deque[tuple[Any, int, str, bool]] = deque([(obj, 0, "root", False)])
-        state.items_pending = 1
+        pending: deque[tuple[Any, int, str, bool]] = deque()
+        self._admit_config_item(pending, (obj, 0, "root", False), state, result)
         while pending:
             node, depth, context, has_ancestor_keras_config_context = pending.popleft()
-            state.items_pending -= 1
-            if not self._reserve_config_traversal_item(state, result, context=context, depth=depth):
-                continue
-
+            state.items_seen += 1
             if isinstance(node, str):
                 if state.halted:
                     continue
                 token = self._unsafe_deserialization_token(node, state, result, context)
                 if token is None:
                     continue
-                if token in {
-                    "keras.config.enable_unsafe_deserialization",
-                    "keras.src.config.enable_unsafe_deserialization",
-                }:
+                if token in _UNSAFE_DESERIALIZATION_SYMBOLS:
                     return True
                 if has_ancestor_keras_config_context and self._is_enable_unsafe_token(token):
                     return True
@@ -2536,29 +2339,14 @@ class KerasZipScanner(BaseKerasScanner):
                         context,
                         f".{redact_evidence_string(str(key), max_chars=64)}",
                     )
-                    if not isinstance(value, str):
-                        if self._reserve_config_traversal_pending_item(
-                            state,
-                            result,
-                            context=child_context,
-                            depth=depth + 1,
-                        ):
-                            deferred_children.append((value, depth + 1, child_context))
-                        elif not self._reserve_config_direct_item(
-                            state,
-                            result,
-                            context=child_context,
-                            depth=depth + 1,
-                        ):
-                            break
-                        continue
-                    if not self._reserve_config_direct_item(
-                        state,
-                        result,
-                        context=child_context,
-                        depth=depth + 1,
+                    if not isinstance(value, str) and self._admit_config_item(
+                        deferred_children, (value, depth + 1, child_context), state, result
                     ):
+                        continue
+                    if not self._reserve_config_direct_item(state, result, context=child_context, depth=depth + 1):
                         break
+                    if not isinstance(value, str):
+                        continue
                     token = self._unsafe_deserialization_token(
                         value,
                         state,
@@ -2567,10 +2355,7 @@ class KerasZipScanner(BaseKerasScanner):
                     )
                     if token is None:
                         continue
-                    if token in {
-                        "keras.config.enable_unsafe_deserialization",
-                        "keras.src.config.enable_unsafe_deserialization",
-                    }:
+                    if token in _UNSAFE_DESERIALIZATION_SYMBOLS:
                         return True
                     has_enable_unsafe = has_enable_unsafe or self._is_enable_unsafe_token(token)
                     has_keras_config_context = has_keras_config_context or self._is_keras_config_context_token(token)
@@ -2590,13 +2375,8 @@ class KerasZipScanner(BaseKerasScanner):
                     continue
                 for index, value in enumerate(node):
                     child_context = self._config_child_path(context, f"[{index}]")
-                    if not self._queue_config_traversal_item(
-                        pending,
-                        (value, depth + 1, child_context, has_ancestor_keras_config_context),
-                        state,
-                        result,
-                        context=child_context,
-                        depth=depth + 1,
+                    if not self._admit_config_item(
+                        pending, (value, depth + 1, child_context, has_ancestor_keras_config_context), state, result
                     ):
                         break
 
@@ -2617,10 +2397,7 @@ class KerasZipScanner(BaseKerasScanner):
             if not isinstance(value, str) or len(value) > cls.MAX_CONFIG_SECURITY_LITERAL_CHARS:
                 continue
             token = value.strip().lower()
-            if token in {
-                "keras.config.enable_unsafe_deserialization",
-                "keras.src.config.enable_unsafe_deserialization",
-            }:
+            if token in _UNSAFE_DESERIALIZATION_SYMBOLS:
                 return True
             has_enable_unsafe = has_enable_unsafe or cls._is_enable_unsafe_token(token)
             has_keras_config_context = has_keras_config_context or cls._is_keras_config_context_token(token)
@@ -3456,80 +3233,49 @@ class KerasZipScanner(BaseKerasScanner):
         self,
         value: Any,
         *,
-        include_dict_values: bool = False,
-        include_dict_keys: bool = False,
+        include_dict: bool = False,
         result: ScanResult,
         state: _ConfigTraversalState,
         context: str,
-        root_reserved: bool = False,
     ) -> list[str]:
         """Extract string literals from simple container values."""
         literals: list[str] = []
-        pending: deque[tuple[Any, int, str, bool]] = deque([(value, 0, context, not root_reserved)])
-        if not root_reserved:
-            state.items_pending = 1
+        pending: deque[tuple[Any, int, str]] = deque()
+        self._admit_config_item(pending, (value, 0, context), state, result)
         while pending and not state.halted:
-            node, depth, node_context, pending_reservation = pending.popleft()
-            if pending_reservation:
-                state.items_pending -= 1
-                if not self._reserve_config_traversal_item(state, result, context=node_context, depth=depth):
-                    continue
-
+            node, depth, node_context = pending.popleft()
+            state.items_seen += 1
             if isinstance(node, str):
                 bounded_value = self._record_config_string_literal(node, state, result, context=node_context)
                 if bounded_value is not None:
                     literals.append(bounded_value)
                 continue
-
-            if isinstance(node, list | tuple | set):
-                if state.item_limit_reached:
-                    continue
-                for index, item in enumerate(node):
-                    child_context = self._config_child_path(node_context, f"[{index}]")
-                    if not self._queue_config_traversal_item(
-                        pending,
-                        (item, depth + 1, child_context, True),
-                        state,
-                        result,
-                        context=child_context,
-                        depth=depth + 1,
-                    ):
-                        break
+            if state.item_limit_reached:
                 continue
 
-            if isinstance(node, dict):
-                if state.item_limit_reached:
+            if isinstance(node, list | tuple | set):
+                for index, item in enumerate(node):
+                    child_context = self._config_child_path(node_context, f"[{index}]")
+                    if not self._admit_config_item(pending, (item, depth + 1, child_context), state, result):
+                        break
+
+            if include_dict and isinstance(node, dict):
+                for key in node:
+                    child_context = self._config_child_path(
+                        node_context,
+                        f".<key:{redact_evidence_string(str(key), max_chars=64)}>",
+                    )
+                    if not self._admit_config_item(pending, (key, depth + 1, child_context), state, result):
+                        break
+                if state.exhausted:
                     continue
-                if include_dict_keys:
-                    for key in node:
-                        child_context = self._config_child_path(
-                            node_context,
-                            f".<key:{redact_evidence_string(str(key), max_chars=64)}>",
-                        )
-                        if not self._queue_config_traversal_item(
-                            pending,
-                            (key, depth + 1, child_context, True),
-                            state,
-                            result,
-                            context=child_context,
-                            depth=depth + 1,
-                        ):
-                            break
-                if include_dict_values and not state.item_limit_reached:
-                    for key, item in node.items():
-                        child_context = self._config_child_path(
-                            node_context,
-                            f".{redact_evidence_string(str(key), max_chars=64)}",
-                        )
-                        if not self._queue_config_traversal_item(
-                            pending,
-                            (item, depth + 1, child_context, True),
-                            state,
-                            result,
-                            context=child_context,
-                            depth=depth + 1,
-                        ):
-                            break
+                for key, item in node.items():
+                    child_context = self._config_child_path(
+                        node_context,
+                        f".{redact_evidence_string(str(key), max_chars=64)}",
+                    )
+                    if not self._admit_config_item(pending, (item, depth + 1, child_context), state, result):
+                        break
         return literals
 
     @staticmethod
@@ -3646,47 +3392,27 @@ class KerasZipScanner(BaseKerasScanner):
         path: str = "root",
     ) -> Iterator[tuple[str, dict[str, Any]]]:
         """Yield all dict nodes with their traversal path."""
-        pending: deque[tuple[Any, str, int]] = deque([(obj, path, 0)])
-        state.items_pending = 1
-        while pending and not state.halted:
-            node, node_path, depth = pending.popleft()
-            state.items_pending -= 1
-            if not self._reserve_config_traversal_item(state, result, context=node_path, depth=depth):
-                continue
-
+        pending: deque[tuple[Any, int, str]] = deque()
+        self._admit_config_item(pending, (obj, 0, path), state, result)
+        while pending:
+            node, depth, node_path = pending.popleft()
+            state.items_seen += 1
             if isinstance(node, dict):
                 yield node_path, node
-                if state.item_limit_reached:
-                    continue
+            if state.item_limit_reached:
+                continue
+            if isinstance(node, dict):
                 for key, value in node.items():
                     child_path = self._config_child_path(
                         node_path,
                         f".{redact_evidence_string(str(key), max_chars=64)}",
                     )
-                    if not self._queue_config_traversal_item(
-                        pending,
-                        (value, child_path, depth + 1),
-                        state,
-                        result,
-                        context=child_path,
-                        depth=depth + 1,
-                    ):
+                    if not self._admit_config_item(pending, (value, depth + 1, child_path), state, result):
                         break
-                continue
-
-            if isinstance(node, list):
-                if state.item_limit_reached:
-                    continue
+            elif isinstance(node, list):
                 for index, value in enumerate(node):
                     child_path = self._config_child_path(node_path, f"[{index}]")
-                    if not self._queue_config_traversal_item(
-                        pending,
-                        (value, child_path, depth + 1),
-                        state,
-                        result,
-                        context=child_path,
-                        depth=depth + 1,
-                    ):
+                    if not self._admit_config_item(pending, (value, depth + 1, child_path), state, result):
                         break
 
     def _check_lambda_layer(self, layer: dict[str, Any], result: ScanResult, layer_name: str) -> None:
@@ -3740,8 +3466,7 @@ class KerasZipScanner(BaseKerasScanner):
                 if isinstance(module_name, str)
                 else self._extract_string_literals(
                     module_name,
-                    include_dict_values=True,
-                    include_dict_keys=True,
+                    include_dict=True,
                     result=result,
                     state=self._new_config_traversal_state(),
                     context=f"{location}.module",

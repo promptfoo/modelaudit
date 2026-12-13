@@ -8,40 +8,20 @@ import io
 import struct
 import sys
 import warnings
-from collections.abc import Callable
 from typing import Any, BinaryIO, ClassVar
 
-from modelaudit_picklescan.call_graph import import_only_reference_is_proven_trusted
+from modelaudit_picklescan.api import _pickle_payload_has_only_safe_numpy_ndarray_reconstruction
+from modelaudit_picklescan.call_graph import (
+    _current_loaded_interpreter_reference_state,
+    _loaded_site_package_reference_owner_matches,
+    _trusted_module_origin_kind,
+    import_only_reference_is_proven_trusted,
+)
 
 from ..core_results import mark_operational_scan_error
 from ..scanner_selection import add_scanner_selection_skip_check, policy_from_config
 from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, Check, Issue, IssueSeverity, ScanResult
 from .pickle_scanner import PickleScanner
-
-_picklescan_current_loaded_interpreter_reference_state: Callable[[str, str], tuple[bool, object | None]] | None
-_picklescan_loaded_site_package_reference_owner_matches: Callable[[str, str, object], bool] | None
-_picklescan_trusted_module_origin_kind: Callable[[str], str | None] | None
-_picklescan_payload_has_only_safe_numpy_ndarray_reconstruction: Callable[[bytes | None], bool] | None
-try:
-    from modelaudit_picklescan.call_graph import (
-        _current_loaded_interpreter_reference_state as _picklescan_current_loaded_interpreter_reference_state,
-    )
-    from modelaudit_picklescan.call_graph import (
-        _loaded_site_package_reference_owner_matches as _picklescan_loaded_site_package_reference_owner_matches,
-    )
-    from modelaudit_picklescan.call_graph import _trusted_module_origin_kind as _picklescan_trusted_module_origin_kind
-except ImportError:
-    _picklescan_current_loaded_interpreter_reference_state = None
-    _picklescan_loaded_site_package_reference_owner_matches = None
-    _picklescan_trusted_module_origin_kind = None
-try:
-    from modelaudit_picklescan import api as _picklescan_api
-
-    _picklescan_payload_has_only_safe_numpy_ndarray_reconstruction = (
-        _picklescan_api._pickle_payload_has_only_safe_numpy_ndarray_reconstruction
-    )
-except (ImportError, AttributeError):
-    _picklescan_payload_has_only_safe_numpy_ndarray_reconstruction = None
 
 # Import NumPy with compatibility handling
 try:
@@ -112,27 +92,19 @@ def _numpy_object_reconstruction_reference_is_trusted(module: str, name: str) ->
         )
 
     try:
-        if (
-            _picklescan_current_loaded_interpreter_reference_state is None
-            or _picklescan_loaded_site_package_reference_owner_matches is None
-            or _picklescan_trusted_module_origin_kind is None
-            or _picklescan_trusted_module_origin_kind(module) != "site_packages"
-        ):
+        if _trusted_module_origin_kind(module) != "site_packages":
             return False
-        loaded, value = _picklescan_current_loaded_interpreter_reference_state(module, name)
+        loaded, value = _current_loaded_interpreter_reference_state(module, name)
         if not loaded:
             return False
-        return _picklescan_loaded_site_package_reference_owner_matches(module, name, value)
+        return _loaded_site_package_reference_owner_matches(module, name, value)
     except Exception:
         return False
 
 
 def _numpy_object_payload_has_safe_reconstruct_proof(payload: bytes) -> bool:
     try:
-        return (
-            _picklescan_payload_has_only_safe_numpy_ndarray_reconstruction is not None
-            and _picklescan_payload_has_only_safe_numpy_ndarray_reconstruction(payload)
-        )
+        return _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload)
     except Exception:
         return False
 
@@ -444,11 +416,10 @@ class NumPyScanner(BaseScanner):
             _finish_with_inconclusive_contract(result, default_success=False)
             return result
 
-        preflight_result = self._run_preflight_checks(path, on_unreadable=self._finish_read_failure)
-        if preflight_result:
-            return preflight_result
+        result = self._run_preflight_checks(path, on_unreadable=self._finish_read_failure)
+        if not result.success or result.has_errors:
+            return result
 
-        result = self._create_result()
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size
         result.metadata["numpy_version"] = NUMPY_VERSION

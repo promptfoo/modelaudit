@@ -1800,6 +1800,9 @@ class _SourceReadTooLargeError(OSError):
     """Raised when a source-related file exceeds its bounded read budget."""
 
 
+_PackageResolutionContext = tuple[tuple[str, ...], tuple[str, ...]]
+
+
 @dataclass
 class _SharedSourceSnapshot:
     search_context: tuple[str, ...]
@@ -1808,12 +1811,8 @@ class _SharedSourceSnapshot:
     resolution_fingerprints: dict[str, bytes | str | None] = field(default_factory=dict)
     module_sources: dict[str, str] = field(default_factory=dict)
     loaded_module_sources: dict[str, str] = field(default_factory=dict)
-    loaded_package_paths: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    loaded_package_resolution_contexts: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    namespace_package_resolution_contexts: dict[
-        str,
-        tuple[tuple[str, ...], tuple[str, ...]],
-    ] = field(default_factory=dict)
+    loaded_package_resolution_contexts: dict[str, _PackageResolutionContext] = field(default_factory=dict)
+    namespace_package_resolution_contexts: dict[str, _PackageResolutionContext] = field(default_factory=dict)
     loaded_interpreter_modules: dict[str, _LoadedInterpreterModuleState] = field(default_factory=dict)
     loaded_interpreter_references: dict[tuple[str, str], _LoadedInterpreterReferenceState] = field(default_factory=dict)
     read_fingerprints: dict[str, tuple[int, bool, bytes | None]] = field(default_factory=dict)
@@ -1822,7 +1821,6 @@ class _SharedSourceSnapshot:
     active_report_stability_reason: str | None = None
     stability_details: tuple[str, dict[str, Any]] | None = None
     active_report_stability_details: dict[str, Any] | None = None
-    stable: bool = True
     stability_reason: str | None = None
     reusable: bool = True
     lock: Any = field(default_factory=threading.RLock)
@@ -2031,6 +2029,11 @@ _TORCH_EXTENSION_GLOBALS = frozenset(
 _NEWOBJ_OPCODES = frozenset({"NEWOBJ", "NEWOBJ_EX"})
 _CONSTRUCTOR_OPCODES = frozenset({"INST", "OBJ", "REDUCE"})
 _BUILD_OPCODES = frozenset({"BUILD"})
+_TEMPLATE_MAPPING_ENTRYPOINTS = frozenset({"string.Template.substitute", "string.Template.safe_substitute"})
+_TEMPLATE_ENTRYPOINTS = _TEMPLATE_MAPPING_ENTRYPOINTS | {
+    "string.Template.is_valid",
+    "string.Template.get_identifiers",
+}
 
 
 @dataclass(frozen=True)
@@ -2121,11 +2124,7 @@ def find_dangerous_call_graphs(
     seen_findings: set[tuple[str, str, tuple[str, ...]]] = set()
     argument_shapes = _callable_invocation_argument_shapes(callable_invocations)
     callable_references = _iter_callable_invocation_references(callable_invocations)
-    invoked_references = {
-        (str(reference.get("module", "")), str(reference.get("name", "")))
-        for reference in callable_references
-        if str(reference.get("module", "")) and str(reference.get("name", ""))
-    }
+    invoked_references = {(str(reference["module"]), str(reference["name"])) for reference in callable_references}
 
     template_execution_complete = bool(callable_references) and all(
         reference.get("template_execution_complete") is True for reference in callable_references
@@ -2133,8 +2132,8 @@ def find_dangerous_call_graphs(
     if not template_execution_complete:
         # A direct call's argument shape does not cover later memo/opaque uses.
         for reference in callable_references:
-            module = str(reference.get("module", ""))
-            name = str(reference.get("name", ""))
+            module = str(reference["module"])
+            name = str(reference["name"])
             if _trusted_empty_mailbox_constructor_invocation_is_safe(module, name, reference):
                 continue
             if _reference_may_enter_template_method(module, name, reference):
@@ -2142,10 +2141,8 @@ def find_dangerous_call_graphs(
 
     analysis_limit_error: _CallGraphAnalysisLimitError | None = None
     for reference in _iter_call_graph_references(import_references, callable_references, invoked_references):
-        module = str(reference.get("module", ""))
-        name = str(reference.get("name", ""))
-        if not module or not name:
-            continue
+        module = str(reference["module"])
+        name = str(reference["name"])
         if _trusted_empty_mailbox_constructor_invocation_is_safe(module, name, reference):
             continue
 
@@ -2155,16 +2152,8 @@ def find_dangerous_call_graphs(
             if analysis_limit_error is None:
                 analysis_limit_error = error
             entrypoints = error.partial_entrypoints
-        template_entrypoints = {f"{module}.{name}", *entrypoints} & {
-            "string.Template.substitute",
-            "string.Template.safe_substitute",
-            "string.Template.is_valid",
-            "string.Template.get_identifiers",
-        }
-        template_mapping_entrypoints = template_entrypoints & {
-            "string.Template.substitute",
-            "string.Template.safe_substitute",
-        }
+        template_entrypoints = {f"{module}.{name}", *entrypoints} & _TEMPLATE_ENTRYPOINTS
+        template_mapping_entrypoints = template_entrypoints & _TEMPLATE_MAPPING_ENTRYPOINTS
         if (
             template_entrypoints
             and reference.get("invocation_import_reference")
@@ -2282,26 +2271,20 @@ def find_startup_hook_write_call_graphs(
         return ()
     openers: dict[str, _ImportCallPath] = {}
     writers: dict[str, _ImportCallPath] = {}
-    seen: set[tuple[str, str]] = set()
-    callable_references = _iter_callable_invocation_references(callable_invocations)
     invocations_by_reference: dict[tuple[str, str], list[dict[str, object]]] = {}
-    for reference in callable_references:
-        module = str(reference.get("module", ""))
-        name = str(reference.get("name", ""))
-        if module and name:
-            invocations_by_reference.setdefault((module, name), []).append(reference)
-    require_invocations = callable_invocations is not None
+    for reference in _iter_callable_invocation_references(callable_invocations):
+        key = (str(reference["module"]), str(reference["name"]))
+        invocations_by_reference.setdefault(key, []).append(reference)
     analysis_limit_error: _CallGraphAnalysisLimitError | None = None
     for reference in _iter_import_references(import_references):
         module = str(reference.get("module", ""))
         name = str(reference.get("name", ""))
-        if not module or not name or (module, name) in seen:
+        if not module or not name:
             continue
         invocation_references = invocations_by_reference.get((module, name), ())
-        if require_invocations and not invocation_references:
+        if callable_invocations is not None and not invocation_references:
             continue
-        trusted_mailbox_constructor_invocations: tuple[dict[str, object], ...] = ()
-        if require_invocations:
+        if invocation_references:
             trusted_constructor_references: list[dict[str, object]] = []
             for invocation_reference in invocation_references:
                 try:
@@ -2317,25 +2300,19 @@ def find_startup_hook_write_call_graphs(
                     continue
                 if trusted_constructor:
                     trusted_constructor_references.append(invocation_reference)
-            trusted_mailbox_constructor_invocations = tuple(trusted_constructor_references)
-        trusted_mailbox_constructor_openers = tuple(
-            invocation_reference
-            for invocation_reference in trusted_mailbox_constructor_invocations
-            if _trusted_mailbox_constructor_invocation_opens_path(module, name, invocation_reference)
-        )
-        if trusted_mailbox_constructor_openers:
-            openers.setdefault(
-                f"{module}.{name}", (module, name, _trusted_mailbox_constructor_file_open_path(module, name))
+            trusted_openers = tuple(
+                invocation_reference
+                for invocation_reference in trusted_constructor_references
+                if _trusted_mailbox_constructor_invocation_opens_path(module, name, invocation_reference)
             )
-        if (
-            require_invocations
-            and invocation_references
-            and len(trusted_mailbox_constructor_invocations) == len(invocation_references)
-        ):
-            continue
-        seen.add((module, name))
+            if trusted_openers:
+                openers.setdefault(
+                    f"{module}.{name}", (module, name, _trusted_mailbox_constructor_file_open_path(module, name))
+                )
+            if len(trusted_constructor_references) == len(invocation_references):
+                continue
         selected_entrypoints: dict[str, None] = {}
-        references: Iterable[Mapping[str, object] | None] = invocation_references if require_invocations else (None,)
+        references: Iterable[Mapping[str, object] | None] = invocation_references or (None,)
         for candidate_reference in references:
             try:
                 resolved_entrypoints = (
@@ -2359,22 +2336,15 @@ def find_startup_hook_write_call_graphs(
             has_sink_path = error.partial_path is not None
         if has_sink_path:
             continue
-        try:
-            open_path = _first_matching_path(entrypoints, _find_file_open_path)
-        except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
-            open_path = error.partial_path
-        if open_path is not None:
-            openers.setdefault(f"{module}.{name}", (module, name, open_path))
-        try:
-            write_path = _first_matching_path(entrypoints, _find_file_write_path)
-        except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
-            write_path = error.partial_path
-        if write_path is not None:
-            writers.setdefault(f"{module}.{name}", (module, name, write_path))
+        for paths, path_for in ((openers, _find_file_open_path), (writers, _find_file_write_path)):
+            try:
+                path = _first_matching_path(entrypoints, path_for)
+            except _CallGraphAnalysisLimitError as error:
+                if analysis_limit_error is None:
+                    analysis_limit_error = error
+                path = error.partial_path
+            if path is not None:
+                paths.setdefault(f"{module}.{name}", (module, name, path))
 
     findings = _materialize_startup_hook_write_findings(openers, writers)
     if analysis_limit_error is not None:
@@ -2422,16 +2392,14 @@ def find_unanalyzed_callable_call_graph_references(
     seen: set[tuple[str, str]] = set()
     callable_references = _iter_callable_invocation_references(callable_invocations)
     incomplete_newobj_ex_references = {
-        (str(reference.get("module", "")), str(reference.get("name", "")))
+        (str(reference["module"]), str(reference["name"]))
         for reference in callable_references
         if str(reference.get("opcode", "")) == "NEWOBJ_EX" and _complete_keyword_arg_names(reference) is None
     }
 
     for reference in callable_references:
-        module = str(reference.get("module", ""))
-        name = str(reference.get("name", ""))
-        if not module or not name:
-            continue
+        module = str(reference["module"])
+        name = str(reference["name"])
         if _trusted_empty_mailbox_constructor_invocation_is_safe(module, name, reference):
             continue
         if (module, name) in seen:
@@ -2441,27 +2409,17 @@ def find_unanalyzed_callable_call_graph_references(
         ):
             continue
         if (module, name) in incomplete_newobj_ex_references:
-            seen.add((module, name))
-            references.append(
-                UnanalyzedCallGraphReference(
-                    module=module,
-                    name=name,
-                    import_reference=f"{module}.{name}",
-                    reason="invocation_metadata_incomplete",
-                )
-            )
-            if len(references) >= _MAX_IMPORT_REFERENCES:
-                break
+            reason: str | None = "invocation_metadata_incomplete"
+        elif _call_graph_entrypoints_for_reference(module, name, reference):
             continue
-        if _call_graph_entrypoints_for_reference(module, name, reference):
-            continue
-        reason = _call_graph_source_unavailable_reason(module)
-        if reason is None and _interpreter_module_origin_without_import_hooks(module) == "frozen":
-            state = _current_loaded_interpreter_reference_state(module, name)
-            _track_loaded_interpreter_reference_state(module, name, state)
-            if not state[0] or not _frozen_reference_body_is_native(state[1], reference):
-                # Frozen origin authenticates the module, not coverage of its Python body.
-                reason = "source_unavailable"
+        else:
+            reason = _call_graph_source_unavailable_reason(module)
+            if reason is None and _interpreter_module_origin_without_import_hooks(module) == "frozen":
+                state = _current_loaded_interpreter_reference_state(module, name)
+                _track_loaded_interpreter_reference_state(module, name, state)
+                if not state[0] or not _frozen_reference_body_is_native(state[1], reference):
+                    # Frozen origin authenticates the module, not coverage of its Python body.
+                    reason = "source_unavailable"
         if reason is None:
             continue
         seen.add((module, name))
@@ -2524,16 +2482,11 @@ def find_analyzed_callable_call_graph_global_positions(
         global_position = reference.get("global_position")
         if type(global_position) is not int:
             continue
-        module = str(reference.get("module", ""))
-        name = str(reference.get("name", ""))
-        if (
-            module
-            and name
-            and (
-                _trusted_empty_mailbox_constructor_invocation_is_safe(module, name, reference)
-                or _call_graph_reference_is_analyzed(module, name, reference)
-            )
-        ):
+        module = str(reference["module"])
+        name = str(reference["name"])
+        if _trusted_empty_mailbox_constructor_invocation_is_safe(
+            module, name, reference
+        ) or _call_graph_reference_is_analyzed(module, name, reference):
             positions.add(global_position)
     return frozenset(positions)
 
@@ -3501,7 +3454,6 @@ def _mark_shared_source_snapshot_unstable(snapshot: _SharedSourceSnapshot, reaso
         if snapshot.active_report_generation is not None and snapshot.active_report_stability_reason is None:
             snapshot.active_report_stability_reason = reason
             snapshot.active_report_stability_details = _matching_source_stability_details(snapshot, reason)
-        snapshot.stable = False
         snapshot.reusable = False
 
 
@@ -3610,15 +3562,7 @@ def _reference_may_enter_template_method(module: str, name: str, reference: Mapp
     except Exception:
         # Normal analysis below retains its existing error handling.
         pass
-    return bool(
-        targets
-        & {
-            "string.Template.substitute",
-            "string.Template.safe_substitute",
-            "string.Template.is_valid",
-            "string.Template.get_identifiers",
-        }
-    )
+    return bool(targets & _TEMPLATE_ENTRYPOINTS)
 
 
 def _iter_call_graph_references(
@@ -3626,48 +3570,19 @@ def _iter_call_graph_references(
     callable_references: tuple[dict[str, object], ...],
     invoked_references: set[tuple[str, str]],
 ) -> tuple[dict[str, object], ...]:
-    normalized: list[dict[str, object]] = []
-    seen: set[tuple[str, str]] = set()
-    seen_invocations: set[
-        tuple[str, str, str, int | None, bool | None, tuple[str, ...] | None, bool | None, bool | None, bool | None]
-    ] = set()
-    for item in callable_references:
-        module = str(item.get("module", ""))
-        name = str(item.get("name", ""))
-        if not module or not name or _is_skippable_torch_extension_global_reference(module, name):
-            continue
-        opcode = str(item.get("opcode", ""))
-        positional_arg_count = item.get("positional_arg_count")
-        invocation_key = (
-            module,
-            name,
-            opcode,
-            positional_arg_count if isinstance(positional_arg_count, int) else None,
-            _optional_bool_reference_detail(item.get("build_uses_slot_state")),
-            _complete_keyword_arg_names(item),
-            _optional_bool_reference_detail(item.get("template_receiver_state_unmodified")),
-            _optional_bool_reference_detail(item.get("template_mapping_callbacks_complete")),
-            _optional_bool_reference_detail(item.get("template_execution_complete")),
-        )
-        if invocation_key in seen_invocations:
-            continue
-        seen_invocations.add(invocation_key)
-        normalized.append(dict(item))
-
+    references = [
+        item
+        for item in callable_references
+        if not _is_skippable_torch_extension_global_reference(str(item["module"]), str(item["name"]))
+    ]
     for item in _iter_import_references(import_references):
         module = str(item.get("module", ""))
         name = str(item.get("name", ""))
-        if (
-            not module
-            or not name
-            or (module, name) in seen
-            or (module, name) in invoked_references
-            or _is_skippable_torch_extension_global_reference(module, name)
-        ):
+        if not module or not name or (module, name) in invoked_references:
             continue
-        seen.add((module, name))
-        normalized.append(dict(item))
-    return tuple(normalized)
+        if not _is_skippable_torch_extension_global_reference(module, name):
+            references.append(item)
+    return tuple(references)
 
 
 def _iter_import_references(import_references: object) -> tuple[dict[str, object], ...]:
@@ -5371,7 +5286,6 @@ def _reset_shared_source_snapshot(snapshot: _SharedSourceSnapshot) -> None:
     snapshot.read_fingerprints.clear()
     snapshot.module_sources.clear()
     snapshot.loaded_module_sources.clear()
-    snapshot.loaded_package_paths.clear()
     snapshot.loaded_package_resolution_contexts.clear()
     snapshot.namespace_package_resolution_contexts.clear()
     snapshot.loaded_interpreter_modules.clear()
@@ -5379,7 +5293,6 @@ def _reset_shared_source_snapshot(snapshot: _SharedSourceSnapshot) -> None:
     snapshot.generation += 1
     snapshot.stability_reason = None
     snapshot.stability_details = None
-    snapshot.stable = True
     snapshot.reusable = snapshot.import_runtime_trusted and all(
         ":unreusable:" not in identity for identities in snapshot.resolution_context for identity in identities
     )
@@ -5446,18 +5359,14 @@ def _snapshot_resolution_context_is_current(snapshot: _SharedSourceSnapshot) -> 
     return True
 
 
-def _shared_source_snapshot_is_current(snapshot: _SharedSourceSnapshot) -> bool:
-    return _shared_source_snapshot_staleness_reason(snapshot) is None
-
-
 def _shared_source_snapshot_staleness_reason(snapshot: _SharedSourceSnapshot) -> str | None:
     """Return which gate invalidated the shared snapshot, or ``None`` when it is still current.
 
     The gate name is attached to the resulting stability error so a recurring platform failure
     reports its own cause instead of a bare "source changed" message.
     """
-    if not snapshot.stable:
-        return snapshot.stability_reason or "snapshot_marked_unstable"
+    if snapshot.stability_reason is not None:
+        return snapshot.stability_reason
     if not snapshot.import_runtime_trusted:
         return "import_runtime_untrusted"
     if not _interpreter_import_runtime_matches_snapshot():
@@ -5491,20 +5400,20 @@ def _shared_source_snapshot_staleness_reason(snapshot: _SharedSourceSnapshot) ->
     for module_name, expected_source in snapshot.loaded_module_sources.items():
         if _loaded_module_source_path(module_name) != expected_source:
             return "loaded_module_source_path_changed"
-    for module_name, expected_search_path in snapshot.loaded_package_paths.items():
+    for module_name, (
+        expected_search_path,
+        expected_resolution_context,
+    ) in snapshot.loaded_package_resolution_contexts.items():
         is_loaded, current_search_path = _loaded_package_search_path(module_name)
         if not is_loaded or current_search_path is None or tuple(current_search_path) != expected_search_path:
             return "loaded_package_search_path_changed"
-        expected_resolution_context = snapshot.loaded_package_resolution_contexts.get(module_name)
-        if expected_resolution_context is None:
-            return "loaded_package_resolution_context_missing"
         current_resolution_context = _current_trusted_path_importer_context(
             current_search_path,
             expected_resolution_context,
         )
         if current_resolution_context is None:
             return "loaded_package_resolution_context_changed"
-        snapshot.loaded_package_resolution_contexts[module_name] = current_resolution_context
+        snapshot.loaded_package_resolution_contexts[module_name] = (expected_search_path, current_resolution_context)
     for module_name, (
         expected_search_path,
         expected_resolution_context,
@@ -5540,11 +5449,11 @@ def _begin_shared_source_report() -> int | None:
     if snapshot is None:
         return None
     with snapshot.lock:
-        if not snapshot.reusable or not _shared_source_snapshot_is_current(snapshot):
+        if not snapshot.reusable or _shared_source_snapshot_staleness_reason(snapshot) is not None:
             _clear_source_sensitive_caches_now()
             _reset_shared_source_snapshot(snapshot)
         snapshot.active_report_generation = snapshot.generation
-        snapshot.active_report_stability_reason = snapshot.stability_reason if not snapshot.stable else None
+        snapshot.active_report_stability_reason = snapshot.stability_reason
         snapshot.active_report_stability_details = _matching_source_stability_details(
             snapshot, snapshot.active_report_stability_reason
         )
@@ -5591,15 +5500,18 @@ def shared_source_fingerprint_metadata() -> dict[str, Any] | None:
     if snapshot is None:
         return None
     with snapshot.lock:
+        context = {
+            "reusable": snapshot.reusable,
+            "search_context": list(snapshot.search_context),
+            "resolution_context": {
+                "meta_path": list(snapshot.resolution_context[0]),
+                "path_hooks": list(snapshot.resolution_context[1]),
+                "path_importers": list(snapshot.resolution_context[2]),
+            },
+        }
         if not snapshot.reusable:
             return {
-                "reusable": False,
-                "search_context": list(snapshot.search_context),
-                "resolution_context": {
-                    "meta_path": list(snapshot.resolution_context[0]),
-                    "path_hooks": list(snapshot.resolution_context[1]),
-                    "path_importers": list(snapshot.resolution_context[2]),
-                },
+                **context,
                 "module_sources": {},
                 "loaded_module_sources": {},
                 "loaded_package_paths": {},
@@ -5608,23 +5520,16 @@ def shared_source_fingerprint_metadata() -> dict[str, Any] | None:
                 "fingerprints": {},
                 "read_fingerprints": {},
             }
+        loaded_packages = sorted(snapshot.loaded_package_resolution_contexts.items())
         return {
-            "reusable": True,
-            "search_context": list(snapshot.search_context),
-            "resolution_context": {
-                "meta_path": list(snapshot.resolution_context[0]),
-                "path_hooks": list(snapshot.resolution_context[1]),
-                "path_importers": list(snapshot.resolution_context[2]),
-            },
+            **context,
             "module_sources": dict(sorted(snapshot.module_sources.items())),
             "loaded_module_sources": dict(sorted(snapshot.loaded_module_sources.items())),
             "loaded_package_paths": {
-                module_name: list(search_path)
-                for module_name, search_path in sorted(snapshot.loaded_package_paths.items())
+                module_name: list(search_path) for module_name, (search_path, _) in loaded_packages
             },
             "loaded_package_resolution_contexts": {
-                module_name: list(resolution_context)
-                for module_name, resolution_context in sorted(snapshot.loaded_package_resolution_contexts.items())
+                module_name: list(importers) for module_name, (_, importers) in loaded_packages
             },
             "namespace_package_resolution_contexts": {
                 module_name: {
@@ -5699,6 +5604,22 @@ def _track_resolution_candidate_paths(candidates: Iterable[Path]) -> bool:
     return True
 
 
+def _package_context_change(
+    previous: _PackageResolutionContext | None, current: _PackageResolutionContext
+) -> str | None:
+    if previous is None:
+        return None
+    previous_path, previous_importers = previous
+    path, importers = current
+    if previous_path != path:
+        return "search_path_changed"
+    if previous_importers != importers and not _path_importer_context_allows_trusted_cache_population(
+        previous_importers, importers
+    ):
+        return "resolution_context_changed"
+    return None
+
+
 def _track_resolution_source_candidates(parts: tuple[str, ...]) -> None:
     snapshot = _SHARED_SOURCE_SENSITIVE_SNAPSHOT.get()
     if snapshot is None:
@@ -5728,30 +5649,14 @@ def _track_resolution_source_candidates(parts: tuple[str, ...]) -> None:
                     return
                 loaded_resolution_context = _path_importer_resolution_context(loaded_search_path)
                 with snapshot.lock:
-                    expected_search_path = tuple(loaded_search_path)
-                    existing_search_path = snapshot.loaded_package_paths.get(qualified_name)
-                    if existing_search_path is not None and existing_search_path != expected_search_path:
-                        _mark_shared_source_snapshot_unstable(
-                            snapshot,
-                            "loaded_package_search_path_changed",
-                        )
+                    loaded_context = tuple(loaded_search_path), loaded_resolution_context
+                    reason = _package_context_change(
+                        snapshot.loaded_package_resolution_contexts.get(qualified_name), loaded_context
+                    )
+                    if reason is not None:
+                        _mark_shared_source_snapshot_unstable(snapshot, f"loaded_package_{reason}")
                         return
-                    existing_resolution_context = snapshot.loaded_package_resolution_contexts.get(qualified_name)
-                    if (
-                        existing_resolution_context is not None
-                        and existing_resolution_context != loaded_resolution_context
-                        and not _path_importer_context_allows_trusted_cache_population(
-                            existing_resolution_context,
-                            loaded_resolution_context,
-                        )
-                    ):
-                        _mark_shared_source_snapshot_unstable(
-                            snapshot,
-                            "loaded_package_resolution_context_changed",
-                        )
-                        return
-                    snapshot.loaded_package_paths[qualified_name] = expected_search_path
-                    snapshot.loaded_package_resolution_contexts[qualified_name] = loaded_resolution_context
+                    snapshot.loaded_package_resolution_contexts[qualified_name] = loaded_context
                 search_path = loaded_search_path
                 continue
 
@@ -5790,26 +5695,12 @@ def _track_resolution_source_candidates(parts: tuple[str, ...]) -> None:
             namespace_resolution_context = _path_importer_resolution_context(namespace_search_path)
             with snapshot.lock:
                 namespace_context = namespace_search_path, namespace_resolution_context
-                existing_namespace_context = snapshot.namespace_package_resolution_contexts.get(qualified_name)
-                if existing_namespace_context is not None and existing_namespace_context != namespace_context:
-                    existing_search_path, existing_resolution_context = existing_namespace_context
-                    if (
-                        existing_search_path != namespace_search_path
-                        or not _path_importer_context_allows_trusted_cache_population(
-                            existing_resolution_context,
-                            namespace_resolution_context,
-                        )
-                    ):
-                        reason = (
-                            "namespace_package_search_path_changed"
-                            if existing_search_path != namespace_search_path
-                            else "namespace_package_resolution_context_changed"
-                        )
-                        _mark_shared_source_snapshot_unstable(
-                            snapshot,
-                            reason,
-                        )
-                        return
+                reason = _package_context_change(
+                    snapshot.namespace_package_resolution_contexts.get(qualified_name), namespace_context
+                )
+                if reason is not None:
+                    _mark_shared_source_snapshot_unstable(snapshot, f"namespace_package_{reason}")
+                    return
                 snapshot.namespace_package_resolution_contexts[qualified_name] = namespace_context
 
         resolution_candidates: set[Path] = set()
@@ -5827,26 +5718,8 @@ def _track_resolution_source_candidates(parts: tuple[str, ...]) -> None:
                 if cache_candidate is not None:
                     resolution_candidates.add(cache_candidate)
 
-        with snapshot.lock:
-            if snapshot.search_context != _source_search_context():
-                _mark_shared_source_snapshot_unstable(snapshot, "source_search_context_changed")
-                return
-            if not _snapshot_resolution_context_is_current(snapshot):
-                _mark_shared_source_snapshot_unstable(snapshot, "resolution_context_changed")
-                return
-            if (
-                len(snapshot.resolution_fingerprints | {str(candidate): None for candidate in resolution_candidates})
-                > _MAX_SOURCE_FINGERPRINT_CANDIDATES
-            ):
-                snapshot.reusable = False
-                return
-            for candidate in resolution_candidates:
-                reusable, fingerprint = _resolution_candidate_fingerprint(candidate)
-                if not reusable:
-                    snapshot.reusable = False
-                    return
-                snapshot.resolution_fingerprints[str(candidate)] = fingerprint
-
+        if not _track_resolution_candidate_paths(resolution_candidates):
+            return
         if index == len(parts) - 1:
             return
         if resolved_spec is None or resolved_spec.submodule_search_locations is None:
@@ -5950,18 +5823,13 @@ def _call_graph_source_unavailable_reason(module_name: str) -> str | None:
             source = _read_bounded_source_text(source_path)
         except _SourceReadTooLargeError:
             return "source_too_large"
-        except OSError:
-            return "source_unreadable"
-        except UnicodeError:
+        except (OSError, UnicodeError):
             return "source_unreadable"
         if _trusted_module_origin_kind(module_name) not in {
             "stdlib",
             "site_packages",
         } and _source_has_importable_untrusted_cache(source_path, source):
-            snapshot = _SHARED_SOURCE_SENSITIVE_SNAPSHOT.get()
-            if snapshot is not None:
-                with snapshot.lock:
-                    snapshot.reusable = False
+            _mark_shared_source_snapshot_unreusable()
             return "untrusted_bytecode_cache"
         try:
             ast.parse(source, filename=str(source_path))
@@ -6607,10 +6475,7 @@ def _function_reads_lazy_annotationlib(function: ast.FunctionDef | ast.AsyncFunc
 
 
 def _template_import_requires_keywords(function_name: str, keyword_arg_names: tuple[str, ...] | None) -> bool:
-    if keyword_arg_names != () or function_name not in {
-        "string.Template.substitute",
-        "string.Template.safe_substitute",
-    }:
+    if keyword_arg_names != () or function_name not in _TEMPLATE_MAPPING_ENTRYPOINTS:
         return False
     name = function_name.removeprefix("string.")
     if _trusted_module_origin_kind("string") != "stdlib" or not import_only_reference_is_proven_trusted("string", name):
@@ -8167,10 +8032,7 @@ def _module_source_context(module_name: str) -> _ModuleSourceContext | None:
             "stdlib",
             "site_packages",
         } and _source_has_importable_untrusted_cache(source_path, source):
-            snapshot = _SHARED_SOURCE_SENSITIVE_SNAPSHOT.get()
-            if snapshot is not None:
-                with snapshot.lock:
-                    snapshot.reusable = False
+            _mark_shared_source_snapshot_unreusable()
             return None
         tree = ast.parse(source, filename=str(source_path))
     except Exception:
@@ -10017,67 +9879,19 @@ def _calls_in_function(
     )
     function_aliases.update(instance_aliases)
     tcl_command_controlled_names: set[str] | None = None
-    dynamic_getattr_callable_names: set[str] | None = None
-    getattr_default_callable_names: dict[str, str] | None = None
-    assignment_call_candidates: tuple[tuple[set[str], ast.Call], ...] | None = None
-    may_use_getattr_dispatch = any(_call_node_may_be_getattr_call(node, function_aliases) for node in call_nodes)
+    resolve_getattr = None
+    if any(_call_node_may_be_getattr_call(node, function_aliases) for node in call_nodes):
+        if parameter_controlled_names is None:
+            parameter_controlled_names = _parameter_controlled_names(function_node)
+        resolve_getattr = _getattr_dispatch_resolver(
+            function_node, call_nodes, module_name, function_aliases, local_defs, parameter_controlled_names, class_name
+        )
     for node in call_nodes:
-        if may_use_getattr_dispatch:
-            if parameter_controlled_names is None:
-                parameter_controlled_names = _parameter_controlled_names(function_node)
-            if _is_controlled_direct_getattr_dispatch(
-                node,
-                module_name,
-                function_aliases,
-                local_defs,
-                parameter_controlled_names,
-                class_name=class_name,
-            ):
-                calls.append(_CONTROLLED_GETATTR_DISPATCH_SINK)
+        if resolve_getattr is not None:
+            target = resolve_getattr(node)
+            if target is not None:
+                calls.append(target)
                 continue
-            if isinstance(node.func, ast.Name):
-                if dynamic_getattr_callable_names is None:
-                    if assignment_call_candidates is None:
-                        assignment_call_candidates = _function_assignment_call_candidates(function_node)
-                    dynamic_getattr_callable_names = _controlled_getattr_callable_names(
-                        assignment_call_candidates,
-                        module_name,
-                        function_aliases,
-                        local_defs,
-                        parameter_controlled_names,
-                        class_name=class_name,
-                    )
-                if node.func.id in dynamic_getattr_callable_names and _call_uses_parameter_controlled_argument(
-                    node, parameter_controlled_names
-                ):
-                    calls.append(_CONTROLLED_GETATTR_DISPATCH_SINK)
-                    continue
-                if getattr_default_callable_names is None:
-                    if assignment_call_candidates is None:
-                        assignment_call_candidates = _function_assignment_call_candidates(function_node)
-                    getattr_default_callable_names = _getattr_default_callable_names(
-                        assignment_call_candidates,
-                        call_nodes,
-                        module_name,
-                        function_aliases,
-                        local_defs,
-                        class_name=class_name,
-                    )
-                fallback_target = getattr_default_callable_names.get(node.func.id)
-                if fallback_target is not None:
-                    calls.append(fallback_target)
-                    continue
-            elif isinstance(node.func, ast.Call):
-                fallback_target = _getattr_default_callable_target(
-                    node.func,
-                    module_name,
-                    function_aliases,
-                    local_defs,
-                    class_name=class_name,
-                )
-                if fallback_target is not None:
-                    calls.append(fallback_target)
-                    continue
         resolved = _resolve_expr(node.func, module_name, function_aliases, local_defs, class_name)
         if resolved is not None:
             if _is_tcl_interpreter_dispatch_call(resolved):
@@ -10094,12 +9908,7 @@ def _calls_in_function(
                     tcl_command_controlled_names,
                 ):
                     continue
-            if _is_file_write_call(resolved):
-                if parameter_controlled_names is None:
-                    parameter_controlled_names = _parameter_controlled_names(function_node)
-                if not _call_uses_parameter_controlled_argument(node, parameter_controlled_names):
-                    continue
-            if resolved.endswith(_SUBPROCESS_DISPATCH_SUFFIXES):
+            if _is_file_write_call(resolved) or resolved.endswith(_SUBPROCESS_DISPATCH_SUFFIXES):
                 if parameter_controlled_names is None:
                     parameter_controlled_names = _parameter_controlled_names(function_node)
                 if not _call_uses_parameter_controlled_argument(node, parameter_controlled_names):
@@ -10234,97 +10043,63 @@ def _call_node_may_be_getattr_call(call_node: ast.Call, aliases: Mapping[str, st
     return False
 
 
-def _is_controlled_direct_getattr_dispatch(
-    call_node: ast.Call,
-    module_name: str,
-    aliases: dict[str, str],
-    local_defs: set[str],
-    controlled_names: set[str],
-    *,
-    class_name: str | None,
-) -> bool:
-    if not isinstance(call_node.func, ast.Call):
-        return False
-    return _controlled_getattr_call(
-        call_node.func,
-        module_name,
-        aliases,
-        local_defs,
-        controlled_names,
-        class_name=class_name,
-    ) and _call_uses_parameter_controlled_argument(call_node, controlled_names)
-
-
-def _controlled_getattr_callable_names(
-    assignment_call_candidates: tuple[tuple[set[str], ast.Call], ...],
-    module_name: str,
-    aliases: dict[str, str],
-    local_defs: set[str],
-    controlled_names: set[str],
-    *,
-    class_name: str | None,
-) -> set[str]:
-    callable_names: set[str] = set()
-    for targets, value in assignment_call_candidates:
-        if _controlled_getattr_call(
-            value,
-            module_name,
-            aliases,
-            local_defs,
-            controlled_names,
-            class_name=class_name,
-        ):
-            callable_names.update(targets)
-    return callable_names
-
-
-def _controlled_getattr_call(
-    call_node: ast.Call,
-    module_name: str,
-    aliases: dict[str, str],
-    local_defs: set[str],
-    controlled_names: set[str],
-    *,
-    class_name: str | None,
-) -> bool:
-    resolved = _resolve_expr(call_node.func, module_name, aliases, local_defs, class_name)
-    if resolved not in {"getattr", "builtins.getattr"}:
-        return False
-    if len(call_node.args) < 2:
-        return False
-    return _expr_uses_names(call_node.args[1], controlled_names)
-
-
-def _getattr_default_callable_names(
-    assignment_call_candidates: tuple[tuple[set[str], ast.Call], ...],
+def _getattr_dispatch_resolver(
+    function_node: ast.FunctionDef | ast.AsyncFunctionDef,
     call_nodes: tuple[ast.Call, ...],
     module_name: str,
     aliases: dict[str, str],
     local_defs: set[str],
-    *,
+    controlled_names: set[str],
     class_name: str | None,
-) -> dict[str, str]:
-    called_names = {node.func.id for node in call_nodes if isinstance(node.func, ast.Name)}
-    if not called_names:
-        return {}
+) -> Callable[[ast.Call], str | None]:
+    controlled_targets: set[str] | None = None
+    pending_defaults: list[tuple[set[str], ast.expr]] = []
+    defaults: dict[str, str] = {}
 
-    callable_names: dict[str, str] = {}
-    for targets, value in assignment_call_candidates:
-        target_names = targets & called_names
-        if not target_names:
-            continue
-        fallback_target = _getattr_default_callable_target(
-            value,
-            module_name,
-            aliases,
-            local_defs,
-            class_name=class_name,
-        )
-        if fallback_target is None:
-            continue
-        for target_name in sorted(target_names):
-            callable_names[target_name] = fallback_target
-    return callable_names
+    def getattr_dispatch(call: ast.Call) -> tuple[bool, ast.expr | None]:
+        resolved = _resolve_expr(call.func, module_name, aliases, local_defs, class_name)
+        if resolved not in {"getattr", "builtins.getattr"} or len(call.args) < 2:
+            return False, None
+        return _expr_uses_names(call.args[1], controlled_names), call.args[2] if len(call.args) >= 3 else None
+
+    def resolve_defaults() -> None:
+        called = {node.func.id for node in call_nodes if isinstance(node.func, ast.Name)}
+        for targets, fallback in pending_defaults:
+            names = targets & called
+            if not names:
+                continue
+            target = _resolve_expr(fallback, module_name, aliases, local_defs, class_name)
+            if target is not None:
+                for name in sorted(names):
+                    defaults[name] = target
+        pending_defaults.clear()
+
+    def resolve(node: ast.Call) -> str | None:
+        nonlocal controlled_targets
+        if isinstance(node.func, ast.Call):
+            controlled, fallback = getattr_dispatch(node.func)
+            if controlled and _call_uses_parameter_controlled_argument(node, controlled_names):
+                return _CONTROLLED_GETATTR_DISPATCH_SINK
+            if fallback is not None:
+                return _resolve_expr(fallback, module_name, aliases, local_defs, class_name)
+        elif isinstance(node.func, ast.Name):
+            if controlled_targets is None:
+                controlled_targets = set()
+                for targets, value in _function_assignment_call_candidates(function_node):
+                    controlled, fallback = getattr_dispatch(value)
+                    if controlled:
+                        controlled_targets.update(targets)
+                    if fallback is not None:
+                        pending_defaults.append((targets, fallback))
+            if node.func.id in controlled_targets and _call_uses_parameter_controlled_argument(node, controlled_names):
+                return _CONTROLLED_GETATTR_DISPATCH_SINK
+            # A deep unused default must not prevent reporting controlled dispatch.
+            if pending_defaults:
+                resolve_defaults()
+            return defaults.get(node.func.id)
+        return None
+
+    return resolve
 
 
 @_register_source_sensitive_cache
@@ -10352,20 +10127,6 @@ def _function_assignment_call_candidates(
         for node in _function_assignments(function_node)
         if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call)
     )
-
-
-def _getattr_default_callable_target(
-    call_node: ast.Call,
-    module_name: str,
-    aliases: dict[str, str],
-    local_defs: set[str],
-    *,
-    class_name: str | None,
-) -> str | None:
-    resolved = _resolve_expr(call_node.func, module_name, aliases, local_defs, class_name)
-    if resolved not in {"getattr", "builtins.getattr"} or len(call_node.args) < 3:
-        return None
-    return _resolve_expr(call_node.args[2], module_name, aliases, local_defs, class_name)
 
 
 def _collect_function_instance_aliases(

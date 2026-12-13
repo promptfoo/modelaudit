@@ -49,6 +49,8 @@ from .huggingface_paths import (
 )
 
 if TYPE_CHECKING:
+    from huggingface_hub import HfApi
+
     from ...scanner_results import ScanResult
 
 logger = logging.getLogger(__name__)
@@ -300,10 +302,8 @@ class _SparseRangeReader:
 @dataclass(frozen=True)
 class _HuggingFaceStrictRangeRead:
     data: bytes
-    total_size: int
     validator: str
     final_url: str
-    bytes_transferred: int
 
 
 class _HuggingFaceRangeBudgetExceeded(ValueError):
@@ -386,10 +386,10 @@ def _range_response_validator(headers: Any) -> str:
 
 def _parse_strict_content_range(
     response: Any,
-    expected_size: int | None,
+    expected_size: int,
     max_bytes: int,
     start_offset: int,
-) -> tuple[int, int]:
+) -> int:
     content_range = response.headers.get("Content-Range", "")
     match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range.strip(), flags=re.IGNORECASE)
     if match is None:
@@ -397,12 +397,12 @@ def _parse_strict_content_range(
     reported_start, end_offset, total_size = (int(value) for value in match.groups())
     if reported_start != start_offset:
         raise ValueError("Hugging Face range response returned an unexpected start offset")
-    if expected_size is not None and total_size != expected_size:
+    if total_size != expected_size:
         raise ValueError("Hugging Face range response size changed during header scan")
     expected_bytes = min(max(total_size - start_offset, 0), max_bytes)
     if end_offset - start_offset + 1 != expected_bytes:
         raise ValueError("Hugging Face range response returned an unexpected byte range")
-    return expected_bytes, total_size
+    return expected_bytes
 
 
 def _interrupt_huggingface_range_response(response: Any) -> None:
@@ -459,11 +459,11 @@ def _read_huggingface_strict_range(
     revision: str,
     max_bytes: int,
     *,
-    expected_size: int | None,
+    expected_size: int,
     deadline: float | None,
     start_offset: int = 0,
 ) -> _HuggingFaceStrictRangeRead:
-    """Read a trusted prefix range and reject ambiguous range or object identity semantics."""
+    """Read a trusted range and reject ambiguous range or object identity semantics."""
     if max_bytes <= 0 or start_offset < 0:
         raise ValueError("Hugging Face range read size must be positive")
 
@@ -524,7 +524,7 @@ def _read_huggingface_strict_range(
         content_encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
         if content_encoding not in {"", "identity"}:
             raise ValueError("Hugging Face range response used encoded content")
-        expected_bytes, total_size = _parse_strict_content_range(response, expected_size, max_bytes, start_offset)
+        expected_bytes = _parse_strict_content_range(response, expected_size, max_bytes, start_offset)
         content_length = response.headers.get("Content-Length")
         if content_length is not None:
             try:
@@ -567,13 +567,7 @@ def _read_huggingface_strict_range(
         finally:
             if deadline_timer is not None:
                 deadline_timer.cancel()
-        return _HuggingFaceStrictRangeRead(
-            data=data,
-            total_size=total_size,
-            validator=validator,
-            final_url=response.url,
-            bytes_transferred=len(data),
-        )
+        return _HuggingFaceStrictRangeRead(data, validator, response.url)
 
 
 def _remote_safetensors_failure_result(
@@ -748,14 +742,12 @@ def _remote_safetensors_gzip_overlap_state(prefix: bytes, *, sample_is_prefix: b
 
 def _remote_safetensors_structural_overlap_scanner_ids(
     prefix: bytes,
-    active_scanner_ids: Collection[str],
+    active: set[str],
     *,
     file_size: int,
-    include_pickle: bool,
-) -> list[str]:
+) -> set[str]:
     from ..file.detection import classify_safetensors_pickle_overlap_sample, find_structural_torch7_offset
 
-    active = {str(scanner_id).lower() for scanner_id in active_scanner_ids}
     matched: set[str] = set()
     if (
         "compressed" in active
@@ -768,11 +760,11 @@ def _remote_safetensors_structural_overlap_scanner_ids(
         matched.add("compressed")
     if "torch7" in active and find_structural_torch7_offset(prefix[:_HF_SAFETENSORS_TORCH7_PROBE_BYTES]) == 0:
         matched.add("torch7")
-    if include_pickle and "pickle" in active:
+    if "pickle" in active:
         pickle_state = classify_safetensors_pickle_overlap_sample(prefix, file_size=file_size)
         if pickle_state is not False:
             matched.add("pickle")
-    return sorted(matched)
+    return matched
 
 
 def _active_safetensors_overlap_scanner_ids(active_scanner_ids: Collection[str] | None) -> set[str]:
@@ -863,6 +855,7 @@ def _scan_remote_huggingface_safetensors_header(
     active_scanner_ids: Collection[str] | None = None,
 ) -> Any:
     """Inspect one remote SafeTensors header without downloading tensor payload bytes."""
+    from ...scanner_selection import scanner_ids_for_detected_format
     from ...scanners.base import FORMAT_VALIDATION_CONFIG_KEY
     from ...scanners.safetensors_scanner import (
         _REMOTE_HEADER_BYTES_SCANNED_CONFIG_KEY,
@@ -875,215 +868,112 @@ def _scan_remote_huggingface_safetensors_header(
     source_path = f"hf://{repo_id}@{revision}/{filename}"
     caller_scanner_config = dict(scanner_config or {})
     max_header_bytes = int(caller_scanner_config.get("max_safetensors_header_bytes", MAX_HEADER_BYTES))
-    total_bytes_transferred = 0
+    bytes_transferred = 0
+
+    def read(offset: int, size: int, budget_error: str) -> _HuggingFaceStrictRangeRead:
+        nonlocal bytes_transferred
+        if max_transferred_bytes is not None and bytes_transferred + size > max_transferred_bytes:
+            raise _HuggingFaceRangeBudgetExceeded(budget_error)
+        response = _read_huggingface_strict_range(
+            repo_id, filename, revision, size, expected_size=declared_size, deadline=deadline, start_offset=offset
+        )
+        # Even rejected validators and retries consume the transfer budget.
+        bytes_transferred += len(response.data)
+        return response
+
     for attempt in range(_HF_SAFETENSORS_RANGE_ATTEMPTS):
-        attempt_bytes_transferred = 0
-        payload_probe = b""
-        tail_probe = b""
-        tail_probe_start = declared_size
-        sparse_overlap_probes: list[tuple[int, bytes]] = []
-        header_range: _HuggingFaceStrictRangeRead | None = None
-        frame_probe = b""
-        covered_prefix = b""
-        sparse_ranges: list[tuple[int, bytes]] = []
         temp_path: str | None = None
         try:
-            if max_transferred_bytes is not None and total_bytes_transferred + 8 > max_transferred_bytes:
-                raise _HuggingFaceRangeBudgetExceeded("remote SafeTensors header length read exceeds max-size budget")
-            first_range = _read_huggingface_strict_range(
-                repo_id,
-                filename,
-                revision,
-                8,
-                expected_size=declared_size,
-                deadline=deadline,
-            )
-            attempt_bytes_transferred += first_range.bytes_transferred
-            if len(first_range.data) != 8:
+            first = read(0, 8, "remote SafeTensors header length read exceeds max-size budget")
+            frame = first.data
+            if len(frame) != 8:
                 raise ValueError("SafeTensors header length range returned a short body")
 
-            header_len = struct.unpack("<Q", first_range.data)[0]
-            header_payload = first_range.data
-            final_url = first_range.final_url
-            validator = first_range.validator
-            active_overlap_scanner_ids = _active_safetensors_overlap_scanner_ids(active_scanner_ids)
-            overlap_scanner_ids: list[str] = []
-            if 0 < header_len <= max_header_bytes and header_len <= declared_size - 8:
-                projected_bytes = total_bytes_transferred + attempt_bytes_transferred + 8 + header_len
-                if max_transferred_bytes is not None and projected_bytes > max_transferred_bytes:
-                    raise _HuggingFaceRangeBudgetExceeded("remote SafeTensors header range exceeds max-size budget")
-                header_range = _read_huggingface_strict_range(
-                    repo_id,
-                    filename,
-                    revision,
-                    8 + header_len,
-                    expected_size=declared_size,
-                    deadline=deadline,
-                )
-                attempt_bytes_transferred += header_range.bytes_transferred
-                if header_range.data[:8] != first_range.data:
+            header_len = struct.unpack("<Q", frame)[0]
+            active = _active_safetensors_overlap_scanner_ids(active_scanner_ids)
+            valid_length = 0 < header_len <= max_header_bytes and header_len <= declared_size - 8
+            header = first
+            if valid_length:
+                header = read(0, 8 + header_len, "remote SafeTensors header range exceeds max-size budget")
+                if header.data[:8] != frame:
                     raise ValueError("Hugging Face SafeTensors header prefix changed between range reads")
-                if header_range.validator != first_range.validator:
+                if header.validator != first.validator:
                     raise ValueError("Hugging Face SafeTensors object validator changed during header scan")
-                if header_range.total_size != first_range.total_size:
-                    raise ValueError("Hugging Face SafeTensors declared size changed during header scan")
-                header_payload = header_range.data
-                final_url = header_range.final_url
-                validator = header_range.validator
+                frame = header.data
+            final_url = header.final_url
+            validator = header.validator
+            del header
+            before_overlap = bytes_transferred
+            overlap_ids: set[str] = set()
+            sparse: list[tuple[int, bytes]] = []
+            zip_ids = active.intersection(scanner_ids_for_detected_format("zip")) if active else set()
+            if valid_length and active and declared_size > len(frame):
+                payload = read(
+                    len(frame),
+                    min(declared_size - len(frame), _HF_SAFETENSORS_OVERLAP_PROBE_BYTES),
+                    "remote SafeTensors overlap probe exceeds max-size budget",
+                )
+                if payload.validator != validator:
+                    raise ValueError("Hugging Face SafeTensors object validator changed during overlap probe")
+                frame += payload.data
+                del payload
 
-                payload_size = declared_size - (8 + header_len)
-                if payload_size > 0 and active_overlap_scanner_ids:
-                    payload_probe_size = min(payload_size, _HF_SAFETENSORS_OVERLAP_PROBE_BYTES)
-                    projected_bytes = total_bytes_transferred + attempt_bytes_transferred + payload_probe_size
-                    if max_transferred_bytes is not None and projected_bytes > max_transferred_bytes:
-                        raise _HuggingFaceRangeBudgetExceeded(
-                            "remote SafeTensors overlap probe exceeds max-size budget"
-                        )
-                    payload_range = _read_huggingface_strict_range(
-                        repo_id,
-                        filename,
-                        revision,
-                        payload_probe_size,
-                        expected_size=declared_size,
-                        deadline=deadline,
-                        start_offset=8 + header_len,
+                if "keras_h5" in active:
+                    from ..file.hdf5 import (
+                        HDF5_SUPERBLOCK_PROBE_BYTES,
+                        has_plausible_hdf5_superblock,
+                        hdf5_signature_offsets,
                     )
-                    attempt_bytes_transferred += payload_range.bytes_transferred
-                    if payload_range.validator != first_range.validator:
-                        raise ValueError("Hugging Face SafeTensors object validator changed during overlap probe")
-                    payload_probe = payload_range.data
 
-                    if "keras_h5" in active_overlap_scanner_ids:
-                        from ..file.hdf5 import (
-                            HDF5_SUPERBLOCK_PROBE_BYTES,
-                            has_plausible_hdf5_superblock,
-                            hdf5_signature_offsets,
-                        )
-
-                        covered_prefix_end = 8 + header_len + len(payload_probe)
-                        covered_prefix = header_payload + payload_probe
-                        for signature_offset in hdf5_signature_offsets(
-                            declared_size,
-                            max_signature_scan_bytes=None,
-                        ):
-                            probe_size = min(HDF5_SUPERBLOCK_PROBE_BYTES, declared_size - signature_offset)
-                            if signature_offset + probe_size <= covered_prefix_end:
-                                if has_plausible_hdf5_superblock(
-                                    covered_prefix[signature_offset : signature_offset + probe_size],
-                                    signature_offset,
-                                    declared_size,
-                                ):
-                                    overlap_scanner_ids = sorted({*overlap_scanner_ids, "keras_h5"})
-                                    break
-                                continue
-                            projected_bytes = total_bytes_transferred + attempt_bytes_transferred + probe_size
-                            if max_transferred_bytes is not None and projected_bytes > max_transferred_bytes:
-                                raise _HuggingFaceRangeBudgetExceeded(
-                                    "remote SafeTensors HDF5 overlap probes exceed max-size budget"
-                                )
-                            hdf5_range = _read_huggingface_strict_range(
-                                repo_id,
-                                filename,
-                                revision,
-                                probe_size,
-                                expected_size=declared_size,
-                                deadline=deadline,
-                                start_offset=signature_offset,
+                    for offset in hdf5_signature_offsets(declared_size, max_signature_scan_bytes=None):
+                        size = min(HDF5_SUPERBLOCK_PROBE_BYTES, declared_size - offset)
+                        if offset + size <= len(frame):
+                            probe = frame[offset : offset + size]
+                        else:
+                            response = read(
+                                offset, size, "remote SafeTensors HDF5 overlap probes exceed max-size budget"
                             )
-                            attempt_bytes_transferred += hdf5_range.bytes_transferred
-                            if hdf5_range.validator != first_range.validator:
+                            if response.validator != validator:
                                 raise ValueError(
                                     "Hugging Face SafeTensors object validator changed during HDF5 overlap probe"
                                 )
-                            sparse_overlap_probes.append((signature_offset, hdf5_range.data))
-                            if has_plausible_hdf5_superblock(
-                                hdf5_range.data,
-                                signature_offset,
-                                declared_size,
-                            ):
-                                overlap_scanner_ids = sorted({*overlap_scanner_ids, "keras_h5"})
-                                break
+                            probe = response.data
+                            sparse.append((offset, probe))
+                        if has_plausible_hdf5_superblock(probe, offset, declared_size):
+                            overlap_ids.add("keras_h5")
+                            break
 
-                    zip_overlap_scanner_ids = active_overlap_scanner_ids.intersection(
-                        _hf_route_scanner_ids_for_formats(frozenset({"zip"}))
+                if zip_ids and declared_size > len(frame):
+                    size = min(declared_size - len(frame), _HF_SAFETENSORS_OVERLAP_TAIL_PROBE_BYTES)
+                    tail = read(
+                        declared_size - size, size, "remote SafeTensors overlap tail probe exceeds max-size budget"
                     )
-                    payload_probe_end = 8 + header_len + len(payload_probe)
-                    if zip_overlap_scanner_ids and declared_size > payload_probe_end:
-                        tail_probe_size = min(
-                            declared_size - payload_probe_end,
-                            _HF_SAFETENSORS_OVERLAP_TAIL_PROBE_BYTES,
-                        )
-                        tail_probe_start = declared_size - tail_probe_size
-                        projected_bytes = total_bytes_transferred + attempt_bytes_transferred + tail_probe_size
-                        if max_transferred_bytes is not None and projected_bytes > max_transferred_bytes:
-                            raise _HuggingFaceRangeBudgetExceeded(
-                                "remote SafeTensors overlap tail probe exceeds max-size budget"
-                            )
-                        tail_range = _read_huggingface_strict_range(
-                            repo_id,
-                            filename,
-                            revision,
-                            tail_probe_size,
-                            expected_size=declared_size,
-                            deadline=deadline,
-                            start_offset=tail_probe_start,
-                        )
-                        attempt_bytes_transferred += tail_range.bytes_transferred
-                        if tail_range.validator != first_range.validator:
-                            raise ValueError(
-                                "Hugging Face SafeTensors object validator changed during overlap tail probe"
-                            )
-                        tail_probe = tail_range.data
+                    if tail.validator != validator:
+                        raise ValueError("Hugging Face SafeTensors object validator changed during overlap tail probe")
+                    # The more specific HDF5 ranges take precedence over overlapping tail bytes.
+                    sparse.insert(0, (declared_size - size, tail.data))
+                    del tail
 
-                if active_overlap_scanner_ids:
-                    frame_probe = header_payload + payload_probe
-                    structural_overlap_scanner_ids = _remote_safetensors_structural_overlap_scanner_ids(
-                        frame_probe,
-                        active_overlap_scanner_ids,
-                        file_size=declared_size,
-                        include_pickle=True,
-                    )
-                    overlap_scanner_ids = sorted({*overlap_scanner_ids, *structural_overlap_scanner_ids})
+            if valid_length and active:
+                overlap_ids.update(
+                    _remote_safetensors_structural_overlap_scanner_ids(frame, active, file_size=declared_size)
+                )
 
-            bytes_transferred = total_bytes_transferred + attempt_bytes_transferred
             with tempfile.NamedTemporaryFile(
                 prefix="modelaudit_hf_safetensors_",
                 suffix=".safetensors",
                 delete=False,
             ) as temp_file:
                 temp_path = temp_file.name
-                temp_file.write(header_payload)
-                temp_file.write(payload_probe)
+                temp_file.write(frame)
 
-            if active_overlap_scanner_ids:
+            if active:
                 import zipfile
 
-                sparse_ranges = [
-                    (0, header_payload),
-                    (len(header_payload), payload_probe),
-                    (tail_probe_start, tail_probe),
-                    *sparse_overlap_probes,
-                ]
-                if zipfile.is_zipfile(_SparseRangeReader(declared_size, sparse_ranges)):
-                    overlap_scanner_ids = sorted(
-                        set(overlap_scanner_ids).union(
-                            active_overlap_scanner_ids.intersection(
-                                _hf_route_scanner_ids_for_formats(frozenset({"zip"}))
-                            )
-                        )
-                    )
-
-            tensor_payload_bytes_downloaded = (
-                len(payload_probe) + len(tail_probe) + sum(len(probe_bytes) for _, probe_bytes in sparse_overlap_probes)
-            )
-            header_payload = b""
-            header_range = None
-            frame_probe = b""
-            covered_prefix = b""
-            sparse_ranges.clear()
-            payload_probe = b""
-            tail_probe = b""
-            sparse_overlap_probes.clear()
+                if zipfile.is_zipfile(_SparseRangeReader(declared_size, [(0, frame), *sparse])):
+                    overlap_ids.update(zip_ids)
+            del frame, sparse
+            tensor_payload_bytes_downloaded = bytes_transferred - before_overlap
 
             integrity_details: dict[str, Any] = {
                 "hf_repo_id": repo_id,
@@ -1136,7 +1026,8 @@ def _scan_remote_huggingface_safetensors_header(
             )
             if shard_details is not None:
                 _record_remote_shard_coverage(result, source_path, shard_details)
-            if overlap_scanner_ids:
+            if overlap_ids:
+                overlap_scanner_ids = sorted(overlap_ids)
                 result.metadata["remote_overlap_scanner_ids"] = overlap_scanner_ids
                 _mark_remote_safetensors_overlap_incomplete(
                     result,
@@ -1148,8 +1039,7 @@ def _scan_remote_huggingface_safetensors_header(
             return result
         except Exception as exc:
             if isinstance(exc, _HuggingFaceStrictRangeError):
-                attempt_bytes_transferred += exc.bytes_transferred
-            total_bytes_transferred += attempt_bytes_transferred
+                bytes_transferred += exc.bytes_transferred
             if not _is_retryable_huggingface_range_error(exc) or attempt + 1 >= _HF_SAFETENSORS_RANGE_ATTEMPTS:
                 reason = (
                     "remote_safetensors_header_max_size_exceeded"
@@ -1161,7 +1051,7 @@ def _scan_remote_huggingface_safetensors_header(
                     filename,
                     revision,
                     declared_size=declared_size,
-                    bytes_transferred=total_bytes_transferred,
+                    bytes_transferred=bytes_transferred,
                     reason=reason,
                     error=exc,
                 )
@@ -1190,7 +1080,7 @@ def _remote_safetensors_filename_shard_details_by_file(
     header_files = set(model_files)
     selected = header_files if selected_filenames is None else set(selected_filenames)
     for filename in repo_files:
-        parsed = _parse_hf_safetensors_shard(filename) or _parse_hf_safetensors_shard_shape(filename)
+        parsed = _parse_hf_safetensors_shard_shape(filename)
         if parsed is None:
             continue
         stem, shard_index, expected_total = parsed
@@ -1251,6 +1141,11 @@ def _remote_safetensors_filename_shard_details_by_file(
 def _remote_index_parent_prefix(index_filename: str) -> str:
     parent = PurePosixPath(index_filename).parent
     return "" if parent.as_posix() == "." else f"{parent.as_posix().rstrip('/')}/"
+
+
+def _index_covers_selected_directory(index_filename: str, selected_files: Collection[str]) -> bool:
+    parent = _remote_index_parent_prefix(index_filename)
+    return any(not parent or filename.startswith(parent) for filename in selected_files)
 
 
 def _remote_safetensors_index_filename_family(
@@ -1480,30 +1375,26 @@ def _remote_safetensors_index_details_by_file(
     *,
     deadline: float | None,
     max_transferred_bytes: int | None,
-    retain_unscoped_failure: Callable[[str, dict[str, Any]], bool] | None = None,
-) -> tuple[dict[str, dict[str, Any]], int, dict[str, bytes], dict[str, dict[str, Any]]]:
-    """Return per-shard details, stopping when an optional failure retainer rejects a result."""
+    retain_unscoped_failure: Callable[[str, dict[str, Any]], bool],
+) -> tuple[dict[str, dict[str, Any]], int, dict[str, bytes]]:
+    """Reconcile indexes until the retainer rejects an unscoped failure."""
     from ...scanners.safetensors_scanner import _safetensors_name_preview
 
     selected_files = set(model_files)
     repo_file_set = set(repo_files)
     if not selected_files:
-        return {}, 0, {}, {}
+        return {}, 0, {}
 
     details_by_file: dict[str, dict[str, Any]] = {}
-    unscoped_failures: dict[str, dict[str, Any]] = {}
 
     def attach_details(filename: str, details: dict[str, Any]) -> None:
         details_by_file[filename] = _merge_remote_index_details(details_by_file.get(filename), details)
 
     def record_failure(index_filename: str, details: dict[str, Any], scoped_files: Collection[str]) -> bool:
-        if scoped_files:
-            for filename in scoped_files:
-                attach_details(filename, details)
-            return True
-        if retain_unscoped_failure is not None:
+        if not scoped_files:
             return retain_unscoped_failure(index_filename, details)
-        unscoped_failures[index_filename] = dict(details)
+        for filename in scoped_files:
+            attach_details(filename, details)
         return True
 
     total_index_bytes = 0
@@ -1516,34 +1407,26 @@ def _remote_safetensors_index_details_by_file(
             failure = _index_failure_details(index_filename, "index_reconciliation_timed_out")
             record_failure(index_filename, failure, filename_family)
             break
-        parent_prefix = _remote_index_parent_prefix(index_filename)
-        if not any(not parent_prefix or filename.startswith(parent_prefix) for filename in selected_files):
+        if not _index_covers_selected_directory(index_filename, selected_files):
             continue
 
         index_size = path_sizes.get(index_filename)
+        rejection: str | None = None
         if index_size is None:
-            failure = _index_failure_details(index_filename, "missing_index_size")
-            if not record_failure(index_filename, failure, filename_family):
-                break
-            continue
-        if index_size > _MAX_HF_SAFETENSORS_INDEX_BYTES:
-            failure = _index_failure_details(index_filename, "index_exceeds_limit", index_size=index_size)
-            if not record_failure(index_filename, failure, filename_family):
-                break
-            continue
-        if total_index_bytes + index_size > _MAX_HF_SAFETENSORS_INDEX_TOTAL_BYTES:
-            failure = _index_failure_details(
-                index_filename, "aggregate_index_bytes_exceed_limit", index_size=index_size
-            )
-            if not record_failure(index_filename, failure, filename_family):
-                break
-            continue
-        if max_transferred_bytes is not None and total_index_bytes + index_size > max_transferred_bytes:
-            failure = _index_failure_details(index_filename, "index_exceeds_max_size_budget", index_size=index_size)
+            rejection = "missing_index_size"
+        elif index_size > _MAX_HF_SAFETENSORS_INDEX_BYTES:
+            rejection = "index_exceeds_limit"
+        elif total_index_bytes + index_size > _MAX_HF_SAFETENSORS_INDEX_TOTAL_BYTES:
+            rejection = "aggregate_index_bytes_exceed_limit"
+        elif max_transferred_bytes is not None and total_index_bytes + index_size > max_transferred_bytes:
+            rejection = "index_exceeds_max_size_budget"
+        if rejection is not None:
+            failure = _index_failure_details(index_filename, rejection, index_size=index_size)
             if not record_failure(index_filename, failure, filename_family):
                 break
             continue
 
+        assert index_size is not None
         index_bytes_transferred = 0
         try:
             index_range = _read_huggingface_strict_range(
@@ -1554,8 +1437,8 @@ def _remote_safetensors_index_details_by_file(
                 expected_size=index_size,
                 deadline=deadline,
             )
-            index_bytes_transferred = index_range.bytes_transferred
-            total_index_bytes += index_range.bytes_transferred
+            index_bytes_transferred = len(index_range.data)
+            total_index_bytes += index_bytes_transferred
             acquired_index_bytes[index_filename] = index_range.data
             (
                 parsed,
@@ -1655,7 +1538,7 @@ def _remote_safetensors_index_details_by_file(
             failure = _index_failure_details(
                 index_filename,
                 "index_reconciliation_timed_out",
-                bytes_transferred=index_range.bytes_transferred,
+                bytes_transferred=index_bytes_transferred,
                 index_size=index_size,
             )
             scoped_files = filename_family.union(referenced_by_file).intersection(selected_files)
@@ -1690,22 +1573,13 @@ def _remote_safetensors_index_details_by_file(
                 filename: _tensor_name_digest(tensors, deadline=deadline)
                 for filename, tensors in referenced_by_file.items()
             }
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("SafeTensors index reconciliation timed out")
         except TimeoutError:
             failure = _index_failure_details(
                 index_filename,
                 "index_reconciliation_timed_out",
-                bytes_transferred=index_range.bytes_transferred,
-                index_size=index_size,
-            )
-            if not record_failure(index_filename, failure, filename_family.union(selected_referenced)):
-                break
-            continue
-
-        if deadline is not None and time.monotonic() >= deadline:
-            failure = _index_failure_details(
-                index_filename,
-                "index_reconciliation_timed_out",
-                bytes_transferred=index_range.bytes_transferred,
+                bytes_transferred=index_bytes_transferred,
                 index_size=index_size,
             )
             if not record_failure(index_filename, failure, filename_family.union(selected_referenced)):
@@ -1725,7 +1599,7 @@ def _remote_safetensors_index_details_by_file(
             "index_complete": index_complete,
             "index_manifest": index_filename,
             "index_declared_size": index_size,
-            "index_bytes_transferred": index_range.bytes_transferred,
+            "index_bytes_transferred": index_bytes_transferred,
             "index_object_validator": index_range.validator,
             "index_final_host": urlparse(index_range.final_url).hostname,
             "index_weight_map_tensor_count": len(weight_map_items),
@@ -1769,7 +1643,7 @@ def _remote_safetensors_index_details_by_file(
             if duplicate_keys or invalid_entry_count or invalid_total_size or not selected_referenced
             else selected_referenced
         )
-        if not attach_filenames and not index_complete and not record_failure(index_filename, common_details, ()):
+        if not attach_filenames and not retain_unscoped_failure(index_filename, common_details):
             break
         for filename in attach_filenames:
             details = dict(common_details)
@@ -1792,7 +1666,7 @@ def _remote_safetensors_index_details_by_file(
             details["index_tensor_names_digest"] = tensor_digests_by_file.get(filename, _tensor_name_digest(()))
             attach_details(filename, details)
 
-    return details_by_file, total_index_bytes, acquired_index_bytes, unscoped_failures
+    return details_by_file, total_index_bytes, acquired_index_bytes
 
 
 def _combine_remote_safetensors_shard_details(
@@ -1827,44 +1701,10 @@ def _combine_remote_safetensors_shard_details(
     return details_by_file
 
 
-def _remote_safetensors_shard_details_by_file(
-    repo_id: str,
-    model_files: list[str],
-    repo_files: list[str],
-    revision: str,
-    path_sizes: dict[str, int | None],
-    *,
-    deadline: float | None,
-    max_transferred_bytes: int | None,
-    retain_unscoped_failure: Callable[[str, dict[str, Any]], bool] | None = None,
-    selected_filenames: Collection[str] | None = None,
-) -> tuple[dict[str, dict[str, Any]], int, dict[str, bytes], dict[str, dict[str, Any]]]:
-    """Return per-shard remote coverage details from filenames and index manifests."""
-    filename_details = _remote_safetensors_filename_shard_details_by_file(
-        model_files, repo_files, selected_filenames=selected_filenames
-    )
-    index_details, index_bytes, acquired_index_bytes, unscoped_failures = _remote_safetensors_index_details_by_file(
-        repo_id,
-        sorted(set(model_files).union(filename_details)),
-        repo_files,
-        revision,
-        path_sizes,
-        deadline=deadline,
-        max_transferred_bytes=max_transferred_bytes,
-        retain_unscoped_failure=retain_unscoped_failure,
-    )
-    return (
-        _combine_remote_safetensors_shard_details(filename_details, index_details),
-        index_bytes,
-        acquired_index_bytes,
-        unscoped_failures,
-    )
-
-
 @dataclass
 class _HuggingFaceStreamingSelection:
     filenames: list[str]
-    content_route_formats: dict[str, str] = field(default_factory=dict)
+    content_route_formats: dict[str, str]
 
 
 def _check_hf_acquisition_interrupted(repo_id: str, deadline: float | None) -> None:
@@ -1918,19 +1758,6 @@ def _parse_huggingface_response_file_size(response: Any, bytes_read: int, max_by
     return None
 
 
-def _huggingface_sample_is_prefix(
-    budget: _HuggingFaceProbeBudget,
-    filename: str,
-    probe: bytes,
-    fallback_limit: int,
-) -> bool:
-    """Return whether a bounded probe is known or conservatively assumed to be partial."""
-    file_size = budget.file_sizes.get(filename)
-    if file_size is not None:
-        return file_size > len(probe)
-    return len(probe) >= fallback_limit
-
-
 def _format_huggingface_exception_label(exc: Exception) -> str:
     """Return a compact exception label that preserves HTTP status."""
     status_code = getattr(getattr(exc, "response", None), "status_code", None)
@@ -1951,249 +1778,117 @@ def _get_model_extensions() -> set[str]:
     return get_model_extensions()
 
 
-def _read_huggingface_prefix(
-    repo_id: str,
-    filename: str,
-    revision: str,
-    budget: _HuggingFaceProbeBudget,
-    max_bytes: int,
-) -> bytes:
-    """Read a bounded remote prefix for selective content routing."""
-    cached_prefix = budget.prefixes.get(filename, b"")
-    known_size = budget.file_sizes.get(filename)
-    if len(cached_prefix) >= max_bytes or (known_size is not None and len(cached_prefix) >= known_size):
-        return cached_prefix[:max_bytes]
+@dataclass(frozen=True)
+class _HuggingFaceProbe:
+    """Bounded routing reads for one repository member against a shared acquisition budget."""
 
-    reserved_bytes = min(max_bytes, known_size) if known_size is not None else max_bytes
-    budget.reserve(repo_id, reserved_bytes)
-    try:
-        import requests
-        from huggingface_hub import hf_hub_url
-        from huggingface_hub.utils import build_hf_headers
+    repo_id: str
+    filename: str
+    revision: str
+    budget: _HuggingFaceProbeBudget
 
-        file_url = hf_hub_url(repo_id=repo_id, filename=filename, revision=revision)
-        headers = build_hf_headers(
-            token=None,
-            headers={
-                "Range": f"bytes=0-{max_bytes - 1}",
-                "Accept-Encoding": "identity",
-            },
-        )
-        with requests.get(
-            file_url,
-            headers=headers,
-            stream=True,
-            timeout=budget.request_timeout(repo_id),
-            allow_redirects=True,
-        ) as response:
-            response.raise_for_status()
-            chunks: list[bytes] = []
-            total = 0
-            for chunk in response.iter_content(chunk_size=max_bytes):
-                budget.check_deadline(repo_id)
-                if not chunk:
-                    continue
-                budget.transferred_bytes += len(chunk)
-                chunks.append(chunk)
-                total += len(chunk)
-                if total >= max_bytes:
-                    break
-            prefix = b"".join(chunks)[:max_bytes]
-            file_size = _parse_huggingface_response_file_size(response, len(prefix), max_bytes)
-            if file_size is not None:
-                budget.record_file_size(repo_id, filename, file_size)
-                if file_size <= len(prefix):
-                    budget.refund(reserved_bytes - len(prefix))
-            if len(prefix) > len(cached_prefix):
-                budget.prefixes[filename] = prefix
-        return prefix
-    except Exception as exc:
-        raise ValueError(
-            "Hugging Face selective filtering incomplete: unable to inspect skipped file "
-            f"{repo_id}/{filename} ({_format_huggingface_exception_label(exc)})"
-        ) from exc
+    @property
+    def file_size(self) -> int | None:
+        return self.budget.file_sizes.get(self.filename)
 
+    def sample_is_prefix(self, sample: bytes, limit: int) -> bool:
+        size = self.file_size
+        return size > len(sample) if size is not None else len(sample) >= limit
 
-def _read_huggingface_probe(
-    repo_id: str,
-    filename: str,
-    revision: str,
-    budget: _HuggingFaceProbeBudget,
-    prefix: bytes,
-    max_bytes: int,
-) -> bytes:
-    """Return an existing or freshly expanded bounded remote prefix."""
-    if len(prefix) >= max_bytes:
-        return prefix[:max_bytes]
-    return _read_huggingface_prefix(repo_id, filename, revision, budget, max_bytes)
+    def expand(self, sample: bytes, limit: int) -> bytes:
+        """Prefer the supplied sample, even after another detector fetched a larger prefix."""
+        return sample[:limit] if len(sample) >= limit else self.read_prefix(limit)
 
+    def read_prefix(self, limit: int) -> bytes:
+        cached = self.budget.prefixes.get(self.filename, b"")
+        size = self.file_size
+        if len(cached) >= limit or (size is not None and len(cached) >= size):
+            return cached[:limit]
+        return self._read(0, limit, "prefix", size)
 
-def _read_huggingface_probe_range_payload(
-    repo_id: str,
-    filename: str,
-    revision: str,
-    budget: _HuggingFaceProbeBudget,
-    start_offset: int,
-    read_size: int,
-    file_size: int,
-    range_kind: Literal["tail", "range"],
-) -> bytes:
-    """Read and validate an already-reserved bounded remote range."""
-    import requests
-    from huggingface_hub import hf_hub_url
-    from huggingface_hub.utils import build_hf_headers
+    def read_tail(self, prefix: bytes, limit: int) -> bytes:
+        """Fetch the whole tail window even when it overlaps the supplied prefix."""
+        size = self.file_size
+        if size is None or limit <= 0:
+            return b""
+        if size <= len(prefix):
+            return prefix[-limit:]
+        if size <= limit:
+            return self.read_prefix(size)
+        return self._read(size - limit, limit, "tail", size)
 
-    end_offset = start_offset + read_size - 1
-    file_url = hf_hub_url(repo_id=repo_id, filename=filename, revision=revision)
-    headers = build_hf_headers(
-        token=None,
-        headers={
-            "Range": f"bytes={start_offset}-{end_offset}",
-            "Accept-Encoding": "identity",
-        },
-    )
-    with requests.get(
-        file_url,
-        headers=headers,
-        stream=True,
-        timeout=budget.request_timeout(repo_id),
-        allow_redirects=True,
-    ) as response:
-        response.raise_for_status()
-        chunks: list[bytes] = []
-        total = 0
-        for chunk in response.iter_content(chunk_size=read_size):
-            budget.check_deadline(repo_id)
-            if not chunk:
-                continue
-            budget.transferred_bytes += len(chunk)
-            chunks.append(chunk)
-            total += len(chunk)
-            if total >= read_size:
-                break
-        payload = b"".join(chunks)[:read_size]
-        content_range = getattr(response, "headers", {}).get("Content-Range", "")
-        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range.strip(), flags=re.IGNORECASE)
-        if getattr(response, "status_code", None) != 206 or match is None:
-            raise ValueError(f"{range_kind} Hugging Face response omitted a valid Content-Range")
-        reported_start, reported_end, reported_size = (int(value) for value in match.groups())
-        if (
-            reported_start != start_offset
-            or reported_end != end_offset
-            or reported_size != file_size
-            or len(payload) != read_size
-        ):
-            raise ValueError(f"{range_kind} Hugging Face response reported an inconsistent Content-Range")
-    return payload
+    def read_range(self, prefix: bytes, offset: int, limit: int) -> bytes:
+        size = self.file_size
+        if size is None or limit <= 0 or not 0 <= offset < size:
+            return b""
+        end = min(offset + limit, size)
+        local = prefix[offset:end]
+        if end <= len(prefix):
+            return local
+        start = max(offset, len(prefix))
+        return local + self._read(start, end - start, "range", size)
 
+    def _read(self, start: int, limit: int, kind: Literal["prefix", "tail", "range"], size: int | None) -> bytes:
+        budget = self.budget
+        # A known short file reduces the reservation, not the HTTP prefix interval.
+        reserved = min(size, limit) if size is not None else limit
+        budget.reserve(self.repo_id, reserved)
+        try:
+            import requests
+            from huggingface_hub import hf_hub_url
+            from huggingface_hub.utils import build_hf_headers
 
-def _read_huggingface_tail(
-    repo_id: str,
-    filename: str,
-    revision: str,
-    budget: _HuggingFaceProbeBudget,
-    prefix: bytes,
-    max_bytes: int,
-) -> bytes:
-    """Read a bounded remote tail when the earlier prefix proved the file size."""
-    file_size = budget.file_sizes.get(filename)
-    if file_size is None or max_bytes <= 0:
-        return b""
-    if file_size <= len(prefix):
-        return prefix[-max_bytes:]
-
-    read_size = min(file_size, max_bytes)
-    start_offset = file_size - read_size
-    if start_offset == 0:
-        return _read_huggingface_probe(repo_id, filename, revision, budget, prefix, read_size)[-read_size:]
-
-    budget.reserve(repo_id, read_size)
-    try:
-        return _read_huggingface_probe_range_payload(
-            repo_id, filename, revision, budget, start_offset, read_size, file_size, "tail"
-        )
-    except Exception as exc:
-        raise ValueError(
-            "Hugging Face selective filtering incomplete: unable to inspect skipped file "
-            f"{repo_id}/{filename} ({type(exc).__name__})"
-        ) from exc
-
-
-def _read_huggingface_range(
-    repo_id: str,
-    filename: str,
-    revision: str,
-    budget: _HuggingFaceProbeBudget,
-    prefix: bytes,
-    start_offset: int,
-    max_bytes: int,
-) -> bytes:
-    """Read a bounded remote byte range, reusing the cached prefix when possible."""
-    file_size = budget.file_sizes.get(filename)
-    if file_size is None or max_bytes <= 0 or start_offset < 0 or start_offset >= file_size:
-        return b""
-
-    read_size = min(max_bytes, file_size - start_offset)
-    end_offset = start_offset + read_size
-    if end_offset <= len(prefix):
-        return prefix[start_offset:end_offset]
-
-    chunks: list[bytes] = []
-    remote_start = start_offset
-    if start_offset < len(prefix):
-        chunks.append(prefix[start_offset:])
-        remote_start = len(prefix)
-
-    remote_size = read_size - sum(len(chunk) for chunk in chunks)
-    if remote_size <= 0:
-        return b"".join(chunks)[:read_size]
-
-    budget.reserve(repo_id, remote_size)
-    try:
-        chunks.append(
-            _read_huggingface_probe_range_payload(
-                repo_id, filename, revision, budget, remote_start, remote_size, file_size, "range"
+            end = start + limit - 1
+            url = hf_hub_url(repo_id=self.repo_id, filename=self.filename, revision=self.revision)
+            headers = build_hf_headers(
+                token=None, headers={"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
             )
-        )
-        return b"".join(chunks)[:read_size]
-    except Exception as exc:
-        raise ValueError(
-            "Hugging Face selective filtering incomplete: unable to inspect skipped file "
-            f"{repo_id}/{filename} ({type(exc).__name__})"
-        ) from exc
+            with requests.get(
+                url, headers=headers, stream=True, timeout=budget.request_timeout(self.repo_id), allow_redirects=True
+            ) as response:
+                response.raise_for_status()
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in response.iter_content(chunk_size=limit):
+                    budget.check_deadline(self.repo_id)
+                    if not chunk:
+                        continue
+                    budget.transferred_bytes += len(chunk)
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= limit:
+                        break
+                payload = b"".join(chunks)[:limit]
+                if kind == "prefix":
+                    proven_size = _parse_huggingface_response_file_size(response, len(payload), limit)
+                    if proven_size is not None:
+                        budget.record_file_size(self.repo_id, self.filename, proven_size)
+                        if proven_size <= len(payload):
+                            budget.refund(reserved - len(payload))
+                    if len(payload) > len(budget.prefixes.get(self.filename, b"")):
+                        budget.prefixes[self.filename] = payload
+                else:
+                    content_range = getattr(response, "headers", {}).get("Content-Range", "")
+                    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range.strip(), flags=re.IGNORECASE)
+                    if getattr(response, "status_code", None) != 206 or match is None:
+                        raise ValueError(f"{kind} Hugging Face response omitted a valid Content-Range")
+                    if tuple(map(int, match.groups())) != (start, end, size) or len(payload) != limit:
+                        raise ValueError(f"{kind} Hugging Face response reported an inconsistent Content-Range")
+            return payload
+        except Exception as exc:
+            label = _format_huggingface_exception_label(exc) if kind == "prefix" else type(exc).__name__
+            raise ValueError(
+                "Hugging Face selective filtering incomplete: unable to inspect skipped file "
+                f"{self.repo_id}/{self.filename} ({label})"
+            ) from exc
 
 
-def _detect_huggingface_media_route(
-    repo_id: str,
-    filename: str,
-    revision: str,
-    budget: _HuggingFaceProbeBudget,
-    prefix: bytes,
-) -> str | None:
+def _detect_huggingface_media_route(member: _HuggingFaceProbe, prefix: bytes) -> str | None:
     """Route PNG chunk framing or JPEG markers using shared bounded remote reads."""
-    from modelaudit.utils.file.detection import _PNG_SIGNATURE, _find_png_end_with_reader
+    from modelaudit.utils.file.detection import MEDIA_ROUTE_TAIL_READ_BYTES, _detect_seekable_media_route
 
-    if prefix.startswith(_PNG_SIGNATURE):
-        find_media_end = _find_png_end_with_reader
-    else:
-        from modelaudit.utils.file.detection import _find_jpeg_end_with_reader
-
-        if not prefix.startswith(b"\xff\xd8"):
-            return None
-        find_media_end = _find_jpeg_end_with_reader
-
-    from modelaudit.utils.file.detection import (
-        MEDIA_ROUTE_READ_BYTES,
-        MEDIA_ROUTE_TAIL_READ_BYTES,
-        PICKLE_ROUTING_INCONCLUSIVE_FORMAT,
-        VALID_MEDIA_ROUTING_FORMAT,
-        _detect_complete_media_route_from_trailing,
-    )
-
-    file_size = budget.file_sizes.get(filename)
-    if file_size is None:
-        return PICKLE_ROUTING_INCONCLUSIVE_FORMAT
-
+    # Without a known size neither image parser can prove a complete stream.
+    file_size = member.file_size or 0
     tail: bytes | None = None
     tail_start = file_size
     range_windows: list[tuple[int, bytes]] = []
@@ -2204,14 +1899,10 @@ def _detect_huggingface_media_route(
         if end_offset <= len(prefix):
             return prefix[offset:end_offset]
         if tail is None:
-            tail = _read_huggingface_tail(
-                repo_id,
-                filename,
-                revision,
-                budget,
-                prefix,
-                MEDIA_ROUTE_TAIL_READ_BYTES,
-            )
+            try:
+                tail = member.read_tail(prefix, MEDIA_ROUTE_TAIL_READ_BYTES)
+            except ValueError:
+                return b""  # A short read leaves the image proof inconclusive.
             tail_start = file_size - len(tail)
         if tail_start <= offset and end_offset <= tail_start + len(tail):
             return tail[offset - tail_start : end_offset - tail_start]
@@ -2224,35 +1915,17 @@ def _detect_huggingface_media_route(
             if window_start <= offset and end_offset <= window_start + len(window):
                 return window[offset - window_start : end_offset - window_start]
         window_size = min(MEDIA_ROUTE_TAIL_READ_BYTES, file_size - offset)
-        window = _read_huggingface_range(repo_id, filename, revision, budget, prefix, offset, window_size)
+        try:
+            window = member.read_range(prefix, offset, window_size)
+        except ValueError:
+            return b""
         range_windows.append((offset, window))
         return window[:size]
 
-    try:
-        media_end = find_media_end(file_size, read_at)
-    except ValueError:
-        return PICKLE_ROUTING_INCONCLUSIVE_FORMAT
-    if media_end is None:
-        return PICKLE_ROUTING_INCONCLUSIVE_FORMAT
-
-    trailing_size = file_size - media_end
-    if trailing_size <= 0:
-        return VALID_MEDIA_ROUTING_FORMAT
-    read_size = min(trailing_size, MEDIA_ROUTE_READ_BYTES + 1)
-    try:
-        trailing = read_at(media_end, read_size)
-    except ValueError:
-        return PICKLE_ROUTING_INCONCLUSIVE_FORMAT
-    return _detect_complete_media_route_from_trailing(trailing, sample_is_prefix=trailing_size > len(trailing))
+    return _detect_seekable_media_route(prefix, file_size, read_at)
 
 
-def _detect_huggingface_mxnet_symbol_route(
-    repo_id: str,
-    filename: str,
-    revision: str,
-    budget: _HuggingFaceProbeBudget,
-    prefix: bytes,
-) -> str | None:
+def _detect_huggingface_mxnet_symbol_route(member: _HuggingFaceProbe, prefix: bytes) -> str | None:
     """Return a bounded MXNet JSON route for a suffix-skipped remote file."""
     from modelaudit.utils.file.detection import MXNET_SYMBOL_SIGNATURE_READ_BYTES, _detect_mxnet_symbol_prefix_route
 
@@ -2261,27 +1934,16 @@ def _detect_huggingface_mxnet_symbol_route(
         return None
 
     max_probe_size = MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1
-    mxnet_probe = _read_huggingface_probe(repo_id, filename, revision, budget, prefix, max_probe_size)
+    mxnet_probe = member.expand(prefix, max_probe_size)
     mxnet_probe = mxnet_probe[3:] if mxnet_probe.startswith(b"\xef\xbb\xbf") else mxnet_probe
-    if len(mxnet_probe) > MXNET_SYMBOL_SIGNATURE_READ_BYTES:
-        return _detect_mxnet_symbol_prefix_route(
-            mxnet_probe[:MXNET_SYMBOL_SIGNATURE_READ_BYTES],
-            fail_closed_without_hint=True,
-        )
     return _detect_mxnet_symbol_prefix_route(
-        mxnet_probe,
-        sample_is_prefix=len(mxnet_probe) >= max_probe_size,
+        mxnet_probe[:MXNET_SYMBOL_SIGNATURE_READ_BYTES],
+        sample_is_prefix=len(mxnet_probe) > MXNET_SYMBOL_SIGNATURE_READ_BYTES,
         fail_closed_without_hint=True,
     )
 
 
-def _detect_huggingface_xml_model_route(
-    repo_id: str,
-    filename: str,
-    revision: str,
-    budget: _HuggingFaceProbeBudget,
-    prefix: bytes,
-) -> str | None:
+def _detect_huggingface_xml_model_route(member: _HuggingFaceProbe, prefix: bytes) -> str | None:
     """Return a bounded XML model route for a suffix-skipped remote file."""
     from modelaudit.utils.file.detection import (
         _XML_MODEL_SIGNATURE_READ_BYTES,
@@ -2292,26 +1954,19 @@ def _detect_huggingface_xml_model_route(
     if not _could_be_xml_prefix(prefix):
         return None
 
-    xml_probe = _read_huggingface_probe(repo_id, filename, revision, budget, prefix, _XML_MODEL_SIGNATURE_READ_BYTES)
+    xml_probe = member.expand(prefix, _XML_MODEL_SIGNATURE_READ_BYTES)
     detected_format = _detect_xml_model_format(
         xml_probe,
-        sample_is_prefix=_huggingface_sample_is_prefix(
-            budget,
-            filename,
-            xml_probe,
-            _XML_MODEL_SIGNATURE_READ_BYTES,
-        ),
+        sample_is_prefix=member.sample_is_prefix(xml_probe, _XML_MODEL_SIGNATURE_READ_BYTES),
     )
     return None if detected_format == "unknown" else detected_format
 
 
-def _detect_huggingface_jax_json_route(
-    repo_id: str,
-    filename: str,
-    revision: str,
-    budget: _HuggingFaceProbeBudget,
-    prefix: bytes,
-) -> str | None:
+def _trim_json_prefix(sample: bytes) -> bytes:
+    return sample.lstrip().removeprefix(b"\xef\xbb\xbf").lstrip()
+
+
+def _detect_huggingface_jax_json_route(member: _HuggingFaceProbe, prefix: bytes) -> str | None:
     """Return a bounded JAX JSON checkpoint route for a suffix-skipped remote file."""
     from modelaudit.utils.file.detection import (
         _JAX_JSON_CHECKPOINT_CONTENT_ROUTE_EXCLUDED_SUFFIXES,
@@ -2320,28 +1975,20 @@ def _detect_huggingface_jax_json_route(
         has_jax_json_checkpoint_structure,
     )
 
-    if Path(filename).suffix.lower() in _JAX_JSON_CHECKPOINT_CONTENT_ROUTE_EXCLUDED_SUFFIXES:
+    if Path(member.filename).suffix.lower() in _JAX_JSON_CHECKPOINT_CONTENT_ROUTE_EXCLUDED_SUFFIXES:
         return None
 
+    max_probe_size = JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES + 1
     jax_probe = prefix
-    normalized_prefix = jax_probe.lstrip()
-    if normalized_prefix.startswith(b"\xef\xbb\xbf"):
-        normalized_prefix = normalized_prefix[3:].lstrip()
-
-    if not normalized_prefix:
-        max_probe_size = JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES + 1
-        jax_probe = _read_huggingface_probe(repo_id, filename, revision, budget, prefix, max_probe_size)
-        normalized_prefix = jax_probe.lstrip()
-        if normalized_prefix.startswith(b"\xef\xbb\xbf"):
-            normalized_prefix = normalized_prefix[3:].lstrip()
-        if not normalized_prefix and len(jax_probe) > JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES:
+    if not _trim_json_prefix(jax_probe):
+        jax_probe = member.expand(prefix, max_probe_size)
+        if not _trim_json_prefix(jax_probe) and len(jax_probe) > JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES:
             return "jax_checkpoint"
 
     if not _could_start_json_object(jax_probe):
         return None
 
-    max_probe_size = JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES + 1
-    jax_probe = _read_huggingface_probe(repo_id, filename, revision, budget, jax_probe, max_probe_size)
+    jax_probe = member.expand(jax_probe, max_probe_size)
     try:
         payload = json.loads(jax_probe.decode("utf-8-sig"))
     except (UnicodeDecodeError, ValueError, RecursionError):
@@ -2351,15 +1998,9 @@ def _detect_huggingface_jax_json_route(
     return "jax_checkpoint" if has_jax_json_checkpoint_structure(payload) else None
 
 
-def _detect_huggingface_xgboost_ubjson_route(
-    repo_id: str,
-    filename: str,
-    revision: str,
-    budget: _HuggingFaceProbeBudget,
-    prefix: bytes,
-) -> str | None:
+def _detect_huggingface_xgboost_ubjson_route(member: _HuggingFaceProbe, prefix: bytes) -> str | None:
     """Return a bounded XGBoost UBJSON route for a suffix-skipped remote file."""
-    if Path(filename).suffix and _parse_hf_safetensors_shard_shape(filename) is None:
+    if Path(member.filename).suffix and _parse_hf_safetensors_shard_shape(member.filename) is None:
         return None
 
     from modelaudit.utils.file.detection import (
@@ -2375,24 +2016,11 @@ def _detect_huggingface_xgboost_ubjson_route(
     if not normalized_prefix.startswith(b"{"):
         return None
 
-    xgboost_probe = _read_huggingface_probe(
-        repo_id,
-        filename,
-        revision,
-        budget,
-        prefix,
-        _XGBOOST_UBJSON_ROUTE_READ_BYTES,
-    )
+    xgboost_probe = member.expand(prefix, _XGBOOST_UBJSON_ROUTE_READ_BYTES)
     return _detect_extensionless_xgboost_ubjson_route(xgboost_probe)
 
 
-def _detect_huggingface_llamafile_route(
-    repo_id: str,
-    filename: str,
-    revision: str,
-    budget: _HuggingFaceProbeBudget,
-    prefix: bytes,
-) -> str | None:
+def _detect_huggingface_llamafile_route(member: _HuggingFaceProbe, prefix: bytes) -> str | None:
     """Return a bounded Llamafile route for a suffix-skipped remote executable."""
     import zipfile
 
@@ -2408,7 +2036,7 @@ def _detect_huggingface_llamafile_route(
         return None
 
     max_probe_size = LLAMAFILE_ROUTE_SCAN_BYTES + 1
-    probe = _read_huggingface_probe(repo_id, filename, revision, budget, prefix, max_probe_size)
+    probe = member.expand(prefix, max_probe_size)
     if LLAMAFILE_MARKER in probe[:LLAMAFILE_ROUTE_SCAN_BYTES].lower():
         return "llamafile"
     if zipfile.is_zipfile(BytesIO(probe)):
@@ -2418,65 +2046,32 @@ def _detect_huggingface_llamafile_route(
     return None
 
 
-def _detect_huggingface_torch7_route(
-    repo_id: str,
-    filename: str,
-    revision: str,
-    budget: _HuggingFaceProbeBudget,
-    prefix: bytes,
-) -> str | None:
-    """Return a bounded Torch7 route for a suffix-skipped remote file."""
-    from modelaudit.utils.file.detection import (
-        _TORCH7_SIGNATURE_READ_BYTES,
-        _allows_renamed_binary_content_route,
-        _is_torch7_signature,
-    )
-
-    if not _allows_renamed_binary_content_route(Path(filename)):
-        return None
-    probe = _read_huggingface_probe(repo_id, filename, revision, budget, prefix, _TORCH7_SIGNATURE_READ_BYTES)
-    return "torch7" if _is_torch7_signature(probe) else None
-
-
-def _detect_huggingface_rknn_route(filename: str, prefix: bytes) -> str | None:
-    """Return the RKNN route when renamed binary routing permits the remote filename."""
-    from modelaudit.utils.file.detection import _allows_renamed_binary_content_route
-
-    if prefix[:4] != b"RKNN" or not _allows_renamed_binary_content_route(Path(filename)):
-        return None
-    return "rknn"
-
-
-def _probe_huggingface_executorch_prefix(prefix: bytes, *, sample_is_prefix: bool) -> bool | None:
-    """Validate bounded ExecuTorch FlatBuffers structure without a local file."""
+def _could_be_huggingface_executorch(prefix: bytes, *, sample_is_prefix: bool) -> bool:
+    """Keep potential ExecuTorch FlatBuffers when a bounded prefix ends before a required field."""
     from modelaudit.utils.file.detection import _is_executorch_binary_signature
 
     if not _is_executorch_binary_signature(prefix):
         return False
     if len(prefix) < 16:
-        return None if sample_is_prefix else False
+        return sample_is_prefix
 
     root_table_offset = struct.unpack("<I", prefix[:4])[0]
     if root_table_offset < 12:
         return False
     if root_table_offset + 4 > len(prefix):
-        return None if sample_is_prefix else False
+        return sample_is_prefix
 
-    vtable_back_offset = struct.unpack("<i", prefix[root_table_offset : root_table_offset + 4])[0]
-    if vtable_back_offset <= 0 or vtable_back_offset > root_table_offset:
-        return False
-
+    vtable_back_offset = struct.unpack_from("<i", prefix, root_table_offset)[0]
     vtable_offset = root_table_offset - vtable_back_offset
-    if vtable_offset < 8:
+    if vtable_back_offset <= 0 or vtable_offset < 8:
         return False
-    if vtable_offset + 4 > len(prefix):
-        return None if sample_is_prefix else False
 
-    vtable_size, object_size = struct.unpack("<HH", prefix[vtable_offset : vtable_offset + 4])
+    # The vtable starts before the root, which already has four readable bytes.
+    vtable_size, object_size = struct.unpack_from("<HH", prefix, vtable_offset)
     if vtable_size < 4 or object_size < 4:
         return False
-    return sample_is_prefix or not (
-        vtable_offset + vtable_size > len(prefix) or root_table_offset + object_size > len(prefix)
+    return sample_is_prefix or (
+        vtable_offset + vtable_size <= len(prefix) and root_table_offset + object_size <= len(prefix)
     )
 
 
@@ -2510,9 +2105,7 @@ def _is_complete_huggingface_text_or_json(
     if _is_complete_bounded_printable_text_content_owner_bytes(remote_path, len(probe), probe):
         return True
 
-    normalized = probe.lstrip()
-    if normalized.startswith(b"\xef\xbb\xbf"):
-        normalized = normalized[3:].lstrip()
+    normalized = _trim_json_prefix(probe)
     if not normalized.startswith((b"{", b"[")):
         return False
     try:
@@ -2591,15 +2184,9 @@ def _is_printable_non_ascii_huggingface_text_prefix(probe: bytes) -> bool:
     )
 
 
-def _detect_huggingface_text_owner_embedded_binary_route(
-    repo_id: str,
-    filename: str,
-    revision: str,
-    budget: _HuggingFaceProbeBudget,
-    prefix: bytes,
-) -> str | None:
+def _detect_huggingface_text_owner_embedded_binary_route(member: _HuggingFaceProbe, prefix: bytes) -> str | None:
     """Return a bounded route for binary/model bytes embedded after a text-owned prefix."""
-    known_size = budget.file_sizes.get(filename)
+    known_size = member.file_size
     if known_size is None or known_size <= len(prefix):
         return None
 
@@ -2641,7 +2228,7 @@ def _detect_huggingface_text_owner_embedded_binary_route(
         return None if detected_format == "unknown" else detected_format
 
     sample_size = FLAX_MSGPACK_STRUCTURE_READ_BYTES
-    post_prefix = _read_huggingface_range(repo_id, filename, revision, budget, prefix, len(prefix), sample_size)
+    post_prefix = member.read_range(prefix, len(prefix), sample_size)
     post_prefix_route = detect_sample_route(post_prefix)
     if post_prefix_route is not None:
         return post_prefix_route
@@ -2649,15 +2236,12 @@ def _detect_huggingface_text_owner_embedded_binary_route(
     tail_start = max(0, known_size - min(known_size, sample_size))
     if tail_start <= len(prefix) + len(post_prefix):
         return None
-    tail = _read_huggingface_tail(repo_id, filename, revision, budget, prefix, sample_size)
+    tail = member.read_tail(prefix, sample_size)
     return detect_sample_route(tail)
 
 
 def _is_complete_huggingface_text_owner_or_json_probe(
-    repo_id: str,
-    filename: str,
-    revision: str,
-    budget: _HuggingFaceProbeBudget,
+    member: _HuggingFaceProbe,
     raw_probe: bytes,
     max_probe_size: int,
     *,
@@ -2666,43 +2250,27 @@ def _is_complete_huggingface_text_owner_or_json_probe(
     """Return whether a bounded remote probe proves text or JSON ownership."""
     probe = raw_probe[:max_probe_size]
     if _is_complete_huggingface_text_or_json(
-        filename,
+        member.filename,
         probe,
-        sample_is_prefix=_huggingface_sample_is_prefix(budget, filename, probe, max_probe_size),
+        sample_is_prefix=member.sample_is_prefix(probe, max_probe_size),
         preserve_protobuf_model_candidates=preserve_protobuf_model_candidates,
     ):
         return True
 
-    from modelaudit.utils.file.detection import (
-        _CONTENT_ROUTE_TEXT_OWNER_COMPLETE_BYTES,
-        _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES,
-        is_declared_text_content_filename,
-    )
+    from modelaudit.utils.file.detection import _CONTENT_ROUTE_TEXT_OWNER_COMPLETE_BYTES
 
-    if Path(
-        filename
-    ).suffix.lower() not in _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES and not is_declared_text_content_filename(filename):
-        return False
-    known_size = budget.file_sizes.get(filename)
-    if known_size is not None and known_size > _CONTENT_ROUTE_TEXT_OWNER_COMPLETE_BYTES:
-        return False
-    if known_size is None or known_size > len(probe):
+    known_size = member.file_size
+    if known_size is None or known_size > min(len(probe), _CONTENT_ROUTE_TEXT_OWNER_COMPLETE_BYTES):
         return False
 
     return _is_huggingface_text_owner_prefix(
-        filename,
+        member.filename,
         probe,
         preserve_protobuf_model_candidates=preserve_protobuf_model_candidates,
     )
 
 
-def _detect_huggingface_protobuf_model_route(
-    repo_id: str,
-    filename: str,
-    revision: str,
-    budget: _HuggingFaceProbeBudget,
-    prefix: bytes,
-) -> str | None:
+def _detect_huggingface_protobuf_model_route(member: _HuggingFaceProbe, prefix: bytes) -> str | None:
     """Return a bounded TensorFlow, CoreML, ONNX, or unresolved protobuf model route."""
     from modelaudit.utils.file.detection import (
         _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES,
@@ -2715,20 +2283,20 @@ def _detect_huggingface_protobuf_model_route(
         _looks_like_onnx_model_proto_stream,
     )
 
-    if Path(filename).suffix.lower() in _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES and prefix.startswith(b":"):
-        return None
+    if Path(member.filename).suffix.lower() in _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES:
+        if prefix.startswith(b":"):
+            return None
+        if _starts_with_non_ascii_length_delimited_proto_prefix(prefix):
+            return PROTOBUF_MODEL_CANDIDATE_FORMAT
     if not _could_start_coreml_model_proto(prefix):
         return None
 
     max_probe_size = _COREML_PROTO_SIGNATURE_READ_BYTES
-    raw_probe = _read_huggingface_probe(repo_id, filename, revision, budget, prefix, max_probe_size + 1)
+    raw_probe = member.expand(prefix, max_probe_size + 1)
     sample_is_prefix = len(raw_probe) > max_probe_size
     probe = raw_probe[:max_probe_size]
     if _is_complete_huggingface_text_owner_or_json_probe(
-        repo_id,
-        filename,
-        revision,
-        budget,
+        member,
         raw_probe,
         max_probe_size,
         preserve_protobuf_model_candidates=True,
@@ -2750,22 +2318,13 @@ def _detect_huggingface_protobuf_model_route(
         return "tf_metagraph"
     if tensorflow_route in {"oversized_candidate", "inconclusive"}:
         return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
-    if Path(
-        filename
-    ).suffix.lower() in _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES and _starts_with_non_ascii_length_delimited_proto_prefix(
-        prefix
-    ):
-        return PROTOBUF_MODEL_CANDIDATE_FORMAT
     if sample_is_prefix or coreml_status is None or onnx_status is None:
         return PROTOBUF_MODEL_CANDIDATE_FORMAT
     return None
 
 
 def _detect_huggingface_flax_msgpack_route(
-    repo_id: str,
-    filename: str,
-    revision: str,
-    budget: _HuggingFaceProbeBudget,
+    member: _HuggingFaceProbe,
     prefix: bytes,
     *,
     require_confirmed: bool = False,
@@ -2779,21 +2338,18 @@ def _detect_huggingface_flax_msgpack_route(
         is_declared_text_content_filename,
     )
 
-    remote_path = Path(filename)
+    remote_path = Path(member.filename)
     suffix = remote_path.suffix.lower()
-    text_owner_filename = suffix in _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES or is_declared_text_content_filename(filename)
+    text_owner_filename = suffix in _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES or is_declared_text_content_filename(
+        member.filename
+    )
     if suffix in {".py", ".pyw"}:
         return None
 
     initial_probe_state = _probe_flax_msgpack_checkpoint_stream(
         BytesIO(prefix),
         len(prefix),
-        sample_is_prefix=_huggingface_sample_is_prefix(
-            budget,
-            filename,
-            prefix,
-            _HF_CONTENT_SNIFF_BYTES,
-        ),
+        sample_is_prefix=member.sample_is_prefix(prefix, _HF_CONTENT_SNIFF_BYTES),
         incomplete_prefix_is_inconclusive=True,
     )
     if initial_probe_state is True:
@@ -2802,39 +2358,25 @@ def _detect_huggingface_flax_msgpack_route(
         return None
     if initial_probe_state is False and not text_owner_filename:
         return None
-    if initial_probe_state is False and _is_huggingface_text_owner_prefix(filename, prefix):
-        known_size = budget.file_sizes.get(filename)
+    if initial_probe_state is False and _is_huggingface_text_owner_prefix(member.filename, prefix):
+        known_size = member.file_size
         if known_size is not None and known_size <= _CONTENT_ROUTE_TEXT_OWNER_COMPLETE_BYTES:
-            raw_text_probe = _read_huggingface_probe(repo_id, filename, revision, budget, prefix, known_size)
+            raw_text_probe = member.expand(prefix, known_size)
             if len(raw_text_probe) >= known_size and _is_complete_huggingface_text_or_json(
-                filename,
+                member.filename,
                 raw_text_probe[:known_size],
                 sample_is_prefix=False,
             ):
                 return None
-        return _detect_huggingface_text_owner_embedded_binary_route(repo_id, filename, revision, budget, prefix)
-    if _is_complete_huggingface_text_owner_or_json_probe(
-        repo_id,
-        filename,
-        revision,
-        budget,
-        prefix,
-        _HF_CONTENT_SNIFF_BYTES,
-    ):
+        return _detect_huggingface_text_owner_embedded_binary_route(member, prefix)
+    if _is_complete_huggingface_text_owner_or_json_probe(member, prefix, _HF_CONTENT_SNIFF_BYTES):
         return None
 
     max_probe_size = FLAX_MSGPACK_STRUCTURE_READ_BYTES
-    raw_probe = _read_huggingface_probe(repo_id, filename, revision, budget, prefix, max_probe_size + 1)
+    raw_probe = member.expand(prefix, max_probe_size + 1)
     sample_is_prefix = len(raw_probe) > max_probe_size
     probe = raw_probe[:max_probe_size]
-    if _is_complete_huggingface_text_owner_or_json_probe(
-        repo_id,
-        filename,
-        revision,
-        budget,
-        raw_probe,
-        max_probe_size,
-    ):
+    if _is_complete_huggingface_text_owner_or_json_probe(member, raw_probe, max_probe_size):
         return None
     probe_state = _probe_flax_msgpack_checkpoint_stream(
         BytesIO(probe),
@@ -2862,7 +2404,9 @@ def _detect_huggingface_content_route_format(
 ) -> str | None:
     """Return a content-routed model format for a remote file, if cheaply identifiable."""
     remote_path = Path(filename)
-    prefix = _read_huggingface_prefix(repo_id, filename, revision, budget, _HF_CONTENT_SNIFF_BYTES)
+    suffix = remote_path.suffix.lower()
+    member = _HuggingFaceProbe(repo_id, filename, revision, budget)
+    prefix = member.read_prefix(_HF_CONTENT_SNIFF_BYTES)
     if not prefix:
         return None
 
@@ -2870,24 +2414,22 @@ def _detect_huggingface_content_route_format(
         _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES,
         _MEDIA_ROUTING_SUFFIXES,
         _TFLITE_CONTENT_ROUTE_BLOCKED_EXTENSIONS,
+        _TORCH7_SIGNATURE_READ_BYTES,
         MEDIA_ROUTE_TAIL_READ_BYTES,
-        PICKLE_ROUTING_INCONCLUSIVE_FORMAT,
         PROTO0_1_MAX_PROBE_BYTES,
-        PROTOBUF_MODEL_CANDIDATE_FORMAT,
         VALID_MEDIA_ROUTING_FORMAT,
         _allows_renamed_binary_content_route,
-        _could_start_bounded_media_route,
         _could_start_proto0_or_1_pickle,
-        _detect_bounded_media_route_from_edges,
         _detect_pcm_wave_route,
         _is_cntk_signature,
         _is_content_routed_lightgbm_signature,
+        _is_torch7_signature,
         _looks_like_proto0_or_1_pickle,
         _looks_like_uncompressed_tar_header,
         detect_format_from_magic_bytes,
     )
 
-    llamafile_route = _detect_huggingface_llamafile_route(repo_id, filename, revision, budget, prefix)
+    llamafile_route = _detect_huggingface_llamafile_route(member, prefix)
     if llamafile_route is not None:
         return llamafile_route
 
@@ -2900,16 +2442,13 @@ def _detect_huggingface_content_route_format(
 
     if prefix[8:9] == b"{" and _is_remote_safetensors_candidate(
         prefix,
-        budget.file_sizes.get(filename),
-        lambda max_bytes: _read_huggingface_prefix(repo_id, filename, revision, budget, max_bytes),
+        member.file_size,
+        member.read_prefix,
         unknown_oversized_minimum=_HF_CONTENT_SNIFF_BYTES,
     ):
-        if remote_path.suffix.lower() in _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES:
+        if suffix in _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES:
             flax_route = _detect_huggingface_flax_msgpack_route(
-                repo_id,
-                filename,
-                revision,
-                budget,
+                member,
                 prefix,
                 require_confirmed=True,
             )
@@ -2918,93 +2457,63 @@ def _detect_huggingface_content_route_format(
         return "safetensors"
     if _looks_like_uncompressed_tar_header(prefix):
         return "tar"
-    if remote_path.suffix.lower() != ".model" and _is_cntk_signature(prefix):
+    if suffix != ".model" and _is_cntk_signature(prefix):
         return "cntk"
     if _is_content_routed_lightgbm_signature(prefix):
         return "lightgbm"
 
-    xml_route = _detect_huggingface_xml_model_route(repo_id, filename, revision, budget, prefix)
-    if xml_route is not None:
-        return xml_route
+    for detect in (
+        _detect_huggingface_xml_model_route,
+        _detect_huggingface_xgboost_ubjson_route,
+        _detect_huggingface_jax_json_route,
+        _detect_huggingface_mxnet_symbol_route,
+    ):
+        if (route := detect(member, prefix)) is not None:
+            return route
 
-    xgboost_ubjson_route = _detect_huggingface_xgboost_ubjson_route(repo_id, filename, revision, budget, prefix)
-    if xgboost_ubjson_route is not None:
-        return xgboost_ubjson_route
-
-    jax_json_route = _detect_huggingface_jax_json_route(repo_id, filename, revision, budget, prefix)
-    if jax_json_route is not None:
-        return jax_json_route
-
-    mxnet_route = _detect_huggingface_mxnet_symbol_route(repo_id, filename, revision, budget, prefix)
-    if mxnet_route is not None:
-        return mxnet_route
-
-    if remote_path.suffix.lower() == ".wav":
+    if suffix == ".wav":
         wave_route = _detect_pcm_wave_route(
             prefix,
-            budget.file_sizes.get(filename),
-            lambda offset, size: _read_huggingface_range(repo_id, filename, revision, budget, prefix, offset, size),
+            member.file_size,
+            lambda offset, size: member.read_range(prefix, offset, size),
         )
         if wave_route is not None:
-            flax_route = _detect_huggingface_flax_msgpack_route(repo_id, filename, revision, budget, prefix)
+            flax_route = _detect_huggingface_flax_msgpack_route(member, prefix)
             return flax_route or wave_route
 
-    if remote_path.suffix.lower() in _MEDIA_ROUTING_SUFFIXES:
-        media_route = _detect_huggingface_media_route(repo_id, filename, revision, budget, prefix)
-        if media_route is None:
-            media_tail = _read_huggingface_tail(
-                repo_id,
-                filename,
-                revision,
-                budget,
-                prefix,
-                MEDIA_ROUTE_TAIL_READ_BYTES,
-            )
-            media_route = _detect_bounded_media_route_from_edges(remote_path, prefix, media_tail)
+    if suffix in _MEDIA_ROUTING_SUFFIXES:
+        media_route = _detect_huggingface_media_route(member, prefix)
         if media_route == VALID_MEDIA_ROUTING_FORMAT:
             return None
         if media_route is not None:
             return media_route
-        if _could_start_bounded_media_route(remote_path, prefix):
-            return PICKLE_ROUTING_INCONCLUSIVE_FORMAT
+        # Complete small prefixes at the verified size before any wider model probe.
+        file_size = member.file_size
+        if file_size is not None and len(prefix) < file_size <= MEDIA_ROUTE_TAIL_READ_BYTES:
+            member.expand(prefix, file_size)
 
     if _could_start_proto0_or_1_pickle(prefix):
-        pickle_probe = _read_huggingface_probe(
-            repo_id,
-            filename,
-            revision,
-            budget,
-            prefix,
-            PROTO0_1_MAX_PROBE_BYTES,
-        )
+        pickle_probe = member.expand(prefix, PROTO0_1_MAX_PROBE_BYTES)
         if _looks_like_proto0_or_1_pickle(
             pickle_probe,
             sample_is_prefix=len(pickle_probe) >= PROTO0_1_MAX_PROBE_BYTES,
         ):
-            flax_route = _detect_huggingface_flax_msgpack_route(repo_id, filename, revision, budget, prefix)
+            flax_route = _detect_huggingface_flax_msgpack_route(member, prefix)
             if flax_route is not None:
                 return flax_route
             return "pickle"
-    if _allows_renamed_binary_content_route(remote_path):
-        executorch_state = _probe_huggingface_executorch_prefix(
-            prefix,
-            sample_is_prefix=_huggingface_sample_is_prefix(
-                budget,
-                filename,
-                prefix,
-                _HF_CONTENT_SNIFF_BYTES,
-            ),
-        )
-        if executorch_state is not False:
+    allow_binary = _allows_renamed_binary_content_route(remote_path)
+    if allow_binary:
+        if _could_be_huggingface_executorch(
+            prefix, sample_is_prefix=member.sample_is_prefix(prefix, _HF_CONTENT_SNIFF_BYTES)
+        ):
             return "executorch"
 
-    torch7_route = _detect_huggingface_torch7_route(repo_id, filename, revision, budget, prefix)
-    if torch7_route is not None:
-        return torch7_route
+        if _is_torch7_signature(member.expand(prefix, _TORCH7_SIGNATURE_READ_BYTES)):
+            return "torch7"
 
-    rknn_route = _detect_huggingface_rknn_route(filename, prefix)
     if prefix[:4] == b"RKNN":
-        return rknn_route
+        return "rknn" if allow_binary else None
 
     detected_format = detect_format_from_magic_bytes(
         prefix[:4],
@@ -3013,22 +2522,17 @@ def _detect_huggingface_content_route_format(
         max(len(prefix), 1),
         None,
         pickle_probe_sample=prefix,
-        pickle_probe_is_prefix=_huggingface_sample_is_prefix(
-            budget,
-            filename,
-            prefix,
-            _HF_CONTENT_SNIFF_BYTES,
-        ),
+        pickle_probe_is_prefix=member.sample_is_prefix(prefix, _HF_CONTENT_SNIFF_BYTES),
     )
-    if detected_format in {"rknn", "torch7"} and not _allows_renamed_binary_content_route(remote_path):
+    if detected_format in {"rknn", "torch7"} and not allow_binary:
         detected_format = "unknown"
-    if detected_format == "cntk" and remote_path.suffix.lower() == ".model":
+    if detected_format == "cntk" and suffix == ".model":
         detected_format = "unknown"
     if detected_format == "pickle":
-        flax_route = _detect_huggingface_flax_msgpack_route(repo_id, filename, revision, budget, prefix)
+        flax_route = _detect_huggingface_flax_msgpack_route(member, prefix)
         if flax_route is not None:
             return flax_route
-    tflite_route_blocked = remote_path.suffix.lower() in _TFLITE_CONTENT_ROUTE_BLOCKED_EXTENSIONS
+    tflite_route_blocked = suffix in _TFLITE_CONTENT_ROUTE_BLOCKED_EXTENSIONS
     if detected_format == "tflite" and tflite_route_blocked:
         detected_format = "unknown"
     if (
@@ -3041,10 +2545,7 @@ def _detect_huggingface_content_route_format(
         return detected_format
 
     if _is_complete_huggingface_text_owner_or_json_probe(
-        repo_id,
-        filename,
-        revision,
-        budget,
+        member,
         prefix,
         _HF_CONTENT_SNIFF_BYTES,
         preserve_protobuf_model_candidates=True,
@@ -3055,20 +2556,13 @@ def _detect_huggingface_content_route_format(
         prefix,
         preserve_protobuf_model_candidates=True,
     ):
-        return _detect_huggingface_text_owner_embedded_binary_route(repo_id, filename, revision, budget, prefix)
+        return _detect_huggingface_text_owner_embedded_binary_route(member, prefix)
 
-    if (
-        remote_path.suffix.lower() in _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES
-        and not prefix.startswith(b":")
-        and _starts_with_non_ascii_length_delimited_proto_prefix(prefix)
-    ):
-        return PROTOBUF_MODEL_CANDIDATE_FORMAT
-
-    protobuf_route = _detect_huggingface_protobuf_model_route(repo_id, filename, revision, budget, prefix)
+    protobuf_route = _detect_huggingface_protobuf_model_route(member, prefix)
     if protobuf_route is not None:
         return protobuf_route
 
-    return _detect_huggingface_flax_msgpack_route(repo_id, filename, revision, budget, prefix)
+    return _detect_huggingface_flax_msgpack_route(member, prefix)
 
 
 def _select_huggingface_model_files(
@@ -3083,11 +2577,10 @@ def _select_huggingface_model_files(
     deadline: float | None = None,
 ) -> list[str]:
     """Select extension-matching files plus bounded content-routed renamed model files."""
-    model_files = list(
-        dict.fromkeys(filename for filename in repo_files if _is_scannable_hf_file(filename, model_extensions))
-    )
+    suffixes = _hf_scannable_suffixes(model_extensions)
+    model_files = list(dict.fromkeys(filename for filename in repo_files if filename.lower().endswith(suffixes)))
     if not allow_content_probes:
-        candidate_files = _metadata_only_hf_content_probe_candidates(repo_files, model_files)
+        candidate_files = _hf_content_probe_candidates(repo_files, model_files)
         if candidate_files:
             _raise_metadata_only_hf_selection_incomplete(repo_id, candidate_files)
         return model_files
@@ -3133,17 +2626,20 @@ def _select_huggingface_model_files(
     return model_files
 
 
-def _metadata_only_hf_content_probe_candidates(repo_files: list[str], selected_files: Collection[str]) -> list[str]:
-    """Return unselected repo files whose inclusion cannot be proven without content probes."""
-    selected_file_set = set(selected_files)
-    return list(
-        dict.fromkeys(
-            filename
-            for filename in repo_files
-            if filename not in selected_file_set
-            and PurePosixPath(filename).name.lower() not in _HF_REPO_BOOKKEEPING_FILENAMES
-        )
-    )
+def _hf_content_probe_candidates(
+    repo_files: list[str], selected_files: Collection[str], exclusions: Collection[str] = ()
+) -> list[str]:
+    """Return unselected names requiring content probes, once each in listing order."""
+    seen = set(selected_files)
+    seen.update(exclusions)
+    candidates: list[str] = []
+    for filename in repo_files:
+        if filename in seen:
+            continue
+        seen.add(filename)
+        if PurePosixPath(filename).name.lower() not in _HF_REPO_BOOKKEEPING_FILENAMES:
+            candidates.append(filename)
+    return candidates
 
 
 def _raise_metadata_only_hf_selection_incomplete(repo_id: str, candidate_files: Collection[str]) -> None:
@@ -3289,10 +2785,9 @@ def _normalize_huggingface_repo_files(repo_id: str, filenames: Collection[str]) 
     return sorted(normalized)
 
 
-def _is_scannable_hf_file(filename: str, extensions: Collection[str]) -> bool:
-    """Return whether a listed Hugging Face file has a supported suffix."""
-    filename_lower = filename.lower()
-    return any(filename_lower.endswith(ext.lower()) for ext in extensions if ext)
+def _hf_scannable_suffixes(extensions: Collection[str]) -> tuple[str, ...]:
+    """Exclude the empty marker, which has its own bounded extensionless rule."""
+    return tuple(ext.lower() for ext in extensions if ext)
 
 
 def _raise_no_scannable_hf_files(repo_id: str) -> None:
@@ -3302,40 +2797,25 @@ def _raise_no_scannable_hf_files(repo_id: str) -> None:
     )
 
 
-def _get_default_hf_streaming_extensions() -> set[str]:
-    """Return remotely scannable suffixes, including safe extensionless routes."""
+def _hf_streaming_defaults() -> tuple[set[str], set[str]]:
+    """Include safe extensionless routes and exact basenames without widening suffix routes."""
     from ...scanner_registry_metadata import get_scanner_registry_metadata
 
     extensions = set(_get_model_extensions())
-    for scanner_info in get_scanner_registry_metadata().values():
-        scanner_extensions = {str(extension).lower() for extension in scanner_info.get("extensions", [])}
-        remote_excluded_extensions = {
-            str(extension).lower() for extension in scanner_info.get("remote_excluded_extensions", [])
-        }
-        if "" in scanner_extensions and "" not in remote_excluded_extensions:
-            extensions.add("")
-            break
-    return extensions
-
-
-def _get_default_hf_streaming_filenames() -> set[str]:
-    """Return exact remotely scannable basenames without widening them to suffix routes."""
-    from ...scanner_registry_metadata import get_scanner_registry_metadata
-
     filenames: set[str] = set()
-    for scanner_info in get_scanner_registry_metadata().values():
-        remote_excluded_extensions = {
-            str(extension).lower() for extension in scanner_info.get("remote_excluded_extensions", [])
-        }
-        for filename in scanner_info.get("content_routed_filenames", []):
-            filename_text = str(filename).lower()
-            if PurePosixPath(filename_text).suffix.lower() not in remote_excluded_extensions:
-                filenames.add(filename_text)
-    return filenames
+    for info in get_scanner_registry_metadata().values():
+        excluded = {str(value).lower() for value in info.get("remote_excluded_extensions", [])}
+        if "" in info.get("extensions", []) and "" not in excluded:
+            extensions.add("")
+        for value in info.get("content_routed_filenames", []):
+            filename = str(value).lower()
+            if PurePosixPath(filename).suffix.lower() not in excluded:
+                filenames.add(filename)
+    return extensions, filenames
 
 
 def _get_hf_content_route_formats() -> set[str]:
-    """Return every format the bounded Hugging Face content probe may emit."""
+    """Return the formats used to infer scanner ownership from remote filenames."""
     from modelaudit.utils.file.detection import (
         EXECUTABLE_ZIP_POLYGLOT_FORMAT,
         LLAMAFILE_ROUTING_INCONCLUSIVE_FORMAT,
@@ -3377,57 +2857,11 @@ def _get_hf_content_route_formats() -> set[str]:
     return content_route_formats
 
 
-def _get_hf_content_route_scanner_ids() -> set[str]:
-    """Return scanners that can consume a bounded Hugging Face content route."""
-    from ...scanner_selection import scanner_ids_for_detected_format
-
-    scanner_ids: set[str] = set()
-    for format_name in _get_hf_content_route_formats():
-        scanner_ids.update(scanner_ids_for_detected_format(format_name))
-    return scanner_ids
-
-
 @cache
 def _hf_safetensors_route_scanner_ids() -> frozenset[str]:
     from ...scanner_selection import scanner_ids_for_detected_format
 
     return scanner_ids_for_detected_format("safetensors")
-
-
-@cache
-def _hf_route_scanner_ids_for_formats(format_names: frozenset[str]) -> frozenset[str]:
-    from ...scanner_selection import scanner_ids_for_detected_format
-
-    scanner_ids: set[str] = set()
-    for format_name in format_names:
-        scanner_ids.update(scanner_ids_for_detected_format(format_name))
-    return frozenset(scanner_ids)
-
-
-def _hf_safetensors_shard_excluded_by_selection(
-    filename: str,
-    selected_route_scanner_ids: set[str] | None,
-    selected_route_formats: set[str] | None,
-    *,
-    complete_safetensors_shard_files: Collection[str] | None = None,
-) -> bool:
-    """Return whether no selected scanner can claim a declared SafeTensors shard."""
-    if _parse_hf_safetensors_shard(filename) is None:
-        return False
-    if complete_safetensors_shard_files is not None and filename not in complete_safetensors_shard_files:
-        return False
-
-    # SafeTensors content routes intentionally include overlap-capable scanners
-    # such as pickle and compressed, not only the SafeTensors scanner itself.
-    safetensors_route_scanner_ids = _hf_safetensors_route_scanner_ids()
-    if selected_route_scanner_ids is not None:
-        selected_safetensors_routes = selected_route_scanner_ids.intersection(safetensors_route_scanner_ids)
-        return not selected_safetensors_routes
-    if selected_route_formats is None:
-        return False
-
-    selected_format_route_scanner_ids = _hf_route_scanner_ids_for_formats(frozenset(selected_route_formats))
-    return not selected_format_route_scanner_ids.intersection(safetensors_route_scanner_ids)
 
 
 def _parse_hf_safetensors_shard(filename: str) -> tuple[str, int, int] | None:
@@ -3460,29 +2894,12 @@ def _complete_hf_safetensors_shard_files(repo_files: Collection[str]) -> frozens
 
     complete_files: set[str] = set()
     for (_stem, total), indexed_files in families.items():
-        if len(indexed_files) != total:
-            continue
-        if any(index not in indexed_files or len(indexed_files[index]) != 1 for index in range(1, total + 1)):
+        # Parsed indices are already bounded to [1, total].
+        if len(indexed_files) != total or any(len(names) != 1 for names in indexed_files.values()):
             continue
         for filenames in indexed_files.values():
             complete_files.update(filenames)
     return frozenset(complete_files)
-
-
-def _hf_detected_format_excluded_by_selected_route_formats(
-    detected_format: str,
-    selected_route_formats: set[str],
-) -> bool:
-    """Return whether inferred route formats cannot claim a detected route."""
-    normalized_detected_format = str(detected_format).lower()
-    if normalized_detected_format in selected_route_formats:
-        return False
-
-    from ...scanner_selection import scanner_ids_for_detected_format
-
-    selected_route_scanner_ids = _hf_route_scanner_ids_for_formats(frozenset(selected_route_formats))
-    detected_route_scanner_ids = scanner_ids_for_detected_format(normalized_detected_format)
-    return not selected_route_scanner_ids.intersection(detected_route_scanner_ids)
 
 
 def _get_selected_hf_content_route_formats(
@@ -3508,86 +2925,34 @@ def _get_selected_hf_content_route_formats(
             selected_extensions.add(suffix)
 
     scanner_metadata = get_scanner_registry_metadata()
-    extension_claimants: dict[str, set[str]] = {extension: set() for extension in selected_extensions if extension}
-    for scanner_id, scanner_info in scanner_metadata.items():
-        remote_excluded_extensions = {
-            str(extension).lower() for extension in scanner_info.get("remote_excluded_extensions", [])
-        }
+    extension_claimants: dict[str, set[str]] = {}
+    selected_scanners: set[str] = set()
+    for scanner_id, info in scanner_metadata.items():
+        excluded = {str(value).lower() for value in info.get("remote_excluded_extensions", [])}
         for key in ("extensions", "content_routed_extensions", "scanner_only_extensions"):
-            for extension in scanner_info.get(key, []):
-                extension_text = str(extension).lower()
-                if extension_text in extension_claimants and extension_text not in remote_excluded_extensions:
-                    extension_claimants[extension_text].add(scanner_id)
+            for value in info.get(key, []):
+                extension = str(value).lower()
+                if extension and extension in selected_extensions and extension not in excluded:
+                    extension_claimants.setdefault(extension, set()).add(scanner_id)
+        if any(str(name).lower() in selected_filenames for name in info.get("content_routed_filenames", [])):
+            selected_scanners.add(scanner_id)
 
-    selected_extensions = {
-        extension
-        for extension in selected_extensions
-        if extension in EXTENSION_FORMAT_MAP
-        or (
-            len(extension_claimants.get(extension, set())) == 1
-            and bool(extension_claimants.get(extension, set()).intersection(content_route_formats))
-        )
-    }
     selected_formats: set[str] = set()
-    for scanner_id, scanner_info in scanner_metadata.items():
-        remote_excluded_extensions = {
-            str(extension).lower() for extension in scanner_info.get("remote_excluded_extensions", [])
-        }
-        scanner_extensions = {
-            str(extension).lower()
-            for key in ("extensions", "content_routed_extensions", "scanner_only_extensions")
-            for extension in scanner_info.get(key, [])
-            if str(extension).lower() not in remote_excluded_extensions
-        }
-        scanner_filenames = {str(filename).lower() for filename in scanner_info.get("content_routed_filenames", [])}
-        matched_extensions = scanner_extensions.intersection(selected_extensions)
-        if not matched_extensions and not scanner_filenames.intersection(selected_filenames):
+    for extension, claimants in extension_claimants.items():
+        if extension in EXTENSION_FORMAT_MAP:
+            selected_formats.add(EXTENSION_FORMAT_MAP[extension])
+        elif len(claimants) != 1 or claimants.isdisjoint(content_route_formats):
             continue
+        selected_scanners.update(claimants)
 
-        if scanner_id in content_route_formats:
-            selected_formats.add(scanner_id)
+    selected_formats.update(selected_scanners.intersection(content_route_formats))
+    for scanner_id in selected_scanners:
         selected_formats.update(
-            format_name
-            for value in scanner_info.get("header_formats", [])
-            if (format_name := str(value).lower()) in content_route_formats
-        )
-        selected_formats.update(
-            mapped_format
-            for extension in matched_extensions
-            if (mapped_format := EXTENSION_FORMAT_MAP.get(extension)) is not None
+            name
+            for value in scanner_metadata[scanner_id].get("header_formats", [])
+            if (name := str(value).lower()) in content_route_formats
         )
     return selected_formats
-
-
-def _streamable_hf_content_probe_candidates(
-    repo_files: list[str],
-    selected_files: Collection[str],
-    selected_route_scanner_ids: set[str] | None,
-    selected_route_formats: set[str] | None,
-    exact_openvino_companion_candidates: Collection[str],
-) -> list[str]:
-    """Return streaming files that the renamed-file sniff loop would inspect."""
-    processed_files = set(selected_files)
-    exact_openvino_companion_candidate_set = set(exact_openvino_companion_candidates)
-    complete_safetensors_shard_files = _complete_hf_safetensors_shard_files(repo_files)
-    candidates: list[str] = []
-    for file_name in repo_files:
-        if file_name in processed_files:
-            continue
-        processed_files.add(file_name)
-        if PurePosixPath(file_name).name.lower() in _HF_REPO_BOOKKEEPING_FILENAMES:
-            continue
-        if file_name in exact_openvino_companion_candidate_set:
-            continue
-        if _hf_safetensors_shard_excluded_by_selection(
-            file_name,
-            selected_route_scanner_ids,
-            selected_route_formats,
-            complete_safetensors_shard_files=complete_safetensors_shard_files,
-        ):
-            continue
-        candidates.append(file_name)
-    return candidates
 
 
 def _select_streamable_hf_files(
@@ -3605,32 +2970,28 @@ def _select_streamable_hf_files(
     probe_budget: _HuggingFaceProbeBudget | None = None,
 ) -> _HuggingFaceStreamingSelection:
     """Select bounded remotely scannable files without treating ``""`` as a wildcard."""
-    selected_route_formats: set[str] | None = None
-    selected_route_scanner_ids: set[str] | None = None
+    from ...scanner_selection import scanner_ids_for_detected_format
+
+    # Resolve each name at most once in this bounded selection. Do not retain caller policies.
+    owners = cache(scanner_ids_for_detected_format)
+    selected_ids: set[str] | None = None
     if scannable_scanner_ids is not None:
-        selected_route_scanner_ids = {str(scanner_id).lower() for scanner_id in scannable_scanner_ids}.intersection(
-            _get_hf_content_route_scanner_ids()
-        )
+        selected_ids = {str(scanner_id).lower() for scanner_id in scannable_scanner_ids}
+        selected_ids.intersection_update(owner for name in _get_hf_content_route_formats() for owner in owners(name))
     else:
-        selected_route_formats = _get_selected_hf_content_route_formats(scannable_extensions, scannable_filenames)
-    sniff_renamed_files_would_be_active = not include_all_files and (
-        bool(selected_route_scanner_ids)
-        if selected_route_scanner_ids is not None
-        else selected_route_formats is None or bool(selected_route_formats)
-    )
-    sniff_renamed_files = allow_content_probes and sniff_renamed_files_would_be_active
+        inferred = _get_selected_hf_content_route_formats(scannable_extensions, scannable_filenames)
+        if inferred is not None:
+            selected_ids = {owner for name in inferred for owner in owners(name)}
+
     if scannable_extensions is None:
-        extensions = _get_default_hf_streaming_extensions()
-        filenames = (
-            _get_default_hf_streaming_filenames()
-            if scannable_filenames is None
-            else {str(filename).lower() for filename in scannable_filenames}
-        )
+        extensions, filenames = _hf_streaming_defaults()
     else:
         extensions = {str(extension).lower() for extension in scannable_extensions}
-        filenames = (
-            set() if scannable_filenames is None else {str(filename).lower() for filename in scannable_filenames}
-        )
+        filenames = set()
+    if scannable_filenames is not None:
+        filenames = {str(filename).lower() for filename in scannable_filenames}
+    suffixes = _hf_scannable_suffixes(extensions)
+
     model_files: list[str] = []
     content_route_formats: dict[str, str] = {}
     extensionless_count = 0
@@ -3642,17 +3003,18 @@ def _select_streamable_hf_files(
             continue
         seen_files.add(file_name)
 
-        if _is_scannable_hf_file(file_name, extensions):
+        if file_name.lower().endswith(suffixes):
             model_files.append(file_name)
             continue
 
         remote_path = PurePosixPath(file_name)
         is_extensionless = not remote_path.suffixes
-        if remote_path.name.lower() in filenames:
+        basename = remote_path.name.lower()
+        if basename in filenames:
             model_files.append(file_name)
             continue
 
-        if PurePosixPath(file_name).name.lower() in _HF_REPO_BOOKKEEPING_FILENAMES:
+        if basename in _HF_REPO_BOOKKEEPING_FILENAMES:
             continue
 
         if include_all_files:
@@ -3678,42 +3040,30 @@ def _select_streamable_hf_files(
                 )
             model_files.append(file_name)
 
-    exact_openvino_companion_candidates = (
-        {
-            companion
-            for selected_file in model_files
-            if (companion := _openvino_bin_companion_name(selected_file, repo_files)) is not None
-        }
-        if selected_route_scanner_ids == {"openvino"}
-        else set()
-    )
-
-    if not allow_content_probes and sniff_renamed_files_would_be_active:
-        candidate_files = _streamable_hf_content_probe_candidates(
-            repo_files,
-            model_files,
-            selected_route_scanner_ids,
-            selected_route_formats,
-            exact_openvino_companion_candidates,
-        )
-        if candidate_files:
-            _raise_metadata_only_hf_selection_incomplete(repo_id, candidate_files)
-
-    if sniff_renamed_files:
-        inspected_files = 0
-        if probe_budget is None:
-            probe_budget = _HuggingFaceProbeBudget(
-                remaining_bytes=_HF_CONTENT_SNIFF_MAX_TOTAL_BYTES,
-                deadline=deadline,
+    candidates: list[str] = []
+    if not include_all_files and (selected_ids is None or selected_ids):
+        exclusions: set[str] = set()
+        # Only exact scanner policy permits deferring a BIN probe to its XML owner.
+        if scannable_scanner_ids is not None and selected_ids == {"openvino"}:
+            exclusions.update(
+                companion
+                for filename in model_files
+                if (companion := _openvino_bin_companion_name(filename, repo_files)) is not None
             )
+        if selected_ids is not None and selected_ids.isdisjoint(_hf_safetensors_route_scanner_ids()):
+            exclusions.update(_complete_hf_safetensors_shard_files(repo_files))
+        candidates = _hf_content_probe_candidates(repo_files, model_files, exclusions)
+
+    if candidates:
+        if not allow_content_probes:
+            _raise_metadata_only_hf_selection_incomplete(repo_id, candidates)
+
+        inspected_files = 0
+        sniff_budget = probe_budget
+        if sniff_budget is None:
+            sniff_budget = _HuggingFaceProbeBudget(_HF_CONTENT_SNIFF_MAX_TOTAL_BYTES, deadline)
         unskippable_detected_safetensors_shards: list[str] = []
-        for file_name in _streamable_hf_content_probe_candidates(
-            repo_files,
-            model_files,
-            selected_route_scanner_ids,
-            selected_route_formats,
-            exact_openvino_companion_candidates,
-        ):
+        for file_name in candidates:
             if PurePosixPath(file_name).name.lower().endswith(".safetensors.index.json"):
                 continue
             if inspected_files >= _HF_CONTENT_SNIFF_MAX_FILES:
@@ -3722,21 +3072,13 @@ def _select_streamable_hf_files(
                     f"for {repo_id} ({_HF_CONTENT_SNIFF_MAX_FILES} files)"
                 )
             inspected_files += 1
-            detected_format = _detect_huggingface_content_route_format(repo_id, file_name, revision, probe_budget)
+            detected_format = _detect_huggingface_content_route_format(repo_id, file_name, revision, sniff_budget)
             if detected_format is None:
                 continue
-            if selected_route_scanner_ids is not None:
-                from ...scanner_selection import scanner_ids_for_detected_format
-
-                if not selected_route_scanner_ids.intersection(scanner_ids_for_detected_format(detected_format)):
-                    if detected_format == "safetensors" and (_parse_hf_safetensors_shard_shape(file_name) is not None):
-                        unskippable_detected_safetensors_shards.append(file_name)
-                    continue
-            elif selected_route_formats is not None and _hf_detected_format_excluded_by_selected_route_formats(
-                detected_format,
-                selected_route_formats,
-            ):
-                if detected_format == "safetensors" and (_parse_hf_safetensors_shard_shape(file_name) is not None):
+            # The detector also emits literal formats (e.g. gzip) outside the inference map.
+            route = detected_format if scannable_scanner_ids is not None else detected_format.lower()
+            if selected_ids is not None and selected_ids.isdisjoint(owners(route)):
+                if detected_format == "safetensors" and _parse_hf_safetensors_shard_shape(file_name) is not None:
                     unskippable_detected_safetensors_shards.append(file_name)
                 continue
             model_files.append(file_name)
@@ -3754,6 +3096,18 @@ def _select_streamable_hf_files(
     if not model_files:
         _raise_no_scannable_hf_files(repo_id)
 
+    # Plans share the acquisition budget. Inventory previews keep a separate companion budget.
+    model_files = _include_huggingface_openvino_companions(
+        repo_id,
+        repo_files,
+        revision,
+        model_files,
+        allow_content_probes=allow_content_probes,
+        include_openvino_companions=scannable_scanner_ids is None
+        or "openvino" in {str(scanner_id).lower() for scanner_id in scannable_scanner_ids},
+        deadline=deadline,
+        probe_budget=probe_budget,
+    )
     return _HuggingFaceStreamingSelection(model_files, content_route_formats)
 
 
@@ -4283,6 +3637,15 @@ def _list_huggingface_repo_files_at_revision(
     return files, raw_revision
 
 
+def _huggingface_path_info(api: "HfApi", repo_id: str, filenames: list[str], revision: str | None) -> list[Any]:
+    """Collect every SDK batch before processing the selected file metadata."""
+    path_info = []
+    for start in range(0, len(filenames), _HF_PATH_INFO_BATCH_SIZE):
+        batch = filenames[start : start + _HF_PATH_INFO_BATCH_SIZE]
+        path_info.extend(api.get_paths_info(repo_id, batch, revision=revision))
+    return path_info
+
+
 def _get_huggingface_path_sizes(
     repo_id: str,
     filenames: list[str],
@@ -4294,6 +3657,16 @@ def _get_huggingface_path_sizes(
     """Return exact Hugging Face sizes for selected files and the checked revision."""
     if not filenames:
         return {}, ""
+
+    sizes: dict[str, int | None] = {}
+
+    def record(path: str, raw_size: object) -> None:
+        size = raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+        if path in sizes and sizes[path] != size:
+            raise Exception(
+                f"Cannot enforce max-size for {repo_id}: inconsistent size metadata for selected file {path}"
+            )
+        sizes[path] = size
 
     if deadline is not None:
         worker_result = _run_huggingface_worker_with_deadline(
@@ -4317,20 +3690,10 @@ def _get_huggingface_path_sizes(
         raw_sizes = value.get("sizes")
         if not isinstance(raw_sizes, list):
             raise Exception(f"Cannot enforce max-size for {repo_id}: file metadata unavailable")
-        worker_sizes: dict[str, int | None] = {}
         for item in raw_sizes:
-            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-                continue
-            raw_size = item.get("size")
-            size = raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
-            path = item["path"]
-            previous_size = worker_sizes.get(path)
-            if path in worker_sizes and previous_size != size:
-                raise Exception(
-                    f"Cannot enforce max-size for {repo_id}: inconsistent size metadata for selected file {path}"
-                )
-            worker_sizes[path] = size
-        return worker_sizes, raw_revision
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                record(item["path"], item.get("size"))
+        return sizes, raw_revision
 
     from huggingface_hub import HfApi
 
@@ -4345,29 +3708,10 @@ def _get_huggingface_path_sizes(
             raise Exception(f"Cannot enforce max-size for {repo_id}: repository revision unavailable")
         assert isinstance(raw_revision, str)
         resolved_revision = raw_revision
-    assert resolved_revision is not None
-    path_info = []
-    for start in range(0, len(filenames), _HF_PATH_INFO_BATCH_SIZE):
-        path_info.extend(
-            api.get_paths_info(
-                repo_id,
-                filenames[start : start + _HF_PATH_INFO_BATCH_SIZE],
-                revision=resolved_revision,
-            )
-        )
-    sizes: dict[str, int | None] = {}
-    for item in path_info:
+    for item in _huggingface_path_info(api, repo_id, filenames, resolved_revision):
         path = getattr(item, "path", None)
-        if not isinstance(path, str):
-            continue
-        raw_size = getattr(item, "size", None)
-        size = raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
-        previous_size = sizes.get(path)
-        if path in sizes and previous_size != size:
-            raise Exception(
-                f"Cannot enforce max-size for {repo_id}: inconsistent size metadata for selected file {path}"
-            )
-        sizes[path] = size
+        if isinstance(path, str):
+            record(path, getattr(item, "size", None))
     return sizes, resolved_revision
 
 
@@ -4376,8 +3720,7 @@ def _ensure_huggingface_selection_within_max_size(
     filenames: list[str],
     max_size: int | None,
     *,
-    requested_revision: str | None = None,
-    resolved_revision: str | None = None,
+    resolved_revision: str,
     deadline: float | None = None,
 ) -> tuple[str | None, dict[str, int]]:
     """Preflight selected files and return their pinned revision and verified sizes."""
@@ -4389,7 +3732,6 @@ def _ensure_huggingface_selection_within_max_size(
     sizes, revision = _get_huggingface_path_sizes(
         repo_id,
         filenames,
-        requested_revision=requested_revision,
         resolved_revision=resolved_revision,
         deadline=deadline,
     )
@@ -4902,18 +4244,6 @@ def _build_huggingface_model_info(
             deadline=deadline,
         )
         model_files = selection.filenames
-        include_openvino_companions = scannable_scanner_ids is None or "openvino" in {
-            str(scanner_id).lower() for scanner_id in scannable_scanner_ids
-        }
-        model_files = _include_huggingface_openvino_companions(
-            repo_id,
-            repo_files,
-            repo_revision,
-            model_files,
-            allow_content_probes=allow_content_probes,
-            include_openvino_companions=include_openvino_companions,
-            deadline=deadline,
-        )
     else:
         model_extensions = _get_model_extensions()
         model_files = _select_huggingface_model_files(
@@ -5379,6 +4709,20 @@ def plan_huggingface_model_download(
     )
 
 
+def _safetensors_header_candidates(
+    files: list[str], content_routes: dict[str, str], scanner_ids: Collection[str] | None
+) -> set[str]:
+    """Identify possible header reads before the executor rechecks sizes and content."""
+    if scanner_ids is not None and "safetensors" not in {str(scanner_id).lower() for scanner_id in scanner_ids}:
+        return set()
+    return {
+        name
+        for name in files
+        if content_routes.get(name) == "safetensors"
+        or (PurePosixPath(name).suffix.lower() == ".safetensors" and content_routes.get(name) is None)
+    }
+
+
 def plan_huggingface_streaming_download(
     url: str,
     max_size: int | None = None,
@@ -5438,38 +4782,15 @@ def plan_huggingface_streaming_download(
         probe_budget=plan_probe_budget,
     )
     model_files = selection.filenames
-    openvino_companion_suppression_enabled = scannable_scanner_ids is None or "openvino" in {
-        str(scanner_id).lower() for scanner_id in scannable_scanner_ids
-    }
-    model_files = _include_huggingface_openvino_companions(
-        repo_id,
-        repo_files,
-        repo_revision,
-        model_files,
-        allow_content_probes=allow_content_probes,
-        include_openvino_companions=openvino_companion_suppression_enabled,
-        deadline=deadline,
-        probe_budget=plan_probe_budget,
+    safetensors_header_files = (
+        _safetensors_header_candidates(model_files, selection.content_route_formats, scannable_scanner_ids)
+        if _stream_safetensors_headers
+        else set()
     )
+    minimum_safetensors_read_bytes = 8 * len(safetensors_header_files)
     size_preflight_files = model_files
-    minimum_safetensors_read_bytes = 0
-    safetensors_header_files: set[str] = set()
-    if _stream_safetensors_headers:
-        safetensors_selection_enabled = scannable_scanner_ids is None or "safetensors" in {
-            str(scanner_id).lower() for scanner_id in scannable_scanner_ids
-        }
-        if safetensors_selection_enabled:
-            safetensors_header_files = {
-                filename
-                for filename in model_files
-                if selection.content_route_formats.get(filename) == "safetensors"
-                or (
-                    PurePosixPath(filename).suffix.lower() == ".safetensors"
-                    and selection.content_route_formats.get(filename) is None
-                )
-            }
-            minimum_safetensors_read_bytes = 8 * len(safetensors_header_files)
-            size_preflight_files = [filename for filename in model_files if filename not in safetensors_header_files]
+    if safetensors_header_files:
+        size_preflight_files = [filename for filename in model_files if filename not in safetensors_header_files]
     revision, selected_sizes = _ensure_huggingface_selection_within_max_size(
         repo_id,
         size_preflight_files,
@@ -5660,25 +4981,13 @@ def download_model_streaming(
         repo_files = plan.repo_files
         repo_revision = plan.repo_revision
         model_files = plan.selected_files
-        selection = _HuggingFaceStreamingSelection(model_files, dict(plan.content_route_formats))
+        content_routes = dict(plan.content_route_formats)
         if repository_file_inventory is not None:
             repository_file_inventory[:] = repo_files
 
-        safetensors_header_streaming_allowed = _include_scan_results and (
-            scannable_scanner_ids is None
-            or "safetensors" in {str(scanner_id).lower() for scanner_id in scannable_scanner_ids}
-        )
         safetensors_header_candidates = (
-            {
-                filename
-                for filename in model_files
-                if selection.content_route_formats.get(filename) == "safetensors"
-                or (
-                    PurePosixPath(filename).suffix.lower() == ".safetensors"
-                    and selection.content_route_formats.get(filename) is None
-                )
-            }
-            if safetensors_header_streaming_allowed
+            _safetensors_header_candidates(model_files, content_routes, scannable_scanner_ids)
+            if _include_scan_results
             else set()
         )
         safetensors_index_files = (
@@ -5686,11 +4995,7 @@ def download_model_streaming(
                 filename
                 for filename in repo_files
                 if PurePosixPath(filename).name.lower().endswith(".safetensors.index.json")
-                and any(
-                    not _remote_index_parent_prefix(filename)
-                    or selected_file.startswith(_remote_index_parent_prefix(filename))
-                    for selected_file in safetensors_header_candidates
-                )
+                and _index_covers_selected_directory(filename, safetensors_header_candidates)
             }
             if safetensors_header_candidates
             else set()
@@ -5734,7 +5039,7 @@ def download_model_streaming(
         for filename in model_files:
             if filename not in safetensors_header_candidates:
                 continue
-            detected_format = selection.content_route_formats.get(filename)
+            detected_format = content_routes.get(filename)
             if detected_format == "safetensors" or content_probe_budget is None:
                 safetensors_header_files.add(filename)
                 continue
@@ -5747,7 +5052,7 @@ def download_model_streaming(
             if detected_format == "safetensors":
                 safetensors_header_files.add(filename)
             elif detected_format is not None:
-                selection.content_route_formats[filename] = detected_format
+                content_routes[filename] = detected_format
         content_probe_bytes_transferred = plan.probe_bytes_transferred
         if content_probe_budget is not None:
             content_probe_bytes_transferred += content_probe_budget.transferred_bytes
@@ -5786,22 +5091,22 @@ def download_model_streaming(
             retained_index_failure_results.append((index_filename, retained_result))
             return not index_result_budget_exhausted
 
-        (
-            shard_details_by_file,
-            remote_index_bytes_transferred,
-            acquired_index_bytes,
-            _,
-        ) = _remote_safetensors_shard_details_by_file(
+        filename_details = _remote_safetensors_filename_shard_details_by_file(
+            sorted(safetensors_header_files), repo_files, selected_filenames=model_files
+        )
+        # A mixed family can include fully downloaded shards as well as ranged ones.
+        index_details, remote_index_bytes_transferred, acquired_index_bytes = _remote_safetensors_index_details_by_file(
             repo_id,
-            sorted(safetensors_header_files),
+            sorted(safetensors_header_files.union(filename_details)),
             repo_files,
             repo_revision,
             path_sizes,
             deadline=deadline,
             max_transferred_bytes=(size_limit - content_probe_bytes_transferred if size_limit is not None else None),
             retain_unscoped_failure=retain_unscoped_index_failure,
-            selected_filenames=model_files,
         )
+        shard_details_by_file = _combine_remote_safetensors_shard_details(filename_details, index_details)
+        del filename_details, index_details
         openvino_companion_suppression_enabled = scannable_scanner_ids is None or "openvino" in {
             str(scanner_id).lower() for scanner_id in scannable_scanner_ids
         }
@@ -6053,7 +5358,7 @@ def download_model_streaming(
             if not onnx_external_data_enabled:
                 return downloaded_file
             if PurePosixPath(filename).suffix.lower() != ".onnx":
-                route = selection.content_route_formats.get(filename)
+                route = content_routes.get(filename)
                 if route is None:
                     try:
                         route = detect_file_format_for_skip_filter(str(downloaded_file))
@@ -6062,7 +5367,7 @@ def download_model_streaming(
                             "Unable to sniff selected Hugging Face file %s for ONNX sidecars", filename, exc_info=True
                         )
                     if route == "onnx":
-                        selection.content_route_formats[filename] = route
+                        content_routes[filename] = route
                 if route != "onnx":
                     return downloaded_file
 

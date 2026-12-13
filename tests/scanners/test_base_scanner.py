@@ -9,7 +9,9 @@ from unittest.mock import patch
 import pytest
 
 from modelaudit.analysis.unified_context import UnifiedMLContext
+from modelaudit.config import ModelAuditConfig, set_config
 from modelaudit.detectors.network_comm import NetworkCommDetector
+from modelaudit.rules import Severity
 from modelaudit.scanner_results import mark_inconclusive_scan_result
 from modelaudit.scanners.base import (
     FORMAT_VALIDATION_CONFIG_KEY,
@@ -71,6 +73,47 @@ def test_default_routing_uses_the_final_extension_case_insensitively() -> None:
     assert not PreflightScanner.can_handle("model")
 
 
+def test_unavailable_network_detector_removes_and_suppresses_clean_summaries() -> None:
+    scanner = PreflightScanner()
+    result = scanner._create_result()
+    scanner.summarize_network_communication_findings([], result, "before")
+
+    with patch.object(NetworkCommDetector, "scan", side_effect=ImportError("missing dependency")):
+        with pytest.raises(ImportError, match="missing dependency"):
+            scanner.collect_network_communication_findings(b"test", raise_on_error=True, result=result)
+        assert len(result.checks) == 1 and result.checks[0].status == CheckStatus.PASSED
+        assert scanner.collect_network_communication_findings(b"test", result=result) == []
+        assert scanner.check_for_network_communication(b"test", result) == 0
+
+    scanner.summarize_network_communication_findings([], result, "after")
+    (failure,) = result.checks
+    assert failure.rule_code == "S902"
+    assert failure.details["coverage_gap"] == "detector_unavailable"
+    assert "exception" not in failure.details
+
+
+def test_detector_summaries_limit_examples_without_dropping_later_risks() -> None:
+    scanner = PreflightScanner()
+    result = scanner._create_result()
+    findings = [
+        {"message": "x" * 201, "matched_text": "raw", "severity": "INFO", "domain": "sample"} for _ in range(10)
+    ]
+    findings.append({"severity": "CRITICAL", "domain": "outside sample"})
+
+    scanner.summarize_jit_script_findings(findings, result)
+    scanner.summarize_network_communication_findings(findings, result)
+
+    jit, network = result.checks
+    assert (jit.severity, network.severity) == (IssueSeverity.CRITICAL, IssueSeverity.INFO)
+    assert network.details["patterns"] == ["sample"]
+    for check in (jit, network):
+        assert check.details["findings_count"] == check.details["total_findings"] == 11
+        assert (
+            check.details["findings"] == [{"message": "x" * 200 + "...", "severity": "INFO", "domain": "sample"}] * 10
+        )
+    assert findings[0]["matched_text"] == "raw" and len(findings[0]["message"]) == 201
+
+
 def test_collect_network_communication_findings_preserves_positional_result() -> None:
     scanner = PreflightScanner()
     result = scanner._create_result()
@@ -125,7 +168,10 @@ def test_preflight_accepts_directories_without_file_type_validation(tmp_path: Pa
     assert not any(c.name == "File Type Validation" for c in result.checks)
 
 
-def test_preflight_does_not_reuse_another_files_validated_format(tmp_path: Path) -> None:
+@pytest.mark.parametrize("critical", [False, True])
+def test_preflight_does_not_reuse_another_files_validated_format(tmp_path: Path, critical: bool) -> None:
+    if critical:
+        set_config(ModelAuditConfig(severity={"S901": Severity.HIGH}))
     archive = tmp_path / "model.zip"
     with zipfile.ZipFile(archive, "w") as zf:
         zf.writestr("payload", "data")
@@ -135,7 +181,14 @@ def test_preflight_does_not_reuse_another_files_validated_format(tmp_path: Path)
 
     mismatch = scanner.scan(str(disguised))
     assert mismatch.success
-    assert [(i.rule_code, i.severity) for i in mismatch.issues] == [("S901", IssueSeverity.INFO)]
+    severity = IssueSeverity.CRITICAL if critical else IssueSeverity.INFO
+    assert [(i.rule_code, i.severity) for i in mismatch.issues] == [("S901", severity)]
+    if critical:
+        assert mismatch.end_time is None and "file_size" not in mismatch.metadata
+        assert scanner.current_file_path == ""
+    else:
+        assert mismatch.metadata["file_size"] == disguised.stat().st_size
+        assert scanner.current_file_path == str(disguised)
     issue = mismatch.issues[0]
     assert (issue.details["extension_format"], issue.details["header_format"]) == ("hdf5", "pickle")
 
@@ -143,12 +196,13 @@ def test_preflight_does_not_reuse_another_files_validated_format(tmp_path: Path)
     assert scanner.current_file_path == str(archive)
     assert result.scanner_name == "test_scanner" and result.success and not result.issues
     assert result.metadata["file_size"] == archive.stat().st_size
-    assert {c.name for c in result.checks if c.status == CheckStatus.PASSED} >= {
+    assert [c.name for c in result.checks] == [
         "Path Exists",
         "Path Readable",
         "File Type Validation",
         "File Size Limit",
-    }
+    ]
+    assert all(c.status == CheckStatus.PASSED for c in result.checks)
 
 
 def test_tiny_header_does_not_prevent_preflight(tmp_path: Path) -> None:

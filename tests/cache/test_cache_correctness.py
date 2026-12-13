@@ -11,7 +11,7 @@ import time
 import zipfile
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from importlib.abc import MetaPathFinder
 from importlib.machinery import (
@@ -45,9 +45,7 @@ from modelaudit.cache import CacheManager, get_cache_manager, reset_cache_manage
 from modelaudit.cache import scan_results_cache as scan_results_cache_module
 from modelaudit.cache.batch_operations import BatchCacheOperations
 from modelaudit.cache.optimized_config import (
-    ConfigurationExtractor,
     build_cache_version_context,
-    get_config_extractor,
     normalize_material_scan_config,
 )
 from modelaudit.cache.scan_results_cache import (
@@ -75,16 +73,9 @@ from tests.helpers.pickle_framework import (
 def reset_cache_state() -> Iterator[None]:
     reset_cache_manager()
     reset_config()
-    extractor = get_config_extractor()
-    extractor._config_cache.clear()
-    extractor._result_cache.clear()
-    extractor._last_cleanup = time.monotonic()
     yield
     reset_cache_manager()
     reset_config()
-    extractor._config_cache.clear()
-    extractor._result_cache.clear()
-    extractor._last_cleanup = time.monotonic()
 
 
 def _make_cacheable_file(tmp_path: Path, name: str = "model.cache") -> Path:
@@ -1672,7 +1663,7 @@ def test_missing_file_cache_lookups_return_misses(tmp_path: Path) -> None:
     assert cache.get_cached_result(str(missing_path)) is None
     assert cache.get_cached_result_with_identity(str(missing_path)) == (None, None)
     assert cache.get_cached_result_by_key("missing-key", file_path=str(missing_path)) is None
-    assert cache._get_cached_result_by_key("missing-key", file_path=str(missing_path)) is None
+    assert cache.get_cached_result_by_key("missing-key") is None
     assert cache.get_cache_stats()["cache_misses"] == 4
 
 
@@ -1943,14 +1934,14 @@ def test_cache_lookup_closes_darwin_monitor_on_retained_keyboard_interrupt(
         def close(self) -> None:
             self.closed = True
 
-    def interrupt_cache_key(*_args: Any, **_kwargs: Any) -> tuple[str, str]:
+    def interrupt_cache_key(*_args: Any, **_kwargs: Any) -> str:
         raise KeyboardInterrupt("cache key generation interrupted")
 
     file_path = _make_cacheable_file(tmp_path)
     cache = ScanResultsCache(str(tmp_path / "cache"))
     monkeypatch.setattr(scan_results_cache_module.sys, "platform", "darwin")
     monkeypatch.setattr(scan_results_cache_module, "_DarwinPathMonitor", StubDarwinPathMonitor)
-    monkeypatch.setattr(cache, "_generate_cache_key_material", interrupt_cache_key)
+    monkeypatch.setattr(cache, "_generate_cache_key", interrupt_cache_key)
     original_hash = cache.hasher.hash_file_with_stat
     hash_attempts = 0
 
@@ -2016,10 +2007,11 @@ def _assert_darwin_attribute_event(
             self.registered_events: list[Any] = []
             self.pending = True
 
-        def control(self, changes: Any, _max_events: int, _timeout: int) -> list[Any]:
+        def control(self, changes: Any, max_events: int, _timeout: int) -> list[Any]:
             if changes is not None:
                 self.registered_events.extend(changes)
                 return []
+            assert max_events == len(self.registered_events)
             if self.pending:
                 self.pending = False
                 event = self.registered_events[event_index]
@@ -2062,9 +2054,17 @@ def _install_portable_darwin_monitor(
 ) -> None:
     original_open = os.open
     original_darwin_monitor = scan_results_cache_module._DarwinPathMonitor
+    previous_descriptor: int | None = None
 
-    def open_regular_file(_path: str, _flags: int) -> int:
-        return original_open(file_path, os.O_RDONLY)
+    def open_regular_file(path: str, _flags: int) -> int:
+        nonlocal previous_descriptor
+        descriptor = original_open(file_path, os.O_RDONLY)
+        if path != str(file_path):
+            return descriptor
+        # Make stale file registrations observable even when the OS recycles a descriptor.
+        with os.fdopen(descriptor, "rb") if descriptor == previous_descriptor else nullcontext() as recycled:
+            previous_descriptor = os.dup(recycled.fileno()) if recycled is not None else descriptor
+        return previous_descriptor
 
     def create_darwin_monitor(monitored_path: str, ancestor_identity: tuple[Any, ...]) -> Any:
         with monkeypatch.context() as constructor_patch:
@@ -2255,15 +2255,20 @@ def test_darwin_path_monitor_normalizes_relative_file_path(
 
     assert opened_paths[0] == str(file_path.resolve())
     monitor.close()
-    assert sorted(closed_descriptors) == [101, 102]
+    monitor.close()
+    assert closed_descriptors == [102, 101]
 
 
+@pytest.mark.parametrize("interrupt", [False, True])
 def test_darwin_path_monitor_closes_descriptors_when_registration_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    interrupt: bool,
 ) -> None:
     class FailingQueue(_StubDarwinQueue):
         def control(self, _changes: Any, _max_events: int, _timeout: int) -> list[Any]:
+            if interrupt:
+                raise KeyboardInterrupt("registration interrupted")
             raise OSError("registration failed")
 
     file_path = _make_cacheable_file(tmp_path)
@@ -2271,130 +2276,95 @@ def test_darwin_path_monitor_closes_descriptors_when_registration_fails(
     opened_descriptors: list[int] = []
     closed_descriptors: list[int] = []
 
-    open_path = _record_opened_descriptors(opened_descriptors)
+    def close_descriptor(fd: int) -> None:
+        assert not queue.closed
+        closed_descriptors.append(fd)
+        if interrupt and len(closed_descriptors) == 1:
+            raise OSError("close failed")
 
     monkeypatch.setattr(scan_results_cache_module, "select", _stub_darwin_select(queue))
-    monkeypatch.setattr(scan_results_cache_module.os, "open", open_path)
-    monkeypatch.setattr(scan_results_cache_module.os, "close", closed_descriptors.append)
+    monkeypatch.setattr(scan_results_cache_module.os, "open", _record_opened_descriptors(opened_descriptors))
+    monkeypatch.setattr(scan_results_cache_module.os, "close", close_descriptor)
 
-    with pytest.raises(OSError, match="registration failed"):
+    with pytest.raises(OSError, match="close failed" if interrupt else "registration failed") as error:
         scan_results_cache_module._DarwinPathMonitor(
             str(file_path),
             ((str(tmp_path), 0, 0, 0, 0, 0),),
         )
 
+    if interrupt:
+        assert isinstance(error.value.__context__, KeyboardInterrupt)
+        assert error.value.__context__.__traceback__ is not None
     assert queue.closed is True
-    assert sorted(closed_descriptors) == opened_descriptors
+    assert closed_descriptors == opened_descriptors[::-1]
 
 
-def test_darwin_path_monitor_closes_queue_when_path_setup_fails(
-    monkeypatch: pytest.MonkeyPatch,
+def _assert_darwin_queue_closed_on_path_error(
+    monkeypatch: pytest.MonkeyPatch, error: type[BaseException], message: str
 ) -> None:
     queue = _StubDarwinQueue()
     monkeypatch.setattr(scan_results_cache_module, "select", _stub_darwin_select(queue))
+    target = "relative.bin"
+    abspath = os.path.abspath
 
-    def fail_abspath(_path: str) -> str:
-        raise FileNotFoundError("cwd disappeared")
+    def fail_abspath(path: str) -> str:
+        # Coverage can resolve its own source paths while the patch is active.
+        if path == target:
+            raise error(message)
+        return abspath(path)
 
-    monkeypatch.setattr(scan_results_cache_module.os.path, "abspath", fail_abspath)
+    with monkeypatch.context() as path_patch:
+        path_patch.setattr(scan_results_cache_module.os.path, "abspath", fail_abspath)
+        with pytest.raises(error, match=message) as failure:
+            scan_results_cache_module._DarwinPathMonitor(target, ())
 
-    with pytest.raises(FileNotFoundError, match="cwd disappeared"):
-        scan_results_cache_module._DarwinPathMonitor("relative.bin", ())
-
+    assert failure.traceback is not None
     assert queue.closed is True
+
+
+def test_darwin_path_monitor_closes_queue_when_path_setup_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    _assert_darwin_queue_closed_on_path_error(monkeypatch, FileNotFoundError, "cwd disappeared")
 
 
 def test_darwin_path_monitor_closes_queue_on_retained_keyboard_interrupt_during_path_setup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    queue = _StubDarwinQueue()
-    monkeypatch.setattr(scan_results_cache_module, "select", _stub_darwin_select(queue))
-
-    def interrupt_abspath(_path: str) -> str:
-        raise KeyboardInterrupt("path setup interrupted")
-
-    with monkeypatch.context() as path_patch:
-        path_patch.setattr(scan_results_cache_module.os.path, "abspath", interrupt_abspath)
-        with pytest.raises(KeyboardInterrupt, match="path setup interrupted") as interruption:
-            scan_results_cache_module._DarwinPathMonitor("relative.bin", ())
-
-    assert interruption.traceback is not None
-    assert queue.closed is True
+    _assert_darwin_queue_closed_on_path_error(monkeypatch, KeyboardInterrupt, "path setup interrupted")
 
 
+@pytest.mark.parametrize("failed_at", [1, 2])
 def test_darwin_path_monitor_closes_descriptor_when_callback_registration_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    failed_at: int,
 ) -> None:
-    class FailingCallbackStack:
-        def __enter__(self) -> FailingCallbackStack:
-            return self
-
-        def __exit__(self, *_args: object) -> None:
-            return None
-
-        def callback(self, _callback: Callable[[int], None], _descriptor: int) -> None:
-            raise MemoryError("callback registration failed")
-
-    file_path = _make_cacheable_file(tmp_path)
-    queue = _StubDarwinQueue()
-    closed_descriptors: list[int] = []
-    monkeypatch.setattr(scan_results_cache_module, "select", _stub_darwin_select(queue))
-    monkeypatch.setattr(scan_results_cache_module, "ExitStack", FailingCallbackStack)
-    monkeypatch.setattr(scan_results_cache_module.os, "open", lambda _path, _flags: 101)
-    monkeypatch.setattr(scan_results_cache_module.os, "close", closed_descriptors.append)
-
-    with pytest.raises(MemoryError, match="callback registration failed"):
-        scan_results_cache_module._DarwinPathMonitor(str(file_path), ())
-
-    assert queue.closed is True
-    assert closed_descriptors == [101]
-
-
-def test_darwin_path_monitor_does_not_double_close_when_stack_transfer_fails(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class FailingTransferStack:
-        def __init__(self) -> None:
-            self.callbacks: list[tuple[Callable[[int], None], int]] = []
-
-        def __enter__(self) -> FailingTransferStack:
-            return self
-
-        def __exit__(self, *_args: object) -> None:
-            for callback, descriptor in reversed(self.callbacks):
-                callback(descriptor)
-
-        def callback(self, callback: Callable[[int], None], descriptor: int) -> None:
-            self.callbacks.append((callback, descriptor))
-
-        def pop_all(self) -> FailingTransferStack:
-            raise MemoryError("stack transfer failed")
-
     file_path = _make_cacheable_file(tmp_path)
     queue = _StubDarwinQueue()
     opened_descriptors: list[int] = []
     closed_descriptors: list[int] = []
+    stack = ExitStack()
+    register = stack.callback
 
-    def open_path(_path: str, _flags: int) -> int:
-        descriptor = 101 + len(opened_descriptors)
-        opened_descriptors.append(descriptor)
-        return descriptor
+    def fail_registration(callback: Callable[[int], None], descriptor: int) -> None:
+        if len(opened_descriptors) == failed_at:
+            raise MemoryError("callback registration failed")
+        register(callback, descriptor)
 
+    monkeypatch.setattr(stack, "callback", fail_registration)
+    monkeypatch.setattr(scan_results_cache_module, "ExitStack", lambda: stack)
     monkeypatch.setattr(scan_results_cache_module, "select", _stub_darwin_select(queue))
-    monkeypatch.setattr(scan_results_cache_module, "ExitStack", FailingTransferStack)
-    monkeypatch.setattr(scan_results_cache_module.os, "open", open_path)
+    monkeypatch.setattr(scan_results_cache_module.os, "open", _record_opened_descriptors(opened_descriptors))
     monkeypatch.setattr(scan_results_cache_module.os, "close", closed_descriptors.append)
 
-    with pytest.raises(MemoryError, match="stack transfer failed"):
+    with pytest.raises(MemoryError, match="callback registration failed"):
         scan_results_cache_module._DarwinPathMonitor(
             str(file_path),
             ((str(tmp_path), 0, 0, 0, 0, 0),),
         )
 
     assert queue.closed is True
-    assert sorted(closed_descriptors) == opened_descriptors
+    assert len(opened_descriptors) == failed_at
+    assert closed_descriptors == opened_descriptors[::-1]
 
 
 def test_cache_path_component_rejects_windows_reparse_point(tmp_path: Path) -> None:
@@ -3799,7 +3769,7 @@ def test_cache_resolution_context_matches_picklescan_metadata() -> None:
     }
 
 
-def test_scan_cache_rejects_resolution_metadata_without_current_picklescan_helpers(
+def test_scan_cache_rejects_resolution_metadata_when_context_probe_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3808,10 +3778,10 @@ def test_scan_cache_rejects_resolution_metadata_without_current_picklescan_helpe
 
     assert _store_and_lookup(cache, file_path, scan_result, version_context) is not None
 
-    monkeypatch.setattr(
-        "modelaudit.cache.scan_results_cache._PICKLESCAN_RESOLUTION_HELPERS_AVAILABLE",
-        False,
-    )
+    def unavailable_context() -> None:
+        raise RuntimeError("resolution context unavailable")
+
+    monkeypatch.setattr(scan_results_cache_module, "_picklescan_source_resolution_context", unavailable_context)
 
     assert cache.get_cached_result(str(file_path), version_context=version_context) is None
 
@@ -4973,18 +4943,30 @@ def test_cached_scan_persists_deterministic_validation_findings(tmp_path: Path) 
     _assert_dict_result_cacheability(tmp_path, {"issues": [issue]}, cacheable=True)
 
 
-def test_configuration_extractor_rebuilds_cached_config_after_mutation() -> None:
-    extractor = ConfigurationExtractor()
-    config = {"cache_enabled": True, "timeout": 30}
+def test_cached_scan_tracks_in_place_config_changes(tmp_path: Path) -> None:
+    path = str(_make_cacheable_file(tmp_path))
 
-    first, _ = extractor.extract_fast(("file.bin", config), {})
-    config["timeout"] = 5
-    second, _ = extractor.extract_fast(("file.bin", config), {})
+    class Scanner:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.config: dict[str, Any] = {
+                "cache_dir": str(tmp_path / "cache"),
+                "use_cache": False,
+                "cache_enabled": True,
+                "policy": {"limits": [30]},
+            }
 
-    assert first is not None
-    assert second is not None
-    assert first is not second
-    assert first.get_version_context() != second.get_version_context()
+        @cached_scan()
+        def scan(self, path: str) -> dict[str, int]:
+            self.calls += 1
+            return {"calls": self.calls, "limit": self.config["policy"]["limits"][0]}
+
+    scanner = Scanner()
+    assert scanner.scan(path) == scanner.scan(path=path) == {"calls": 1, "limit": 30}
+    scanner.config["policy"]["limits"][0] = 5
+    assert scanner.scan(path) == scanner.scan(path) == {"calls": 2, "limit": 5}
+    scanner.config["cache_enabled"] = False
+    assert scanner.scan(path) == {"calls": 3, "limit": 5}
 
 
 def test_get_cache_manager_reinitializes_for_new_cache_dir(tmp_path: Path) -> None:
@@ -5193,7 +5175,7 @@ def test_batch_store_counts_only_persisted_results(tmp_path: Path, monkeypatch: 
 
     assert cache_manager.cache is not None
     file_identity = cache_manager.cache.capture_file_identity(str(file_path))
-    monkeypatch.setattr(cache_manager.cache, "_generate_cache_key_material", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(cache_manager.cache, "_generate_cache_key", lambda *args, **kwargs: None)
 
     stored_count = batch_ops.batch_store(
         [
@@ -5408,10 +5390,12 @@ def test_store_result_publishes_atomically_after_final_identity_check(
 
 
 @pytest.mark.parametrize("lookup_kind", ["path", "key"])
-def test_cache_hit_keeps_published_entry_readable_during_access_update(
+@pytest.mark.parametrize("rewrite_source", [False, True])
+def test_cache_lookup_rechecks_source_after_atomic_access_update(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     lookup_kind: str,
+    rewrite_source: bool,
 ) -> None:
     file_path = _make_cacheable_file(tmp_path, name="atomic-hit.cache")
     cache = ScanResultsCache(str(tmp_path / "scan-cache"))
@@ -5426,10 +5410,13 @@ def test_cache_hit_keeps_published_entry_readable_during_access_update(
     cache_file_path = cache._get_cache_file_path(cache_key)
     observed_entries: list[dict[str, Any]] = []
     original_dump = json.dump
+    release_calls = _count_identity_releases(monkeypatch, cache)
 
     def observe_published_entry(value: Any, destination: Any, *args: Any, **kwargs: Any) -> None:
         if isinstance(value, dict) and value.get("cache_key") == cache_key:
             observed_entries.append(json.loads(cache_file_path.read_text(encoding="utf-8")))
+            if rewrite_source:
+                file_path.write_bytes(b"changed")
         original_dump(value, destination, *args, **kwargs)
 
     monkeypatch.setattr(scan_results_cache_module.json, "dump", observe_published_entry)
@@ -5439,7 +5426,8 @@ def test_cache_hit_keeps_published_entry_readable_during_access_update(
     else:
         result = cache.get_cached_result_by_key(cache_key, file_path=str(file_path), version_context=version_context)
 
-    assert result == expected
+    assert result == (None if rewrite_source else expected)
+    assert release_calls[0] == 1
     assert len(observed_entries) == 1
     assert observed_entries[0]["scan_result"] == expected
     assert json.loads(cache_file_path.read_text(encoding="utf-8"))["cache_metadata"]["access_count"] == 2
@@ -5546,9 +5534,10 @@ def test_store_result_cleans_private_entry_when_serialization_fails(tmp_path: Pa
     assert not list(cache.cache_dir.rglob("*.tmp"))
 
 
-def test_sampled_large_file_fingerprint_result_is_not_cached(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("size_mib", "quick_key"), [(8, True), (16, False)])
+def test_sampled_fingerprint_result_is_not_cached(tmp_path: Path, size_mib: int, quick_key: bool) -> None:
     file_path = _make_cacheable_file(tmp_path, name="sampled-large.cache")
-    file_path.write_bytes(b"x" * (16 * 1024 * 1024))
+    file_path.write_bytes(b"x" * (size_mib * 1024 * 1024))
     original_stat = file_path.stat()
     cache = ScanResultsCache(str(tmp_path / "scan-cache"))
     cache.hasher.full_hash_threshold = 1024
@@ -5570,23 +5559,30 @@ def test_sampled_large_file_fingerprint_result_is_not_cached(tmp_path: Path) -> 
     )
 
     with file_path.open("r+b") as f:
-        f.seek(6 * 1024 * 1024)
+        f.seek(7 * 1024 * 1024 // 2)  # 3.5 MiB lies outside both sample sets.
         f.write(b"evil")
     os.utime(file_path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
 
     assert cache.key_generator.hasher.hash_file(str(file_path)) == sampled_fingerprint
-    assert cache.generate_cache_key(str(file_path), version_context=version_context) is None
+    cache_key = cache.generate_cache_key(str(file_path), version_context=version_context)
+    assert (cache_key is not None) is quick_key
     assert cache.get_cached_result(str(file_path), version_context=version_context) is None
 
 
-def test_legacy_sampled_large_file_cache_entry_is_rejected_by_key(tmp_path: Path) -> None:
+@pytest.mark.parametrize("size_mib", [8, 16])
+def test_legacy_sampled_cache_entry_is_rejected(tmp_path: Path, size_mib: int) -> None:
     file_path = _make_cacheable_file(tmp_path, name="legacy-sampled-large.cache")
-    file_path.write_bytes(b"x" * (16 * 1024 * 1024))
+    file_path.write_bytes(b"x" * (size_mib * 1024 * 1024))
     original_stat = file_path.stat()
     cache = ScanResultsCache(str(tmp_path / "scan-cache"))
     cache.key_generator.hasher.full_hash_threshold = 1024
     sampled_fingerprint = cache.key_generator.hasher.hash_file(str(file_path))
-    cache_key = "legacy_sampled_cache_key"
+    if size_mib == 8:
+        cache.hasher.full_hash_threshold = 1024
+        cache_key = cache.generate_cache_key(str(file_path))
+        assert cache_key is not None
+    else:
+        cache_key = "legacy_sampled_cache_key"
     cache_file_path = cache._get_cache_file_path(cache_key)
     cache_file_path.parent.mkdir(parents=True, exist_ok=True)
     expected = {"checks": [], "issues": [], "metadata": {}, "scanner": "test", "success": True}
@@ -5613,11 +5609,12 @@ def test_legacy_sampled_large_file_cache_entry_is_rejected_by_key(tmp_path: Path
     )
 
     with file_path.open("r+b") as f:
-        f.seek(6 * 1024 * 1024)
+        f.seek(7 * 1024 * 1024 // 2)  # 3.5 MiB lies outside both sample sets.
         f.write(b"evil")
     os.utime(file_path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
 
     assert cache.key_generator.hasher.hash_file(str(file_path)) == sampled_fingerprint
+    assert cache.get_cached_result(str(file_path)) is None
     assert (
         cache.get_cached_result_by_key(
             cache_key,
@@ -5725,11 +5722,9 @@ def test_darwin_read_attribute_queue_tracks_new_descriptor_after_capture_retry(
     pending_ancestor_change = False
     injected_changes = 0
 
-    def monitor_with_descriptor_reuse(file_path: str, identity: AncestorIdentity) -> AncestorIdentity:
+    def monitor_with_retry(file_path: str, identity: AncestorIdentity) -> AncestorIdentity:
         nonlocal pending_ancestor_change
-        # Occupy the released descriptor while the retry opens its replacement.
-        with Path(file_path).open("rb") if len(monitor_descriptors) == 1 else nullcontext():
-            monitored = original_monitor(file_path, identity)
+        monitored = original_monitor(file_path, identity)
         descriptor = getattr(monitored.monitor, "_file_descriptor", None)
         assert isinstance(descriptor, int)
         monitor_descriptors.append(descriptor)
@@ -5745,7 +5740,7 @@ def test_darwin_read_attribute_queue_tracks_new_descriptor_after_capture_retry(
             return False
         return original_matches(expected, current)
 
-    monkeypatch.setattr(ScanResultsCache, "_monitor_ancestor_identity", staticmethod(monitor_with_descriptor_reuse))
+    monkeypatch.setattr(ScanResultsCache, "_monitor_ancestor_identity", staticmethod(monitor_with_retry))
     monkeypatch.setattr(ScanResultsCache, "_ancestor_identity_matches", staticmethod(matches_after_transient_change))
     test_darwin_path_monitor_allows_read_between_capture_and_store(tmp_path, monkeypatch)
 

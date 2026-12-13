@@ -138,11 +138,10 @@ class PyTorchBinaryScanner(BaseScanner):
 
     def scan(self, path: str) -> ScanResult:
         """Scan a PyTorch binary file for suspicious patterns"""
-        preflight_result = self._run_preflight_checks(path, on_unreadable=self._finish_read_failure)
-        if preflight_result:
-            return preflight_result
+        result = self._run_preflight_checks(path, on_unreadable=self._finish_read_failure)
+        if not result.success or result.has_errors:
+            return result
 
-        result = self._create_result()
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size
 

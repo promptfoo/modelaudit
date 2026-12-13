@@ -155,7 +155,7 @@ def test_root_requires_hardened_picklescan_release() -> None:
     bounds = {specifier.operator: specifier.version for specifier in dependency.specifier}
     assert len(dependency.specifier) == 2
     assert set(bounds) == {">=", "<"}
-    assert Version(bounds[">="]) >= Version("0.1.17")
+    assert Version(bounds[">="]) >= Version("0.2.0")
     assert Version(bounds["<"]) == Version("0.3.0")
     (sibling,) = _locked("modelaudit-picklescan")
     assert len(_locked_version(sibling)) == 3

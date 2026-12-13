@@ -1825,7 +1825,7 @@ def _looks_like_truncated_proto0_or_1_operand_prefix(candidate: bytes) -> bool:
         if candidate.startswith((b"S'", b'S"')):
             return b"\n" not in candidate[2:]
         return False
-    if candidate.startswith(b"P"):
+    if candidate.startswith((b"P", b"F", b"I", b"L", b"V")):
         return b"\n" not in candidate[1:]
     if candidate.startswith((b"c", b"i")):
         if len(candidate) == 1:
@@ -1836,21 +1836,7 @@ def _looks_like_truncated_proto0_or_1_operand_prefix(candidate: bytes) -> bool:
             len(candidate) <= _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
             and _PROTO0_GLOBAL_OR_INST_PREFIX_WITHOUT_NEWLINE_RE.fullmatch(candidate) is not None
         )
-    if candidate.startswith((b"F", b"I", b"L")):
-        return b"\n" not in candidate[1:]
-    if candidate.startswith(b"V"):
-        return b"\n" not in candidate[1:]
-    if candidate.startswith((b"T", b"X")):
-        if len(candidate) < 5:
-            return True
-        declared_size = int.from_bytes(candidate[1:5], "little")
-        return len(candidate) - 5 < declared_size
-    if candidate.startswith(b"U"):
-        if len(candidate) < 2:
-            return True
-        declared_size = candidate[1]
-        return len(candidate) - 2 < declared_size
-    return False
+    return candidate.startswith((b"T", b"X", b"U")) and _looks_like_truncated_binary_pickle_operand_prefix(candidate)
 
 
 def _candidate_starts_with_binary_security_opcode_requiring_existing_stack(candidate: bytes) -> bool:
@@ -1877,25 +1863,20 @@ def _looks_like_truncated_binary_pickle_operand_prefix(candidate: bytes) -> bool
 
 
 def _looks_like_truncated_fixed_width_pickle_operand_prefix(candidate: bytes) -> bool:
-    if candidate.startswith((b"K", b"h", b"q", b"\x82")):
+    if candidate.startswith((b"K", b"h", b"q")):
         return len(candidate) < 2
-    if candidate.startswith((b"M", b"\x83")):
+    if candidate.startswith(b"M"):
         return len(candidate) < 3
-    if candidate.startswith((b"J", b"j", b"r", b"\x84")):
+    if candidate.startswith((b"J", b"j", b"r")):
         return len(candidate) < 5
     if candidate.startswith(b"G"):
         return len(candidate) < 9
-    return False
+    return _looks_like_truncated_security_opcode_prefix(candidate)
 
 
 def _looks_like_truncated_security_opcode_prefix(candidate: bytes) -> bool:
-    if candidate.startswith(b"\x82"):
-        return len(candidate) < 2
-    if candidate.startswith(b"\x83"):
-        return len(candidate) < 3
-    if candidate.startswith(b"\x84"):
-        return len(candidate) < 5
-    return False
+    # Released ModelAudit scanners still bind this EXT-only predicate at import.
+    return bool(candidate) and len(candidate) <= _BINARY_EXTENSION_OPCODE_OPERAND_LENGTHS.get(candidate[0], 0)
 
 
 def _candidate_truncates_extension_operand(
@@ -2070,9 +2051,7 @@ def _trivial_complete_pickle_prefix_has_ambiguous_trivial_trailing(sample: bytes
                 return saw_opcode
         except ValueError as exc:
             exc_message = str(exc)
-            return saw_opcode and any(
-                exc_message.startswith(error_prefix) for error_prefix in _PROTO0_1_PREFIX_TRUNCATION_ERROR_PREFIXES
-            )
+            return saw_opcode and exc_message.startswith(_PROTO0_1_PREFIX_TRUNCATION_ERROR_PREFIXES)
         except Exception:
             return False
     return True
@@ -2120,8 +2099,6 @@ def _trailing_pickle_candidate_needs_more_bytes(candidate: bytes) -> bool:
         if _looks_like_truncated_binary_pickle_operand_prefix(candidate):
             return True
         if _looks_like_truncated_fixed_width_pickle_operand_prefix(candidate):
-            return True
-        if _looks_like_truncated_security_opcode_prefix(candidate):
             return True
         if _has_security_relevant_pickle_opcode(candidate):
             return not _has_complete_pickle_stream_without_frame_stop_overrun(candidate)
@@ -3167,9 +3144,7 @@ def _looks_like_proto0_or_1_pickle(sample: bytes, *, sample_is_prefix: bool) -> 
                 sample_is_prefix
                 and opcode_count >= 2
                 and has_non_trivial_opcode
-                and any(
-                    exc_message.startswith(error_prefix) for error_prefix in _PROTO0_1_PREFIX_TRUNCATION_ERROR_PREFIXES
-                )
+                and exc_message.startswith(_PROTO0_1_PREFIX_TRUNCATION_ERROR_PREFIXES)
             )
         except Exception:
             return False
@@ -3827,21 +3802,16 @@ def _parse_single_pytorch_storage_stream(
                 discarded_tracked_storage_references = True
             poison_stack_top()
 
-    def pop_marked_tuple(
-        *,
-        max_width: int = _PYTORCH_STORAGE_TRUST_MAX_TUPLE_WIDTH,
-        unmarked_items: list[Any] | None = None,
-    ) -> tuple[Any, ...] | None:
-        items: list[Any] = []
-        while stack:
-            item = stack.pop()
+    def pop_marked_tuple(*, max_width: int = _PYTORCH_STORAGE_TRUST_MAX_TUPLE_WIDTH) -> tuple[Any, ...] | None:
+        for width, item in enumerate(reversed(stack)):
             if item is marker:
-                return tuple(reversed(items))
-            items.append(item)
-            if len(items) > max_width:
+                start = len(stack) - width
+                items = tuple(stack[start:])
+                del stack[start - 1 :]
+                return items
+            if width >= max_width:
                 raise ValueError("PyTorch storage trust parser marked collection exceeded its width limit")
-        if unmarked_items is not None:
-            unmarked_items.extend(reversed(items))
+        # Leave unmarked values for the malformed-stack provenance check.
         return None
 
     def compact_canonical_setitems_stack() -> bool:
@@ -4087,13 +4057,12 @@ def _parse_single_pytorch_storage_stream(
                 stack.append([])
             elif opcode_name == "EMPTY_DICT":
                 stack.append(_PytorchDictionaryState())
-            elif opcode_name == "TUPLE":
-                unmarked_items: list[Any] = []
-                tuple_value = pop_marked_tuple(unmarked_items=unmarked_items)
-                if tuple_value is None:
-                    clear_stack_after_malformed_provenance(*unmarked_items)
+            elif opcode_name in {"TUPLE", "LIST"}:
+                items = pop_marked_tuple()
+                if items is None:
+                    clear_stack_after_malformed_provenance()
                 else:
-                    stack.append(tuple_value)
+                    stack.append(list(items) if opcode_name == "LIST" else items)
             elif opcode_name in {"TUPLE1", "TUPLE2", "TUPLE3"}:
                 tuple_size = int(opcode_name[-1])
                 if len(stack) < tuple_size:
@@ -4102,18 +4071,10 @@ def _parse_single_pytorch_storage_stream(
                 tuple_items = stack[-tuple_size:]
                 del stack[-tuple_size:]
                 stack.append(tuple(tuple_items))
-            elif opcode_name == "LIST":
-                unmarked_items = []
-                list_items = pop_marked_tuple(unmarked_items=unmarked_items)
-                if list_items is None:
-                    clear_stack_after_malformed_provenance(*unmarked_items)
-                else:
-                    stack.append(list(list_items))
             elif opcode_name == "DICT":
-                unmarked_items = []
-                dict_items = pop_marked_tuple(unmarked_items=unmarked_items)
+                dict_items = pop_marked_tuple()
                 if dict_items is None or len(dict_items) % 2 != 0:
-                    clear_stack_after_malformed_provenance(*(unmarked_items if dict_items is None else dict_items))
+                    clear_stack_after_malformed_provenance(*(dict_items or ()))
                 else:
                     built_dict = _PytorchDictionaryState()
                     for index in range(0, len(dict_items), 2):
@@ -4139,15 +4100,9 @@ def _parse_single_pytorch_storage_stream(
                 stack.append(True)
             elif opcode_name == "NEWFALSE":
                 stack.append(False)
-            elif opcode_name in {"BINPUT", "LONG_BINPUT", "PUT"}:
-                key = memo_key(arg)
+            elif opcode_name in {"BINPUT", "LONG_BINPUT", "PUT", "MEMOIZE"}:
+                key = len(memo) if opcode_name == "MEMOIZE" else memo_key(arg)
                 if key is not None and stack and key not in memo:
-                    memo[key] = stack[-1]
-                else:
-                    invalidate_tensor_rebuild_proof()
-            elif opcode_name == "MEMOIZE":
-                key = len(memo)
-                if stack and key not in memo:
                     memo[key] = stack[-1]
                 else:
                     invalidate_tensor_rebuild_proof()
@@ -4167,10 +4122,9 @@ def _parse_single_pytorch_storage_stream(
                 else:
                     invalidate_tensor_rebuild_proof()
             elif opcode_name == "POP_MARK":
-                unmarked_items = []
-                popped_values = pop_marked_tuple(unmarked_items=unmarked_items)
+                popped_values = pop_marked_tuple()
                 if popped_values is None:
-                    clear_stack_after_malformed_provenance(*unmarked_items)
+                    clear_stack_after_malformed_provenance()
                 elif any(value_contains_tracked_provenance(value) for value in popped_values):
                     discarded_tracked_storage_references = True
                     invalidate_tensor_rebuild_proof()
@@ -4191,19 +4145,15 @@ def _parse_single_pytorch_storage_stream(
                         discarded_tracked_storage_references = True
                     poison_stack_top()
             elif opcode_name == "APPENDS":
-                unmarked_items = []
                 appended_items = pop_marked_tuple(
                     max_width=(
                         _PYTORCH_STORAGE_TRUST_MAX_STACK_DEPTH
                         if large_pid_provenance_remaining is not None
                         else _PYTORCH_STORAGE_TRUST_MAX_TUPLE_WIDTH
                     ),
-                    unmarked_items=unmarked_items,
                 )
                 if appended_items is None or not stack:
-                    clear_stack_after_malformed_provenance(
-                        *(unmarked_items if appended_items is None else appended_items)
-                    )
+                    clear_stack_after_malformed_provenance(*(appended_items or ()))
                     continue
                 if isinstance(stack[-1], list):
                     stack[-1].extend(appended_items)
@@ -4223,23 +4173,13 @@ def _parse_single_pytorch_storage_stream(
                     trusted_canonical_batch_seen = True
                     pending_uncanonical_metadata_batch = False
             elif opcode_name == "SETITEMS":
-                unmarked_items = []
-                setitem_items = pop_marked_tuple(
-                    max_width=_PYTORCH_STORAGE_TRUST_MAX_STACK_DEPTH,
-                    unmarked_items=unmarked_items,
-                )
-                if setitem_items is None or len(setitem_items) % 2 != 0 or not stack:
-                    if (
-                        setitem_items is None
-                        or not setitem_items
-                        or setitem_items[0] is not canonical_batch_placeholder
-                        or not stack
-                        or stack[-1] is not canonical_batch_target
-                        or (len(setitem_items) - 1) % 2 != 0
-                    ):
-                        clear_stack_after_malformed_provenance(
-                            *(unmarked_items if setitem_items is None else setitem_items)
-                        )
+                setitem_items = pop_marked_tuple(max_width=_PYTORCH_STORAGE_TRUST_MAX_STACK_DEPTH)
+                if setitem_items is None or not stack:
+                    clear_stack_after_malformed_provenance(*(setitem_items or ()))
+                    continue
+                if len(setitem_items) % 2 != 0:
+                    if setitem_items[0] is not canonical_batch_placeholder or stack[-1] is not canonical_batch_target:
+                        clear_stack_after_malformed_provenance(*setitem_items)
                         continue
                     remaining_items = setitem_items[1:]
                     if (
@@ -4262,17 +4202,12 @@ def _parse_single_pytorch_storage_stream(
                 )
                 if len(setitem_pairs) * 2 > _PYTORCH_STORAGE_TRUST_MAX_TUPLE_WIDTH:
                     accepted_oversized_state_batch = True
-                if len(setitem_pairs) * 2 > _PYTORCH_STORAGE_TRUST_MAX_TUPLE_WIDTH and (
-                    not tensor_rebuild_proof_valid
-                    or not all(setitems_entry_is_safe(key, value) for key, value in setitem_pairs)
-                ):
-                    return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
-                if (
-                    len(setitem_pairs) * 2 > _PYTORCH_STORAGE_TRUST_MAX_TUPLE_WIDTH
-                    and not batch_has_canonical_tensor
-                    and not trusted_canonical_batch_seen
-                ):
-                    pending_uncanonical_metadata_batch = True
+                    if not tensor_rebuild_proof_valid or not all(
+                        setitems_entry_is_safe(key, value) for key, value in setitem_pairs
+                    ):
+                        return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                    if not batch_has_canonical_tensor and not trusted_canonical_batch_seen:
+                        pending_uncanonical_metadata_batch = True
                 apply_setitems_to_target(setitem_pairs)
                 if batch_has_canonical_tensor:
                     trusted_canonical_batch_seen = True
@@ -5151,7 +5086,6 @@ def _with_call_graph_findings(report: PickleReport, *, payload: bytes | None = N
     trusted_import_references: frozenset[tuple[str, str]] = frozenset()
     trusted_invocation_global_positions: frozenset[int] = frozenset()
     analyzed_invocation_global_positions: frozenset[int] = frozenset()
-    analyzed_invocation_references: frozenset[tuple[str, str]] = frozenset()
     invocation_load_safe_modules: frozenset[str] = frozenset()
     safe_getattr_reconstruction_keys: frozenset[tuple[int, int]] = frozenset()
     source_snapshot_stable = True
@@ -5159,14 +5093,9 @@ def _with_call_graph_findings(report: PickleReport, *, payload: bytes | None = N
     callable_invocations_complete = not bool(report.metadata.get("callable_invocations_truncated"))
     non_allowlisted_global_imports_complete = not bool(report.metadata.get("non_allowlisted_global_imports_truncated"))
     try:
-        invoked_global_positions = _invoked_global_positions(callable_invocations)
-        trusted_reconstruction_global_positions = _trusted_reconstruction_global_positions(callable_invocations)
-        trusted_reconstruction_references = _trusted_reconstruction_references(callable_invocations)
-        if not suppress_safe_numpy_reconstruct:
-            trusted_reconstruction_global_positions -= _invoked_global_positions(
-                callable_invocations, numpy_reconstruct_only=True
-            )
-            trusted_reconstruction_references -= _NUMPY_RECONSTRUCT_REFERENCES
+        invoked_global_positions, trusted_reconstruction_global_positions = _classify_invocation_positions(
+            callable_invocations
+        )
     except Exception as error:
         invoked_global_positions = frozenset()
         trusted_reconstruction_global_positions = frozenset()
@@ -5208,10 +5137,9 @@ def _with_call_graph_findings(report: PickleReport, *, payload: bytes | None = N
             analyzed_invocation_global_positions = find_analyzed_callable_call_graph_global_positions(
                 callable_invocations
             )
-            analyzed_invocation_references = _invocation_references_for_positions(
-                callable_invocations,
-                analyzed_invocation_global_positions,
-            )
+            # Analysis deduplicates call shapes. Check positions even on records it skipped.
+            for raw_invocation in _sequence(callable_invocations):
+                _optional_int(_mapping(raw_invocation).get("global_position"))
         except Exception as error:
             enrichment_errors.append(("python_import_invocation_analysis", error))
         try:
@@ -5295,10 +5223,8 @@ def _with_call_graph_findings(report: PickleReport, *, payload: bytes | None = N
             trusted_import_references,
             invoked_global_positions,
             analyzed_invocation_global_positions,
-            analyzed_invocation_references,
             invocation_load_safe_modules,
             trusted_reconstruction_global_positions,
-            trusted_reconstruction_references,
             trusted_invocation_global_positions,
             suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
         )
@@ -6070,10 +5996,8 @@ def _without_proven_safe_import_findings(
     trusted_import_references: frozenset[tuple[str, str]],
     invoked_global_positions: frozenset[int],
     analyzed_invocation_global_positions: frozenset[int],
-    analyzed_invocation_references: frozenset[tuple[str, str]],
     invocation_load_safe_modules: frozenset[str],
     trusted_reconstruction_global_positions: frozenset[int],
-    trusted_reconstruction_references: frozenset[tuple[str, str]],
     trusted_invocation_global_positions: frozenset[int],
     *,
     suppress_safe_numpy_reconstruct: bool,
@@ -6088,10 +6012,8 @@ def _without_proven_safe_import_findings(
             trusted_import_references,
             invoked_global_positions,
             analyzed_invocation_global_positions,
-            analyzed_invocation_references,
             invocation_load_safe_modules,
             trusted_reconstruction_global_positions,
-            trusted_reconstruction_references,
             trusted_invocation_global_positions,
             suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
         )
@@ -6099,13 +6021,8 @@ def _without_proven_safe_import_findings(
     if len(findings) == len(report.findings):
         return report
     verdict = report.verdict
-    if verdict == SafetyVerdict.SUSPICIOUS:
-        if findings:
-            verdict = SafetyVerdict.SUSPICIOUS
-        elif report.status == ScanStatus.COMPLETE:
-            verdict = SafetyVerdict.CLEAN
-        else:
-            verdict = SafetyVerdict.UNKNOWN
+    if verdict == SafetyVerdict.SUSPICIOUS and not findings:
+        verdict = _verdict_for_findings(report.status, findings)
     return replace(
         report,
         verdict=verdict,
@@ -6120,10 +6037,8 @@ def _non_allowlisted_import_finding_is_proven_safe(
     trusted_import_references: frozenset[tuple[str, str]],
     invoked_global_positions: frozenset[int],
     analyzed_invocation_global_positions: frozenset[int],
-    analyzed_invocation_references: frozenset[tuple[str, str]],
     invocation_load_safe_modules: frozenset[str],
     trusted_reconstruction_global_positions: frozenset[int],
-    trusted_reconstruction_references: frozenset[tuple[str, str]],
     trusted_invocation_global_positions: frozenset[int] = frozenset(),
     *,
     suppress_safe_numpy_reconstruct: bool = False,
@@ -6133,102 +6048,36 @@ def _non_allowlisted_import_finding_is_proven_safe(
     raw_position = finding.details.get("position")
     position = raw_position if type(raw_position) is int else None
     reference = (module, name)
-    finding_is_invoked = position is not None and _finding_is_invoked(
-        finding,
-        position,
-        invoked_global_positions,
-    )
-    invocation_is_analyzed = (
-        position in analyzed_invocation_global_positions
-        if position is not None
-        else reference in analyzed_invocation_references
-    )
-    invocation_is_trusted_reconstruction = (
-        position in trusted_reconstruction_global_positions
-        if position is not None
-        else reference in trusted_reconstruction_references
-    )
-    invocation_identity_is_trusted = (
-        position in trusted_invocation_global_positions and module in invocation_load_safe_modules
-        if position is not None
-        else False
-    )
+    invoked = position is not None and (finding.details.get("invoked") is True or position in invoked_global_positions)
     requires_initialization_proof = _source_backed_import_requires_initialization_proof(
         reference,
         suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
     )
-    requires_loaded_identity = finding_is_invoked and requires_initialization_proof
-    import_initialization_is_proven_safe = (
-        finding_is_invoked
-        or not requires_initialization_proof
+    # Observe the loaded module even when a nested finding lacks an outer pickle position.
+    safe_import_only = not invoked and (
+        not requires_initialization_proof
         or module in inert_initialization_modules
         or module_is_loaded_without_import_hooks(module)
     )
-    inert_reference_is_proven_safe = (
-        position is not None and not finding_is_invoked and import_initialization_is_proven_safe
-    )
-    trusted_reference_is_proven_safe = position is not None and (
-        (not finding_is_invoked and import_initialization_is_proven_safe)
-        or invocation_is_trusted_reconstruction
-        or invocation_identity_is_trusted
+    if position is None:
+        return False
+    if position in trusted_invocation_global_positions and module in invocation_load_safe_modules:
+        return True
+    if not invoked and module in inert_initialization_modules:
+        return True
+    if reference not in trusted_import_references or (invoked and requires_initialization_proof):
+        return False
+    return (
+        safe_import_only
+        or position in trusted_reconstruction_global_positions
         or (
-            not requires_loaded_identity
-            and invocation_is_analyzed
+            position in analyzed_invocation_global_positions
+            and not _source_backed_framework_identity_requires_contextual_invocation(module, name)
             and (
-                not _source_backed_framework_identity_requires_contextual_invocation(module, name)
-                and (
-                    reference not in _SOURCE_BACKED_FRAMEWORK_IDENTITY_REFERENCES
-                    or module in invocation_load_safe_modules
-                )
+                reference not in _SOURCE_BACKED_FRAMEWORK_IDENTITY_REFERENCES or module in invocation_load_safe_modules
             )
         )
     )
-    trusted_origin_is_proven = (
-        invocation_identity_is_trusted
-        if requires_loaded_identity
-        else (module, name) in trusted_import_references or invocation_identity_is_trusted
-    )
-    return (trusted_reference_is_proven_safe and trusted_origin_is_proven) or (
-        inert_reference_is_proven_safe and module in inert_initialization_modules
-    )
-
-
-def _finding_is_invoked(
-    finding: Finding,
-    position: int,
-    invoked_global_positions: frozenset[int],
-) -> bool:
-    return finding.details.get("invoked") is True or position in invoked_global_positions
-
-
-def _invoked_global_positions(callable_invocations: object, *, numpy_reconstruct_only: bool = False) -> frozenset[int]:
-    positions: set[int] = set()
-    for raw_invocation in _sequence(callable_invocations):
-        invocation = _mapping(raw_invocation)
-        position = _optional_int(invocation.get("global_position"))
-        if numpy_reconstruct_only:
-            module = str(invocation.get("module", ""))
-            name = str(invocation.get("name", ""))
-            if position is not None and (module, name) in _NUMPY_RECONSTRUCT_REFERENCES:
-                positions.add(position)
-        elif position is not None:
-            positions.add(position)
-    return frozenset(positions)
-
-
-def _invocation_references_for_positions(
-    callable_invocations: object,
-    positions: frozenset[int],
-) -> frozenset[tuple[str, str]]:
-    references: set[tuple[str, str]] = set()
-    for raw_invocation in _sequence(callable_invocations):
-        invocation = _mapping(raw_invocation)
-        position = _optional_int(invocation.get("global_position"))
-        module = str(invocation.get("module", ""))
-        name = str(invocation.get("name", ""))
-        if position in positions and module and name:
-            references.add((module, name))
-    return frozenset(references)
 
 
 def _invocation_load_safe_modules(
@@ -6252,7 +6101,8 @@ def _invocation_load_safe_modules(
     return frozenset(modules)
 
 
-def _trusted_reconstruction_global_positions(callable_invocations: object) -> frozenset[int]:
+def _classify_invocation_positions(callable_invocations: object) -> tuple[frozenset[int], frozenset[int]]:
+    """Return all invoked positions and those used only for trusted reconstruction."""
     opcodes_by_position: dict[int, set[str]] = {}
     references_by_position: dict[int, set[tuple[str, str]]] = {}
     for raw_invocation in _sequence(callable_invocations):
@@ -6265,46 +6115,19 @@ def _trusted_reconstruction_global_positions(callable_invocations: object) -> fr
         name = str(invocation.get("name", ""))
         if module and name:
             references_by_position.setdefault(position, set()).add((module, name))
-    return frozenset(
+    trusted_reconstructions = frozenset(
         position
-        for position, opcodes in opcodes_by_position.items()
-        if opcodes
-        and (
-            (
-                opcodes <= _TRUSTED_REFERENCE_RECONSTRUCTION_OPCODES
-                and references_by_position.get(position)
-                and references_by_position[position] <= _TRUSTED_RECONSTRUCTION_WITHOUT_SOURCE_ANALYSIS_REFERENCES
-            )
-            or (
-                opcodes <= {"REDUCE"}
-                and references_by_position.get(position)
-                and references_by_position[position] <= _TRUSTED_REDUCE_WITHOUT_SOURCE_ANALYSIS_REFERENCES
-            )
+        for position, references in references_by_position.items()
+        if (
+            opcodes_by_position[position] <= _TRUSTED_REFERENCE_RECONSTRUCTION_OPCODES
+            and references <= _TRUSTED_RECONSTRUCTION_WITHOUT_SOURCE_ANALYSIS_REFERENCES
+        )
+        or (
+            opcodes_by_position[position] <= {"REDUCE"}
+            and references <= _TRUSTED_REDUCE_WITHOUT_SOURCE_ANALYSIS_REFERENCES
         )
     )
-
-
-def _trusted_reconstruction_references(callable_invocations: object) -> frozenset[tuple[str, str]]:
-    opcodes_by_reference: dict[tuple[str, str], set[str]] = {}
-    for raw_invocation in _sequence(callable_invocations):
-        invocation = _mapping(raw_invocation)
-        module = str(invocation.get("module", ""))
-        name = str(invocation.get("name", ""))
-        if not module or not name:
-            continue
-        opcodes_by_reference.setdefault((module, name), set()).add(str(invocation.get("opcode", "")))
-    return frozenset(
-        reference
-        for reference, opcodes in opcodes_by_reference.items()
-        if opcodes
-        and (
-            (
-                opcodes <= _TRUSTED_REFERENCE_RECONSTRUCTION_OPCODES
-                and reference in _TRUSTED_RECONSTRUCTION_WITHOUT_SOURCE_ANALYSIS_REFERENCES
-            )
-            or (opcodes <= {"REDUCE"} and reference in _TRUSTED_REDUCE_WITHOUT_SOURCE_ANALYSIS_REFERENCES)
-        )
-    )
+    return frozenset(opcodes_by_position), trusted_reconstructions
 
 
 def _call_graph_finding_is_safe_numpy_reconstruction_noise(

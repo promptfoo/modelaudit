@@ -17,10 +17,12 @@ from functools import lru_cache
 from importlib.resources import files
 from io import BytesIO
 from itertools import pairwise
-from typing import Any, ClassVar
+from operator import itemgetter
+from typing import Any, ClassVar, TypeVar
 from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit, urlunsplit
 
 from modelaudit.detectors._metadata import metadata_string_spans
+from modelaudit.utils.file.detection import _read_proto_varint, _skip_proto_value
 
 METADATA_NETWORK_CALL_PATTERN = re.compile(
     r"(?<![\w./-])(?:(?:requests|httpx)\.(?:get|post|put|patch|delete|request)|"
@@ -142,10 +144,6 @@ _ONNX_ACTIVE_METADATA_KEY_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _ONNX_METADATA_ENTRY_FIELD_NUMBER = 14
-_PROTOBUF_LENGTH_DELIMITED_WIRE_TYPE = 2
-_PROTOBUF_VARINT_WIRE_TYPE = 0
-_PROTOBUF_FIXED64_WIRE_TYPE = 1
-_PROTOBUF_FIXED32_WIRE_TYPE = 5
 _PROVEN_BARE_QUERY_COMPONENTS = frozenset({"_debug", "debug"})
 _PROVEN_BARE_PROSE_COMPONENTS = frozenset({"section"})
 _PATH_TOKEN_BOUNDARY_PATTERN = re.compile(r"&amp;|[&,'\"?#\s]")
@@ -1484,105 +1482,70 @@ def _match_starts_inside_percent_escape(data: bytes, match_start: int) -> bool:
     return int(data[match_start : match_start + 2], 16) in b"/=?&#;:@,'\" \t\r\n"
 
 
-def _read_proto_varint_bounds(data: bytes, position: int, end: int) -> tuple[int, int] | None:
-    value = 0
-    shift = 0
-    while position < end and shift < 70:
-        byte = data[position]
-        position += 1
-        value |= (byte & 0x7F) << shift
-        if byte < 0x80:
-            return value, position
-        shift += 7
+_Span = TypeVar("_Span", tuple[int, int], tuple[int, int, str])
+_SPAN_START = itemgetter(0)
+
+
+def _containing_span(spans: list[_Span], position: int) -> _Span | None:
+    """Find a position in byte ranges sorted by start, with exclusive ends."""
+    index = bisect_right(spans, position, key=_SPAN_START) - 1
+    if index >= 0 and position < spans[index][1]:
+        return spans[index]
     return None
 
 
-def _read_proto_length_bounds(data: bytes, position: int, end: int) -> tuple[int, int, int] | None:
-    decoded = _read_proto_varint_bounds(data, position, end)
+def _read_onnx_field(data: bytes, offset: int, end: int) -> tuple[int | None, int, int] | None:
+    """Read a bounded field, reporting a field number only for length-delimited values."""
+    decoded = _read_proto_varint(data, offset, end)
     if decoded is None:
         return None
-    length, payload_start = decoded
-    payload_end = payload_start + length
-    if payload_end > end:
+    tag, start = decoded
+    wire = tag & 7
+    if wire != 2:
+        stop = _skip_proto_value(data, start, wire, end)
+        return None if stop is None else (None, start, stop)
+    size = _read_proto_varint(data, start, end)
+    if size is None:
         return None
-    return payload_start, payload_end, payload_end
+    length, start = size
+    stop = start + length
+    return (tag >> 3, start, stop) if stop <= end else None
 
 
-def _skip_proto_field(data: bytes, position: int, end: int, wire_type: int) -> int | None:
-    if wire_type == _PROTOBUF_VARINT_WIRE_TYPE:
-        decoded = _read_proto_varint_bounds(data, position, end)
-        return None if decoded is None else decoded[1]
-    if wire_type == _PROTOBUF_FIXED64_WIRE_TYPE:
-        next_position = position + 8
-        return next_position if next_position <= end else None
-    if wire_type == _PROTOBUF_LENGTH_DELIMITED_WIRE_TYPE:
-        bounds = _read_proto_length_bounds(data, position, end)
-        return None if bounds is None else bounds[2]
-    if wire_type == _PROTOBUF_FIXED32_WIRE_TYPE:
-        next_position = position + 4
-        return next_position if next_position <= end else None
-    return None
+class _OnnxMetadata:
+    """Index complete key/value pairs while retaining only active value offsets."""
 
+    def __init__(self, data: bytes) -> None:
+        self.has_entries = False
+        self.active_values: list[tuple[int, int]] = []
+        offset = 0
+        while offset < len(data):
+            field = _read_onnx_field(data, offset, len(data))
+            if field is None:
+                break
+            number, start, offset = field
+            if number == _ONNX_METADATA_ENTRY_FIELD_NUMBER:
+                self._record_entry(data, start, offset)
 
-def _parse_onnx_metadata_entry(data: bytes, start: int, end: int) -> tuple[str, bytes, int] | None:
-    key: str | None = None
-    value: bytes | None = None
-    value_start = -1
-    position = start
-    while position < end:
-        decoded_key = _read_proto_varint_bounds(data, position, end)
-        if decoded_key is None:
-            return None
-        proto_key, position = decoded_key
-        field_number = proto_key >> 3
-        wire_type = proto_key & 0x07
-        if field_number in {1, 2} and wire_type == _PROTOBUF_LENGTH_DELIMITED_WIRE_TYPE:
-            bounds = _read_proto_length_bounds(data, position, end)
-            if bounds is None:
-                return None
-            payload_start, payload_end, position = bounds
-            if field_number == 1:
-                key = data[payload_start:payload_end].decode("utf-8", errors="ignore")
-            else:
-                value = data[payload_start:payload_end]
-                value_start = payload_start
-            continue
-        next_position = _skip_proto_field(data, position, end, wire_type)
-        if next_position is None:
-            return None
-        position = next_position
-    if key is None or value is None:
-        return None
-    return key, value, value_start
-
-
-def _iter_onnx_metadata_entries(data: bytes) -> Iterator[tuple[str, bytes, int]]:
-    position = 0
-    end = len(data)
-    while position < end:
-        decoded_key = _read_proto_varint_bounds(data, position, end)
-        if decoded_key is None:
-            return
-        proto_key, position = decoded_key
-        field_number = proto_key >> 3
-        wire_type = proto_key & 0x07
-        if field_number == _ONNX_METADATA_ENTRY_FIELD_NUMBER and wire_type == _PROTOBUF_LENGTH_DELIMITED_WIRE_TYPE:
-            bounds = _read_proto_length_bounds(data, position, end)
-            if bounds is None:
+    def _record_entry(self, data: bytes, offset: int, end: int) -> None:
+        key: str | None = None
+        value: tuple[int, int] | None = None
+        while offset < end:
+            field = _read_onnx_field(data, offset, end)
+            if field is None:
                 return
-            payload_start, payload_end, position = bounds
-            entry = _parse_onnx_metadata_entry(data, payload_start, payload_end)
-            if entry is not None:
-                yield entry
-            continue
-        next_position = _skip_proto_field(data, position, end, wire_type)
-        if next_position is None:
-            return
-        position = next_position
+            number, start, offset = field
+            if number == 1:
+                key = data[start:offset].decode("utf-8", errors="ignore")
+            elif number == 2:
+                value = (start, offset)
+        if key is not None and value is not None:
+            self.has_entries = True
+            if _ONNX_ACTIVE_METADATA_KEY_PATTERN.search(key.encode("utf-8")):
+                self.active_values.append(value)
 
-
-def _is_active_onnx_metadata_key(key: str) -> bool:
-    return _ONNX_ACTIVE_METADATA_KEY_PATTERN.search(key.encode("utf-8", errors="ignore")) is not None
+    def is_active(self, position: int) -> bool:
+        return _containing_span(self.active_values, position) is not None
 
 
 def _is_match_redacted_from_url(data: bytes, match_start: int, value: str) -> bool:
@@ -5070,7 +5033,6 @@ class NetworkCommDetector:
         self.truncated_finding_type: str | None = None
         self.truncated_finding: dict[str, Any] | None = None
         self._url_contexts: list[tuple[int, int, str]] = []
-        self._url_context_starts: list[int] = []
         self._url_context_iterator: Iterator[tuple[int, int, str]] | None = None
         self._pending_url_context: tuple[int, int, str] | None = None
         self._evidence_redaction_limit = _EVIDENCE_REDACTION_CLASSIFICATIONS_PER_BLOCK
@@ -5080,12 +5042,10 @@ class NetworkCommDetector:
         self._cloud_nested_url_findings: set[str] = set()
         self._official_readme_image_fences: list[tuple[int, int, bool]] = []
         self._official_readme_image_unvalidated_requests = False
-        self._onnx_metadata_context = False
+        self._onnx_metadata: _OnnxMetadata | None = None
         self._endpoint_is_active: Callable[[int], bool] | None = None
         self._literal_bounds: list[tuple[int, int]] = []
-        self._literal_starts: list[int] = []
         self._metadata_bounds: list[tuple[int, int]] = []
-        self._metadata_starts: list[int] = []
 
         # Clone class-level patterns to avoid cross-instance leakage
         self.cc_patterns: list[bytes] = self.CC_PATTERNS.copy()
@@ -5132,41 +5092,28 @@ class NetworkCommDetector:
         self._evidence_redaction_limit_reached = False
         self._has_sensitive_evidence_hint = _SENSITIVE_EVIDENCE_HINT_PATTERN.search(data) is not None
         self._cloud_nested_url_findings = set()
-        self._onnx_metadata_context = onnx_metadata_context
+        # Release the preceding scan's index and bound method before building the next index.
         self._endpoint_is_active = endpoint_is_active
+        self._onnx_metadata = None
         if onnx_metadata_context:
-            active_spans = [
-                (start, start + len(value))
-                for key, value, start in _iter_onnx_metadata_entries(data)
-                if _is_active_onnx_metadata_key(key)
-            ]
-            starts = [start for start, _end in active_spans]
-
-            def onnx_endpoint_is_active(position: int) -> bool:
-                index = bisect_right(starts, position) - 1
-                return index >= 0 and position < active_spans[index][1]
-
-            self._endpoint_is_active = onnx_endpoint_is_active
+            self._onnx_metadata = _OnnxMetadata(data)
+            self._endpoint_is_active = self._onnx_metadata.is_active
         self._literal_bounds, metadata_bounds = metadata_string_spans(data) if b"://" in data else ([], [])
-        self._literal_starts = [start for start, _end in self._literal_bounds]
         self._metadata_bounds = [
             (start, end)
             for start, end in metadata_bounds
             if _METADATA_ACTIVE_CONTEXT_PATTERN.search(_URL_IN_BYTES_PATTERN.sub(b"", data[start:end])) is None
             and _METADATA_HTTP_REQUEST_PATTERN.search(data[start:end]) is None
         ]
-        self._metadata_starts = [start for start, _end in self._metadata_bounds]
         (
             self._official_readme_image_fences,
             self._official_readme_image_unvalidated_requests,
         ) = _index_official_readme_sample_image_fences(data, context)
         if self.max_findings is None:
-            self._url_contexts = self._index_url_contexts(data)
-            self._url_context_starts = [start for start, _end, _url in self._url_contexts]
+            self._url_contexts = list(self._iter_url_contexts(data))
             self._url_context_iterator = None
         else:
             self._url_contexts = []
-            self._url_context_starts = []
             self._url_context_iterator = self._iter_url_contexts(data)
         self._pending_url_context = None
 
@@ -5252,14 +5199,8 @@ class NetworkCommDetector:
         return True
 
     def _trim_url(self, data: bytes, match: re.Match[bytes]) -> str:
-        index = bisect_right(self._literal_starts, match.start()) - 1
-        literal_end = None
-        if index >= 0 and match.start() < self._literal_bounds[index][1]:
-            literal_end = self._literal_bounds[index][1]
-        return _trim_matched_source_url(data, match, literal_end)
-
-    def _index_url_contexts(self, data: bytes) -> list[tuple[int, int, str]]:
-        return list(self._iter_url_contexts(data))
+        literal = _containing_span(self._literal_bounds, match.start())
+        return _trim_matched_source_url(data, match, literal[1] if literal is not None else None)
 
     def _iter_url_contexts(self, data: bytes) -> Iterator[tuple[int, int, str]]:
         for match in _URL_IN_BYTES_PATTERN.finditer(data):
@@ -5294,11 +5235,10 @@ class NetworkCommDetector:
                     if _is_match_redacted_from_url_context(url, url_start, match_start, value):
                         return True
             return None
-        context_index = bisect_right(self._url_context_starts, match_start) - 1
-        if context_index >= 0:
-            url_start, url_end, url = self._url_contexts[context_index]
-            if match_start < url_end:
-                return _is_match_redacted_from_url_context(url, url_start, match_start, value)
+        context = _containing_span(self._url_contexts, match_start)
+        if context is not None:
+            url_start, _url_end, url = context
+            return _is_match_redacted_from_url_context(url, url_start, match_start, value)
         if _is_match_redacted_from_url(data, match_start, value):
             return True
         return None
@@ -5339,11 +5279,9 @@ class NetworkCommDetector:
 
     def _lazy_url_context_containing(self, match_start: int) -> tuple[int, int, str] | None:
         """Advance the bounded lazy URL index only far enough to classify one match."""
-        context_index = bisect_right(self._url_context_starts, match_start) - 1
-        if context_index >= 0:
-            cached = self._url_contexts[context_index]
-            if match_start < cached[1]:
-                return cached
+        cached = _containing_span(self._url_contexts, match_start)
+        if cached is not None:
+            return cached
 
         while self._url_context_iterator is not None:
             if self._pending_url_context is None:
@@ -5365,7 +5303,6 @@ class NetworkCommDetector:
             context_cached = False
             if (recordable_url or contains_match) and len(self._url_contexts) < cache_limit:
                 self._url_contexts.append(context)
-                self._url_context_starts.append(context[0])
                 context_cached = True
             if contains_match:
                 if context_cached:
@@ -5624,8 +5561,8 @@ class NetworkCommDetector:
         return remaining[0] == "tree" and len(remaining) >= 2
 
     def _is_passive_metadata_url_reference(self, url_start: int, url: str) -> bool:
-        index = bisect_right(self._metadata_starts, url_start) - 1
-        if index < 0 or url_start + len(url.encode("utf-8")) > self._metadata_bounds[index][1]:
+        span = _containing_span(self._metadata_bounds, url_start)
+        if span is None or url_start + len(url.encode("utf-8")) > span[1]:
             return False
         return self._informational_url_reference_kind(url) is not None
 
@@ -5798,7 +5735,7 @@ class NetworkCommDetector:
         # Binary weights can randomly match domain patterns
         if context and (
             any(ext in context.lower() for ext in [".bin", ".pt", ".pth", ".ckpt", ".h5", ".pb", ".onnx"])
-            or self._onnx_metadata_context
+            or self._onnx_metadata is not None
         ):
             # For ML model files, only look for very explicit domain references
             # that are unlikely to occur randomly
@@ -5844,28 +5781,15 @@ class NetworkCommDetector:
                 domain = match.group("domain").decode("utf-8", errors="ignore").casefold()
                 if not record_domain(domain, match.start("domain")):
                     return
-            if self._onnx_metadata_context:
-                metadata_entries = list(_iter_onnx_metadata_entries(data))
-                for key, value, value_start in metadata_entries:
-                    if not _is_active_onnx_metadata_key(key):
-                        continue
+            if self._onnx_metadata is not None:
+                for start, end in self._onnx_metadata.active_values:
+                    value = data[start:end]
                     for match in self.DOMAIN_PATTERN.finditer(value):
                         if match.start() > 0 and value[match.start() - 1 : match.start()] == b"@":
                             continue
                         domain = match.group().decode("utf-8", errors="ignore").casefold()
-                        if not record_domain(domain, value_start + match.start()):
+                        if not record_domain(domain, start + match.start()):
                             return
-                for match in self.DOMAIN_PATTERN.finditer(data):
-                    if match.start() > 0 and data[match.start() - 1 : match.start()] == b"@":
-                        continue
-                    if metadata_entries:
-                        continue
-                    line_start = data.rfind(b"\n", 0, match.start()) + 1
-                    if _ONNX_ACTIVE_METADATA_KEY_PATTERN.search(data[line_start : match.start()]) is None:
-                        continue
-                    domain = match.group().decode("utf-8", errors="ignore").casefold()
-                    if not record_domain(domain, match.start()):
-                        return
             return
 
         for match in self.DOMAIN_PATTERN.finditer(data):
@@ -6001,7 +5925,7 @@ class NetworkCommDetector:
                         token_len=len(pattern),
                         context=context,
                         requires_call=not pattern.startswith((b"import ", b"from ")),
-                        onnx_metadata_context=self._onnx_metadata_context,
+                        onnx_metadata_context=self._onnx_metadata is not None,
                     ) or (
                         lib == b"requests"
                         and not self._official_readme_image_unvalidated_requests
@@ -6051,7 +5975,7 @@ class NetworkCommDetector:
                     token_len=len(func),
                     context=context,
                     requires_call=True,
-                    onnx_metadata_context=self._onnx_metadata_context,
+                    onnx_metadata_context=self._onnx_metadata is not None,
                 ) or (
                     func == b"requests.get"
                     and _is_official_readme_sample_image_request(
@@ -6128,6 +6052,17 @@ class NetworkCommDetector:
 
     def _scan_suspicious_ports(self, data: bytes, context: str) -> None:
         """Scan for references to suspicious ports."""
+        if self._onnx_metadata is not None:
+            # Fall back to text only when the section contains no complete metadata pairs.
+            if not self._onnx_metadata.has_entries:
+                self._scan_port_tokens(data, context, require_active_key=True)
+                return
+            for start, end in self._onnx_metadata.active_values:
+                self._scan_port_tokens(data[start:end], context)
+                if self.findings_truncated:
+                    return
+            return
+
         ml_extensions = [
             ".bin",
             ".pt",
@@ -6141,26 +6076,8 @@ class NetworkCommDetector:
             ".pickle",
             ".joblib",
         ]
-        is_ml_model = self._onnx_metadata_context or (
-            bool(context) and any(ext in context.lower() for ext in ml_extensions)
-        )
-
-        # For ML models, we need to be much more conservative to avoid false positives
-        # Binary model weights can contain random byte sequences that match port patterns
-        if is_ml_model and self._onnx_metadata_context:
-            metadata_entries = list(_iter_onnx_metadata_entries(data))
-            for key, value, _value_start in metadata_entries:
-                if _is_active_onnx_metadata_key(key):
-                    self._scan_port_tokens(value, context)
-                    if self.findings_truncated:
-                        return
-            if metadata_entries:
-                return
-            self._scan_port_tokens(data, context, require_active_key=True)
-            return
-        if is_ml_model and not self._onnx_metadata_context:
-            # Only scan for very explicit network patterns in ML models
-            # Skip port scanning for pure binary model files to avoid false positives
+        if context and any(ext in context.lower() for ext in ml_extensions):
+            # Binary model weights can contain random byte sequences that match port patterns.
             self._scan_explicit_network_patterns_in_ml_models(data, context)
             return
 
@@ -6175,7 +6092,7 @@ class NetworkCommDetector:
                         if _ONNX_ACTIVE_METADATA_KEY_PATTERN.search(data[line_start:start]) is None:
                             continue
                     port_start = start + len(token) - len(str(port))
-                    if not self._onnx_metadata_context and not self._should_scan_endpoint(data, port_start):
+                    if self._onnx_metadata is None and not self._should_scan_endpoint(data, port_start):
                         continue
                     if self._is_redacted_url_value(data, port_start, str(port)):
                         continue
@@ -6187,7 +6104,7 @@ class NetworkCommDetector:
                         "port": port,
                         "context": context,
                     }
-                    if not self._onnx_metadata_context:
+                    if self._onnx_metadata is None:
                         finding["position"] = port_start
                     if not self._record_finding(finding):
                         return
@@ -6223,7 +6140,7 @@ class NetworkCommDetector:
                     token_len=len(match.group()),
                     context=context,
                     requires_call=False,
-                    onnx_metadata_context=self._onnx_metadata_context,
+                    onnx_metadata_context=self._onnx_metadata is not None,
                 ):
                     continue
 

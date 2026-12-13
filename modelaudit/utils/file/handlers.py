@@ -48,7 +48,6 @@ MMAP_MAX_WINDOW = 500 * 1024 * 1024  # 500MB max window size
 
 # Parallel scanning parameters
 MAX_PARALLEL_WORKERS = 4
-SHARD_SCAN_TIMEOUT = 600  # 10 minutes per shard
 MAX_RECORDED_MISSING_SHARD_INDICES = 1000
 _SHARD_ALREADY_PINNED_CONFIG_KEY = "_trusted_shard_already_pinned"
 
@@ -381,6 +380,13 @@ def _is_resolved_path_within_directory(base_dir: Path, resolved_target: str) -> 
     return target_path.is_relative_to(base_path)
 
 
+def _shard_target_identity(shard_stat: os.stat_result, normalized_path: str) -> tuple[int | str, ...]:
+    """Count aliases of a regular file once, falling back to its path when no inode is available."""
+    if shard_stat.st_ino:
+        return ("inode", shard_stat.st_dev, shard_stat.st_ino)
+    return ("path", normalized_path)
+
+
 def _build_advanced_shard_family_cache_fingerprint(
     shard_info: dict[str, Any] | None,
     hasher: Any,
@@ -450,11 +456,7 @@ def _build_advanced_shard_family_cache_fingerprint(
         except Exception:
             return None, False
         normalized_resolved_path = os.path.normcase(os.path.normpath(resolved_path))
-        resolved_identity: tuple[int | str, ...]
-        if shard_stat.st_ino:
-            resolved_identity = ("inode", shard_stat.st_dev, shard_stat.st_ino)
-        else:
-            resolved_identity = ("path", normalized_resolved_path)
+        resolved_identity = _shard_target_identity(shard_stat, normalized_resolved_path)
         if resolved_identity in resolved_member_identities:
             return None, False
         resolved_member_identities.add(resolved_identity)
@@ -524,6 +526,16 @@ def _mark_inconclusive_scan_outcome(result: "ScanResult", reason: str) -> None:
     if reason not in reasons:
         reasons.append(reason)
     result.metadata["scan_outcome_reasons"] = reasons
+
+
+def _shard_outcome_details(reason: str) -> dict[str, Any]:
+    from ...scanner_results import INCONCLUSIVE_SCAN_OUTCOME
+
+    return {
+        "analysis_incomplete": True,
+        "scan_outcome": INCONCLUSIVE_SCAN_OUTCOME,
+        "scan_outcome_reason": reason,
+    }
 
 
 def _summarize_missing_shard_indices(
@@ -606,6 +618,43 @@ def _zero_based_singleton_manifest(shard: Path) -> str | None:
         return None
 
 
+def _shard_number(match: re.Match[str], group: int) -> int | None:
+    if (match.lastindex or 0) < group:
+        return None
+    try:
+        return int(match.group(group))
+    except (IndexError, ValueError):
+        return None
+
+
+def _shard_target_change(
+    normalized_path: str, current: os.stat_result, expected: dict[str, int | str] | None
+) -> str | None:
+    """Compare a resolved path and its stat with the grouped scan's validated snapshot."""
+    if expected is not None:
+        path = expected.get("resolved_path")
+        if not isinstance(path, str) or normalized_path != os.path.normcase(os.path.normpath(path)):
+            return "shard_target_changed"
+    if not stat.S_ISREG(current.st_mode):
+        return "shard_target_not_regular_file"
+    if expected is None:
+        return None
+
+    device = expected.get("device")
+    inode = expected.get("inode")
+    if (
+        isinstance(device, int)
+        and isinstance(inode, int)
+        and inode
+        and (current.st_dev, current.st_ino) != (device, inode)
+    ):
+        return "shard_target_identity_changed"
+    for key, value in (("size", current.st_size), ("mtime_ns", current.st_mtime_ns), ("ctime_ns", current.st_ctime_ns)):
+        if isinstance(expected.get(key), int) and expected[key] != value:
+            return "shard_target_content_changed"
+    return None
+
+
 class ShardedModelDetector:
     """Detect and handle sharded model files."""
 
@@ -620,29 +669,23 @@ class ShardedModelDetector:
     ]
 
     @classmethod
+    def _match_shard(cls, file_name: str) -> re.Match[str] | None:
+        for pattern in cls.SHARD_PATTERNS:
+            if match := re.fullmatch(pattern, file_name):
+                return match
+        return None
+
+    @classmethod
     def match_shard_filename(cls, file_name: str) -> dict[str, int | str | None] | None:
         """Return shard metadata for a filename when it matches a known shard pattern."""
-        for pattern in cls.SHARD_PATTERNS:
-            match = re.fullmatch(pattern, file_name)
-            if not match:
-                continue
-
-            current_shard_index: int | None = None
-            expected_total_shards: int | None = None
-            if match.lastindex:
-                with suppress(IndexError, ValueError):
-                    current_shard_index = int(match.group(1))
-            if (match.lastindex or 0) >= 2:
-                with suppress(IndexError, ValueError):
-                    expected_total_shards = int(match.group(2))
-
-            return {
-                "pattern": pattern,
-                "current_shard_index": current_shard_index,
-                "expected_total_shards": expected_total_shards,
-            }
-
-        return None
+        match = cls._match_shard(file_name)
+        if match is None:
+            return None
+        return {
+            "pattern": match.re.pattern,
+            "current_shard_index": _shard_number(match, 1),
+            "expected_total_shards": _shard_number(match, 2),
+        }
 
     @classmethod
     def detect_shards(
@@ -661,9 +704,9 @@ class ShardedModelDetector:
         Returns:
             Dictionary with shard info if detected, None otherwise
         """
-        file_name = Path(file_path).name
-        dir_path = Path(file_path).parent
-        requested_path = str(Path(file_path).absolute())
+        requested = Path(file_path)
+        dir_path = requested.parent
+        requested_path = str(requested.absolute())
         normalized_allowed_targets = (
             {
                 os.path.normcase(os.path.normpath(os.path.abspath(source_path))): target
@@ -682,185 +725,130 @@ class ShardedModelDetector:
         if allowed_paths is not None:
             allowed_path_set = {os.path.normcase(os.path.normpath(os.path.abspath(path))) for path in allowed_paths}
         elif normalized_allowed_targets is None:
-            allowed_path_set = cls._direct_hf_shard_allowed_paths(Path(file_path))
+            allowed_path_set = cls._direct_hf_shard_allowed_paths(requested)
 
-        for pattern in cls.SHARD_PATTERNS:
-            match = re.fullmatch(pattern, file_name)
-            if match:
-                # Found a sharded model
-                shard_info: dict[str, Any] = {"pattern": pattern, "current_file": file_path, "shards": []}
-                expected_totals: set[int] = set()
-                present_indices: set[int] = set()
-                unreadable_shards: list[str] = []
-                out_of_scope_shards: list[str] = []
-                unvalidated_shards: list[str] = []
-                duplicate_shards: list[str] = []
-                shard_targets: dict[str, dict[str, int | str]] = {}
-                seen_target_identities: set[tuple[int | str, ...]] = set()
-                total_size = 0
-                requested_expected_total: int | None = None
-                if (match.lastindex or 0) >= 2:
-                    with suppress(IndexError, ValueError):
-                        requested_expected_total = int(match.group(2))
-                        expected_totals.add(requested_expected_total)
+        match = cls._match_shard(requested.name)
+        if match is None:
+            return None
+        pattern = match.re.pattern
+        expected_total = _shard_number(match, 2)
+        present_indices: set[int] = set()
+        unreadable_shards: list[str] = []
+        out_of_scope_shards: list[str] = []
+        unvalidated_shards: list[str] = []
+        duplicate_shards: list[str] = []
+        shard_targets: ValidatedShardTargets = {}
+        seen_target_identities: set[tuple[int | str, ...]] = set()
+        total_size = 0
 
-                # Find local siblings plus any cross-directory peers that the
-                # caller already resolved and snapshotted for this scan.
-                candidate_paths: dict[str, Path] = {}
-                for candidate in (*dir_path.glob("*"), *validated_peer_paths):
-                    normalized_candidate = os.path.normcase(os.path.normpath(os.path.abspath(candidate)))
-                    candidate_paths.setdefault(normalized_candidate, candidate)
+        # Include cross-directory peers that the caller already resolved and snapshotted.
+        candidate_paths: dict[str, Path] = {}
+        for candidate in (*dir_path.glob("*"), *validated_peer_paths):
+            normalized_candidate = os.path.normcase(os.path.normpath(os.path.abspath(candidate)))
+            candidate_paths.setdefault(normalized_candidate, candidate)
 
-                for file in sorted(candidate_paths.values(), key=str):
-                    file_match = re.fullmatch(pattern, file.name)
-                    if file_match:
-                        candidate_expected_total: int | None = None
-                        if (file_match.lastindex or 0) >= 2:
-                            with suppress(IndexError, ValueError):
-                                candidate_expected_total = int(file_match.group(2))
-                        if (
-                            requested_expected_total is not None
-                            and candidate_expected_total != requested_expected_total
-                        ):
-                            continue
-                        try:
-                            resolved_file = str(file.resolve(strict=True))
-                        except (OSError, RuntimeError):
-                            unreadable_shards.append(str(file))
-                            continue
-                        normalized_resolved_file = os.path.normcase(os.path.normpath(resolved_file))
-                        normalized_source_path = os.path.normcase(os.path.normpath(str(file.absolute())))
-                        expected_target = (
-                            normalized_allowed_targets.get(normalized_source_path)
-                            if normalized_allowed_targets is not None
-                            else None
-                        )
-                        if normalized_allowed_targets is not None and expected_target is None:
-                            if not _is_resolved_path_within_directory(dir_path, resolved_file):
-                                out_of_scope_shards.append(str(file))
-                            else:
-                                unvalidated_shards.append(str(file))
-                            continue
-                        if allowed_path_set is not None and normalized_resolved_file not in allowed_path_set:
-                            if not _is_resolved_path_within_directory(dir_path, resolved_file):
-                                out_of_scope_shards.append(str(file))
-                            else:
-                                unvalidated_shards.append(str(file))
-                            continue
-                        if (
-                            allowed_path_set is None
-                            and normalized_allowed_targets is None
-                            and not _is_resolved_path_within_directory(
-                                dir_path,
-                                resolved_file,
-                            )
-                            and str(file.absolute()) != requested_path
-                        ):
-                            out_of_scope_shards.append(str(file))
-                            continue
-                        try:
-                            shard_stat = os.stat(resolved_file, follow_symlinks=False)
-                        except OSError:
-                            unreadable_shards.append(str(file))
-                            continue
-                        if not stat.S_ISREG(shard_stat.st_mode):
-                            unreadable_shards.append(str(file))
-                            continue
-                        if expected_target is not None:
-                            expected_path = expected_target.get("resolved_path")
-                            expected_device = expected_target.get("device")
-                            expected_inode = expected_target.get("inode")
-                            if not isinstance(expected_path, str) or normalized_resolved_file != os.path.normcase(
-                                os.path.normpath(expected_path)
-                            ):
-                                unvalidated_shards.append(str(file))
-                                continue
-                            if any(
-                                isinstance(expected_target.get(key), int) and expected_target[key] != current_value
-                                for key, current_value in (
-                                    ("size", shard_stat.st_size),
-                                    ("mtime_ns", shard_stat.st_mtime_ns),
-                                    ("ctime_ns", shard_stat.st_ctime_ns),
-                                )
-                            ):
-                                unvalidated_shards.append(str(file))
-                                continue
-                            if (
-                                isinstance(expected_device, int)
-                                and isinstance(expected_inode, int)
-                                and expected_inode
-                                and (shard_stat.st_dev, shard_stat.st_ino) != (expected_device, expected_inode)
-                            ):
-                                unvalidated_shards.append(str(file))
-                                continue
-                        target_identity: tuple[int | str, ...]
-                        if shard_stat.st_ino:
-                            target_identity = ("inode", shard_stat.st_dev, shard_stat.st_ino)
-                        else:
-                            target_identity = ("path", normalized_resolved_file)
-                        if target_identity in seen_target_identities:
-                            duplicate_shards.append(str(file))
-                            continue
-                        seen_target_identities.add(target_identity)
-                        shard_size = shard_stat.st_size
-                        shard_info["shards"].append(str(file))
-                        shard_targets[str(file)] = {
-                            "resolved_path": resolved_file,
-                            "device": shard_stat.st_dev,
-                            "inode": shard_stat.st_ino,
-                            "size": shard_size,
-                            "mtime_ns": shard_stat.st_mtime_ns,
-                            "ctime_ns": shard_stat.st_ctime_ns,
-                        }
-                        total_size += shard_size
-                        if file_match.lastindex:
-                            with suppress(IndexError, ValueError):
-                                present_indices.add(int(file_match.group(1)))
+        for file in sorted(candidate_paths.values(), key=str):
+            file_match = re.fullmatch(pattern, file.name)
+            if file_match is None or (expected_total is not None and _shard_number(file_match, 2) != expected_total):
+                continue
+            try:
+                resolved_file = str(file.resolve(strict=True))
+            except (OSError, RuntimeError):
+                unreadable_shards.append(str(file))
+                continue
+            normalized_resolved_file = os.path.normcase(os.path.normpath(resolved_file))
+            normalized_source_path = os.path.normcase(os.path.normpath(str(file.absolute())))
+            expected_target = (
+                normalized_allowed_targets.get(normalized_source_path)
+                if normalized_allowed_targets is not None
+                else None
+            )
+            if (normalized_allowed_targets is not None and expected_target is None) or (
+                allowed_path_set is not None and normalized_resolved_file not in allowed_path_set
+            ):
+                if _is_resolved_path_within_directory(dir_path, resolved_file):
+                    unvalidated_shards.append(str(file))
+                else:
+                    out_of_scope_shards.append(str(file))
+                continue
+            if (
+                allowed_path_set is None
+                and normalized_allowed_targets is None
+                and not _is_resolved_path_within_directory(dir_path, resolved_file)
+                and str(file.absolute()) != requested_path
+            ):
+                out_of_scope_shards.append(str(file))
+                continue
+            try:
+                shard_stat = os.stat(resolved_file, follow_symlinks=False)
+            except OSError:
+                unreadable_shards.append(str(file))
+                continue
+            if not stat.S_ISREG(shard_stat.st_mode):
+                unreadable_shards.append(str(file))
+                continue
+            if expected_target is not None and _shard_target_change(
+                normalized_resolved_file, shard_stat, expected_target
+            ):
+                unvalidated_shards.append(str(file))
+                continue
 
-                if not shard_info["shards"]:
-                    return None
+            target_identity = _shard_target_identity(shard_stat, normalized_resolved_file)
+            if target_identity in seen_target_identities:
+                duplicate_shards.append(str(file))
+                continue
+            seen_target_identities.add(target_identity)
+            shard_targets[str(file)] = {
+                "resolved_path": resolved_file,
+                "device": shard_stat.st_dev,
+                "inode": shard_stat.st_ino,
+                "size": shard_stat.st_size,
+                "mtime_ns": shard_stat.st_mtime_ns,
+                "ctime_ns": shard_stat.st_ctime_ns,
+            }
+            total_size += shard_stat.st_size
+            index = _shard_number(file_match, 1)
+            if index is not None:
+                present_indices.add(index)
 
-                shard_info["shards"].sort()
-                shard_info["shard_targets"] = shard_targets
-                shard_info["total_shards"] = len(shard_info["shards"])
-                if unreadable_shards:
-                    shard_info["unreadable_shards"] = sorted(unreadable_shards)
-                    shard_info["unreadable_shard_count"] = len(unreadable_shards)
-                if out_of_scope_shards:
-                    shard_info["out_of_scope_shards"] = sorted(out_of_scope_shards)
-                    shard_info["out_of_scope_shard_count"] = len(out_of_scope_shards)
-                if unvalidated_shards:
-                    shard_info["unvalidated_shards"] = sorted(unvalidated_shards)
-                    shard_info["unvalidated_shard_count"] = len(unvalidated_shards)
-                if duplicate_shards:
-                    shard_info["duplicate_shards"] = sorted(duplicate_shards)
-                    shard_info["duplicate_shard_count"] = len(duplicate_shards)
-                if expected_totals:
-                    expected_total = max(expected_totals)
-                    shard_info["expected_total_shards"] = expected_total
-                    if present_indices:
-                        missing_indices, missing_count, missing_indices_truncated = _summarize_missing_shard_indices(
-                            present_indices, expected_total
-                        )
-                        if (
-                            expected_total == 1
-                            and present_indices == {0}
-                            and shard_info["shards"] == [str(Path(file_path))]
-                        ):
-                            manifest_digest = _zero_based_singleton_manifest(Path(file_path))
-                            if manifest_digest is not None:
-                                shard_info["zero_based_manifest_sha256"] = manifest_digest
-                                missing_count = 0
-                        if missing_count:
-                            shard_info["missing_shard_count"] = missing_count
-                            shard_info["missing_shard_indices"] = missing_indices
-                            shard_info["missing_shard_indices_truncated"] = missing_indices_truncated
+        if not shard_targets:
+            return None
 
-                shard_info["total_size"] = total_size
+        # Each bucket preserves the lexical order of the candidate pass.
+        shard_info: dict[str, Any] = {
+            "pattern": pattern,
+            "current_file": file_path,
+            "shards": list(shard_targets),
+            "shard_targets": shard_targets,
+            "total_shards": len(shard_targets),
+        }
+        for category, paths in (
+            ("unreadable", unreadable_shards),
+            ("out_of_scope", out_of_scope_shards),
+            ("unvalidated", unvalidated_shards),
+            ("duplicate", duplicate_shards),
+        ):
+            if paths:
+                shard_info[f"{category}_shards"] = paths
+                shard_info[f"{category}_shard_count"] = len(paths)
+        if expected_total is not None:
+            shard_info["expected_total_shards"] = expected_total
+            if present_indices:
+                missing_indices, missing_count, truncated = _summarize_missing_shard_indices(
+                    present_indices, expected_total
+                )
+                if expected_total == 1 and present_indices == {0} and shard_info["shards"] == [str(requested)]:
+                    manifest_digest = _zero_based_singleton_manifest(requested)
+                    if manifest_digest is not None:
+                        shard_info["zero_based_manifest_sha256"] = manifest_digest
+                        missing_count = 0
+                if missing_count:
+                    shard_info["missing_shard_count"] = missing_count
+                    shard_info["missing_shard_indices"] = missing_indices
+                    shard_info["missing_shard_indices_truncated"] = truncated
 
-                return shard_info
-
-        return None
+        shard_info["total_size"] = total_size
+        return shard_info
 
     @classmethod
     def _direct_hf_shard_allowed_paths(cls, file_path: Path) -> set[str] | None:
@@ -954,54 +942,15 @@ def _grouped_shard_boundary_error(
         )
         if expected_target is None:
             return {"path": file_path, "reason": "shard_path_outside_validated_family"}
-        expected_path = expected_target.get("resolved_path")
-        if not isinstance(expected_path, str) or normalized_resolved_path != os.path.normcase(
-            os.path.normpath(expected_path)
-        ):
-            return {
-                "path": file_path,
-                "resolved_path": str(resolved_path),
-                "reason": "shard_target_changed",
-            }
     elif normalized_resolved_path not in allowed_path_set:
         return {
             "path": file_path,
             "resolved_path": str(resolved_path),
             "reason": "shard_target_outside_validated_family",
         }
-    if not stat.S_ISREG(resolved_stat.st_mode):
-        return {
-            "path": file_path,
-            "resolved_path": str(resolved_path),
-            "reason": "shard_target_not_regular_file",
-        }
-    if expected_target is not None:
-        expected_device = expected_target.get("device")
-        expected_inode = expected_target.get("inode")
-        if (
-            isinstance(expected_device, int)
-            and isinstance(expected_inode, int)
-            and expected_inode
-            and (resolved_stat.st_dev, resolved_stat.st_ino) != (expected_device, expected_inode)
-        ):
-            return {
-                "path": file_path,
-                "resolved_path": str(resolved_path),
-                "reason": "shard_target_identity_changed",
-            }
-        if any(
-            isinstance(expected_target.get(key), int) and expected_target[key] != current_value
-            for key, current_value in (
-                ("size", resolved_stat.st_size),
-                ("mtime_ns", resolved_stat.st_mtime_ns),
-                ("ctime_ns", resolved_stat.st_ctime_ns),
-            )
-        ):
-            return {
-                "path": file_path,
-                "resolved_path": str(resolved_path),
-                "reason": "shard_target_content_changed",
-            }
+    change = _shard_target_change(normalized_resolved_path, resolved_stat, expected_target)
+    if change:
+        return {"path": file_path, "resolved_path": str(resolved_path), "reason": change}
     return None
 
 
@@ -1016,12 +965,7 @@ def _shard_boundary_failure_result(scanner_name: str, file_path: str, details: d
         message="Validated shard path or content changed. Scan coverage is incomplete.",
         severity=IssueSeverity.INFO,
         location=file_path,
-        details={
-            **details,
-            "analysis_incomplete": True,
-            "scan_outcome": "inconclusive",
-            "scan_outcome_reason": "shard_boundary_changed",
-        },
+        details={**details, **_shard_outcome_details("shard_boundary_changed")},
     )
     result.metadata["operational_error"] = True
     result.metadata["operational_error_reason"] = "shard_boundary_changed"
@@ -1305,7 +1249,6 @@ class ParallelShardHandler:
         result = ScanResult(scanner_name="parallel_shard_scanner")
         shards = self.shard_info["shards"]
         total_shards = len(shards)
-        completed_shards = 0
         success = True
 
         # Add info about sharded model
@@ -1322,46 +1265,10 @@ class ParallelShardHandler:
         )
 
         expected_members: set[str] | None = None
-        family_dir: Path | None = None
         if isinstance(self.shard_info.get("current_file"), str) and isinstance(self.shard_info.get("pattern"), str):
             expected_members = self._expected_family_members()
             family_dir = Path(self.shard_info["current_file"]).parent
-            try:
-                pre_scan_members = self._current_family_members()
-            except (OSError, RuntimeError) as e:
-                _mark_inconclusive_scan_outcome(result, "shard_family_changed")
-                result.add_check(
-                    name="Sharded Model Membership Check",
-                    passed=False,
-                    message="Unable to revalidate shard family membership before scanning.",
-                    severity=IssueSeverity.INFO,
-                    location=str(family_dir),
-                    details={
-                        "error": str(e),
-                        "analysis_incomplete": True,
-                        "scan_outcome": "inconclusive",
-                        "scan_outcome_reason": "shard_family_changed",
-                    },
-                )
-                result.finish(success=False)
-                return result
-
-            if pre_scan_members != expected_members:
-                _mark_inconclusive_scan_outcome(result, "shard_family_changed")
-                result.add_check(
-                    name="Sharded Model Membership Check",
-                    passed=False,
-                    message="Shard family membership changed before scanning; scan coverage is incomplete.",
-                    severity=IssueSeverity.INFO,
-                    location=str(family_dir),
-                    details={
-                        "added_shards": sorted(pre_scan_members - expected_members),
-                        "removed_shards": sorted(expected_members - pre_scan_members),
-                        "analysis_incomplete": True,
-                        "scan_outcome": "inconclusive",
-                        "scan_outcome_reason": "shard_family_changed",
-                    },
-                )
+            if not self._check_family_members(result, expected_members, family_dir, before_scan=True):
                 result.finish(success=False)
                 return result
 
@@ -1372,12 +1279,11 @@ class ParallelShardHandler:
             }
 
             # Process results as they complete
-            for future in as_completed(future_to_shard):
+            for completed_shards, future in enumerate(as_completed(future_to_shard), start=1):
                 shard = future_to_shard[future]
-                completed_shards += 1
 
                 try:
-                    shard_result = future.result(timeout=SHARD_SCAN_TIMEOUT)
+                    shard_result = future.result()
                     result.merge(shard_result)
                     success = success and bool(shard_result.success)
 
@@ -1406,45 +1312,56 @@ class ParallelShardHandler:
                         details={
                             "error": safe_error,
                             "exception_type": type(e).__name__,
-                            "analysis_incomplete": True,
-                            "scan_outcome": "inconclusive",
-                            "scan_outcome_reason": "shard_scan_error",
+                            **_shard_outcome_details("shard_scan_error"),
                         },
                     )
 
-        if expected_members is not None and family_dir is not None:
-            membership_error: str | None
-            try:
-                post_scan_members = self._current_family_members()
-            except (OSError, RuntimeError) as e:
-                post_scan_members = set()
-                membership_error = str(e)
-            else:
-                membership_error = None
-
-            if post_scan_members != expected_members or membership_error is not None:
-                success = False
-                _mark_inconclusive_scan_outcome(result, "shard_family_changed")
-                details: dict[str, Any] = {
-                    "added_shards": sorted(post_scan_members - expected_members),
-                    "removed_shards": sorted(expected_members - post_scan_members),
-                    "analysis_incomplete": True,
-                    "scan_outcome": "inconclusive",
-                    "scan_outcome_reason": "shard_family_changed",
-                }
-                if membership_error is not None:
-                    details["error"] = membership_error
-                result.add_check(
-                    name="Sharded Model Membership Check",
-                    passed=False,
-                    message="Shard family membership changed during scanning; scan coverage is incomplete.",
-                    severity=IssueSeverity.INFO,
-                    location=str(family_dir),
-                    details=details,
-                )
+        if expected_members is not None:
+            success = self._check_family_members(result, expected_members, family_dir, before_scan=False) and success
 
         result.finish(success=success and not result.has_errors and "scan_outcome" not in result.metadata)
         return result
+
+    def _check_family_members(
+        self, result: "ScanResult", expected: set[str], family_dir: Path, *, before_scan: bool
+    ) -> bool:
+        """Compare both directory snapshots to the same detected family."""
+        from ...scanner_results import IssueSeverity
+
+        error = None
+        try:
+            current = self._current_family_members()
+        except (OSError, RuntimeError) as exc:
+            error = str(exc)
+            current = set()
+        else:
+            if current == expected:
+                return True
+
+        _mark_inconclusive_scan_outcome(result, "shard_family_changed")
+        details = _shard_outcome_details("shard_family_changed")
+        if before_scan and error is not None:
+            message = "Unable to revalidate shard family membership before scanning."
+            details = {"error": error, **details}
+        else:
+            phase = "before" if before_scan else "during"
+            message = f"Shard family membership changed {phase} scanning; scan coverage is incomplete."
+            details = {
+                "added_shards": sorted(current - expected),
+                "removed_shards": sorted(expected - current),
+                **details,
+            }
+            if error is not None:
+                details["error"] = error
+        result.add_check(
+            name="Sharded Model Membership Check",
+            passed=False,
+            message=message,
+            severity=IssueSeverity.INFO,
+            location=str(family_dir),
+            details=details,
+        )
+        return False
 
     def _expected_family_members(self) -> set[str]:
         """Return every lexical family member categorized during detection."""
@@ -1481,12 +1398,12 @@ class ParallelShardHandler:
                 match = re.fullmatch(pattern, candidate.name)
                 if match is None:
                     continue
-                if isinstance(expected_total, int) and (match.lastindex or 0) >= 2:
-                    try:
-                        if int(match.group(2)) != expected_total:
-                            continue
-                    except (IndexError, ValueError):
-                        continue
+                if (
+                    isinstance(expected_total, int)
+                    and (match.lastindex or 0) >= 2
+                    and _shard_number(match, 2) != expected_total
+                ):
+                    continue
                 members.add(str(candidate.absolute()))
         return members
 
@@ -1500,53 +1417,48 @@ class ParallelShardHandler:
             else self.scanner_class()
         )
         scan_path = shard_path
-        target_validator: Callable[..., os.stat_result] | None = None
-        validated_stat: os.stat_result | None = None
-        validated_target: dict[str, int | str] | None = None
         shard_targets = self.shard_info.get("shard_targets")
-        if isinstance(shard_targets, dict):
-            target = shard_targets.get(shard_path)
-            if isinstance(target, dict):
-                validated_target = target
-                resolved_path = target.get("resolved_path")
-                expected_device = target.get("device")
-                expected_inode = target.get("inode")
-                expected_size = target.get("size")
-                expected_mtime_ns = target.get("mtime_ns")
-                expected_ctime_ns = target.get("ctime_ns")
-                if not isinstance(resolved_path, str):
-                    raise OSError(f"Missing validated target for shard {Path(shard_path).name}")
+        target = shard_targets.get(shard_path) if isinstance(shard_targets, dict) else None
+        validated_target = target if isinstance(target, dict) else None
+        if validated_target is not None:
+            resolved_path = validated_target.get("resolved_path")
+            expected_device = validated_target.get("device")
+            expected_inode = validated_target.get("inode")
+            expected_size = validated_target.get("size")
+            expected_mtime_ns = validated_target.get("mtime_ns")
+            expected_ctime_ns = validated_target.get("ctime_ns")
+            if not isinstance(resolved_path, str):
+                raise OSError(f"Missing validated target for shard {Path(shard_path).name}")
 
-                def _validate_target(phase: str, *, ignore_ctime: bool = False) -> os.stat_result:
-                    try:
-                        current_resolved = str(Path(shard_path).resolve(strict=True))
-                        current_stat = os.stat(resolved_path, follow_symlinks=False)
-                    except (OSError, RuntimeError) as e:
-                        raise OSError(
-                            f"Validated shard target is no longer available {phase}: {Path(shard_path).name}"
-                        ) from e
-                    if current_resolved != resolved_path or not stat.S_ISREG(current_stat.st_mode):
-                        raise OSError(f"Validated shard target changed {phase}: {Path(shard_path).name}")
-                    if (
-                        isinstance(expected_device, int)
-                        and isinstance(expected_inode, int)
-                        and expected_inode
-                        and (current_stat.st_dev, current_stat.st_ino) != (expected_device, expected_inode)
-                    ):
-                        raise OSError(f"Validated shard identity changed {phase}: {Path(shard_path).name}")
-                    if isinstance(expected_size, int) and current_stat.st_size != expected_size:
-                        raise OSError(f"Validated shard size changed {phase}: {Path(shard_path).name}")
-                    if (isinstance(expected_mtime_ns, int) and current_stat.st_mtime_ns != expected_mtime_ns) or (
-                        not ignore_ctime
-                        and isinstance(expected_ctime_ns, int)
-                        and current_stat.st_ctime_ns != expected_ctime_ns
-                    ):
-                        raise OSError(f"Validated shard timestamp changed {phase}: {Path(shard_path).name}")
-                    return current_stat
+            def _validate_target(phase: str, *, ignore_ctime: bool = False) -> os.stat_result:
+                try:
+                    current_resolved = str(Path(shard_path).resolve(strict=True))
+                    current_stat = os.stat(resolved_path, follow_symlinks=False)
+                except (OSError, RuntimeError) as e:
+                    raise OSError(
+                        f"Validated shard target is no longer available {phase}: {Path(shard_path).name}"
+                    ) from e
+                if current_resolved != resolved_path or not stat.S_ISREG(current_stat.st_mode):
+                    raise OSError(f"Validated shard target changed {phase}: {Path(shard_path).name}")
+                if (
+                    isinstance(expected_device, int)
+                    and isinstance(expected_inode, int)
+                    and expected_inode
+                    and (current_stat.st_dev, current_stat.st_ino) != (expected_device, expected_inode)
+                ):
+                    raise OSError(f"Validated shard identity changed {phase}: {Path(shard_path).name}")
+                if isinstance(expected_size, int) and current_stat.st_size != expected_size:
+                    raise OSError(f"Validated shard size changed {phase}: {Path(shard_path).name}")
+                if (isinstance(expected_mtime_ns, int) and current_stat.st_mtime_ns != expected_mtime_ns) or (
+                    not ignore_ctime
+                    and isinstance(expected_ctime_ns, int)
+                    and current_stat.st_ctime_ns != expected_ctime_ns
+                ):
+                    raise OSError(f"Validated shard timestamp changed {phase}: {Path(shard_path).name}")
+                return current_stat
 
-                target_validator = _validate_target
-                validated_stat = target_validator("before scanning")
-                scan_path = resolved_path
+            validated_stat = _validate_target("before scanning")
+            scan_path = resolved_path
 
         pinned_scan: _PinnedShardScan | None = None
         try:
@@ -1574,18 +1486,16 @@ class ParallelShardHandler:
                     "error": "descriptor-bound shard pinning unavailable",
                     "pin_failure": str(error),
                     "exception_type": type(error).__name__,
-                    "analysis_incomplete": True,
-                    "scan_outcome": "inconclusive",
-                    "scan_outcome_reason": "shard_pin_unavailable",
+                    **_shard_outcome_details("shard_pin_unavailable"),
                 },
             )
             result.finish(success=False)
             return result
-        if target_validator is not None and validated_stat is not None:
+        if validated_target is not None:
             try:
                 if pinned_scan is not None and pinned_scan.changed_during_scan:
                     raise OSError(f"Validated shard content changed during scanning: {Path(shard_path).name}")
-                post_scan_stat = target_validator("during scanning", ignore_ctime=pinned_scan is not None)
+                post_scan_stat = _validate_target("during scanning", ignore_ctime=pinned_scan is not None)
                 if not _file_stat_matches(validated_stat, post_scan_stat):
                     raise OSError(f"Validated shard target changed during scanning: {Path(shard_path).name}")
             except OSError as error:
@@ -1599,12 +1509,7 @@ class ParallelShardHandler:
                     message=f"Error scanning shard: {Path(shard_path).name}",
                     severity=IssueSeverity.INFO,
                     location=shard_path,
-                    details={
-                        "error": str(error),
-                        "analysis_incomplete": True,
-                        "scan_outcome": "inconclusive",
-                        "scan_outcome_reason": "shard_scan_error",
-                    },
+                    details={"error": str(error), **_shard_outcome_details("shard_scan_error")},
                 )
                 result.finish(success=False)
         return result
@@ -1784,134 +1689,88 @@ class AdvancedFileHandler:
             shard_results = parallel_scanner.scan_shards(self.progress_callback)
             shard_scan_success = bool(shard_results.success)
             result.merge(shard_results)
-            missing_count = self.shard_info.get("missing_shard_count")
-            unreadable_count = self.shard_info.get("unreadable_shard_count")
-            out_of_scope_count = self.shard_info.get("out_of_scope_shard_count")
-            unvalidated_count = self.shard_info.get("unvalidated_shard_count")
-            duplicate_count = self.shard_info.get("duplicate_shard_count")
-            if isinstance(missing_count, int) and missing_count > 0:
-                _mark_inconclusive_scan_outcome(result, "missing_model_shards")
-            if isinstance(out_of_scope_count, int) and out_of_scope_count > 0:
-                _mark_inconclusive_scan_outcome(result, "out_of_scope_model_shards")
-            if isinstance(unreadable_count, int) and unreadable_count > 0:
-                _mark_inconclusive_scan_outcome(result, "unreadable_model_shards")
-            if isinstance(unvalidated_count, int) and unvalidated_count > 0:
-                _mark_inconclusive_scan_outcome(result, "unvalidated_model_shards")
-            if isinstance(duplicate_count, int) and duplicate_count > 0:
-                _mark_inconclusive_scan_outcome(result, "duplicate_model_shard_targets")
-            if isinstance(missing_count, int) and missing_count > 0:
-                result.add_check(
-                    name="Sharded Model Coverage Check",
-                    passed=False,
-                    message=(f"Missing {missing_count} expected model shard(s); scan coverage is incomplete."),
-                    severity=IssueSeverity.INFO,
-                    location=self.file_path,
-                    details={
-                        "expected_total_shards": self.shard_info.get("expected_total_shards"),
-                        "present_total_shards": self.shard_info.get("total_shards"),
-                        "missing_shard_count": missing_count,
-                        "missing_shard_indices": self.shard_info.get("missing_shard_indices", []),
-                        "missing_shard_indices_truncated": self.shard_info.get(
-                            "missing_shard_indices_truncated", False
-                        ),
-                        "unreadable_shard_count": self.shard_info.get("unreadable_shard_count", 0),
-                        "unreadable_shards": self.shard_info.get("unreadable_shards", []),
-                        "out_of_scope_shard_count": self.shard_info.get("out_of_scope_shard_count", 0),
-                        "out_of_scope_shards": self.shard_info.get("out_of_scope_shards", []),
-                        "unvalidated_shard_count": self.shard_info.get("unvalidated_shard_count", 0),
-                        "unvalidated_shards": self.shard_info.get("unvalidated_shards", []),
-                        "duplicate_shard_count": self.shard_info.get("duplicate_shard_count", 0),
-                        "duplicate_shards": self.shard_info.get("duplicate_shards", []),
-                        "analysis_incomplete": True,
-                        "scan_outcome": "inconclusive",
-                        "scan_outcome_reason": "missing_model_shards",
-                    },
-                )
-            elif isinstance(out_of_scope_count, int) and out_of_scope_count > 0:
-                result.add_check(
-                    name="Sharded Model Coverage Check",
-                    passed=False,
-                    message=(
-                        f"Skipped {out_of_scope_count} model shard(s) resolving outside the direct scan directory; "
-                        "scan coverage is incomplete."
-                    ),
-                    severity=IssueSeverity.INFO,
-                    location=self.file_path,
-                    details={
-                        "present_total_shards": self.shard_info.get("total_shards"),
-                        "out_of_scope_shard_count": out_of_scope_count,
-                        "out_of_scope_shards": self.shard_info.get("out_of_scope_shards", []),
-                        "unreadable_shard_count": self.shard_info.get("unreadable_shard_count", 0),
-                        "unreadable_shards": self.shard_info.get("unreadable_shards", []),
-                        "unvalidated_shard_count": self.shard_info.get("unvalidated_shard_count", 0),
-                        "unvalidated_shards": self.shard_info.get("unvalidated_shards", []),
-                        "duplicate_shard_count": self.shard_info.get("duplicate_shard_count", 0),
-                        "duplicate_shards": self.shard_info.get("duplicate_shards", []),
-                        "analysis_incomplete": True,
-                        "scan_outcome": "inconclusive",
-                        "scan_outcome_reason": "out_of_scope_model_shards",
-                    },
-                )
-            elif isinstance(unreadable_count, int) and unreadable_count > 0:
-                result.add_check(
-                    name="Sharded Model Coverage Check",
-                    passed=False,
-                    message=f"Unable to read {unreadable_count} model shard(s); scan coverage is incomplete.",
-                    severity=IssueSeverity.INFO,
-                    location=self.file_path,
-                    details={
-                        "present_total_shards": self.shard_info.get("total_shards"),
-                        "unreadable_shard_count": unreadable_count,
-                        "unreadable_shards": self.shard_info.get("unreadable_shards", []),
-                        "unvalidated_shard_count": self.shard_info.get("unvalidated_shard_count", 0),
-                        "unvalidated_shards": self.shard_info.get("unvalidated_shards", []),
-                        "duplicate_shard_count": self.shard_info.get("duplicate_shard_count", 0),
-                        "duplicate_shards": self.shard_info.get("duplicate_shards", []),
-                        "analysis_incomplete": True,
-                        "scan_outcome": "inconclusive",
-                        "scan_outcome_reason": "unreadable_model_shards",
-                    },
-                )
-            elif isinstance(unvalidated_count, int) and unvalidated_count > 0:
-                result.add_check(
-                    name="Sharded Model Coverage Check",
-                    passed=False,
-                    message=(
-                        f"Skipped {unvalidated_count} model shard(s) outside the validated family; "
-                        "scan coverage is incomplete."
-                    ),
-                    severity=IssueSeverity.INFO,
-                    location=self.file_path,
-                    details={
-                        "present_total_shards": self.shard_info.get("total_shards"),
-                        "unvalidated_shard_count": unvalidated_count,
-                        "unvalidated_shards": self.shard_info.get("unvalidated_shards", []),
-                        "analysis_incomplete": True,
-                        "scan_outcome": "inconclusive",
-                        "scan_outcome_reason": "unvalidated_model_shards",
-                    },
-                )
-            if isinstance(duplicate_count, int) and duplicate_count > 0:
-                result.add_check(
-                    name="Sharded Model Coverage Check",
-                    passed=False,
-                    message=(
-                        f"Skipped {duplicate_count} model shard name(s) resolving to duplicate targets; "
-                        "scan coverage is incomplete."
-                    ),
-                    severity=IssueSeverity.INFO,
-                    location=self.file_path,
-                    details={
-                        "present_total_shards": self.shard_info.get("total_shards"),
-                        "duplicate_shard_count": duplicate_count,
-                        "duplicate_shards": self.shard_info.get("duplicate_shards", []),
-                        "analysis_incomplete": True,
-                        "scan_outcome": "inconclusive",
-                        "scan_outcome_reason": "duplicate_model_shard_targets",
-                    },
-                )
+            self._report_shard_coverage(result, self.shard_info)
         result.finish(success=shard_scan_success and not result.has_errors and "scan_outcome" not in result.metadata)
         return result
+
+    def _report_shard_coverage(self, result: "ScanResult", info: dict[str, Any]) -> None:
+        """Record every gap, then report the primary failure and any duplicate targets."""
+        from ...scanner_results import IssueSeverity
+
+        def record(category: str, reason: str) -> int:
+            count = info.get(f"{category}_shard_count")
+            if isinstance(count, int) and count > 0:
+                _mark_inconclusive_scan_outcome(result, reason)
+                return count
+            return 0
+
+        def report(reason: str, message: str, *categories: str, details: dict[str, Any] | None = None) -> None:
+            if details is None:
+                details = {"present_total_shards": info.get("total_shards")}
+            for category in categories:
+                count_key = f"{category}_shard_count"
+                paths_key = f"{category}_shards"
+                details[count_key] = info.get(count_key, 0)
+                details[paths_key] = info.get(paths_key, [])
+            result.add_check(
+                name="Sharded Model Coverage Check",
+                passed=False,
+                message=f"{message}; scan coverage is incomplete.",
+                severity=IssueSeverity.INFO,
+                location=self.file_path,
+                details={**details, **_shard_outcome_details(reason)},
+            )
+
+        missing = record("missing", "missing_model_shards")
+        outside = record("out_of_scope", "out_of_scope_model_shards")
+        unreadable = record("unreadable", "unreadable_model_shards")
+        unvalidated = record("unvalidated", "unvalidated_model_shards")
+        duplicate = record("duplicate", "duplicate_model_shard_targets")
+        if missing:
+            report(
+                "missing_model_shards",
+                f"Missing {missing} expected model shard(s)",
+                "unreadable",
+                "out_of_scope",
+                "unvalidated",
+                "duplicate",
+                details={
+                    "expected_total_shards": info.get("expected_total_shards"),
+                    "present_total_shards": info.get("total_shards"),
+                    "missing_shard_count": missing,
+                    "missing_shard_indices": info.get("missing_shard_indices", []),
+                    "missing_shard_indices_truncated": info.get("missing_shard_indices_truncated", False),
+                },
+            )
+        elif outside:
+            report(
+                "out_of_scope_model_shards",
+                f"Skipped {outside} model shard(s) resolving outside the direct scan directory",
+                "out_of_scope",
+                "unreadable",
+                "unvalidated",
+                "duplicate",
+            )
+        elif unreadable:
+            report(
+                "unreadable_model_shards",
+                f"Unable to read {unreadable} model shard(s)",
+                "unreadable",
+                "unvalidated",
+                "duplicate",
+            )
+        elif unvalidated:
+            report(
+                "unvalidated_model_shards",
+                f"Skipped {unvalidated} model shard(s) outside the validated family",
+                "unvalidated",
+            )
+        if duplicate:
+            report(
+                "duplicate_model_shard_targets",
+                f"Skipped {duplicate} model shard name(s) resolving to duplicate targets",
+                "duplicate",
+            )
 
     def _scan_with_mmap(self) -> "ScanResult":
         """Scan using memory mapping."""
@@ -2038,11 +1897,14 @@ def scan_advanced_large_file(
         logger.debug(f"Bypassing advanced-file cache for bounded SafeTensors header failure: {file_path}")
         return scanner.scan(file_path)  # type: ignore[no-any-return]
 
-    shard_info = ShardedModelDetector.detect_shards(
-        file_path,
-        allowed_paths=allowed_shard_paths,
-        allowed_targets=allowed_shard_targets,
-    )
+    def detect_family() -> dict[str, Any] | None:
+        return ShardedModelDetector.detect_shards(
+            file_path,
+            allowed_paths=allowed_shard_paths,
+            allowed_targets=allowed_shard_targets,
+        )
+
+    shard_info = detect_family()
     if (
         shard_info is None
         and getattr(scanner, "name", None) == "onnx"
@@ -2102,32 +1964,34 @@ def scan_advanced_large_file(
             build_cache_version_context(version_config)
         )
 
-        # Create wrapper function for cache manager
-        def cached_advanced_scan_wrapper(fpath: str) -> dict:
-            result = direct_scan(fpath)
-            current_shard_info = ShardedModelDetector.detect_shards(
+        def revalidate_family(result: "ScanResult") -> bool:
+            if detect_family() == shard_info:
+                return True
+            _preserve_findings_with_shard_boundary_failure(
+                result,
+                scanner.name,
                 file_path,
-                allowed_paths=allowed_shard_paths,
-                allowed_targets=allowed_shard_targets,
+                {"path": file_path, "reason": "shard_family_changed_during_scan"},
             )
-            if current_shard_info != shard_info:
-                result = _preserve_findings_with_shard_boundary_failure(
+            return False
+
+        def revalidate_model_config(result: "ScanResult") -> None:
+            if shard_info is None:
+                return
+            fingerprint, cacheable = _build_advanced_shard_model_config_cache_fingerprint(file_path, cache_hasher)
+            if not cacheable or fingerprint != model_config_fingerprint:
+                _preserve_findings_with_shard_boundary_failure(
                     result,
                     scanner.name,
                     file_path,
-                    {"path": file_path, "reason": "shard_family_changed_during_scan"},
+                    {"path": file_path, "reason": "shard_model_config_changed_during_scan"},
                 )
-            if shard_info is not None:
-                current_model_config_fingerprint, current_model_config_cacheable = (
-                    _build_advanced_shard_model_config_cache_fingerprint(file_path, cache_hasher)
-                )
-                if not current_model_config_cacheable or current_model_config_fingerprint != model_config_fingerprint:
-                    result = _preserve_findings_with_shard_boundary_failure(
-                        result,
-                        scanner.name,
-                        file_path,
-                        {"path": file_path, "reason": "shard_model_config_changed_during_scan"},
-                    )
+
+        def cached_advanced_scan_wrapper(fpath: str) -> dict:
+            result = direct_scan(fpath)
+            # Check both snapshots before storage, even if the family already changed.
+            revalidate_family(result)
+            revalidate_model_config(result)
             return result.to_dict(include_private_metadata=True)
 
         # Get cached result or perform scan
@@ -2142,31 +2006,8 @@ def scan_advanced_large_file(
 
         result = scan_result_from_dict(result_dict)
 
-        post_scan_shard_info = ShardedModelDetector.detect_shards(
-            file_path,
-            allowed_paths=allowed_shard_paths,
-            allowed_targets=allowed_shard_targets,
-        )
-        if post_scan_shard_info != shard_info:
-            return _preserve_findings_with_shard_boundary_failure(
-                result,
-                scanner.name,
-                file_path,
-                {"path": file_path, "reason": "shard_family_changed_during_scan"},
-            )
-
-        if shard_info is not None:
-            post_scan_model_config_fingerprint, post_scan_model_config_cacheable = (
-                _build_advanced_shard_model_config_cache_fingerprint(file_path, cache_hasher)
-            )
-            if not post_scan_model_config_cacheable or post_scan_model_config_fingerprint != model_config_fingerprint:
-                return _preserve_findings_with_shard_boundary_failure(
-                    result,
-                    scanner.name,
-                    file_path,
-                    {"path": file_path, "reason": "shard_model_config_changed_during_scan"},
-                )
-
+        if revalidate_family(result):
+            revalidate_model_config(result)
         return result
 
     except Exception as e:

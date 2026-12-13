@@ -43,10 +43,12 @@ from modelaudit.scanners.llamafile_scanner import (
     LLAMAFILE_TORCH7_CANDIDATE_PROBE_LIMIT_REASON,
     LLAMAFILE_TORCH7_MAX_MARKER_CANDIDATES,
     LlamafileScanner,
+    _RuntimeAnalysis,
     find_structural_torch7_offset,
 )
 from tests.cache_lifecycle import IsolatedCacheManager
 from tests.helpers import create_malicious_pickle
+from tests.helpers.assertions import _failed_checks
 
 
 class _ScanLimits(TypedDict, total=False):
@@ -596,10 +598,7 @@ def test_llamafile_scanner_parses_fat_macho_slice_before_trusting_payload_bounda
 
     assert result.metadata["mapped_executable_end"] == slice_offset + mapped_size
     assert LLAMAFILE_GGUF_AMBIGUOUS_PAYLOAD_REASON in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "Llamafile Embedded Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Llamafile Embedded Jinja2 Template Injection Detection")
 
 
 @pytest.mark.parametrize("executable_format", ["elf", "pe", "mach-o"])
@@ -627,10 +626,7 @@ def test_llamafile_scanner_ignores_zero_size_mappings_when_finding_payloads(
 
     assert result.metadata["mapped_executable_end"] < payload_offset
     assert LLAMAFILE_GGUF_AMBIGUOUS_PAYLOAD_REASON in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "Llamafile Embedded Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Llamafile Embedded Jinja2 Template Injection Detection")
 
 
 @pytest.mark.parametrize("executable_format", ["elf", "pe", "mach-o"])
@@ -658,10 +654,7 @@ def test_llamafile_scanner_scans_gguf_candidates_inside_mapped_executable_ranges
 
     assert result.metadata["mapped_executable_end"] == mapped_size
     assert result.metadata["embedded_payload_boundary_trusted"] is True
-    assert any(
-        check.name == "Llamafile Embedded Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Llamafile Embedded Jinja2 Template Injection Detection")
 
 
 @pytest.mark.parametrize(
@@ -723,10 +716,7 @@ def test_llamafile_scanner_reserves_carve_budget_for_mapped_gguf_candidates(tmp_
 
     assert result.metadata["embedded_payload_offset"] == selected_offset
     assert result.metadata["embedded_payload_boundary_trusted"] is True
-    assert any(
-        check.name == "Llamafile Embedded Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Llamafile Embedded Jinja2 Template Injection Detection")
 
 
 def test_llamafile_scanner_selects_real_payload_after_post_mapping_gguf_decoy(tmp_path: Path) -> None:
@@ -750,10 +740,7 @@ def test_llamafile_scanner_selects_real_payload_after_post_mapping_gguf_decoy(tm
 
     assert LLAMAFILE_GGUF_AMBIGUOUS_PAYLOAD_REASON in result.metadata["scan_outcome_reasons"]
     assert result.metadata["embedded_payload_offset"] == payload_offset
-    assert any(
-        check.name == "Llamafile Embedded Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Llamafile Embedded Jinja2 Template Injection Detection")
 
 
 def test_llamafile_scanner_preserves_real_payload_finding_before_trailing_gguf_decoy(tmp_path: Path) -> None:
@@ -777,10 +764,7 @@ def test_llamafile_scanner_preserves_real_payload_finding_before_trailing_gguf_d
 
     assert result.metadata["embedded_payload_candidate_offsets"] == [payload_offset, decoy_offset]
     assert LLAMAFILE_GGUF_AMBIGUOUS_PAYLOAD_REASON in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "Llamafile Embedded Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Llamafile Embedded Jinja2 Template Injection Detection")
 
 
 def test_llamafile_multiple_benign_gguf_candidates_are_inconclusive_and_not_cached(tmp_path: Path) -> None:
@@ -876,10 +860,7 @@ def test_llamafile_scanner_scans_trailing_gguf_inside_stored_zip_member(tmp_path
 
     result = LlamafileScanner().scan(str(binary))
 
-    assert any(
-        check.name == "Llamafile Embedded Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Llamafile Embedded Jinja2 Template Injection Detection")
 
 
 def test_llamafile_scanner_preserves_nested_gguf_trailing_content_validation(tmp_path: Path) -> None:
@@ -1278,33 +1259,41 @@ def test_llamafile_runtime_evidence_retention_is_bounded(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(llamafile_scanner_module, "redact_evidence_string", counting_redact)
 
-    (
-        command_hits,
-        network_hits,
-        string_scan_limited,
-        candidate_scan_limited,
-        transfer_token_scan_limited,
-        transfer_option_ambiguous,
-        interpreter_token_scan_limited,
-        command_attempts,
-        network_attempts,
-        candidates_scanned,
-        correlated_signal_seen,
-    ) = LlamafileScanner()._runtime_string_hits(blob)
+    analysis = _RuntimeAnalysis()
+    LlamafileScanner()._runtime_string_hits(blob, analysis)
 
-    assert len(command_hits) == LLAMAFILE_RUNTIME_MAX_EVIDENCE
-    assert len(network_hits) == LLAMAFILE_RUNTIME_MAX_EVIDENCE
-    assert sorted(command_hits) == sorted(network_hits)
-    assert string_scan_limited is False
-    assert candidate_scan_limited is False
-    assert transfer_token_scan_limited is False
-    assert transfer_option_ambiguous is False
-    assert interpreter_token_scan_limited is False
-    assert command_attempts == LLAMAFILE_RUNTIME_MAX_EVIDENCE
-    assert network_attempts == LLAMAFILE_RUNTIME_MAX_EVIDENCE
-    assert candidates_scanned == 100
-    assert correlated_signal_seen is True
+    assert len(analysis.command_hits) == len(analysis.network_hits) == LLAMAFILE_RUNTIME_MAX_EVIDENCE
+    assert analysis.command_hits == analysis.network_hits
+    assert not analysis.string_scan_limited
+    assert not analysis.candidate_scan_limited
+    assert not analysis.transfer_token_scan_limited
+    assert not analysis.transfer_option_ambiguous
+    assert not analysis.interpreter_token_scan_limited
+    assert analysis.command_attempts == analysis.network_attempts == LLAMAFILE_RUNTIME_MAX_EVIDENCE
+    assert analysis.candidates_scanned == 100
+    assert analysis.correlated_signal_seen
     assert redaction_calls == LLAMAFILE_RUNTIME_MAX_EVIDENCE
+
+
+def test_llamafile_late_correlation_survives_duplicate_evidence_saturation(tmp_path: Path) -> None:
+    command, url = b"bash -c echo ok", b"https://external.example"
+    binary = tmp_path / "saturated.llamafile"
+    binary.write_bytes(b"\0".join([command] * 5 + [url] * 5 + [b"curl " + url]))
+    result = ScanResult("llamafile")
+
+    _, error, analysis = LlamafileScanner()._scan_runtime_strings_streaming(
+        binary, binary.stat().st_size, [], result, include_preview_fallback=False
+    )
+
+    assert error is None and analysis.candidates_scanned == 11
+    assert analysis.command_attempts == analysis.network_attempts == 5
+    (check,) = result.checks
+    assert check.severity == IssueSeverity.CRITICAL
+    assert check.details == {
+        "command_evidence": [command.decode()],
+        "network_evidence": [url.decode()],
+        "correlated_evidence": [],
+    }
 
 
 def test_llamafile_remote_transfer_short_circuits_repeated_command_contexts(
@@ -1435,10 +1424,8 @@ def test_llamafile_detects_appended_torch7_after_valid_gguf_payload(tmp_path: Pa
 
     assert result.metadata["embedded_payload_offset"] < result.metadata["embedded_torch7_offset"]
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -1453,10 +1440,8 @@ def test_llamafile_skips_bare_torch7_decoy_before_appended_payload(tmp_path: Pat
 
     assert result.metadata["embedded_torch7_offset"] == binary.read_bytes().index(torch7_payload)
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -1477,10 +1462,8 @@ def test_llamafile_bounds_torch7_scan_attempts_after_marker_decoys(
     assert scanned_offsets == [binary.read_bytes().index(torch7_payload)]
     assert result.metadata["embedded_torch7_offset"] == scanned_offsets[0]
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -1548,10 +1531,8 @@ def test_llamafile_finds_torch7_in_initial_payload_pass_while_skipping_marker_de
     assert find_start_offsets == []
     assert result.metadata["embedded_torch7_offset"] == binary.read_bytes().index(torch7_payload)
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -1567,10 +1548,8 @@ def test_llamafile_continues_after_structural_torch7_decoy(tmp_path: Path) -> No
 
     assert result.metadata["embedded_torch7_offset"] == binary.read_bytes().index(torch7_payload)
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -1628,10 +1607,8 @@ def test_llamafile_prefers_later_critical_torch7_candidate_over_warning_decoy(tm
 
     assert result.metadata["embedded_torch7_offset"] == binary.read_bytes().index(critical_payload)
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -1663,10 +1640,8 @@ def test_llamafile_bounds_actionable_candidate_scans_but_keeps_higher_severity(
     assert result.metadata["embedded_torch7_actionable_candidate_scans"] == 3
     assert result.metadata["embedded_torch7_offset"] == critical_offset
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -1690,10 +1665,8 @@ def test_llamafile_ranks_split_critical_signal_before_actionable_cap(tmp_path: P
 
     assert result.metadata["embedded_torch7_offset"] == binary.read_bytes().index(critical_payload)
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -1729,10 +1702,8 @@ def test_llamafile_does_not_rank_unrelated_shell_string_as_critical_cap_signal(
     ]
     assert result.metadata["embedded_torch7_offset"] == critical_offset
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -1748,10 +1719,8 @@ def test_llamafile_keeps_searching_after_non_actionable_candidate_cap(tmp_path: 
 
     assert result.metadata["embedded_torch7_offset"] == binary.read_bytes().index(torch7_payload)
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -1767,10 +1736,8 @@ def test_llamafile_binary_torch7_internal_marker_survives_non_actionable_cap(tmp
 
     assert result.metadata["embedded_torch7_offset"] == binary.read_bytes().index(torch7_payload)
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -1786,10 +1753,8 @@ def test_llamafile_keeps_searching_after_cap_for_require_only_torch7_payload(tmp
 
     assert result.metadata["embedded_torch7_offset"] == binary.read_bytes().index(torch7_payload)
     assert any(
-        check.name == "Torch7 Dynamic Module Load Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING
+        for check in _failed_checks(result, "Torch7 Dynamic Module Load Analysis")
     )
 
 
@@ -1805,10 +1770,8 @@ def test_llamafile_safe_require_decoys_do_not_exhaust_actionable_candidate_budge
 
     assert result.metadata["embedded_torch7_offset"] == binary.read_bytes().index(torch7_payload)
     assert any(
-        check.name == "Torch7 Dynamic Module Load Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING
+        for check in _failed_checks(result, "Torch7 Dynamic Module Load Analysis")
     )
 
 
@@ -1857,10 +1820,8 @@ def test_llamafile_preserves_magic_only_binary_torch7_payload(tmp_path: Path) ->
 
     assert result.metadata["embedded_torch7_offset"] == binary.read_bytes().index(torch7_payload)
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -1874,10 +1835,8 @@ def test_llamafile_preserves_magic_only_binary_torch7_payload_with_late_lua_sign
 
     assert result.metadata["embedded_torch7_offset"] == binary.read_bytes().index(torch7_payload)
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -1890,10 +1849,8 @@ def test_llamafile_preserves_printable_magic_only_torch7_payload_with_late_lua_s
 
     assert result.metadata["embedded_torch7_offset"] == binary.read_bytes().index(torch7_payload)
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -1906,10 +1863,8 @@ def test_llamafile_detects_torch7_header_cut_by_embedded_gguf_marker(tmp_path: P
 
     assert result.metadata["embedded_torch7_offset"] == binary.read_bytes().index(torch7_payload)
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -1940,10 +1895,8 @@ def test_llamafile_ignores_many_invalid_ascii_torch7_header_decoys(
     assert scanned_offsets == [binary.read_bytes().index(torch7_payload)]
     assert structural_probes <= 4
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.WARNING
-        for check in result.checks
+        check.severity == IssueSeverity.WARNING
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -2022,9 +1975,9 @@ def test_llamafile_runtime_stream_failures_are_inconclusive_and_not_cached(
         _result: ScanResult,
         *,
         include_preview_fallback: bool,
-    ) -> tuple[int, OSError | None, bool, bool, bool, bool, bool, bool]:
+    ) -> tuple[int, OSError | None, _RuntimeAnalysis]:
         assert include_preview_fallback is False
-        return max(0, end_offset - 1), read_error, False, False, False, False, False, False
+        return max(0, end_offset - 1), read_error, _RuntimeAnalysis()
 
     monkeypatch.setattr(LlamafileScanner, "_scan_runtime_strings_streaming", incomplete_stream)
 
@@ -2060,13 +2013,13 @@ def test_llamafile_runtime_stream_failure_retains_only_pre_boundary_preview_find
         result: ScanResult,
         *,
         include_preview_fallback: bool,
-    ) -> tuple[int, OSError | None, bool, bool, bool, bool, bool, bool]:
+    ) -> tuple[int, OSError | None, _RuntimeAnalysis]:
         assert include_preview_fallback is False
         preview = b"\n".join(preview_blobs)
         assert b"runtime-evil.example" in preview
         assert b"model-data.example" not in preview
         self._scan_runtime_strings(str(path), preview, result)
-        return 0, OSError("simulated trusted-boundary stream failure"), False, False, False, False, False, False
+        return 0, OSError("simulated trusted-boundary stream failure"), _RuntimeAnalysis()
 
     monkeypatch.setattr(LlamafileScanner, "_scan_runtime_strings_streaming", fail_after_previews)
 
@@ -2427,10 +2380,7 @@ def test_llamafile_scanner_preserves_findings_from_future_gguf_versions(tmp_path
 
     result = LlamafileScanner().scan(str(binary))
 
-    assert any(
-        check.name == "Llamafile Embedded Jinja2 Template Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Llamafile Embedded Jinja2 Template Injection Detection")
 
 
 def test_llamafile_late_preview_failure_retains_observed_runtime_findings(
@@ -2543,6 +2493,27 @@ def test_llamafile_scanner_ignores_crossing_utf16_phantom_command(tmp_path: Path
     result = LlamafileScanner().scan(str(binary))
 
     assert not any(check.name == "Llamafile Runtime String Analysis" for check in result.checks)
+
+
+def test_llamafile_charges_each_utf16_run_once_even_without_a_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary = tmp_path / "budget.llamafile"
+    runtime = "benign str\x01curl https://external.example".encode("utf-16le")
+    binary.write_bytes(_build_llamafile_blob(runtime_lines=[runtime.decode("latin-1")]))
+    scanner = LlamafileScanner()
+
+    monkeypatch.setattr(llamafile_scanner_module, "LLAMAFILE_RUNTIME_MAX_STRING_CANDIDATES", 1)
+    limited = scanner.scan(str(binary))
+    reason = llamafile_scanner_module.LLAMAFILE_RUNTIME_STRING_CANDIDATE_LIMIT_REASON
+    assert reason in limited.metadata["scan_outcome_reasons"]
+    assert not any(check.name == "Llamafile Runtime String Analysis" for check in limited.checks)
+
+    monkeypatch.setattr(llamafile_scanner_module, "LLAMAFILE_RUNTIME_MAX_STRING_CANDIDATES", 2)
+    complete = scanner.scan(str(binary))
+    assert not complete.metadata.get("analysis_incomplete")
+    hits = [check for check in complete.checks if check.name == "Llamafile Runtime String Analysis"]
+    assert len(hits) == 1 and hits[0].severity == IssueSeverity.CRITICAL
 
 
 def test_llamafile_streaming_preserves_utf16_disambiguation_context(tmp_path: Path) -> None:
@@ -3112,9 +3083,9 @@ def test_llamafile_scanner_evidence_prefers_correlated_command_over_local_url(tm
 )
 def test_llamafile_scanner_ignores_bundled_runtime_command_near_matches(tmp_path: Path, runtime_line: str) -> None:
     assert _runtime_checks(tmp_path, runtime_line) == []
-    command_hits: set[str] = set()
-    LlamafileScanner()._merge_oversized_runtime_command_hits(runtime_line.encode(), command_hits, set())
-    assert not command_hits
+    analysis = _RuntimeAnalysis()
+    LlamafileScanner()._merge_oversized_runtime_command_hits(runtime_line.encode(), analysis)
+    assert not analysis.command_hits
 
 
 @pytest.mark.parametrize(

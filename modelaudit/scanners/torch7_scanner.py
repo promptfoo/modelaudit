@@ -103,11 +103,10 @@ class Torch7Scanner(BaseScanner):
         return is_torch7_signature(prefix)
 
     def scan(self, path: str) -> ScanResult:
-        preflight = self._run_preflight_checks(path)
-        if preflight:
-            return preflight
+        result = self._run_preflight_checks(path)
+        if not result.success or result.has_errors:
+            return result
 
-        result = self._create_result()
         self.current_file_path = path
         self.add_file_integrity_check(path, result)
         result.metadata["file_size"] = self.get_file_size(path)

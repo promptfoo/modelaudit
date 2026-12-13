@@ -1765,6 +1765,8 @@ class TestJinja2TemplateScannerEdgeCases:
             "{% set ns=namespace() %}{% filter upper %}{% set ns.r=range %}{% endfilter %}" + "{{ ns.r(100001)|min }}",
             "{% set ns=namespace() %}{% set x %}{% set ns.r=range %}{% endset %}" + "{{ ns.r(100001)|min }}",
             "{% set ns=namespace() %}{% with %}{% set ns.r=range %}{% endwith %}" + "{{ ns.r(100001)|min }}",
+            "{% set ns=namespace() %}{% set alias=ns %}{% with %}{% set alias.r=range %}{% endwith %}"
+            + "{{ ns.r(100001)|min }}",
             "{{ range((10 ** 1000 + 1) - 10 ** 999)|min }}",
             "{{ range(3 ** 1000 - 2 ** 1000)|min }}",
             "{{ range((-(10 ** 1000)) ** 3, 0)|min }}",
@@ -1918,6 +1920,8 @@ class TestJinja2TemplateScannerEdgeCases:
             "{% macro bad() %}{{ range(100001)|min }}{% endmacro %}"
             + "{% macro wrapper(value) %}{{ (value|default(bad))() }}{% endmacro %}{{ wrapper(1) }}",
             "{% set kwargs=range %}{% macro m() %}{{ kwargs(100001)|min }}{% endmacro %}{{ m() }}",
+            "{% set ns=namespace() %}{% set alias=ns %}{% with %}{% set alias=namespace() %}"
+            + "{% set alias.r=range %}{% endwith %}{{ ns.r(100001)|min }}",
             "{% set varargs=range %}{% macro m() %}{{ varargs(100001)|min }}{% endmacro %}{{ m() }}",
             "{% macro m() %}{{ (kwargs|default(range))(100001)|min }}{% endmacro %}{{ m() }}",
             "{{ range((-(10 ** 1000)) ** 2, 0)|min }}",
@@ -2270,6 +2274,9 @@ class TestJinja2TemplateScannerEdgeCases:
             "{{ range(10 ** 8 if true else 1)|list }}",
             '{{ range("100000000"|int)|list }}',
             "{{ range((-100000000)|abs)|list }}",
+            "{% set kwargs=[] %}{% macro m() %}{{ range(100001,*kwargs)|list }}{% endmacro %}{{ m() }}",
+            "{% set x=100001 %}{% with y=x %}{{ range(y)|list }}{% endwith %}",
+            "{% filter replace('x',range(100001)|list) %}text{% endfilter %}",
         ],
     )
     def test_static_preflight_preserves_large_range_bound_risk(

@@ -19,11 +19,6 @@ const MAX_ENCODED_LITERAL_MID_SCAN_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_ENCODED_LITERAL_PREFIX_SCAN_BYTES: usize =
     MAX_ENCODED_LITERAL_MID_SCAN_BYTES + ENCODED_LITERAL_PROBE_CHARS;
 
-pub(crate) struct NestedProbeOffsets {
-    pub(crate) offsets: Vec<usize>,
-    pub(crate) limit_exceeded: bool,
-}
-
 pub(crate) struct EncodedNestedProbeWindows {
     pub(crate) windows: Vec<EncodedNestedProbeWindow>,
     pub(crate) limit_exceeded_encoding: Option<&'static str>,
@@ -210,7 +205,7 @@ fn decoded_pickle_payloads(decoded: &[u8], max_nested_pickle_bytes: usize) -> Ve
         return payloads;
     }
 
-    for offset in nested_pickle_probe_offsets_unbounded(&decoded[search_start..]) {
+    for offset in nested_pickle_probe_offsets(remaining) {
         let offset = search_start.saturating_add(offset);
         let end = decoded
             .len()
@@ -316,15 +311,13 @@ fn oversized_decoded_pickle_prefix_requires_fail_closed(
     decoded: &[u8],
     max_nested_pickle_bytes: usize,
 ) -> bool {
-    nested_pickle_probe_offsets_unbounded(decoded)
-        .into_iter()
-        .any(|offset| {
-            let candidate = &decoded[offset..];
-            if candidate.len() <= max_nested_pickle_bytes {
-                return false;
-            }
-            bounded_truncated_pickle_prefix_requires_fail_closed(candidate, max_nested_pickle_bytes)
-        })
+    nested_pickle_probe_offsets(decoded).any(|offset| {
+        let candidate = &decoded[offset..];
+        if candidate.len() <= max_nested_pickle_bytes {
+            return false;
+        }
+        bounded_truncated_pickle_prefix_requires_fail_closed(candidate, max_nested_pickle_bytes)
+    })
 }
 
 fn looks_like_pickle_payload(value: &[u8], max_bytes: usize) -> bool {
@@ -852,34 +845,20 @@ fn is_protocol0_import_reference(value: &[u8]) -> bool {
         })
 }
 
-pub(crate) fn nested_pickle_probe_offsets(value: &[u8]) -> NestedProbeOffsets {
-    nested_pickle_probe_offsets_with_limit(value, Some(MAX_NESTED_PAYLOAD_PROBES))
+pub(crate) fn nested_pickle_probe_offsets(value: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    (0..value.len().saturating_sub(1)).filter(|&index| has_nested_probe_prefix(&value[index..]))
 }
 
-fn nested_pickle_probe_offsets_unbounded(value: &[u8]) -> Vec<usize> {
-    nested_pickle_probe_offsets_with_limit(value, None).offsets
-}
-
-fn nested_pickle_probe_offsets_with_limit(
-    value: &[u8],
-    limit: Option<usize>,
-) -> NestedProbeOffsets {
-    let mut offsets = Vec::new();
-    for index in 0..value.len().saturating_sub(1) {
-        if has_nested_probe_prefix(&value[index..]) {
-            if limit.is_some_and(|max_offsets| offsets.len() >= max_offsets) {
-                return NestedProbeOffsets {
-                    offsets,
-                    limit_exceeded: true,
-                };
-            }
-            offsets.push(index);
-        }
-    }
-    NestedProbeOffsets {
-        offsets,
-        limit_exceeded: false,
-    }
+pub(crate) fn is_unicode_nested_probe(value: &[u8], max_bytes: usize) -> bool {
+    let probe = &value[..value.len().min(max_bytes)];
+    pickle_payload_extent_result(probe, max_bytes).map_or_else(
+        |error| error.scan_incomplete_prefix,
+        |extent| extent.is_some(),
+    ) || (has_execution_opcode(probe)
+        && (has_binary_pickle_prefix(probe)
+            || protocol0_global_or_inst_prefix_has_import_reference_lines(probe)))
+        || (value.len() > max_bytes
+            && bounded_truncated_pickle_prefix_requires_fail_closed(value, max_bytes))
 }
 
 #[cfg(test)]
@@ -1696,13 +1675,13 @@ pub(crate) fn is_strict_base64_literal(value: &[u8]) -> bool {
         && value.len() % 4 == 0
 }
 
-fn high_confidence_raw_persistent_id_prefix_end(value: &[u8]) -> Option<usize> {
+fn has_raw_persistent_id_prefix(value: &[u8], last_q: usize) -> bool {
     let mut index = 0usize;
     let mut stack_depth = 0usize;
     let mut mark_depths = Vec::new();
     for _ in 0..MAX_NESTED_PAYLOAD_PROBES {
-        if index >= value.len() {
-            return None;
+        if index > last_q {
+            return false;
         }
         // Strict Base64 cannot contain the newline required by protocol-0 line operands.
         // Reject these opcodes before parse_opcode performs a linear terminator search.
@@ -1710,123 +1689,82 @@ fn high_confidence_raw_persistent_id_prefix_end(value: &[u8]) -> Option<usize> {
             value[index],
             b'F' | b'I' | b'L' | b'P' | b'S' | b'V' | b'g' | b'p' | b'c' | b'i'
         ) {
-            return None;
+            return false;
         }
         let parsed = match parse_opcode(value, index, value.len()) {
             Ok(parsed) => parsed,
-            Err(_) => return None,
+            Err(_) => return false,
         };
         if !validate_pickle_stack_effect(&parsed, &mut stack_depth, &mut mark_depths) {
-            return None;
+            return false;
         }
         match parsed.name {
-            "PERSID" | "BINPERSID" => return Some(parsed.next),
-            "INST" | "REDUCE" | "NEWOBJ" | "NEWOBJ_EX" | "OBJ" | "BUILD" => return None,
+            "PERSID" | "BINPERSID" => return true,
+            "INST" | "REDUCE" | "NEWOBJ" | "NEWOBJ_EX" | "OBJ" | "BUILD" => return false,
             _ => {}
         }
         index = parsed.next;
         if parsed.name == "STOP" {
-            return None;
+            return false;
         }
     }
-    value[index..].contains(&b'Q').then_some(index)
+    // After the opcode budget, only a Q beyond the parsed operands can still be a PID.
+    index <= last_q
 }
 
-pub(crate) fn strict_base64_literal_raw_execution_probe_offsets(
-    value: &[u8],
-    _max_nested_pickle_bytes: usize,
-) -> NestedProbeOffsets {
-    if !is_strict_base64_literal(value) {
-        return NestedProbeOffsets {
-            offsets: Vec::new(),
-            limit_exceeded: false,
-        };
-    }
-    let mut offsets = Vec::new();
-    let mut q_offsets = value
-        .iter()
-        .enumerate()
-        .filter_map(|(index, byte)| (*byte == b'Q').then_some(index))
-        .peekable();
-    for (offset, byte) in value.iter().enumerate() {
-        if !is_pickle_prefix_start_byte(*byte) {
-            continue;
-        }
-        while q_offsets.peek().is_some_and(|q_offset| *q_offset < offset) {
-            q_offsets.next();
-        }
-        if q_offsets.peek().is_none() {
-            continue;
-        }
-        if high_confidence_raw_persistent_id_prefix_end(&value[offset..]).is_some() {
-            if offsets.len() >= MAX_NESTED_PAYLOAD_PROBES {
-                return NestedProbeOffsets {
-                    offsets,
-                    limit_exceeded: true,
-                };
-            }
-            offsets.push(offset);
-        }
-    }
-    NestedProbeOffsets {
-        offsets,
-        limit_exceeded: false,
-    }
+// Call only for strict Base64. It has no newlines, so only BINPERSID (Q) is possible.
+fn raw_persistent_id_offsets(value: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    let last_q = value.iter().rposition(|&byte| byte == b'Q');
+    last_q.into_iter().flat_map(move |last_q| {
+        (0..=last_q).filter(move |&offset| {
+            is_pickle_prefix_start_byte(value[offset])
+                && has_raw_persistent_id_prefix(&value[offset..], last_q - offset)
+        })
+    })
 }
 
-pub(crate) fn strict_base64_literal_raw_execution_probe_offset(
-    value: &[u8],
-    max_nested_pickle_bytes: usize,
-) -> Option<usize> {
-    strict_base64_literal_raw_execution_probe_offsets(value, max_nested_pickle_bytes)
-        .offsets
-        .into_iter()
-        .next()
+pub(crate) fn strict_base64_execution_probe(value: &[u8], found_encoded: bool) -> Option<usize> {
+    debug_assert!(is_strict_base64_literal(value));
+    let text = std::str::from_utf8(value).ok()?;
+    if !found_encoded && !strict_base64_has_encoded_pickle_candidate(text) {
+        return None;
+    }
+    let mut first = None;
+    for (count, offset) in raw_persistent_id_offsets(value).enumerate() {
+        if count == MAX_NESTED_PAYLOAD_PROBES {
+            return first;
+        }
+        if offset <= 16 || encoded_pickle_consumes_literal(&text[..offset]) {
+            return Some(offset);
+        }
+        first.get_or_insert(offset);
+    }
+    None
 }
 
-pub(crate) fn strict_base64_literal_has_encoded_pickle_candidate(value: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(value) else {
-        return false;
-    };
-    if value.len() > NESTED_STRUCTURAL_PROBE_BYTES {
-        if is_strict_base64_literal(value)
-            && encoded_base64_first_byte(text.as_bytes())
-                .is_some_and(is_protocol0_long_line_probe_opcode)
+fn strict_base64_has_encoded_pickle_candidate(text: &str) -> bool {
+    if text.len() > NESTED_STRUCTURAL_PROBE_BYTES {
+        if encoded_base64_first_byte(text.as_bytes())
+            .is_some_and(is_protocol0_long_line_probe_opcode)
             && !base64_protocol0_line_has_terminator(text, 0, 0)
         {
             return false;
         }
         return encoded_literal_may_contain_pickle(text);
     }
-    if strict_base64_literal_raw_execution_probe_offsets(value, usize::MAX)
-        .offsets
-        .contains(&0)
-    {
+    if raw_persistent_id_offsets(text.as_bytes()).next() == Some(0) {
         return true;
     }
     if encoded_literal_may_contain_pickle(text) {
         return true;
     }
     (0..text.len()).any(|index| {
-        if !text.is_char_boundary(index) {
-            return false;
-        }
         let suffix = &text[index..];
         encoded_pickle_kind_at(text, index).is_some()
             || (encoded_base64_first_byte(suffix.as_bytes())
                 .is_some_and(is_protocol0_long_line_probe_opcode)
                 && base64_prefix_has_complete_protocol0_line(suffix, suffix.len()))
     })
-}
-
-#[cfg(test)]
-pub(crate) fn strict_base64_literal_has_raw_execution_probe(
-    value: &[u8],
-    max_nested_pickle_bytes: usize,
-) -> bool {
-    strict_base64_literal_has_encoded_pickle_candidate(value)
-        && strict_base64_literal_raw_execution_probe_offset(value, max_nested_pickle_bytes)
-            .is_some()
 }
 
 fn base64_prefix_len_for_payload(value: &str, payload: &[u8]) -> Option<usize> {
@@ -1874,7 +1812,7 @@ pub(crate) fn confirmed_base64_pickle_spans(
     let Ok(text) = std::str::from_utf8(value) else {
         return spans;
     };
-    if strict_base64_literal_raw_execution_probe_offset(value, max_nested_pickle_bytes).is_some() {
+    if is_strict_base64_literal(value) && raw_persistent_id_offsets(value).next().is_some() {
         return spans;
     }
     let mut candidate_count = 0usize;
@@ -1912,7 +1850,8 @@ pub(crate) fn confirmed_base64_pickle_spans(
                 continue;
             }
             let token = &suffix.as_bytes()[..token_len];
-            if strict_base64_literal_raw_execution_probe_offset(token, max_nested_pickle_bytes)
+            if raw_persistent_id_offsets(token)
+                .next()
                 .is_some_and(|raw_offset| raw_offset <= 16)
             {
                 continue;
@@ -3303,6 +3242,28 @@ mod tests {
     }
 
     #[test]
+    fn strict_base64_probes_distinguish_operand_bytes_and_budget_overflow() {
+        for (pair, expected) in [("KQ", None), ("NQ", Some(0))] {
+            let literal = format!("{}{pair}AAAgAROLg", "N".repeat(63));
+            assert_eq!(
+                strict_base64_execution_probe(literal.as_bytes(), false),
+                expected
+            );
+        }
+        for (count, expected) in [(64, None), (65, Some(22))] {
+            let literal = format!(
+                "{}{}gAROLg",
+                "A".repeat(152 - 2 * count),
+                "NQ".repeat(count)
+            );
+            assert_eq!(
+                strict_base64_execution_probe(literal.as_bytes(), false),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn strict_base64_literals_require_terminal_canonical_padding() {
         assert!(is_strict_base64_literal(b"gAR9Lg=="));
         assert!(is_strict_base64_literal(b"gAR9Lg"));
@@ -3311,7 +3272,8 @@ mod tests {
         assert!(!is_strict_base64_literal(b"g=AR9Lg="));
         assert!(!is_strict_base64_literal(b"gAR9Lg===="));
         let has_raw_execution_probe = |encoded: &[u8]| {
-            strict_base64_literal_has_raw_execution_probe(encoded, TEST_MAX_NESTED_PICKLE_BYTES)
+            is_strict_base64_literal(encoded)
+                && strict_base64_execution_probe(encoded, false).is_some()
         };
         let raw_probes: &[&[u8]] = &[
             b"NQAAAAAAgAROLg==",
@@ -3465,10 +3427,10 @@ mod tests {
                 "{prefix:?}"
             );
         }
-        assert_eq!(
-            nested_pickle_probe_offsets_unbounded(b"cxxx\nxxx\n)R."),
-            vec![0]
-        );
+        fn offsets(payload: &[u8]) -> Vec<usize> {
+            nested_pickle_probe_offsets(payload).collect()
+        }
+        assert_eq!(offsets(b"cxxx\nxxx\n)R."), vec![0]);
         let near_matches: &[&[u8]] = &[
             b"config\nvalue\nplain prose",
             b"config\nvalue\nplain prose\n",
@@ -3481,31 +3443,25 @@ mod tests {
             b"client\nstatus\njust plain prose\nget\n",
         ];
         for &payload in near_matches {
-            assert!(
-                nested_pickle_probe_offsets_unbounded(payload).is_empty(),
-                "{payload:?}"
-            );
+            assert!(offsets(payload).is_empty(), "{payload:?}");
         }
         let mut long_global = b"cattacker\nfactory\n(".to_vec();
         long_global.extend_from_slice(&vec![b'N'; 2000]);
         long_global.extend_from_slice(b"tR.");
-        assert!(nested_pickle_probe_offsets_unbounded(&long_global).contains(&0));
+        assert!(offsets(&long_global).contains(&0));
         let mut long_global_operand = b"cattacker\nfactory\n(V".to_vec();
         long_global_operand.extend_from_slice(&vec![b'A'; 2000]);
         long_global_operand.extend_from_slice(b"\ntR.");
-        assert!(nested_pickle_probe_offsets_unbounded(&long_global_operand).contains(&0));
+        assert!(offsets(&long_global_operand).contains(&0));
         let mut long_binary_operand = b"cattacker\nfactory\nX".to_vec();
         long_binary_operand.extend_from_slice(&2000u32.to_le_bytes());
         long_binary_operand.extend_from_slice(&vec![b'A'; 2000]);
         long_binary_operand.extend_from_slice(b"\x85R.");
-        assert!(nested_pickle_probe_offsets_unbounded(&long_binary_operand).contains(&0));
-        assert!(nested_pickle_probe_offsets_unbounded(b"cos\nsystem\nAAAAAAAA").contains(&0));
-        assert_eq!(
-            nested_pickle_probe_offsets_unbounded(b"(ios\nsystem\n."),
-            vec![0]
-        );
-        assert_eq!(nested_pickle_probe_offsets_unbounded(b"(d."), vec![0]);
-        assert_eq!(nested_pickle_probe_offsets_unbounded(b"(l."), vec![0]);
+        assert!(offsets(&long_binary_operand).contains(&0));
+        assert!(offsets(b"cos\nsystem\nAAAAAAAA").contains(&0));
+        assert_eq!(offsets(b"(ios\nsystem\n."), vec![0]);
+        assert_eq!(offsets(b"(d."), vec![0]);
+        assert_eq!(offsets(b"(l."), vec![0]);
         assert!(oversized_decoded_pickle_prefix_requires_fail_closed(
             b"\x80\x06cos\nsystem\n)R.",
             2

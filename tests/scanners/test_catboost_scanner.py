@@ -379,3 +379,17 @@ def test_catboost_escapes_unprintable_unicode_before_applying_excerpt_limit() ->
     value = "café\t\u202e\ud800\u2028\U000e0001\xa0"
     assert _format_evidence_for_display(value) == r"café\t\u202e\ud800\u2028\U000e0001\u00a0"
     assert _format_evidence_for_display("\u202e\u202e", max_chars=9) == r"\u202e..."
+
+
+def test_catboost_late_correlation_prioritizes_process_examples(tmp_path: Path) -> None:
+    path = tmp_path / "late.cbm"
+    network = ["requests.get('https://example.org')"] * 7
+    process = ["curl https://example.org", "exec(0) curl https://example.org " + r"\x41" * 8]
+    path.write_bytes(_build_cbm(["os.system(x)"] * 6 + network, process))
+
+    result = CatBoostScanner().scan(str(path))
+    check = next(check for check in result.checks if check.name == "Command/Network Correlation Check")
+    assert check.details["same_fragment_correlation"] is True
+    assert check.details["command_match_count"] == 7
+    assert check.details["context_match_count"] == 11
+    assert [hit["excerpt"] for hit in check.details["context_examples"]] == process + network[:3]

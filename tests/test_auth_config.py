@@ -192,7 +192,9 @@ def test_validate_api_host_for_bearer_auth_accepts_trusted_promptfoo_https_hosts
 def test_validate_api_host_for_bearer_auth_accepts_explicitly_allowed_https_hosts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("MODELAUDIT_API_ALLOWED_HOSTS", "enterprise.example,https://api.internal:9443")
+    monkeypatch.setenv(
+        "MODELAUDIT_API_ALLOWED_HOSTS", "enterprise.example,https://api.internal:9443,https://fixed.example"
+    )
 
     assert (
         auth_config.validate_api_host_for_bearer_auth("https://ENTERPRISE.EXAMPLE:8443/")
@@ -201,6 +203,9 @@ def test_validate_api_host_for_bearer_auth_accepts_explicitly_allowed_https_host
     assert auth_config.validate_api_host_for_bearer_auth("https://api.internal:9443/") == "https://api.internal:9443"
     with pytest.raises(ValueError, match="trusted Promptfoo API host"):
         auth_config.validate_api_host_for_bearer_auth("https://api.internal/")
+    assert auth_config.validate_api_host_for_bearer_auth("https://fixed.example") == "https://fixed.example"
+    with pytest.raises(ValueError, match="trusted Promptfoo API host"):
+        auth_config.validate_api_host_for_bearer_auth("https://fixed.example:8443")
 
 
 @pytest.mark.parametrize(
@@ -276,9 +281,6 @@ def test_validate_api_host_for_bearer_auth_trusts_exact_environment_host(
     monkeypatch: pytest.MonkeyPatch,
     env_name: str,
 ) -> None:
-    monkeypatch.delenv("MODELAUDIT_API_ALLOWED_HOSTS", raising=False)
-    for name in ("MODELAUDIT_API_HOST", "API_HOST"):
-        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(env_name, "https://ENTERPRISE.EXAMPLE:8443/")
 
     assert auth_config.validate_api_host_for_bearer_auth("https://enterprise.example:8443") == (
@@ -290,6 +292,11 @@ def test_validate_api_host_for_bearer_auth_trusts_exact_environment_host(
         auth_config.validate_api_host_for_bearer_auth("https://enterprise.example")
     with pytest.raises(ValueError, match="trusted Promptfoo API host"):
         auth_config.validate_api_host_for_bearer_auth("https://enterprise.example.attacker.test")
+
+    monkeypatch.setenv(env_name, "enterprise.example")
+    assert auth_config.validate_api_host_for_bearer_auth("https://enterprise.example") == "https://enterprise.example"
+    with pytest.raises(ValueError, match="trusted Promptfoo API host"):
+        auth_config.validate_api_host_for_bearer_auth("https://enterprise.example:8443")
 
 
 @pytest.mark.parametrize(
@@ -309,8 +316,6 @@ def test_validate_api_host_for_bearer_auth_ignores_ambiguous_allowlist_entries(
     configured_host: str,
 ) -> None:
     monkeypatch.setenv("MODELAUDIT_API_ALLOWED_HOSTS", configured_host)
-    monkeypatch.delenv("MODELAUDIT_API_HOST", raising=False)
-    monkeypatch.delenv("API_HOST", raising=False)
 
     with pytest.raises(ValueError, match="trusted Promptfoo API host"):
         auth_config.validate_api_host_for_bearer_auth("https://attacker.example")

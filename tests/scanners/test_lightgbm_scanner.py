@@ -524,3 +524,27 @@ def test_detection_helpers_cover_lightgbm_extension(tmp_path: Path) -> None:
     assert detect_file_format(str(path)) == "lightgbm"
     assert detect_format_from_extension(str(path)) == "lightgbm"
     assert validate_file_type(str(path)) is True
+
+
+@pytest.mark.parametrize("comment", ["", "# "])
+def test_lightgbm_correlation_uses_all_lines_after_examples_fill(tmp_path: Path, comment: str) -> None:
+    path = tmp_path / "late.model"
+    lines = ["os.system(x)"] * 6 + ["https://evil.test"] * 11 + [f"{comment}exec(0) https://github.com/8.8.8.8"]
+    path.write_text(_build_lightgbm_text(lines), encoding="utf-8")
+
+    result = LightGBMScanner().scan(str(path))
+    network = _check_by_name(result, "Network Indicator Check")[0]
+    assert network.message == "Detected 12 suspicious network indicator(s)"
+    assert len(network.details["examples"]) == 10
+    correlation = _check_by_name(result, "Command/Network Correlation Check")[0]
+    assert correlation.details["same_fragment_correlation"] is (not comment)
+
+
+def test_lightgbm_counts_urls_before_bare_ips_and_excludes_ips_in_trusted_urls(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.model"
+    line = "8.8.8.8 https://example.org/1.1.1.1 https://github.com/3.3.3.3 4.4.4.4"
+    path.write_text(_build_lightgbm_text([line]), encoding="utf-8")
+
+    result = LightGBMScanner().scan(str(path))
+    examples = _check_by_name(result, "Network Indicator Check")[0].details["examples"]
+    assert [example["type"] for example in examples] == ["url", "public_ip", "public_ip"]

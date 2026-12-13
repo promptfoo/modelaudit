@@ -1337,13 +1337,36 @@ def _single_static_call_argument(
     return keyword_values[keyword_name]
 
 
+@dataclass(frozen=True)
+class _ResolvedCall:
+    """Callees along one call chain, shared only while resolving that expression.
+
+    The next call inward is either the function itself or a method's receiver.
+    The same receiver can be inspected as a callable, a getter and a namespace.
+    """
+
+    node: ast.Call
+    names: _AliasValue
+    inner: _ResolvedCall | None
+
+    @classmethod
+    def resolve(cls, node: ast.Call, alias_scopes: _AliasScopes, locals_alias: str | None) -> _ResolvedCall:
+        operand = node.func.value if isinstance(node.func, ast.Attribute) else node.func
+        inner = cls.resolve(operand, alias_scopes, locals_alias) if isinstance(operand, ast.Call) else None
+        return cls(node, _resolve_static_reference_names(node.func, alias_scopes, locals_alias, call=inner), inner)
+
+    @property
+    def controller_roots(self) -> frozenset[str]:
+        return (self.names or frozenset()) & _WEBBROWSER_CONTROLLER_FACTORIES
+
+
 def _resolve_getattr_call_names(
-    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None, *, call: _ResolvedCall | None = None
 ) -> frozenset[str] | None:
     # Resolve literal names and compile-time string concatenation. Runtime-built
     # names still fall outside this static member analysis by design.
     if isinstance(node, ast.Attribute) and node.attr == "__call__":
-        return _resolve_getattr_call_names(node.value, alias_scopes, locals_alias)
+        return _resolve_getattr_call_names(node.value, alias_scopes, locals_alias, call=call)
 
     if not isinstance(node, ast.Call):
         return None
@@ -1358,17 +1381,19 @@ def _resolve_getattr_call_names(
     else:
         resolved_helper_names = None
         if not isinstance(node.func, ast.Call):
-            resolved_helper_names = _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
+            resolved_helper_names = (
+                call.names
+                if call is not None
+                else _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
+            )
         if resolved_helper_names is None:
-            resolved_helper_names = _resolve_getattr_call_names(node.func, alias_scopes, locals_alias)
+            resolved_helper_names = _resolve_getattr_call_names(
+                node.func, alias_scopes, locals_alias, call=call.inner if call else None
+            )
     if resolved_helper_names is None:
         return None
 
-    normalized_helper_names: set[str] = set()
-    for resolved_helper_name in resolved_helper_names:
-        while resolved_helper_name.endswith(".__call__"):
-            resolved_helper_name = resolved_helper_name.removesuffix(".__call__")
-        normalized_helper_names.add(resolved_helper_name)
+    normalized_helper_names = {_strip_dunder_call_suffixes(name) for name in resolved_helper_names}
     keyword_values = _static_keyword_arguments(node.keywords)
     expanded_args = _expanded_static_call_args(node) if keyword_values == {} else None
 
@@ -1550,7 +1575,7 @@ def _augment_noncanonical_module_member_names(
 
 
 def _resolve_namespace_mapping_roots(
-    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None, *, call: _ResolvedCall | None = None
 ) -> frozenset[str] | None:
     """Resolve statically selected namespace mappings relevant to risky lookups."""
     implicit_builtins_roots = _resolve_globals_builtins_mapping_roots(node, alias_scopes, locals_alias)
@@ -1561,26 +1586,28 @@ def _resolve_namespace_mapping_roots(
     if mapping_aliases is not None:
         return mapping_aliases
 
-    for operator_accessor_names in (
-        _resolve_operator_attrgetter_call_result_names(node, alias_scopes, locals_alias),
-        _resolve_operator_methodcaller_dynamic_access_names(node, alias_scopes, locals_alias),
-    ):
-        namespace_roots = frozenset(
-            name.removesuffix(".__dict__")
-            for name in operator_accessor_names or frozenset()
-            if name.endswith(".__dict__")
-        )
-        if namespace_roots:
-            return namespace_roots
+    if isinstance(node, ast.Call) and (target := _operator_accessor_target_node(node)) is not None:
+        call = call or _ResolvedCall.resolve(node, alias_scopes, locals_alias)
+        for operator_accessor_names in (
+            _resolve_operator_attrgetter_call_result_names(target, call.names, alias_scopes, locals_alias),
+            _resolve_operator_methodcaller_dynamic_access_names(target, call.names, alias_scopes, locals_alias),
+        ):
+            namespace_roots = frozenset(
+                name.removesuffix(".__dict__")
+                for name in operator_accessor_names or frozenset()
+                if name.endswith(".__dict__")
+            )
+            if namespace_roots:
+                return namespace_roots
 
     if isinstance(node, ast.Attribute) and node.attr == "__dict__":
-        resolved_module_names = _resolve_static_reference_names(node.value, alias_scopes, locals_alias)
+        resolved_module_names = _resolve_static_reference_names(node.value, alias_scopes, locals_alias, call=call)
         tracked_module_roots = frozenset(
             name for name in resolved_module_names or frozenset() if name in _TRACKED_STATIC_MODULE_ROOTS
         )
         if tracked_module_roots:
             return tracked_module_roots
-        nested_roots = _resolve_namespace_mapping_roots(node.value, alias_scopes, locals_alias)
+        nested_roots = _resolve_namespace_mapping_roots(node.value, alias_scopes, locals_alias, call=call)
         if nested_roots is not None:
             return nested_roots
 
@@ -1601,7 +1628,7 @@ def _resolve_namespace_mapping_roots(
             if namespace_roots:
                 return namespace_roots
 
-    getattr_names = _resolve_getattr_call_names(node, alias_scopes, locals_alias)
+    getattr_names = _resolve_getattr_call_names(node, alias_scopes, locals_alias, call=call)
     if getattr_names is not None:
         getattr_names = _normalize_implicit_builtins_names(getattr_names, alias_scopes)
         if getattr_names is None:
@@ -1612,7 +1639,7 @@ def _resolve_namespace_mapping_roots(
         if namespace_roots:
             return namespace_roots
 
-    lookup_names = _resolve_namespace_mapping_lookup_names(node, alias_scopes, locals_alias)
+    lookup_names = _resolve_namespace_mapping_lookup_names(node, alias_scopes, locals_alias, call=call)
     if lookup_names is not None:
         namespace_roots = frozenset(
             name.removesuffix(".__dict__") for name in lookup_names if name == "builtins" or name.endswith(".__dict__")
@@ -1623,7 +1650,9 @@ def _resolve_namespace_mapping_roots(
     if not isinstance(node, ast.Call):
         return None
 
-    resolved_helper_names = _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
+    resolved_helper_names = (
+        call.names if call is not None else _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
+    )
     if resolved_helper_names is None or not (resolved_helper_names & {"vars", "builtins.vars"}):
         return None
     if len(node.args) != 1 or node.keywords:
@@ -1763,11 +1792,11 @@ def _resolve_globals_builtins_mapping_roots(
 
 
 def _resolve_namespace_mapping_lookup_names(
-    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None, *, call: _ResolvedCall | None = None
 ) -> frozenset[str] | None:
     """Resolve bounded literal callable retrieval from a tracked namespace."""
     if isinstance(node, ast.Attribute) and node.attr == "__call__":
-        return _resolve_namespace_mapping_lookup_names(node.value, alias_scopes, locals_alias)
+        return _resolve_namespace_mapping_lookup_names(node.value, alias_scopes, locals_alias, call=call)
 
     mapping_node: ast.AST | None = None
     key_node: ast.AST
@@ -1804,16 +1833,14 @@ def _resolve_namespace_mapping_lookup_names(
     elif isinstance(node, ast.Call) and node.args and not node.keywords:
         method_name = _resolve_call_name(node.func)
         resolved_method_names = _apply_aliases(method_name, alias_scopes) if method_name is not None else None
-        normalized_method_names = set()
-        for resolved_method_name in resolved_method_names or ():
-            while resolved_method_name.endswith(".__call__"):
-                resolved_method_name = resolved_method_name.removesuffix(".__call__")
-            normalized_method_names.add(resolved_method_name)
-        getattr_names = _resolve_getattr_call_names(node.func, alias_scopes, locals_alias)
-        for getattr_name in getattr_names or ():
-            while getattr_name.endswith(".__call__"):
-                getattr_name = getattr_name.removesuffix(".__call__")
-            normalized_method_names.add(getattr_name)
+        getattr_names = _resolve_getattr_call_names(
+            node.func, alias_scopes, locals_alias, call=call.inner if call else None
+        )
+        normalized_method_names = {
+            _strip_dunder_call_suffixes(name)
+            for names in (resolved_method_names, getattr_names)
+            for name in names or ()
+        }
         descriptor_methods = {
             method
             for method in _NAMESPACE_LOOKUP_METHODS
@@ -1862,7 +1889,10 @@ def _resolve_namespace_mapping_lookup_names(
         return None
 
     if resolved_roots is None and mapping_node is not None:
-        resolved_roots = _resolve_namespace_mapping_roots(mapping_node, alias_scopes, locals_alias)
+        inner = call.inner if call is not None else None
+        resolved_roots = _resolve_namespace_mapping_roots(
+            mapping_node, alias_scopes, locals_alias, call=inner if inner and inner.node is mapping_node else None
+        )
     default_names: frozenset[str] | None = None
     if default_node is not None and lookup_methods & _NAMESPACE_LOOKUP_METHODS_WITH_DEFAULTS:
         default_names = _resolve_static_reference_names(default_node, alias_scopes, locals_alias)
@@ -1880,18 +1910,6 @@ def _resolve_namespace_mapping_lookup_names(
     if default_names is not None and not selected_value_guaranteed:
         resolved_names = resolved_names | default_names
     return resolved_names
-
-
-def _resolve_webbrowser_controller_factory_roots(
-    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
-) -> frozenset[str] | None:
-    if not isinstance(node, ast.Call):
-        return None
-    resolved_func_names = _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
-    if resolved_func_names is None:
-        return None
-    controller_factories = resolved_func_names & _WEBBROWSER_CONTROLLER_FACTORIES
-    return controller_factories or None
 
 
 def _expanded_static_call_args(node: ast.Call) -> list[ast.expr] | None:
@@ -1916,14 +1934,10 @@ def _operator_accessor_target_node(node: ast.Call) -> ast.AST | None:
 
 
 def _resolve_operator_accessor_factory_names(
-    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
+    call: _ResolvedCall, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
-    if not isinstance(node, ast.Call):
-        return None
-    helper_names = _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
-    normalized_helper_names = frozenset(
-        _strip_dunder_call_suffixes(helper_name) for helper_name in helper_names or frozenset()
-    )
+    node = call.node
+    normalized_helper_names = frozenset(_strip_dunder_call_suffixes(name) for name in call.names or ())
     expanded_args = _expanded_static_call_args(node)
     if expanded_args is None:
         return None
@@ -2092,104 +2106,104 @@ def _resolve_static_container_item_names(
         selected_node = node.elts[sequence_index]
     else:
         container_aliases = _resolve_static_reference_names(node, alias_scopes, locals_alias)
-        if container_aliases is None:
-            return None
-        container_kinds = [(_STATIC_DICT_ITEM_ALIAS_PREFIX, _STATIC_DICT_COMPLETE_ALIAS, _STATIC_DICT_UNCERTAIN_ALIAS)]
-        if isinstance(key, (bool, int)):
-            container_kinds.append(
-                (
-                    _STATIC_SEQUENCE_ITEM_ALIAS_PREFIX,
-                    _STATIC_SEQUENCE_COMPLETE_ALIAS,
-                    _STATIC_SEQUENCE_UNCERTAIN_ALIAS,
-                )
-            )
-        matching_kinds = [
-            (alias_prefix, complete_alias in container_aliases and uncertain_alias not in container_aliases)
-            for alias_prefix, complete_alias, uncertain_alias in container_kinds
-            if complete_alias in container_aliases or uncertain_alias in container_aliases
-        ]
-        if not matching_kinds:
-            return None
-        selected_names: set[str] = set()
-        selected_value_guaranteed = False
-        if any(not kind_is_complete for _alias_prefix, kind_is_complete in matching_kinds):
-            for alias in container_aliases:
-                decoded = _decode_operator_accessor_name(alias, _STATIC_CONTAINER_POSSIBLE_ITEM_ALIAS_PREFIX, 1)
-                if decoded is not None and decoded[0]:
-                    selected_names.update(_apply_aliases(decoded[0], alias_scopes) or frozenset())
-        for alias_prefix, kind_is_complete in matching_kinds:
-            for alias in container_aliases:
-                decoded = _decode_operator_accessor_name(alias, alias_prefix, 2)
-                if decoded is None:
-                    continue
-                decoded_resolved, decoded_key = _decode_operator_itemgetter_key(decoded[0])
-                if not decoded_resolved or decoded_key != key:
-                    continue
-                selected_value_guaranteed = selected_value_guaranteed or kind_is_complete
-                if decoded[1]:
-                    selected_names.update(_apply_aliases(decoded[1], alias_scopes) or frozenset())
-        if not selected_value_guaranteed and isinstance(key, str):
-            container_internal_prefixes = (
-                _STATIC_DICT_ITEM_ALIAS_PREFIX,
-                _STATIC_SEQUENCE_ITEM_ALIAS_PREFIX,
-                _STATIC_CONTAINER_POSSIBLE_ITEM_ALIAS_PREFIX,
-            )
-            container_markers = {
-                _STATIC_DICT_COMPLETE_ALIAS,
-                _STATIC_DICT_UNCERTAIN_ALIAS,
-                _STATIC_SEQUENCE_COMPLETE_ALIAS,
-                _STATIC_SEQUENCE_UNCERTAIN_ALIAS,
-            }
-            alternate_roots = frozenset(
-                "builtins" if alias == "__builtins__" else alias
-                for alias in container_aliases
-                if alias not in container_markers and not alias.startswith(container_internal_prefixes)
-            )
-            selected_names.update(
-                _resolve_static_member_names(alternate_roots or None, key, alias_scopes) or frozenset()
-            )
-        return frozenset(selected_names) or None, selected_value_guaranteed
+        return _resolve_aliased_container_item_names(container_aliases, key, alias_scopes)
     return (
         _resolve_static_reference_names(selected_node, alias_scopes, locals_alias),
         True,
     )
 
 
-def _resolve_static_container_aliases(
+def _resolve_aliased_container_item_names(
+    container_aliases: _AliasValue, key: _StaticItemKey, alias_scopes: _AliasScopes
+) -> tuple[_AliasValue, bool] | None:
+    if container_aliases is None:
+        return None
+    container_kinds = [(_STATIC_DICT_ITEM_ALIAS_PREFIX, _STATIC_DICT_COMPLETE_ALIAS, _STATIC_DICT_UNCERTAIN_ALIAS)]
+    if isinstance(key, (bool, int)):
+        container_kinds.append(
+            (
+                _STATIC_SEQUENCE_ITEM_ALIAS_PREFIX,
+                _STATIC_SEQUENCE_COMPLETE_ALIAS,
+                _STATIC_SEQUENCE_UNCERTAIN_ALIAS,
+            )
+        )
+    matching_kinds = [
+        (alias_prefix, complete_alias in container_aliases and uncertain_alias not in container_aliases)
+        for alias_prefix, complete_alias, uncertain_alias in container_kinds
+        if complete_alias in container_aliases or uncertain_alias in container_aliases
+    ]
+    if not matching_kinds:
+        return None
+    selected_names: set[str] = set()
+    selected_value_guaranteed = False
+    if any(not kind_is_complete for _alias_prefix, kind_is_complete in matching_kinds):
+        for alias in container_aliases:
+            decoded = _decode_operator_accessor_name(alias, _STATIC_CONTAINER_POSSIBLE_ITEM_ALIAS_PREFIX, 1)
+            if decoded is not None and decoded[0]:
+                selected_names.update(_apply_aliases(decoded[0], alias_scopes) or frozenset())
+    for alias_prefix, kind_is_complete in matching_kinds:
+        for alias in container_aliases:
+            decoded = _decode_operator_accessor_name(alias, alias_prefix, 2)
+            if decoded is None:
+                continue
+            decoded_resolved, decoded_key = _decode_operator_itemgetter_key(decoded[0])
+            if not decoded_resolved or decoded_key != key:
+                continue
+            selected_value_guaranteed = selected_value_guaranteed or kind_is_complete
+            if decoded[1]:
+                selected_names.update(_apply_aliases(decoded[1], alias_scopes) or frozenset())
+    if not selected_value_guaranteed and isinstance(key, str):
+        container_internal_prefixes = (
+            _STATIC_DICT_ITEM_ALIAS_PREFIX,
+            _STATIC_SEQUENCE_ITEM_ALIAS_PREFIX,
+            _STATIC_CONTAINER_POSSIBLE_ITEM_ALIAS_PREFIX,
+        )
+        container_markers = {
+            _STATIC_DICT_COMPLETE_ALIAS,
+            _STATIC_DICT_UNCERTAIN_ALIAS,
+            _STATIC_SEQUENCE_COMPLETE_ALIAS,
+            _STATIC_SEQUENCE_UNCERTAIN_ALIAS,
+        }
+        alternate_roots = frozenset(
+            "builtins" if alias == "__builtins__" else alias
+            for alias in container_aliases
+            if alias not in container_markers and not alias.startswith(container_internal_prefixes)
+        )
+        selected_names.update(_resolve_static_member_names(alternate_roots or None, key, alias_scopes) or frozenset())
+    return frozenset(selected_names) or None, selected_value_guaranteed
+
+
+def _add_static_sequence_item(aliases: set[str], index: int, count: int, names: frozenset[str]) -> None:
+    for sequence_index in (index, index - count):
+        key = _encode_operator_itemgetter_key(sequence_index)
+        for name in names:
+            aliases.add(_encode_operator_accessor_name(_STATIC_SEQUENCE_ITEM_ALIAS_PREFIX, key, name))
+
+
+def _resolve_literal_container_aliases(
     node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
-) -> frozenset[str] | None:
-    entries: dict[_StaticItemKey, ast.expr]
-    item_alias_prefix: str
-    complete_alias: str
+) -> set[str] | None:
     if isinstance(node, ast.Dict):
-        entries = {}
         updates = _resolve_static_container_update_items(node)
         if updates is None:
             return None
-        for key, value_node in updates:
-            entries[key] = value_node
-        item_alias_prefix = _STATIC_DICT_ITEM_ALIAS_PREFIX
-        complete_alias = _STATIC_DICT_COMPLETE_ALIAS
-    elif isinstance(node, (ast.List, ast.Tuple)):
-        entries = dict(enumerate(node.elts))
-        entries.update({index - len(node.elts): value_node for index, value_node in enumerate(node.elts)})
-        item_alias_prefix = _STATIC_SEQUENCE_ITEM_ALIAS_PREFIX
-        complete_alias = _STATIC_SEQUENCE_COMPLETE_ALIAS
-    else:
-        return None
-
-    aliases = {complete_alias}
-    for key, value_node in entries.items():
-        value_names = _resolve_static_reference_names(value_node, alias_scopes, locals_alias)
-        for value_name in value_names or frozenset({""}):
-            aliases.add(
-                _encode_operator_accessor_name(
-                    item_alias_prefix,
-                    _encode_operator_itemgetter_key(key),
-                    value_name,
+        aliases = {_STATIC_DICT_COMPLETE_ALIAS}
+        for key, value_node in dict(updates).items():
+            value_names = _resolve_static_reference_names(value_node, alias_scopes, locals_alias)
+            for name in value_names or ("",):
+                aliases.add(
+                    _encode_operator_accessor_name(
+                        _STATIC_DICT_ITEM_ALIAS_PREFIX, _encode_operator_itemgetter_key(key), name
+                    )
                 )
-            )
-    return frozenset(aliases)
+        return aliases
+    if isinstance(node, (ast.List, ast.Tuple)):
+        aliases = {_STATIC_SEQUENCE_COMPLETE_ALIAS}
+        for index, item in enumerate(node.elts):
+            names = _resolve_static_reference_names(item, alias_scopes, locals_alias)
+            _add_static_sequence_item(aliases, index, len(node.elts), names or frozenset({""}))
+        return aliases
+    return None
 
 
 def _resolve_operator_itemgetter_target_names(
@@ -2237,20 +2251,13 @@ def _operator_methodcaller_fields(accessor_names: frozenset[str] | None) -> froz
 
 
 def _resolve_operator_attrgetter_call_result_names(
-    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
+    target_node: ast.AST, accessor_names: _AliasValue, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
-    if not isinstance(node, ast.Call):
-        return None
-    target_node = _operator_accessor_target_node(node)
-    if target_node is None:
-        return None
-    accessor_names = _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
     attr_names = frozenset(
         fields[0]
         for fields in _operator_accessor_field_groups(accessor_names, _OPERATOR_ATTRGETTER_ALIAS_PREFIX)
         if len(fields) == 1
     )
-    del accessor_names
     if not attr_names:
         return None
     target_roots = _resolve_static_reference_names(target_node, alias_scopes, locals_alias)
@@ -2261,14 +2268,9 @@ def _resolve_operator_attrgetter_call_result_names(
 
 
 def _resolve_operator_itemgetter_call_result_names(
-    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
+    target_node: ast.AST, accessor_names: _AliasValue, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
-    if not isinstance(node, ast.Call):
-        return None
-    target_node = _operator_accessor_target_node(node)
-    if target_node is None:
-        return None
-    item_keys = _operator_itemgetter_keys(_resolve_static_reference_names(node.func, alias_scopes, locals_alias))
+    item_keys = _operator_itemgetter_keys(accessor_names)
     if not item_keys:
         return None
     resolved_names: set[str] = set()
@@ -2282,20 +2284,16 @@ def _resolve_operator_itemgetter_call_result_names(
 def _resolve_operator_accessor_sequence_item_names(
     node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
-    if (
-        not isinstance(node, ast.Subscript)
-        or not isinstance(node.value, ast.Call)
-        or _resolve_static_integer(node.slice) is None
-    ):
+    if not isinstance(node, ast.Subscript) or not isinstance(node.value, ast.Call):
+        return None
+    sequence_index = _resolve_static_integer(node.slice)
+    if sequence_index is None:
         return None
     target_node = _operator_accessor_target_node(node.value)
     if target_node is None:
         return None
     accessor_names = _resolve_static_reference_names(node.value.func, alias_scopes, locals_alias)
     selected_names: set[str] = set()
-    sequence_index = _resolve_static_integer(node.slice)
-    if sequence_index is None:
-        return None
     target_roots = _resolve_static_reference_names(target_node, alias_scopes, locals_alias)
     for fields in _operator_accessor_field_groups(accessor_names, _OPERATOR_ATTRGETTER_ALIAS_PREFIX):
         if len(fields) <= 1 or not -len(fields) <= sequence_index < len(fields):
@@ -2313,9 +2311,14 @@ def _resolve_operator_accessor_sequence_item_names(
     return frozenset(selected_names) or None
 
 
-def _resolve_operator_accessor_unpacking_names(
-    node: ast.AST, alias_scopes: _AliasScopes, expected_count: int, locals_alias: str | None
-) -> tuple[frozenset[str] | None, ...] | None:
+def _resolve_operator_accessor_sequence(
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None, *, expected_count: int | None = None
+) -> tuple[_AliasValue, ...] | None:
+    """Unpacking needs an exact arity. Stored sequences must have multiple fields."""
+
+    def matches(count: int) -> bool:
+        return count > 1 if expected_count is None else count == expected_count
+
     if not isinstance(node, ast.Call):
         return None
     target_node = _operator_accessor_target_node(node)
@@ -2325,13 +2328,13 @@ def _resolve_operator_accessor_unpacking_names(
     attr_field_groups = _operator_accessor_field_groups(accessor_names, _OPERATOR_ATTRGETTER_ALIAS_PREFIX)
     if len(attr_field_groups) == 1:
         fields = next(iter(attr_field_groups))
-        if len(fields) == expected_count:
+        if matches(len(fields)):
             target_roots = _resolve_static_reference_names(target_node, alias_scopes, locals_alias)
             return tuple(_resolve_static_member_names(target_roots, field, alias_scopes) for field in fields)
     item_field_groups = _operator_accessor_field_groups(accessor_names, _OPERATOR_ITEMGETTER_ALIAS_PREFIX)
     if len(item_field_groups) == 1:
         fields = next(iter(item_field_groups))
-        if len(fields) == expected_count:
+        if matches(len(fields)):
             item_keys = tuple(_decode_operator_itemgetter_key(field) for field in fields)
             if all(resolved for resolved, _item_key in item_keys):
                 return tuple(
@@ -2341,68 +2344,10 @@ def _resolve_operator_accessor_unpacking_names(
     return None
 
 
-def _static_sequence_aliases_from_resolved_items(
-    resolved_items: tuple[frozenset[str] | None, ...],
-) -> frozenset[str]:
-    aliases = {_STATIC_SEQUENCE_COMPLETE_ALIAS}
-    item_count = len(resolved_items)
-    for index, resolved_names in enumerate(resolved_items):
-        for sequence_index in (index, index - item_count):
-            for resolved_name in resolved_names or frozenset({""}):
-                aliases.add(
-                    _encode_operator_accessor_name(
-                        _STATIC_SEQUENCE_ITEM_ALIAS_PREFIX,
-                        _encode_operator_itemgetter_key(sequence_index),
-                        resolved_name,
-                    )
-                )
-    return frozenset(aliases)
-
-
-def _resolve_operator_accessor_result_sequence_aliases(
-    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
-) -> frozenset[str] | None:
-    if not isinstance(node, ast.Call):
-        return None
-    target_node = _operator_accessor_target_node(node)
-    if target_node is None:
-        return None
-    accessor_names = _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
-
-    attr_field_groups = _operator_accessor_field_groups(accessor_names, _OPERATOR_ATTRGETTER_ALIAS_PREFIX)
-    if len(attr_field_groups) == 1:
-        fields = next(iter(attr_field_groups))
-        if len(fields) > 1:
-            target_roots = _resolve_static_reference_names(target_node, alias_scopes, locals_alias)
-            return _static_sequence_aliases_from_resolved_items(
-                tuple(_resolve_static_member_names(target_roots, field, alias_scopes) for field in fields)
-            )
-
-    item_field_groups = _operator_accessor_field_groups(accessor_names, _OPERATOR_ITEMGETTER_ALIAS_PREFIX)
-    if len(item_field_groups) == 1:
-        fields = next(iter(item_field_groups))
-        decoded_keys = tuple(_decode_operator_itemgetter_key(field) for field in fields)
-        if len(fields) > 1 and all(resolved for resolved, _key in decoded_keys):
-            return _static_sequence_aliases_from_resolved_items(
-                tuple(
-                    _resolve_operator_itemgetter_target_names(target_node, key, alias_scopes, locals_alias)
-                    for _resolved, key in decoded_keys
-                )
-            )
-    return None
-
-
 def _resolve_operator_methodcaller_dynamic_access_names(
-    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
+    target_node: ast.AST, accessor_names: _AliasValue, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> frozenset[str] | None:
-    if not isinstance(node, ast.Call):
-        return None
-    target_node = _operator_accessor_target_node(node)
-    if target_node is None:
-        return None
-    method_fields = _operator_methodcaller_fields(
-        _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
-    )
+    method_fields = _operator_methodcaller_fields(accessor_names)
     if not method_fields:
         return None
 
@@ -2469,30 +2414,20 @@ def _resolve_operator_methodcaller_invoked_method_names(
     return frozenset(resolved_names) or None
 
 
+def _ctypes_subscript_roots(roots: _AliasValue, library_name: str) -> _AliasValue:
+    return (
+        frozenset(f"{root}.{library_name}" for root in roots or () if _is_ctypes_library_loader_object_root(root))
+        or None
+    )
+
+
 def _resolve_ctypes_library_loader_instance_roots(
-    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
-) -> frozenset[str] | None:
-    if isinstance(node, ast.Subscript):
-        library_name = _resolve_static_string(node.slice)
-        if library_name is None:
-            return None
-        resolved_loader_names = _resolve_static_reference_names(node.value, alias_scopes, locals_alias)
-        if resolved_loader_names is None:
-            return None
-        subscript_loader_roots = frozenset(
-            resolved_name
-            for resolved_name in resolved_loader_names
-            if _is_ctypes_library_loader_object_root(resolved_name)
-        )
-        return frozenset(f"{loader_root}.{library_name}" for loader_root in subscript_loader_roots) or None
-
-    if not isinstance(node, ast.Call):
+    call: _ResolvedCall, alias_scopes: _AliasScopes, locals_alias: str | None
+) -> _AliasValue:
+    if call.names is None:
         return None
-
-    resolved_func_names = _resolve_static_reference_names(node.func, alias_scopes, locals_alias)
-    if resolved_func_names is None:
-        return None
-
+    node = call.node
+    resolved_func_names = call.names
     loader_roots: set[str] = set()
     constructor_roots = resolved_func_names & _CTYPES_LIBRARY_LOADER_CONSTRUCTORS
     if constructor_roots:
@@ -2587,23 +2522,8 @@ def _statically_known_truth_value(node: ast.AST, alias_scopes: _AliasScopes) -> 
     return True if resolved_names and resolved_names <= known_truthy_names else None
 
 
-def _resolve_sys_modules_lookup_names(
-    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
-) -> frozenset[str] | None:
-    if not isinstance(node, ast.Subscript):
-        return None
-    module_name = _resolve_static_string(node.slice)
-    if module_name not in _TRACKED_STATIC_MODULE_ROOTS:
-        return None
-    registry_names = _resolve_static_reference_names(node.value, alias_scopes, locals_alias)
-    if registry_names != frozenset({"sys.modules"}):
-        return None
-    selected_names, found = _lookup_bound_alias(f"{_SYS_MODULES_BINDING_PREFIX}{module_name}", alias_scopes)
-    return selected_names if found else frozenset({module_name})
-
-
 def _resolve_static_reference_names(
-    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
+    node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None, *, call: _ResolvedCall | None = None
 ) -> frozenset[str] | None:
     if isinstance(node, ast.NamedExpr):
         return _resolve_static_reference_names(node.value, alias_scopes, locals_alias)
@@ -2626,91 +2546,106 @@ def _resolve_static_reference_names(
         else:
             return _resolve_static_reference_names(node.values[-1], alias_scopes, locals_alias)
         return _union_static_reference_names(node.values, alias_scopes, locals_alias)
-    sys_modules_names = _resolve_sys_modules_lookup_names(node, alias_scopes, locals_alias)
-    if sys_modules_names is not None:
-        return sys_modules_names
-    operator_accessor_factory_names = _resolve_operator_accessor_factory_names(node, alias_scopes, locals_alias)
-    if operator_accessor_factory_names is not None:
-        return operator_accessor_factory_names
-    operator_attrgetter_names = _resolve_operator_attrgetter_call_result_names(node, alias_scopes, locals_alias)
-    if operator_attrgetter_names is not None:
-        return operator_attrgetter_names
-    operator_itemgetter_names = _resolve_operator_itemgetter_call_result_names(node, alias_scopes, locals_alias)
-    if operator_itemgetter_names is not None:
-        return operator_itemgetter_names
-    operator_methodcaller_access_names = _resolve_operator_methodcaller_dynamic_access_names(
-        node, alias_scopes, locals_alias
-    )
-    if operator_methodcaller_access_names is not None:
-        return operator_methodcaller_access_names
-    operator_accessor_sequence_item_names = _resolve_operator_accessor_sequence_item_names(
-        node, alias_scopes, locals_alias
-    )
-    if operator_accessor_sequence_item_names is not None:
-        return operator_accessor_sequence_item_names
-    if isinstance(node, ast.Attribute) and node.attr == "__call__":
-        callable_names = _resolve_static_reference_names(node.value, alias_scopes, locals_alias)
-        if callable_names is not None and any(
-            name.endswith(f".__dict__.{method}") for name in callable_names for method in _NAMESPACE_MAPPING_METHODS
-        ):
-            return frozenset(f"{name}.__call__" for name in callable_names)
-        if callable_names is not None:
-            return frozenset(f"{name}.__call__" for name in callable_names)
-    if isinstance(node, ast.Attribute) and node.attr in _NAMESPACE_MAPPING_METHODS:
-        mapping_method_roots = _resolve_namespace_mapping_roots(node.value, alias_scopes, locals_alias)
-        if mapping_method_roots is not None:
-            return frozenset(f"{root}.__dict__.{node.attr}" for root in mapping_method_roots)
-    ctypes_loader_roots = _resolve_ctypes_library_loader_instance_roots(node, alias_scopes, locals_alias)
-    if ctypes_loader_roots is not None:
-        return ctypes_loader_roots
+    subscript_roots: _AliasValue = None
+    if isinstance(node, ast.Subscript):
+        library_name = _resolve_static_string(node.slice)
+        if library_name is not None:
+            # One receiver, interpreted in order as sys.modules, a loader, a
+            # namespace below, and finally a possible aliased container.
+            subscript_roots = _resolve_static_reference_names(node.value, alias_scopes, locals_alias)
+            if library_name in _TRACKED_STATIC_MODULE_ROOTS and subscript_roots == frozenset({"sys.modules"}):
+                names, found = _lookup_bound_alias(f"{_SYS_MODULES_BINDING_PREFIX}{library_name}", alias_scopes)
+                if not found:
+                    return frozenset({library_name})
+                if names is not None:
+                    return names
+            ctypes_loader_roots = _ctypes_subscript_roots(subscript_roots, library_name)
+            if ctypes_loader_roots is not None:
+                return ctypes_loader_roots
+        else:
+            item_names = _resolve_operator_accessor_sequence_item_names(node, alias_scopes, locals_alias)
+            if item_names is not None:
+                return item_names
     if isinstance(node, ast.Call):
-        webbrowser_controller_roots = _resolve_webbrowser_controller_factory_roots(node, alias_scopes, locals_alias)
-        if webbrowser_controller_roots is not None:
-            return webbrowser_controller_roots
+        call = call or _ResolvedCall.resolve(node, alias_scopes, locals_alias)
+        factory = _resolve_operator_accessor_factory_names(call, alias_scopes, locals_alias)
+        if factory is not None:
+            return factory
+        target = _operator_accessor_target_node(node)
+        if target is not None:
+            for resolve in (
+                _resolve_operator_attrgetter_call_result_names,
+                _resolve_operator_itemgetter_call_result_names,
+                _resolve_operator_methodcaller_dynamic_access_names,
+            ):
+                names = resolve(target, call.names, alias_scopes, locals_alias)
+                if names is not None:
+                    return names
+        ctypes_loader_roots = _resolve_ctypes_library_loader_instance_roots(call, alias_scopes, locals_alias)
+        if ctypes_loader_roots is not None:
+            return ctypes_loader_roots
+        if controller_roots := call.controller_roots:
+            return controller_roots
+    elif isinstance(node, ast.Attribute):
+        # For a method reference, the call shared by the probes below is its receiver.
+        if call is None and isinstance(node.value, ast.Call):
+            call = _ResolvedCall.resolve(node.value, alias_scopes, locals_alias)
+        if node.attr == "__call__":
+            callable_names = _resolve_static_reference_names(node.value, alias_scopes, locals_alias, call=call)
+            if callable_names is not None:
+                return frozenset(f"{name}.__call__" for name in callable_names)
+        elif node.attr in _NAMESPACE_MAPPING_METHODS:
+            mapping_method_roots = _resolve_namespace_mapping_roots(node.value, alias_scopes, locals_alias, call=call)
+            if mapping_method_roots is not None:
+                return frozenset(f"{root}.__dict__.{node.attr}" for root in mapping_method_roots)
     call_name = _resolve_call_name(node)
     if call_name is not None:
         resolved_names = _apply_aliases(call_name, alias_scopes)
         if call_name == "__builtins__" and resolved_names == frozenset({"__builtins__"}):
             return frozenset({"builtins", "builtins.__dict__"})
         return _normalize_implicit_builtins_names(resolved_names, alias_scopes)
-    getattr_names = _resolve_getattr_call_names(node, alias_scopes, locals_alias)
+    getattr_names = _resolve_getattr_call_names(node, alias_scopes, locals_alias, call=call)
     if getattr_names is not None:
         return _normalize_implicit_builtins_names(getattr_names, alias_scopes)
     if isinstance(node, ast.Attribute) and node.attr != "__call__":
-        ctypes_loader_roots = _resolve_ctypes_library_loader_instance_roots(node.value, alias_scopes, locals_alias)
+        ctypes_loader_roots = None
+        if call is not None:
+            ctypes_loader_roots = _resolve_ctypes_library_loader_instance_roots(call, alias_scopes, locals_alias)
+        elif isinstance(node.value, ast.Subscript):
+            library_name = _resolve_static_string(node.value.slice)
+            if library_name is not None:
+                roots = _resolve_static_reference_names(node.value.value, alias_scopes, locals_alias)
+                ctypes_loader_roots = _ctypes_subscript_roots(roots, library_name)
         if ctypes_loader_roots is not None:
             return _apply_aliases_to_names(
                 frozenset(f"{root}.{node.attr}" for root in ctypes_loader_roots), alias_scopes
             )
-        webbrowser_controller_roots = _resolve_webbrowser_controller_factory_roots(
-            node.value, alias_scopes, locals_alias
-        )
-        if webbrowser_controller_roots is not None:
-            return frozenset(f"{root}.{node.attr}" for root in webbrowser_controller_roots)
-        resolved_value_names = _resolve_static_reference_names(node.value, alias_scopes, locals_alias)
+        if call is not None and (controller_roots := call.controller_roots):
+            return frozenset(f"{root}.{node.attr}" for root in controller_roots)
+        resolved_value_names = _resolve_static_reference_names(node.value, alias_scopes, locals_alias, call=call)
         if resolved_value_names is not None:
             return frozenset(f"{name}.{node.attr}" for name in resolved_value_names)
-        selected_names = _resolve_namespace_mapping_lookup_names(node.value, alias_scopes, locals_alias)
+        selected_names = _resolve_namespace_mapping_lookup_names(node.value, alias_scopes, locals_alias, call=call)
         if selected_names is not None:
             return frozenset(f"{name}.{node.attr}" for name in selected_names)
-        attribute_roots = _resolve_namespace_mapping_roots(node.value, alias_scopes, locals_alias)
+        attribute_roots = _resolve_namespace_mapping_roots(node.value, alias_scopes, locals_alias, call=call)
         if attribute_roots is not None:
             return frozenset(f"{root}.{node.attr}" for root in attribute_roots)
-    mapping_lookup_names = _resolve_namespace_mapping_lookup_names(node, alias_scopes, locals_alias)
+    mapping_lookup_names = _resolve_namespace_mapping_lookup_names(node, alias_scopes, locals_alias, call=call)
     if mapping_lookup_names is not None:
         return mapping_lookup_names
     if isinstance(node, ast.Subscript):
         key_resolved, key = _resolve_static_item_key(node.slice)
         if key_resolved:
-            static_item = _resolve_static_container_item_names(node.value, key, alias_scopes, locals_alias)
+            if isinstance(key, str) and not isinstance(node.value, ast.Dict):
+                static_item = _resolve_aliased_container_item_names(subscript_roots, key, alias_scopes)
+            else:
+                static_item = _resolve_static_container_item_names(node.value, key, alias_scopes, locals_alias)
             if static_item is not None:
                 return static_item[0]
-    mapping_roots = _resolve_namespace_mapping_roots(node, alias_scopes, locals_alias)
+    mapping_roots = _resolve_namespace_mapping_roots(node, alias_scopes, locals_alias, call=call)
     if mapping_roots is not None:
         return frozenset(name for root in mapping_roots for name in (root, f"{root}.__dict__"))
-    globals_mapping_alias = _resolve_globals_mapping_alias(node, alias_scopes, locals_alias)
-    if globals_mapping_alias is not None:
-        return globals_mapping_alias
     return None
 
 
@@ -2746,6 +2681,15 @@ def _binding_names(target: ast.AST) -> Iterator[str]:
     elif isinstance(target, (ast.Tuple, ast.List)):
         for element in target.elts:
             yield from _binding_names(element)
+
+
+@dataclass(frozen=True)
+class _InitializerContext:
+    class_name: str
+    class_scope: _AliasScope
+    self_names: frozenset[str]
+    bases: tuple[frozenset[str], ...]
+    loader_indices: tuple[int, ...]
 
 
 class _HighRiskPythonCallVisitor(ast.NodeVisitor):
@@ -3005,15 +2949,12 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             localized_names.add(
                 self._localized_instance_root_for_binding(_CTYPES_LIBRARY_LOADER_INSTANCE_ROOT, local_name)
             )
-        webbrowser_controller_roots = (
-            _resolve_webbrowser_controller_factory_roots(value, self.alias_scopes, self._locals_alias)
-            if value is not None
-            else None
-        )
-        for controller_root in webbrowser_controller_roots or frozenset():
-            if controller_root in localized_names:
-                localized_names.remove(controller_root)
-                localized_names.add(self._localized_instance_root_for_binding(controller_root, local_name))
+        if isinstance(value, ast.Call):
+            call = _ResolvedCall.resolve(value, self.alias_scopes, self._locals_alias)
+            for controller_root in call.controller_roots:
+                if controller_root in localized_names:
+                    localized_names.remove(controller_root)
+                    localized_names.add(self._localized_instance_root_for_binding(controller_root, local_name))
         return frozenset(localized_names)
 
     def _localized_instance_root_for_binding(self, root_name: str, local_name: str) -> str:
@@ -3125,27 +3066,21 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def _resolve_binding_value_names(self, value: ast.AST | None) -> _AliasValue:
         if value is None:
             return None
-        static_container_aliases = _resolve_static_container_aliases(value, self.alias_scopes, self._locals_alias)
-        if static_container_aliases is not None:
+        if isinstance(value, ast.Call):
+            items = _resolve_operator_accessor_sequence(value, self.alias_scopes, self._locals_alias)
+            aliases = None
+            if items is not None:
+                aliases = {_STATIC_SEQUENCE_COMPLETE_ALIAS}
+                for index, names in enumerate(items):
+                    _add_static_sequence_item(aliases, index, len(items), names or frozenset({""}))
+        else:
+            aliases = _resolve_literal_container_aliases(value, self.alias_scopes, self._locals_alias)
+        if aliases is not None:
             self._static_container_generation += 1
-            aliases = {
-                *static_container_aliases,
-                f"{_STATIC_CONTAINER_ID_ALIAS_PREFIX}{self._static_container_generation}",
-            }
+            aliases.add(f"{_STATIC_CONTAINER_ID_ALIAS_PREFIX}{self._static_container_generation}")
             if isinstance(value, ast.List):
                 aliases.add(_STATIC_MUTABLE_SEQUENCE_ALIAS)
             return frozenset(aliases)
-        operator_accessor_sequence_aliases = _resolve_operator_accessor_result_sequence_aliases(
-            value, self.alias_scopes, self._locals_alias
-        )
-        if operator_accessor_sequence_aliases is not None:
-            self._static_container_generation += 1
-            return frozenset(
-                {
-                    *operator_accessor_sequence_aliases,
-                    f"{_STATIC_CONTAINER_ID_ALIAS_PREFIX}{self._static_container_generation}",
-                }
-            )
         inert_call_result = self._statically_inert_call_result_names(value)
         if inert_call_result is not None:
             return inert_call_result
@@ -3329,8 +3264,8 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 for target_element, value_element in zip(target.elts, value.elts, strict=True):
                     self._bind_target_to_value(target_element, value_element)
             else:
-                operator_accessor_names = _resolve_operator_accessor_unpacking_names(
-                    value, self.alias_scopes, len(target.elts), self._locals_alias
+                operator_accessor_names = _resolve_operator_accessor_sequence(
+                    value, self.alias_scopes, self._locals_alias, expected_count=len(target.elts)
                 )
                 if operator_accessor_names is None:
                     for name in _binding_names(target):
@@ -3789,17 +3724,8 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         }
         if _STATIC_MUTABLE_SEQUENCE_ALIAS in previous_aliases:
             aliases.add(_STATIC_MUTABLE_SEQUENCE_ALIAS)
-        item_count = len(items)
         for index, value_names in enumerate(items):
-            for equivalent_index in (index, index - item_count):
-                for value_name in value_names:
-                    aliases.add(
-                        _encode_operator_accessor_name(
-                            _STATIC_SEQUENCE_ITEM_ALIAS_PREFIX,
-                            _encode_operator_itemgetter_key(equivalent_index),
-                            value_name,
-                        )
-                    )
+            _add_static_sequence_item(aliases, index, len(items), value_names)
         updated_aliases = frozenset(aliases)
         if propagate:
             self._bind_mutated_static_container(target_name, previous_aliases, updated_aliases)
@@ -4988,60 +4914,23 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         return scope
 
     def _initializer_binding_names(
-        self,
-        target: ast.AST,
-        class_scope: _AliasScope,
-        initializer_scope: _AliasScope,
-        initializer_self_names: frozenset[str],
-        class_name: str,
+        self, target: ast.AST, ctx: _InitializerContext, scope: _AliasScope
     ) -> Iterator[str]:
         yield from _binding_names(target)
-        if not isinstance(target, ast.Attribute):
-            return
-        target_root_names = self._resolve_initializer_reference_names(
-            target.value,
-            class_scope,
-            initializer_scope,
-            class_name,
-        )
-        tracked_roots = initializer_self_names | frozenset({class_name})
-        for root_name in target_root_names or frozenset():
-            if root_name in tracked_roots:
-                yield f"{root_name}.{target.attr}"
+        if isinstance(target, ast.Attribute):
+            roots = self._resolve_initializer_reference_names(target.value, ctx, scope)
+            for root in roots or ():
+                if root in ctx.self_names or root == ctx.class_name:
+                    yield f"{root}.{target.attr}"
 
-    def _delete_initializer_binding(
-        self,
-        target: ast.AST,
-        class_scope: _AliasScope,
-        initializer_scope: _AliasScope,
-        class_name: str,
-        initializer_self_names: frozenset[str],
-    ) -> None:
-        for name in self._initializer_binding_names(
-            target,
-            class_scope,
-            initializer_scope,
-            initializer_self_names,
-            class_name,
-        ):
-            initializer_scope.pop(name, None)
+    def _delete_initializer_binding(self, target: ast.AST, ctx: _InitializerContext, scope: _AliasScope) -> None:
+        for name in self._initializer_binding_names(target, ctx, scope):
+            scope.pop(name, None)
         if isinstance(target, ast.Starred):
-            self._delete_initializer_binding(
-                target.value,
-                class_scope,
-                initializer_scope,
-                class_name,
-                initializer_self_names,
-            )
+            self._delete_initializer_binding(target.value, ctx, scope)
         elif isinstance(target, (ast.Tuple, ast.List)):
             for element in target.elts:
-                self._delete_initializer_binding(
-                    element,
-                    class_scope,
-                    initializer_scope,
-                    class_name,
-                    initializer_self_names,
-                )
+                self._delete_initializer_binding(element, ctx, scope)
 
     @staticmethod
     def _initializer_import_bindings(statement: ast.Import | ast.ImportFrom) -> _AliasScope:
@@ -5061,36 +4950,27 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         return bindings
 
     def _resolve_initializer_reference_names(
-        self,
-        node: ast.AST,
-        class_scope: _AliasScope,
-        initializer_scope: _AliasScope,
-        class_name: str,
-    ) -> frozenset[str] | None:
+        self, node: ast.AST, ctx: _InitializerContext, scope: _AliasScope
+    ) -> _AliasValue:
         if isinstance(node, ast.Attribute):
-            value_aliases = self._resolve_initializer_reference_names(
-                node.value,
-                class_scope,
-                initializer_scope,
-                class_name,
-            )
-            for value_alias in value_aliases or frozenset():
-                local_aliases, local_found = _lookup_bound_alias(f"{value_alias}.{node.attr}", [initializer_scope])
-                if local_found:
-                    return local_aliases if isinstance(local_aliases, frozenset) else None
-            if value_aliases and value_aliases & frozenset({"self", "cls", class_name}):
-                class_local_aliases = class_scope.get(node.attr)
-                if isinstance(class_local_aliases, frozenset):
-                    return class_local_aliases
+            value_aliases = self._resolve_initializer_reference_names(node.value, ctx, scope)
+            for value_alias in value_aliases or ():
+                aliases, found = _lookup_bound_alias(f"{value_alias}.{node.attr}", [scope])
+                if found:
+                    return aliases
+            if value_aliases and value_aliases & {"self", "cls", ctx.class_name}:
+                class_aliases = ctx.class_scope.get(node.attr)
+                if class_aliases is not None:
+                    return class_aliases
         reference_name = _resolve_call_name(node)
         if reference_name is not None:
-            initializer_names, initializer_found = _lookup_bound_alias(reference_name, [initializer_scope])
-            if initializer_found:
-                return initializer_names
-        class_local_names = self._class_local_method_aliases(node, class_scope, class_name)
+            aliases, found = _lookup_bound_alias(reference_name, [scope])
+            if found:
+                return aliases
+        class_local_names = self._class_local_method_aliases(node, ctx.class_scope, ctx.class_name)
         if class_local_names:
             return class_local_names
-        return _resolve_static_reference_names(node, [*self.alias_scopes, initializer_scope], self._locals_alias)
+        return _resolve_static_reference_names(node, [*self.alias_scopes, scope], self._locals_alias)
 
     def _reference_identity_names(self, node: ast.AST) -> frozenset[str]:
         names = set(self._resolve_reference_names(node) or frozenset())
@@ -5115,41 +4995,29 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             known_names.update(self._class_identity_aliases.get(name, frozenset()))
         return frozenset(known_names & self._known_class_names)
 
-    def _super_call_preserves_ctypes_loader_init(
-        self,
-        super_call: ast.Call,
-        class_name: str,
-        initializer_self_names: frozenset[str],
-        base_identity_names: list[frozenset[str]],
-        loader_base_indices: frozenset[int],
-    ) -> bool:
-        if _resolve_call_name(super_call.func) != "super" or not loader_base_indices or super_call.keywords:
+    def _super_init_origins(self, call: ast.Call, ctx: _InitializerContext) -> frozenset[str]:
+        """Find the classes after which super() starts searching for __init__."""
+        if not isinstance(call.func, ast.Attribute) or call.func.attr != "__init__":
+            return frozenset()
+        receiver = call.func.value
+        if not isinstance(receiver, ast.Call) or _resolve_call_name(receiver.func) != "super" or receiver.keywords:
+            return frozenset()
+        if not receiver.args:
+            return frozenset({ctx.class_name})
+        if len(receiver.args) == 2 and isinstance(receiver.args[1], ast.Name) and receiver.args[1].id in ctx.self_names:
+            return self._reference_identity_names(receiver.args[0])
+        return frozenset()
+
+    def _loader_init_reachable(self, ctx: _InitializerContext, origins: frozenset[str] | None = None) -> bool:
+        if not ctx.loader_indices:
             return False
-        if not super_call.args:
-            return any(
-                not any(
-                    self._base_definitely_blocks_ctypes_initializer(base_names)
-                    for base_names in base_identity_names[:loader_index]
-                )
-                for loader_index in loader_base_indices
-            )
-        if len(super_call.args) != 2:
-            return False
-        if not self._node_is_initializer_self(super_call.args[1], initializer_self_names):
-            return False
-        first_arg_names = self._reference_identity_names(super_call.args[0])
-        if class_name in first_arg_names:
-            return any(
-                not any(
-                    self._base_definitely_blocks_ctypes_initializer(base_names)
-                    for base_names in base_identity_names[:loader_index]
-                )
-                for loader_index in loader_base_indices
-            )
-        for index, base_names in enumerate(base_identity_names):
-            if first_arg_names & base_names:
-                return any(loader_index > index for loader_index in loader_base_indices)
-        return False
+        if origins is not None and ctx.class_name not in origins:
+            # Explicit super(Base, self) may skip an earlier blocking initializer.
+            return any(origins & base for base in ctx.bases[: ctx.loader_indices[-1]])
+        # A blocker before the first loader also blocks every later loader.
+        return not any(
+            self._base_definitely_blocks_ctypes_initializer(base) for base in ctx.bases[: ctx.loader_indices[0]]
+        )
 
     def _base_definitely_blocks_ctypes_initializer(self, base_names: frozenset[str]) -> bool:
         known_base_names = self._known_class_identity_names(base_names)
@@ -5167,10 +5035,6 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         if not positional_args:
             return frozenset()
         return frozenset({positional_args[0].arg})
-
-    @staticmethod
-    def _node_is_initializer_self(node: ast.AST, initializer_self_names: frozenset[str]) -> bool:
-        return isinstance(node, ast.Name) and node.id in initializer_self_names
 
     @staticmethod
     def _call_has_loader_name_argument(call: ast.Call, *, bound_method: bool) -> bool:
@@ -5210,240 +5074,81 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         return any(keyword.arg is None and not isinstance(keyword.value, ast.Dict) for keyword in call.keywords)
 
     @staticmethod
-    def _node_resolves_to_initializer_self(
-        node: ast.AST,
-        initializer_scope: _AliasScope,
-        initializer_self_names: frozenset[str],
-    ) -> bool:
-        reference_name = _resolve_call_name(node)
-        if reference_name is None:
-            return False
-        resolved_names = _apply_aliases(reference_name, [initializer_scope])
-        return bool(resolved_names and resolved_names & initializer_self_names)
-
-    @staticmethod
-    def _call_has_initializer_self_argument(
-        call: ast.Call,
-        initializer_scope: _AliasScope,
-        initializer_self_names: frozenset[str],
-    ) -> bool:
-        # ``self`` is the first positional argument; a dynamic ``*args`` tail (e.g.
-        # ``ctypes.CDLL.__init__(self, *args)``) does not change that, so validate a
-        # leading concrete positional directly before requiring full static expansion.
+    def _call_has_initializer_self_argument(call: ast.Call, ctx: _InitializerContext, scope: _AliasScope) -> bool:
+        # Resolve a concrete first argument even when the remaining *args are dynamic.
         if call.args and not isinstance(call.args[0], ast.Starred):
-            return _HighRiskPythonCallVisitor._node_resolves_to_initializer_self(
-                call.args[0],
-                initializer_scope,
-                initializer_self_names,
-            )
-        expanded_args = _expanded_static_call_args(call)
-        keyword_values = _static_call_keyword_arguments(call.keywords, _CTYPES_LOADER_INIT_KEYWORDS)
-        if expanded_args is None or keyword_values is None:
-            return False
-        if expanded_args:
-            return _HighRiskPythonCallVisitor._node_resolves_to_initializer_self(
-                expanded_args[0],
-                initializer_scope,
-                initializer_self_names,
-            )
-        self_node = keyword_values.get("self")
-        return self_node is not None and _HighRiskPythonCallVisitor._node_resolves_to_initializer_self(
-            self_node,
-            initializer_scope,
-            initializer_self_names,
-        )
+            self_node: ast.AST | None = call.args[0]
+        else:
+            expanded_args = _expanded_static_call_args(call)
+            keyword_values = _static_call_keyword_arguments(call.keywords, _CTYPES_LOADER_INIT_KEYWORDS)
+            if expanded_args is None or keyword_values is None:
+                return False
+            self_node = expanded_args[0] if expanded_args else keyword_values.get("self")
+        reference = _resolve_call_name(self_node) if self_node is not None else None
+        aliases = _apply_aliases(reference, [scope]) if reference is not None else None
+        return bool(aliases and aliases & ctx.self_names)
 
-    def _initializer_alias_call_is_bound(
-        self,
-        call: ast.Call,
-        class_scope: _AliasScope,
-        initializer_scope: _AliasScope,
-        class_name: str,
-        initializer_self_names: frozenset[str],
-    ) -> bool:
+    def _initializer_alias_call_is_bound(self, call: ast.Call, ctx: _InitializerContext, scope: _AliasScope) -> bool:
         if not isinstance(call.func, ast.Attribute):
             return False
-        receiver_names = self._resolve_initializer_reference_names(
-            call.func.value,
-            class_scope,
-            initializer_scope,
-            class_name,
-        )
-        receiver_self_names = receiver_names & initializer_self_names if receiver_names is not None else frozenset()
-        if not receiver_self_names:
+        receivers = self._resolve_initializer_reference_names(call.func.value, ctx, scope)
+        self_receivers = receivers & ctx.self_names if receivers else frozenset()
+        if not self_receivers:
             return False
-        for receiver_name in receiver_self_names:
-            _local_aliases, local_found = _lookup_bound_alias(f"{receiver_name}.{call.func.attr}", [initializer_scope])
-            if local_found:
+        for receiver in self_receivers:
+            if _lookup_bound_alias(f"{receiver}.{call.func.attr}", [scope])[1]:
                 return False
-        return isinstance(class_scope.get(call.func.attr), frozenset)
+        return ctx.class_scope.get(call.func.attr) is not None
 
     def _initializer_call_preserves_ctypes_loader_init(
-        self,
-        call: ast.Call,
-        class_scope: _AliasScope,
-        initializer_scope: _AliasScope,
-        class_name: str,
-        initializer_self_names: frozenset[str],
-        base_identity_names: list[frozenset[str]],
-        loader_base_indices: frozenset[int],
+        self, call: ast.Call, ctx: _InitializerContext, scope: _AliasScope
     ) -> bool:
-        if (
-            isinstance(call.func, ast.Attribute)
-            and call.func.attr == "__init__"
-            and isinstance(call.func.value, ast.Call)
-            and self._super_call_preserves_ctypes_loader_init(
-                call.func.value,
-                class_name,
-                initializer_self_names,
-                base_identity_names,
-                loader_base_indices,
-            )
-        ):
-            return self._call_has_loader_name_argument(call, bound_method=True)
-        resolved_func_names = self._resolve_initializer_reference_names(
-            call.func,
-            class_scope,
-            initializer_scope,
-            class_name,
-        )
-        if not self._is_ctypes_loader_init_alias(resolved_func_names):
+        if ctx.loader_indices:
+            origins = self._super_init_origins(call, ctx)
+            if origins and self._loader_init_reachable(ctx, origins):
+                return self._call_has_loader_name_argument(call, bound_method=True)
+        names = self._resolve_initializer_reference_names(call.func, ctx, scope)
+        if not self._is_ctypes_loader_init_alias(names):
             return False
-        bound_method = self._initializer_alias_call_is_bound(
-            call,
-            class_scope,
-            initializer_scope,
-            class_name,
-            initializer_self_names,
-        )
-        if not bound_method and not self._call_has_initializer_self_argument(
-            call,
-            initializer_scope,
-            initializer_self_names,
-        ):
+        bound_method = self._initializer_alias_call_is_bound(call, ctx, scope)
+        if not bound_method and not self._call_has_initializer_self_argument(call, ctx, scope):
             return False
         return self._call_has_loader_name_argument(call, bound_method=bound_method)
 
     def _initializer_node_preserves_ctypes_loader_init(
-        self,
-        node: ast.AST,
-        class_scope: _AliasScope,
-        initializer_scope: _AliasScope,
-        class_name: str,
-        initializer_self_names: frozenset[str],
-        base_identity_names: list[frozenset[str]],
-        loader_base_indices: frozenset[int],
+        self, node: ast.AST, ctx: _InitializerContext, scope: _AliasScope
     ) -> bool:
         return any(
-            self._initializer_call_preserves_ctypes_loader_init(
-                call,
-                class_scope,
-                initializer_scope,
-                class_name,
-                initializer_self_names,
-                base_identity_names,
-                loader_base_indices,
-            )
+            self._initializer_call_preserves_ctypes_loader_init(call, ctx, scope)
             for call in self._initializer_node_calls(node)
         )
 
-    def _super_call_forwards_initializer(
-        self,
-        super_call: ast.Call,
-        class_name: str,
-        initializer_self_names: frozenset[str],
-    ) -> bool:
-        if _resolve_call_name(super_call.func) != "super" or super_call.keywords:
-            return False
-        if not super_call.args:
-            return True
-        if len(super_call.args) != 2 or not self._node_is_initializer_self(super_call.args[1], initializer_self_names):
-            return False
-        return class_name in self._reference_identity_names(super_call.args[0])
-
-    def _initializer_call_forwards_super_init(
-        self,
-        call: ast.Call,
-        class_name: str,
-        initializer_self_names: frozenset[str],
-    ) -> bool:
-        return (
-            isinstance(call.func, ast.Attribute)
-            and call.func.attr == "__init__"
-            and isinstance(call.func.value, ast.Call)
-            and self._super_call_forwards_initializer(call.func.value, class_name, initializer_self_names)
-            and self._call_has_loader_name_argument(call, bound_method=True)
-        )
-
-    def _initializer_node_forwards_super_init(
-        self,
-        node: ast.AST,
-        class_name: str,
-        initializer_self_names: frozenset[str],
-    ) -> bool:
-        return any(
-            self._initializer_call_forwards_super_init(call, class_name, initializer_self_names)
-            for call in self._initializer_node_calls(node)
-        )
-
-    def _initializer_statements_forward_super_init(
-        self,
-        statements: list[ast.stmt],
-        class_name: str,
-        initializer_self_names: frozenset[str],
-    ) -> bool:
+    def _initializer_statements_forward_super_init(self, statements: list[ast.stmt], ctx: _InitializerContext) -> bool:
         for statement in statements:
-            if self._initializer_statement_forwards_super_init(statement, class_name, initializer_self_names):
+            if self._initializer_statement_forwards_super_init(statement, ctx):
                 return True
             if self._initializer_statement_definitely_terminates(statement):
                 return False
         return False
 
-    def _initializer_statement_forwards_super_init(
-        self,
-        statement: ast.stmt,
-        class_name: str,
-        initializer_self_names: frozenset[str],
-    ) -> bool:
-        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            return False
-        if isinstance(statement, ast.If):
-            constant_bool = self._constant_bool(statement.test)
-            if constant_bool is True:
-                return self._initializer_statements_forward_super_init(
-                    statement.body,
-                    class_name,
-                    initializer_self_names,
-                )
-            if constant_bool is False:
-                return self._initializer_statements_forward_super_init(
-                    statement.orelse,
-                    class_name,
-                    initializer_self_names,
-                )
-            return self._initializer_statements_forward_super_init(
-                statement.body,
-                class_name,
-                initializer_self_names,
-            ) or self._initializer_statements_forward_super_init(
-                statement.orelse,
-                class_name,
-                initializer_self_names,
+    def _initializer_statement_forwards_super_init(self, statement: ast.stmt, ctx: _InitializerContext) -> bool:
+        if isinstance(statement, (ast.If, ast.While)):
+            condition = self._constant_bool(statement.test)
+            if condition is False:
+                return self._initializer_statements_forward_super_init(statement.orelse, ctx)
+            if self._initializer_statements_forward_super_init(statement.body, ctx):
+                return True
+            return (
+                isinstance(statement, ast.If)
+                and condition is None
+                and self._initializer_statements_forward_super_init(statement.orelse, ctx)
             )
-        if isinstance(statement, ast.While):
-            constant_bool = self._constant_bool(statement.test)
-            if constant_bool is False:
-                return self._initializer_statements_forward_super_init(
-                    statement.orelse,
-                    class_name,
-                    initializer_self_names,
-                )
-            return self._initializer_statements_forward_super_init(
-                statement.body,
-                class_name,
-                initializer_self_names,
-            )
-        return self._initializer_node_forwards_super_init(statement, class_name, initializer_self_names)
+        # Forwarding mixins inspect the whole statement, including assignment and deletion targets.
+        return any(
+            ctx.class_name in self._super_init_origins(call, ctx)
+            and self._call_has_loader_name_argument(call, bound_method=True)
+            for call in self._initializer_node_calls(statement)
+        )
 
     def _merge_initializer_branch_scopes(
         self,
@@ -5451,36 +5156,17 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         class_scope: _AliasScope,
         branch_scopes: list[_AliasScope],
     ) -> None:
-        base_scope = dict(initializer_scope)
         for name in {name for scope in branch_scopes for name in scope}:
-            fallback_value = base_scope.get(name)
-            missing_branch_can_fall_back_to_class = False
-            if name not in base_scope:
-                fallback_value = self._initializer_class_fallback_alias(name, class_scope)
-            branch_values: list[_AliasValue] = []
-            for scope in branch_scopes:
-                if name in scope:
-                    branch_values.append(scope[name])
-                    continue
-                class_fallback = self._initializer_class_fallback_alias(name, class_scope)
-                if class_fallback is not None:
-                    missing_branch_can_fall_back_to_class = True
-                    branch_values.append(class_fallback)
-                else:
-                    branch_values.append(fallback_value)
-            if missing_branch_can_fall_back_to_class:
+            if (
+                name.startswith(("self.", "cls."))
+                and class_scope.get(name.partition(".")[2]) is not None
+                and any(name not in scope for scope in branch_scopes)
+            ):
+                # Deleting an instance binding on one path can expose the class method again.
                 initializer_scope.pop(name, None)
                 continue
-            initializer_scope[name] = self._merge_alias_values(*branch_values)
-
-    @staticmethod
-    def _initializer_class_fallback_alias(name: str, class_scope: _AliasScope) -> _AliasValue:
-        self_prefixes = ("self.", "cls.")
-        if not name.startswith(self_prefixes):
-            return None
-        _receiver, _separator, attr_name = name.partition(".")
-        aliases = class_scope.get(attr_name)
-        return aliases if isinstance(aliases, frozenset) else None
+            fallback = initializer_scope.get(name)
+            initializer_scope[name] = self._merge_alias_values(*(scope.get(name, fallback) for scope in branch_scopes))
 
     def _initializer_statement_definitely_terminates(self, statement: ast.stmt) -> bool:
         if isinstance(statement, (ast.Return, ast.Raise)):
@@ -5500,199 +5186,53 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         return any(self._initializer_statement_definitely_terminates(statement) for statement in statements)
 
     def _initializer_statements_preserve_ctypes_loader_init(
-        self,
-        statements: list[ast.stmt],
-        class_scope: _AliasScope,
-        initializer_scope: _AliasScope,
-        class_name: str,
-        initializer_self_names: frozenset[str],
-        base_identity_names: list[frozenset[str]],
-        loader_base_indices: frozenset[int],
+        self, statements: list[ast.stmt], ctx: _InitializerContext, scope: _AliasScope
     ) -> bool:
         for statement in statements:
-            if self._initializer_statement_preserves_ctypes_loader_init(
-                statement,
-                class_scope,
-                initializer_scope,
-                class_name,
-                initializer_self_names,
-                base_identity_names,
-                loader_base_indices,
-            ):
+            if self._initializer_statement_preserves_ctypes_loader_init(statement, ctx, scope):
                 return True
             if self._initializer_statement_definitely_terminates(statement):
                 return False
         return False
 
     def _initializer_statement_preserves_ctypes_loader_init(
-        self,
-        statement: ast.stmt,
-        class_scope: _AliasScope,
-        initializer_scope: _AliasScope,
-        class_name: str,
-        initializer_self_names: frozenset[str],
-        base_identity_names: list[frozenset[str]],
-        loader_base_indices: frozenset[int],
+        self, statement: ast.stmt, ctx: _InitializerContext, scope: _AliasScope
     ) -> bool:
-        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            return False
         if isinstance(statement, (ast.Import, ast.ImportFrom)):
-            initializer_scope.update(self._initializer_import_bindings(statement))
+            scope.update(self._initializer_import_bindings(statement))
             return False
         if isinstance(statement, ast.Delete):
             for target in statement.targets:
-                self._delete_initializer_binding(
-                    target,
-                    class_scope,
-                    initializer_scope,
-                    class_name,
-                    initializer_self_names,
-                )
+                self._delete_initializer_binding(target, ctx, scope)
             return False
-        if isinstance(statement, ast.If):
-            constant_bool = self._constant_bool(statement.test)
-            if constant_bool is True:
-                return self._initializer_statements_preserve_ctypes_loader_init(
-                    statement.body,
-                    class_scope,
-                    initializer_scope,
-                    class_name,
-                    initializer_self_names,
-                    base_identity_names,
-                    loader_base_indices,
-                )
-            if constant_bool is False:
-                return self._initializer_statements_preserve_ctypes_loader_init(
-                    statement.orelse,
-                    class_scope,
-                    initializer_scope,
-                    class_name,
-                    initializer_self_names,
-                    base_identity_names,
-                    loader_base_indices,
-                )
-            branch_scopes = [dict(initializer_scope), dict(initializer_scope)]
-            if self._initializer_statements_preserve_ctypes_loader_init(
-                statement.body,
-                class_scope,
-                branch_scopes[0],
-                class_name,
-                initializer_self_names,
-                base_identity_names,
-                loader_base_indices,
+        if isinstance(statement, (ast.If, ast.While)):
+            condition = self._constant_bool(statement.test)
+            if condition is False:
+                return self._initializer_statements_preserve_ctypes_loader_init(statement.orelse, ctx, scope)
+            if isinstance(statement, ast.If) and condition is True:
+                return self._initializer_statements_preserve_ctypes_loader_init(statement.body, ctx, scope)
+            # Loops merge the body with the original bindings. Only an unknown if evaluates both arms.
+            branches = [scope.copy(), scope.copy()]
+            if self._initializer_statements_preserve_ctypes_loader_init(statement.body, ctx, branches[0]):
+                return True
+            if isinstance(statement, ast.If) and self._initializer_statements_preserve_ctypes_loader_init(
+                statement.orelse, ctx, branches[1]
             ):
                 return True
-            if self._initializer_statements_preserve_ctypes_loader_init(
-                statement.orelse,
-                class_scope,
-                branch_scopes[1],
-                class_name,
-                initializer_self_names,
-                base_identity_names,
-                loader_base_indices,
-            ):
-                return True
-            self._merge_initializer_branch_scopes(initializer_scope, class_scope, branch_scopes)
+            self._merge_initializer_branch_scopes(scope, ctx.class_scope, branches)
             return False
-        if isinstance(statement, ast.While):
-            constant_bool = self._constant_bool(statement.test)
-            if constant_bool is False:
-                return self._initializer_statements_preserve_ctypes_loader_init(
-                    statement.orelse,
-                    class_scope,
-                    initializer_scope,
-                    class_name,
-                    initializer_self_names,
-                    base_identity_names,
-                    loader_base_indices,
-                )
-            branch_scope = dict(initializer_scope)
-            if self._initializer_statements_preserve_ctypes_loader_init(
-                statement.body,
-                class_scope,
-                branch_scope,
-                class_name,
-                initializer_self_names,
-                base_identity_names,
-                loader_base_indices,
-            ):
-                return True
-            self._merge_initializer_branch_scopes(
-                initializer_scope, class_scope, [branch_scope, dict(initializer_scope)]
-            )
+        if isinstance(statement, (ast.Assign, ast.AnnAssign)):
+            resolved_value = None
+            if statement.value is not None:
+                if self._initializer_node_preserves_ctypes_loader_init(statement.value, ctx, scope):
+                    return True
+                resolved_value = self._resolve_initializer_reference_names(statement.value, ctx, scope)
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            for target in targets:
+                for name in self._initializer_binding_names(target, ctx, scope):
+                    scope[name] = resolved_value
             return False
-        if isinstance(statement, ast.Assign):
-            if self._initializer_node_preserves_ctypes_loader_init(
-                statement.value,
-                class_scope,
-                initializer_scope,
-                class_name,
-                initializer_self_names,
-                base_identity_names,
-                loader_base_indices,
-            ):
-                return True
-            resolved_value = self._resolve_initializer_reference_names(
-                statement.value,
-                class_scope,
-                initializer_scope,
-                class_name,
-            )
-            for target in statement.targets:
-                for name in self._initializer_binding_names(
-                    target,
-                    class_scope,
-                    initializer_scope,
-                    initializer_self_names,
-                    class_name,
-                ):
-                    initializer_scope[name] = resolved_value
-            return False
-        if isinstance(statement, ast.AnnAssign):
-            if statement.value is None:
-                for name in self._initializer_binding_names(
-                    statement.target,
-                    class_scope,
-                    initializer_scope,
-                    initializer_self_names,
-                    class_name,
-                ):
-                    initializer_scope[name] = None
-                return False
-            if self._initializer_node_preserves_ctypes_loader_init(
-                statement.value,
-                class_scope,
-                initializer_scope,
-                class_name,
-                initializer_self_names,
-                base_identity_names,
-                loader_base_indices,
-            ):
-                return True
-            resolved_value = self._resolve_initializer_reference_names(
-                statement.value,
-                class_scope,
-                initializer_scope,
-                class_name,
-            )
-            for name in self._initializer_binding_names(
-                statement.target,
-                class_scope,
-                initializer_scope,
-                initializer_self_names,
-                class_name,
-            ):
-                initializer_scope[name] = resolved_value
-            return False
-        return self._initializer_node_preserves_ctypes_loader_init(
-            statement,
-            class_scope,
-            initializer_scope,
-            class_name,
-            initializer_self_names,
-            base_identity_names,
-            loader_base_indices,
-        )
+        return self._initializer_node_preserves_ctypes_loader_init(statement, ctx, scope)
 
     @staticmethod
     def _class_method(node: ast.ClassDef, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
@@ -6027,39 +5567,6 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                     ),
                 )
 
-    def _class_has_local_initializer(
-        self,
-        node: ast.ClassDef,
-        class_scope: _AliasScope,
-        init_method: ast.FunctionDef | ast.AsyncFunctionDef | None,
-    ) -> bool:
-        return init_method is not None or "__init__" in class_scope
-
-    def _class_initializer_forwards_super_init(
-        self,
-        node: ast.ClassDef,
-        init_method: ast.FunctionDef | ast.AsyncFunctionDef | None,
-    ) -> bool:
-        if init_method is None or isinstance(init_method, ast.AsyncFunctionDef):
-            return False
-        if self._class_method_has_decorator(
-            init_method,
-            frozenset(
-                {
-                    "staticmethod",
-                    "builtins.staticmethod",
-                    "classmethod",
-                    "builtins.classmethod",
-                }
-            ),
-        ):
-            return False
-        return self._initializer_statements_forward_super_init(
-            init_method.body,
-            node.name,
-            self._initializer_self_names(init_method.args),
-        )
-
     @staticmethod
     def _return_value_is_obvious_non_instance(value: ast.AST | None) -> bool:
         if value is None:
@@ -6125,46 +5632,35 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         orelse_may_continue, orelse_may_return_instance = self._new_statements_flow(statement.orelse)
         return body_may_continue or orelse_may_continue, body_may_return_instance or orelse_may_return_instance
 
-    def _class_preserves_ctypes_loader_init(self, node: ast.ClassDef, class_scope: _AliasScope) -> bool:
-        base_identity_names = [self._reference_identity_names(base) for base in node.bases]
-        loader_base_indices = frozenset(
-            index
-            for index, base_names in enumerate(base_identity_names)
-            if _canonical_ctypes_loader_type_aliases(base_names)
-        )
-        init_method = self._class_method(node, "__init__")
-        if self._class_new_may_skip_init(node):
-            return False
-        if isinstance(init_method, ast.AsyncFunctionDef) or (
-            init_method is not None
+    def _record_class_initializer(self, node: ast.ClassDef, class_scope: _AliasScope) -> bool:
+        """Record mixin forwarding and determine whether this class preserves native loading."""
+        method = self._class_method(node, "__init__")
+        if method is not None or "__init__" in class_scope:
+            self._classes_with_local_initializers.add(node.name)
+        unsupported = isinstance(method, ast.AsyncFunctionDef) or (
+            method is not None
             and self._class_method_has_decorator(
-                init_method,
-                frozenset({"staticmethod", "builtins.staticmethod", "classmethod", "builtins.classmethod"}),
+                method, frozenset({"staticmethod", "builtins.staticmethod", "classmethod", "builtins.classmethod"})
             )
-        ):
+        )
+        bases = tuple(self._reference_identity_names(base) for base in node.bases)
+        ctx = _InitializerContext(
+            class_name=node.name,
+            class_scope=class_scope,
+            self_names=self._initializer_self_names(method.args) if method is not None else frozenset(),
+            bases=bases,
+            loader_indices=tuple(i for i, names in enumerate(bases) if _canonical_ctypes_loader_type_aliases(names)),
+        )
+        if method is not None and not unsupported and self._initializer_statements_forward_super_init(method.body, ctx):
+            self._classes_with_forwarding_initializers.add(node.name)
+        if self._class_new_may_skip_init(node) or unsupported:
             return False
-        if init_method is None:
+        if method is None:
             if "__init__" in class_scope:
-                return self._is_ctypes_loader_init_alias(class_scope.get("__init__"))
-            if not node.bases:
-                return False
-            return any(
-                not any(
-                    self._base_definitely_blocks_ctypes_initializer(base_names)
-                    for base_names in base_identity_names[:loader_index]
-                )
-                for loader_index in loader_base_indices
-            )
-        initializer_scope = self._argument_alias_scope(init_method.args)
-        initializer_self_names = self._initializer_self_names(init_method.args)
+                return self._is_ctypes_loader_init_alias(class_scope["__init__"])
+            return self._loader_init_reachable(ctx)
         return self._initializer_statements_preserve_ctypes_loader_init(
-            init_method.body,
-            class_scope,
-            initializer_scope,
-            node.name,
-            initializer_self_names,
-            base_identity_names,
-            loader_base_indices,
+            method.body, ctx, self._argument_alias_scope(method.args)
         )
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
@@ -6202,13 +5698,8 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         self._known_class_names.add(node.name)
         self._class_identity_aliases[node.name] = frozenset({node.name})
         self._record_statically_inert_class_methods(node, class_scope)
-        init_method = self._class_method(node, "__init__")
-        if self._class_has_local_initializer(node, class_scope, init_method):
-            self._classes_with_local_initializers.add(node.name)
-        if self._class_initializer_forwards_super_init(node, init_method):
-            self._classes_with_forwarding_initializers.add(node.name)
         ctypes_loader_type_aliases = (
-            base_ctypes_loader_aliases if self._class_preserves_ctypes_loader_init(node, class_scope) else frozenset()
+            base_ctypes_loader_aliases if self._record_class_initializer(node, class_scope) else frozenset()
         )
         self._bind_name(node.name, ctypes_loader_type_aliases or None)
 

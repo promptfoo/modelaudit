@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -88,10 +89,7 @@ def _string_value(record: BenchmarkRecord, key: str) -> str:
     return value if isinstance(value, str) and value else "-"
 
 
-def _record_context(record: BenchmarkRecord | None) -> tuple[str, str, str, str]:
-    if record is None:
-        return "-", "-", "-", "-"
-
+def _record_context(record: BenchmarkRecord) -> tuple[str, str, str, str]:
     workload = _string_value(record, "workload")
     target = _string_value(record, "path")
     size_bytes = _coerce_int(record.extra_info.get("bytes"))
@@ -101,17 +99,8 @@ def _record_context(record: BenchmarkRecord | None) -> tuple[str, str, str, str]
     return workload, target, _format_bytes(size_bytes), file_count_label
 
 
-def _merged_record_context(
-    current_record: BenchmarkRecord,
-    baseline_record: BenchmarkRecord,
-) -> tuple[str, str, str, str]:
-    current_workload, current_target, current_size, current_files = _record_context(current_record)
-    baseline_workload, baseline_target, baseline_size, baseline_files = _record_context(baseline_record)
-    workload = current_workload if current_workload != "-" else baseline_workload
-    target = current_target if current_target != "-" else baseline_target
-    size = current_size if current_size != "-" else baseline_size
-    files = current_files if current_files != "-" else baseline_files
-    return workload, target, size, files
+def _delta_ratio(current: float, baseline: float) -> float:
+    return 0.0 if baseline == 0 else (current - baseline) / baseline
 
 
 def _build_summary(
@@ -126,14 +115,10 @@ def _build_summary(
 
     if baseline is None:
         sorted_current = sorted(current.values(), key=lambda item: item.median, reverse=True)
-        workload_count = len(
-            {
-                record.extra_info.get("workload")
-                for record in sorted_current
-                if isinstance(record.extra_info.get("workload"), str)
-            }
-        )
-        lines.append(f"Captured `{len(current)}` benchmark results across `{workload_count}` workloads.")
+        workloads = {
+            workload for record in sorted_current if isinstance(workload := record.extra_info.get("workload"), str)
+        }
+        lines.append(f"Captured `{len(current)}` benchmark results across `{len(workloads)}` workloads.")
         if sorted_current:
             total_median = sum(record.median for record in sorted_current)
             lines.append(f"Aggregate median across all benchmarks: {_format_duration(total_median)}.")
@@ -158,35 +143,25 @@ def _build_summary(
 
         return "\n".join(lines), False
 
-    common_names = sorted(set(current) & set(baseline))
-    missing_from_current = sorted(set(baseline) - set(current))
-    new_in_current = sorted(set(current) - set(baseline))
-    regression_count = 0
-    improved_count = 0
-    stable_count = 0
-
-    comparison_rows: list[ComparisonRow] = []
-    for name in common_names:
+    missing_from_current = sorted(baseline.keys() - current.keys())
+    new_in_current = sorted(current.keys() - baseline.keys())
+    rows: list[ComparisonRow] = []
+    for name in sorted(current.keys() & baseline.keys()):
         baseline_record = baseline[name]
         current_record = current[name]
-
-        if baseline_record.median == 0:
-            delta_ratio = 0.0
-        else:
-            delta_ratio = (current_record.median - baseline_record.median) / baseline_record.median
-
+        delta_ratio = _delta_ratio(current_record.median, baseline_record.median)
         if delta_ratio > threshold:
             status = "regression"
-            regression_count += 1
         elif delta_ratio < -threshold:
             status = "improved"
-            improved_count += 1
         else:
             status = "stable"
-            stable_count += 1
 
-        workload, target, size, files = _merged_record_context(current_record, baseline_record)
-        comparison_rows.append(
+        workload, target, size, files = (
+            value if value != "-" else fallback
+            for value, fallback in zip(_record_context(current_record), _record_context(baseline_record), strict=True)
+        )
+        rows.append(
             ComparisonRow(
                 name=name,
                 workload=workload,
@@ -200,29 +175,30 @@ def _build_summary(
             )
         )
 
-    sorted_rows = sorted(comparison_rows, key=lambda row: abs(row.delta_ratio), reverse=True)
-    lines.append(f"Compared `{len(common_names)}` shared benchmarks with a regression threshold of `{threshold:.0%}`.")
+    counts = Counter(row.status for row in rows)
+    rows.sort(key=lambda row: abs(row.delta_ratio), reverse=True)
+    lines.append(f"Compared `{len(rows)}` shared benchmarks with a regression threshold of `{threshold:.0%}`.")
     lines.append(
-        f"Status: `{regression_count}` regressions, `{improved_count}` improved, `{stable_count}` stable, "
+        f"Status: `{counts['regression']}` regressions, `{counts['improved']}` improved, `{counts['stable']}` stable, "
         f"`{len(new_in_current)}` new, `{len(missing_from_current)}` missing."
     )
-    if sorted_rows:
-        baseline_total = sum(row.baseline_median for row in sorted_rows)
-        current_total = sum(row.current_median for row in sorted_rows)
-        total_delta_ratio = 0.0 if baseline_total == 0 else (current_total - baseline_total) / baseline_total
+    if rows:
+        baseline_total = sum(row.baseline_median for row in rows)
+        current_total = sum(row.current_median for row in rows)
+        total_delta_ratio = _delta_ratio(current_total, baseline_total)
         lines.append(
             f"Aggregate shared-benchmark median: {_format_duration(baseline_total)} "
-            f"-> {_format_duration(current_total)} ({f'{total_delta_ratio:+.1%}'})."
+            f"-> {_format_duration(current_total)} ({total_delta_ratio:+.1%})."
         )
 
     for status, heading in (("regression", "Top regressions:"), ("improved", "Top improvements:")):
-        top_rows = [row for row in sorted_rows if row.status == status][:3]
+        top_rows = [row for row in rows if row.status == status][:3]
         if not top_rows:
             continue
         lines.extend(("", heading))
         for row in top_rows:
             lines.append(
-                f"- `{row.name}` {f'{row.delta_ratio:+.1%}'} "
+                f"- `{row.name}` {row.delta_ratio:+.1%} "
                 f"({_format_duration(row.baseline_median)} -> {_format_duration(row.current_median)}, "
                 f"{row.workload}, {row.target}, size={row.size}, files={row.files})"
             )
@@ -231,11 +207,11 @@ def _build_summary(
     lines.append("| Workload | Benchmark | Target | Size | Files | Baseline | Current | Change | Status |")
     lines.append("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |")
 
-    for row in sorted_rows:
+    for row in rows:
         lines.append(
             f"| `{row.workload}` | `{row.name}` | `{row.target}` | {row.size} | {row.files} | "
             f"{_format_duration(row.baseline_median)} | {_format_duration(row.current_median)} | "
-            f"{f'{row.delta_ratio:+.1%}'} | {row.status} |"
+            f"{row.delta_ratio:+.1%} | {row.status} |"
         )
 
     for names, heading in ((new_in_current, "New benchmarks:"), (missing_from_current, "Missing benchmarks:")):
@@ -244,7 +220,7 @@ def _build_summary(
             for name in names:
                 lines.append(f"- `{name}`")
 
-    should_fail = (fail_on_regression and regression_count > 0) or (fail_on_missing and bool(missing_from_current))
+    should_fail = (fail_on_regression and "regression" in counts) or (fail_on_missing and bool(missing_from_current))
     return "\n".join(lines), should_fail
 
 
@@ -287,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"No benchmark records found in {args.current}")
 
     baseline = _load_records(args.baseline) if args.baseline is not None else None
-    summary, has_regressions = _build_summary(
+    summary, should_fail = _build_summary(
         current,
         baseline,
         threshold=args.threshold,
@@ -295,10 +271,7 @@ def main(argv: list[str] | None = None) -> int:
         fail_on_missing=args.fail_on_missing,
     )
     _write_summary(summary, args.summary_file)
-
-    if has_regressions:
-        return 1
-    return 0
+    return int(should_fail)
 
 
 if __name__ == "__main__":

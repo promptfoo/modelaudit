@@ -80,11 +80,10 @@ class PaddleScanner(BaseScanner):
         return os.path.splitext(path)[1].lower() in cls.supported_extensions
 
     def scan(self, path: str) -> ScanResult:
-        preflight_result = self._run_preflight_checks(path, on_unreadable=self._finish_read_failure)
-        if preflight_result:
-            return preflight_result
+        result = self._run_preflight_checks(path, on_unreadable=self._finish_read_failure)
+        if not result.success or result.has_errors:
+            return result
 
-        result = self._create_result()
         result.metadata["file_size"] = self.get_file_size(path)
 
         if not HAS_PADDLE:

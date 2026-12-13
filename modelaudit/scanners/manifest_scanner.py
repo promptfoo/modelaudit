@@ -273,12 +273,11 @@ class ManifestScanner(BaseScanner):
 
     def scan(self, path: str) -> ScanResult:
         """Scan a manifest or configuration file for blacklisted content"""
-        preflight_result = self._run_preflight_checks(path, on_unreadable=self._finish_read_failure)
-        if preflight_result:
-            return preflight_result
+        result = self._run_preflight_checks(path, on_unreadable=self._finish_read_failure)
+        if not result.success or result.has_errors:
+            return result
 
         self._start_scan_timer()
-        result = self._create_result()
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size
         self._manifest_text_cache: dict[str, str] = {}

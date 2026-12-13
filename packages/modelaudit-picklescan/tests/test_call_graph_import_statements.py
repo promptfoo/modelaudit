@@ -94,8 +94,17 @@ def _singleton_small_int_tuple_operand(value: int) -> bytes:
     return bytes([ord("K"), value, 0x85])
 
 
+def _constructed_call_operand(module: str, name: str, *arg_operands: bytes) -> bytes:
+    return _global_operand(module, name) + _args_tuple(*arg_operands) + b"R"
+
+
+def _memoized_sequence_payload(*operands: bytes) -> bytes:
+    """Separate protocol-4 operands with MEMOIZE and POP, leaving the last result for STOP."""
+    return b"\x80\x04" + b"\x940".join(operands) + b"."
+
+
 def _global_call_payload(module: str, name: str, *arg_operands: bytes) -> bytes:
-    return b"".join([b"\x80\x04", _global_operand(module, name), _args_tuple(*arg_operands), b"R."])
+    return b"\x80\x04" + _constructed_call_operand(module, name, *arg_operands) + b"."
 
 
 def test_wildcard_summary_and_analysis_share_module_parse(
@@ -829,92 +838,40 @@ def test_split_function_name_reuses_cached_resolution(monkeypatch: pytest.Monkey
     assert analyze_calls == ["pkg.mod"]
 
 
+_HELPER_INSTANCE = _constructed_call_operand("_sitebuiltins", "_Helper")
+_HELP_DEFAULTDICT = _constructed_call_operand("collections", "defaultdict", _global_operand("builtins", "help"))
+# These iterators use TUPLE2, unlike the MARK/TUPLE encoding in _args_tuple.
+_HELP_ITERATOR = (
+    _global_operand("builtins", "iter") + _global_operand("builtins", "help") + _unicode_operand("stop") + b"\x86R"
+)
+
+
 def _sitebuiltins_helper_instance_call_payload() -> bytes:
-    return b"".join([b"\x80\x04", _global_operand("_sitebuiltins", "_Helper"), b")R)R."])
+    return b"\x80\x04" + _HELPER_INSTANCE + b")R."
 
 
 def _sitebuiltins_helper_call_iterator_payload(*, consume: bool) -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("_sitebuiltins", "_Helper"),
-        b")R",
-        b"\x94",
-        b"0",
-        _global_operand("builtins", "iter"),
-        b"h\x00",
-        _unicode_operand("stop"),
-        b"\x86R",
-    ]
+    iterator = _global_operand("builtins", "iter") + b"h\x00" + _unicode_operand("stop") + b"\x86R"
+    operands = [_HELPER_INSTANCE, iterator]
     if consume:
-        parts.extend(
-            [
-                b"\x94",
-                b"0",
-                _global_operand("builtins", "list"),
-                b"h\x01",
-                b"\x85R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
-
-
-def _help_iterator_operand() -> bytes:
-    return (
-        _global_operand("builtins", "iter") + _global_operand("builtins", "help") + _unicode_operand("stop") + b"\x86R"
-    )
+        operands.append(_constructed_call_operand("builtins", "list", b"h\x01"))
+    return _memoized_sequence_payload(*operands)
 
 
 def _builtins_help_call_iterator_bytearray_join_payload(*, consume: bool) -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("builtins", "bytearray"),
-        b"C\x00",
-        b"\x85R",
-        b"\x94",
-        b"0",
-        _help_iterator_operand(),
-    ]
+    operands = [_constructed_call_operand("builtins", "bytearray", b"C\x00"), _HELP_ITERATOR]
     if consume:
-        parts.extend(
-            [
-                b"\x94",
-                b"0",
-                _global_operand("builtins", "bytearray.join"),
-                _args_tuple(b"h\x00", b"h\x01"),
-                b"R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
+        operands.append(_constructed_call_operand("builtins", "bytearray.join", b"h\x00", b"h\x01"))
+    return _memoized_sequence_payload(*operands)
 
 
 def _builtins_help_call_iterator_itertools_tee_getitem_next_payload() -> bytes:
-    return b"".join(
-        [
-            b"\x80\x04",
-            _help_iterator_operand(),
-            b"\x94",
-            b"0",
-            _global_operand("itertools", "tee"),
-            _args_tuple(b"h\x00"),
-            b"R",
-            b"\x94",
-            b"0",
-            _global_operand("operator", "getitem"),
-            _args_tuple(b"h\x01", b"K\x00"),
-            b"R",
-            b"\x94",
-            b"0",
-            _global_operand("builtins", "next"),
-            _args_tuple(b"h\x02"),
-            b"R.",
-        ]
+    return _memoized_sequence_payload(
+        _HELP_ITERATOR,
+        _constructed_call_operand("itertools", "tee", b"h\x00"),
+        _constructed_call_operand("operator", "getitem", b"h\x01", b"K\x00"),
+        _constructed_call_operand("builtins", "next", b"h\x02"),
     )
-
-
-def _constructed_call_operand(module: str, name: str, *arg_operands: bytes) -> bytes:
-    return b"".join([_global_operand(module, name), _args_tuple(*arg_operands), b"R"])
 
 
 def _builtins_help_heapq_key_callback_payload(name: str, iterable_operand: bytes) -> bytes:
@@ -946,21 +903,17 @@ def _builtins_help_re_pattern_sub_payload(
     count: bytes | None = None,
 ) -> bytes:
     count_argument = () if count is None else (count,)
-    compile_arguments: tuple[bytes, ...] = (_unicode_operand(pattern),)
-    if compile_flags_operand is not None:
-        compile_arguments = (_unicode_operand(pattern), compile_flags_operand)
-    return b"".join(
-        [
-            b"\x80\x04",
-            _global_operand("re", "compile"),
-            _args_tuple(*compile_arguments),
-            b"R",
-            b"\x94",
-            b"0",
-            _global_operand("re", f"Pattern.{name}"),
-            _args_tuple(b"h\x00", _global_operand("builtins", "help"), _unicode_operand(value), *count_argument),
-            b"R.",
-        ]
+    flags = () if compile_flags_operand is None else (compile_flags_operand,)
+    return _memoized_sequence_payload(
+        _constructed_call_operand("re", "compile", _unicode_operand(pattern), *flags),
+        _constructed_call_operand(
+            "re",
+            f"Pattern.{name}",
+            b"h\x00",
+            _global_operand("builtins", "help"),
+            _unicode_operand(value),
+            *count_argument,
+        ),
     )
 
 
@@ -971,157 +924,64 @@ def _builtins_help_re_scanner_payload(
 ) -> bytes:
     rule = _args_tuple(_unicode_operand(pattern), _global_operand("builtins", "help"))
     lexicon = _args_tuple(rule)
-    scanner_arguments: tuple[bytes, ...] = (lexicon,)
-    if flags_operand is not None:
-        scanner_arguments = (lexicon, flags_operand)
-    return b"".join(
-        [
-            b"\x80\x04",
-            _global_operand("re", "Scanner"),
-            _args_tuple(*scanner_arguments),
-            b"R",
-            b"\x94",
-            b"0",
-            _global_operand("re", "Scanner.scan"),
-            _args_tuple(b"h\x00", _unicode_operand(value)),
-            b"R.",
-        ]
+    flags = () if flags_operand is None else (flags_operand,)
+    return _memoized_sequence_payload(
+        _constructed_call_operand("re", "Scanner", lexicon, *flags),
+        _constructed_call_operand("re", "Scanner.scan", b"h\x00", _unicode_operand(value)),
     )
+
+
+_FUTURE = _constructed_call_operand("concurrent.futures", "Future")
+_REGISTER_HELP = _constructed_call_operand(
+    "concurrent.futures", "Future.add_done_callback", b"h\x00", _global_operand("builtins", "help")
+)
+_COMPLETE_FUTURE = _constructed_call_operand(
+    "concurrent.futures", "Future.set_result", b"h\x00", _unicode_operand("owned-token")
+)
 
 
 def _builtins_help_future_callback_payload(*, complete: bool = True) -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("concurrent.futures", "Future"),
-        _args_tuple(),
-        b"R",
-        b"\x94",
-        b"0",
-        _global_operand("concurrent.futures", "Future.add_done_callback"),
-        _args_tuple(b"h\x00", _global_operand("builtins", "help")),
-        b"R",
-    ]
-    if complete:
-        parts.extend(
-            [
-                b"0",
-                _global_operand("concurrent.futures", "Future.set_result"),
-                _args_tuple(b"h\x00", _unicode_operand("owned-token")),
-                b"R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
+    callback = _REGISTER_HELP + b"0" + _COMPLETE_FUTURE if complete else _REGISTER_HELP
+    return _memoized_sequence_payload(_FUTURE, callback)
 
 
 def _builtins_help_done_future_add_callback_payload() -> bytes:
-    return b"".join(
-        [
-            b"\x80\x04",
-            _global_operand("concurrent.futures", "Future"),
-            _args_tuple(),
-            b"R",
-            b"\x94",
-            b"0",
-            _global_operand("concurrent.futures", "Future.set_result"),
-            _args_tuple(b"h\x00", _unicode_operand("owned-token")),
-            b"R",
-            b"0",
-            _global_operand("concurrent.futures", "Future.add_done_callback"),
-            _args_tuple(b"h\x00", _global_operand("builtins", "help")),
-            b"R.",
-        ]
-    )
+    return _memoized_sequence_payload(_FUTURE, _COMPLETE_FUTURE + b"0" + _REGISTER_HELP)
 
 
 def _builtins_help_weakref_callback_payload(name: str, *, with_callback: bool = True) -> bytes:
-    referent = _global_operand("collections", "UserList") + _args_tuple() + b"R"
+    referent = _constructed_call_operand("collections", "UserList")
     arguments = (referent, _global_operand("builtins", "help")) if with_callback else (referent,)
     return _global_call_payload("weakref", name, *arguments)
 
 
 def _builtins_help_weakmethod_callback_payload(*, with_callback: bool = True) -> bytes:
-    instance = _global_operand("collections", "UserList") + _args_tuple() + b"R"
-    bound_method = (
-        _global_operand("collections", "UserList.append.__get__")
-        + _args_tuple(instance, _global_operand("collections", "UserList"))
-        + b"R"
+    instance = _constructed_call_operand("collections", "UserList")
+    bound_method = _constructed_call_operand(
+        "collections", "UserList.append.__get__", instance, _global_operand("collections", "UserList")
     )
     arguments = (bound_method, _global_operand("builtins", "help")) if with_callback else (bound_method,)
     return _global_call_payload("weakref", "WeakMethod", *arguments)
 
 
 def _builtins_help_tokenize_readline_payload(name: str, *, consume: bool) -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("tokenize", name),
-        _global_operand("builtins", "help"),
-        b"\x85R",
-    ]
+    operands = [_constructed_call_operand("tokenize", name, _global_operand("builtins", "help"))]
     if consume:
-        parts.extend(
-            [
-                b"\x94",
-                b"0",
-                _global_operand("builtins", "list"),
-                b"h\x00",
-                b"\x85R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
+        operands.append(_constructed_call_operand("builtins", "list", b"h\x00"))
+    return _memoized_sequence_payload(*operands)
 
 
 def _sitebuiltins_helper_defaultdict_payload(*, lookup: bool) -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("_sitebuiltins", "_Helper"),
-        b")R",
-        b"\x94",
-        b"0",
-        _global_operand("collections", "defaultdict"),
-        b"h\x00",
-        b"\x85R",
-    ]
+    operands = [_HELPER_INSTANCE, _constructed_call_operand("collections", "defaultdict", b"h\x00")]
     if lookup:
-        parts.extend(
-            [
-                b"\x94",
-                b"0",
-                _global_operand("operator", "getitem"),
-                b"h\x01",
-                _unicode_operand("missing"),
-                b"\x86R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
+        operands.append(_global_operand("operator", "getitem") + b"h\x01" + _unicode_operand("missing") + b"\x86R")
+    return _memoized_sequence_payload(*operands)
 
 
-def _builtins_help_defaultdict_method_payload(
-    module: str,
-    method_name: str,
-    *,
-    lookup: bool,
-) -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("collections", "defaultdict"),
-        _global_operand("builtins", "help"),
-        b"\x85R",
-        b"\x94",
-        b"0",
-    ]
-    if lookup:
-        parts.extend(
-            [
-                _global_operand(module, method_name),
-                _args_tuple(b"h\x00", _unicode_operand("missing")),
-                b"R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
+def _builtins_help_defaultdict_method_payload(module: str, method_name: str, *, lookup: bool) -> bytes:
+    # The no-lookup case deliberately pops the dictionary before STOP.
+    call = _constructed_call_operand(module, method_name, b"h\x00", _unicode_operand("missing")) if lookup else b""
+    return _memoized_sequence_payload(_HELP_DEFAULTDICT, call)
 
 
 def _builtins_help_payload() -> bytes:
@@ -1129,38 +989,18 @@ def _builtins_help_payload() -> bytes:
 
 
 def _builtins_help_payload_after_import_prefix(import_names: list[str]) -> bytes:
-    parts = [b"\x80\x04"]
-    for name in import_names:
-        parts.extend([_global_operand("builtins", name), b"0"])
-    parts.extend(
-        [
-            _global_operand("builtins", "help"),
-            _args_tuple(_unicode_operand("os")),
-            b"R.",
-        ]
-    )
-    return b"".join(parts)
+    prefix = b"".join(_global_operand("builtins", name) + b"0" for name in import_names)
+    return b"\x80\x04" + prefix + _constructed_call_operand("builtins", "help", _unicode_operand("os")) + b"."
 
 
 def _duplicate_callable_invocation_budget_payload(repetitions: int) -> bytes:
-    parts = [b"\x80\x04"]
-    bool_invocation = b"".join(
-        [
-            _global_operand("builtins", "bool"),
-            _args_tuple(_unicode_operand("safe")),
-            b"R0",
-        ]
+    invocation = _constructed_call_operand("builtins", "bool", _unicode_operand("safe")) + b"0"
+    return (
+        b"\x80\x04"
+        + invocation * repetitions
+        + _constructed_call_operand("builtins", "help", _unicode_operand("os"))
+        + b"."
     )
-    for _ in range(repetitions):
-        parts.append(bool_invocation)
-    parts.extend(
-        [
-            _global_operand("builtins", "help"),
-            _args_tuple(_unicode_operand("os")),
-            b"R.",
-        ]
-    )
-    return b"".join(parts)
 
 
 def _builtins_help_defaultdict_format_map_payload(
@@ -1169,39 +1009,20 @@ def _builtins_help_defaultdict_format_map_payload(
     format_string: str = "{x}",
     format_operand: bytes | None = None,
 ) -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("collections", "defaultdict"),
-        _global_operand("builtins", "help"),
-        b"\x85R",
-    ]
-    if lookup:
-        parts.extend(
-            [
-                b"\x94",
-                b"0",
-                _global_operand("builtins", "str.format_map"),
-                _args_tuple(format_operand or _unicode_operand(format_string), b"h\x00"),
-                b"R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
+    if not lookup:
+        return _memoized_sequence_payload(_HELP_DEFAULTDICT)
+    return _memoized_sequence_payload(
+        _HELP_DEFAULTDICT,
+        _constructed_call_operand(
+            "builtins", "str.format_map", format_operand or _unicode_operand(format_string), b"h\x00"
+        ),
+    )
 
 
 def _builtins_help_defaultdict_str_format_payload(format_string: str, *format_arguments: bytes) -> bytes:
-    return b"".join(
-        [
-            b"\x80\x04",
-            _global_operand("collections", "defaultdict"),
-            _global_operand("builtins", "help"),
-            b"\x85R",
-            b"\x94",
-            b"0",
-            _global_operand("builtins", "str.format"),
-            _args_tuple(_unicode_operand(format_string), *format_arguments),
-            b"R.",
-        ]
+    return _memoized_sequence_payload(
+        _HELP_DEFAULTDICT,
+        _constructed_call_operand("builtins", "str.format", _unicode_operand(format_string), *format_arguments),
     )
 
 
@@ -1211,98 +1032,45 @@ def _builtins_help_defaultdict_operator_mod_payload(
     operator_name: str = "mod",
     format_string: str = "%(x)s",
 ) -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("collections", "defaultdict"),
-        _global_operand("builtins", "help"),
-        b"\x85R",
-    ]
-    if lookup:
-        parts.extend(
-            [
-                b"\x94",
-                b"0",
-                _global_operand("operator", operator_name),
-                _args_tuple(_unicode_operand(format_string), b"h\x00"),
-                b"R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
+    if not lookup:
+        return _memoized_sequence_payload(_HELP_DEFAULTDICT)
+    return _memoized_sequence_payload(
+        _HELP_DEFAULTDICT,
+        _constructed_call_operand("operator", operator_name, _unicode_operand(format_string), b"h\x00"),
+    )
 
 
-def _builtins_help_defaultdict_formatter_vformat_payload(*, lookup: bool, format_string: str = "{x}") -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("string", "Formatter"),
-        b")R",
-        b"\x94",
-        b"0",
-        _global_operand("collections", "defaultdict"),
-        _global_operand("builtins", "help"),
-        b"\x85R",
-    ]
-    if lookup:
-        parts.extend(
-            [
-                b"\x94",
-                b"0",
-                _global_operand("string", "Formatter.vformat"),
-                _args_tuple(b"h\x00", _unicode_operand(format_string), b"N", b"h\x01"),
-                b"R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
+def _formatter_call_operand(method_name: str, format_string: str, mapping: bytes) -> bytes:
+    arguments = [b"h\x00", _unicode_operand(format_string), b"N", mapping]
+    if method_name == "_vformat":
+        arguments.extend([b"\x8f", b"K\x02"])
+    return _constructed_call_operand("string", f"Formatter.{method_name}", *arguments)
 
 
-def _builtins_help_defaultdict_formatter_private_vformat_payload(
-    *,
-    lookup: bool,
-    format_string: str = "{x}",
+def _builtins_help_defaultdict_formatter_payload(
+    method_name: str, *, lookup: bool, format_string: str = "{x}"
 ) -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("string", "Formatter"),
-        b")R",
-        b"\x94",
-        b"0",
-        _global_operand("collections", "defaultdict"),
-        _global_operand("builtins", "help"),
-        b"\x85R",
-    ]
+    operands = [_constructed_call_operand("string", "Formatter"), _HELP_DEFAULTDICT]
     if lookup:
-        parts.extend(
-            [
-                b"\x94",
-                b"0",
-                _global_operand("string", "Formatter._vformat"),
-                _args_tuple(b"h\x00", _unicode_operand(format_string), b"N", b"h\x01", b"\x8f", b"K\x02"),
-                b"R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
+        operands.append(_formatter_call_operand(method_name, format_string, b"h\x01"))
+    return _memoized_sequence_payload(*operands)
 
 
 def _builtins_help_defaultdict_template_payload(method_name: str, template: str, *, with_mapping: bool = True) -> bytes:
-    return b"".join(
-        [
-            b"\x80\x04",
-            _global_operand("collections", "defaultdict"),
-            _global_operand("builtins", "help"),
-            b"\x85R",
-            b"\x94",
-            b"0",
-            _global_operand("string", "Template"),
-            _args_tuple(_unicode_operand(template)),
-            b"R",
-            b"\x94",
-            b"0",
-            _global_operand("string", method_name),
-            _args_tuple(b"h\x01", b"h\x00") if with_mapping else _args_tuple(b"h\x01"),
-            b"R.",
-        ]
+    arguments = (b"h\x01", b"h\x00") if with_mapping else (b"h\x01",)
+    return _memoized_sequence_payload(
+        _HELP_DEFAULTDICT,
+        _constructed_call_operand("string", "Template", _unicode_operand(template)),
+        _constructed_call_operand("string", method_name, *arguments),
+    )
+
+
+def _mutated_template_payload(method_name: str, mutation: bytes, *, benign_first: bool) -> bytes:
+    invocation = _constructed_call_operand("string", method_name, b"h\x01", b"h\x00")
+    return _memoized_sequence_payload(
+        _HELP_DEFAULTDICT,
+        _constructed_call_operand("string", "Template", _unicode_operand("plain text")),
+        (invocation + b"0" if benign_first else b"") + mutation + invocation,
     )
 
 
@@ -1313,95 +1081,39 @@ def _mapping_wrapper_getitem_payload(
     lookup: bool,
     default_factory: bool,
 ) -> bytes:
-    parts = [b"\x80\x04"]
-    if default_factory:
-        parts.extend(
-            [
-                _global_operand("collections", "defaultdict"),
-                _global_operand("builtins", "help"),
-                b"\x85R",
-            ]
-        )
-    else:
-        parts.append(b"}")
-    parts.extend(
-        [
-            b"\x94",
-            b"0",
-            _global_operand(wrapper_module, wrapper_name),
-            _args_tuple(b"h\x00"),
-            b"R",
-        ]
-    )
+    operands = [
+        _HELP_DEFAULTDICT if default_factory else b"}",
+        _constructed_call_operand(wrapper_module, wrapper_name, b"h\x00"),
+    ]
     if lookup:
-        parts.extend(
-            [
-                b"\x94",
-                b"0",
-                _global_operand("operator", "getitem"),
-                _args_tuple(b"h\x01", _unicode_operand("missing")),
-                b"R",
-            ]
-        )
-    parts.append(b".")
-    return b"".join(parts)
+        operands.append(_constructed_call_operand("operator", "getitem", b"h\x01", _unicode_operand("missing")))
+    return _memoized_sequence_payload(*operands)
+
+
+def _chainmap_payload(key: str, lookup: bytes) -> bytes:
+    # Memo slot 0 is assigned before SETITEM. ChainMap and getitem use TUPLE2.
+    first = b"}\x94" + _unicode_operand(key) + _unicode_operand("safe") + b"s0"
+    chain = _global_operand("collections", "ChainMap") + b"h\x00h\x01\x86R"
+    return _memoized_sequence_payload(first + _HELP_DEFAULTDICT, chain, lookup)
 
 
 def _chainmap_shadowed_defaultdict_getitem_payload() -> bytes:
-    return b"".join(
-        [
-            b"\x80\x04",
-            b"}",
-            b"\x94",
-            _unicode_operand("present"),
-            _unicode_operand("safe"),
-            b"s",
-            b"0",
-            _global_operand("collections", "defaultdict"),
-            _global_operand("builtins", "help"),
-            b"\x85R",
-            b"\x94",
-            b"0",
-            _global_operand("collections", "ChainMap"),
-            b"h\x00",
-            b"h\x01",
-            b"\x86R",
-            b"\x94",
-            b"0",
-            _global_operand("operator", "getitem"),
-            b"h\x02",
-            _unicode_operand("present"),
-            b"\x86R.",
-        ]
-    )
+    lookup = _global_operand("operator", "getitem") + b"h\x02" + _unicode_operand("present") + b"\x86R"
+    return _chainmap_payload("present", lookup)
 
 
 def _chainmap_defaultdict_str_format_payload(*, key: str, format_string: str) -> bytes:
-    return b"".join(
-        [
-            b"\x80\x04",
-            b"}",
-            b"\x94",
-            _unicode_operand(key),
-            _unicode_operand("safe"),
-            b"s",
-            b"0",
-            _global_operand("collections", "defaultdict"),
-            _global_operand("builtins", "help"),
-            b"\x85R",
-            b"\x94",
-            b"0",
-            _global_operand("collections", "ChainMap"),
-            b"h\x00",
-            b"h\x01",
-            b"\x86R",
-            b"\x94",
-            b"0",
-            _global_operand("builtins", "str.format"),
-            _args_tuple(_unicode_operand(format_string), b"h\x02"),
-            b"R.",
-        ]
-    )
+    lookup = _constructed_call_operand("builtins", "str.format", _unicode_operand(format_string), b"h\x02")
+    return _chainmap_payload(key, lookup)
+
+
+def _memoized_outer_dict(value: bytes) -> bytes:
+    return b"}\x94" + _unicode_operand("present") + value + b"s0"
+
+
+def _nested_defaultdict_format_payload(*, method_name: str, template: str) -> bytes:
+    lookup = _constructed_call_operand("builtins", method_name, _unicode_operand(template), b"h\x01")
+    return _memoized_sequence_payload(_HELP_DEFAULTDICT, _memoized_outer_dict(b"h\x00") + lookup)
 
 
 def _nested_defaultdict_str_format_payload() -> bytes:
@@ -1409,26 +1121,9 @@ def _nested_defaultdict_str_format_payload() -> bytes:
 
 
 def _nested_setitems_defaultdict_str_format_payload() -> bytes:
-    return b"".join(
-        [
-            b"\x80\x04",
-            _global_operand("collections", "defaultdict"),
-            _global_operand("builtins", "help"),
-            b"\x85R",
-            b"\x94",
-            b"0",
-            b"}",
-            b"\x94",
-            b"(",
-            _unicode_operand("present"),
-            b"h\x00",
-            b"u",
-            b"0",
-            _global_operand("builtins", "str.format"),
-            _args_tuple(_unicode_operand("{0[present][missing]}"), b"h\x01"),
-            b"R.",
-        ]
-    )
+    outer = b"}\x94(" + _unicode_operand("present") + b"h\x00u0"
+    lookup = _constructed_call_operand("builtins", "str.format", _unicode_operand("{0[present][missing]}"), b"h\x01")
+    return _memoized_sequence_payload(_HELP_DEFAULTDICT, outer + lookup)
 
 
 def _nested_defaultdict_format_map_payload() -> bytes:
@@ -1436,117 +1131,42 @@ def _nested_defaultdict_format_map_payload() -> bytes:
 
 
 def _nested_defaultdict_formatter_payload(method_name: str) -> bytes:
-    parts = [
-        b"\x80\x04",
-        _global_operand("string", "Formatter"),
-        b")R",
-        b"\x94",
-        b"0",
-        _global_operand("collections", "defaultdict"),
-        _global_operand("builtins", "help"),
-        b"\x85R",
-        b"\x94",
-        b"0",
-        b"}",
-        b"\x94",
-        _unicode_operand("present"),
-        b"h\x01",
-        b"s",
-        b"0",
-        _global_operand("string", f"Formatter.{method_name}"),
-    ]
-    arguments = [b"h\x00", _unicode_operand("{present[missing]}"), b"N", b"h\x02"]
-    if method_name == "_vformat":
-        arguments.extend([b"\x8f", b"K\x02"])
-    parts.extend([_args_tuple(*arguments), b"R."])
-    return b"".join(parts)
+    lookup = _formatter_call_operand(method_name, "{present[missing]}", b"h\x02")
+    return _memoized_sequence_payload(
+        _constructed_call_operand("string", "Formatter"),
+        _HELP_DEFAULTDICT,
+        _memoized_outer_dict(b"h\x01") + lookup,
+    )
 
 
 def _nested_wrapped_defaultdict_str_format_payload(wrapper_module: str, wrapper_name: str) -> bytes:
-    return b"".join(
-        [
-            b"\x80\x04",
-            _global_operand("collections", "defaultdict"),
-            _global_operand("builtins", "help"),
-            b"\x85R",
-            b"\x94",
-            b"0",
-            b"}",
-            b"\x94",
-            _unicode_operand("present"),
-            b"h\x00",
-            b"s",
-            b"0",
-            _global_operand(wrapper_module, wrapper_name),
-            _args_tuple(b"h\x01"),
-            b"R",
-            b"\x94",
-            b"0",
-            _global_operand("builtins", "str.format"),
-            _args_tuple(_unicode_operand("{0[present][missing]}"), b"h\x02"),
-            b"R.",
-        ]
+    wrapper = _constructed_call_operand(wrapper_module, wrapper_name, b"h\x01")
+    return _memoized_sequence_payload(
+        _HELP_DEFAULTDICT,
+        _memoized_outer_dict(b"h\x00") + wrapper,
+        _constructed_call_operand("builtins", "str.format", _unicode_operand("{0[present][missing]}"), b"h\x02"),
     )
 
 
 def _memoized_nested_defaultdict_str_format_payload() -> bytes:
-    return b"".join(
-        [
-            b"\x80\x04",
-            b"}",
-            b"\x94",
-            b"0",
-            b"}",
-            b"\x94",
-            _unicode_operand("present"),
-            b"h\x00",
-            b"s",
-            b"0",
-            b"h\x00",
-            _unicode_operand("nested"),
-            _global_operand("collections", "defaultdict"),
-            _global_operand("builtins", "help"),
-            b"\x85R",
-            b"s",
-            b"0",
-            _global_operand("builtins", "str.format"),
-            _args_tuple(_unicode_operand("{0[present][nested][missing]}"), b"h\x01"),
-            b"R.",
-        ]
+    update = b"h\x00" + _unicode_operand("nested") + _HELP_DEFAULTDICT + b"s0"
+    lookup = _constructed_call_operand(
+        "builtins", "str.format", _unicode_operand("{0[present][nested][missing]}"), b"h\x01"
     )
+    return _memoized_sequence_payload(b"}", _memoized_outer_dict(b"h\x00") + update + lookup)
 
 
 def _deep_mapping_proxy_defaultdict_getitem_payload(depth: int) -> bytes:
     if not 1 <= depth <= 255:
         raise ValueError("depth must fit one-byte memo references")
 
-    parts = [
-        b"\x80\x04",
-        _global_operand("collections", "defaultdict"),
-        _global_operand("builtins", "help"),
-        b"\x85R",
-        b"\x94",
-    ]
+    operands = [_HELP_DEFAULTDICT]
     for memo_index in range(depth):
-        parts.extend(
-            [
-                b"0",
-                _global_operand("types", "MappingProxyType"),
-                b"h" + bytes([memo_index]),
-                b"\x85R",
-                b"\x94",
-            ]
-        )
-    parts.extend(
-        [
-            b"0",
-            _global_operand("operator", "getitem"),
-            b"h" + bytes([depth]),
-            _unicode_operand("missing"),
-            b"\x86R.",
-        ]
+        operands.append(_constructed_call_operand("types", "MappingProxyType", b"h" + bytes([memo_index])))
+    operands.append(
+        _global_operand("operator", "getitem") + b"h" + bytes([depth]) + _unicode_operand("missing") + b"\x86R"
     )
-    return b"".join(parts)
+    return _memoized_sequence_payload(*operands)
 
 
 def _ipaddress_format_payload() -> bytes:
@@ -1736,12 +1356,8 @@ def test_scan_bytes_retains_callable_aliases_at_import_reference_limit() -> None
         "repr",
         "round",
     ]
-    parts = [b"\x80\x04"]
-    for name in benign_builtins:
-        parts.extend([_global_operand("builtins", name), b"0"])
-    parts.extend([_global_operand("builtins", "help"), _args_tuple(_unicode_operand("os")), b"R."])
-
-    report = scan_bytes(b"".join(parts), source="import-reference-limit-help-alias-rce.pkl")
+    payload = _builtins_help_payload_after_import_prefix(benign_builtins)
+    report = scan_bytes(payload, source="import-reference-limit-help-alias-rce.pkl")
 
     _assert_malicious_help_import(report)
 
@@ -4474,12 +4090,7 @@ def test_scan_bytes_blocks_sitebuiltins_helper_callable_instance_import_rce(tmp_
         for invocation in report.metadata.get("callable_invocations", [])
     )
 
-    assert not marker.exists()
-    child_code = _SHADOW_HELP_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="shadow-help")
 
 
 def test_scan_bytes_blocks_builtins_help_singleton_import_rce(tmp_path: Path) -> None:
@@ -4494,12 +4105,7 @@ def test_scan_bytes_blocks_builtins_help_singleton_import_rce(tmp_path: Path) ->
     assert call_graph_finding.details["invocation_import_reference"] == "builtins.help"
     assert call_graph_finding.details["opcode"] == "REDUCE"
 
-    assert not marker.exists()
-    child_code = _SHADOW_HELP_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="shadow-help")
 
 
 def test_scan_bytes_keeps_callable_invocation_aliases_at_import_reference_budget() -> None:
@@ -4726,30 +4332,25 @@ def test_scan_bytes_blocks_iter_callable_sentinel_consumption_rce(tmp_path: Path
         for invocation in report.metadata.get("callable_invocations", [])
     )
 
-    assert not marker.exists()
-    child_code = _EMPTY_LIST_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected=[])
 
 
 # The unpickler stores iter(help, "stop") in memo slot 0. Its first call
 # to help imports pydoc. The receiver type and argument position determine
 # whether the iterator is consumed during unpickling.
 _ITERATOR = b"h\x00"
-_ITERATOR_PREFIX = b"\x80\x04" + _help_iterator_operand()
+_UNCONSUMED_ITERATOR = _memoized_sequence_payload(_HELP_ITERATOR)
 
 
 def _iterator_case(
     module: str, name: str, *operands: bytes, consume_with: str | None = None, outcome: str = "imported"
 ) -> tuple[str, bytes, str]:
     label = f"{module}.{name}-{len(operands)}"
-    payload = _ITERATOR_PREFIX + b"\x940" + _constructed_call_operand(module, name, *operands)
+    calls = [_HELP_ITERATOR, _constructed_call_operand(module, name, *operands)]
     if consume_with is not None:
         label += f"-{consume_with}"
-        payload += b"\x940" + _constructed_call_operand("builtins", consume_with, b"h\x01")
-    return label, payload + b".", outcome
+        calls.append(_constructed_call_operand("builtins", consume_with, b"h\x01"))
+    return label, _memoized_sequence_payload(*calls), outcome
 
 
 _WRAPPERS: list[tuple[str, str, tuple[bytes, ...]]] = [
@@ -4767,7 +4368,7 @@ _WRAPPERS: list[tuple[str, str, tuple[bytes, ...]]] = [
 # control and wrapper. The other eager reducers feed the same zero-argument
 # help invocation into source analysis.
 _ITERATOR_CALL_GRAPH_CASES = [
-    ("unconsumed", _ITERATOR_PREFIX + b".", "returned"),
+    ("unconsumed", _UNCONSUMED_ITERATOR, "returned"),
     _iterator_case("builtins", "next", _ITERATOR),
     _iterator_case("builtins", "next", _ITERATOR, _unicode_operand("fallback")),
     _iterator_case("collections", "deque", _ITERATOR),
@@ -5018,7 +4619,7 @@ for label, payload, expected in json.loads((module_dir / "cases.json").read_text
     assert observed == expected, (label, observed, expected)
     assert PydocImported.attempted == (expected == "imported"), label
 """
-    iterator = _ITERATOR_PREFIX + b"."
+    iterator = _UNCONSUMED_ITERATOR
     _assert_isolated_python(tmp_path, [sys.executable, "-I", "-c", script, str(tmp_path), iterator.hex()])
 
 
@@ -5125,12 +4726,7 @@ def test_scan_bytes_blocks_future_done_callback_rce(tmp_path: Path) -> None:
 
     _assert_malicious_help_invocation(report, 1)
 
-    assert not marker.exists()
-    child_code = _NONE_RESULT_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected=None)
 
 
 def test_scan_bytes_blocks_done_future_add_callback_rce(tmp_path: Path) -> None:
@@ -5142,12 +4738,7 @@ def test_scan_bytes_blocks_done_future_add_callback_rce(tmp_path: Path) -> None:
 
     _assert_malicious_help_invocation(report, 1)
 
-    assert not marker.exists()
-    child_code = _NONE_RESULT_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected=None)
 
 
 def test_scan_bytes_keeps_future_pending_callback_lazy(tmp_path: Path) -> None:
@@ -5454,12 +5045,7 @@ def test_scan_bytes_blocks_defaultdict_factory_getitem_rce(tmp_path: Path) -> No
         for invocation in report.metadata.get("callable_invocations", [])
     )
 
-    assert not marker.exists()
-    child_code = _FACTORY_VALUE_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="factory-value")
 
 
 @pytest.mark.parametrize(
@@ -5490,12 +5076,7 @@ def test_scan_bytes_blocks_defaultdict_method_factory_rce(
 
     _assert_malicious_help_invocation(report, 0)
 
-    assert not marker.exists()
-    child_code = _FACTORY_VALUE_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="factory-value")
 
 
 @pytest.mark.parametrize(
@@ -5525,12 +5106,7 @@ def test_scan_bytes_blocks_mapping_wrapper_defaultdict_factory_rce(
 
     _assert_malicious_help_invocation(report, 0)
 
-    assert not marker.exists()
-    child_code = _FACTORY_VALUE_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="factory-value")
 
 
 @pytest.mark.parametrize(
@@ -5580,13 +5156,8 @@ def test_scan_bytes_keeps_mapping_wrapper_plain_dict_lookup_clean(
 
 
 def test_scan_bytes_keeps_chainmap_shadowed_defaultdict_lookup_clean(tmp_path: Path) -> None:
-    module_dir, marker = _module_dir_and_marker_path(tmp_path, "chainmap_shadowed_defaultdict_marker")
-    (module_dir / "pydoc.py").write_text(
-        "from pathlib import Path\n"
-        f"Path({str(marker)!r}).write_text('pydoc-owned')\n"
-        "def help(*args, **kwargs):\n"
-        "    return 'factory-value'\n",
-        encoding="utf-8",
+    module_dir, marker = _write_pydoc_help_result(
+        tmp_path, "chainmap_shadowed_defaultdict_marker", "pydoc-owned", "factory-value"
     )
     payload = _chainmap_shadowed_defaultdict_getitem_payload()
 
@@ -5610,12 +5181,7 @@ def test_scan_bytes_blocks_deep_mapping_proxy_defaultdict_factory_rce(tmp_path: 
 
     _assert_malicious_help_invocation(report, 0)
 
-    assert not marker.exists()
-    child_code = _FACTORY_VALUE_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="factory-value")
 
 
 def test_scan_bytes_blocks_format_map_defaultdict_factory_rce(tmp_path: Path) -> None:
@@ -5634,12 +5200,7 @@ def test_scan_bytes_blocks_format_map_defaultdict_factory_rce(tmp_path: Path) ->
 
     _assert_malicious_help_invocation(report, 0)
 
-    assert not marker.exists()
-    child_code = _FACTORY_VALUE_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="factory-value")
 
 
 @pytest.mark.parametrize("format_string", ["", "plain text", "{{x}}"])
@@ -5676,13 +5237,8 @@ def test_scan_bytes_keeps_non_lookup_str_format_defaultdict_cases_clean(
 
 
 def test_scan_bytes_keeps_str_format_chainmap_shadowed_defaultdict_lookup_clean(tmp_path: Path) -> None:
-    module_dir, marker = _module_dir_and_marker_path(tmp_path, "str_format_chainmap_shadowed_defaultdict_marker")
-    (module_dir / "pydoc.py").write_text(
-        "from pathlib import Path\n"
-        f"Path({str(marker)!r}).write_text('pydoc-owned')\n"
-        "def help(*args, **kwargs):\n"
-        "    return 'factory-value'\n",
-        encoding="utf-8",
+    module_dir, marker = _write_pydoc_help_result(
+        tmp_path, "str_format_chainmap_shadowed_defaultdict_marker", "pydoc-owned", "factory-value"
     )
     payload = _chainmap_defaultdict_str_format_payload(key="present", format_string="{0[present]}")
 
@@ -5706,12 +5262,7 @@ def test_scan_bytes_blocks_nested_str_format_defaultdict_lookup_rce(tmp_path: Pa
 
     _assert_malicious_help_invocation(report, 0)
 
-    assert not marker.exists()
-    child_code = _FACTORY_VALUE_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="factory-value")
 
 
 def test_scan_bytes_blocks_nested_setitems_str_format_defaultdict_lookup_rce(tmp_path: Path) -> None:
@@ -5725,12 +5276,7 @@ def test_scan_bytes_blocks_nested_setitems_str_format_defaultdict_lookup_rce(tmp
 
     _assert_malicious_help_invocation(report, 0)
 
-    assert not marker.exists()
-    child_code = _FACTORY_VALUE_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="factory-value")
 
 
 def test_scan_bytes_blocks_nested_format_map_defaultdict_lookup_rce(tmp_path: Path) -> None:
@@ -5744,12 +5290,7 @@ def test_scan_bytes_blocks_nested_format_map_defaultdict_lookup_rce(tmp_path: Pa
 
     _assert_malicious_help_invocation(report, 0)
 
-    assert not marker.exists()
-    child_code = _FACTORY_VALUE_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="factory-value")
 
 
 @pytest.mark.parametrize("method_name", ["vformat", "_vformat"])
@@ -5764,45 +5305,8 @@ def test_scan_bytes_blocks_nested_formatter_defaultdict_lookup_rce(tmp_path: Pat
 
     _assert_malicious_help_invocation(report, 0)
 
-    assert not marker.exists()
-    expected_result = "('factory-value', 0)" if method_name == "_vformat" else "'factory-value'"
-    child_code = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-expected_result = sys.argv[5]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if repr(result) != expected_result:
-    raise SystemExit(f"expected factory value result, got {result!r}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-    _assert_isolated_python(
-        tmp_path,
-        [
-            sys.executable,
-            "-c",
-            child_code,
-            str(module_dir),
-            str(marker),
-            payload.hex(),
-            marker_content,
-            expected_result,
-        ],
-    )
-    assert marker.read_text() == marker_content
+    expected = ("factory-value", 0) if method_name == "_vformat" else "factory-value"
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected=expected)
 
 
 @pytest.mark.parametrize(
@@ -5824,12 +5328,7 @@ def test_scan_bytes_blocks_nested_wrapped_str_format_defaultdict_lookup_rce(
 
     _assert_malicious_help_invocation(report, 0)
 
-    assert not marker.exists()
-    child_code = _FACTORY_VALUE_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="factory-value")
 
 
 def test_scan_bytes_blocks_memoized_nested_str_format_defaultdict_lookup_rce(tmp_path: Path) -> None:
@@ -5843,12 +5342,7 @@ def test_scan_bytes_blocks_memoized_nested_str_format_defaultdict_lookup_rce(tmp
 
     _assert_malicious_help_invocation(report, 0)
 
-    assert not marker.exists()
-    child_code = _FACTORY_VALUE_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="factory-value")
 
 
 def test_scan_bytes_blocks_str_format_unicode_decimal_chainmap_lookup_rce(tmp_path: Path) -> None:
@@ -5862,24 +5356,14 @@ def test_scan_bytes_blocks_str_format_unicode_decimal_chainmap_lookup_rce(tmp_pa
 
     _assert_malicious_help_invocation(report, 0)
 
-    assert not marker.exists()
-    child_code = _FACTORY_VALUE_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="factory-value")
 
 
 def test_scan_bytes_keeps_str_format_oversized_decimal_chainmap_lookup_clean(tmp_path: Path) -> None:
-    module_dir, marker = _module_dir_and_marker_path(tmp_path, "str_format_oversized_decimal_chainmap_marker")
-    oversized_decimal_key = str(2**64)
-    (module_dir / "pydoc.py").write_text(
-        "from pathlib import Path\n"
-        f"Path({str(marker)!r}).write_text('pydoc-owned')\n"
-        "def help(*args, **kwargs):\n"
-        "    return 'factory-value'\n",
-        encoding="utf-8",
+    module_dir, marker = _write_pydoc_help_result(
+        tmp_path, "str_format_oversized_decimal_chainmap_marker", "pydoc-owned", "factory-value"
     )
+    oversized_decimal_key = str(2**64)
     payload = _chainmap_defaultdict_str_format_payload(
         key=oversized_decimal_key,
         format_string=f"{{0[{oversized_decimal_key}]}}",
@@ -5936,15 +5420,10 @@ def test_scan_bytes_blocks_str_format_newer_unicode_decimal_chainmap_lookup_rce(
 
 @pytest.mark.skipif(sys.version_info >= (3, 12), reason="newer Unicode decimal digit is supported from Python 3.12")
 def test_scan_bytes_keeps_str_format_newer_unicode_decimal_chainmap_lookup_clean(tmp_path: Path) -> None:
-    module_dir, marker = _module_dir_and_marker_path(tmp_path, "str_format_newer_unicode_decimal_chainmap_clean_marker")
-    newer_decimal_key = "\U00011f50"
-    (module_dir / "pydoc.py").write_text(
-        "from pathlib import Path\n"
-        f"Path({str(marker)!r}).write_text('pydoc-owned')\n"
-        "def help(*args, **kwargs):\n"
-        "    return 'factory-value'\n",
-        encoding="utf-8",
+    module_dir, marker = _write_pydoc_help_result(
+        tmp_path, "str_format_newer_unicode_decimal_chainmap_clean_marker", "pydoc-owned", "factory-value"
     )
+    newer_decimal_key = "\U00011f50"
     payload = _chainmap_defaultdict_str_format_payload(
         key=newer_decimal_key,
         format_string=f"{{0[{newer_decimal_key}]}}",
@@ -5970,11 +5449,7 @@ def test_scan_bytes_runtime_blocks_str_format_newer_unicode_decimal_chainmap_loo
         key=newer_decimal_key,
         format_string=f"{{0[{newer_decimal_key}]}}",
     )
-    child_code = _FACTORY_VALUE_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="factory-value")
 
 
 def test_scan_bytes_keeps_format_map_defaultdict_bytes_receiver_clean() -> None:
@@ -6005,12 +5480,7 @@ def test_scan_bytes_blocks_operator_percent_defaultdict_factory_rce(tmp_path: Pa
 
     _assert_malicious_help_invocation(report, 0)
 
-    assert not marker.exists()
-    child_code = _FACTORY_VALUE_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="factory-value")
 
 
 @pytest.mark.parametrize("operator_name", ["mod", "imod"])
@@ -6034,13 +5504,7 @@ def _assert_template_raw_unicode_lookup(
     expected_result: str,
     lookup: bool,
 ) -> None:
-    module_dir, marker = _module_dir_and_marker_path(tmp_path, "unicode_factory_marker")
-    (module_dir / "pydoc.py").write_text(
-        "from pathlib import Path\n"
-        f"Path({str(marker)!r}).write_text('pydoc-owned')\n"
-        "def help(*args, **kwargs):\n    return 'factory-value'\n",
-        encoding="utf-8",
-    )
+    module_dir, marker = _write_pydoc_help_result(tmp_path, "unicode_factory_marker", "pydoc-owned", "factory-value")
     placeholder = "raw-unicode-template"
     payload = _builtins_help_defaultdict_template_payload(method_name, placeholder)
     operand = _unicode_operand(placeholder)
@@ -6149,12 +5613,7 @@ def test_scan_bytes_blocks_template_defaultdict_factory_rce(tmp_path: Path, meth
 
     _assert_malicious_help_invocation(report, 0)
 
-    assert not marker.exists()
-    child_code = _FACTORY_VALUE_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="factory-value")
 
 
 @pytest.mark.parametrize(
@@ -6998,12 +6457,8 @@ assert marker.read_text() == "factory-called"
 def test_template_cached_regex_program_and_data_are_authenticated(
     tmp_path: Path, method_name: str, customization: str
 ) -> None:
-    module_dir, marker = _module_dir_and_marker_path(tmp_path, "regex_factory_marker")
+    module_dir, marker = _write_template_factory_module(tmp_path, "regex_factory_marker")
     scan_marker = tmp_path / "regex_inspection_marker"
-    (module_dir / "pydoc.py").write_text(
-        f"from pathlib import Path\nPath({str(marker)!r}).write_text('factory-called')\n"
-        "def help(*args, **kwargs):\n    return 'factory-value'\n"
-    )
     literal = "$$" if customization == "groups" else "plain text"
     payload = _builtins_help_defaultdict_template_payload(method_name, literal)
     child_code = r"""
@@ -7284,18 +6739,6 @@ def test_scan_bytes_rejects_built_template_instance_pattern(
     tmp_path: Path, method_name: str, benign_first: bool
 ) -> None:
     module_dir, marker = _write_template_factory_module(tmp_path, "instance_pattern_marker")
-    invocation = _global_operand("string", method_name) + _args_tuple(b"h\x01", b"h\x00") + b"R"
-    setup = b"".join(
-        [
-            b"\x80\x04",
-            _global_operand("collections", "defaultdict"),
-            _global_operand("builtins", "help"),
-            b"\x85R\x940",
-            _global_operand("string", "Template"),
-            _args_tuple(_unicode_operand("plain text")),
-            b"R\x940",
-        ]
-    )
     pattern = r"(?P<named>.+)|(?P<braced>(?!))|(?P<escaped>(?!))|(?P<invalid>(?!))"
     override = b"".join(
         [
@@ -7306,7 +6749,7 @@ def test_scan_bytes_rejects_built_template_instance_pattern(
             b"Rsb0",
         ]
     )
-    payload = setup + (invocation + b"0" if benign_first else b"") + override + invocation + b"."
+    payload = _mutated_template_payload(method_name, override, benign_first=benign_first)
     child_code = """
 import pickle
 import string
@@ -7350,18 +6793,6 @@ def test_scan_bytes_rejects_template_mutation_without_build(
     tmp_path: Path, method_name: str, benign_first: bool, mutation: str
 ) -> None:
     module_dir, marker = _write_template_factory_module(tmp_path, "non_build_marker")
-    invocation = _global_operand("string", method_name) + _args_tuple(b"h\x01", b"h\x00") + b"R"
-    setup = b"".join(
-        [
-            b"\x80\x04",
-            _global_operand("collections", "defaultdict"),
-            _global_operand("builtins", "help"),
-            b"\x85R\x940",
-            _global_operand("string", "Template"),
-            _args_tuple(_unicode_operand("plain text")),
-            b"R\x940",
-        ]
-    )
     setter_args = _args_tuple(b"h\x01", _unicode_operand("template"), _unicode_operand("$missing"))
     mutations = {
         "object_setattr": b"cbuiltins\nobject.__setattr__\n" + setter_args + b"R0",
@@ -7388,7 +6819,7 @@ def test_scan_bytes_rejects_template_mutation_without_build(
             + b"R0"
         ),
     }
-    payload = setup + (invocation + b"0" if benign_first else b"") + mutations[mutation] + invocation + b"."
+    payload = _mutated_template_payload(method_name, mutations[mutation], benign_first=benign_first)
     assert all(opcode.name != "BUILD" for opcode, _argument, _position in pickletools.genops(payload))
     child_code = """
 import pickle
@@ -7844,26 +7275,21 @@ def test_scan_bytes_blocks_formatter_vformat_defaultdict_factory_rce(tmp_path: P
         tmp_path, "formatter_vformat_defaultdict_factory_marker", marker_content, "factory-value"
     )
 
-    factory_only_payload = _builtins_help_defaultdict_formatter_vformat_payload(lookup=False)
+    factory_only_payload = _builtins_help_defaultdict_formatter_payload("vformat", lookup=False)
     report = scan_bytes(factory_only_payload, source="formatter-vformat-defaultdict-factory-only.pkl")
 
     assert report.verdict == SafetyVerdict.CLEAN
 
-    payload = _builtins_help_defaultdict_formatter_vformat_payload(lookup=True)
+    payload = _builtins_help_defaultdict_formatter_payload("vformat", lookup=True)
     report = scan_bytes(payload, source="formatter-vformat-defaultdict-factory-rce.pkl")
 
     _assert_malicious_help_invocation(report, 0)
 
-    assert not marker.exists()
-    child_code = _FACTORY_VALUE_ORACLE
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected="factory-value")
 
 
 def test_scan_bytes_keeps_formatter_vformat_defaultdict_without_live_fields_clean() -> None:
-    payload = _builtins_help_defaultdict_formatter_vformat_payload(lookup=True, format_string="{{x}}")
+    payload = _builtins_help_defaultdict_formatter_payload("vformat", lookup=True, format_string="{{x}}")
 
     report = scan_bytes(payload, source="formatter-vformat-defaultdict-no-live-field.pkl")
 
@@ -7876,47 +7302,21 @@ def test_scan_bytes_blocks_formatter_private_vformat_defaultdict_factory_rce(tmp
         tmp_path, "formatter_private_vformat_defaultdict_factory_marker", marker_content, "factory-value"
     )
 
-    factory_only_payload = _builtins_help_defaultdict_formatter_private_vformat_payload(lookup=False)
+    factory_only_payload = _builtins_help_defaultdict_formatter_payload("_vformat", lookup=False)
     report = scan_bytes(factory_only_payload, source="formatter-private-vformat-defaultdict-factory-only.pkl")
 
     assert report.verdict == SafetyVerdict.CLEAN
 
-    payload = _builtins_help_defaultdict_formatter_private_vformat_payload(lookup=True)
+    payload = _builtins_help_defaultdict_formatter_payload("_vformat", lookup=True)
     report = scan_bytes(payload, source="formatter-private-vformat-defaultdict-factory-rce.pkl")
 
     _assert_malicious_help_invocation(report, 0)
 
-    assert not marker.exists()
-    child_code = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if result != ("factory-value", 0):
-    raise SystemExit(f"expected private vformat result tuple, got {result!r}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-    _assert_isolated_python(
-        tmp_path, [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content]
-    )
-    assert marker.read_text() == marker_content
+    _assert_pydoc_result(tmp_path, module_dir, marker, payload, marker_content, expected=("factory-value", 0))
 
 
 def test_scan_bytes_keeps_formatter_private_vformat_defaultdict_without_live_fields_clean() -> None:
-    payload = _builtins_help_defaultdict_formatter_private_vformat_payload(lookup=True, format_string="{{x}}")
+    payload = _builtins_help_defaultdict_formatter_payload("_vformat", lookup=True, format_string="{{x}}")
 
     report = scan_bytes(payload, source="formatter-private-vformat-defaultdict-no-live-field.pkl")
 
@@ -8324,6 +7724,7 @@ def test_calls_in_function_reuses_getattr_assignment_candidates(monkeypatch: pyt
 def bridge(target, command, fallback):
     callback = getattr(target, command, fallback)
     callback(command)
+    callback(1)
 """
     )
     bridge = module.body[0]
@@ -8351,7 +7752,7 @@ def bridge(target, command, fallback):
         {},
     )
 
-    assert "builtins.getattr.__call__" in resolved_calls
+    assert resolved_calls == ("getattr", "builtins.getattr.__call__", "fallback")
     assert calls == 1
 
 
@@ -9610,7 +9011,12 @@ def _custom_meta_path_finder(module_name: str, marker: Path) -> Any:
     return CustomMetaPathFinder()
 
 
-_SHADOW_HELP_ORACLE = """
+def _assert_pydoc_result(
+    tmp_path: Path, module_dir: Path, marker: Path, payload: bytes, marker_content: str, *, expected: object
+) -> None:
+    assert not marker.exists()
+    child_code = """
+import ast
 import pickle
 import sys
 from pathlib import Path
@@ -9619,91 +9025,29 @@ module_dir = Path(sys.argv[1])
 marker = Path(sys.argv[2])
 payload = bytes.fromhex(sys.argv[3])
 marker_content = sys.argv[4]
+expected = ast.literal_eval(sys.argv[5])
 
 if marker.exists():
     raise SystemExit("marker already exists before pickle execution")
 sys.path.insert(0, str(module_dir))
 sys.modules.pop("pydoc", None)
 result = pickle.loads(payload)
-if result != "shadow-help":
-    raise SystemExit(f"expected shadow help result, got {result!r}")
+# Formatter._vformat returns a tuple ending in 0, which compares equal to False.
+if expected is None:
+    if result is not None:
+        raise SystemExit(f"unexpected result {result!r}")
+elif result != expected or repr(result) != repr(expected):
+    raise SystemExit(f"expected {expected!r}, got {result!r}")
 if not marker.exists():
     raise SystemExit("marker was not written")
 if marker.read_text() != marker_content:
     raise SystemExit("marker content mismatch")
 """
-
-
-_EMPTY_LIST_ORACLE = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if result != []:
-    raise SystemExit(f"expected empty list result, got {result!r}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-
-
-_FACTORY_VALUE_ORACLE = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if result != "factory-value":
-    raise SystemExit(f"expected factory value result, got {result!r}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
-
-
-_NONE_RESULT_ORACLE = """
-import pickle
-import sys
-from pathlib import Path
-
-module_dir = Path(sys.argv[1])
-marker = Path(sys.argv[2])
-payload = bytes.fromhex(sys.argv[3])
-marker_content = sys.argv[4]
-
-if marker.exists():
-    raise SystemExit("marker already exists before pickle execution")
-sys.path.insert(0, str(module_dir))
-sys.modules.pop("pydoc", None)
-result = pickle.loads(payload)
-if result is not None:
-    raise SystemExit(f"unexpected result {result!r}")
-if not marker.exists():
-    raise SystemExit("marker was not written")
-if marker.read_text() != marker_content:
-    raise SystemExit("marker content mismatch")
-"""
+    _assert_isolated_python(
+        tmp_path,
+        [sys.executable, "-c", child_code, str(module_dir), str(marker), payload.hex(), marker_content, repr(expected)],
+    )
+    assert marker.read_text() == marker_content
 
 
 _SAFE_LOOKUP_ORACLE = """
@@ -9839,15 +9183,7 @@ assert any(notice.code == "call_graph_source_unavailable" for notice in limited.
 def _assert_isolated_python(tmp_path: Path, command: list[str]) -> None:
     # A shared pytest worker parent can exceed the import-cache inspection budget.
     with TemporaryDirectory(prefix="isolated-python-", dir=tmp_path) as cwd:
-        result = subprocess.run(
-            command,
-            cwd=cwd,
-            env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        result = _run_python_subprocess(command, cwd=Path(cwd))
     assert result.returncode == 0, result.stderr
 
 
@@ -9877,43 +9213,12 @@ def _is_module_attribute_guard(statement: ast.stmt, *, module_name: str, attribu
     )
 
 
-def _nested_defaultdict_format_payload(*, method_name: str, template: str) -> bytes:
-    return b"".join(
-        [
-            b"\x80\x04",
-            _global_operand("collections", "defaultdict"),
-            _global_operand("builtins", "help"),
-            b"\x85R",
-            b"\x94",
-            b"0",
-            b"}",
-            b"\x94",
-            _unicode_operand("present"),
-            b"h\x00",
-            b"s",
-            b"0",
-            _global_operand("builtins", method_name),
-            _args_tuple(_unicode_operand(template), b"h\x01"),
-            b"R.",
-        ]
-    )
-
-
 def _write_template_factory_module(tmp_path: Path, marker_name: str) -> tuple[Path, Path]:
-    module_dir = tmp_path / "modules"
-    module_dir.mkdir()
-    marker = tmp_path / marker_name
-    (module_dir / "pydoc.py").write_text(
-        f"from pathlib import Path\nPath({str(marker)!r}).write_text('factory-called')\n"
-        "def help(*args, **kwargs):\n    return 'factory-value'\n"
-    )
-    return module_dir, marker
+    return _write_pydoc_help_result(tmp_path, marker_name, "factory-called", "factory-value")
 
 
 def _write_pydoc_help_result(tmp_path: Path, marker_name: str, marker_content: str, result: str) -> tuple[Path, Path]:
-    module_dir = tmp_path / "modules"
-    module_dir.mkdir()
-    marker = tmp_path / marker_name
+    module_dir, marker = _module_dir_and_marker_path(tmp_path, marker_name)
     (module_dir / "pydoc.py").write_text(
         "from pathlib import Path\n"
         f"Path({str(marker)!r}).write_text({marker_content!r})\n"

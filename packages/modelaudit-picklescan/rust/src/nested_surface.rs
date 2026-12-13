@@ -1,17 +1,3 @@
-#[derive(Clone)]
-pub(crate) struct NestedPayloadFinding {
-    pub(crate) encoding: &'static str,
-    pub(crate) payload_size: usize,
-    pub(crate) position: usize,
-    pub(crate) analysis_incomplete: bool,
-    pub(crate) nested_has_execution_opcode: bool,
-    pub(crate) rule_code: &'static str,
-    pub(crate) complete_message: &'static str,
-    pub(crate) incomplete_message: &'static str,
-    pub(crate) why: &'static str,
-    pub(crate) include_limit_when_complete: bool,
-}
-
 #[derive(Default)]
 pub(crate) struct NestedSurfaceOutcome {
     pub(crate) has_critical_finding: bool,
@@ -22,54 +8,12 @@ pub(crate) struct NestedSurfaceOutcome {
 
 impl NestedSurfaceOutcome {
     pub(crate) fn promote_complete_payload(&self, nested_has_execution_opcode: bool) -> bool {
-        self.has_critical_finding
-            || self.incomplete
+        self.should_stop_raw_probe_scan()
             || (self.has_unclassified_execution && nested_has_execution_opcode)
     }
 
     pub(crate) fn should_stop_raw_probe_scan(&self) -> bool {
         self.has_critical_finding || self.incomplete
-    }
-}
-
-pub(crate) fn raw_nested_payload_finding(
-    payload_size: usize,
-    position: usize,
-    analysis_incomplete: bool,
-    nested_has_execution_opcode: bool,
-) -> NestedPayloadFinding {
-    NestedPayloadFinding {
-        encoding: "raw",
-        payload_size,
-        position,
-        analysis_incomplete,
-        nested_has_execution_opcode,
-        rule_code: "S213",
-        complete_message: "Nested pickle payload detected",
-        incomplete_message: "Nested pickle payload exceeds deep-scan byte limit",
-        why: "This pickle contains another serialized pickle payload inside a byte field. Nested payloads can hide code execution paths from shallow scanners.",
-        include_limit_when_complete: true,
-    }
-}
-
-pub(crate) fn encoded_nested_payload_finding(
-    encoding: &'static str,
-    payload_size: usize,
-    position: usize,
-    analysis_incomplete: bool,
-    nested_has_execution_opcode: bool,
-) -> NestedPayloadFinding {
-    NestedPayloadFinding {
-        encoding,
-        payload_size,
-        position,
-        analysis_incomplete,
-        nested_has_execution_opcode,
-        rule_code: if encoding == "base64" { "S601" } else { "S602" },
-        complete_message: "Encoded pickle payload detected",
-        incomplete_message: "Encoded pickle payload exceeds deep-scan byte limit",
-        why: "Encoded nested pickle payloads can hide deserialization gadgets inside apparently inert metadata strings.",
-        include_limit_when_complete: false,
     }
 }
 

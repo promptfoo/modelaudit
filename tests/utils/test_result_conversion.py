@@ -1,7 +1,16 @@
 """Cache compatibility and preservation of security findings."""
 
+from typing import cast
+
+import pytest
+
 from modelaudit.scanners.base import Check, CheckStatus, Issue, IssueSeverity, ScanResult
 from modelaudit.utils.helpers.result_conversion import scan_result_from_dict, scan_result_to_dict
+
+
+def test_missing_serializer_cannot_produce_a_successful_empty_scan() -> None:
+    with pytest.raises(AttributeError, match="to_dict"):
+        scan_result_to_dict(scan_result=cast(ScanResult, object()))
 
 
 def test_cache_preserves_failed_checks_and_rule_identity() -> None:

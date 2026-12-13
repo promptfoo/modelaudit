@@ -30,7 +30,8 @@ import re
 import warnings
 from collections.abc import Iterator
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
@@ -145,40 +146,54 @@ class _StaticAnalysisBudgetExceeded(Exception):
     pass
 
 
-class _StaticMacroAnalysisState(set[int]):
-    def __init__(
-        self,
-        values: set[int] | None = None,
-        remaining_steps: list[int] | None = None,
-        remaining_range_items: list[int] | None = None,
-        preflight_only: bool = False,
-    ):
-        super().__init__(values or ())
-        self.remaining_steps = remaining_steps or [_MAX_STATIC_RENDER_ANALYSIS_STEPS]
-        self.remaining_range_items = remaining_range_items or [_MAX_STATIC_RANGE_PROJECTION_ITEMS]
-        self.preflight_only = preflight_only
+@dataclass
+class _StaticAnalysisBudget:
+    """All branches and macro expansions charge the same parse budget."""
 
-    def consume(self, count: int = 1) -> bool:
-        if count > self.remaining_steps[0]:
-            self.remaining_steps[0] = 0
-            return False
-        self.remaining_steps[0] -= count
-        return True
+    preflight_only: bool
+    remaining_steps: int = dataclass_field(default_factory=lambda: _MAX_STATIC_RENDER_ANALYSIS_STEPS)
+    remaining_range_items: int = dataclass_field(default_factory=lambda: _MAX_STATIC_RANGE_PROJECTION_ITEMS)
 
-    def nested(self, macro_id: int) -> "_StaticMacroAnalysisState":
-        return _StaticMacroAnalysisState(
-            {*self, macro_id},
-            self.remaining_steps,
-            self.remaining_range_items,
-            self.preflight_only,
+    def consume(self, count: int = 1) -> None:
+        if count > self.remaining_steps:
+            raise _StaticAnalysisBudgetExceeded
+        self.remaining_steps -= count
+
+    def consume_range_items(self, count: int) -> None:
+        if count > self.remaining_range_items:
+            raise _StaticAnalysisBudgetExceeded
+        self.remaining_range_items -= count
+
+
+@dataclass
+class _StaticScope:
+    range_aliases: set[str] = dataclass_field(default_factory=lambda: {"range"})
+    int_bindings: dict[str, _StaticIntBinding] = dataclass_field(default_factory=dict)
+    namespaces: dict[str, set[str]] = dataclass_field(default_factory=dict)
+    macros: dict[str, tuple[Any, ...]] = dataclass_field(default_factory=dict)
+    active_macros: frozenset[int] = frozenset()
+
+    def fork(self, *, include_macros: bool = True) -> "_StaticScope":
+        # Names that alias one namespace must still alias each other in the copy.
+        copied: dict[int, set[str]] = {}
+        namespaces: dict[str, set[str]] = {}
+        for name, attrs in self.namespaces.items():
+            if id(attrs) not in copied:
+                copied[id(attrs)] = attrs.copy()
+            namespaces[name] = copied[id(attrs)]
+        return _StaticScope(
+            self.range_aliases.copy(),
+            self.int_bindings.copy(),
+            namespaces,
+            self.macros.copy() if include_macros else {},
+            self.active_macros,
         )
 
-    def consume_range_items(self, count: int) -> bool:
-        if count > self.remaining_range_items[0]:
-            self.remaining_range_items[0] = 0
-            return False
-        self.remaining_range_items[0] -= count
-        return True
+
+@dataclass
+class _StaticContainerPaths:
+    kinds: list[tuple[tuple[str | int | float, ...], str]] = dataclass_field(default_factory=list)
+    leaves: list[tuple[tuple[str | int | float, ...], Any]] = dataclass_field(default_factory=list)
 
 
 class _SandboxRenderBudgetExceeded(Exception):
@@ -496,16 +511,10 @@ class Jinja2TemplateScanner(BaseScanner):
 
     def scan(self, path: str) -> ScanResult:
         """Scan a file for Jinja2 template injection vulnerabilities"""
-        # Standard path and size checks
-        path_check_result = self._check_path(path)
-        if path_check_result:
-            return path_check_result
+        result = self._run_preflight_checks(path)
+        if not result.success or result.has_errors:
+            return result
 
-        size_check = self._check_size_limit(path)
-        if size_check:
-            return size_check
-
-        result = self._create_result()
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size
 
@@ -1861,18 +1870,9 @@ class Jinja2TemplateScanner(BaseScanner):
         return False
 
     def _template_ast_has_oversized_sandbox_range_call(self, parsed: Any, *, preflight_only: bool = False) -> bool:
-        range_aliases = {"range"}
-        int_bindings: dict[str, _StaticIntBinding] = {}
-        namespace_range_attrs: dict[str, set[str]] = {}
-        macro_bindings: dict[str, tuple[Any, ...]] = {}
         try:
             return self._static_node_has_oversized_sandbox_range_call(
-                parsed,
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-                macro_bindings,
-                _StaticMacroAnalysisState(preflight_only=preflight_only),
+                parsed, _StaticScope(), _StaticAnalysisBudget(preflight_only)
             )
         except _StaticAnalysisBudgetExceeded:
             return True
@@ -1880,934 +1880,365 @@ class Jinja2TemplateScanner(BaseScanner):
     def _static_node_has_oversized_sandbox_range_call(
         self,
         node: Any,
-        range_aliases: set[str],
-        int_bindings: dict[str, _StaticIntBinding],
-        namespace_range_attrs: dict[str, set[str]],
-        macro_bindings: dict[str, tuple[Any, ...]],
-        active_macros: set[int],
+        scope: _StaticScope,
+        budget: _StaticAnalysisBudget,
     ) -> bool:
-        if isinstance(active_macros, _StaticMacroAnalysisState) and not active_macros.consume():
-            return True
-        if isinstance(node, jinja2.nodes.Block):
-            block_aliases = set(range_aliases)
-            block_int_bindings = dict(int_bindings)
-            block_namespace_attrs = self._clone_static_namespace_bindings(namespace_range_attrs)
-            inherited_namespace_attrs = dict(block_namespace_attrs)
-            block_macro_bindings = dict(macro_bindings)
-            has_risk = any(
-                self._static_node_has_oversized_sandbox_range_call(
-                    child,
-                    block_aliases,
-                    block_int_bindings,
-                    block_namespace_attrs,
-                    block_macro_bindings,
-                    active_macros,
-                )
-                for child in node.body
-            )
-            if not has_risk:
-                self._propagate_static_namespace_mutations(
-                    namespace_range_attrs,
-                    block_namespace_attrs,
-                    inherited_namespace_attrs,
-                )
-            return has_risk
-
-        if isinstance(node, jinja2.nodes.FilterBlock):
-            if self._static_node_has_oversized_sandbox_range_call(
-                node.filter,
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-                macro_bindings,
-                active_macros,
-            ):
+        budget.consume()
+        visit = self._static_node_has_oversized_sandbox_range_call
+        if isinstance(
+            node, jinja2.nodes.Block | jinja2.nodes.FilterBlock | jinja2.nodes.AssignBlock | jinja2.nodes.With
+        ):
+            if isinstance(node, jinja2.nodes.FilterBlock) and visit(node.filter, scope, budget):
                 return True
-            block_aliases = set(range_aliases)
-            block_int_bindings = dict(int_bindings)
-            block_namespace_attrs = self._clone_static_namespace_bindings(namespace_range_attrs)
-            inherited_namespace_attrs = dict(block_namespace_attrs)
-            block_macro_bindings = dict(macro_bindings)
-            has_risk = any(
-                self._static_node_has_oversized_sandbox_range_call(
-                    child,
-                    block_aliases,
-                    block_int_bindings,
-                    block_namespace_attrs,
-                    block_macro_bindings,
-                    active_macros,
-                )
-                for child in node.body
-            )
-            if not has_risk:
-                self._propagate_static_namespace_mutations(
-                    namespace_range_attrs,
-                    block_namespace_attrs,
-                    inherited_namespace_attrs,
-                )
-            return has_risk
+            if isinstance(node, jinja2.nodes.With):
+                for value in node.values:
+                    if visit(value, scope, budget):
+                        return True
 
-        if isinstance(node, jinja2.nodes.Assign):
-            if self._static_node_has_oversized_sandbox_range_call(
-                node.node,
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-                macro_bindings,
-                active_macros,
-            ):
+            block = scope.fork()
+            inherited = block.namespaces.copy()
+            if isinstance(node, jinja2.nodes.With):
+                for target, value in zip(node.targets, node.values, strict=False):
+                    self._collect_static_range_assignment(target, value, block)
+                    self._collect_static_macro_assignment(target, value, block)
+            if any(visit(child, block, budget) for child in node.body):
                 return True
-            if (
-                isinstance(active_macros, _StaticMacroAnalysisState)
-                and isinstance(node.target, jinja2.nodes.Tuple)
-                and isinstance(node.node, jinja2.nodes.List | jinja2.nodes.Tuple)
-            ):
-                binding_width = (
-                    len(range_aliases)
-                    + len(int_bindings)
-                    + len(macro_bindings)
-                    + sum(len(attrs) for attrs in namespace_range_attrs.values())
-                )
-                if not active_macros.consume(len(node.target.items) * max(1, binding_width)):
-                    return True
-            self._collect_static_range_assignment(
-                node.target,
-                node.node,
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-            )
-            self._collect_static_macro_assignment(
-                node.target,
-                node.node,
-                macro_bindings,
-                namespace_range_attrs,
-                range_aliases,
-            )
+            self._propagate_static_namespace_mutations(scope.namespaces, block.namespaces, inherited)
+            if isinstance(node, jinja2.nodes.AssignBlock):
+                self._clear_static_binding(node.target, scope)
+                if isinstance(node.target, jinja2.nodes.Name):
+                    defined = self._static_defined_binding_key(node.target.name)
+                    scope.range_aliases.add(defined)
+                    scope.macros[defined] = ()
             return False
 
-        if isinstance(node, jinja2.nodes.AssignBlock):
-            block_aliases = set(range_aliases)
-            block_int_bindings = dict(int_bindings)
-            block_namespace_attrs = self._clone_static_namespace_bindings(namespace_range_attrs)
-            inherited_namespace_attrs = dict(block_namespace_attrs)
-            block_macro_bindings = dict(macro_bindings)
-            if any(
-                self._static_node_has_oversized_sandbox_range_call(
-                    child,
-                    block_aliases,
-                    block_int_bindings,
-                    block_namespace_attrs,
-                    block_macro_bindings,
-                    active_macros,
-                )
-                for child in node.body
-            ):
+        if isinstance(node, jinja2.nodes.Assign):
+            if visit(node.node, scope, budget):
                 return True
-            self._propagate_static_namespace_mutations(
-                namespace_range_attrs,
-                block_namespace_attrs,
-                inherited_namespace_attrs,
-            )
-            self._clear_static_range_binding(
-                node.target,
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-            )
-            self._clear_static_macro_binding(node.target, macro_bindings)
-            if isinstance(node.target, jinja2.nodes.Name):
-                range_aliases.add(self._static_defined_binding_key(node.target.name))
-                macro_bindings[self._static_defined_binding_key(node.target.name)] = ()
+            if isinstance(node.target, jinja2.nodes.Tuple) and isinstance(
+                node.node, jinja2.nodes.List | jinja2.nodes.Tuple
+            ):
+                binding_width = (
+                    len(scope.range_aliases)
+                    + len(scope.int_bindings)
+                    + len(scope.macros)
+                    + sum(len(attrs) for attrs in scope.namespaces.values())
+                )
+                budget.consume(len(node.target.items) * max(1, binding_width))
+            self._collect_static_range_assignment(node.target, node.node, scope)
+            self._collect_static_macro_assignment(node.target, node.node, scope)
             return False
 
         if isinstance(node, jinja2.nodes.Macro):
-            macro_target = jinja2.nodes.Name(node.name, "store")
-            self._clear_static_range_binding(
-                macro_target,
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-            )
-            self._clear_static_macro_binding(macro_target, macro_bindings)
-            range_aliases.add(self._static_defined_binding_key(node.name))
-            macro_bindings[self._static_defined_binding_key(node.name)] = ()
-            macro_bindings[node.name] = (node,)
+            self._clear_static_binding(jinja2.nodes.Name(node.name, "store"), scope)
+            defined = self._static_defined_binding_key(node.name)
+            scope.range_aliases.add(defined)
+            scope.macros[defined] = ()
+            scope.macros[node.name] = (node,)
             return False
 
         if isinstance(node, jinja2.nodes.If):
-            if self._static_node_has_oversized_sandbox_range_call(
-                node.test,
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-                macro_bindings,
-                active_macros,
-            ):
+            if visit(node.test, scope, budget):
                 return True
             condition = self._constant_condition_value(node.test)
             if condition is True:
-                return any(
-                    self._static_node_has_oversized_sandbox_range_call(
-                        child,
-                        range_aliases,
-                        int_bindings,
-                        namespace_range_attrs,
-                        macro_bindings,
-                        active_macros,
-                    )
-                    for child in node.body
-                )
+                return any(visit(child, scope, budget) for child in node.body)
 
             possible_branches = [node.body] if condition is None else []
-            can_reach_later_branch = True
             for elif_node in node.elif_:
-                if self._static_node_has_oversized_sandbox_range_call(
-                    elif_node.test,
-                    range_aliases,
-                    int_bindings,
-                    namespace_range_attrs,
-                    macro_bindings,
-                    active_macros,
-                ):
+                if visit(elif_node.test, scope, budget):
                     return True
                 elif_condition = self._constant_condition_value(elif_node.test)
-                if can_reach_later_branch and elif_condition is not False:
+                if elif_condition is not False:
                     possible_branches.append(elif_node.body)
                 if elif_condition is True:
-                    can_reach_later_branch = False
                     break
-            if can_reach_later_branch:
+            else:
                 possible_branches.append(node.else_)
 
-            branch_states: list[
-                tuple[
-                    set[str],
-                    dict[str, _StaticIntBinding],
-                    dict[str, set[str]],
-                    dict[str, tuple[Any, ...]],
-                ]
-            ] = []
+            branches = []
             for branch in possible_branches:
-                branch_aliases = set(range_aliases)
-                branch_int_bindings = dict(int_bindings)
-                branch_namespace_attrs = self._clone_static_namespace_bindings(namespace_range_attrs)
-                branch_macro_bindings = dict(macro_bindings)
+                branch_scope = scope.fork()
                 for child in branch:
-                    if self._static_node_has_oversized_sandbox_range_call(
-                        child,
-                        branch_aliases,
-                        branch_int_bindings,
-                        branch_namespace_attrs,
-                        branch_macro_bindings,
-                        active_macros,
-                    ):
+                    if visit(child, branch_scope, budget):
                         return True
-                branch_states.append(
-                    (
-                        branch_aliases,
-                        branch_int_bindings,
-                        branch_namespace_attrs,
-                        branch_macro_bindings,
-                    )
-                )
-            self._merge_static_branch_bindings(
-                branch_states,
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-                macro_bindings,
-            )
+                branches.append(branch_scope)
+            self._merge_static_branch_bindings(branches, scope)
             return False
 
         if isinstance(node, jinja2.nodes.CondExpr):
-            if self._static_node_has_oversized_sandbox_range_call(
-                node.test,
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-                macro_bindings,
-                active_macros,
-            ):
+            if visit(node.test, scope, budget):
                 return True
             condition = self._constant_condition_value(node.test)
             if condition is not None:
                 selected_expression = node.expr1 if condition else node.expr2
-                return selected_expression is not None and self._static_node_has_oversized_sandbox_range_call(
-                    selected_expression,
-                    range_aliases,
-                    int_bindings,
-                    namespace_range_attrs,
-                    macro_bindings,
-                    active_macros,
-                )
-            return any(
-                branch is not None
-                and self._static_node_has_oversized_sandbox_range_call(
-                    branch,
-                    range_aliases,
-                    int_bindings,
-                    namespace_range_attrs,
-                    macro_bindings,
-                    active_macros,
-                )
-                for branch in (node.expr1, node.expr2)
-            )
+                return selected_expression is not None and visit(selected_expression, scope, budget)
+            return any(branch is not None and visit(branch, scope, budget) for branch in (node.expr1, node.expr2))
 
         if isinstance(node, jinja2.nodes.For):
-            if not (
-                isinstance(active_macros, _StaticMacroAnalysisState) and active_macros.preflight_only
-            ) and self._static_range_iterable_exceeds_budget(
-                node.iter,
-                max(1, self.sandbox_render_max_output_chars),
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
+            if not budget.preflight_only and self._static_range_iterable_exceeds_budget(
+                node.iter, max(1, self.sandbox_render_max_output_chars), scope
             ):
                 return True
-            if self._static_node_has_oversized_sandbox_range_call(
-                node.iter,
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-                macro_bindings,
-                active_macros,
-            ):
+            if visit(node.iter, scope, budget):
                 return True
 
             if node.test is not None and self._constant_condition_value(node.test) is False:
-                return any(
-                    self._static_node_has_oversized_sandbox_range_call(
-                        child,
-                        range_aliases,
-                        int_bindings,
-                        namespace_range_attrs,
-                        macro_bindings,
-                        active_macros,
-                    )
-                    for child in node.else_
-                )
+                return any(visit(child, scope, budget) for child in node.else_)
 
             literal_items = self._static_literal_iterable_items(node.iter)
             iteration_count: int | None = len(literal_items) if literal_items is not None else None
-            range_call = self._static_iterable_range_call(
-                node.iter,
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-            )
+            range_call = self._static_iterable_range_call(node.iter, scope)
             if range_call is not None:
                 iteration_count = self._constant_range_iteration_count_with_bindings(
-                    range_call.args,
-                    _SANDBOX_MAX_RANGE_ITERATIONS,
-                    int_bindings,
+                    range_call.args, _SANDBOX_MAX_RANGE_ITERATIONS, scope.int_bindings
                 )
             if iteration_count == 0:
-                return any(
-                    self._static_node_has_oversized_sandbox_range_call(
-                        child,
-                        range_aliases,
-                        int_bindings,
-                        namespace_range_attrs,
-                        macro_bindings,
-                        active_macros,
-                    )
-                    for child in node.else_
-                )
+                return any(visit(child, scope, budget) for child in node.else_)
 
-            outer_namespace_names = set(namespace_range_attrs)
+            loop = scope.fork()
             if literal_items is not None:
-                loop_namespace_attrs = self._clone_static_namespace_bindings(namespace_range_attrs)
                 definitely_iterates = False
                 for item in literal_items:
-                    item_aliases = set(range_aliases)
-                    item_int_bindings = dict(int_bindings)
-                    item_namespace_attrs = self._clone_static_namespace_bindings(loop_namespace_attrs)
-                    item_macro_bindings = dict(macro_bindings)
-                    self._clear_static_range_binding(
-                        node.target,
-                        item_aliases,
-                        item_int_bindings,
-                        item_namespace_attrs,
-                    )
-                    self._clear_static_macro_binding(node.target, item_macro_bindings)
-                    self._collect_static_range_assignment(
-                        node.target,
-                        item,
-                        item_aliases,
-                        item_int_bindings,
-                        item_namespace_attrs,
-                    )
-                    self._collect_static_macro_assignment(
-                        node.target,
-                        item,
-                        item_macro_bindings,
-                        item_namespace_attrs,
-                        item_aliases,
-                    )
-
+                    # Only namespace mutations carry forward between iterations.
+                    current = loop.fork()
+                    self._clear_static_binding(node.target, current)
+                    self._collect_static_range_assignment(node.target, item, current)
+                    self._collect_static_macro_assignment(node.target, item, current)
                     test_condition: bool | None = True
                     if node.test is not None:
-                        if self._static_node_has_oversized_sandbox_range_call(
-                            node.test,
-                            item_aliases,
-                            item_int_bindings,
-                            item_namespace_attrs,
-                            item_macro_bindings,
-                            active_macros,
-                        ):
+                        if visit(node.test, current, budget):
                             return True
-                        test_condition = self._constant_condition_value(node.test, item_int_bindings)
+                        test_condition = self._constant_condition_value(node.test, current.int_bindings)
                     if test_condition is False:
                         continue
-
-                    executed_namespace_attrs = self._clone_static_namespace_bindings(item_namespace_attrs)
-                    if any(
-                        self._static_node_has_oversized_sandbox_range_call(
-                            child,
-                            item_aliases,
-                            item_int_bindings,
-                            executed_namespace_attrs,
-                            item_macro_bindings,
-                            active_macros,
-                        )
-                        for child in node.body
-                    ):
+                    if any(visit(child, current, budget) for child in node.body):
                         return True
-
                     if test_condition is True:
                         definitely_iterates = True
-                        loop_namespace_attrs = executed_namespace_attrs
+                        loop.namespaces = current.namespaces
                     else:
-                        for name, attrs in executed_namespace_attrs.items():
-                            loop_namespace_attrs.setdefault(name, set()).update(attrs)
-
-                for name in outer_namespace_names:
-                    namespace_range_attrs[name] = set(loop_namespace_attrs.get(name, set()))
-
-                if definitely_iterates:
-                    return False
-                return any(
-                    self._static_node_has_oversized_sandbox_range_call(
-                        child,
-                        range_aliases,
-                        int_bindings,
-                        namespace_range_attrs,
-                        macro_bindings,
-                        active_macros,
-                    )
-                    for child in node.else_
-                )
-
-            loop_aliases = set(range_aliases)
-            loop_int_bindings = dict(int_bindings)
-            loop_namespace_attrs = self._clone_static_namespace_bindings(namespace_range_attrs)
-            loop_macro_bindings = dict(macro_bindings)
-            self._clear_static_range_binding(
-                node.target,
-                loop_aliases,
-                loop_int_bindings,
-                loop_namespace_attrs,
-            )
-            self._clear_static_macro_binding(node.target, loop_macro_bindings)
-            if node.test is not None and self._static_node_has_oversized_sandbox_range_call(
-                node.test,
-                loop_aliases,
-                loop_int_bindings,
-                loop_namespace_attrs,
-                loop_macro_bindings,
-                active_macros,
-            ):
-                return True
-            if any(
-                self._static_node_has_oversized_sandbox_range_call(
-                    child,
-                    loop_aliases,
-                    loop_int_bindings,
-                    loop_namespace_attrs,
-                    loop_macro_bindings,
-                    active_macros,
-                )
-                for child in node.body
-            ):
-                return True
-
-            loop_definitely_executes = (
-                iteration_count is not None
-                and iteration_count > 0
-                and (node.test is None or self._constant_condition_value(node.test) is True)
-            )
-            for name in outer_namespace_names:
-                loop_attrs = loop_namespace_attrs.get(name, set())
-                if loop_definitely_executes:
-                    namespace_range_attrs[name] = set(loop_attrs)
-                else:
-                    namespace_range_attrs[name].update(loop_attrs)
-
-            if loop_definitely_executes:
-                return False
-            return any(
-                self._static_node_has_oversized_sandbox_range_call(
-                    child,
-                    range_aliases,
-                    int_bindings,
-                    namespace_range_attrs,
-                    macro_bindings,
-                    active_macros,
-                )
-                for child in node.else_
-            )
-
-        if isinstance(node, jinja2.nodes.With):
-            for value in node.values:
-                if self._static_node_has_oversized_sandbox_range_call(
-                    value,
-                    range_aliases,
-                    int_bindings,
-                    namespace_range_attrs,
-                    macro_bindings,
-                    active_macros,
-                ):
+                        for name, attrs in current.namespaces.items():
+                            loop.namespaces.setdefault(name, set()).update(attrs)
+            else:
+                self._clear_static_binding(node.target, loop)
+                if node.test is not None and visit(node.test, loop, budget):
                     return True
-            with_aliases = set(range_aliases)
-            with_int_bindings = dict(int_bindings)
-            with_namespace_attrs = self._clone_static_namespace_bindings(namespace_range_attrs)
-            inherited_namespace_attrs = dict(with_namespace_attrs)
-            with_macro_bindings = dict(macro_bindings)
-            for target, value in zip(node.targets, node.values, strict=False):
-                self._collect_static_range_assignment(
-                    target,
-                    value,
-                    with_aliases,
-                    with_int_bindings,
-                    with_namespace_attrs,
+                if any(visit(child, loop, budget) for child in node.body):
+                    return True
+                definitely_iterates = (
+                    iteration_count is not None
+                    and iteration_count > 0
+                    and (node.test is None or self._constant_condition_value(node.test) is True)
                 )
-                self._collect_static_macro_assignment(
-                    target,
-                    value,
-                    with_macro_bindings,
-                    with_namespace_attrs,
-                    with_aliases,
-                )
-            has_risk = any(
-                self._static_node_has_oversized_sandbox_range_call(
-                    child,
-                    with_aliases,
-                    with_int_bindings,
-                    with_namespace_attrs,
-                    with_macro_bindings,
-                    active_macros,
-                )
-                for child in node.body
-            )
-            if not has_risk:
-                self._propagate_static_namespace_mutations(
-                    namespace_range_attrs,
-                    with_namespace_attrs,
-                    inherited_namespace_attrs,
-                )
-            return has_risk
+
+            for name in scope.namespaces:
+                loop_attrs = loop.namespaces.get(name, set())
+                if literal_items is not None or definitely_iterates:
+                    scope.namespaces[name] = set(loop_attrs)
+                else:
+                    scope.namespaces[name].update(loop_attrs)
+
+            if definitely_iterates:
+                return False
+            return any(visit(child, scope, budget) for child in node.else_)
 
         if (
             isinstance(node, jinja2.nodes.Filter)
             and node.name in _EAGER_RANGE_ITERATION_FILTERS
-            and (
-                not isinstance(active_macros, _StaticMacroAnalysisState)
-                or not active_macros.preflight_only
-                or node.name in {"list", "join"}
-            )
+            and (not budget.preflight_only or node.name in {"list", "join"})
             and self._static_range_filter_exceeds_budget(
-                node,
-                max(1, self.sandbox_render_max_output_chars),
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-                active_macros if isinstance(active_macros, _StaticMacroAnalysisState) else None,
+                node, max(1, self.sandbox_render_max_output_chars), scope, budget
             )
         ):
             return True
 
         if isinstance(node, jinja2.nodes.CallBlock):
             caller_macro = jinja2.nodes.Macro("caller", node.args, node.defaults, node.body)
-            call_macro_bindings = dict(macro_bindings)
-            call_macro_bindings["caller"] = (caller_macro,)
-            macros = self._static_macro_binding_for_node(node.call.node, call_macro_bindings)
-            if self._static_node_has_oversized_sandbox_range_call(
-                node.call,
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-                call_macro_bindings,
-                active_macros,
-            ):
+            call_scope = replace(scope, macros={**scope.macros, "caller": (caller_macro,)})
+            macros = self._static_macro_binding_for_node(node.call.node, call_scope.macros)
+            if visit(node.call, call_scope, budget):
                 return True
             if macros:
                 return False
-            return any(
-                self._static_node_has_oversized_sandbox_range_call(
-                    child,
-                    range_aliases,
-                    int_bindings,
-                    namespace_range_attrs,
-                    macro_bindings,
-                    active_macros,
-                )
-                for child in node.body
-            )
+            return any(visit(child, scope, budget) for child in node.body)
 
         if isinstance(node, jinja2.nodes.Call) and self._static_macro_call_has_oversized_sandbox_range_call(
-            node,
-            range_aliases,
-            int_bindings,
-            namespace_range_attrs,
-            macro_bindings,
-            active_macros,
+            node, scope, budget
         ):
             return True
 
-        normalized_range_call = self._range_call_with_static_unpacking(node, int_bindings)
+        normalized_range_call = self._range_call_with_static_unpacking(node, scope.int_bindings)
         if (
-            not (isinstance(active_macros, _StaticMacroAnalysisState) and active_macros.preflight_only)
+            not budget.preflight_only
             and normalized_range_call is not None
-            and self._is_static_range_callable(
-                normalized_range_call.node,
-                range_aliases,
-                namespace_range_attrs,
-            )
+            and self._is_static_range_callable(normalized_range_call.node, scope)
         ):
             count = self._constant_range_iteration_count_with_bindings(
-                normalized_range_call.args,
-                _SANDBOX_MAX_RANGE_ITERATIONS,
-                int_bindings,
+                normalized_range_call.args, _SANDBOX_MAX_RANGE_ITERATIONS, scope.int_bindings
             )
             if count is not None and count > _SANDBOX_MAX_RANGE_ITERATIONS:
                 return True
 
-        return any(
-            self._static_node_has_oversized_sandbox_range_call(
-                child,
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-                macro_bindings,
-                active_macros,
-            )
-            for child in node.iter_child_nodes()
-        )
+        return any(visit(child, scope, budget) for child in node.iter_child_nodes())
 
     def _static_macro_call_has_oversized_sandbox_range_call(
-        self,
-        node: Any,
-        range_aliases: set[str],
-        int_bindings: dict[str, _StaticIntBinding],
-        namespace_range_attrs: dict[str, set[str]],
-        macro_bindings: dict[str, tuple[Any, ...]],
-        active_macros: set[int],
+        self, node: Any, scope: _StaticScope, budget: _StaticAnalysisBudget
     ) -> bool:
-        macros = self._static_macro_binding_for_node(node.node, macro_bindings)
-        for macro in macros:
-            if isinstance(active_macros, _StaticMacroAnalysisState) and not active_macros.consume():
-                return True
-            if id(macro) in active_macros:
-                normalized_arguments = self._static_macro_call_arguments(
-                    node,
-                    int_bindings,
-                    namespace_range_attrs,
-                    macro_bindings,
-                )
-                if normalized_arguments is None:
-                    continue
-                positional_arguments, keyword_arguments = normalized_arguments
-                if any(
-                    self._is_static_range_callable(value, range_aliases, namespace_range_attrs)
-                    for value in [*positional_arguments, *(value for _, value in keyword_arguments)]
-                ):
-                    return True
-                continue
-            if self._static_single_macro_call_has_oversized_sandbox_range_call(
-                node,
-                macro,
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-                macro_bindings,
-                active_macros,
-            ):
+        for macro in self._static_macro_binding_for_node(node.node, scope.macros):
+            budget.consume()
+            if self._static_single_macro_call_has_oversized_sandbox_range_call(node, macro, scope, budget):
                 return True
         return False
 
     def _static_single_macro_call_has_oversized_sandbox_range_call(
-        self,
-        node: Any,
-        macro: Any,
-        range_aliases: set[str],
-        int_bindings: dict[str, _StaticIntBinding],
-        namespace_range_attrs: dict[str, set[str]],
-        macro_bindings: dict[str, tuple[Any, ...]],
-        active_macros: set[int],
+        self, node: Any, macro: Any, scope: _StaticScope, budget: _StaticAnalysisBudget
     ) -> bool:
-        normalized_arguments = self._static_macro_call_arguments(
-            node,
-            int_bindings,
-            namespace_range_attrs,
-            macro_bindings,
-        )
-        if normalized_arguments is None:
+        # A prior candidate may have modified the caller's namespaces.
+        arguments = self._static_macro_call_arguments(node, scope)
+        if arguments is None:
             return False
-        positional_arguments, keyword_arguments = normalized_arguments
+        positional, keywords = arguments
+        if id(macro) in scope.active_macros:
+            return any(
+                self._is_static_range_callable(value, scope)
+                for value in [*positional, *(value for _, value in keywords)]
+            )
+
         accepts_varargs = self._static_macro_uses_special_argument(macro, "varargs")
         accepts_kwargs = self._static_macro_uses_special_argument(macro, "kwargs")
-        if len(positional_arguments) > len(macro.args) and not accepts_varargs:
+        if len(positional) > len(macro.args) and not accepts_varargs:
             return False
         argument_names = {argument.name for argument in macro.args}
-        positional_names = {argument.name for argument in macro.args[: len(positional_arguments)]}
-        keyword_names: set[str] = set()
-        for keyword_name, _ in keyword_arguments:
-            if keyword_name in positional_names or keyword_name in keyword_names:
+        supplied = {argument.name: value for argument, value in zip(macro.args, positional, strict=False)}
+        for name, value in keywords:
+            if name in supplied or (name not in argument_names and not accepts_kwargs):
                 return False
-            if keyword_name not in argument_names and not accepts_kwargs:
-                return False
-            keyword_names.add(keyword_name)
+            supplied[name] = value
 
-        supplied_arguments = {
-            argument.name: value for argument, value in zip(macro.args, positional_arguments, strict=False)
-        }
-        supplied_arguments.update(dict(keyword_arguments))
-        default_offset = len(macro.args) - len(macro.defaults)
-        projected_argument_count = len(macro.args)
-        if accepts_varargs:
-            projected_argument_count += max(0, len(positional_arguments) - len(macro.args))
-        if accepts_kwargs:
-            projected_argument_count += sum(name not in argument_names for name, _ in keyword_arguments)
-        if (
-            projected_argument_count
-            and isinstance(active_macros, _StaticMacroAnalysisState)
-            and not active_macros.consume(projected_argument_count * max(1, len(int_bindings)))
-        ):
-            return True
+        # Clearing an omitted formal costs as much as projecting a supplied one.
+        projected_count = max(len(macro.args), len(positional)) + sum(
+            name not in argument_names for name, _ in keywords
+        )
+        if projected_count:
+            budget.consume(projected_count * max(1, len(scope.int_bindings)))
 
-        macro_aliases = set(range_aliases)
-        macro_int_bindings = dict(int_bindings)
-        macro_namespace_attrs = self._clone_static_namespace_bindings(namespace_range_attrs)
-        nested_macro_bindings = dict(macro_bindings)
+        nested = scope.fork()
         for argument in macro.args:
-            self._clear_static_range_binding(
-                argument,
-                macro_aliases,
-                macro_int_bindings,
-                macro_namespace_attrs,
-            )
-            self._clear_static_macro_binding(argument, nested_macro_bindings)
+            self._clear_static_binding(argument, nested)
 
+        default_offset = len(macro.args) - len(macro.defaults)
         namespace_argument_sources: dict[str, tuple[tuple[str, ...], set[str]]] = {}
         for index, argument in enumerate(macro.args):
-            value = supplied_arguments.get(argument.name)
-            uses_default = False
-            if value is None and index >= default_offset:
+            value = supplied.get(argument.name)
+            uses_default = value is None and index >= default_offset
+            if uses_default:
                 value = macro.defaults[index - default_offset]
-                uses_default = True
             if value is None:
                 continue
             namespace_source_names: tuple[str, ...] = ()
-            if isinstance(value, jinja2.nodes.Name) and value.name in namespace_range_attrs:
-                call_source_attrs = namespace_range_attrs[value.name]
+            if isinstance(value, jinja2.nodes.Name) and value.name in scope.namespaces:
+                call_source_attrs = scope.namespaces[value.name]
                 namespace_source_names = tuple(
-                    name for name, attrs in namespace_range_attrs.items() if attrs is call_source_attrs
+                    name for name, attrs in scope.namespaces.items() if attrs is call_source_attrs
                 )
-            if uses_default and self._static_node_has_oversized_sandbox_range_call(
-                value,
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-                macro_bindings,
-                active_macros,
-            ):
+            if uses_default and self._static_node_has_oversized_sandbox_range_call(value, scope, budget):
                 return True
-            self._bind_static_macro_argument(
-                argument,
-                value,
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-                macro_bindings,
-                macro_aliases,
-                macro_int_bindings,
-                macro_namespace_attrs,
-                nested_macro_bindings,
-            )
-            if namespace_source_names and argument.name in macro_namespace_attrs:
-                namespace_argument_sources[argument.name] = (
-                    namespace_source_names,
-                    macro_namespace_attrs[argument.name],
-                )
+            self._bind_static_macro_argument(argument, value, scope, nested)
+            if namespace_source_names and argument.name in nested.namespaces:
+                namespace_argument_sources[argument.name] = (namespace_source_names, nested.namespaces[argument.name])
 
         if accepts_kwargs:
-            macro_aliases.discard("kwargs")
-            macro_aliases.add(self._static_defined_binding_key("kwargs"))
-            macro_namespace_attrs.pop("kwargs", None)
-            macro_int_bindings.pop("kwargs", None)
-            nested_macro_bindings.pop("kwargs", None)
-            nested_macro_bindings[self._static_defined_binding_key("kwargs")] = ()
-            for binding_name in [
-                binding_name
-                for binding_name in macro_int_bindings
-                if binding_name.startswith(self._static_container_binding_prefixes("kwargs"))
-            ]:
-                macro_int_bindings.pop(binding_name, None)
-            for binding_name in [
-                binding_name
-                for binding_name in nested_macro_bindings
-                if binding_name.startswith(self._static_container_binding_prefixes("kwargs"))
-            ]:
-                nested_macro_bindings.pop(binding_name, None)
-            kwargs_range_attrs = {self._static_container_kind_attr_key("mapping")}
-            macro_int_bindings[self._static_container_kind_binding_key("kwargs", "mapping")] = (
-                self._constant_int_result(1, _SANDBOX_MAX_RANGE_ITERATIONS)
+            self._bind_static_macro_extras(
+                "kwargs", {name: value for name, value in keywords if name not in argument_names}, scope, nested
             )
-            for keyword_name, keyword_value in keyword_arguments:
-                if keyword_name in argument_names:
-                    continue
-                keyword_path = (keyword_name,)
-                kwargs_range_attrs.add(self._static_container_member_attr_key(keyword_path))
-                macro_int_bindings[self._static_container_member_binding_key("kwargs", keyword_path)] = (
-                    self._constant_int_result(1, _SANDBOX_MAX_RANGE_ITERATIONS)
-                )
-                if self._is_static_range_callable(keyword_value, range_aliases, namespace_range_attrs):
-                    kwargs_range_attrs.add(self._static_container_attr_key(keyword_path))
-                int_results = self._constant_int_expression_results_with_bindings(
-                    keyword_value,
-                    _SANDBOX_MAX_RANGE_ITERATIONS,
-                    int_bindings,
-                )
-                value_binding = self._make_static_int_binding(int_results)
-                if value_binding is None:
-                    scalar_value = self._constant_scalar_expression_value(keyword_value, int_bindings)
-                    if scalar_value is not None:
-                        value_binding = _StaticScalarValue(scalar_value)
-                if value_binding is not None:
-                    macro_int_bindings[self._static_container_binding_key("kwargs", keyword_path)] = value_binding
-                keyword_macros = self._static_macro_binding_for_node(keyword_value, macro_bindings)
-                if keyword_macros:
-                    nested_macro_bindings[self._static_container_binding_key("kwargs", (keyword_name,))] = (
-                        keyword_macros
-                    )
-            macro_namespace_attrs["kwargs"] = kwargs_range_attrs
-
         if accepts_varargs:
-            extra_arguments = positional_arguments[len(macro.args) :]
-            macro_aliases.discard("varargs")
-            macro_aliases.add(self._static_defined_binding_key("varargs"))
-            macro_namespace_attrs.pop("varargs", None)
-            macro_int_bindings.pop("varargs", None)
-            nested_macro_bindings.pop("varargs", None)
-            nested_macro_bindings[self._static_defined_binding_key("varargs")] = ()
-            for binding_name in [
-                binding_name
-                for binding_name in macro_int_bindings
-                if binding_name.startswith(self._static_container_binding_prefixes("varargs"))
-            ]:
-                macro_int_bindings.pop(binding_name, None)
-            for binding_name in [
-                binding_name
-                for binding_name in nested_macro_bindings
-                if binding_name.startswith(self._static_container_binding_prefixes("varargs"))
-            ]:
-                nested_macro_bindings.pop(binding_name, None)
-            varargs_range_attrs = {self._static_container_kind_attr_key("sequence")}
-            macro_int_bindings[self._static_container_kind_binding_key("varargs", "sequence")] = (
-                self._constant_int_result(1, _SANDBOX_MAX_RANGE_ITERATIONS)
-            )
-            macro_int_bindings[self._static_container_length_key("varargs")] = self._constant_int_result(
-                len(extra_arguments),
-                _SANDBOX_MAX_RANGE_ITERATIONS,
-            )
-            for index, value in enumerate(extra_arguments):
-                vararg_path = (index,)
-                varargs_range_attrs.add(self._static_container_member_attr_key(vararg_path))
-                macro_int_bindings[self._static_container_member_binding_key("varargs", vararg_path)] = (
-                    self._constant_int_result(1, _SANDBOX_MAX_RANGE_ITERATIONS)
-                )
-                if self._is_static_range_callable(value, range_aliases, namespace_range_attrs):
-                    varargs_range_attrs.add(self._static_container_attr_key(vararg_path))
-                int_results = self._constant_int_expression_results_with_bindings(
-                    value,
-                    _SANDBOX_MAX_RANGE_ITERATIONS,
-                    int_bindings,
-                )
-                value_binding = self._make_static_int_binding(int_results)
-                if value_binding is None:
-                    scalar_value = self._constant_scalar_expression_value(value, int_bindings)
-                    if scalar_value is not None:
-                        value_binding = _StaticScalarValue(scalar_value)
-                if value_binding is not None:
-                    macro_int_bindings[self._static_container_binding_key("varargs", vararg_path)] = value_binding
-                vararg_macros = self._static_macro_binding_for_node(value, macro_bindings)
-                if vararg_macros:
-                    nested_macro_bindings[self._static_container_binding_key("varargs", (index,))] = vararg_macros
-            macro_namespace_attrs["varargs"] = varargs_range_attrs
+            self._bind_static_macro_extras("varargs", dict(enumerate(positional[len(macro.args) :])), scope, nested)
 
-        nested_active_macros = (
-            active_macros.nested(id(macro))
-            if isinstance(active_macros, _StaticMacroAnalysisState)
-            else {*active_macros, id(macro)}
-        )
-        has_risk = any(
-            self._static_node_has_oversized_sandbox_range_call(
-                child,
-                macro_aliases,
-                macro_int_bindings,
-                macro_namespace_attrs,
-                nested_macro_bindings,
-                nested_active_macros,
-            )
-            for child in macro.body
-        )
-        if has_risk:
+        nested.active_macros = scope.active_macros | {id(macro)}
+        if any(self._static_node_has_oversized_sandbox_range_call(child, nested, budget) for child in macro.body):
             return True
         for argument_name, (source_names, bound_argument_attrs) in namespace_argument_sources.items():
-            if macro_namespace_attrs.get(argument_name) is not bound_argument_attrs:
+            if nested.namespaces.get(argument_name) is not bound_argument_attrs:
                 continue
             argument_prefix = f"{argument_name}."
             argument_macro_attrs = {
                 name.removeprefix(argument_prefix): macros
-                for name, macros in nested_macro_bindings.items()
+                for name, macros in nested.macros.items()
                 if name.startswith(argument_prefix)
             }
             for source_name in source_names:
-                outer_source_attrs = namespace_range_attrs.get(source_name)
+                outer_source_attrs = scope.namespaces.get(source_name)
                 if outer_source_attrs is None:
                     continue
                 if outer_source_attrs is not bound_argument_attrs:
                     outer_source_attrs.clear()
                     outer_source_attrs.update(bound_argument_attrs)
                 source_prefix = f"{source_name}."
-                for name in [name for name in macro_bindings if name.startswith(source_prefix)]:
-                    macro_bindings.pop(name, None)
+                for name in [name for name in scope.macros if name.startswith(source_prefix)]:
+                    scope.macros.pop(name, None)
                 for attribute, macros in argument_macro_attrs.items():
-                    macro_bindings[f"{source_prefix}{attribute}"] = macros
+                    scope.macros[f"{source_prefix}{attribute}"] = macros
         return False
 
-    def _static_macro_call_arguments(
+    def _bind_static_macro_extras(
         self,
-        node: Any,
-        int_bindings: dict[str, _StaticIntBinding],
-        namespace_range_attrs: dict[str, set[str]],
-        macro_bindings: dict[str, tuple[Any, ...]],
+        name: str,
+        values: dict[str | int, Any],
+        source: _StaticScope,
+        nested: _StaticScope,
+    ) -> None:
+        # Implicit arguments shadow projected members but only varargs replaces the sequence length.
+        defined = self._static_defined_binding_key(name)
+        nested.range_aliases.discard(name)
+        nested.range_aliases.add(defined)
+        nested.namespaces.pop(name, None)
+        nested.int_bindings.pop(name, None)
+        nested.macros.pop(name, None)
+        nested.macros[defined] = ()
+        prefixes = self._static_container_binding_prefixes(name)
+        for bindings in (nested.int_bindings, nested.macros):
+            for key in [key for key in bindings if key.startswith(prefixes)]:
+                bindings.pop(key, None)
+
+        kind = "sequence" if name == "varargs" else "mapping"
+        attrs = {self._static_container_kind_attr_key(kind)}
+        present = self._constant_int_result(1, _SANDBOX_MAX_RANGE_ITERATIONS)
+        nested.int_bindings[self._static_container_kind_binding_key(name, kind)] = present
+        if kind == "sequence":
+            nested.int_bindings[self._static_container_length_key(name)] = self._constant_int_result(
+                len(values), _SANDBOX_MAX_RANGE_ITERATIONS
+            )
+        for member, value in values.items():
+            path = (member,)
+            attrs.add(self._static_container_member_attr_key(path))
+            nested.int_bindings[self._static_container_member_binding_key(name, path)] = present
+            if self._is_static_range_callable(value, source):
+                attrs.add(self._static_container_attr_key(path))
+            binding = self._static_value_binding(value, source.int_bindings)
+            binding_key = self._static_container_binding_key(name, path)
+            if binding is not None:
+                nested.int_bindings[binding_key] = binding
+            macros = self._static_macro_binding_for_node(value, source.macros)
+            if macros:
+                nested.macros[binding_key] = macros
+        nested.namespaces[name] = attrs
+
+    def _static_macro_call_arguments(
+        self, node: Any, scope: _StaticScope
     ) -> tuple[list[Any], list[tuple[str, Any]]] | None:
         positional_arguments = list(node.args)
         if node.dyn_args is not None:
             if isinstance(node.dyn_args, jinja2.nodes.List | jinja2.nodes.Tuple):
                 positional_arguments.extend(node.dyn_args.items)
             elif isinstance(node.dyn_args, jinja2.nodes.Name):
-                bound_arguments = self._static_bound_sequence_arguments(
-                    node.dyn_args.name,
-                    int_bindings,
-                    namespace_range_attrs,
-                    macro_bindings,
-                )
-                if bound_arguments is None:
+                name = node.dyn_args.name
+                length = scope.int_bindings.get(self._static_container_length_key(name))
+                if not isinstance(length, tuple) or length[1]:
                     return None
-                positional_arguments.extend(bound_arguments)
+                positional_arguments.extend(
+                    self._static_bound_container_value_node(name, index, scope) for index in range(length[0])
+                )
             else:
                 return None
 
@@ -2819,12 +2250,7 @@ class Jinja2TemplateScanner(BaseScanner):
                         return None
                     keyword_arguments.append((pair.key.value, pair.value))
             elif isinstance(node.dyn_kwargs, jinja2.nodes.Name):
-                bound_keywords = self._static_bound_mapping_arguments(
-                    node.dyn_kwargs.name,
-                    int_bindings,
-                    namespace_range_attrs,
-                    macro_bindings,
-                )
+                bound_keywords = self._static_bound_mapping_arguments(node.dyn_kwargs.name, scope)
                 if bound_keywords is None:
                     return None
                 keyword_arguments.extend(bound_keywords)
@@ -2832,82 +2258,26 @@ class Jinja2TemplateScanner(BaseScanner):
                 return None
         return positional_arguments, keyword_arguments
 
-    def _static_bound_sequence_arguments(
-        self,
-        name: str,
-        int_bindings: dict[str, _StaticIntBinding],
-        namespace_range_attrs: dict[str, set[str]],
-        macro_bindings: dict[str, tuple[Any, ...]],
-    ) -> list[Any] | None:
-        length_binding = int_bindings.get(self._static_container_length_key(name))
-        if not isinstance(length_binding, tuple) or length_binding[1]:
-            return None
-        return [
-            self._static_bound_container_value_node(
-                name,
-                index,
-                namespace_range_attrs,
-                macro_bindings,
-            )
-            for index in range(length_binding[0])
-        ]
-
-    def _static_bound_mapping_arguments(
-        self,
-        name: str,
-        int_bindings: dict[str, _StaticIntBinding],
-        namespace_range_attrs: dict[str, set[str]],
-        macro_bindings: dict[str, tuple[Any, ...]],
-    ) -> list[tuple[str, Any]] | None:
-        keys = {
-            path[0]
-            for attr in namespace_range_attrs.get(name, set())
-            if (path := self._static_container_path_from_attr_key(attr)) is not None
-            and len(path) == 1
-            and isinstance(path[0], str)
-        }
-        keys.update(
-            path[0]
-            for attr in namespace_range_attrs.get(name, set())
-            if (path := self._static_container_member_path_from_attr_key(attr)) is not None
-            and len(path) == 1
-            and isinstance(path[0], str)
-        )
-        for binding in [*int_bindings, *macro_bindings]:
+    def _static_bound_mapping_arguments(self, name: str, scope: _StaticScope) -> list[tuple[str, Any]] | None:
+        keys: set[str] = set()
+        for attr in scope.namespaces.get(name, set()):
+            path = self._static_container_path_from_attr_key(attr)
+            if path is not None and len(path) == 1 and isinstance(path[0], str):
+                keys.add(path[0])
+        for binding in [*scope.int_bindings, *scope.macros]:
             path = self._static_container_path_from_binding_key(name, binding)
             if path is not None and len(path) == 1 and isinstance(path[0], str):
                 keys.add(path[0])
-        known_mapping = self._static_container_kind_binding_key(name, "mapping") in int_bindings
-        if not keys and not known_mapping:
+        if not keys and self._static_container_kind_binding_key(name, "mapping") not in scope.int_bindings:
             return None
-        return [
-            (
-                key,
-                self._static_bound_container_value_node(
-                    name,
-                    key,
-                    namespace_range_attrs,
-                    macro_bindings,
-                ),
-            )
-            for key in sorted(keys)
-        ]
+        return [(key, self._static_bound_container_value_node(name, key, scope)) for key in sorted(keys)]
 
     @classmethod
-    def _static_bound_container_value_node(
-        cls,
-        name: str,
-        key: str | int | float,
-        namespace_range_attrs: dict[str, set[str]],
-        macro_bindings: dict[str, tuple[Any, ...]],
-    ) -> Any:
+    def _static_bound_container_value_node(cls, name: str, key: str | int, scope: _StaticScope) -> Any:
         path = (key,)
-        if cls._static_container_attr_key(path) in namespace_range_attrs.get(name, set()):
+        if cls._static_container_attr_key(path) in scope.namespaces.get(name, set()):
             return jinja2.nodes.Name("range", "load")
-        binding_name = cls._static_container_binding_key(name, path)
-        if binding_name in macro_bindings:
-            return jinja2.nodes.Name(binding_name, "load")
-        return jinja2.nodes.Name(binding_name, "load")
+        return jinja2.nodes.Name(cls._static_container_binding_key(name, path), "load")
 
     @staticmethod
     def _static_container_length_key(name: str) -> str:
@@ -2928,9 +2298,7 @@ class Jinja2TemplateScanner(BaseScanner):
     def _static_value_is_definitely_defined(
         self,
         node: Any,
-        range_aliases: set[str],
-        int_bindings: dict[str, _StaticIntBinding],
-        namespace_range_attrs: dict[str, set[str]],
+        scope: _StaticScope,
         depth: int = 0,
     ) -> bool:
         if depth > 32:
@@ -2939,30 +2307,24 @@ class Jinja2TemplateScanner(BaseScanner):
             return True
         if isinstance(node, jinja2.nodes.Name):
             return (
-                self._static_defined_binding_key(node.name) in range_aliases
-                or self._static_int_binding_is_definitely_present(int_bindings, node.name)
-                or node.name in namespace_range_attrs
+                self._static_defined_binding_key(node.name) in scope.range_aliases
+                or self._static_int_binding_is_definitely_present(scope.int_bindings, node.name)
+                or node.name in scope.namespaces
             )
-        if self._is_static_range_callable(node, range_aliases, namespace_range_attrs):
+        if self._is_static_range_callable(node, scope):
             return True
         access = self._static_container_access_path(node)
         if access is not None:
             name, path = access
             binding_name = name if not path else self._static_container_binding_key(name, path)
-            if self._static_int_binding_is_definitely_present(int_bindings, binding_name):
+            if self._static_int_binding_is_definitely_present(scope.int_bindings, binding_name):
                 return True
             if path and self._static_int_binding_is_definitely_present(
-                int_bindings,
+                scope.int_bindings,
                 self._static_container_member_binding_key(name, path),
             ):
                 return True
-        if self._constant_int_expression_results_with_bindings(
-            node,
-            _SANDBOX_MAX_RANGE_ITERATIONS,
-            int_bindings,
-        ):
-            return True
-        if self._constant_scalar_expression_value(node, int_bindings) is not None:
+        if self._static_value_binding(node, scope.int_bindings) is not None:
             return True
         if (
             isinstance(node, jinja2.nodes.Call)
@@ -2980,32 +2342,14 @@ class Jinja2TemplateScanner(BaseScanner):
         ):
             if not node.args:
                 return True
-            return self._static_value_is_definitely_defined(
-                node.args[0],
-                range_aliases,
-                int_bindings,
-                namespace_range_attrs,
-                depth + 1,
-            )
+            return self._static_value_is_definitely_defined(node.args[0], scope, depth + 1)
         if isinstance(node, jinja2.nodes.CondExpr):
-            condition = self._constant_condition_value(node.test, int_bindings)
+            condition = self._constant_condition_value(node.test, scope.int_bindings)
             if condition is not None:
                 selected = node.expr1 if condition else node.expr2
-                return selected is not None and self._static_value_is_definitely_defined(
-                    selected,
-                    range_aliases,
-                    int_bindings,
-                    namespace_range_attrs,
-                    depth + 1,
-                )
+                return selected is not None and self._static_value_is_definitely_defined(selected, scope, depth + 1)
             return node.expr2 is not None and all(
-                self._static_value_is_definitely_defined(
-                    branch,
-                    range_aliases,
-                    int_bindings,
-                    namespace_range_attrs,
-                    depth + 1,
-                )
+                self._static_value_is_definitely_defined(branch, scope, depth + 1)
                 for branch in (node.expr1, node.expr2)
             )
         return False
@@ -3020,12 +2364,10 @@ class Jinja2TemplateScanner(BaseScanner):
 
     @staticmethod
     def _static_container_path_from_attr_key(key: str) -> tuple[str | int | float, ...] | None:
-        if key.startswith("\0") and not key.startswith("\0path:"):
-            return None
-        if not key.startswith("\0path:"):
-            return (key,)
+        if not key.startswith(("\0path:", "\0member:")):
+            return None if key.startswith("\0") else (key,)
         try:
-            values = json.loads(key.removeprefix("\0path:"))
+            values = json.loads(key.partition(":")[2])
         except (TypeError, ValueError):
             return None
         if not isinstance(values, list) or not all(isinstance(value, str | int | float) for value in values):
@@ -3039,18 +2381,6 @@ class Jinja2TemplateScanner(BaseScanner):
     @staticmethod
     def _static_container_member_attr_key(path: tuple[str | int | float, ...]) -> str:
         return "\0member:" + json.dumps(path, separators=(",", ":"), ensure_ascii=True)
-
-    @staticmethod
-    def _static_container_member_path_from_attr_key(key: str) -> tuple[str | int | float, ...] | None:
-        if not key.startswith("\0member:"):
-            return None
-        try:
-            values = json.loads(key.removeprefix("\0member:"))
-        except (TypeError, ValueError):
-            return None
-        if not isinstance(values, list) or not all(isinstance(value, str | int | float) for value in values):
-            return None
-        return tuple(values)
 
     @classmethod
     def _static_container_member_binding_key(cls, name: str, path: tuple[str | int | float, ...]) -> str:
@@ -3120,55 +2450,32 @@ class Jinja2TemplateScanner(BaseScanner):
                 return target + binding[len(source) :]
         return None
 
-    def _bind_static_macro_argument(
-        self,
-        target: Any,
-        value: Any,
-        source_aliases: set[str],
-        source_int_bindings: dict[str, _StaticIntBinding],
-        source_namespace_attrs: dict[str, set[str]],
-        source_macro_bindings: dict[str, tuple[Any, ...]],
-        range_aliases: set[str],
-        int_bindings: dict[str, _StaticIntBinding],
-        namespace_range_attrs: dict[str, set[str]],
-        macro_bindings: dict[str, tuple[Any, ...]],
-    ) -> None:
+    def _bind_static_macro_argument(self, target: Any, value: Any, source: _StaticScope, nested: _StaticScope) -> None:
         if not isinstance(target, jinja2.nodes.Name):
             return
-        value_is_definitely_defined = self._static_value_is_definitely_defined(
-            value,
-            source_aliases,
-            source_int_bindings,
-            source_namespace_attrs,
-        )
-        defined_key = self._static_defined_binding_key(target.name)
-        if value_is_definitely_defined:
-            range_aliases.add(defined_key)
-            macro_bindings[defined_key] = ()
-        if self._is_static_range_callable(value, source_aliases, source_namespace_attrs):
-            range_aliases.add(target.name)
-        int_results = self._constant_int_expression_results_with_bindings(
-            value,
-            _SANDBOX_MAX_RANGE_ITERATIONS,
-            source_int_bindings,
-        )
-        int_binding = self._make_static_int_binding(int_results)
-        if int_binding is None:
-            scalar_value = self._constant_scalar_expression_value(value, source_int_bindings)
-            if scalar_value is not None:
-                int_binding = _StaticScalarValue(scalar_value)
-        if int_binding is not None:
-            int_bindings[target.name] = int_binding
+        if self._static_value_is_definitely_defined(value, source):
+            defined_key = self._static_defined_binding_key(target.name)
+            nested.range_aliases.add(defined_key)
+            nested.macros[defined_key] = ()
+        if self._is_static_range_callable(value, source):
+            nested.range_aliases.add(target.name)
+        binding = self._static_value_binding(value, source.int_bindings)
+        if binding is not None:
+            nested.int_bindings[target.name] = binding
         if isinstance(value, jinja2.nodes.Name):
-            if value.name in source_namespace_attrs:
-                namespace_range_attrs[target.name] = source_namespace_attrs[value.name]
-            for name, namespace_macro in source_macro_bindings.items():
+            if value.name in source.namespaces:
+                nested.namespaces[target.name] = source.namespaces[value.name]
+            for name, namespace_macro in source.macros.items():
                 rebased = self._static_rebased_container_binding_key(name, value.name, target.name)
                 if rebased is not None:
-                    macro_bindings[rebased] = namespace_macro
-        source_macros = self._static_macro_binding_for_node(value, source_macro_bindings)
+                    nested.macros[rebased] = namespace_macro
+        source_macros = self._static_macro_binding_for_node(value, source.macros)
         if source_macros:
-            macro_bindings[target.name] = source_macros
+            nested.macros[target.name] = source_macros
+
+    def _clear_static_binding(self, target: Any, scope: _StaticScope) -> None:
+        self._clear_static_range_binding(target, scope)
+        self._clear_static_macro_binding(target, scope.macros)
 
     @classmethod
     def _clear_static_macro_binding(cls, target: Any, macro_bindings: dict[str, tuple[Any, ...]]) -> None:
@@ -3315,57 +2622,50 @@ class Jinja2TemplateScanner(BaseScanner):
             for candidate in child.find_all(jinja2.nodes.Name)
         )
 
-    @classmethod
-    def _collect_static_macro_assignment(
-        cls,
-        target: Any,
-        value: Any,
-        macro_bindings: dict[str, tuple[Any, ...]],
-        namespace_range_attrs: dict[str, set[str]],
-        range_aliases: set[str],
-    ) -> None:
+    def _collect_static_macro_assignment(self, target: Any, value: Any, scope: _StaticScope) -> None:
         if isinstance(target, jinja2.nodes.Tuple) and isinstance(value, jinja2.nodes.List | jinja2.nodes.Tuple):
             if len(target.items) != len(value.items):
-                cls._clear_static_macro_binding(target, macro_bindings)
+                self._clear_static_macro_binding(target, scope.macros)
                 return
-            original_bindings = dict(macro_bindings)
-            cls._clear_static_macro_binding(target, macro_bindings)
+            original_bindings = dict(scope.macros)
+            self._clear_static_macro_binding(target, scope.macros)
             for item_target, item_value in zip(target.items, value.items, strict=False):
                 if not isinstance(item_target, jinja2.nodes.Name):
                     continue
-                defined_key = cls._static_defined_binding_key(item_target.name)
-                if defined_key in range_aliases:
-                    macro_bindings[defined_key] = ()
-                source_macros = cls._static_macro_binding_for_node(item_value, original_bindings)
+                defined_key = self._static_defined_binding_key(item_target.name)
+                if defined_key in scope.range_aliases:
+                    scope.macros[defined_key] = ()
+                source_macros = self._static_macro_binding_for_node(item_value, original_bindings)
                 if source_macros:
-                    macro_bindings[item_target.name] = source_macros
+                    scope.macros[item_target.name] = source_macros
             return
-        original_bindings = dict(macro_bindings)
-        source_macros = cls._static_macro_binding_for_node(value, original_bindings)
-        cls._clear_static_macro_binding(target, macro_bindings)
+        original_bindings = dict(scope.macros)
+        source_macros = self._static_macro_binding_for_node(value, original_bindings)
+        self._clear_static_macro_binding(target, scope.macros)
         if isinstance(target, jinja2.nodes.NSRef):
-            if target.name in namespace_range_attrs:
-                macro_bindings[cls._static_container_member_binding_key(target.name, (target.attr,))] = ()
+            if target.name in scope.namespaces:
+                scope.macros[self._static_container_member_binding_key(target.name, (target.attr,))] = ()
                 if source_macros:
-                    macro_bindings[f"{target.name}.{target.attr}"] = source_macros
+                    scope.macros[f"{target.name}.{target.attr}"] = source_macros
             return
         if isinstance(target, jinja2.nodes.Name) and source_macros:
-            macro_bindings[target.name] = source_macros
+            scope.macros[target.name] = source_macros
         if not isinstance(target, jinja2.nodes.Name):
             return
-        defined_key = cls._static_defined_binding_key(target.name)
-        if defined_key in range_aliases:
-            macro_bindings[defined_key] = ()
-        container_entries = cls._static_literal_container_entries(value)
-        if container_entries is not None:
-            for kind_path, container_kind in cls._static_literal_container_kind_paths(value):
-                macro_bindings[cls._static_container_kind_binding_key(target.name, container_kind, kind_path)] = ()
-            for path, item in cls._static_literal_container_leaf_entries(value):
+        defined_key = self._static_defined_binding_key(target.name)
+        if defined_key in scope.range_aliases:
+            scope.macros[defined_key] = ()
+        if self._static_literal_container_entries(value) is not None:
+            paths = _StaticContainerPaths()
+            self._collect_static_container_paths(value, paths)
+            for kind_path, container_kind in paths.kinds:
+                scope.macros[self._static_container_kind_binding_key(target.name, container_kind, kind_path)] = ()
+            for path, item in paths.leaves:
                 for prefix_length in range(1, len(path) + 1):
-                    macro_bindings[cls._static_container_member_binding_key(target.name, path[:prefix_length])] = ()
-                item_macros = cls._static_macro_binding_for_node(item, original_bindings)
+                    scope.macros[self._static_container_member_binding_key(target.name, path[:prefix_length])] = ()
+                item_macros = self._static_macro_binding_for_node(item, original_bindings)
                 if item_macros:
-                    macro_bindings[cls._static_container_binding_key(target.name, path)] = item_macros
+                    scope.macros[self._static_container_binding_key(target.name, path)] = item_macros
             return
         if (
             isinstance(value, jinja2.nodes.Call)
@@ -3373,50 +2673,35 @@ class Jinja2TemplateScanner(BaseScanner):
             and value.node.name == "namespace"
         ):
             for keyword in value.kwargs:
-                macro_bindings[cls._static_container_member_binding_key(target.name, (keyword.key,))] = ()
-                keyword_macros = cls._static_macro_binding_for_node(keyword.value, original_bindings)
+                scope.macros[self._static_container_member_binding_key(target.name, (keyword.key,))] = ()
+                keyword_macros = self._static_macro_binding_for_node(keyword.value, original_bindings)
                 if keyword_macros:
-                    macro_bindings[f"{target.name}.{keyword.key}"] = keyword_macros
-        elif isinstance(value, jinja2.nodes.Name) and value.name in namespace_range_attrs:
+                    scope.macros[f"{target.name}.{keyword.key}"] = keyword_macros
+        elif isinstance(value, jinja2.nodes.Name) and value.name in scope.namespaces:
             for name, namespace_macro in original_bindings.items():
-                rebased = cls._static_rebased_container_binding_key(name, value.name, target.name)
+                rebased = self._static_rebased_container_binding_key(name, value.name, target.name)
                 if rebased is not None:
-                    macro_bindings[rebased] = namespace_macro
+                    scope.macros[rebased] = namespace_macro
 
     @staticmethod
-    def _merge_static_branch_bindings(
-        branch_states: list[
-            tuple[
-                set[str],
-                dict[str, _StaticIntBinding],
-                dict[str, set[str]],
-                dict[str, tuple[Any, ...]],
-            ]
-        ],
-        range_aliases: set[str],
-        int_bindings: dict[str, _StaticIntBinding],
-        namespace_range_attrs: dict[str, set[str]],
-        macro_bindings: dict[str, tuple[Any, ...]],
-    ) -> None:
-        range_aliases.clear()
-        range_aliases.update(
-            alias for aliases, _, _, _ in branch_states for alias in aliases if not alias.startswith("\0defined:")
-        )
-        defined_aliases = {
-            alias for aliases, _, _, _ in branch_states for alias in aliases if alias.startswith("\0defined:")
-        }
-        range_aliases.update(
-            alias for alias in defined_aliases if all(alias in aliases for aliases, _, _, _ in branch_states)
+    def _merge_static_branch_bindings(branches: list[_StaticScope], scope: _StaticScope) -> None:
+        # An alias is possible if any branch provides it. Definedness requires every branch.
+        scope.range_aliases.clear()
+        aliases = {name for branch in branches for name in branch.range_aliases}
+        scope.range_aliases.update(
+            name
+            for name in aliases
+            if not name.startswith("\0defined:") or all(name in branch.range_aliases for branch in branches)
         )
 
-        int_bindings.clear()
-        int_names = {name for _, int_state_bindings, _, _ in branch_states for name in int_state_bindings}
+        scope.int_bindings.clear()
+        int_names = {name for branch in branches for name in branch.int_bindings}
         for name in int_names:
             candidates: list[_StaticBindingValue] = []
             truncated = False
             may_be_undefined = False
-            for _, int_state_bindings, _, _ in branch_states:
-                binding = int_state_bindings.get(name)
+            for branch in branches:
+                binding = branch.int_bindings.get(name)
                 if isinstance(binding, _StaticIntCandidates):
                     candidates.extend(binding.values)
                     truncated |= binding.truncated
@@ -3429,105 +2714,76 @@ class Jinja2TemplateScanner(BaseScanner):
             if not unique_candidates:
                 continue
             if len(unique_candidates) == 1 and not truncated and not may_be_undefined:
-                int_bindings[name] = unique_candidates[0]
+                scope.int_bindings[name] = unique_candidates[0]
             else:
-                int_bindings[name] = _StaticIntCandidates(
+                scope.int_bindings[name] = _StaticIntCandidates(
                     unique_candidates,
                     truncated=truncated,
                     may_be_undefined=may_be_undefined,
                 )
 
-        namespace_range_attrs.clear()
-        namespace_names = {name for _, _, attrs_by_name, _ in branch_states for name in attrs_by_name}
+        scope.namespaces.clear()
+        namespace_names = {name for branch in branches for name in branch.namespaces}
         for name in namespace_names:
-            merged_attrs: set[str] = set()
-            metadata_attrs = {
+            sources = [branch.namespaces.get(name, set()) for branch in branches]
+            candidates_by_name = {attr for attrs in sources for attr in attrs}
+            merged_attrs = {
                 attr
-                for _, _, attrs_by_name, _ in branch_states
-                for attr in attrs_by_name.get(name, set())
-                if attr.startswith("\0kind:") or attr.startswith("\0member:")
+                for attr in candidates_by_name
+                if not attr.startswith(("\0kind:", "\0member:")) or all(attr in other for other in sources)
             }
-            merged_attrs.update(
-                attr
-                for attr in metadata_attrs
-                if all(attr in attrs_by_name.get(name, set()) for _, _, attrs_by_name, _ in branch_states)
-            )
-            merged_attrs.update(
-                attr
-                for _, _, attrs_by_name, _ in branch_states
-                for attr in attrs_by_name.get(name, set())
-                if not attr.startswith("\0kind:") and not attr.startswith("\0member:")
-            )
             if merged_attrs:
-                namespace_range_attrs[name] = merged_attrs
+                scope.namespaces[name] = merged_attrs
 
-        macro_bindings.clear()
-        macro_names = {name for _, _, _, macro_state_bindings in branch_states for name in macro_state_bindings}
+        scope.macros.clear()
+        macro_names = {name for branch in branches for name in branch.macros}
         for name in macro_names:
             if "\0kind:" in name or "\0member:" in name or name.startswith("\0defined:"):
-                if all(name in macro_state_bindings for _, _, _, macro_state_bindings in branch_states):
-                    macro_bindings[name] = ()
+                if all(name in branch.macros for branch in branches):
+                    scope.macros[name] = ()
                 continue
-            macro_candidates: list[Any] = []
-            candidate_ids: set[int] = set()
-            for _, _, _, macro_state_bindings in branch_states:
-                for macro in macro_state_bindings.get(name, ()):
-                    if id(macro) in candidate_ids:
-                        continue
-                    candidate_ids.add(id(macro))
-                    macro_candidates.append(macro)
+            macro_candidates: dict[int, Any] = {}
+            for branch in branches:
+                for macro in branch.macros.get(name, ()):
+                    macro_candidates[id(macro)] = macro
             if macro_candidates:
-                macro_bindings[name] = tuple(macro_candidates)
+                scope.macros[name] = tuple(macro_candidates.values())
 
     def _static_range_iterable_exceeds_budget(
         self,
         node: Any,
         threshold: int,
-        range_aliases: set[str],
-        int_bindings: dict[str, _StaticIntBinding],
-        namespace_range_attrs: dict[str, set[str]],
+        scope: _StaticScope,
     ) -> bool:
-        range_call = self._static_iterable_range_call(
-            node,
-            range_aliases,
-            int_bindings,
-            namespace_range_attrs,
-        )
+        range_call = self._static_iterable_range_call(node, scope)
         if range_call is None:
             return False
-        count = self._constant_range_iteration_count_with_bindings(range_call.args, threshold, int_bindings)
+        count = self._constant_range_iteration_count_with_bindings(range_call.args, threshold, scope.int_bindings)
         return count is not None and count >= threshold
 
     def _static_range_filter_exceeds_budget(
         self,
         node: Any,
         threshold: int,
-        range_aliases: set[str],
-        int_bindings: dict[str, _StaticIntBinding],
-        namespace_range_attrs: dict[str, set[str]],
-        analysis_state: _StaticMacroAnalysisState | None = None,
+        scope: _StaticScope,
+        budget: _StaticAnalysisBudget,
     ) -> bool:
-        range_call = self._static_iterable_range_call(
-            node.node,
-            range_aliases,
-            int_bindings,
-            namespace_range_attrs,
-        )
+        range_call = self._static_iterable_range_call(node.node, scope)
         if range_call is None:
             return False
-        if node.name in {"list", "join"} and analysis_state is not None:
+        if node.name in {"list", "join"}:
             count = self._constant_range_iteration_count_with_bindings(
                 range_call.args,
                 _SANDBOX_MAX_RANGE_ITERATIONS,
-                int_bindings,
+                scope.int_bindings,
             )
-            if count is not None and not analysis_state.consume_range_items(min(count, _SANDBOX_MAX_RANGE_ITERATIONS)):
-                return True
+            if count is not None:
+                budget.consume_range_items(min(count, _SANDBOX_MAX_RANGE_ITERATIONS))
         if node.name == "list":
             projected_size = self._constant_range_rendered_list_size_with_bindings(
                 range_call.args,
                 threshold,
-                int_bindings,
+                scope.int_bindings,
             )
             return projected_size is not None and projected_size > threshold
         if node.name == "join":
@@ -3535,27 +2791,21 @@ class Jinja2TemplateScanner(BaseScanner):
                 range_call.args,
                 node.args,
                 threshold,
-                int_bindings,
+                scope.int_bindings,
             )
             return projected_size is not None and projected_size > threshold
-        count = self._constant_range_iteration_count_with_bindings(range_call.args, threshold, int_bindings)
+        count = self._constant_range_iteration_count_with_bindings(range_call.args, threshold, scope.int_bindings)
         return count is not None and count >= threshold
 
     def _static_iterable_range_call(
         self,
         node: Any,
-        range_aliases: set[str],
-        int_bindings: dict[str, _StaticIntBinding],
-        namespace_range_attrs: dict[str, set[str]],
+        scope: _StaticScope,
     ) -> Any | None:
         while isinstance(node, jinja2.nodes.Filter) and node.name in _LAZY_RANGE_ITERATION_FILTERS:
             node = node.node
-        normalized_range_call = self._range_call_with_static_unpacking(node, int_bindings)
-        if normalized_range_call is not None and self._is_static_range_callable(
-            normalized_range_call.node,
-            range_aliases,
-            namespace_range_attrs,
-        ):
+        normalized_range_call = self._range_call_with_static_unpacking(node, scope.int_bindings)
+        if normalized_range_call is not None and self._is_static_range_callable(normalized_range_call.node, scope):
             return normalized_range_call
         return None
 
@@ -3564,74 +2814,53 @@ class Jinja2TemplateScanner(BaseScanner):
         node: Any,
         int_bindings: dict[str, _StaticIntBinding],
     ) -> Any | None:
-        normalized = self._range_call_with_literal_unpacking(node)
-        if normalized is not None or not isinstance(node, jinja2.nodes.Call) or node.dyn_args is None:
-            return normalized
-        if not isinstance(node.dyn_args, jinja2.nodes.Name) or node.kwargs or node.dyn_kwargs is not None:
-            return None
-        length_binding = int_bindings.get(self._static_container_length_key(node.dyn_args.name))
-        if not isinstance(length_binding, tuple) or length_binding[1]:
-            return None
-        arguments = [*node.args]
-        arguments.extend(
-            jinja2.nodes.Name(self._static_container_binding_key(node.dyn_args.name, (index,)), "load")
-            for index in range(length_binding[0])
-        )
-        if not 1 <= len(arguments) <= 3:
-            return None
-        return jinja2.nodes.Call(node.node, arguments, [], None, None)
-
-    @staticmethod
-    def _range_call_with_literal_unpacking(node: Any) -> Any | None:
         if not isinstance(node, jinja2.nodes.Call) or node.kwargs or node.dyn_kwargs is not None:
             return None
+        if node.dyn_args is None:
+            return node if 1 <= len(node.args) <= 3 else None
+
         arguments = list(node.args)
-        if node.dyn_args is not None:
-            if not isinstance(node.dyn_args, jinja2.nodes.List | jinja2.nodes.Tuple):
-                return None
+        if isinstance(node.dyn_args, jinja2.nodes.List | jinja2.nodes.Tuple):
             arguments.extend(node.dyn_args.items)
+        elif isinstance(node.dyn_args, jinja2.nodes.Name):
+            name = node.dyn_args.name
+            length = int_bindings.get(self._static_container_length_key(name))
+            if not isinstance(length, tuple) or length[1]:
+                return None
+            arguments.extend(
+                jinja2.nodes.Name(self._static_container_binding_key(name, (index,)), "load")
+                for index in range(length[0])
+            )
+        else:
+            return None
         if not 1 <= len(arguments) <= 3:
             return None
-        if node.dyn_args is None:
-            return node
         return jinja2.nodes.Call(node.node, arguments, [], None, None)
 
     def _clear_static_range_binding(
         self,
         target: Any,
-        range_aliases: set[str],
-        int_bindings: dict[str, _StaticIntBinding],
-        namespace_range_attrs: dict[str, set[str]],
+        scope: _StaticScope,
     ) -> None:
         if isinstance(target, jinja2.nodes.Tuple):
             for item in target.items:
-                self._clear_static_range_binding(item, range_aliases, int_bindings, namespace_range_attrs)
+                self._clear_static_range_binding(item, scope)
             return
         if isinstance(target, jinja2.nodes.NSRef):
-            attrs = namespace_range_attrs.get(target.name)
+            attrs = scope.namespaces.get(target.name)
             if attrs is not None:
                 attrs.discard(target.attr)
             return
         if not isinstance(target, jinja2.nodes.Name):
             return
-        range_aliases.discard(target.name)
-        range_aliases.discard(self._static_defined_binding_key(target.name))
-        int_bindings.pop(target.name, None)
-        int_bindings.pop(self._static_container_length_key(target.name), None)
+        scope.range_aliases.discard(target.name)
+        scope.range_aliases.discard(self._static_defined_binding_key(target.name))
+        scope.int_bindings.pop(target.name, None)
+        scope.int_bindings.pop(self._static_container_length_key(target.name), None)
         prefixes = self._static_container_binding_prefixes(target.name)
-        for name in [name for name in int_bindings if name.startswith(prefixes)]:
-            int_bindings.pop(name, None)
-        namespace_range_attrs.pop(target.name, None)
-
-    @staticmethod
-    def _clone_static_namespace_bindings(
-        namespace_range_attrs: dict[str, set[str]],
-    ) -> dict[str, set[str]]:
-        cloned_sets: dict[int, set[str]] = {}
-        cloned_bindings: dict[str, set[str]] = {}
-        for name, attrs in namespace_range_attrs.items():
-            cloned_bindings[name] = cloned_sets.setdefault(id(attrs), set(attrs))
-        return cloned_bindings
+        for name in [name for name in scope.int_bindings if name.startswith(prefixes)]:
+            scope.int_bindings.pop(name, None)
+        scope.namespaces.pop(target.name, None)
 
     @staticmethod
     def _propagate_static_namespace_mutations(
@@ -3650,100 +2879,48 @@ class Jinja2TemplateScanner(BaseScanner):
             outer_attrs.clear()
             outer_attrs.update(inherited_attrs)
 
-    def _collect_static_range_assignment(
-        self,
-        target: Any,
-        value: Any,
-        range_aliases: set[str],
-        int_bindings: dict[str, _StaticIntBinding],
-        namespace_range_attrs: dict[str, set[str]],
-    ) -> bool:
+    def _collect_static_range_assignment(self, target: Any, value: Any, scope: _StaticScope) -> None:
         if isinstance(target, jinja2.nodes.Tuple) and isinstance(value, jinja2.nodes.List | jinja2.nodes.Tuple):
             if len(target.items) != len(value.items):
-                self._clear_static_range_binding(target, range_aliases, int_bindings, namespace_range_attrs)
-                return False
-            original_aliases = set(range_aliases)
-            original_int_bindings = dict(int_bindings)
-            original_namespace_attrs = self._clone_static_namespace_bindings(namespace_range_attrs)
-            evaluated_bindings: list[
-                tuple[
-                    Any,
-                    set[str],
-                    dict[str, _StaticIntBinding],
-                    dict[str, set[str]],
-                ]
-            ] = []
+                self._clear_static_range_binding(target, scope)
+                return
+            # Every RHS sees the same original bindings. Macro projection happens separately.
+            original = scope.fork(include_macros=False)
+            self._clear_static_range_binding(target, scope)
             for item_target, item_value in zip(target.items, value.items, strict=False):
-                item_aliases = set(original_aliases)
-                item_int_bindings = dict(original_int_bindings)
-                item_namespace_attrs = self._clone_static_namespace_bindings(original_namespace_attrs)
-                self._collect_static_range_assignment(
-                    item_target,
-                    item_value,
-                    item_aliases,
-                    item_int_bindings,
-                    item_namespace_attrs,
-                )
-                evaluated_bindings.append((item_target, item_aliases, item_int_bindings, item_namespace_attrs))
-            self._clear_static_range_binding(target, range_aliases, int_bindings, namespace_range_attrs)
-            for item_target, item_aliases, item_int_bindings, item_namespace_attrs in evaluated_bindings:
-                self._copy_static_target_binding(
-                    item_target,
-                    item_aliases,
-                    item_int_bindings,
-                    item_namespace_attrs,
-                    range_aliases,
-                    int_bindings,
-                    namespace_range_attrs,
-                )
-            return True
+                item = original.fork()
+                self._collect_static_range_assignment(item_target, item_value, item)
+                self._copy_static_target_binding(item_target, item, scope)
+            return
         if isinstance(target, jinja2.nodes.NSRef):
-            attrs = namespace_range_attrs.get(target.name)
+            attrs = scope.namespaces.get(target.name)
             if attrs is None:
-                return False
+                return
             attrs.add(self._static_container_member_attr_key((target.attr,)))
-            if self._is_static_range_callable(value, range_aliases, namespace_range_attrs):
-                previous_size = len(attrs)
+            if self._is_static_range_callable(value, scope):
                 attrs.add(target.attr)
-                return len(attrs) != previous_size
-            attrs.discard(target.attr)
-            return True
+            else:
+                attrs.discard(target.attr)
+            return
         if not isinstance(target, jinja2.nodes.Name):
-            return False
+            return
 
-        value_is_definitely_defined = self._static_value_is_definitely_defined(
-            value,
-            range_aliases,
-            int_bindings,
-            namespace_range_attrs,
-        )
+        value_is_definitely_defined = self._static_value_is_definitely_defined(value, scope)
+        int_bindings = scope.int_bindings
         original_int_bindings = dict(int_bindings)
-        changed = False
-        if self._is_static_range_callable(value, range_aliases, namespace_range_attrs):
-            previous_size = len(range_aliases)
-            range_aliases.add(target.name)
-            changed |= len(range_aliases) != previous_size
+        if self._is_static_range_callable(value, scope):
+            scope.range_aliases.add(target.name)
         else:
-            range_aliases.discard(target.name)
+            scope.range_aliases.discard(target.name)
         defined_key = self._static_defined_binding_key(target.name)
         if value_is_definitely_defined:
-            range_aliases.add(defined_key)
+            scope.range_aliases.add(defined_key)
         else:
-            range_aliases.discard(defined_key)
+            scope.range_aliases.discard(defined_key)
 
-        int_results = self._constant_int_expression_results_with_bindings(
-            value,
-            _SANDBOX_MAX_RANGE_ITERATIONS,
-            int_bindings,
-        )
-        int_binding = self._make_static_int_binding(int_results)
-        if int_binding is None:
-            scalar_value = self._constant_scalar_expression_value(value, original_int_bindings)
-            if scalar_value is not None:
-                int_binding = _StaticScalarValue(scalar_value)
+        int_binding = self._static_value_binding(value, original_int_bindings)
         if int_binding is not None and int_bindings.get(target.name) != int_binding:
             int_bindings[target.name] = int_binding
-            changed = True
         elif int_binding is None:
             int_bindings.pop(target.name, None)
 
@@ -3755,42 +2932,34 @@ class Jinja2TemplateScanner(BaseScanner):
         container_entries = self._static_literal_container_entries(value)
         if container_entries is not None:
             entries, is_sequence = container_entries
-            leaf_entries = self._static_literal_container_leaf_entries(value)
+            paths = _StaticContainerPaths()
+            self._collect_static_container_paths(value, paths)
             container_attrs: set[str] = set()
-            for kind_path, container_kind in self._static_literal_container_kind_paths(value):
+            for kind_path, container_kind in paths.kinds:
                 container_attrs.add(self._static_container_kind_attr_key(container_kind, kind_path))
                 int_bindings[self._static_container_kind_binding_key(target.name, container_kind, kind_path)] = (
                     self._constant_int_result(1, _SANDBOX_MAX_RANGE_ITERATIONS)
                 )
-            for path, item in leaf_entries:
+            for path, item in paths.leaves:
                 for prefix_length in range(1, len(path) + 1):
                     member_path = path[:prefix_length]
                     container_attrs.add(self._static_container_member_attr_key(member_path))
                     int_bindings[self._static_container_member_binding_key(target.name, member_path)] = (
                         self._constant_int_result(1, _SANDBOX_MAX_RANGE_ITERATIONS)
                     )
-                if self._is_static_range_callable(item, range_aliases, namespace_range_attrs):
+                if self._is_static_range_callable(item, scope):
                     container_attrs.add(self._static_container_attr_key(path))
-            namespace_range_attrs[target.name] = container_attrs
+            scope.namespaces[target.name] = container_attrs
             if is_sequence:
                 int_bindings[self._static_container_length_key(target.name)] = self._constant_int_result(
                     len(entries),
                     _SANDBOX_MAX_RANGE_ITERATIONS,
                 )
-            for path, item in leaf_entries:
-                nested_results = self._constant_int_expression_results_with_bindings(
-                    item,
-                    _SANDBOX_MAX_RANGE_ITERATIONS,
-                    original_int_bindings,
-                )
-                nested_binding = self._make_static_int_binding(nested_results)
-                if nested_binding is None:
-                    scalar_value = self._constant_scalar_expression_value(item, original_int_bindings)
-                    if scalar_value is not None:
-                        nested_binding = _StaticScalarValue(scalar_value)
+            for path, item in paths.leaves:
+                nested_binding = self._static_value_binding(item, original_int_bindings)
                 if nested_binding is not None:
                     int_bindings[self._static_container_binding_key(target.name, path)] = nested_binding
-            return True
+            return
 
         if (
             isinstance(value, jinja2.nodes.Call)
@@ -3799,19 +2968,11 @@ class Jinja2TemplateScanner(BaseScanner):
         ):
             attrs = {self._static_container_member_attr_key((keyword.key,)) for keyword in value.kwargs}
             attrs.update(
-                keyword.key
-                for keyword in value.kwargs
-                if self._is_static_range_callable(keyword.value, range_aliases, namespace_range_attrs)
+                keyword.key for keyword in value.kwargs if self._is_static_range_callable(keyword.value, scope)
             )
-            previous_attrs = namespace_range_attrs.get(target.name)
-            namespace_range_attrs[target.name] = attrs
-            if previous_attrs is not attrs:
-                changed = True
-        elif isinstance(value, jinja2.nodes.Name) and value.name in namespace_range_attrs:
-            attrs = namespace_range_attrs[value.name]
-            if namespace_range_attrs.get(target.name) is not attrs:
-                namespace_range_attrs[target.name] = attrs
-                changed = True
+            scope.namespaces[target.name] = attrs
+        elif isinstance(value, jinja2.nodes.Name) and value.name in scope.namespaces:
+            scope.namespaces[target.name] = scope.namespaces[value.name]
             source_length_key = self._static_container_length_key(value.name)
             if source_length_key in original_int_bindings:
                 int_bindings[self._static_container_length_key(target.name)] = original_int_bindings[source_length_key]
@@ -3820,64 +2981,41 @@ class Jinja2TemplateScanner(BaseScanner):
                 if rebased is not None:
                     int_bindings[rebased] = binding
         else:
-            namespace_range_attrs.pop(target.name, None)
+            scope.namespaces.pop(target.name, None)
 
-        return changed
-
-    def _copy_static_target_binding(
-        self,
-        target: Any,
-        source_aliases: set[str],
-        source_int_bindings: dict[str, _StaticIntBinding],
-        source_namespace_attrs: dict[str, set[str]],
-        range_aliases: set[str],
-        int_bindings: dict[str, _StaticIntBinding],
-        namespace_range_attrs: dict[str, set[str]],
-    ) -> None:
+    def _copy_static_target_binding(self, target: Any, source: _StaticScope, scope: _StaticScope) -> None:
         if isinstance(target, jinja2.nodes.Tuple):
             for item in target.items:
-                self._copy_static_target_binding(
-                    item,
-                    source_aliases,
-                    source_int_bindings,
-                    source_namespace_attrs,
-                    range_aliases,
-                    int_bindings,
-                    namespace_range_attrs,
-                )
+                self._copy_static_target_binding(item, source, scope)
             return
         if isinstance(target, jinja2.nodes.NSRef):
-            if target.attr in source_namespace_attrs.get(target.name, set()):
-                namespace_range_attrs.setdefault(target.name, set()).add(target.attr)
+            if target.attr in source.namespaces.get(target.name, set()):
+                scope.namespaces.setdefault(target.name, set()).add(target.attr)
             return
         if not isinstance(target, jinja2.nodes.Name):
             return
         defined_key = self._static_defined_binding_key(target.name)
-        if defined_key in source_aliases:
-            range_aliases.add(defined_key)
-        if target.name in source_aliases:
-            range_aliases.add(target.name)
-        if target.name in source_int_bindings:
-            int_bindings[target.name] = source_int_bindings[target.name]
-        if target.name in source_namespace_attrs:
-            namespace_range_attrs[target.name] = set(source_namespace_attrs[target.name])
+        if defined_key in source.range_aliases:
+            scope.range_aliases.add(defined_key)
+        if target.name in source.range_aliases:
+            scope.range_aliases.add(target.name)
+        if target.name in source.int_bindings:
+            scope.int_bindings[target.name] = source.int_bindings[target.name]
+        if target.name in source.namespaces:
+            scope.namespaces[target.name] = set(source.namespaces[target.name])
 
     @classmethod
     def _is_static_range_callable(
         cls,
         node: Any,
-        range_aliases: set[str],
-        namespace_range_attrs: dict[str, set[str]],
+        scope: _StaticScope,
     ) -> bool:
         if isinstance(node, jinja2.nodes.Name):
-            return node.name in range_aliases
+            return node.name in scope.range_aliases
         if isinstance(node, jinja2.nodes.CondExpr):
             condition = cls._constant_condition_value(node.test)
             branches = (node.expr1, node.expr2) if condition is None else (node.expr1 if condition else node.expr2,)
-            return any(
-                branch is not None and cls._is_static_range_callable(branch, range_aliases, namespace_range_attrs)
-                for branch in branches
-            )
+            return any(branch is not None and cls._is_static_range_callable(branch, scope) for branch in branches)
         if (
             isinstance(node, jinja2.nodes.Filter)
             and node.name in {"d", "default"}
@@ -3886,21 +3024,13 @@ class Jinja2TemplateScanner(BaseScanner):
             and node.dyn_kwargs is None
             and len(node.args) <= 2
         ):
-            if cls._is_static_range_callable(node.node, range_aliases, namespace_range_attrs):
+            if cls._is_static_range_callable(node.node, scope):
                 return True
             fallback_possible = cls._static_default_filter_may_use_fallback(node)
-            if fallback_possible and cls._static_range_value_is_definitely_defined(
-                node.node,
-                range_aliases,
-                namespace_range_attrs,
-            ):
+            if fallback_possible and cls._static_range_value_is_definitely_defined(node.node, scope):
                 boolean_mode = cls._constant_condition_value(node.args[1]) if len(node.args) == 2 else False
                 fallback_possible = boolean_mode is not False
-            return bool(
-                node.args
-                and fallback_possible
-                and cls._is_static_range_callable(node.args[0], range_aliases, namespace_range_attrs)
-            )
+            return bool(node.args and fallback_possible and cls._is_static_range_callable(node.args[0], scope))
         if (
             isinstance(node, jinja2.nodes.Filter)
             and node.name == "attr"
@@ -3918,15 +3048,14 @@ class Jinja2TemplateScanner(BaseScanner):
                 and node.node.node.name == "namespace"
             ):
                 return any(
-                    keyword.key == attr
-                    and cls._is_static_range_callable(keyword.value, range_aliases, namespace_range_attrs)
+                    keyword.key == attr and cls._is_static_range_callable(keyword.value, scope)
                     for keyword in node.node.kwargs
                 )
             if isinstance(node.node, jinja2.nodes.Name):
-                return attr in namespace_range_attrs.get(node.node.name, set())
+                return attr in scope.namespaces.get(node.node.name, set())
         literal_item = cls._static_literal_container_item(node)
         if literal_item is not None:
-            return cls._is_static_range_callable(literal_item, range_aliases, namespace_range_attrs)
+            return cls._is_static_range_callable(literal_item, scope)
         if (
             isinstance(node, jinja2.nodes.Call)
             and isinstance(node.node, jinja2.nodes.Getattr)
@@ -3941,13 +3070,13 @@ class Jinja2TemplateScanner(BaseScanner):
             if container_access is not None and key is not None:
                 name, container_path = container_access
                 path = (*container_path, key)
-                attrs = namespace_range_attrs.get(name, set())
+                attrs = scope.namespaces.get(name, set())
                 if cls._static_container_attr_key(path) in attrs:
                     return True
                 known_mapping = cls._static_container_kind_attr_key("mapping", container_path) in attrs
                 member_exists = cls._static_container_member_attr_key(path) in attrs
                 if known_mapping and not member_exists and len(node.args) == 2:
-                    return cls._is_static_range_callable(node.args[1], range_aliases, namespace_range_attrs)
+                    return cls._is_static_range_callable(node.args[1], scope)
                 if known_mapping:
                     return False
         access = cls._static_container_access_path(node)
@@ -3956,7 +3085,7 @@ class Jinja2TemplateScanner(BaseScanner):
         name, path = access
         if not path:
             return False
-        attrs = namespace_range_attrs.get(name, set())
+        attrs = scope.namespaces.get(name, set())
         if (
             isinstance(node, jinja2.nodes.Getattr)
             and cls._static_container_kind_attr_key("mapping", path[:-1]) in attrs
@@ -3972,18 +3101,17 @@ class Jinja2TemplateScanner(BaseScanner):
     def _static_range_value_is_definitely_defined(
         cls,
         node: Any,
-        range_aliases: set[str],
-        namespace_range_attrs: dict[str, set[str]],
+        scope: _StaticScope,
     ) -> bool:
         if isinstance(node, jinja2.nodes.Name):
-            return cls._static_defined_binding_key(node.name) in range_aliases
+            return cls._static_defined_binding_key(node.name) in scope.range_aliases
         access = cls._static_container_access_path(node)
         if access is None:
             return False
         name, path = access
         if not path:
-            return cls._static_defined_binding_key(name) in range_aliases
-        attrs = namespace_range_attrs.get(name, set())
+            return cls._static_defined_binding_key(name) in scope.range_aliases
+        attrs = scope.namespaces.get(name, set())
         if cls._static_container_member_attr_key(path) in attrs:
             return True
         return bool(
@@ -4119,66 +3247,29 @@ class Jinja2TemplateScanner(BaseScanner):
         return None
 
     @classmethod
-    def _static_literal_container_leaf_entries(
+    def _collect_static_container_paths(
         cls,
         node: Any,
+        paths: _StaticContainerPaths,
         prefix: tuple[str | int | float, ...] = (),
-        remaining_paths: list[int] | None = None,
-    ) -> list[tuple[tuple[str | int | float, ...], Any]]:
-        if remaining_paths is None:
-            remaining_paths = [_MAX_STATIC_CONTAINER_PATHS]
-        container_entries = cls._static_literal_container_entries(node)
-        if container_entries is None:
-            if not prefix:
-                return []
-            if remaining_paths[0] <= 0:
+    ) -> None:
+        # Keep the two per-walk limits independent. An empty child contributes to both.
+        container = cls._static_literal_container_entries(node)
+        if container is not None:
+            if len(paths.kinds) >= _MAX_STATIC_CONTAINER_PATHS:
                 raise _StaticAnalysisBudgetExceeded
-            remaining_paths[0] -= 1
-            return [(prefix, node)]
-        entries, is_sequence = container_entries
-        if not entries:
-            if not prefix:
-                return []
-            if remaining_paths[0] <= 0:
+            entries, is_sequence = container
+            paths.kinds.append((prefix, "sequence" if is_sequence else "mapping"))
+            if entries:
+                for key, item in entries:
+                    cls._collect_static_container_paths(item, paths, (*prefix, key))
+                    if is_sequence and isinstance(key, int):
+                        cls._collect_static_container_paths(item, paths, (*prefix, key - len(entries)))
+                return
+        if prefix:
+            if len(paths.leaves) >= _MAX_STATIC_CONTAINER_PATHS:
                 raise _StaticAnalysisBudgetExceeded
-            remaining_paths[0] -= 1
-            return [(prefix, node)]
-        leaves: list[tuple[tuple[str | int | float, ...], Any]] = []
-        sequence_length = len(entries)
-        for key, item in entries:
-            aliases: tuple[str | int | float, ...] = (key,)
-            if is_sequence and isinstance(key, int):
-                aliases = (key, key - sequence_length)
-            for alias in dict.fromkeys(aliases):
-                nested = cls._static_literal_container_leaf_entries(item, (*prefix, alias), remaining_paths)
-                leaves.extend(nested)
-        return leaves
-
-    @classmethod
-    def _static_literal_container_kind_paths(
-        cls,
-        node: Any,
-        prefix: tuple[str | int | float, ...] = (),
-        remaining_paths: list[int] | None = None,
-    ) -> list[tuple[tuple[str | int | float, ...], str]]:
-        if remaining_paths is None:
-            remaining_paths = [_MAX_STATIC_CONTAINER_PATHS]
-        container_entries = cls._static_literal_container_entries(node)
-        if container_entries is None:
-            return []
-        if remaining_paths[0] <= 0:
-            raise _StaticAnalysisBudgetExceeded
-        remaining_paths[0] -= 1
-        entries, is_sequence = container_entries
-        kind_paths = [(prefix, "sequence" if is_sequence else "mapping")]
-        sequence_length = len(entries)
-        for key, item in entries:
-            aliases: tuple[str | int | float, ...] = (key,)
-            if is_sequence and isinstance(key, int):
-                aliases = (key, key - sequence_length)
-            for alias in dict.fromkeys(aliases):
-                kind_paths.extend(cls._static_literal_container_kind_paths(item, (*prefix, alias), remaining_paths))
-        return kind_paths
+            paths.leaves.append((prefix, node))
 
     @staticmethod
     def _static_literal_container_key(node: Any) -> str | int | float | None:
@@ -4214,33 +3305,28 @@ class Jinja2TemplateScanner(BaseScanner):
             return value
         return None
 
-    def _constant_int_expression_results_with_bindings(
-        self,
-        node: Any,
-        cap: int,
-        int_bindings: dict[str, _StaticIntBinding],
-    ) -> list[_StaticIntResult]:
+    def _static_value_binding(self, node: Any, int_bindings: dict[str, _StaticIntBinding]) -> _StaticIntBinding | None:
+        cap = _SANDBOX_MAX_RANGE_ITERATIONS
         variants, truncated = self._static_int_binding_variants(int_bindings, [node])
         if truncated:
-            return [
-                self._saturated_constant_int_result(cap),
-                self._saturated_constant_int_result(cap, -1),
-                self._constant_int_result(0, cap),
-                self._constant_int_result(1, cap),
-                self._constant_int_result(-1, cap),
-            ]
-        results: list[_StaticIntResult] = []
+            return _StaticIntCandidates(
+                (
+                    self._saturated_constant_int_result(cap),
+                    self._saturated_constant_int_result(cap, -1),
+                    self._constant_int_result(0, cap),
+                    self._constant_int_result(1, cap),
+                    self._constant_int_result(-1, cap),
+                )
+            )
+
+        unique_results: list[_StaticIntResult] = []
         for variant in variants:
             result = self._constant_int_expression_result(node, cap, variant)
-            if result is not None and result not in results:
-                results.append(result)
-        return results
-
-    @staticmethod
-    def _make_static_int_binding(results: list[_StaticIntResult]) -> _StaticIntBinding | None:
-        unique_results = list(dict.fromkeys(results))
+            if result is not None and result not in unique_results:
+                unique_results.append(result)
         if not unique_results:
-            return None
+            scalar = self._constant_scalar_expression_value(node, int_bindings)
+            return _StaticScalarValue(scalar) if scalar is not None else None
         if len(unique_results) == 1:
             return unique_results[0]
         truncated = len(unique_results) > 8

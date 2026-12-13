@@ -11,7 +11,6 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable
 from contextlib import ExitStack, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
@@ -23,7 +22,15 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, BinaryIO, cast
 
-import modelaudit_picklescan.call_graph as _picklescan_call_graph
+from modelaudit_picklescan.call_graph import (
+    _current_module_source_path,
+    _path_importer_resolution_context,
+    _read_candidate_fingerprint,
+    _resolution_candidate_fingerprint,
+    _resolution_context_allows_trusted_cache_population,
+    _search_path_has_untrusted_importer,
+)
+from modelaudit_picklescan.call_graph import _source_resolution_context as _picklescan_source_resolution_context
 
 from ..utils.helpers.secure_hasher import SecureFileHasher
 from ..utils.repository_context import REPOSITORY_SCAN_ROOT_CONFIG_KEY
@@ -44,58 +51,6 @@ _MAX_SOURCE_MODULE_NAME_CHARS = 4096
 _PICKLE_CALL_GRAPH_INPUT_KEYS = frozenset({"import_references", "callable_invocations"})
 _PICKLE_RESULT_METADATA_KEYS = frozenset({"pickle_report_status", "pickle_verdict", "pickle_source"})
 _ResolutionContext = tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
-_UNAVAILABLE_PICKLESCAN_RESOLUTION_CONTEXT = (
-    "modelaudit_picklescan.call_graph:unreusable:resolution-context-unavailable",
-)
-
-
-# Older independent picklescan releases must fail closed as a group instead of
-# binding an earlier, incomplete subset of the resolution helpers.
-_PICKLESCAN_RESOLUTION_HELPERS_AVAILABLE = all(
-    callable(getattr(_picklescan_call_graph, name, None))
-    for name in (
-        "_current_module_source_path",
-        "_path_importer_resolution_context",
-        "_read_candidate_fingerprint",
-        "_resolution_candidate_fingerprint",
-        "_resolution_context_allows_trusted_cache_population",
-        "_search_path_has_untrusted_importer",
-        "_source_resolution_context",
-    )
-)
-if _PICKLESCAN_RESOLUTION_HELPERS_AVAILABLE:
-    _current_module_source_path: Callable[[str], str | None] = _picklescan_call_graph._current_module_source_path
-    _path_importer_resolution_context: Callable[[Iterable[str]], tuple[str, ...]] = (
-        _picklescan_call_graph._path_importer_resolution_context
-    )
-    _resolution_context_allows_trusted_cache_population: Callable[[_ResolutionContext, _ResolutionContext], bool] = (
-        _picklescan_call_graph._resolution_context_allows_trusted_cache_population
-    )
-    _search_path_has_untrusted_importer: Callable[[Iterable[str]], bool] = (
-        _picklescan_call_graph._search_path_has_untrusted_importer
-    )
-    _picklescan_source_resolution_context = _picklescan_call_graph._source_resolution_context
-else:
-
-    def _picklescan_source_resolution_context() -> _ResolutionContext:
-        unavailable = _UNAVAILABLE_PICKLESCAN_RESOLUTION_CONTEXT
-        return unavailable, unavailable, unavailable
-
-    def _path_importer_resolution_context(_search_path: Iterable[str]) -> tuple[str, ...]:
-        return _UNAVAILABLE_PICKLESCAN_RESOLUTION_CONTEXT
-
-    def _current_module_source_path(_module_name: str) -> str | None:
-        return None
-
-    def _search_path_has_untrusted_importer(_search_path: Iterable[str]) -> bool:
-        return True
-
-    def _resolution_context_allows_trusted_cache_population(
-        _before: _ResolutionContext,
-        _after: _ResolutionContext,
-    ) -> bool:
-        return False
-
 
 AncestorEntry = tuple[str, int, int, int, int, int]
 _DARWIN_STABLE_SYMLINK_ALIASES = {
@@ -205,7 +160,6 @@ class _DarwinPathMonitor:
     def __init__(self, file_path: str, ancestor_identity: tuple[AncestorEntry, ...]) -> None:
         select_module: Any = select
         self._queue: Any = None
-        self._descriptors: list[int] = []
         self._descriptor_stack: ExitStack | None = None
         self._file_descriptor: int | None = None
         self._attribute_flag = 0
@@ -227,39 +181,36 @@ class _DarwinPathMonitor:
             descriptor_flags = getattr(os, "O_EVTONLY", os.O_RDONLY) | getattr(os, "O_CLOEXEC", 0)
             descriptor_flags |= getattr(os, "O_NOFOLLOW", 0)
             paths = [os.path.abspath(file_path), *(entry[0] for entry in ancestor_identity)]
-            with ExitStack() as descriptor_stack:
-                events = []
-                opened_descriptors = []
-                for path in dict.fromkeys(paths):
-                    watched_path = _DARWIN_STABLE_SYMLINK_ALIASES.get(path, path)
-                    descriptor = os.open(watched_path, descriptor_flags)
-                    try:
-                        descriptor_stack.callback(os.close, descriptor)
-                    except BaseException:
-                        with suppress(OSError):
-                            os.close(descriptor)
-                        raise
-                    opened_descriptors.append(descriptor)
-                    events.append(
-                        select_module.kevent(
-                            descriptor,
-                            filter=vnode_filter,
-                            flags=event_flags,
-                            fflags=change_flags,
-                        )
+            self._descriptor_stack = ExitStack()
+            events = []
+            for path in dict.fromkeys(paths):
+                watched_path = _DARWIN_STABLE_SYMLINK_ALIASES.get(path, path)
+                descriptor = os.open(watched_path, descriptor_flags)
+                try:
+                    self._descriptor_stack.callback(os.close, descriptor)
+                except BaseException:
+                    with suppress(OSError):
+                        os.close(descriptor)
+                    raise
+                if self._file_descriptor is None:
+                    self._file_descriptor = descriptor
+                events.append(
+                    select_module.kevent(
+                        descriptor,
+                        filter=vnode_filter,
+                        flags=event_flags,
+                        fflags=change_flags,
                     )
-                self._queue.control(events, 0, 0)
-                transferred_stack = descriptor_stack.pop_all()
-            try:
-                self._descriptor_stack = transferred_stack
-                self._descriptors = opened_descriptors
-                self._file_descriptor = opened_descriptors[0]
-            except BaseException:
-                with suppress(OSError):
-                    transferred_stack.close()
-                raise
+                )
+            self._event_count = len(events)
+            self._queue.control(events, 0, 0)
         except BaseException:
-            self.close()
+            # Unwind setup with the active exception before closing the queue.
+            try:
+                if self._descriptor_stack is not None:
+                    self._descriptor_stack.__exit__(*sys.exc_info())
+            finally:
+                self.close()
             raise
 
     def discard_validated_file_attribute_event(self) -> None:
@@ -269,7 +220,7 @@ class _DarwinPathMonitor:
             return
 
         try:
-            events = self._queue.control(None, max(len(self._descriptors), 1), 0)
+            events = self._queue.control(None, self._event_count, 0)
         except (OSError, ValueError):
             self._unsafe_event_seen = True
             return
@@ -287,7 +238,7 @@ class _DarwinPathMonitor:
         if self._unsafe_event_seen or self._queue is None:
             return True
         try:
-            return bool(self._queue.control(None, max(len(self._descriptors), 1), 0))
+            return bool(self._queue.control(None, self._event_count, 0))
         except (OSError, ValueError):
             return True
 
@@ -303,7 +254,6 @@ class _DarwinPathMonitor:
         if descriptor_stack is not None:
             with suppress(OSError):
                 descriptor_stack.close()
-        self._descriptors = []
 
     def __del__(self) -> None:
         self.close()
@@ -389,6 +339,10 @@ ScannedFileIdentity = tuple[os.stat_result, str, int, AncestorIdentity]
 _MAX_CHANGE_CLOCK_ADVANCE_WAIT_SECONDS = 2.1
 _MAX_IDENTITY_BARRIER_ATTEMPTS = 3
 _MAX_IDENTITY_CAPTURE_ATTEMPTS = 5
+
+
+def _is_sampled_hash(value: object) -> bool:
+    return isinstance(value, str) and value.startswith("fingerprint:")
 
 
 def _source_resolution_context() -> dict[str, list[str]]:
@@ -602,11 +556,21 @@ class ScanResultsCache:
             return None
         return Path(configured_root).resolve(strict=False)
 
-    def _capture_identity_with_repository_scan_root(
+    def _capture_lookup_identity(
         self,
         file_path: str,
-        scan_root: Path,
+        file_stat: os.stat_result | None,
+        scan_root: Path | None,
     ) -> ScannedFileIdentity:
+        if getattr(self.capture_file_identity, "__func__", None) is ScanResultsCache.capture_file_identity:
+            if scan_root is not None:
+                return self._capture_file_identity(file_path, file_stat=file_stat, scan_root=scan_root)
+            if file_stat is not None:
+                return self._capture_file_identity(file_path, file_stat=file_stat)
+
+        # Preserve the one-argument capture override and its repository context.
+        if scan_root is None:
+            return self.capture_file_identity(file_path)
         root_token = _CAPTURE_REPOSITORY_SCAN_ROOT.set(scan_root)
         try:
             return self.capture_file_identity(file_path)
@@ -628,28 +592,9 @@ class ScanResultsCache:
                 return None, None
 
             scan_root = self._configured_repository_scan_root(version_context)
-
-            uses_default_capture = (
-                getattr(self.capture_file_identity, "__func__", None) is ScanResultsCache.capture_file_identity
-            )
-            if uses_default_capture and scan_root is not None:
-                file_identity = self._capture_file_identity(
-                    file_path,
-                    file_stat=file_stat,
-                    scan_root=scan_root,
-                )
-            elif scan_root is not None:
-                file_identity = self._capture_identity_with_repository_scan_root(
-                    file_path,
-                    scan_root,
-                )
-            elif uses_default_capture and file_stat is not None:
-                file_identity = self._capture_file_identity(file_path, file_stat=file_stat)
-            else:
-                # Preserve legacy subclasses that override the established signature.
-                file_identity = self.capture_file_identity(file_path)
+            file_identity = self._capture_lookup_identity(file_path, file_stat, scan_root)
             file_stat, file_hash, _change_token, _ancestor_identity = file_identity
-            cache_key, _content_hash = self._generate_cache_key_material(
+            cache_key = self._generate_cache_key(
                 file_path,
                 file_stat=file_stat,
                 version_context=version_context,
@@ -658,31 +603,13 @@ class ScanResultsCache:
             if not cache_key:
                 return None, file_identity
 
-            cache_file_path = self._get_cache_file_path(cache_key)
-            if not cache_file_path.exists():
-                self._record_cache_miss("not_found")
+            loaded = self._load_cache_entry(cache_key)
+            if loaded is None:
+                return None, file_identity
+            cache_file_path, cache_entry = loaded
+            if not self._validate_and_record_hit(cache_file_path, cache_entry, (file_path, file_identity)):
                 return None, file_identity
 
-            with open(cache_file_path, encoding="utf-8") as f:
-                cache_entry = json.load(f)
-
-            if not self._is_cache_entry_valid_with_stat(
-                cache_entry,
-                file_path,
-                file_stat,
-                verified_content_hash=file_hash,
-            ):
-                cache_file_path.unlink()
-                self._record_cache_miss("invalid")
-                return None, file_identity
-
-            self._update_cached_entry_access(cache_file_path, cache_entry)
-
-            if not self._file_identity_matches(file_path, file_identity):
-                self._record_cache_miss("changed")
-                return None, file_identity
-
-            self._record_cache_hit()
             logger.debug(f"Cache hit for {os.path.basename(file_path)}")
             return (
                 self._result_from_cache_entry(cache_entry, include_private_metadata=include_private_metadata),
@@ -717,6 +644,7 @@ class ScanResultsCache:
             Cached scan result dictionary if found, None otherwise
         """
         file_identity: ScannedFileIdentity | None = None
+        source = None
         try:
             if file_path is not None:
                 if self._path_has_symlink_component(file_path):
@@ -726,31 +654,30 @@ class ScanResultsCache:
                     self._record_cache_miss("not_found")
                     return None
                 scan_root = self._configured_repository_scan_root(version_context)
-                uses_default_capture = (
-                    getattr(self.capture_file_identity, "__func__", None) is ScanResultsCache.capture_file_identity
+                # Keyed lookups outside a repository capture a fresh stat.
+                file_identity = self._capture_lookup_identity(
+                    file_path,
+                    file_stat if scan_root is not None else None,
+                    scan_root,
                 )
-                if scan_root is not None and uses_default_capture:
-                    file_identity = self._capture_file_identity(
-                        file_path,
-                        file_stat=file_stat,
-                        scan_root=scan_root,
-                    )
-                elif scan_root is not None:
-                    file_identity = self._capture_identity_with_repository_scan_root(
-                        file_path,
-                        scan_root,
-                    )
-                else:
-                    file_identity = self.capture_file_identity(file_path)
-                file_stat = file_identity[0]
-            return self._get_cached_result_by_key(
-                cache_key,
-                file_path=file_path,
-                file_stat=file_stat,
-                verified_content_hash=file_identity[1] if file_identity is not None else None,
-                expected_file_identity=file_identity,
-                include_private_metadata=include_private_metadata,
-            )
+                source = file_path, file_identity
+                if self._path_has_symlink_component(file_path):
+                    logger.debug("Bypassing scan-result cache lookup for symlinked path %s", file_path)
+                    return None
+
+            loaded = self._load_cache_entry(cache_key)
+            if loaded is None:
+                return None
+            cache_file_path, cache_entry = loaded
+            if _is_sampled_hash(cache_entry.get("file_info", {}).get("hash")):
+                cache_file_path.unlink()
+                self._record_cache_miss("invalid")
+                return None
+            if not self._validate_and_record_hit(cache_file_path, cache_entry, source):
+                return None
+
+            logger.debug(f"Cache hit for key {cache_key[:8]}...")
+            return self._result_from_cache_entry(cache_entry, include_private_metadata=include_private_metadata)
         except Exception as e:
             logger.debug(f"Cache lookup failed for key {cache_key[:8]}...: {e}")
             self._record_cache_miss("error")
@@ -759,72 +686,36 @@ class ScanResultsCache:
             if file_identity is not None:
                 self.release_ancestor_identity(file_identity[-1])
 
-    def _get_cached_result_by_key(
-        self,
-        cache_key: str,
-        file_path: str | None = None,
-        file_stat: os.stat_result | None = None,
-        *,
-        include_private_metadata: bool = False,
-        verified_content_hash: str | None = None,
-        expected_file_identity: ScannedFileIdentity | None = None,
-    ) -> dict[str, Any] | None:
-        """Get a cached result using a precomputed key, optionally validating with caller-provided stat data."""
-        try:
-            if file_path is not None and self._path_has_symlink_component(file_path):
-                logger.debug("Bypassing scan-result cache lookup for symlinked path %s", file_path)
-                return None
-
-            cache_file_path = self._get_cache_file_path(cache_key)
-
-            if not cache_file_path.exists():
-                self._record_cache_miss("not_found")
-                return None
-
-            # Load cache entry
-            with open(cache_file_path, encoding="utf-8") as f:
-                cache_entry = json.load(f)
-
-            # Sampled fingerprints do not identify complete file content.
-            cached_hash = cache_entry.get("file_info", {}).get("hash")
-            if isinstance(cached_hash, str) and cached_hash.startswith("fingerprint:"):
-                cache_file_path.unlink()
-                self._record_cache_miss("invalid")
-                return None
-
-            if file_path is not None and file_stat is not None:
-                is_valid = self._is_cache_entry_valid_with_stat(
-                    cache_entry,
-                    file_path,
-                    file_stat,
-                    verified_content_hash=verified_content_hash,
-                )
-            else:
-                is_valid = self._call_graph_source_fingerprints_are_valid(cache_entry)
-
-            if not is_valid:
-                cache_file_path.unlink()
-                self._record_cache_miss("invalid")
-                return None
-
-            self._update_cached_entry_access(cache_file_path, cache_entry)
-
-            if (
-                file_path is not None
-                and expected_file_identity is not None
-                and not self._file_identity_matches(file_path, expected_file_identity)
-            ):
-                self._record_cache_miss("changed")
-                return None
-
-            self._record_cache_hit()
-            logger.debug(f"Cache hit for key {cache_key[:8]}...")
-            return self._result_from_cache_entry(cache_entry, include_private_metadata=include_private_metadata)
-
-        except Exception as e:
-            logger.debug(f"Cache lookup failed for key {cache_key[:8]}...: {e}")
-            self._record_cache_miss("error")
+    def _load_cache_entry(self, cache_key: str) -> tuple[Path, dict[str, Any]] | None:
+        cache_file_path = self._get_cache_file_path(cache_key)
+        if not cache_file_path.exists():
+            self._record_cache_miss("not_found")
             return None
+        with open(cache_file_path, encoding="utf-8") as f:
+            return cache_file_path, json.load(f)
+
+    def _validate_and_record_hit(
+        self,
+        cache_file_path: Path,
+        cache_entry: dict[str, Any],
+        source: tuple[str, ScannedFileIdentity] | None,
+    ) -> bool:
+        if source is None:
+            valid = self._call_graph_source_fingerprints_are_valid(cache_entry)
+        else:
+            valid = self._cache_entry_matches_identity(cache_entry, source[1])
+        if not valid:
+            cache_file_path.unlink()
+            self._record_cache_miss("invalid")
+            return False
+
+        self._update_cached_entry_access(cache_file_path, cache_entry)
+        if source is not None and not self._file_identity_matches(*source):
+            self._record_cache_miss("changed")
+            return False
+
+        self._record_cache_hit()
+        return True
 
     @staticmethod
     def _update_cached_entry_access(cache_file_path: Path, cache_entry: dict[str, Any]) -> None:
@@ -927,80 +818,48 @@ class ScanResultsCache:
                 logger.debug("Skipping cache store for %s: missing expected file identity", file_path)
                 return False
 
-            # Get file stats ONCE and reuse
-            file_stat = os.stat(file_path)
-            verified_current_hash: str | None = None
-            if not self._stat_matches(file_stat, expected_file_stat):
-                logger.debug("Skipping cache store for %s: file metadata changed during scan", file_path)
-                return False
-            if self._get_file_change_token(file_path, file_stat) != expected_change_token:
-                logger.debug("Skipping cache store for %s: file change token changed during scan", file_path)
-                return False
-            if not self._ancestor_identity_matches_for_store(
-                expected_ancestor_identity,
-                self._capture_ancestor_identity(file_path),
-            ):
-                logger.debug("Skipping cache store for %s: ancestor path changed during scan", file_path)
-                return False
-            self._discard_validated_file_attribute_event(expected_ancestor_identity)
-            settled_pre_hash_stat = os.stat(file_path)
-            if not self._stat_matches(settled_pre_hash_stat, expected_file_stat):
-                logger.debug("Skipping cache store for %s: file metadata changed while starting store", file_path)
-                return False
-            if self._get_file_change_token(file_path, settled_pre_hash_stat) != expected_change_token:
-                logger.debug("Skipping cache store for %s: file changed while starting store", file_path)
-                return False
-            if self._ancestor_monitor_changed(
-                expected_ancestor_identity
-            ) or not self._ancestor_identity_matches_for_store(
-                expected_ancestor_identity,
-                self._capture_ancestor_identity(file_path),
-            ):
-                logger.debug("Skipping cache store for %s: ancestor path changed while starting store", file_path)
-                return False
-            file_stat = settled_pre_hash_stat
+            def observed_stat(phase: str, token_subject: str = "file", *, poll_monitor: bool) -> os.stat_result | None:
+                current = os.stat(file_path)
+                if not self._stat_matches(current, expected_file_stat):
+                    logger.debug(f"Skipping cache store for %s: file metadata changed {phase}", file_path)
+                    return None
+                if self._get_file_change_token(file_path, current) != expected_change_token:
+                    logger.debug(f"Skipping cache store for %s: {token_subject} changed {phase}", file_path)
+                    return None
+                if (
+                    poll_monitor and self._ancestor_monitor_changed(expected_ancestor_identity)
+                ) or not self._ancestor_identity_matches_for_store(
+                    expected_ancestor_identity,
+                    self._capture_ancestor_identity(file_path),
+                ):
+                    logger.debug(f"Skipping cache store for %s: ancestor path changed {phase}", file_path)
+                    return None
+                return current
 
-            verified_current_hash = self.hasher.hash_file_with_stat(file_path, file_stat)
+            def settled_stat(phase: str, settling: str, token_subject: str = "file") -> os.stat_result | None:
+                # Reads can update atime. Validate before discarding that event, then poll again.
+                if observed_stat(phase, token_subject, poll_monitor=False) is None:
+                    return None
+                self._discard_validated_file_attribute_event(expected_ancestor_identity)
+                return observed_stat(settling, poll_monitor=True)
+
+            pre_hash_stat = settled_stat("during scan", "while starting store", "file change token")
+            if pre_hash_stat is None:
+                return False
+            verified_current_hash = self.hasher.hash_file_with_stat(file_path, pre_hash_stat)
             if verified_current_hash != expected_file_hash:
                 logger.debug("Skipping cache store for %s: file hash changed during scan", file_path)
                 return False
-            post_hash_stat = os.stat(file_path)
-            if not self._stat_matches(post_hash_stat, expected_file_stat):
-                logger.debug("Skipping cache store for %s: file metadata changed during verification", file_path)
+            file_stat = settled_stat("during verification", "while settling monitor")
+            if file_stat is None:
                 return False
-            if self._get_file_change_token(file_path, post_hash_stat) != expected_change_token:
-                logger.debug("Skipping cache store for %s: file changed during verification", file_path)
-                return False
-            if not self._ancestor_identity_matches_for_store(
-                expected_ancestor_identity,
-                self._capture_ancestor_identity(file_path),
-            ):
-                logger.debug("Skipping cache store for %s: ancestor path changed during verification", file_path)
-                return False
-            self._discard_validated_file_attribute_event(expected_ancestor_identity)
-            settled_post_hash_stat = os.stat(file_path)
-            if not self._stat_matches(settled_post_hash_stat, expected_file_stat):
-                logger.debug("Skipping cache store for %s: file metadata changed while settling monitor", file_path)
-                return False
-            if self._get_file_change_token(file_path, settled_post_hash_stat) != expected_change_token:
-                logger.debug("Skipping cache store for %s: file changed while settling monitor", file_path)
-                return False
-            if self._ancestor_monitor_changed(
-                expected_ancestor_identity
-            ) or not self._ancestor_identity_matches_for_store(
-                expected_ancestor_identity,
-                self._capture_ancestor_identity(file_path),
-            ):
-                logger.debug("Skipping cache store for %s: ancestor path changed while settling monitor", file_path)
-                return False
-            file_stat = settled_post_hash_stat
 
             version_info = self._get_version_info(version_context)
             if version_info is None:
                 return False
 
             # Pass file_stat to avoid redundant calls
-            cache_key, content_hash = self._generate_cache_key_material(
+            cache_key = self._generate_cache_key(
                 file_path,
                 file_stat=file_stat,
                 version_context=version_context,
@@ -1010,8 +869,6 @@ class ScanResultsCache:
             if not cache_key:
                 return False
 
-            # Large-file cache keys already require this exact secure content hash.
-            file_hash = content_hash or verified_current_hash or self.hasher.hash_file_with_stat(file_path, file_stat)
             mtime_ns = getattr(file_stat, "st_mtime_ns", int(file_stat.st_mtime * 1_000_000_000))
             private_metadata = scan_result.get("_private_metadata") if isinstance(scan_result, dict) else None
             fingerprint_metadata = (
@@ -1028,7 +885,7 @@ class ScanResultsCache:
             cache_entry = CacheEntry(
                 cache_key=cache_key,
                 file_info={
-                    "hash": file_hash,
+                    "hash": verified_current_hash,
                     "size": file_stat.st_size,
                     "original_name": os.path.basename(file_path),
                     "mtime": file_stat.st_mtime,
@@ -1656,59 +1513,36 @@ class ScanResultsCache:
         file_stat: os.stat_result | None = None,
         version_context: dict[str, Any] | None = None,
         version_info: dict[str, Any] | None = None,
-    ) -> str | None:
-        """
-        Generate cache key from file hash and version info.
-
-        Args:
-            file_path: Path to file
-            file_stat: Optional pre-computed os.stat_result to avoid redundant calls
-
-        Returns:
-            Cache key string or None if generation failed
-        """
-        cache_key, _content_hash = self._generate_cache_key_material(
-            file_path,
-            file_stat=file_stat,
-            version_context=version_context,
-            version_info=version_info,
-        )
-        return cache_key
-
-    def _generate_cache_key_material(
-        self,
-        file_path: str,
-        file_stat: os.stat_result | None = None,
-        version_context: dict[str, Any] | None = None,
-        version_info: dict[str, Any] | None = None,
+        *,
         content_hash: str | None = None,
-    ) -> tuple[str | None, str | None]:
-        """Generate a cache key and surface any secure content hash already computed for it."""
+    ) -> str | None:
+        """Combine an adaptive file key with the scan version, rejecting sampled content."""
         try:
             if self._path_has_symlink_component(file_path):
                 logger.debug("Skipping scan-result cache key for symlinked path %s", file_path)
-                return None, None
+                return None
 
             if file_stat is None:
                 file_stat = os.stat(file_path)
 
-            file_key, content_hash = self.key_generator.generate_key_material_with_stat_reuse(
+            file_key, key_hash = self.key_generator.generate_key_material_with_stat_reuse(
                 file_path,
                 file_stat,
                 content_hash=content_hash,
             )
-            if isinstance(content_hash, str) and content_hash.startswith("fingerprint:"):
+            # A quick key omits the supplied hash, which can itself be a sample.
+            if _is_sampled_hash(content_hash) or _is_sampled_hash(key_hash):
                 logger.debug(
                     "Skipping scan-result cache key for %s: sampled large-file fingerprints are not cacheable",
                     file_path,
                 )
-                return None, None
+                return None
 
             resolved_version_info = (
                 version_info if version_info is not None else self._get_version_info(version_context)
             )
             if resolved_version_info is None:
-                return None, None
+                return None
 
             # Create version fingerprint
             version_str = json.dumps(resolved_version_info, sort_keys=True)
@@ -1717,13 +1551,11 @@ class ScanResultsCache:
             # Combine file hash with version hash
             # Remove any prefix from file hash for key generation
             clean_file_key = file_key.split(":")[-1]
-            cache_key = f"{clean_file_key}_{version_hash}"
-
-            return cache_key, content_hash
+            return f"{clean_file_key}_{version_hash}"
 
         except Exception as e:
             logger.debug(f"Failed to generate cache key for {file_path}: {e}")
-            return None, None
+            return None
 
     def _get_cache_file_path(self, cache_key: str) -> Path:
         """
@@ -1789,50 +1621,24 @@ class ScanResultsCache:
         config_str = json.dumps(config_data, sort_keys=True)
         return hashlib.blake2b(config_str.encode(), digest_size=16).hexdigest()
 
-    def _is_cache_entry_valid_with_stat(
+    def _cache_entry_matches_identity(
         self,
         cache_entry: dict[str, Any],
-        file_path: str,
-        file_stat: os.stat_result,
-        verified_content_hash: str | None = None,
+        identity: ScannedFileIdentity,
     ) -> bool:
-        """
-        Validate that cache entry is still valid with stat reuse.
-
-        Args:
-            cache_entry: Cache entry dictionary
-            file_path: Current file path
-            file_stat: Pre-computed os.stat_result
-
-        Returns:
-            True if entry is valid, False otherwise
-        """
+        file_stat, file_hash, _change_token, _ancestor_identity = identity
         try:
-            # Check file hasn't changed
-            cached_mtime_ns = cache_entry["file_info"].get("mtime_ns")
-            cached_size = cache_entry["file_info"]["size"]
-            current_mtime_ns = getattr(file_stat, "st_mtime_ns", int(file_stat.st_mtime * 1_000_000_000))
-
+            info = cache_entry["file_info"]
+            cached_mtime_ns = info.get("mtime_ns")
             if cached_mtime_ns is None:
-                cached_mtime_ns = int(float(cache_entry["file_info"]["mtime"]) * 1_000_000_000)
-
-            if int(cached_mtime_ns) != current_mtime_ns:
+                cached_mtime_ns = int(float(info["mtime"]) * 1_000_000_000)
+            current_mtime_ns = getattr(file_stat, "st_mtime_ns", int(file_stat.st_mtime * 1_000_000_000))
+            if int(cached_mtime_ns) != current_mtime_ns or file_stat.st_size != info["size"]:
                 return False
 
-            # Check file size
-            if file_stat.st_size != cached_size:
+            # Quick keys also need a verified hash to detect restored-mtime rewrites.
+            if info.get("hash") != file_hash:
                 return False
-
-            cached_hash = cache_entry["file_info"].get("hash")
-            if verified_content_hash is not None:
-                if cached_hash != verified_content_hash:
-                    return False
-            # Metadata-only cache keys must still validate file contents, or an
-            # in-place rewrite that restores size/mtime can hit stale entries.
-            elif not self.key_generator._should_use_content_hash(file_stat.st_size) and cached_hash is not None:
-                current_hash = self.hasher.hash_file_with_stat(file_path, file_stat)
-                if current_hash != cached_hash:
-                    return False
 
             if not self._call_graph_source_fingerprints_are_valid(cache_entry):
                 return False
@@ -1852,7 +1658,7 @@ class ScanResultsCache:
 
     @staticmethod
     def _bounded_source_fingerprint(path: Path) -> str | None:
-        reusable, fingerprint = _picklescan_call_graph._resolution_candidate_fingerprint(path)
+        reusable, fingerprint = _resolution_candidate_fingerprint(path)
         if not reusable:
             raise ValueError("source fingerprint unavailable or candidate changed while being read")
         return fingerprint.hex() if isinstance(fingerprint, bytes) else fingerprint
@@ -1861,7 +1667,7 @@ class ScanResultsCache:
     def _bounded_read_fingerprint(path: Path, read_limit: int, require_complete: bool) -> str | None:
         if read_limit < 0 or read_limit > _CALL_GRAPH_READ_FINGERPRINT_MAX_BYTES:
             raise ValueError("read fingerprint budget is invalid")
-        reusable, fingerprint = _picklescan_call_graph._read_candidate_fingerprint(
+        reusable, fingerprint = _read_candidate_fingerprint(
             path, read_limit=read_limit, require_complete=require_complete
         )
         if not reusable:
@@ -1893,8 +1699,6 @@ class ScanResultsCache:
                     scan_result,
                 )
             )
-        if not _PICKLESCAN_RESOLUTION_HELPERS_AVAILABLE:
-            return False
         if fingerprint_metadata.get("reusable") is not True:
             return False
         if fingerprint_metadata.get("search_context") != self._source_search_context():

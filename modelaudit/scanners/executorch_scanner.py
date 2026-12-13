@@ -779,7 +779,7 @@ class ExecuTorchScanner(BaseScanner):
         result: ScanResult,
         path: str,
         archive_handle: BinaryIO,
-    ) -> tuple[os.stat_result, ScanResult | None]:
+    ) -> os.stat_result | None:
         """Revalidate the archive size on the descriptor used for parsing."""
         opened_stat = os.fstat(archive_handle.fileno())
         opened_file_size = opened_stat.st_size
@@ -788,34 +788,11 @@ class ExecuTorchScanner(BaseScanner):
 
         if self.max_file_read_size > 0 and opened_file_size > self.max_file_read_size:
             mark_inconclusive_scan_result(result, "max_file_read_size_exceeded")
-            result.add_check(
-                name="File Size Limit",
-                passed=False,
-                message=f"File too large: {opened_file_size} bytes (max: {self.max_file_read_size})",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "file_size": opened_file_size,
-                    "max_file_read_size": self.max_file_read_size,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "max_file_read_size_exceeded",
-                },
-            )
-            result.finish(success=False)
-            return opened_stat, result
-
+            self._finish_size_limit_failure(result, path, opened_file_size)
+            return None
         if self.max_file_read_size > 0:
-            result.add_check(
-                name="File Size Limit",
-                passed=True,
-                message="File size within limit",
-                location=path,
-                details={
-                    "file_size": opened_file_size,
-                    "max_file_read_size": self.max_file_read_size,
-                },
-            )
-        return opened_stat, None
+            self._record_size_limit_pass(result, path, opened_file_size)
+        return opened_stat
 
     _stable_stat_identity = staticmethod(_scanner_stat_identity)
 
@@ -1278,15 +1255,10 @@ class ExecuTorchScanner(BaseScanner):
             supplemental_scanners.append("pytorch_binary")
 
     def scan(self, path: str) -> ScanResult:
-        path_check_result = self._check_path(path)
-        if path_check_result:
-            return path_check_result
+        result = self._run_preflight_checks(path)
+        if not result.success or result.has_errors:
+            return result
 
-        size_check = self._check_size_limit(path)
-        if size_check:
-            return size_check
-
-        result = self._create_result()
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size
         pickle_coverage_incomplete = False
@@ -1339,13 +1311,9 @@ class ExecuTorchScanner(BaseScanner):
         opened_stat: os.stat_result | None = None
         try:
             source_handle = Path(path).open("rb")  # noqa: SIM115
-            opened_stat, opened_size_result = self._check_opened_file_size_limit(
-                result,
-                path,
-                source_handle,
-            )
-            if opened_size_result:
-                return opened_size_result
+            opened_stat = self._check_opened_file_size_limit(result, path, source_handle)
+            if opened_stat is None:
+                return result
             file_size = opened_stat.st_size
             archive_handle = self._snapshot_archive(source_handle, opened_stat)
             preflight_result = self._check_zip_entry_count_preflight(result, path, archive_handle, file_size)

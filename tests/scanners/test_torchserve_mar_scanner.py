@@ -22,6 +22,7 @@ from modelaudit.scanners.torchserve_mar_scanner import TorchServeMarScanner
 from modelaudit.scanners.zip_scanner import ZipScanner
 from tests.cache_lifecycle import IsolatedCacheManager
 from tests.helpers import create_mock_pytorch_zip
+from tests.helpers.assertions import _failed_checks
 from tests.helpers.file_creators import SystemCommandPayload
 
 
@@ -115,10 +116,6 @@ def _build_malicious_pickle() -> bytes:
     # This helper intentionally builds a malicious pickle for scanner coverage.
     # The payload command is a harmless `echo` so test fixtures stay safe.
     return pickle.dumps(SystemCommandPayload("echo torchserve-mar-test", lambda: os_module.system))
-
-
-def _failed_checks(result: ScanResult | ModelAuditResultModel, check_name: str) -> list[Any]:
-    return [check for check in result.checks if check.name == check_name and check.status == CheckStatus.FAILED]
 
 
 def _checks_named(result: ScanResult | ModelAuditResultModel, check_name: str) -> list[Any]:
@@ -1133,6 +1130,28 @@ def test_dynamic_import_handler_analysis_preserves_class_body_execution_order() 
         b"class Handler:\n    runner = load('os').system('id')\n\nfrom importlib import import_module as load\n"
     )
     assert "os.system" not in _risky_calls(handler_source)
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected_calls"),
+    [("def unused(): del self.load", ["importlib.import_module", "os.system"]), ("del self.load", [])],
+)
+def test_scan_tracks_loader_deletion_in_initializer_scope(
+    tmp_path: Path, statement: str, expected_calls: list[str]
+) -> None:
+    source = (
+        "from importlib import import_module\n"
+        "class Handler:\n"
+        "    def initialize(self, context):\n"
+        "        self.load, *_ = (import_module, context)\n"
+        f"        {statement}\n"
+        "    def handle(self, data, context):\n"
+        "        return self.load('os').system('id')\n"
+    )
+    result = _scan_handler_mar(tmp_path, source.encode(), filename="initializer.mar")
+    (check,) = _checks_named(result, "TorchServe Handler Static Analysis")
+    assert check.status == (CheckStatus.FAILED if expected_calls else CheckStatus.PASSED)
+    assert check.details.get("risky_calls", []) == expected_calls
 
 
 def test_dynamic_import_handler_analysis_replaces_rebound_lifecycle_attributes() -> None:

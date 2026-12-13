@@ -23,9 +23,8 @@ from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.cache.optimized_config import build_cache_version_context
 from modelaudit.config import ModelAuditConfig, reset_config, set_config
 from modelaudit.rules import Severity
-from modelaudit.scanner_results import Check
 from modelaudit.scanner_selection import normalize_scanner_selection_config
-from modelaudit.scanners import _registry, archive_dispatch
+from modelaudit.scanners import _registry, archive_dispatch, archive_member_security
 from modelaudit.scanners import zip_scanner as zip_scanner_module
 from modelaudit.scanners._archive_locations import rewrite_extracted_member_location
 from modelaudit.scanners.archive_dispatch import (
@@ -60,6 +59,7 @@ from tests.helpers import (
     prefix_mock_onnx_with_unknown_field,
     prefix_mock_onnx_with_unknown_group,
 )
+from tests.helpers.assertions import _failed_checks
 from tests.helpers.file_creators import ExecPayload, ReadTrackingBuffer, SystemCommandPayload
 from tests.helpers.scanners import scan_nested_critical_finding as nested_scan
 from tests.helpers.scanners import scan_nested_unsuccessful, scan_with_whitelisted_finding, without_keras_zip_scanner
@@ -263,6 +263,26 @@ def test_nested_dispatch_routes_compressed_header_aliases_to_compressed_scanner(
 
 def _assert_python_call(source: str, rule_code: str, name: str) -> None:
     assert high_risk_python_calls_in_source(source.encode()) == {HighRiskPythonCall(name=name, rule_code=rule_code)}
+
+
+@pytest.mark.parametrize(("suffix", "depth"), [("(v)", 8), ('.get("v")', 7), (".__call__(v)", 7), ('["a"]', 12)])
+def test_python_analysis_avoids_repeated_chain_resolution(
+    monkeypatch: pytest.MonkeyPatch, suffix: str, depth: int
+) -> None:
+    # Count lookups to avoid timing assumptions. Repeating each recursive
+    # lookup for every interpretation used to exhaust this allowance.
+    resolve = archive_member_security._resolve_static_reference_names
+    lookups = 0
+
+    def bounded(*args: Any, **kwargs: Any) -> Any:
+        nonlocal lookups
+        lookups += 1
+        if lookups > 8_000:
+            pytest.fail("Excessive static resolution on a short Python expression")
+        return resolve(*args, **kwargs)
+
+    monkeypatch.setattr(archive_member_security, "_resolve_static_reference_names", bounded)
+    _assert_python_call(f"fn{suffix * depth}\nimport os\nos.system('probe')", "S101", "os.system")
 
 
 @pytest.mark.parametrize(
@@ -672,7 +692,7 @@ def test_scan_zip_honors_safe_dynamic_member_aliases_and_method_overwrites(tmp_p
     result = _scan_python_zip_member(archive_path, source, "handler.py")
 
     assert result.success is True
-    assert not _has_failed_check(result, "Python Archive Member Security")
+    assert not _failed_checks(result, "Python Archive Member Security")
 
 
 def test_scan_zip_resolves_final_ctypes_initializer_edges(tmp_path: Path) -> None:
@@ -958,7 +978,7 @@ def test_scan_zip_flags_extensionless_runpy_python_member(tmp_path: Path) -> Non
     archive_path = tmp_path / "model_bundle.zip"
     result = _scan_python_zip_member(archive_path, "import runpy\nrunpy.run_module('payload')\n", "handler")
 
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
+    python_checks = _failed_checks(result, "Python Archive Member Security")
     assert len(python_checks) == 1
     assert python_checks[0].rule_code == "S108"
     assert python_checks[0].details["reason"] == "high-risk calls: runpy.run_module"
@@ -968,7 +988,7 @@ def test_scan_zip_ignores_extensionless_runpy_near_match(tmp_path: Path) -> None
     archive_path = tmp_path / "model_bundle.zip"
     result = _scan_python_zip_member(archive_path, "documentation mentions runpy.run_module('payload')\n", "notes")
 
-    assert not _has_failed_check(result, "Python Archive Member Security")
+    assert not _failed_checks(result, "Python Archive Member Security")
 
 
 def test_python_analysis_preserves_possible_runpy_execution_after_conditional_overwrite() -> None:
@@ -1170,7 +1190,7 @@ def test_scan_zip_flags_ctypes_getattr_dynamic_library_name(tmp_path: Path) -> N
     )
     result = _scan_python_zip_member(archive_path, source, "handler.py")
 
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
+    python_checks = _failed_checks(result, "Python Archive Member Security")
     assert len(python_checks) == 1
     assert python_checks[0].rule_code == "S110"
     assert "ctypes.cdll.<dynamic>" in python_checks[0].details["reason"]
@@ -1193,7 +1213,7 @@ def test_scan_zip_flags_unpacked_getattr_and_unbound_loader_getattr(tmp_path: Pa
     )
     result = _scan_python_zip_member(archive_path, source, "handler.py")
 
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
+    python_checks = _failed_checks(result, "Python Archive Member Security")
     assert len(python_checks) == 1
     assert python_checks[0].rule_code == "S110"
     assert "ctypes.cdll.msvcrt" in python_checks[0].details["reason"]
@@ -1317,7 +1337,7 @@ def test_scan_zip_restores_loader_method_risk_after_delete(tmp_path: Path) -> No
     )
     result = _scan_python_zip_member(archive_path, source, "handler.py")
 
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
+    python_checks = _failed_checks(result, "Python Archive Member Security")
     assert len(python_checks) == 1
     assert python_checks[0].rule_code == "S110"
     assert "ctypes.LibraryLoader.loadlibrarypayload" in python_checks[0].details["reason"]
@@ -1404,7 +1424,7 @@ def test_scan_zip_preserves_ctypes_subclass_class_body_and_qualified_init_aliase
     )
     result = _scan_python_zip_member(archive_path, source, "handler.py")
 
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
+    python_checks = _failed_checks(result, "Python Archive Member Security")
     assert len(python_checks) == 1
     assert python_checks[0].rule_code == "S110"
     assert "ctypes.LibraryLoader.bodyalias" in python_checks[0].details["reason"]
@@ -1418,6 +1438,24 @@ def test_scan_zip_preserves_ctypes_subclass_class_body_and_qualified_init_aliase
     assert "ctypes.LibraryLoader.defaultalias" in python_checks[0].details["reason"]
     assert "ctypes.LibraryLoader.deletedinit" in python_checks[0].details["reason"]
     assert "ctypes.LibraryLoader.reachable" in python_checks[0].details["reason"]
+
+
+@pytest.mark.parametrize("target", ["self.attr[super().__init__(name)] = 123", "del self.attr[super().__init__(name)]"])
+def test_ctypes_mixin_forwarding_checks_targets_separately_from_loader_initialization(target: str) -> None:
+    source = f"""import ctypes
+class Forward:
+    def __init__(self, name):
+        {target}
+class Mixed(Forward, ctypes.CDLL): pass
+class Direct(ctypes.CDLL):
+    def __init__(self, name):
+        {target}
+ctypes.LibraryLoader(Mixed).mixed
+ctypes.LibraryLoader(Direct).direct
+"""
+    assert high_risk_python_calls_in_source(source.encode()) == {
+        HighRiskPythonCall(name="ctypes.LibraryLoader.mixed", rule_code="S110")
+    }
 
 
 def test_python_analysis_ignores_unreachable_ctypes_cdll_subclass_initializer() -> None:
@@ -3084,10 +3122,8 @@ def test_scan_zip_flags_padded_split_literal_getattr_name(tmp_path: Path) -> Non
     result = _scan_python_zip_member(archive_path, source, "handler.py")
 
     assert any(
-        check.name == "Python Archive Member Security"
-        and check.status == CheckStatus.FAILED
-        and check.details["reason"] == "high-risk calls: os.system"
-        for check in result.checks
+        check.details["reason"] == "high-risk calls: os.system"
+        for check in _failed_checks(result, "Python Archive Member Security")
     )
 
 
@@ -3223,7 +3259,7 @@ def test_scan_zip_marks_malformed_python_member_incomplete(tmp_path: Path) -> No
     assert result.success is False
     assert result.metadata["analysis_incomplete"] is True
     assert "zip_python_member_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
+    python_checks = _failed_checks(result, "Python Archive Member Security")
     assert len(python_checks) == 1
     assert python_checks[0].details["entry"] == "handler.py"
     assert python_checks[0].details["analysis_incomplete"] is True
@@ -3237,7 +3273,7 @@ def test_scan_npz_flags_dangerous_python_member(tmp_path: Path) -> None:
 
     result = ZipScanner().scan(str(archive_path))
 
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
+    python_checks = _failed_checks(result, "Python Archive Member Security")
     assert len(python_checks) == 1
     assert python_checks[0].severity == IssueSeverity.WARNING
     assert python_checks[0].details["entry"] == "handler.py"
@@ -3251,7 +3287,7 @@ def test_scan_npz_flags_executable_member(tmp_path: Path) -> None:
 
     result = ZipScanner().scan(str(archive_path))
 
-    executable_checks = _failed_checks_named(result, "Executable Archive Member Detection")
+    executable_checks = _failed_checks(result, "Executable Archive Member Detection")
     assert len(executable_checks) == 1
     assert executable_checks[0].severity == IssueSeverity.WARNING
     assert executable_checks[0].details["entry"] == "bin/run.sh"
@@ -3266,7 +3302,7 @@ def test_scan_npz_flags_extensionless_executable_member(tmp_path: Path) -> None:
 
     result = ZipScanner().scan(str(archive_path))
 
-    executable_checks = _failed_checks_named(result, "Executable Archive Member Detection")
+    executable_checks = _failed_checks(result, "Executable Archive Member Detection")
     assert len(executable_checks) == 1
     assert executable_checks[0].severity == IssueSeverity.WARNING
     assert executable_checks[0].details["entry"] == "bin/runme"
@@ -3295,7 +3331,7 @@ def test_scan_npz_flags_extensionless_pe_member_with_late_header(tmp_path: Path)
 
     result = ZipScanner().scan(str(archive_path))
 
-    executable_checks = _failed_checks_named(result, "Executable Archive Member Detection")
+    executable_checks = _failed_checks(result, "Executable Archive Member Detection")
     assert len(executable_checks) == 1
     assert executable_checks[0].details["entry"] == "bin/runme"
 
@@ -3323,7 +3359,7 @@ def test_scan_npz_marks_unconfirmed_pe_pointer_inconclusive(tmp_path: Path, memb
     assert result.success is False
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "zip_executable_member_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
-    checks = _failed_checks_named(result, "Executable Archive Member Detection")
+    checks = _failed_checks(result, "Executable Archive Member Detection")
     assert len(checks) == 1
     assert checks[0].severity == IssueSeverity.INFO
     assert checks[0].details["analysis_incomplete"] is True
@@ -3346,7 +3382,7 @@ def test_scan_npz_flags_extensionless_macho_fat64_members(tmp_path: Path, payloa
 
     result = ZipScanner().scan(str(archive_path))
 
-    executable_checks = _failed_checks_named(result, "Executable Archive Member Detection")
+    executable_checks = _failed_checks(result, "Executable Archive Member Detection")
     assert len(executable_checks) == 1
     assert executable_checks[0].details["entry"] == "bin/runme"
 
@@ -3396,7 +3432,7 @@ def test_scan_zip_python_member_emits_accurate_rule_code(
     archive_path = tmp_path / "source_bundle.zip"
     result = _scan_python_zip_member(archive_path, source, "handler.py")
 
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
+    python_checks = _failed_checks(result, "Python Archive Member Security")
     assert len(python_checks) == 1
     assert python_checks[0].rule_code == expected_rule_code
     assert expected_call in python_checks[0].details["reason"]
@@ -3676,7 +3712,7 @@ def test_scan_zip_python_member_emits_separate_check_per_rule_code(tmp_path: Pat
 
     result = _scan_python_zip_member(archive_path, source, member)
 
-    checks = _failed_checks_named(result, "Python Archive Member Security")
+    checks = _failed_checks(result, "Python Archive Member Security")
     assert [(check.rule_code, check.severity, check.details["reason"]) for check in checks] == [
         ("S101", IssueSeverity.WARNING, "high-risk calls: os.popen, os.system"),
         ("S103", IssueSeverity.WARNING, "high-risk calls: subprocess.run"),
@@ -3697,7 +3733,7 @@ def test_scan_zip_honors_max_mar_python_analysis_bytes_config(tmp_path: Path, mo
 
     result = ZipScanner({"max_mar_python_analysis_bytes": 1024}).scan(str(archive_path))
 
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
+    python_checks = _failed_checks(result, "Python Archive Member Security")
     assert len(python_checks) == 1
     details = python_checks[0].details
     assert details["analysis_incomplete"] is True
@@ -4271,10 +4307,8 @@ def test_scan_nested_file_merges_torch7_security_analysis_for_signature_valid_bi
     assert result.scanner_name == "pytorch_binary"
     assert result.metadata["supplemental_scanners"] == ["torch7"]
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -4297,16 +4331,12 @@ def test_scan_nested_file_merges_r_serialized_security_analysis_for_signature_va
     assert result.metadata["supplemental_scanners"] == ["r_serialized"]
     assert any("Linux executable" in issue.message for issue in result.issues)
     assert any(
-        check.name == "Executable Symbol Context Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL
+        for check in _failed_checks(result, "Executable Symbol Context Analysis")
     )
     assert any(
-        check.name == "Serialized Expression Payload Detection"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL
+        for check in _failed_checks(result, "Serialized Expression Payload Detection")
     )
 
 
@@ -4321,10 +4351,8 @@ def test_scan_nested_file_routes_torch7_bin_when_raw_scanner_is_suppressed(tmp_p
     assert result.scanner_name == "torch7"
     assert "pytorch_binary" in result.metadata["skipped_scanner_ids"]
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -4848,7 +4876,7 @@ def test_scan_nested_file_polyglot_manifest_preserves_jinja_analysis(tmp_path: P
 
     assert result.scanner_name == "xgboost"
     assert any(issue.details.get("attribute") == "library" for issue in result.issues)
-    assert _has_failed_check(result, "Jinja2 Template Injection Detection")
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_scan_nested_file_polyglot_manifest_honors_excluded_jinja_selection(tmp_path: Path) -> None:
@@ -4929,7 +4957,7 @@ def test_scan_nested_file_inconclusive_mxnet_generation_config_runs_selected_jin
     assert result.success is False
     assert "mxnet_symbol_routing_incomplete" in result.metadata["scan_outcome_reasons"]
     assert "manifest" in result.metadata["skipped_scanner_ids"]
-    assert _has_failed_check(result, "Jinja2 Template Injection Detection")
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_scan_nested_file_inconclusive_mxnet_malformed_generation_config_runs_jinja_after_manifest_parse_failure(
@@ -4952,7 +4980,7 @@ def test_scan_nested_file_inconclusive_mxnet_malformed_generation_config_runs_ji
     assert result.success is False
     assert "mxnet_symbol_routing_incomplete" in result.metadata["scan_outcome_reasons"]
     assert "manifest_parse_failed" in result.metadata["scan_outcome_reasons"]
-    assert _has_failed_check(result, "Jinja2 Template Injection Detection")
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_scan_nested_file_mxnet_shaped_tokenizer_config_preserves_direct_jinja_analysis(tmp_path: Path) -> None:
@@ -4968,7 +4996,7 @@ def test_scan_nested_file_mxnet_shaped_tokenizer_config_preserves_direct_jinja_a
 
     assert result.scanner_name == "mxnet"
     assert any(issue.details.get("attribute") == "library" for issue in result.issues)
-    assert _has_failed_check(result, "Jinja2 Template Injection Detection")
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_scan_nested_file_mxnet_manifest_honors_excluded_jinja_selection(tmp_path: Path) -> None:
@@ -5007,7 +5035,7 @@ def test_scan_nested_file_mxnet_generation_config_runs_selected_jinja_when_manif
     assert result.scanner_name == "mxnet"
     assert "manifest" in result.metadata["skipped_scanner_ids"]
     assert any(issue.details.get("attribute") == "library" for issue in result.issues)
-    assert _has_failed_check(result, "Jinja2 Template Injection Detection")
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_scan_nested_file_mxnet_routed_tokenizer_duplicate_override_preserves_direct_jinja_analysis(
@@ -5027,7 +5055,7 @@ def test_scan_nested_file_mxnet_routed_tokenizer_duplicate_override_preserves_di
 
     assert result.scanner_name == "mxnet"
     assert "mxnet_symbol_invalid_structure" in result.metadata["scan_outcome_reasons"]
-    assert _has_failed_check(result, "Jinja2 Template Injection Detection")
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_scan_nested_file_xgboost_chat_template_preserves_direct_jinja_analysis(tmp_path: Path) -> None:
@@ -5049,7 +5077,7 @@ def test_scan_nested_file_malformed_xgboost_chat_template_preserves_direct_jinja
 
     assert result.scanner_name == "xgboost"
     assert "xgboost_json_parse_failed" in result.metadata["scan_outcome_reasons"]
-    assert _has_failed_check(result, "Jinja2 Template Injection Detection")
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def test_scan_nested_file_keeps_oversized_renamed_overlap_on_bounded_mxnet_route(
@@ -5156,7 +5184,7 @@ def test_scan_nested_file_inconclusive_mxnet_route_composes_jax_analysis(
 
     assert result.scanner_name == "unknown"
     assert "mxnet_symbol_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert _has_failed_check(result, "JSON Pattern Security Check")
+    assert _failed_checks(result, "JSON Pattern Security Check")
 
 
 def test_scan_nested_file_inconclusive_mxnet_route_composes_escaped_suffix_owned_jax_payload_without_root_marker(
@@ -5181,7 +5209,7 @@ def test_scan_nested_file_inconclusive_mxnet_route_composes_escaped_suffix_owned
 
     assert result.scanner_name == "unknown"
     assert "mxnet_symbol_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert _has_failed_check(result, "JSON Pattern Security Check")
+    assert _failed_checks(result, "JSON Pattern Security Check")
 
 
 def test_scan_nested_file_inconclusive_mxnet_route_does_not_compose_ambiguous_large_foreign_json(
@@ -5482,10 +5510,7 @@ def test_zip_scanner_marks_configured_skipped_archive_entries_incomplete(tmp_pat
     assert result.success is False
     assert "zip_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "ZIP Member Analysis Coverage"
-        and check.status == CheckStatus.FAILED
-        and check.details["entry"] == "metadata.json"
-        for check in result.checks
+        check.details["entry"] == "metadata.json" for check in _failed_checks(result, "ZIP Member Analysis Coverage")
     )
     assert not any(check.name == "MXNet Symbol Routing" for check in result.checks)
 
@@ -5499,10 +5524,8 @@ def test_zip_scanner_preserves_executable_name_finding_for_skipped_archive_entry
 
     assert result.success is False
     assert any(
-        check.name == "Executable Archive Member Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details["entry"] == "bin/run.sh"
-        for check in result.checks
+        check.details["entry"] == "bin/run.sh"
+        for check in _failed_checks(result, "Executable Archive Member Detection")
     )
 
 
@@ -5514,11 +5537,8 @@ def test_zip_scanner_checks_compression_ratio_before_skipping_archive_entry(tmp_
     result = ZipScanner({"skip_archive_entries": ["model.weights.h5"], "cache_enabled": False}).scan(str(archive_path))
 
     assert any(
-        check.name == "Compression Ratio Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["entry"] == "model.weights.h5"
-        and check.rule_code == "S410"
-        for check in result.checks
+        check.details["entry"] == "model.weights.h5" and check.rule_code == "S410"
+        for check in _failed_checks(result, "Compression Ratio Check")
     )
 
 
@@ -5530,10 +5550,7 @@ def test_zip_scanner_validates_traversal_before_skipping_archive_entry(tmp_path:
     result = ZipScanner({"skip_archive_entries": ["../metadata.json"], "cache_enabled": False}).scan(str(archive_path))
 
     assert any(
-        check.name == "Path Traversal Protection"
-        and check.status == CheckStatus.FAILED
-        and check.details["entry"] == "../metadata.json"
-        for check in result.checks
+        check.details["entry"] == "../metadata.json" for check in _failed_checks(result, "Path Traversal Protection")
     )
 
 
@@ -5548,10 +5565,7 @@ def test_zip_scanner_validates_readable_symlink_target_before_regular_skip(tmp_p
     result = ZipScanner({"skip_archive_entries": ["weights_link"], "cache_enabled": False}).scan(str(archive_path))
 
     assert any(
-        check.name == "Symlink Safety Validation"
-        and check.status == CheckStatus.FAILED
-        and check.details["entry"] == "weights_link"
-        for check in result.checks
+        check.details["entry"] == "weights_link" for check in _failed_checks(result, "Symlink Safety Validation")
     )
 
 
@@ -5588,7 +5602,7 @@ def test_zip_scanner_does_not_reopen_known_unreadable_symlink(
     assert result.success is False
     assert "zip_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
     assert not any(check.name == "Symlink Safety Validation" for check in result.checks)
-    coverage_checks = _failed_checks_named(result, "ZIP Member Analysis Coverage")
+    coverage_checks = _failed_checks(result, "ZIP Member Analysis Coverage")
     assert len(coverage_checks) == 1
     assert coverage_checks[0].details["entry"] == "symlink.txt"
     assert coverage_checks[0].rule_code == "S902"
@@ -5609,10 +5623,8 @@ def test_zip_scanner_configured_skip_name_cannot_inherit_symlink_severity_overri
 
     coverage_checks = [
         check
-        for check in result.checks
-        if check.name == "ZIP Member Analysis Coverage"
-        and check.status == CheckStatus.FAILED
-        and check.details["entry"] == "symlink.txt"
+        for check in _failed_checks(result, "ZIP Member Analysis Coverage")
+        if check.details["entry"] == "symlink.txt"
     ]
     assert len(coverage_checks) == 1
     assert coverage_checks[0].rule_code == "S902"
@@ -5639,10 +5651,7 @@ def test_zip_scanner_validates_traversal_before_known_unreadable_symlink_skip(tm
     ).scan(str(archive_path))
 
     assert any(
-        check.name == "Path Traversal Protection"
-        and check.status == CheckStatus.FAILED
-        and check.details["entry"] == "../weights_link"
-        for check in result.checks
+        check.details["entry"] == "../weights_link" for check in _failed_checks(result, "Path Traversal Protection")
     )
 
 
@@ -5738,10 +5747,7 @@ class TestZipScanner:
             archive.writestr("one.txt", "one")
             archive.writestr("two.txt", "two")
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("can_handle must not parse the central directory")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
+        _forbid_zipfile_open(monkeypatch, "can_handle must not parse the central directory")
 
         assert ZipScanner.can_handle(str(archive_path)) is True
 
@@ -5839,7 +5845,7 @@ class TestZipScanner:
 
         result = self.scanner.scan(str(archive_path))
 
-        failed_symlink_checks = _failed_checks_named(result, "Symlink Safety Validation")
+        failed_symlink_checks = _failed_checks(result, "Symlink Safety Validation")
         assert len(failed_symlink_checks) == 1
         assert failed_symlink_checks[0].details == {
             "entry": "link.txt",
@@ -5955,7 +5961,7 @@ class TestZipScanner:
         scanner = ZipScanner(config={"max_zip_depth": 2, "max_tar_depth": 2})
         result = scanner.scan(str(outer_zip))
 
-        depth_checks = _failed_checks_named(result, "ZIP Depth Bomb Protection")
+        depth_checks = _failed_checks(result, "ZIP Depth Bomb Protection")
         assert len(depth_checks) == 1
         assert "maximum zip nesting depth (2) exceeded" in depth_checks[0].message.lower()
         assert depth_checks[0].location == f"{outer_zip}:middle.tar:inner.zip"
@@ -5981,7 +5987,7 @@ class TestZipScanner:
         scanner = ZipScanner(config={"max_mar_depth": 1})
         result = scanner.scan(str(outer_zip))
 
-        depth_checks = _failed_checks_named(result, "TorchServe MAR Depth Limit")
+        depth_checks = _failed_checks(result, "TorchServe MAR Depth Limit")
         assert len(depth_checks) == 1
         assert "maximum .mar recursion depth (1) exceeded" in depth_checks[0].message.lower()
         assert depth_checks[0].location == f"{outer_zip}:model.mar"
@@ -6000,7 +6006,7 @@ class TestZipScanner:
         assert result.success is False
         assert result.has_errors is True
 
-        handler_failures = _failed_checks_named(result, "TorchServe Handler Static Analysis")
+        handler_failures = _failed_checks(result, "TorchServe Handler Static Analysis")
         assert len(handler_failures) == 1
         assert "high-risk execution primitives" in handler_failures[0].message.lower()
         assert handler_failures[0].details.get("entry") == "handler.py"
@@ -6017,7 +6023,7 @@ class TestZipScanner:
         scanner = ZipScanner(config={"max_mar_python_analysis_bytes": 16})
         result = scanner.scan(str(mar_path))
 
-        handler_failures = _failed_checks_named(result, "TorchServe Handler Static Analysis")
+        handler_failures = _failed_checks(result, "TorchServe Handler Static Analysis")
         assert len(handler_failures) == 1
         assert handler_failures[0].severity == IssueSeverity.INFO
         assert "oversized entry" in handler_failures[0].message.lower()
@@ -6044,7 +6050,7 @@ class TestZipScanner:
         assert result.has_warnings is False
         assert result.has_errors is False
 
-        handler_failures = _failed_checks_named(result, "TorchServe Handler Static Analysis")
+        handler_failures = _failed_checks(result, "TorchServe Handler Static Analysis")
         assert len(handler_failures) == 1
         assert handler_failures[0].severity == IssueSeverity.INFO
         assert "unable to parse python entry for static analysis" in handler_failures[0].message.lower()
@@ -6079,7 +6085,7 @@ class TestZipScanner:
         monkeypatch.setattr(zip_scanner_module, "open", fail_handler_read, raising=False)
 
         result = self.scanner.scan(str(mar_path))
-        handler_failures = _failed_checks_named(result, "TorchServe Handler Static Analysis")
+        handler_failures = _failed_checks(result, "TorchServe Handler Static Analysis")
         assert len(handler_failures) == 1
         assert handler_failures[0].severity == IssueSeverity.INFO
         assert "torchserve_handler_read_failed" in result.metadata["scan_outcome_reasons"]
@@ -6365,10 +6371,8 @@ class TestZipScanner:
         assert result.success is False
         assert "zip_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
         assert any(
-            check.name == "ZIP Member Analysis Coverage"
-            and check.status == CheckStatus.FAILED
-            and check.details["entry"] == "metadata.json"
-            for check in result.checks
+            check.details["entry"] == "metadata.json"
+            for check in _failed_checks(result, "ZIP Member Analysis Coverage")
         )
         assert not any(path.endswith("_metadata.json") for path in nested_scan_paths)
         assert any(path.endswith("_payload.bin") for path in nested_scan_paths)
@@ -6394,10 +6398,8 @@ class TestZipScanner:
 
         assert nested_scan_paths == []
         assert any(
-            check.name == "Executable Archive Member Detection"
-            and check.status == CheckStatus.FAILED
-            and check.details["entry"] == "model.weights.h5"
-            for check in result.checks
+            check.details["entry"] == "model.weights.h5"
+            for check in _failed_checks(result, "Executable Archive Member Detection")
         )
         assert result.metadata["contents"] == [
             {
@@ -6424,7 +6426,7 @@ class TestZipScanner:
         ).scan(str(archive_path))
 
         assert nested_scan_paths == []
-        assert not _has_failed_check(result, "Executable Archive Member Detection")
+        assert not _failed_checks(result, "Executable Archive Member Detection")
         assert result.metadata["contents"] == [
             {
                 "path": f"{archive_path}:model.weights.h5",
@@ -6622,10 +6624,7 @@ class TestZipScanner:
 
         assert result.success is False
         assert any(
-            check.name == "Entry Count Limit Check"
-            and check.status == CheckStatus.FAILED
-            and "too many entries" in check.message.lower()
-            for check in result.checks
+            "too many entries" in check.message.lower() for check in _failed_checks(result, "Entry Count Limit Check")
         )
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert result.metadata["analysis_incomplete"] is True
@@ -6642,10 +6641,7 @@ class TestZipScanner:
             archive.writestr("safe.txt", "safe")
             archive.writestr("payload.pkl", b'cos\nsystem\n(S"echo hidden"\ntR.')
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("entry-count preflight should stop before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
+        _forbid_zipfile_open(monkeypatch, "entry-count preflight should stop before ZipFile construction")
 
         result = ZipScanner(config={"max_zip_entries": 1}).scan(str(archive_path))
 
@@ -6655,13 +6651,11 @@ class TestZipScanner:
         assert result.metadata["zip_entry_count_preflight"] == 2
         assert "zip_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
         assert any(
-            check.name == "Entry Count Limit Check"
-            and check.status == CheckStatus.FAILED
-            and check.rule_code == "S410"
+            check.rule_code == "S410"
             and check.details["entries"] == 2
-            and check.details["max_entries"] == 1
-            and check.details["entry_count_source"] == "central_directory_preflight"
-            for check in result.checks
+            and (check.details["max_entries"] == 1)
+            and (check.details["entry_count_source"] == "central_directory_preflight")
+            for check in _failed_checks(result, "Entry Count Limit Check")
         )
 
     def test_central_directory_size_limit_rejects_before_zipfile_open(
@@ -6670,41 +6664,24 @@ class TestZipScanner:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         archive_path = tmp_path / "oversized_directory.zip"
-        with zipfile.ZipFile(archive_path, "w") as archive:
-            archive.writestr("safe.txt", "safe")
+        directory_size = _write_single_member_zip(archive_path)
 
-        archive_bytes = archive_path.read_bytes()
-        eocd_index = archive_bytes.rfind(b"PK\x05\x06")
-        assert eocd_index >= 0
-        directory_size = int.from_bytes(archive_bytes[eocd_index + 12 : eocd_index + 16], "little")
-
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("directory-size preflight should stop before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
+        _forbid_zipfile_open(monkeypatch, "directory-size preflight should stop before ZipFile construction")
 
         result = ZipScanner(config={"max_zip_central_directory_size": directory_size - 1}).scan(str(archive_path))
 
         assert result.success is False
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert any(
-            check.name == "Central Directory Size Limit Check"
-            and check.status == CheckStatus.FAILED
-            and check.rule_code == "S410"
+            check.rule_code == "S410"
             and check.details["central_directory_size"] == directory_size
-            and check.details["max_central_directory_size"] == directory_size - 1
-            for check in result.checks
+            and (check.details["max_central_directory_size"] == directory_size - 1)
+            for check in _failed_checks(result, "Central Directory Size Limit Check")
         )
 
     def test_central_directory_size_exact_limit_still_scans(self, tmp_path: Path) -> None:
         archive_path = tmp_path / "directory_at_limit.zip"
-        with zipfile.ZipFile(archive_path, "w") as archive:
-            archive.writestr("safe.txt", "safe")
-
-        archive_bytes = archive_path.read_bytes()
-        eocd_index = archive_bytes.rfind(b"PK\x05\x06")
-        assert eocd_index >= 0
-        directory_size = int.from_bytes(archive_bytes[eocd_index + 12 : eocd_index + 16], "little")
+        directory_size = _write_single_member_zip(archive_path)
 
         result = ZipScanner(config={"max_zip_central_directory_size": directory_size}).scan(str(archive_path))
 
@@ -6736,15 +6713,12 @@ class TestZipScanner:
         archive_bytes.extend(fake_empty_eocd)
         archive_path.write_bytes(archive_bytes)
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("ambiguous oversized directories must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
+        _forbid_zipfile_open(monkeypatch, "ambiguous oversized directories must fail before ZipFile construction")
 
         result = ZipScanner(config={"max_zip_central_directory_size": 1}).scan(str(archive_path))
 
         assert result.success is False
-        assert _has_failed_check(result, "Central Directory Size Limit Check")
+        assert _failed_checks(result, "Central Directory Size Limit Check")
 
     def test_max_entries_limit_forged_low_eocd_rejects_before_zipfile_open(
         self,
@@ -6764,20 +6738,15 @@ class TestZipScanner:
         archive_bytes[eocd_index + 10 : eocd_index + 12] = (1).to_bytes(2, "little")
         archive_path.write_bytes(archive_bytes)
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("forged EOCD count must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
+        _forbid_zipfile_open(monkeypatch, "forged EOCD count must fail before ZipFile construction")
 
         result = ZipScanner(config={"max_zip_entries": 1}).scan(str(archive_path))
 
         assert result.success is False
         assert result.metadata["zip_entry_count_preflight"] == 2
         assert any(
-            check.name == "Entry Count Limit Check"
-            and check.status == CheckStatus.FAILED
-            and check.details["entry_count_source"] == "central_directory_preflight"
-            for check in result.checks
+            check.details["entry_count_source"] == "central_directory_preflight"
+            for check in _failed_checks(result, "Entry Count Limit Check")
         )
 
     @pytest.mark.parametrize("forged_prefix_shift", [0, 1])
@@ -6788,24 +6757,8 @@ class TestZipScanner:
         forged_prefix_shift: int,
     ) -> None:
         archive_path = tmp_path / "suffix_only_directory.zip"
-        with zipfile.ZipFile(archive_path, "w") as archive:
-            archive.writestr("payload.pkl", b'cos\nsystem\n(S"echo hidden"\ntR.')
-            archive.writestr("safe.txt", "safe")
-
-        archive_bytes = bytearray(archive_path.read_bytes())
-        eocd_index = archive_bytes.rfind(b"PK\x05\x06")
-        assert eocd_index >= 0
-        directory_size = int.from_bytes(archive_bytes[eocd_index + 12 : eocd_index + 16], "little")
-        directory_start = eocd_index - directory_size
-        last_record_start = archive_bytes.rfind(b"PK\x01\x02", directory_start, eocd_index)
-        assert last_record_start > directory_start
-        archive_bytes[eocd_index + 8 : eocd_index + 10] = (1).to_bytes(2, "little")
-        archive_bytes[eocd_index + 10 : eocd_index + 12] = (1).to_bytes(2, "little")
-        archive_bytes[eocd_index + 12 : eocd_index + 16] = (eocd_index - last_record_start).to_bytes(4, "little")
-        archive_bytes[eocd_index + 16 : eocd_index + 20] = (last_record_start - forged_prefix_shift).to_bytes(
-            4,
-            "little",
-        )
+        archive_bytes, _, last_record_start, eocd_index = _two_member_zip(archive_path)
+        _declare_last_zip_record(archive_bytes, last_record_start, eocd_index, prefix_shift=forged_prefix_shift)
         if forged_prefix_shift:
             safe_local_offset = int.from_bytes(archive_bytes[last_record_start + 42 : last_record_start + 46], "little")
             archive_bytes[last_record_start + 42 : last_record_start + 46] = (
@@ -6813,15 +6766,9 @@ class TestZipScanner:
             ).to_bytes(4, "little")
         archive_path.write_bytes(archive_bytes)
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("suffix-only directories must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
-
-        result = ZipScanner().scan(str(archive_path))
-
-        assert result.success is False
-        assert _has_failed_preflight_message(result, "omits a preceding record")
+        _assert_omitted_record_rejected(
+            archive_path, monkeypatch, "suffix-only directories must fail before ZipFile construction"
+        )
 
     def test_suffix_only_directory_with_corrupted_omitted_record_rejects_before_zipfile_open(
         self,
@@ -6829,33 +6776,14 @@ class TestZipScanner:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         archive_path = tmp_path / "suffix_only_corrupted_directory.zip"
-        with zipfile.ZipFile(archive_path, "w") as archive:
-            archive.writestr("payload.pkl", b'cos\nsystem\n(S"echo hidden"\ntR.')
-            archive.writestr("safe.txt", "safe")
-
-        archive_bytes = bytearray(archive_path.read_bytes())
-        eocd_index = archive_bytes.rfind(b"PK\x05\x06")
-        assert eocd_index >= 0
-        directory_size = int.from_bytes(archive_bytes[eocd_index + 12 : eocd_index + 16], "little")
-        directory_start = eocd_index - directory_size
-        last_record_start = archive_bytes.rfind(b"PK\x01\x02", directory_start, eocd_index)
-        assert last_record_start > directory_start
+        archive_bytes, directory_start, last_record_start, eocd_index = _two_member_zip(archive_path)
         archive_bytes[directory_start : directory_start + 2] = b"XX"
-        archive_bytes[eocd_index + 8 : eocd_index + 10] = (1).to_bytes(2, "little")
-        archive_bytes[eocd_index + 10 : eocd_index + 12] = (1).to_bytes(2, "little")
-        archive_bytes[eocd_index + 12 : eocd_index + 16] = (eocd_index - last_record_start).to_bytes(4, "little")
-        archive_bytes[eocd_index + 16 : eocd_index + 20] = last_record_start.to_bytes(4, "little")
+        _declare_last_zip_record(archive_bytes, last_record_start, eocd_index)
         archive_path.write_bytes(archive_bytes)
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("unreferenced local entries must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
-
-        result = ZipScanner().scan(str(archive_path))
-
-        assert result.success is False
-        assert _has_failed_preflight_message(result, "omits a preceding record")
+        _assert_omitted_record_rejected(
+            archive_path, monkeypatch, "unreferenced local entries must fail before ZipFile construction"
+        )
 
     def test_suffix_only_directory_with_corrupted_omitted_record_metadata_rejects_before_zipfile_open(
         self,
@@ -6863,34 +6791,15 @@ class TestZipScanner:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         archive_path = tmp_path / "suffix_only_corrupted_directory_metadata.zip"
-        with zipfile.ZipFile(archive_path, "w") as archive:
-            archive.writestr("payload.pkl", b'cos\nsystem\n(S"echo hidden"\ntR.')
-            archive.writestr("safe.txt", "safe")
-
-        archive_bytes = bytearray(archive_path.read_bytes())
-        eocd_index = archive_bytes.rfind(b"PK\x05\x06")
-        assert eocd_index >= 0
-        directory_size = int.from_bytes(archive_bytes[eocd_index + 12 : eocd_index + 16], "little")
-        directory_start = eocd_index - directory_size
-        last_record_start = archive_bytes.rfind(b"PK\x01\x02", directory_start, eocd_index)
-        assert last_record_start > directory_start
+        archive_bytes, directory_start, last_record_start, eocd_index = _two_member_zip(archive_path)
         archive_bytes[directory_start : directory_start + 4] = b"XXXX"
         archive_bytes[directory_start + 6 : directory_start + 8] = (101).to_bytes(2, "little")
-        archive_bytes[eocd_index + 8 : eocd_index + 10] = (1).to_bytes(2, "little")
-        archive_bytes[eocd_index + 10 : eocd_index + 12] = (1).to_bytes(2, "little")
-        archive_bytes[eocd_index + 12 : eocd_index + 16] = (eocd_index - last_record_start).to_bytes(4, "little")
-        archive_bytes[eocd_index + 16 : eocd_index + 20] = last_record_start.to_bytes(4, "little")
+        _declare_last_zip_record(archive_bytes, last_record_start, eocd_index)
         archive_path.write_bytes(archive_bytes)
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("unreferenced local entries must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
-
-        result = ZipScanner().scan(str(archive_path))
-
-        assert result.success is False
-        assert _has_failed_preflight_message(result, "omits a preceding record")
+        _assert_omitted_record_rejected(
+            archive_path, monkeypatch, "unreferenced local entries must fail before ZipFile construction"
+        )
 
     def test_suffix_only_directory_with_deleted_omitted_record_rejects_before_zipfile_open(
         self,
@@ -6898,37 +6807,16 @@ class TestZipScanner:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         archive_path = tmp_path / "suffix_only_deleted_directory_record.zip"
-        with zipfile.ZipFile(archive_path, "w") as archive:
-            archive.writestr("payload.pkl", b'cos\nsystem\n(S"echo hidden"\ntR.')
-            archive.writestr("safe.txt", "safe")
-
-        archive_bytes = bytearray(archive_path.read_bytes())
-        original_eocd_index = archive_bytes.rfind(b"PK\x05\x06")
-        assert original_eocd_index >= 0
-        original_directory_size = int.from_bytes(
-            archive_bytes[original_eocd_index + 12 : original_eocd_index + 16],
-            "little",
-        )
-        directory_start = original_eocd_index - original_directory_size
-        last_record_start = archive_bytes.rfind(b"PK\x01\x02", directory_start, original_eocd_index)
-        assert last_record_start > directory_start
+        archive_bytes, directory_start, last_record_start, eocd_index = _two_member_zip(archive_path)
         del archive_bytes[directory_start:last_record_start]
-        eocd_index = original_eocd_index - (last_record_start - directory_start)
-        archive_bytes[eocd_index + 8 : eocd_index + 10] = (1).to_bytes(2, "little")
-        archive_bytes[eocd_index + 10 : eocd_index + 12] = (1).to_bytes(2, "little")
-        archive_bytes[eocd_index + 12 : eocd_index + 16] = (eocd_index - directory_start).to_bytes(4, "little")
-        archive_bytes[eocd_index + 16 : eocd_index + 20] = directory_start.to_bytes(4, "little")
+        eocd_index -= last_record_start - directory_start
+        last_record_start = directory_start
+        _declare_last_zip_record(archive_bytes, last_record_start, eocd_index)
         archive_path.write_bytes(archive_bytes)
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("unreferenced local entries must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
-
-        result = ZipScanner().scan(str(archive_path))
-
-        assert result.success is False
-        assert _has_failed_preflight_message(result, "omits a preceding record")
+        _assert_omitted_record_rejected(
+            archive_path, monkeypatch, "unreferenced local entries must fail before ZipFile construction"
+        )
 
     def test_empty_directory_cannot_hide_unreferenced_local_entry(
         self,
@@ -6951,15 +6839,9 @@ class TestZipScanner:
         archive_bytes[eocd_index + 16 : eocd_index + 20] = eocd_index.to_bytes(4, "little")
         archive_path.write_bytes(archive_bytes)
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("empty forged directories must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
-
-        result = ZipScanner().scan(str(archive_path))
-
-        assert result.success is False
-        assert _has_failed_preflight_message(result, "omits a preceding record")
+        _assert_omitted_record_rejected(
+            archive_path, monkeypatch, "empty forged directories must fail before ZipFile construction"
+        )
 
     def test_deleted_omitted_record_with_local_padding_rejects_before_zipfile_open(
         self,
@@ -6967,85 +6849,34 @@ class TestZipScanner:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         archive_path = tmp_path / "deleted_record_with_local_padding.zip"
-        with zipfile.ZipFile(archive_path, "w") as archive:
-            archive.writestr("payload.pkl", b'cos\nsystem\n(S"echo hidden"\ntR.')
-            archive.writestr("safe.txt", "safe")
-
-        archive_bytes = bytearray(archive_path.read_bytes())
-        original_eocd_index = archive_bytes.rfind(b"PK\x05\x06")
-        assert original_eocd_index >= 0
-        directory_size = int.from_bytes(archive_bytes[original_eocd_index + 12 : original_eocd_index + 16], "little")
-        directory_start = original_eocd_index - directory_size
-        last_record_start = archive_bytes.rfind(b"PK\x01\x02", directory_start, original_eocd_index)
-        assert last_record_start > directory_start
+        archive_bytes, directory_start, last_record_start, eocd_index = _two_member_zip(archive_path)
         safe_local_offset = int.from_bytes(archive_bytes[last_record_start + 42 : last_record_start + 46], "little")
         removed_size = last_record_start - directory_start
         del archive_bytes[directory_start:last_record_start]
         archive_bytes[safe_local_offset:safe_local_offset] = b"X"
+        eocd_index = eocd_index - removed_size + 1
         last_record_start = directory_start + 1
-        eocd_index = original_eocd_index - removed_size + 1
         archive_bytes[last_record_start + 42 : last_record_start + 46] = (safe_local_offset + 1).to_bytes(4, "little")
-        archive_bytes[eocd_index + 8 : eocd_index + 10] = (1).to_bytes(2, "little")
-        archive_bytes[eocd_index + 10 : eocd_index + 12] = (1).to_bytes(2, "little")
-        archive_bytes[eocd_index + 12 : eocd_index + 16] = (eocd_index - last_record_start).to_bytes(4, "little")
-        archive_bytes[eocd_index + 16 : eocd_index + 20] = last_record_start.to_bytes(4, "little")
+        _declare_last_zip_record(archive_bytes, last_record_start, eocd_index)
         archive_path.write_bytes(archive_bytes)
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("padded hidden local entries must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
-
-        result = ZipScanner().scan(str(archive_path))
-
-        assert result.success is False
-        assert _has_failed_preflight_message(result, "omits a preceding record")
+        _assert_omitted_record_rejected(
+            archive_path, monkeypatch, "padded hidden local entries must fail before ZipFile construction"
+        )
 
     def test_force_zip64_streamed_entry_uses_local_descriptor_width(self, tmp_path: Path) -> None:
-        class NonSeekableBuffer(io.BytesIO):
-            def seek(self, *_args: Any, **_kwargs: Any) -> int:
-                raise io.UnsupportedOperation("not seekable")
-
-            def seekable(self) -> bool:
-                return False
-
-        archive_buffer = NonSeekableBuffer()
-        with (
-            zipfile.ZipFile(archive_buffer, "w") as archive,
-            archive.open("safe.txt", "w", force_zip64=True) as member,
-        ):
-            member.write(b"safe")
-
         archive_path = tmp_path / "force_zip64_streamed.zip"
-        archive_bytes = bytearray(archive_buffer.getvalue())
-        local_header = archive_bytes.find(b"PK\x03\x04")
-        assert local_header >= 0
+        archive_bytes, local_header = _streamed_zip64_member("safe.txt")
         archive_bytes[local_header + 18 : local_header + 26] = b"\x00" * 8
         archive_path.write_bytes(archive_bytes)
 
         result = ZipScanner().scan(str(archive_path))
 
         assert result.success is True
-        assert not _has_failed_check(result, "ZIP Central Directory Preflight")
+        assert not _failed_checks(result, "ZIP Central Directory Preflight")
 
     def test_partial_zip64_streamed_entry_uses_64bit_descriptor_width(self, tmp_path: Path) -> None:
-        class NonSeekableBuffer(io.BytesIO):
-            def seek(self, *_args: Any, **_kwargs: Any) -> int:
-                raise io.UnsupportedOperation("not seekable")
-
-            def seekable(self) -> bool:
-                return False
-
-        archive_buffer = NonSeekableBuffer()
-        with (
-            zipfile.ZipFile(archive_buffer, "w") as archive,
-            archive.open("archive/data/0", "w", force_zip64=True) as member,
-        ):
-            member.write(b"safe")
-
-        archive_bytes = bytearray(archive_buffer.getvalue())
-        local_header = archive_bytes.find(b"PK\x03\x04")
-        assert local_header >= 0
+        archive_bytes, local_header = _streamed_zip64_member("archive/data/0")
         filename_size = int.from_bytes(archive_bytes[local_header + 26 : local_header + 28], "little")
         extra_size = int.from_bytes(archive_bytes[local_header + 28 : local_header + 30], "little")
         extra_start = local_header + 30 + filename_size
@@ -7074,27 +6905,11 @@ class TestZipScanner:
         result = ZipScanner().scan(str(archive_path))
 
         assert result.success is True
-        assert not _has_failed_check(result, "ZIP Central Directory Preflight")
+        assert not _failed_checks(result, "ZIP Central Directory Preflight")
 
     def test_force_zip64_streamed_entry_rejects_invalid_64bit_descriptor(self, tmp_path: Path) -> None:
-        class NonSeekableBuffer(io.BytesIO):
-            def seek(self, *_args: Any, **_kwargs: Any) -> int:
-                raise io.UnsupportedOperation("not seekable")
-
-            def seekable(self) -> bool:
-                return False
-
-        archive_buffer = NonSeekableBuffer()
-        with (
-            zipfile.ZipFile(archive_buffer, "w") as archive,
-            archive.open("safe.txt", "w", force_zip64=True) as member,
-        ):
-            member.write(b"safe")
-
-        archive_bytes = bytearray(archive_buffer.getvalue())
-        local_header = archive_bytes.find(b"PK\x03\x04")
+        archive_bytes, local_header = _streamed_zip64_member("safe.txt")
         descriptor = archive_bytes.find(b"PK\x07\x08")
-        assert local_header >= 0
         assert descriptor >= 0
         archive_bytes[local_header + 18 : local_header + 26] = b"\x00" * 8
         archive_bytes[descriptor + 12 : descriptor + 16] = (1).to_bytes(4, "little")
@@ -7104,80 +6919,27 @@ class TestZipScanner:
         result = ZipScanner().scan(str(archive_path))
 
         assert result.success is False
-        assert _has_failed_check(result, "ZIP Central Directory Preflight")
+        assert _failed_checks(result, "ZIP Central Directory Preflight")
 
     def test_streamed_descriptor_entry_with_padding_rejects_before_zipfile_open(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        class NonSeekableBuffer(io.BytesIO):
-            def seek(self, *_args: Any, **_kwargs: Any) -> int:
-                raise io.UnsupportedOperation("not seekable")
-
-            def seekable(self) -> bool:
-                return False
-
-        archive_buffer = NonSeekableBuffer()
-        with zipfile.ZipFile(archive_buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("payload.pkl", b'cos\nsystem\n(S"echo hidden"\ntR.')
-            archive.writestr("safe.txt", "safe")
-
-        archive_bytes = bytearray(archive_buffer.getvalue())
-        original_eocd_index = archive_bytes.rfind(b"PK\x05\x06")
-        assert original_eocd_index >= 0
-        original_directory_size = int.from_bytes(
-            archive_bytes[original_eocd_index + 12 : original_eocd_index + 16],
-            "little",
-        )
-        original_directory_start = original_eocd_index - original_directory_size
-        original_last_record_start = archive_bytes.rfind(
-            b"PK\x01\x02",
-            original_directory_start,
-            original_eocd_index,
-        )
-        assert original_last_record_start > original_directory_start
-        safe_local_offset = int.from_bytes(
-            archive_bytes[original_last_record_start + 42 : original_last_record_start + 46],
-            "little",
-        )
-
-        archive_bytes[safe_local_offset:safe_local_offset] = b"X"
-        eocd_index = original_eocd_index + 1
-        directory_start = original_directory_start + 1
-        last_record_start = original_last_record_start + 1
-        archive_bytes[last_record_start + 42 : last_record_start + 46] = (safe_local_offset + 1).to_bytes(4, "little")
-        archive_bytes[directory_start : directory_start + 2] = b"XX"
-        archive_bytes[eocd_index + 8 : eocd_index + 10] = (1).to_bytes(2, "little")
-        archive_bytes[eocd_index + 10 : eocd_index + 12] = (1).to_bytes(2, "little")
-        archive_bytes[eocd_index + 12 : eocd_index + 16] = (eocd_index - last_record_start).to_bytes(4, "little")
-        archive_bytes[eocd_index + 16 : eocd_index + 20] = last_record_start.to_bytes(4, "little")
+        archive_bytes = _padded_zip_with_hidden_payload(_NonSeekableBuffer(), zipfile.ZIP_DEFLATED)
         archive_path = tmp_path / "streamed_descriptor_padding.zip"
         archive_path.write_bytes(archive_bytes)
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("padded hidden streamed entries must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
-
-        result = ZipScanner().scan(str(archive_path))
-
-        assert result.success is False
-        assert _has_failed_preflight_message(result, "omits a preceding record")
+        _assert_omitted_record_rejected(
+            archive_path, monkeypatch, "padded hidden streamed entries must fail before ZipFile construction"
+        )
 
     def test_streamed_hidden_entry_with_out_of_window_padding_fails_closed(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        class NonSeekableBuffer(io.BytesIO):
-            def seek(self, *_args: Any, **_kwargs: Any) -> int:
-                raise io.UnsupportedOperation("not seekable")
-
-            def seekable(self) -> bool:
-                return False
-
-        hidden_buffer = NonSeekableBuffer()
+        hidden_buffer = _NonSeekableBuffer()
         with zipfile.ZipFile(hidden_buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("payload.pkl", b'cos\nsystem\n(S"echo hidden"\ntR.')
         hidden_archive = hidden_buffer.getvalue()
@@ -7195,10 +6957,7 @@ class TestZipScanner:
         with zipfile.ZipFile(archive_path) as archive:
             assert archive.namelist() == ["safe.txt"]
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("out-of-window streamed entries must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
+        _forbid_zipfile_open(monkeypatch, "out-of-window streamed entries must fail before ZipFile construction")
 
         result = ZipScanner().scan(str(archive_path))
 
@@ -7217,50 +6976,12 @@ class TestZipScanner:
         compression: int,
     ) -> None:
         archive_path = tmp_path / f"suffix_only_padded_entry_{compression}.zip"
-        with zipfile.ZipFile(archive_path, "w", compression=compression) as archive:
-            archive.writestr("payload.pkl", b'cos\nsystem\n(S"echo hidden"\ntR.')
-            archive.writestr("safe.txt", "safe")
-
-        archive_bytes = bytearray(archive_path.read_bytes())
-        original_eocd_index = archive_bytes.rfind(b"PK\x05\x06")
-        assert original_eocd_index >= 0
-        original_directory_size = int.from_bytes(
-            archive_bytes[original_eocd_index + 12 : original_eocd_index + 16],
-            "little",
-        )
-        original_directory_start = original_eocd_index - original_directory_size
-        original_last_record_start = archive_bytes.rfind(
-            b"PK\x01\x02",
-            original_directory_start,
-            original_eocd_index,
-        )
-        assert original_last_record_start > original_directory_start
-        safe_local_offset = int.from_bytes(
-            archive_bytes[original_last_record_start + 42 : original_last_record_start + 46],
-            "little",
-        )
-
-        archive_bytes[safe_local_offset:safe_local_offset] = b"X"
-        eocd_index = original_eocd_index + 1
-        directory_start = original_directory_start + 1
-        last_record_start = original_last_record_start + 1
-        archive_bytes[last_record_start + 42 : last_record_start + 46] = (safe_local_offset + 1).to_bytes(4, "little")
-        archive_bytes[directory_start : directory_start + 2] = b"XX"
-        archive_bytes[eocd_index + 8 : eocd_index + 10] = (1).to_bytes(2, "little")
-        archive_bytes[eocd_index + 10 : eocd_index + 12] = (1).to_bytes(2, "little")
-        archive_bytes[eocd_index + 12 : eocd_index + 16] = (eocd_index - last_record_start).to_bytes(4, "little")
-        archive_bytes[eocd_index + 16 : eocd_index + 20] = last_record_start.to_bytes(4, "little")
+        archive_bytes = _padded_zip_with_hidden_payload(archive_path, compression)
         archive_path.write_bytes(archive_bytes)
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("padded hidden entries must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
-
-        result = ZipScanner().scan(str(archive_path))
-
-        assert result.success is False
-        assert _has_failed_preflight_message(result, "omits a preceding record")
+        _assert_omitted_record_rejected(
+            archive_path, monkeypatch, "padded hidden entries must fail before ZipFile construction"
+        )
 
     def test_suffix_only_directory_with_central_record_gap_rejects_before_zipfile_open(
         self,
@@ -7269,43 +6990,16 @@ class TestZipScanner:
     ) -> None:
         """Padding before the declared suffix must not hide an omitted central record."""
         archive_path = tmp_path / "suffix_only_central_gap.zip"
-        with zipfile.ZipFile(archive_path, "w") as archive:
-            archive.writestr("payload.pkl", b'cos\nsystem\n(S"echo hidden"\ntR.')
-            archive.writestr("safe.txt", "safe")
-
-        archive_bytes = bytearray(archive_path.read_bytes())
-        original_eocd_index = archive_bytes.rfind(b"PK\x05\x06")
-        assert original_eocd_index >= 0
-        original_directory_size = int.from_bytes(
-            archive_bytes[original_eocd_index + 12 : original_eocd_index + 16],
-            "little",
-        )
-        original_directory_start = original_eocd_index - original_directory_size
-        original_last_record_start = archive_bytes.rfind(
-            b"PK\x01\x02",
-            original_directory_start,
-            original_eocd_index,
-        )
-        assert original_last_record_start > original_directory_start
-
-        archive_bytes[original_last_record_start:original_last_record_start] = b"X"
-        eocd_index = original_eocd_index + 1
-        last_record_start = original_last_record_start + 1
-        archive_bytes[eocd_index + 8 : eocd_index + 10] = (1).to_bytes(2, "little")
-        archive_bytes[eocd_index + 10 : eocd_index + 12] = (1).to_bytes(2, "little")
-        archive_bytes[eocd_index + 12 : eocd_index + 16] = (eocd_index - last_record_start).to_bytes(4, "little")
-        archive_bytes[eocd_index + 16 : eocd_index + 20] = last_record_start.to_bytes(4, "little")
+        archive_bytes, _directory_start, last_record_start, eocd_index = _two_member_zip(archive_path)
+        archive_bytes[last_record_start:last_record_start] = b"X"
+        eocd_index += 1
+        last_record_start += 1
+        _declare_last_zip_record(archive_bytes, last_record_start, eocd_index)
         archive_path.write_bytes(archive_bytes)
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("gapped suffix-only directories must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
-
-        result = ZipScanner().scan(str(archive_path))
-
-        assert result.success is False
-        assert _has_failed_preflight_message(result, "omits a preceding record")
+        _assert_omitted_record_rejected(
+            archive_path, monkeypatch, "gapped suffix-only directories must fail before ZipFile construction"
+        )
 
     def test_prefixed_zip_does_not_trigger_preceding_directory_false_positive(self, tmp_path: Path) -> None:
         archive_path = tmp_path / "prefixed.zip"
@@ -7317,7 +7011,7 @@ class TestZipScanner:
         result = ZipScanner().scan(str(archive_path))
 
         assert result.success is True
-        assert not _has_failed_check(result, "ZIP Central Directory Preflight")
+        assert not _failed_checks(result, "ZIP Central Directory Preflight")
 
     def test_sfx_local_header_near_match_with_invalid_crc_remains_clean(self, tmp_path: Path) -> None:
         archive_bytes = io.BytesIO()
@@ -7342,7 +7036,7 @@ class TestZipScanner:
         result = ZipScanner().scan(str(archive_path))
 
         assert result.success is True
-        assert not _has_failed_check(result, "ZIP Central Directory Preflight")
+        assert not _failed_checks(result, "ZIP Central Directory Preflight")
 
     def test_large_archive_extra_data_record_before_directory_still_scans(self, tmp_path: Path) -> None:
         archive_path = tmp_path / "archive_extra_data.zip"
@@ -7375,7 +7069,7 @@ class TestZipScanner:
         result = ZipScanner().scan(str(archive_path))
 
         assert result.success is True
-        assert not _has_failed_check(result, "ZIP Central Directory Preflight")
+        assert not _failed_checks(result, "ZIP Central Directory Preflight")
 
     def test_archive_extra_data_record_count_is_bounded_before_zipfile_open(
         self,
@@ -7400,10 +7094,7 @@ class TestZipScanner:
         archive_bytes[eocd_index + 16 : eocd_index + 20] = (directory_start + len(extra_records)).to_bytes(4, "little")
         archive_path.write_bytes(archive_bytes)
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("archive-extra record floods must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
+        _forbid_zipfile_open(monkeypatch, "archive-extra record floods must fail before ZipFile construction")
 
         result = ZipScanner().scan(str(archive_path))
 
@@ -7486,7 +7177,7 @@ class TestZipScanner:
         result = ZipScanner().scan(str(archive_path))
 
         assert result.success is True
-        assert not _has_failed_check(result, "ZIP Central Directory Preflight")
+        assert not _failed_checks(result, "ZIP Central Directory Preflight")
 
     def test_sfx_with_local_header_shaped_runtime_prefix_still_scans(self, tmp_path: Path) -> None:
         fake_local_header = struct.pack(
@@ -7515,7 +7206,7 @@ class TestZipScanner:
         result = ZipScanner().scan(str(archive_path))
 
         assert result.success is True
-        assert not _has_failed_check(result, "ZIP Central Directory Preflight")
+        assert not _failed_checks(result, "ZIP Central Directory Preflight")
 
     def test_sfx_with_deflated_local_header_wrong_crc_still_scans(self, tmp_path: Path) -> None:
         compressor = zlib.compressobj(wbits=-15)
@@ -7551,7 +7242,7 @@ class TestZipScanner:
         result = ZipScanner().scan(str(archive_path))
 
         assert result.success is True
-        assert not _has_failed_check(result, "ZIP Central Directory Preflight")
+        assert not _failed_checks(result, "ZIP Central Directory Preflight")
 
     def test_stored_member_ending_with_central_header_near_match_still_scans(self, tmp_path: Path) -> None:
         archive_path = tmp_path / "central_header_near_match.zip"
@@ -7563,7 +7254,7 @@ class TestZipScanner:
         )
 
         assert result.success is True
-        assert not _has_failed_check(result, "ZIP Central Directory Preflight")
+        assert not _failed_checks(result, "ZIP Central Directory Preflight")
 
     def test_stored_member_ending_with_foreign_central_directory_fragment_still_scans(self, tmp_path: Path) -> None:
         inner_archive = io.BytesIO()
@@ -7582,7 +7273,7 @@ class TestZipScanner:
         result = ZipScanner(config={ZIP_SECURITY_ONLY_MEMBER_ENTRIES_CONFIG_KEY: ["blob.bin"]}).scan(str(archive_path))
 
         assert result.success is True
-        assert not _has_failed_check(result, "ZIP Central Directory Preflight")
+        assert not _failed_checks(result, "ZIP Central Directory Preflight")
 
     def test_stored_nested_zip_with_same_inner_and_outer_name_still_scans(self, tmp_path: Path) -> None:
         inner_archive = io.BytesIO()
@@ -7598,7 +7289,7 @@ class TestZipScanner:
         )
 
         assert result.success is True
-        assert not _has_failed_check(result, "ZIP Central Directory Preflight")
+        assert not _failed_checks(result, "ZIP Central Directory Preflight")
 
     def test_nested_routing_rejects_over_entry_zip_before_specialized_probes(
         self,
@@ -7610,10 +7301,7 @@ class TestZipScanner:
             archive.writestr("one.txt", "one")
             archive.writestr("two.txt", "two")
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("nested routing must reject before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
+        _forbid_zipfile_open(monkeypatch, "nested routing must reject before ZipFile construction")
 
         result = scan_nested_file(
             str(archive_path),
@@ -7757,10 +7445,7 @@ class TestZipScanner:
         fake_empty_eocd[16:20] = (1).to_bytes(4, "little")
         archive_path.write_bytes(archive_path.read_bytes() + fake_empty_eocd)
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("appended EOCD records must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
+        _forbid_zipfile_open(monkeypatch, "appended EOCD records must fail before ZipFile construction")
 
         result = ZipScanner().scan(str(archive_path))
 
@@ -7791,10 +7476,7 @@ class TestZipScanner:
         with zipfile.ZipFile(archive_path) as archive:
             assert archive.namelist() == ["safe.txt"]
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("trailing local entries must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
+        _forbid_zipfile_open(monkeypatch, "trailing local entries must fail before ZipFile construction")
 
         result = ZipScanner().scan(str(archive_path))
 
@@ -7831,10 +7513,7 @@ class TestZipScanner:
         with zipfile.ZipFile(archive_path) as archive:
             assert archive.namelist() == ["safe.txt"]
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("comment-hidden local entries must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
+        _forbid_zipfile_open(monkeypatch, "comment-hidden local entries must fail before ZipFile construction")
 
         result = ZipScanner().scan(str(archive_path))
 
@@ -7900,15 +7579,9 @@ class TestZipScanner:
         archive_bytes.extend(b"PK\x05\x06" + (b"\x00" * 18))
         archive_path.write_bytes(archive_bytes)
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("invalid real directories must fail before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
-
-        result = ZipScanner().scan(str(archive_path))
-
-        assert result.success is False
-        assert _has_failed_preflight_message(result, "omits a preceding record")
+        _assert_omitted_record_rejected(
+            archive_path, monkeypatch, "invalid real directories must fail before ZipFile construction"
+        )
 
     def test_eocd_shaped_stored_member_content_is_not_treated_as_ambiguous(self, tmp_path: Path) -> None:
         archive_path = tmp_path / "benign_member_signature.zip"
@@ -7938,7 +7611,7 @@ class TestZipScanner:
         result = ZipScanner().scan(str(archive_path))
 
         assert result.success is True
-        assert not _has_failed_check(result, "ZIP Central Directory Preflight")
+        assert not _failed_checks(result, "ZIP Central Directory Preflight")
 
     def test_symlink_local_metadata_mismatch_reports_critical_finding(self, tmp_path: Path) -> None:
         archive_path = tmp_path / "mismatched-symlink-name.zip"
@@ -7982,7 +7655,7 @@ class TestZipScanner:
         )
 
         assert result.success is True
-        assert not _has_failed_check(result, "ZIP Central Directory Preflight")
+        assert not _failed_checks(result, "ZIP Central Directory Preflight")
 
     def test_scan_reuses_preflight_file_handle_for_zipfile(
         self,
@@ -8058,10 +7731,7 @@ class TestZipScanner:
         eocd[16:20] = (0xFFFFFFFF).to_bytes(4, "little")
         archive_path.write_bytes(central_directory + zip64_eocd + locator + eocd)
 
-        def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("ZIP64 entry-count preflight should stop before ZipFile construction")
-
-        monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
+        _forbid_zipfile_open(monkeypatch, "ZIP64 entry-count preflight should stop before ZipFile construction")
 
         result = ZipScanner(config={"max_zip_entries": 2}).scan(str(archive_path))
 
@@ -8069,11 +7739,8 @@ class TestZipScanner:
         assert result.metadata["zip_entry_count_preflight"] == 3
         assert "zip_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
         assert any(
-            check.name == "Entry Count Limit Check"
-            and check.status == CheckStatus.FAILED
-            and check.details["entries"] == 3
-            and check.details["entry_count_source"] == "central_directory_preflight"
-            for check in result.checks
+            check.details["entries"] == 3 and check.details["entry_count_source"] == "central_directory_preflight"
+            for check in _failed_checks(result, "Entry Count Limit Check")
         )
 
     def test_valid_small_zip64_at_exact_limit_still_scans(
@@ -8122,11 +7789,8 @@ class TestZipScanner:
         assert "zip_entry_count_preflight" not in result.metadata
         assert "zip_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
         assert any(
-            check.name == "Entry Count Limit Check"
-            and check.status == CheckStatus.FAILED
-            and check.details["entries"] == 2
-            and check.details["entry_count_source"] == "post_open_fallback"
-            for check in result.checks
+            check.details["entries"] == 2 and check.details["entry_count_source"] == "post_open_fallback"
+            for check in _failed_checks(result, "Entry Count Limit Check")
         )
 
     def test_max_entries_exact_limit_still_scans_malicious_member(self, tmp_path: Path) -> None:
@@ -8226,11 +7890,8 @@ class TestZipScanner:
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert "zip_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
         assert any(
-            check.name == "ZIP Aggregate Size Limit Check"
-            and check.status == CheckStatus.FAILED
-            and check.details["archive_uncompressed_size"] == 16
-            and check.details["max_zip_total_uncompressed_size"] == 12
-            for check in result.checks
+            check.details["archive_uncompressed_size"] == 16 and check.details["max_zip_total_uncompressed_size"] == 12
+            for check in _failed_checks(result, "ZIP Aggregate Size Limit Check")
         )
 
     def test_aggregate_uncompressed_size_limit_preserves_traversal_findings(self, tmp_path: Path) -> None:
@@ -8500,7 +8161,7 @@ class TestZipScanner:
             reset_config()
 
         assert result.success is False
-        symlink_checks = _failed_checks_named(result, "Symlink Safety Validation")
+        symlink_checks = _failed_checks(result, "Symlink Safety Validation")
         assert len(symlink_checks) == 1
         assert "symlink target exceeds maximum size" in symlink_checks[0].message.lower()
         assert symlink_checks[0].details.get("entry") == "link.txt"
@@ -8532,11 +8193,8 @@ class TestZipScanner:
 
         assert result.success is False
         assert any(
-            check.name == "ZIP Entry Scan"
-            and check.status == CheckStatus.FAILED
-            and "exceeds maximum size" in check.message
-            and check.details.get("entry") == "big.bin"
-            for check in result.checks
+            "exceeds maximum size" in check.message and check.details.get("entry") == "big.bin"
+            for check in _failed_checks(result, "ZIP Entry Scan")
         )
         entry_checks = [check for check in result.checks if check.name == "ZIP Entry Scan"]
         assert len(entry_checks) == 1
@@ -8747,10 +8405,8 @@ class TestZipScanner:
         assert result.success is True
         assert not [
             check
-            for check in result.checks
-            if check.name == "Embedded Secrets Detection"
-            and check.status == CheckStatus.FAILED
-            and check.details.get("secret_type") == "Basic Auth Credentials"
+            for check in _failed_checks(result, "Embedded Secrets Detection")
+            if check.details.get("secret_type") == "Basic Auth Credentials"
         ]
         assert any(
             check.name == "Embedded Secrets Detection"
@@ -8773,10 +8429,8 @@ class TestZipScanner:
 
         failed_secret_checks = [
             check
-            for check in result.checks
-            if check.name == "Embedded Secrets Detection"
-            and check.status == CheckStatus.FAILED
-            and check.details.get("secret_type") == "Basic Auth Credentials"
+            for check in _failed_checks(result, "Embedded Secrets Detection")
+            if check.details.get("secret_type") == "Basic Auth Credentials"
         ]
         assert result.success is False
         assert failed_secret_checks
@@ -8798,10 +8452,8 @@ class TestZipScanner:
 
         failed_secret_checks = [
             check
-            for check in result.checks
-            if check.name == "Embedded Secrets Detection"
-            and check.status == CheckStatus.FAILED
-            and check.details.get("secret_type") == "Basic Auth Credentials"
+            for check in _failed_checks(result, "Embedded Secrets Detection")
+            if check.details.get("secret_type") == "Basic Auth Credentials"
         ]
         assert result.success is False
         assert failed_secret_checks
@@ -8834,10 +8486,8 @@ class TestZipScanner:
 
         failed_secret_checks = [
             check
-            for check in result.checks
-            if check.name == "Embedded Secrets Detection"
-            and check.status == CheckStatus.FAILED
-            and check.details.get("secret_type") == "Basic Auth Credentials"
+            for check in _failed_checks(result, "Embedded Secrets Detection")
+            if check.details.get("secret_type") == "Basic Auth Credentials"
         ]
         assert result.success is False
         assert failed_secret_checks
@@ -8974,28 +8624,95 @@ class TestZipScanner:
         assert len(result.issues) > 0
 
 
-def _failed_checks_named(result: ScanResult, name: str) -> list[Check]:
-    return [check for check in result.checks if check.name == name and check.status == CheckStatus.FAILED]
+def _forbid_zipfile_open(monkeypatch: pytest.MonkeyPatch, message: str) -> None:
+    def fail_zipfile_open(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail(message)
+
+    monkeypatch.setattr(zip_scanner_module.zipfile, "ZipFile", fail_zipfile_open)
 
 
-def _has_failed_check(result: ScanResult, name: str) -> bool:
-    return any(check.name == name and check.status == CheckStatus.FAILED for check in result.checks)
+def _assert_omitted_record_rejected(archive_path: Path, monkeypatch: pytest.MonkeyPatch, message: str) -> None:
+    _forbid_zipfile_open(monkeypatch, message)
+    result = ZipScanner().scan(str(archive_path))
+
+    assert result.success is False
+    assert _has_failed_preflight_message(result, "omits a preceding record")
+
+
+class _NonSeekableBuffer(io.BytesIO):
+    def seek(self, *_args: Any, **_kwargs: Any) -> int:
+        raise io.UnsupportedOperation("not seekable")
+
+    def seekable(self) -> bool:
+        return False
+
+
+def _streamed_zip64_member(name: str) -> tuple[bytearray, int]:
+    archive_buffer = _NonSeekableBuffer()
+    with (
+        zipfile.ZipFile(archive_buffer, "w") as archive,
+        archive.open(name, "w", force_zip64=True) as member,
+    ):
+        member.write(b"safe")
+    archive_bytes = bytearray(archive_buffer.getvalue())
+    local_header = archive_bytes.find(b"PK\x03\x04")
+    assert local_header >= 0
+    return archive_bytes, local_header
+
+
+def _write_single_member_zip(archive_path: Path) -> int:
+    """Return the central directory size for a one-member ZIP."""
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("safe.txt", "safe")
+    data = archive_path.read_bytes()
+    eocd = data.rfind(b"PK\x05\x06")
+    assert eocd >= 0
+    return int.from_bytes(data[eocd + 12 : eocd + 16], "little")
+
+
+def _two_member_zip(
+    target: Path | io.BytesIO, compression: int = zipfile.ZIP_STORED
+) -> tuple[bytearray, int, int, int]:
+    """Write the payload first and return the bytes, both central record offsets and the EOCD offset."""
+    with zipfile.ZipFile(target, "w", compression=compression) as archive:
+        archive.writestr("payload.pkl", b'cos\nsystem\n(S"echo hidden"\ntR.')
+        archive.writestr("safe.txt", "safe")
+    data = bytearray(target.read_bytes() if isinstance(target, Path) else target.getvalue())
+    eocd = data.rfind(b"PK\x05\x06")
+    assert eocd >= 0
+    first = eocd - int.from_bytes(data[eocd + 12 : eocd + 16], "little")
+    last = data.rfind(b"PK\x01\x02", first, eocd)
+    assert last > first
+    return data, first, last, eocd
+
+
+def _declare_last_zip_record(data: bytearray, last: int, eocd: int, *, prefix_shift: int = 0) -> None:
+    """Make only the safe record visible via the EOCD entry counts, size and offset."""
+    struct.pack_into("<HHII", data, eocd + 8, 1, 1, eocd - last, last - prefix_shift)
+
+
+def _padded_zip_with_hidden_payload(target: Path | io.BytesIO, compression: int) -> bytearray:
+    data, first, last, eocd = _two_member_zip(target, compression)
+    safe_local_offset = int.from_bytes(data[last + 42 : last + 46], "little")
+    data[safe_local_offset:safe_local_offset] = b"X"
+    first += 1
+    last += 1
+    eocd += 1
+    data[last + 42 : last + 46] = (safe_local_offset + 1).to_bytes(4, "little")
+    data[first : first + 2] = b"XX"
+    _declare_last_zip_record(data, last, eocd)
+    return data
 
 
 def _has_failed_preflight_message(result: ScanResult, message: str) -> bool:
-    return any(
-        check.name == "ZIP Central Directory Preflight"
-        and check.status == CheckStatus.FAILED
-        and message in check.message
-        for check in result.checks
-    )
+    return any(message in check.message for check in _failed_checks(result, "ZIP Central Directory Preflight"))
 
 
 def _scan_python_member_checks(tmp_path: Path, source: str) -> dict[str | None, Any]:
     """Scan ``source`` as a Python archive member; return failed checks by rule code."""
     archive_path = tmp_path / "model_bundle.zip"
     result = _scan_python_zip_member(archive_path, source, "handler.py")
-    return {check.rule_code: check for check in _failed_checks_named(result, "Python Archive Member Security")}
+    return {check.rule_code: check for check in _failed_checks(result, "Python Archive Member Security")}
 
 
 def test_scan_zip_pr1402_resolves_subclass_initializer_bypasses(tmp_path: Path) -> None:
@@ -9093,7 +8810,7 @@ def _disable_skops_scanner(monkeypatch: pytest.MonkeyPatch) -> None:
 def _assert_zip_python_finding_at_path(archive_path: Path, source: str | bytes, rule_code: str, reason: str) -> None:
     result = _scan_python_zip_member(archive_path, source, "handler.py")
 
-    python_checks = _failed_checks_named(result, "Python Archive Member Security")
+    python_checks = _failed_checks(result, "Python Archive Member Security")
     assert len(python_checks) == 1
     assert python_checks[0].rule_code == rule_code
     assert python_checks[0].details["reason"] == reason
@@ -9132,7 +8849,7 @@ def _assert_zip_trailer_near_match(tmp_path: Path, filename: str, trailer: bytes
     result = ZipScanner().scan(str(archive_path))
 
     assert result.success is True
-    assert not _has_failed_check(result, "ZIP Central Directory Preflight")
+    assert not _failed_checks(result, "ZIP Central Directory Preflight")
 
 
 def _assert_xgboost_jinja_preserved(tmp_path: Path, filename: str) -> None:
@@ -9146,7 +8863,7 @@ def _assert_xgboost_jinja_preserved(tmp_path: Path, filename: str) -> None:
     result = scan_nested_file(str(extracted_member), {"cache_enabled": False})
 
     assert result.scanner_name == "xgboost"
-    assert _has_failed_check(result, "Jinja2 Template Injection Detection")
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def _assert_ambiguous_mxnet_jinja(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str) -> None:
@@ -9163,7 +8880,7 @@ def _assert_ambiguous_mxnet_jinja(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
     assert result.success is False
     assert "mxnet_symbol_routing_incomplete" in result.metadata["scan_outcome_reasons"]
-    assert _has_failed_check(result, "Jinja2 Template Injection Detection")
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
 
 
 def _assert_zip_shadowed_import(tmp_path: Path, source_text: str) -> None:
@@ -9211,10 +8928,8 @@ def _assert_nested_secret_header(
 
     failed_secret_checks = [
         check
-        for check in result.checks
-        if check.name == "Embedded Secrets Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("secret_type") == "Basic Auth Credentials"
+        for check in _failed_checks(result, "Embedded Secrets Detection")
+        if check.details.get("secret_type") == "Basic Auth Credentials"
     ]
     assert result.success is False
     assert failed_secret_checks

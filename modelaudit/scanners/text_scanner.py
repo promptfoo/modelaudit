@@ -1840,37 +1840,7 @@ class TextScanner(BaseScanner):
         if not cls._documentation_quoted_value_is_open(value_line, quote, value_match.end()):
             return False
 
-        value_indent = cls._documentation_line_indent(value_line)
-        value_is_list_item = DOCUMENTATION_NESTED_CONFIG_LIST_ITEM_PATTERN.fullmatch(value_line) is not None
-        for line_index in range(len(lines) - 2, -1, -1):
-            line = lines[line_index]
-            if not line.strip():
-                return False
-            line_indent = cls._documentation_line_indent(line)
-            if line_indent > value_indent or (line_indent == value_indent and not value_is_list_item):
-                continue
-            if DOCUMENTATION_NESTED_CONFIG_PARENT_LINE_PATTERN.fullmatch(line) is not None:
-                return True
-            list_item_prefix = DOCUMENTATION_LIST_ITEM_PREFIX_PATTERN.match(line)
-            if list_item_prefix is not None:
-                if value_indent <= line_indent:
-                    return False
-                if (
-                    DOCUMENTATION_NESTED_CONFIG_PARENT_LINE_PATTERN.fullmatch(line[list_item_prefix.end() :])
-                    is not None
-                ):
-                    return True
-                for parent_index in range(line_index - 1, -1, -1):
-                    parent_line = lines[parent_index]
-                    if not parent_line.strip():
-                        return False
-                    parent_indent = cls._documentation_line_indent(parent_line)
-                    if parent_indent > line_indent:
-                        continue
-                    return DOCUMENTATION_NESTED_CONFIG_PARENT_LINE_PATTERN.fullmatch(parent_line) is not None
-                return False
-            return False
-        return False
+        return cls._has_documentation_config_parent(lines)
 
     @classmethod
     def _documentation_structured_config_value_prefix_is_actionable(cls, prefix: bytes) -> bool:
@@ -1895,6 +1865,11 @@ class TextScanner(BaseScanner):
         value_line = lines[-1]
         if DOCUMENTATION_NESTED_CONFIG_VALUE_LINE_PATTERN.fullmatch(value_line) is None:
             return False
+        return cls._has_documentation_config_parent(lines)
+
+    @classmethod
+    def _has_documentation_config_parent(cls, lines: list[bytes]) -> bool:
+        value_line = lines[-1]
         value_indent = cls._documentation_line_indent(value_line)
         value_is_list_item = DOCUMENTATION_NESTED_CONFIG_LIST_ITEM_PATTERN.fullmatch(value_line) is not None
         for line_index in range(len(lines) - 2, -1, -1):

@@ -3,7 +3,8 @@ import ctypes.wintypes
 import logging
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, TypeVar, cast
@@ -22,8 +23,8 @@ from modelaudit.integrations.mlflow import (
     _mlflow_download_safety_failure_result,
     _MlflowArtifact,
     _MlflowArtifactSizeChangedError,
-    _MlflowDelegatedDownloadPlan,
     _MlflowDelegatedDownloadTarget,
+    _MlflowDownloadPlan,
     _MlflowDownloadRoot,
     _MlflowLocalSource,
     _normalize_mlflow_artifact_path,
@@ -134,7 +135,22 @@ def _scan_with_mock_mlflow(mock_mlflow: MagicMock, **kwargs: Any) -> Any:
         return scan_mlflow_model("models:/TestModel/1", **kwargs)
 
 
-def _download_trusted_plan_for_test(plan: _MlflowDelegatedDownloadPlan, download_dir: Path) -> Any:
+def _assert_staging_rejected(mock_mlflow: MagicMock, download_dir: Path, reason: str, **kwargs: Any) -> Any:
+    with (
+        patch("modelaudit.core.scan_model_directory_or_file") as scan,
+        patch("modelaudit.integrations.mlflow.tempfile.mkdtemp", return_value=str(download_dir)),
+        patch("modelaudit.integrations.mlflow.shutil.rmtree") as cleanup,
+    ):
+        result = _scan_with_mock_mlflow(mock_mlflow, **kwargs)
+
+    scan.assert_not_called()
+    cleanup.assert_called_once_with(str(download_dir), ignore_errors=True)
+    assert determine_exit_code(result) == 2
+    assert result.checks[0].details["reason"] == reason
+    return result
+
+
+def _download_trusted_plan_for_test(plan: _MlflowDownloadPlan, download_dir: Path) -> Any:
     captured_root = _capture_mlflow_download_root("models:/TestModel/1", str(download_dir))
     assert isinstance(captured_root, _MlflowDownloadRoot)
     try:
@@ -436,212 +452,119 @@ def test_scan_mlflow_model_unwraps_local_run_repository(
     mock_scan.assert_called_once()
 
 
-def test_scan_mlflow_model_preserves_local_logged_model_overlay(
-    tmp_path: Path,
-) -> None:
-    """MLflow 3 logged-model artifacts must overlay, not replace, run artifacts."""
+class _LocalRunArtifacts:
+    def __init__(self, artifact_dir: Path) -> None:
+        self.artifact_dir = artifact_dir
 
-    class LocalArtifactRepository:
-        def __init__(self, artifact_dir: Path) -> None:
-            self.artifact_dir = artifact_dir
+
+@contextmanager
+def _local_mlflow_run(run_root: Path, lookup: MagicMock) -> Iterator[MagicMock]:
+    """Simulate an unscoped runs:/ repository with a separate logged-model lookup."""
 
     class ModelsArtifactRepository:
         pass
 
     class RunsArtifactRepository:
         artifact_uri = "runs:/run-1"
-
-        def __init__(self, run_repository: object, logged_model_repository: object) -> None:
-            self.repo = run_repository
-            self.logged_model_repository = logged_model_repository
+        repo = _LocalRunArtifacts(run_root)
+        _get_logged_model_artifact_repo = staticmethod(lookup)
 
         @staticmethod
         def parse_runs_uri(uri: str) -> tuple[str, str | None]:
             assert uri == "runs:/run-1"
             return "run-1", None
 
-        def _get_logged_model_artifact_repo(self, run_id: str, name: str) -> object:
-            assert (run_id, name) == ("run-1", "model")
-            return self.logged_model_repository
-
+    artifacts = MagicMock()
+    artifacts._get_root_uri_and_artifact_path.return_value = ("runs:/run-1", "model")
+    artifacts.get_artifact_repository.return_value = RunsArtifactRepository()
     mlflow_module = ModuleType("mlflow")
-    mlflow_module.artifacts = MagicMock()  # type: ignore[attr-defined]
+    mlflow_module.artifacts = artifacts  # type: ignore[attr-defined]
     modules = _mlflow_repository_modules(
-        mlflow_module, local=LocalArtifactRepository, models=ModelsArtifactRepository, runs=RunsArtifactRepository
+        mlflow_module, local=_LocalRunArtifacts, models=ModelsArtifactRepository, runs=RunsArtifactRepository
     )
+    with patch.dict(sys.modules, modules):
+        yield artifacts
 
-    run_root = tmp_path / "run-artifacts"
-    logged_model_root = tmp_path / "logged-model-artifacts"
-    _write_local_artifacts(run_root, {"model/run-only.bin": 3, "model/shared.bin": 4})
-    _write_local_artifacts(logged_model_root, {"logged-only.bin": 2, "shared.bin": 5})
-    repository = RunsArtifactRepository(
-        LocalArtifactRepository(run_root),
-        LocalArtifactRepository(logged_model_root),
-    )
-    mlflow_module.artifacts._get_root_uri_and_artifact_path.return_value = (  # type: ignore[attr-defined]
-        "runs:/run-1",
-        "model",
-    )
-    mlflow_module.artifacts.get_artifact_repository.return_value = repository  # type: ignore[attr-defined]
-    download_dir = tmp_path / "download"
-    download_dir.mkdir()
-    scan_result: Any = {"bytes_scanned": 10, "issues": []}
 
-    with (
-        patch.dict(
-            sys.modules,
-            modules,
+@pytest.mark.parametrize(
+    ("run_files", "logged_files", "expected"),
+    [
+        (
+            {"model/run-only.bin": 3, "model/shared.bin": 4},
+            {"logged-only.bin": 2, "shared.bin": 5},
+            {"run-only.bin": 3, "logged-only.bin": 2, "shared.bin": 5},
         ),
-        patch("modelaudit.integrations.mlflow.tempfile.mkdtemp", return_value=str(download_dir)),
-        patch("modelaudit.integrations.mlflow.shutil.rmtree"),
-        patch("modelaudit.core.scan_model_directory_or_file", return_value=scan_result) as mock_scan,
-    ):
-        result = scan_mlflow_model(
-            "runs:/run-1/model",
-            max_file_size=5,
-            max_total_size=10,
-        )
-
-    assert result == scan_result
-    assert (download_dir / "model" / "run-only.bin").read_bytes() == b"xxx"
-    assert (download_dir / "model" / "logged-only.bin").read_bytes() == b"xx"
-    assert (download_dir / "model" / "shared.bin").read_bytes() == b"xxxxx"
-    mock_scan.assert_called_once()
-    mlflow_module.artifacts.download_artifacts.assert_not_called()  # type: ignore[attr-defined]
-
-
-def test_scan_mlflow_model_allows_logged_model_without_run_artifact(tmp_path: Path) -> None:
-    """A missing run-side path must not hide a bounded logged-model artifact."""
-
-    class LocalArtifactRepository:
-        def __init__(self, artifact_dir: Path) -> None:
-            self.artifact_dir = artifact_dir
-
-    class ModelsArtifactRepository:
-        pass
-
-    class RunsArtifactRepository:
-        artifact_uri = "runs:/run-1"
-
-        def __init__(self, run_repository: object, logged_model_repository: object) -> None:
-            self.repo = run_repository
-            self.logged_model_repository = logged_model_repository
-
-        @staticmethod
-        def parse_runs_uri(uri: str) -> tuple[str, str | None]:
-            assert uri == "runs:/run-1"
-            return "run-1", None
-
-        def _get_logged_model_artifact_repo(self, run_id: str, name: str) -> object:
-            assert (run_id, name) == ("run-1", "model")
-            return self.logged_model_repository
-
-    mlflow_module = ModuleType("mlflow")
-    mlflow_module.artifacts = MagicMock()  # type: ignore[attr-defined]
-    modules = _mlflow_repository_modules(
-        mlflow_module, local=LocalArtifactRepository, models=ModelsArtifactRepository, runs=RunsArtifactRepository
-    )
-
+        ({}, {"model.pkl": 4}, {"model.pkl": 4}),
+    ],
+    ids=["overlapping-artifacts", "missing-run-artifact"],
+)
+@_patch_mlflow_scan_and_cleanup()
+def test_scan_mlflow_model_preserves_local_logged_model_overlay(
+    mock_scan: MagicMock,
+    mock_mkdtemp: MagicMock,
+    mock_rmtree: MagicMock,
+    tmp_path: Path,
+    run_files: dict[str, int],
+    logged_files: dict[str, int],
+    expected: dict[str, int],
+) -> None:
+    """Logged-model files take precedence at the exact limits for the merged tree."""
     run_root = tmp_path / "run-artifacts"
     run_root.mkdir()
-    logged_model_root = tmp_path / "logged-model-artifacts"
-    _write_local_artifacts(logged_model_root, {"model.pkl": 4})
-    repository = RunsArtifactRepository(
-        LocalArtifactRepository(run_root),
-        LocalArtifactRepository(logged_model_root),
-    )
-    mlflow_module.artifacts._get_root_uri_and_artifact_path.return_value = (  # type: ignore[attr-defined]
-        "runs:/run-1",
-        "model",
-    )
-    mlflow_module.artifacts.get_artifact_repository.return_value = repository  # type: ignore[attr-defined]
+    logged_root = tmp_path / "logged-model-artifacts"
+    _write_local_artifacts(run_root, run_files)
+    _write_local_artifacts(logged_root, logged_files)
+    lookup = MagicMock(return_value=_LocalRunArtifacts(logged_root))
     download_dir = tmp_path / "download"
     download_dir.mkdir()
-    scan_result: Any = {"bytes_scanned": 4, "issues": []}
+    mock_mkdtemp.return_value = str(download_dir)
+    mock_scan.return_value = {"bytes_scanned": sum(expected.values()), "issues": []}
 
-    with (
-        patch.dict(
-            sys.modules,
-            modules,
-        ),
-        patch("modelaudit.integrations.mlflow.tempfile.mkdtemp", return_value=str(download_dir)),
-        patch("modelaudit.integrations.mlflow.shutil.rmtree"),
-        patch("modelaudit.core.scan_model_directory_or_file", return_value=scan_result) as mock_scan,
-    ):
+    with _local_mlflow_run(run_root, lookup) as artifacts:
         result = scan_mlflow_model(
             "runs:/run-1/model",
-            max_file_size=4,
-            max_total_size=4,
+            max_file_size=max(expected.values()),
+            max_total_size=sum(expected.values()),
         )
 
-    assert result == scan_result
-    assert (download_dir / "model" / "model.pkl").read_bytes() == b"xxxx"
+    assert result == mock_scan.return_value
+    assert {path.name: path.read_bytes() for path in (download_dir / "model").iterdir()} == {
+        name: b"x" * size for name, size in expected.items()
+    }
+    lookup.assert_called_once_with(run_id="run-1", name="model")
     mock_scan.assert_called_once()
-    mlflow_module.artifacts.download_artifacts.assert_not_called()  # type: ignore[attr-defined]
+    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
+    artifacts.download_artifacts.assert_not_called()
 
 
-def test_scan_mlflow_model_rejects_local_run_when_logged_model_lookup_fails(tmp_path: Path) -> None:
-    """A failed overlay lookup must not silently omit logged-model artifacts."""
-
-    class LocalArtifactRepository:
-        def __init__(self, artifact_dir: Path) -> None:
-            self.artifact_dir = artifact_dir
-
-    class ModelsArtifactRepository:
-        pass
-
-    class RunsArtifactRepository:
-        artifact_uri = "runs:/run-1"
-
-        def __init__(self, run_repository: object) -> None:
-            self.repo = run_repository
-
-        @staticmethod
-        def parse_runs_uri(uri: str) -> tuple[str, str | None]:
-            assert uri == "runs:/run-1"
-            return "run-1", None
-
-        @staticmethod
-        def _get_logged_model_artifact_repo(run_id: str, name: str) -> object:
-            assert (run_id, name) == ("run-1", "model")
-            raise RuntimeError("logged-model search is unsupported")
-
-    mlflow_module = ModuleType("mlflow")
-    mlflow_module.artifacts = MagicMock()  # type: ignore[attr-defined]
-    modules = _mlflow_repository_modules(
-        mlflow_module, local=LocalArtifactRepository, models=ModelsArtifactRepository, runs=RunsArtifactRepository
-    )
-
+@pytest.mark.parametrize("lookup_error", [True, False], ids=["lookup-failed", "nonlocal-overlay"])
+@_patch_mlflow_scan()
+def test_scan_mlflow_model_rejects_incomplete_local_overlay(
+    mock_scan: MagicMock,
+    mock_mkdtemp: MagicMock,
+    tmp_path: Path,
+    lookup_error: bool,
+) -> None:
+    """Refuse bounded acquisition if the logged-model view cannot be verified locally."""
     run_root = tmp_path / "run-artifacts"
     _write_local_artifacts(run_root, {"model/model.pkl": 4})
-    repository = RunsArtifactRepository(LocalArtifactRepository(run_root))
-    mlflow_module.artifacts._get_root_uri_and_artifact_path.return_value = (  # type: ignore[attr-defined]
-        "runs:/run-1",
-        "model",
-    )
-    mlflow_module.artifacts.get_artifact_repository.return_value = repository  # type: ignore[attr-defined]
-    download_dir = tmp_path / "download"
-    download_dir.mkdir()
-    with (
-        patch.dict(
-            sys.modules,
-            modules,
-        ),
-        patch("modelaudit.integrations.mlflow.tempfile.mkdtemp", return_value=str(download_dir)),
-        patch("modelaudit.integrations.mlflow.shutil.rmtree"),
-        patch("modelaudit.core.scan_model_directory_or_file") as mock_scan,
-    ):
+    lookup = MagicMock(return_value=object())
+    if lookup_error:
+        lookup.side_effect = RuntimeError("logged-model search is unsupported")
+
+    with _local_mlflow_run(run_root, lookup) as artifacts:
         result = scan_mlflow_model(
             "runs:/run-1/model",
-            max_file_size=4,
-            max_total_size=4,
+            max_file_size=4 if lookup_error else 10,
+            max_total_size=4 if lookup_error else 0,
         )
 
     assert determine_exit_code(result) == 2
     assert result.checks[0].details["reason"] == "artifact_streaming_budget_unavailable"
-    assert not (download_dir / "model" / "model.pkl").exists()
+    lookup.assert_called_once_with(run_id="run-1", name="model")
+    mock_mkdtemp.assert_not_called()
     mock_scan.assert_not_called()
-    mlflow_module.artifacts.download_artifacts.assert_not_called()  # type: ignore[attr-defined]
+    artifacts.download_artifacts.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -753,58 +676,6 @@ def test_scan_mlflow_model_preserves_runs_subpath_prefix(tmp_path: Path, reposit
     mlflow_module.artifacts.download_artifacts.assert_not_called()  # type: ignore[attr-defined]
 
 
-def test_scan_mlflow_model_rejects_nonlocal_logged_model_overlay(tmp_path: Path) -> None:
-    """A local run half must not hide an unbounded logged-model repository."""
-
-    class LocalArtifactRepository:
-        def __init__(self, artifact_dir: Path) -> None:
-            self.artifact_dir = artifact_dir
-
-    class ModelsArtifactRepository:
-        pass
-
-    class RunsArtifactRepository:
-        artifact_uri = "runs:/run-1"
-
-        def __init__(self, run_repository: object) -> None:
-            self.repo = run_repository
-
-        @staticmethod
-        def parse_runs_uri(uri: str) -> tuple[str, str | None]:
-            assert uri == "runs:/run-1"
-            return "run-1", None
-
-        @staticmethod
-        def _get_logged_model_artifact_repo(run_id: str, name: str) -> object:
-            assert (run_id, name) == ("run-1", "model")
-            return object()
-
-    mlflow_module = ModuleType("mlflow")
-    mlflow_module.artifacts = MagicMock()  # type: ignore[attr-defined]
-    modules = _mlflow_repository_modules(
-        mlflow_module, local=LocalArtifactRepository, models=ModelsArtifactRepository, runs=RunsArtifactRepository
-    )
-
-    run_root = tmp_path / "run-artifacts"
-    _write_local_artifacts(run_root, {"model/model.pkl": 4})
-    repository = RunsArtifactRepository(LocalArtifactRepository(run_root))
-    mlflow_module.artifacts._get_root_uri_and_artifact_path.return_value = (  # type: ignore[attr-defined]
-        "runs:/run-1",
-        "model",
-    )
-    mlflow_module.artifacts.get_artifact_repository.return_value = repository  # type: ignore[attr-defined]
-
-    with patch.dict(
-        sys.modules,
-        modules,
-    ):
-        result = scan_mlflow_model("runs:/run-1/model", max_file_size=10)
-
-    assert determine_exit_code(result) == 2
-    assert result.checks[0].details["reason"] == "artifact_streaming_budget_unavailable"
-    mlflow_module.artifacts.download_artifacts.assert_not_called()  # type: ignore[attr-defined]
-
-
 def test_copy_local_mlflow_artifact_removes_partial_file_when_source_grows(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -831,7 +702,7 @@ def test_copy_local_mlflow_artifact_removes_partial_file_when_source_grows(
     monkeypatch.setattr(os, "read", growing_read)
 
     with pytest.raises(_MlflowArtifactSizeChangedError) as exc_info:
-        _copy_local_mlflow_artifact(source_root, _MlflowArtifact(path="model.bin", size=4), destination)
+        _copy_local_mlflow_artifact(_MlflowArtifact(source_root, "model.bin", 4), destination)
 
     assert exc_info.value.actual_size == 5
     assert not destination.exists()
@@ -846,7 +717,7 @@ def test_copy_local_mlflow_artifact_rejects_fifo_without_blocking(tmp_path: Path
     destination = tmp_path / "download" / "model.bin"
 
     with pytest.raises(ValueError, match="not a regular file"):
-        _copy_local_mlflow_artifact(source_root, _MlflowArtifact(path="model.bin", size=0), destination)
+        _copy_local_mlflow_artifact(_MlflowArtifact(source_root, "model.bin", 0), destination)
 
     assert not destination.exists()
 
@@ -883,7 +754,7 @@ def test_copy_local_mlflow_artifact_rejects_symlink_swap(
     monkeypatch.setattr(os, "open", swapping_open)
 
     with pytest.raises(OSError):
-        _copy_local_mlflow_artifact(source_root, _MlflowArtifact(path="nested/model.bin", size=4), destination)
+        _copy_local_mlflow_artifact(_MlflowArtifact(source_root, "nested/model.bin", 4), destination)
 
     assert swapped is True
     assert not destination.exists()
@@ -918,7 +789,7 @@ def test_copy_local_mlflow_artifact_rejects_symlink_swap_without_secure_walk(
     monkeypatch.setattr(os, "open", swapping_open)
 
     with pytest.raises(ValueError, match="escaped the repository root"):
-        _copy_local_mlflow_artifact(source_root, _MlflowArtifact(path="nested/model.bin", size=4), destination)
+        _copy_local_mlflow_artifact(_MlflowArtifact(source_root, "nested/model.bin", 4), destination)
 
     assert swapped is True
     assert not destination.exists()
@@ -1423,7 +1294,7 @@ def test_delegated_mlflow_download_fails_closed_on_target_error(tmp_path: Path, 
         list_artifacts=MagicMock(return_value=[listed_file]),
         download_artifacts=MagicMock(return_value=str(tmp_path / "model")),
     )
-    plan = _MlflowDelegatedDownloadPlan(
+    plan = _MlflowDownloadPlan(
         (
             _MlflowDelegatedDownloadTarget(failed_repository, None, optional_when_missing=True),
             _MlflowDelegatedDownloadTarget(later_repository, None, "model"),
@@ -1453,7 +1324,7 @@ def test_delegated_mlflow_download_does_not_skip_missing_mandatory_target(tmp_pa
         list_artifacts=MagicMock(return_value=[listed_file]),
         download_artifacts=MagicMock(return_value=str(tmp_path / "model")),
     )
-    plan = _MlflowDelegatedDownloadPlan(
+    plan = _MlflowDownloadPlan(
         (
             _MlflowDelegatedDownloadTarget(missing_repository, None),
             _MlflowDelegatedDownloadTarget(later_repository, None, "model"),
@@ -1479,7 +1350,7 @@ def test_delegated_mlflow_download_fails_when_later_target_errors(tmp_path: Path
         list_artifacts=MagicMock(return_value=[listed_file]),
         download_artifacts=MagicMock(side_effect=RuntimeError("logged-model download failed")),
     )
-    plan = _MlflowDelegatedDownloadPlan(
+    plan = _MlflowDownloadPlan(
         (
             _MlflowDelegatedDownloadTarget(run_repository, None),
             _MlflowDelegatedDownloadTarget(failed_logged_repository, None, "model"),
@@ -1508,7 +1379,7 @@ def test_delegated_mlflow_download_rejects_missing_target_path(
         list_artifacts=MagicMock(return_value=[listed_file]),
         download_artifacts=MagicMock(return_value=str(tmp_path / "model")),
     )
-    plan = _MlflowDelegatedDownloadPlan(
+    plan = _MlflowDownloadPlan(
         (
             _MlflowDelegatedDownloadTarget(empty_repository, None),
             _MlflowDelegatedDownloadTarget(later_repository, None, "model"),
@@ -1547,7 +1418,7 @@ def test_delegated_mlflow_download_rejects_destination_symlink_before_next_targe
         list_artifacts=MagicMock(return_value=[listed_file]),
         download_artifacts=MagicMock(),
     )
-    plan = _MlflowDelegatedDownloadPlan(
+    plan = _MlflowDownloadPlan(
         (
             _MlflowDelegatedDownloadTarget(first_repository, None),
             _MlflowDelegatedDownloadTarget(second_repository, None, "model"),
@@ -1580,7 +1451,7 @@ def test_delegated_mlflow_download_skips_structurally_missing_optional_target(tm
         list_artifacts=MagicMock(return_value=[SimpleNamespace(path="model.pkl", is_dir=False)]),
         download_artifacts=MagicMock(side_effect=download_logged_model),
     )
-    plan = _MlflowDelegatedDownloadPlan(
+    plan = _MlflowDownloadPlan(
         (
             _MlflowDelegatedDownloadTarget(optional_repository, None, optional_when_missing=True),
             _MlflowDelegatedDownloadTarget(logged_repository, None, "model"),
@@ -1622,7 +1493,7 @@ def test_delegated_standard_repository_uses_validated_file_plan(tmp_path: Path) 
             Path(local_path).write_bytes(b"model")
 
     repository = MutatingArtifactRepository()
-    plan = _MlflowDelegatedDownloadPlan((_MlflowDelegatedDownloadTarget(repository, None),))
+    plan = _MlflowDownloadPlan((_MlflowDelegatedDownloadTarget(repository, None),))
 
     result = _download_trusted_plan_for_test(plan, tmp_path)
 
@@ -2390,11 +2261,7 @@ def test_single_file_return_scans_its_staged_siblings(tmp_path: Path, monkeypatc
     assert list((tmp_path / "mlflow").iterdir()) == [previous]
 
 
-@_patch_mlflow_scan_and_cleanup()
 def test_scan_mlflow_model_rejects_download_return_outside_staging(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2405,25 +2272,15 @@ def test_scan_mlflow_model_rejects_download_return_outside_staging(
     outside_model = tmp_path / "outside" / "model.pkl"
     outside_model.parent.mkdir()
     outside_model.write_bytes(b"model")
-    mock_mkdtemp.return_value = str(download_dir)
     mock_mlflow.artifacts.download_artifacts.return_value = str(outside_model)
 
-    result = _scan_with_mock_mlflow(mock_mlflow)
-
-    mock_scan.assert_not_called()
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    assert determine_exit_code(result) == 2
+    result = _assert_staging_rejected(mock_mlflow, download_dir, "artifact_download_path_escape")
     assert result.success is False
     assert result.has_errors is True
     assert result.checks[0].name == "MLflow Download Path Check"
-    assert result.checks[0].details["reason"] == "artifact_download_path_escape"
 
 
-@_patch_mlflow_scan_and_cleanup()
 def test_scan_mlflow_model_rejects_staging_root_symlink_swap(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
     tmp_path: Path,
     requires_symlinks: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -2436,7 +2293,6 @@ def test_scan_mlflow_model_rejects_staging_root_symlink_swap(
     outside_dir.mkdir()
     outside_model = outside_dir / "model.pkl"
     outside_model.write_bytes(b"model")
-    mock_mkdtemp.return_value = str(download_dir)
 
     def replace_staging_root(*, artifact_path: str, dst_path: str) -> str:
         assert artifact_path == ""
@@ -2447,19 +2303,10 @@ def test_scan_mlflow_model_rejects_staging_root_symlink_swap(
 
     mock_mlflow.artifacts.download_artifacts.side_effect = replace_staging_root
 
-    result = _scan_with_mock_mlflow(mock_mlflow)
-
-    mock_scan.assert_not_called()
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    assert determine_exit_code(result) == 2
-    assert result.checks[0].details["reason"] == "artifact_download_root_changed"
+    _assert_staging_rejected(mock_mlflow, download_dir, "artifact_download_root_changed")
 
 
-@_patch_mlflow_scan_and_cleanup()
 def test_scan_mlflow_model_rejects_staging_root_directory_swap(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2467,7 +2314,6 @@ def test_scan_mlflow_model_rejects_staging_root_directory_swap(
     mock_mlflow = _new_trusted_remote_mlflow(monkeypatch)
     download_dir = tmp_path / "staging"
     download_dir.mkdir()
-    mock_mkdtemp.return_value = str(download_dir)
 
     def replace_staging_root(*, artifact_path: str, dst_path: str) -> str:
         assert artifact_path == ""
@@ -2480,19 +2326,10 @@ def test_scan_mlflow_model_rejects_staging_root_directory_swap(
 
     mock_mlflow.artifacts.download_artifacts.side_effect = replace_staging_root
 
-    result = _scan_with_mock_mlflow(mock_mlflow)
-
-    mock_scan.assert_not_called()
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    assert determine_exit_code(result) == 2
-    assert result.checks[0].details["reason"] == "artifact_download_root_changed"
+    _assert_staging_rejected(mock_mlflow, download_dir, "artifact_download_root_changed")
 
 
-@_patch_mlflow_scan_and_cleanup()
 def test_scan_mlflow_model_rejects_staged_symlink_to_outside_file(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
     tmp_path: Path,
     requires_symlinks: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -2506,15 +2343,9 @@ def test_scan_mlflow_model_rejects_staged_symlink_to_outside_file(
     outside_model.write_bytes(b"model")
     returned_link = download_dir / "model.pkl"
     returned_link.symlink_to(outside_model)
-    mock_mkdtemp.return_value = str(download_dir)
     mock_mlflow.artifacts.download_artifacts.return_value = str(returned_link)
 
-    result = _scan_with_mock_mlflow(mock_mlflow)
-
-    mock_scan.assert_not_called()
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    assert determine_exit_code(result) == 2
-    assert result.checks[0].details["reason"] == "artifact_download_path_escape"
+    _assert_staging_rejected(mock_mlflow, download_dir, "artifact_download_path_escape")
 
 
 @_patch_mlflow_scan_and_cleanup()
@@ -2548,11 +2379,7 @@ def test_scan_mlflow_model_accepts_staged_symlink_to_staged_file(
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are not supported on this platform")
-@_patch_mlflow_scan_and_cleanup()
 def test_scan_mlflow_model_rejects_fifo_without_blocking(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2562,22 +2389,12 @@ def test_scan_mlflow_model_rejects_fifo_without_blocking(
     download_dir.mkdir()
     fifo_path = download_dir / "model.pkl"
     os.mkfifo(fifo_path)
-    mock_mkdtemp.return_value = str(download_dir)
     mock_mlflow.artifacts.download_artifacts.return_value = str(fifo_path)
 
-    result = _scan_with_mock_mlflow(mock_mlflow)
-
-    mock_scan.assert_not_called()
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    assert determine_exit_code(result) == 2
-    assert result.checks[0].details["reason"] == "artifact_download_path_unsupported"
+    _assert_staging_rejected(mock_mlflow, download_dir, "artifact_download_path_unsupported")
 
 
-@_patch_mlflow_scan_and_cleanup()
 def test_scan_mlflow_model_rejects_symlink_loop(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
     tmp_path: Path,
     requires_symlinks: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -2590,23 +2407,13 @@ def test_scan_mlflow_model_rejects_symlink_loop(
     second_link = download_dir / "second.pkl"
     first_link.symlink_to(second_link.name)
     second_link.symlink_to(first_link.name)
-    mock_mkdtemp.return_value = str(download_dir)
     mock_mlflow.artifacts.download_artifacts.return_value = str(first_link)
 
-    result = _scan_with_mock_mlflow(mock_mlflow)
-
-    mock_scan.assert_not_called()
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    assert determine_exit_code(result) == 2
-    assert result.checks[0].details["reason"] == "artifact_download_path_unavailable"
+    _assert_staging_rejected(mock_mlflow, download_dir, "artifact_download_path_unavailable")
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are not supported on this platform")
-@_patch_mlflow_scan_and_cleanup()
 def test_scan_mlflow_model_rejects_nested_fifo_without_blocking(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2616,23 +2423,13 @@ def test_scan_mlflow_model_rejects_nested_fifo_without_blocking(
     model_dir = download_dir / "model"
     model_dir.mkdir(parents=True)
     os.mkfifo(model_dir / "nested.pkl")
-    mock_mkdtemp.return_value = str(download_dir)
     mock_mlflow.artifacts.download_artifacts.return_value = str(model_dir)
 
-    result = _scan_with_mock_mlflow(mock_mlflow)
-
-    mock_scan.assert_not_called()
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    assert determine_exit_code(result) == 2
-    assert result.checks[0].details["reason"] == "artifact_download_path_unsupported"
+    result = _assert_staging_rejected(mock_mlflow, download_dir, "artifact_download_path_unsupported")
     assert result.checks[0].details["artifact_path"] == "model/nested.pkl"
 
 
-@_patch_mlflow_scan_and_cleanup()
 def test_scan_mlflow_model_rejects_nested_file_symlink_escape(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
     tmp_path: Path,
     requires_symlinks: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -2645,23 +2442,13 @@ def test_scan_mlflow_model_rejects_nested_file_symlink_escape(
     outside_file = tmp_path / "outside.pkl"
     outside_file.write_bytes(b"outside")
     (model_dir / "linked.pkl").symlink_to(outside_file)
-    mock_mkdtemp.return_value = str(download_dir)
     mock_mlflow.artifacts.download_artifacts.return_value = str(model_dir)
 
-    result = _scan_with_mock_mlflow(mock_mlflow)
-
-    mock_scan.assert_not_called()
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    assert determine_exit_code(result) == 2
-    assert result.checks[0].details["reason"] == "artifact_download_path_escape"
+    result = _assert_staging_rejected(mock_mlflow, download_dir, "artifact_download_path_escape")
     assert result.checks[0].details["artifact_path"] == "model/linked.pkl"
 
 
-@_patch_mlflow_scan_and_cleanup()
 def test_scan_mlflow_model_rejects_nested_directory_symlink(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
     tmp_path: Path,
     requires_symlinks: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -2675,23 +2462,13 @@ def test_scan_mlflow_model_rejects_nested_directory_symlink(
     target_dir.mkdir()
     (target_dir / "hidden.pkl").write_bytes(b"payload")
     (model_dir / "linked").symlink_to(target_dir, target_is_directory=True)
-    mock_mkdtemp.return_value = str(download_dir)
     mock_mlflow.artifacts.download_artifacts.return_value = str(model_dir)
 
-    result = _scan_with_mock_mlflow(mock_mlflow)
-
-    mock_scan.assert_not_called()
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    assert determine_exit_code(result) == 2
-    assert result.checks[0].details["reason"] == "artifact_download_directory_link_unsupported"
+    result = _assert_staging_rejected(mock_mlflow, download_dir, "artifact_download_directory_link_unsupported")
     assert result.checks[0].details["artifact_path"] == "model/linked"
 
 
-@_patch_mlflow_scan_and_cleanup()
 def test_scan_mlflow_model_rejects_nested_directory_junction(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2703,23 +2480,13 @@ def test_scan_mlflow_model_rejects_nested_directory_junction(
     junction_dir.mkdir(parents=True)
     (junction_dir / "hidden.pkl").write_bytes(b"payload")
     monkeypatch.setattr(Path, "is_junction", lambda self: self == junction_dir, raising=False)
-    mock_mkdtemp.return_value = str(download_dir)
     mock_mlflow.artifacts.download_artifacts.return_value = str(model_dir)
 
-    result = _scan_with_mock_mlflow(mock_mlflow)
-
-    mock_scan.assert_not_called()
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    assert determine_exit_code(result) == 2
-    assert result.checks[0].details["reason"] == "artifact_download_directory_link_unsupported"
+    result = _assert_staging_rejected(mock_mlflow, download_dir, "artifact_download_directory_link_unsupported")
     assert result.checks[0].details["artifact_path"] == "model/junction"
 
 
-@_patch_mlflow_scan_and_cleanup()
 def test_scan_mlflow_model_rejects_regular_file_reparse_point(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2733,23 +2500,13 @@ def test_scan_mlflow_model_rejects_regular_file_reparse_point(
         "modelaudit.integrations.mlflow._mlflow_entry_is_reparse_point",
         lambda path, _path_stat: path == reparse_file,
     )
-    mock_mkdtemp.return_value = str(download_dir)
     mock_mlflow.artifacts.download_artifacts.return_value = str(download_dir)
 
-    result = _scan_with_mock_mlflow(mock_mlflow)
-
-    mock_scan.assert_not_called()
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    assert determine_exit_code(result) == 2
-    assert result.checks[0].details["reason"] == "artifact_download_path_unsupported"
+    result = _assert_staging_rejected(mock_mlflow, download_dir, "artifact_download_path_unsupported")
     assert result.checks[0].details["artifact_path"] == "model.pkl"
 
 
-@_patch_mlflow_scan_and_cleanup()
 def test_scan_mlflow_model_rejects_hardlink_alias_outside_staging(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2763,15 +2520,9 @@ def test_scan_mlflow_model_rejects_hardlink_alias_outside_staging(
         os.link(staged_file, tmp_path / "outside.pkl")
     except OSError as exc:
         pytest.skip(f"hardlinks unavailable: {exc}")
-    mock_mkdtemp.return_value = str(download_dir)
     mock_mlflow.artifacts.download_artifacts.return_value = str(download_dir)
 
-    result = _scan_with_mock_mlflow(mock_mlflow)
-
-    mock_scan.assert_not_called()
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    assert determine_exit_code(result) == 2
-    assert result.checks[0].details["reason"] == "artifact_download_hardlink_escape"
+    _assert_staging_rejected(mock_mlflow, download_dir, "artifact_download_hardlink_escape")
 
 
 @_patch_mlflow_scan_and_cleanup()
@@ -2804,11 +2555,7 @@ def test_scan_mlflow_model_accepts_hardlinks_contained_in_staging(
     mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
 
 
-@_patch_mlflow_scan_and_cleanup()
 def test_scan_mlflow_model_bounds_staging_tree_validation(
-    mock_scan: MagicMock,
-    mock_mkdtemp: MagicMock,
-    mock_rmtree: MagicMock,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2818,15 +2565,11 @@ def test_scan_mlflow_model_bounds_staging_tree_validation(
     download_dir.mkdir()
     (download_dir / "first.pkl").write_bytes(b"one")
     (download_dir / "second.pkl").write_bytes(b"two")
-    mock_mkdtemp.return_value = str(download_dir)
     mock_mlflow.artifacts.download_artifacts.return_value = str(download_dir)
 
-    result = _scan_with_mock_mlflow(mock_mlflow, max_mlflow_artifact_entries=1)
-
-    mock_scan.assert_not_called()
-    mock_rmtree.assert_called_once_with(str(download_dir), ignore_errors=True)
-    assert determine_exit_code(result) == 2
-    assert result.checks[0].details["reason"] == "artifact_download_path_entry_limit"
+    result = _assert_staging_rejected(
+        mock_mlflow, download_dir, "artifact_download_path_entry_limit", max_mlflow_artifact_entries=1
+    )
     assert result.checks[0].details["max_artifact_entries"] == 1
 
 

@@ -11,13 +11,21 @@ Usage:
 """
 
 import argparse
-import json
 import sys
-from datetime import datetime
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
-from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from typing import TYPE_CHECKING, Any
+from urllib.error import HTTPError
+from urllib.request import urlopen
+
+if TYPE_CHECKING:
+    from scripts import _hf_whitelist as hf
+else:
+    # Direct -I/-P execution may omit the script directory. Never import a namesake from sys.path.
+    spec = spec_from_file_location("_hf_whitelist", Path(__file__).resolve().with_name("_hf_whitelist.py"))
+    assert spec is not None and spec.loader is not None
+    hf = module_from_spec(spec)
+    spec.loader.exec_module(hf)
 
 # List of trusted organizations whose models should be whitelisted
 TRUSTED_ORGANIZATIONS = [
@@ -49,20 +57,11 @@ def fetch_organization_models_page(org: str, page: int) -> dict[str, Any]:
     url = f"https://huggingface.co/api/organizations/{org}/models-json?p={page}&sort=modified&withCount=true"
 
     try:
-        req = Request(url, headers={"User-Agent": "ModelAudit/1.0"})
-        with urlopen(req, timeout=30) as response:
-            data = json.loads(response.read().decode("utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("Hugging Face organization response must be a JSON object")
-            return data
-    except HTTPError as e:
-        if e.code == 404:
-            # Organization doesn't exist or has no models
+        return hf.fetch_page(url, "organization", urlopen)
+    except Exception as e:
+        if isinstance(e, HTTPError) and e.code == 404:
             print(f"Organization '{org}' not found", file=sys.stderr)
             return {"models": [], "numTotalItems": 0}
-        print(f"Error fetching page {page} for org '{org}': {e}", file=sys.stderr)
-        raise
-    except (URLError, Exception) as e:
         print(f"Error fetching page {page} for org '{org}': {e}", file=sys.stderr)
         raise
 
@@ -78,7 +77,6 @@ def fetch_organization_models(org: str, max_models: int | None = None) -> list[s
     Returns:
         List of model IDs
     """
-    models_per_page = 30
     model_ids: list[str] = []
 
     print(f"\nFetching models from organization: {org}")
@@ -94,41 +92,23 @@ def fetch_organization_models(org: str, max_models: int | None = None) -> list[s
 
         # Determine how many models to fetch
         target_count = min(total_count, max_models) if max_models else total_count
-        pages_needed = (target_count + models_per_page - 1) // models_per_page
+        pages_needed = hf.page_count(target_count)
 
         print(f"  Total models: {total_count}, fetching: {target_count}")
         print(f"  Fetching {pages_needed} pages...")
 
-        # Process first page
-        for model in first_page.get("models", []):
-            if max_models and len(model_ids) >= max_models:
-                break
-            model_id = model.get("id")
-            if model_id:
-                model_ids.append(model_id)
-
-        # Fetch remaining pages
+        hf.append_page(model_ids, first_page, max_models)
         for page in range(1, pages_needed):
             if max_models and len(model_ids) >= max_models:
                 break
 
             print(f"  Fetching page {page + 1}/{pages_needed}...", end=" ")
             try:
-                data = fetch_organization_models_page(org, page)
-                models = data.get("models", [])
-
-                for model in models:
-                    if max_models and len(model_ids) >= max_models:
-                        break
-                    model_id = model.get("id")
-                    if model_id:
-                        model_ids.append(model_id)
-
+                hf.append_page(model_ids, fetch_organization_models_page(org, page), max_models)
                 print(f"✓ ({len(model_ids)} total)")
 
             except Exception as e:
                 print(f"✗ Error: {e}", file=sys.stderr)
-                continue
 
         print(f"  Successfully fetched {len(model_ids)} model IDs from '{org}'")
         return model_ids
@@ -162,97 +142,14 @@ def fetch_all_organizations(organizations: list[str], max_per_org: int | None = 
 
 
 def generate_whitelist_module(org_models: dict[str, list[str]], output_path: Path) -> None:
-    """
-    Generate a Python module containing the organization whitelist.
-
-    Args:
-        org_models: Dictionary mapping org name to model IDs
-        output_path: Path where the module should be written
-    """
+    """Generate the organization whitelist with per-organization counts."""
     if any(not isinstance(org, str) for org in org_models):
         raise ValueError("Organization names must be strings")
-    if any(not isinstance(model_id, str) for models in org_models.values() for model_id in models):
-        raise ValueError("Model IDs must be strings")
-
-    # Ensure parent directory exists
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # Flatten all model IDs into a single set (remove duplicates)
-    all_model_ids = set()
-    for models in org_models.values():
-        all_model_ids.update(models)
-
-    # Generate statistics
-    total_orgs = len(org_models)
-    total_models = len(all_model_ids)
-    org_summary = "\n".join(
-        f"#   - {json.dumps(org, ensure_ascii=False)}: {len(models)} models"
-        for org, models in sorted(org_models.items())
-    )
-
-    # Generate the module content
-    content = f'''"""
-HuggingFace Trusted Organizations Whitelist
-
-This module contains a whitelist of models from trusted HuggingFace organizations.
-These organizations are well-established and their models are considered safe,
-so security findings for these models are downgraded to INFO severity.
-
-Generated: {datetime.utcnow().isoformat()}Z
-Source: HuggingFace Organizations API
-Total organizations: {total_orgs}
-Total unique models: {total_models}
-
-This whitelist is used by ModelAudit to reduce false positives when scanning
-models from trusted organizations. Users can disable this behavior via the
-'use_hf_whitelist' configuration option.
-"""
-
-# Organizations included:
-{org_summary}
-
-# Set of model IDs from trusted organizations
-ORGANIZATION_MODELS: set[str] = {{
-'''
-
-    # Add model IDs (sorted for readability and diff-friendliness)
-    sorted_models = sorted(all_model_ids)
-    for model_id in sorted_models:
-        content += f"    {json.dumps(model_id, ensure_ascii=False)},\n"
-
-    content += '''}
+    ids = (model_id for models in org_models.values() for model_id in models)
+    hf.write_module(ids, output_path, organizations=org_models)
 
 
-def is_from_trusted_organization(model_id: str | None) -> bool:
-    """
-    Check if a model ID is from a trusted organization.
-
-    Args:
-        model_id: HuggingFace model ID (e.g., "hf-internal-testing/tiny-bert")
-
-    Returns:
-        True if the model is from a trusted organization, False otherwise
-    """
-    if not model_id:
-        return False
-
-    # Normalize the model ID (remove any revision/branch info)
-    # e.g., "author/model@main" -> "author/model"
-    normalized_id = model_id.split("@")[0].strip()
-
-    return normalized_id in ORGANIZATION_MODELS
-'''
-
-    # Write the module
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write(content)
-
-    print(f"\nWhitelist module written to: {output_path}")
-    print(f"Total organizations: {total_orgs}")
-    print(f"Total unique models: {total_models}")
-
-
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Fetch models from trusted HuggingFace organizations and generate whitelist module"
     )

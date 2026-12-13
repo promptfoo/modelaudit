@@ -9,7 +9,7 @@ import pytest
 from modelaudit import core
 from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, CheckStatus, IssueSeverity
 from modelaudit.scanners.torch7_scanner import Torch7Scanner
-from tests.helpers.assertions import _assert_absent
+from tests.helpers.assertions import _assert_absent, _failed_checks
 from tests.helpers.cache import assert_inconclusive_not_cached
 from tests.helpers.file_creators import write_binary_fixture
 
@@ -59,11 +59,7 @@ def test_scan_detects_execution_in_ascii_serialized_torch7(tmp_path: Path) -> No
     assert Torch7Scanner.can_handle(str(path))
 
     result = Torch7Scanner().scan(str(path))
-    execution_findings = [
-        check
-        for check in result.checks
-        if check.name == "Torch7 Lua Execution Primitive Analysis" and check.status == CheckStatus.FAILED
-    ]
+    execution_findings = _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     assert len(execution_findings) == 1
     assert execution_findings[0].severity == IssueSeverity.CRITICAL
 
@@ -92,10 +88,8 @@ def test_scan_redacts_sensitive_torch7_execution_examples(tmp_path: Path) -> Non
     assert "token=<redacted>" in serialized
     assert "client_secret = <redacted>" in serialized
     assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     )
 
 
@@ -279,11 +273,7 @@ def test_scan_preserves_benign_torch7_execution_examples(tmp_path: Path) -> None
 
     result = Torch7Scanner().scan(str(path))
 
-    execution_findings = [
-        check
-        for check in result.checks
-        if check.name == "Torch7 Lua Execution Primitive Analysis" and check.status == CheckStatus.FAILED
-    ]
+    execution_findings = _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     assert len(execution_findings) == 1
     examples = execution_findings[0].details["examples"]
     assert any("token = os.execute" in example for example in examples)
@@ -298,10 +288,7 @@ def test_scan_detects_execution_primitive_split_across_printable_chunks(tmp_path
 
     result = Torch7Scanner().scan(str(path))
 
-    assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
 
 
 @pytest.mark.parametrize(
@@ -320,10 +307,7 @@ def test_scan_detects_alternate_lua_execution_call_syntax(tmp_path: Path, call: 
 
     result = Torch7Scanner().scan(str(path))
 
-    assert any(
-        check.name == "Torch7 Lua Execution Primitive Analysis" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
 
 
 def test_scan_comment_token_does_not_suppress_lua_execution_detection(tmp_path: Path) -> None:
@@ -473,11 +457,7 @@ def test_false_positive_numeric_tensor_blob_not_flagged_as_exec(tmp_path: Path) 
     path = _write_torch7_file(tmp_path, payload, filename="tensor.th")
 
     result = Torch7Scanner().scan(str(path))
-    exec_failures = [
-        check
-        for check in result.checks
-        if check.name == "Torch7 Lua Execution Primitive Analysis" and check.status == CheckStatus.FAILED
-    ]
+    exec_failures = _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     assert len(exec_failures) == 0
 
 
@@ -487,11 +467,7 @@ def _assert_torch7_untrusted_require(tmp_path: Path, source: bytes, filename: st
 
     result = Torch7Scanner().scan(str(path))
 
-    dynamic_findings = [
-        check
-        for check in result.checks
-        if check.name == "Torch7 Dynamic Module Load Analysis" and check.status == CheckStatus.FAILED
-    ]
+    dynamic_findings = _failed_checks(result, "Torch7 Dynamic Module Load Analysis")
     assert len(dynamic_findings) == 1
     assert dynamic_findings[0].severity == IssueSeverity.WARNING
 
@@ -500,11 +476,7 @@ def _assert_lua_execution(payload: bytes, tmp_path: Path, filename: str) -> None
     path = _write_torch7_file(tmp_path, payload, filename=filename)
 
     result = Torch7Scanner().scan(str(path))
-    execution_findings = [
-        check
-        for check in result.checks
-        if check.name == "Torch7 Lua Execution Primitive Analysis" and check.status == CheckStatus.FAILED
-    ]
+    execution_findings = _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
     assert len(execution_findings) == 1
     assert execution_findings[0].severity == IssueSeverity.CRITICAL
 
@@ -514,9 +486,5 @@ def _assert_safe_lua_require(payload: bytes, tmp_path: Path, filename: str) -> N
 
     result = Torch7Scanner().scan(str(path))
 
-    dynamic_findings = [
-        check
-        for check in result.checks
-        if check.name == "Torch7 Dynamic Module Load Analysis" and check.status == CheckStatus.FAILED
-    ]
+    dynamic_findings = _failed_checks(result, "Torch7 Dynamic Module Load Analysis")
     assert dynamic_findings == []

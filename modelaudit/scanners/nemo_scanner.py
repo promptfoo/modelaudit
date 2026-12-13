@@ -11,7 +11,7 @@ import posixpath
 import re
 import tarfile
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any, BinaryIO, ClassVar, cast
 
 from ..core_results import (
@@ -761,20 +761,10 @@ _HYDRA_DYNAMIC_CONFIG_TARGETS = frozenset(
         "hydra.experimental.instantiate",
     }
 )
-_MODEL_LOAD_ARGUMENT_KEYS_BY_SUFFIX = {
-    ".load_from_checkpoint": frozenset({"checkpoint_path", "hparams_file"}),
-    ".restore_from": frozenset({"override_config_path", "restore_path"}),
-    ".from_pretrained": frozenset(
-        {"model_name", "model_name_or_path", "override_config_path", "pretrained_model_name_or_path"}
-    ),
-}
 _MODEL_LOAD_POSITIONAL_ARGUMENTS_BY_SUFFIX = {
     ".load_from_checkpoint": ("checkpoint_path", None, "hparams_file"),
     ".restore_from": ("restore_path", "override_config_path"),
     ".from_pretrained": ("model_name", None, "override_config_path"),
-}
-_MODEL_LOAD_STRUCTURED_CONFIG_KEYS_BY_SUFFIX = {
-    ".restore_from": frozenset({"override_config_path"}),
 }
 _MODEL_IDENTIFIER_ARGUMENTS = frozenset({"model_name", "model_name_or_path", "pretrained_model_name_or_path"})
 _CONFIG_INTERPOLATION_RESOLVER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_.-]*):")
@@ -808,7 +798,6 @@ _SUSPICIOUS_TARGET_PATTERNS = (
 )
 _TARGET_TOKEN_RE = re.compile(r"__import__|[A-Z]+(?=[A-Z][a-z0-9]|[0-9_]|$)|[A-Z]?[a-z0-9]+")
 _HYDRA_INTERPOLATION_OPENER = "${"
-_NEMO_MAX_CONFIG_EVIDENCE_CHARS = 256
 
 CVE_2025_23304_ID = "CVE-2025-23304"
 CVE_2025_23304_CVSS = 7.6
@@ -1068,11 +1057,10 @@ class NemoScanner(BaseScanner):
             return self._scan_with_shared_tar_budget(path)
 
     def _scan_with_shared_tar_budget(self, path: str) -> ScanResult:
-        path_check_result = self._check_path(path)
-        if path_check_result:
-            return path_check_result
+        result = self._check_path(path)
+        if not result.success or result.has_errors:
+            return result
 
-        result = self._create_result()
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size
         is_declared_nemo = os.path.splitext(path)[1].lower() in self.supported_extensions
@@ -3273,113 +3261,110 @@ class NemoScanner(BaseScanner):
         config_root: Any,
     ) -> None:
         """Evaluate a single _target_ value for dangerous patterns."""
-        display_target = redact_evidence_string(target, max_chars=NEMO_MAX_CONFIG_EVIDENCE_CHARS)
-        display_config_path = redact_evidence_string(config_path, max_chars=NEMO_MAX_CONFIG_EVIDENCE_CHARS)
-        display_config_name = redact_evidence_string(config_name, max_chars=NEMO_MAX_CONFIG_EVIDENCE_CHARS)
-        callable_target = _unwrap_target_call_aliases(target)
-        # Escaped interpolation openers can become active after repeated OmegaConf/Hydra resolution passes.
-        if _HYDRA_INTERPOLATION_OPENER in target:
-            self._add_interpolated_target_check(target, config_path, config_name, archive_path, result)
-            return
 
-        # Check against known dangerous targets (always flag, even if safe prefix)
-        if _is_dangerous_callable_target(callable_target):
+        def display(value: str) -> str:
+            return redact_evidence_string(value, max_chars=NEMO_MAX_CONFIG_EVIDENCE_CHARS)
+
+        display_target = display(target)
+        display_path = display(config_path)
+        display_name = display(config_name)
+        location = f"{archive_path}:{display_name}"
+        subject = f"'{display_target}' at {display_path} in {display_name}"
+
+        def critical(name: str, message: str, *, why: str | None = None, **evidence: str) -> None:
             result.add_check(
-                name=f"{CVE_2025_23304_ID}: Dangerous Hydra _target_",
+                name=f"{CVE_2025_23304_ID}: {name}",
                 passed=False,
-                message=(
-                    f"{CVE_2025_23304_ID}: Dangerous _target_ "
-                    f"'{display_target}' at {display_config_path} in {display_config_name}"
-                ),
+                message=f"{CVE_2025_23304_ID}: {message}",
                 severity=IssueSeverity.CRITICAL,
-                location=f"{archive_path}:{display_config_name}",
+                location=location,
                 details={
                     "target": display_target,
-                    "config_path": display_config_path,
-                    "config_file": display_config_name,
+                    **evidence,
+                    "config_path": display_path,
+                    "config_file": display_name,
                     "cve_id": CVE_2025_23304_ID,
                     "cvss": CVE_2025_23304_CVSS,
                     "cwe": CVE_2025_23304_CWE,
                     "description": CVE_2025_23304_DESCRIPTION,
                     "remediation": CVE_2025_23304_REMEDIATION,
                 },
+                **({"why": why} if why is not None else {}),
+            )
+
+        # Even escaped openers can become active after repeated resolution passes.
+        if _HYDRA_INTERPOLATION_OPENER in target:
+            critical(
+                "Interpolated Hydra _target_",
+                f"Interpolated _target_ {subject} cannot be statically verified as a safe callable",
                 why=(
-                    f"The _target_ field '{display_target}' in this NeMo "
-                    f"config specifies a dangerous Python callable. "
-                    f"When hydra.utils.instantiate() processes this "
-                    f"config, it will execute arbitrary code "
+                    "Hydra and OmegaConf can resolve interpolation expressions, including escaped forms across "
+                    "repeated resolution passes, before instantiating _target_. "
+                    "A static scan cannot prove this dynamic callable selector is safe, so the scanner fails closed."
+                ),
+            )
+            return
+
+        callable_target = _unwrap_target_call_aliases(target)
+        if _is_dangerous_callable_target(callable_target):
+            critical(
+                "Dangerous Hydra _target_",
+                f"Dangerous _target_ {subject}",
+                why=(
+                    f"The _target_ field '{display_target}' in this NeMo config specifies a dangerous Python callable. "
+                    "When hydra.utils.instantiate() processes this config, it will execute arbitrary code "
                     f"({CVE_2025_23304_ID})."
                 ),
             )
             return
 
-        # Trusted namespaces can still hide obviously dangerous leaf names.
-        if callable_target in _SAFE_TARGETS or any(
-            callable_target.startswith(prefix) for prefix in _SAFE_TARGET_PREFIXES
-        ):
-            helper_argument = self._find_dangerous_safe_target_argument(
-                callable_target,
-                target_config,
-                config_path,
-                helper_scan_state,
-                config_root,
+        trusted = callable_target in _SAFE_TARGETS or callable_target.startswith(_SAFE_TARGET_PREFIXES)
+        if trusted:
+            argument = self._find_dangerous_safe_target_argument(
+                callable_target, target_config, config_path, helper_scan_state, config_root
             )
-            if helper_argument is not None:
-                self._add_dangerous_hydra_helper_argument_check(
-                    target,
-                    helper_argument["argument_name"],
-                    helper_argument["argument_path"],
-                    helper_argument["argument_value"],
-                    helper_argument["reason"],
-                    config_path,
-                    config_name,
-                    archive_path,
-                    result,
+            if argument is not None:
+                path = display(argument["argument_path"])
+                critical(
+                    "Dangerous Hydra helper argument",
+                    f"Safe-prefixed _target_ '{display_target}' has unsafe helper argument '{path}' in {display_name}",
+                    argument=path,
+                    argument_name=display(argument["argument_name"]),
+                    argument_value=display(argument["argument_value"]),
+                    reason=argument["reason"],
+                    why=(
+                        "Hydra resolves interpolated helper configs before dispatch, and model loader targets can read "
+                        "attacker-selected local or remote checkpoints."
+                    ),
                 )
                 return
-
             pattern = _find_suspicious_safe_prefixed_target_pattern(callable_target)
-            if pattern is not None:
-                self._add_suspicious_target_check(
-                    target,
-                    pattern,
-                    config_path,
-                    config_name,
-                    archive_path,
-                    result,
-                )
-                return
+        else:
+            pattern = _find_suspicious_target_pattern(callable_target)
+
+        if pattern is not None:
+            critical(
+                "Suspicious Hydra _target_",
+                f"Suspicious _target_ '{display_target}' (contains '{pattern}') at {display_path} in {display_name}",
+                pattern=pattern,
+            )
+        elif trusted:
             result.add_check(
                 name="Hydra _target_ Safety Check",
                 passed=True,
-                message=(f"Safe _target_ '{display_target}' at {display_config_path} in {display_config_name}"),
-                location=f"{archive_path}:{display_config_name}",
-                details={"target": display_target, "config_path": display_config_path},
+                message=f"Safe _target_ {subject}",
+                location=location,
+                details={"target": display_target, "config_path": display_path},
             )
-            return
-
-        # Check for suspicious patterns in target (only for non-safe targets)
-        pattern = _find_suspicious_target_pattern(callable_target)
-        if pattern is not None:
-            self._add_suspicious_target_check(target, pattern, config_path, config_name, archive_path, result)
-            return
-
-        # Unknown target - flag for review
-        result.add_check(
-            name="Hydra _target_ Review",
-            passed=False,
-            message=(
-                f"Unknown _target_ '{display_target}' at "
-                f"{display_config_path} in {display_config_name} - requires manual review"
-            ),
-            severity=IssueSeverity.INFO,
-            location=f"{archive_path}:{display_config_name}",
-            details={
-                "target": display_target,
-                "config_path": display_config_path,
-                "config_file": display_config_name,
-            },
-        )
+        else:
+            result.add_check(
+                name="Hydra _target_ Review",
+                passed=False,
+                message=f"Unknown _target_ {subject} - requires manual review",
+                severity=IssueSeverity.INFO,
+                location=location,
+                details={"target": display_target, "config_path": display_path, "config_file": display_name},
+            )
 
     @classmethod
     def _find_dangerous_safe_target_argument(
@@ -3394,156 +3379,82 @@ class NemoScanner(BaseScanner):
         if not target_config:
             return None
 
-        dynamic_config_target = callable_target in _HYDRA_DYNAMIC_CONFIG_TARGETS
-        model_load_suffix = cls._model_load_suffix(callable_target)
-        model_load_argument_keys = cls._model_load_argument_keys(callable_target)
-        if not (dynamic_config_target or model_load_argument_keys):
+        suffix = next(
+            (key for key in _MODEL_LOAD_POSITIONAL_ARGUMENTS_BY_SUFFIX if callable_target.endswith(key)), None
+        )
+        if suffix is None and callable_target not in _HYDRA_DYNAMIC_CONFIG_TARGETS:
             return None
 
-        if dynamic_config_target:
-            arguments = cls._iter_dynamic_config_selector_strings(
-                target_config,
-                cls._target_parent_config_path(config_path),
-                helper_scan_state,
-                config_root,
-            )
-        else:
-            arguments = cls._iter_direct_target_argument_strings(
-                target_config,
-                cls._target_parent_config_path(config_path),
-                model_load_argument_keys,
-                model_load_suffix,
-                helper_scan_state,
-                config_root,
-            )
+        parent_path = "" if config_path == "_target_" else config_path.removesuffix("._target_")
+        for prefix, key, name, value in cls._iter_helper_arguments(target_config, parent_path, suffix):
+            candidates: Iterable[tuple[str, str]]
+            if isinstance(value, str):
+                role = "dynamic_config_selector" if suffix is None else "model_load_path"
+                candidates = ((_append_config_path(prefix, key), value),)
+            elif isinstance(value, dict | list) and (
+                suffix is None or (suffix == ".restore_from" and name == "override_config_path")
+            ):
+                role = "structured_config"
+                candidates = cls._iter_structured_config_argument_strings(
+                    value, _append_config_path(prefix, key), helper_scan_state, config_root
+                )
+            else:
+                continue
 
-        for argument_path, argument_name, argument_value, argument_role in arguments:
-            reason = cls._classify_hydra_helper_argument(
-                argument_value,
-                argument_name=argument_name,
-                argument_role=argument_role,
-                model_load_suffix=model_load_suffix,
-                config_root=config_root,
-            )
-            if reason is not None:
-                return {
-                    "argument_path": argument_path,
-                    "argument_name": argument_name,
-                    "argument_value": argument_value,
-                    "reason": reason,
-                }
+            for argument_path, argument_value in candidates:
+                reason = cls._classify_hydra_helper_argument(
+                    argument_value,
+                    argument_name=name,
+                    argument_role=role,
+                    model_load_suffix=suffix,
+                    config_root=config_root,
+                )
+                if reason is not None:
+                    return {
+                        "argument_path": argument_path,
+                        "argument_name": name,
+                        "argument_value": argument_value,
+                        "reason": reason,
+                    }
         return None
 
     @staticmethod
-    def _target_parent_config_path(config_path: str) -> str:
-        if config_path == "_target_":
-            return ""
-        suffix = "._target_"
-        if config_path.endswith(suffix):
-            return config_path[: -len(suffix)]
-        return config_path
-
-    @classmethod
-    def _iter_direct_target_argument_strings(
-        cls,
-        target_config: dict[Any, Any],
-        target_config_path: str,
-        argument_keys: frozenset[str],
-        model_load_suffix: str | None,
-        helper_scan_state: dict[str, Any],
-        config_root: Any,
-    ) -> Iterator[tuple[str, str, str, str]]:
-        positional_arguments = _MODEL_LOAD_POSITIONAL_ARGUMENTS_BY_SUFFIX.get(model_load_suffix or "", ())
-        structured_config_keys = _MODEL_LOAD_STRUCTURED_CONFIG_KEYS_BY_SUFFIX.get(model_load_suffix or "", frozenset())
-        for key, value in target_config.items():
-            if key == "_target_":
-                continue
-            argument_name = str(key)
-            argument_path = _append_config_path(target_config_path, argument_name)
-            if argument_name in argument_keys and isinstance(value, str):
-                yield argument_path, argument_name, value, "model_load_path"
-            elif argument_name in structured_config_keys and isinstance(value, dict | list):
-                yield from cls._iter_structured_config_argument_strings(
-                    value,
-                    argument_path,
-                    argument_name,
-                    helper_scan_state,
-                    config_root,
-                )
-            elif argument_name == "_args_" and isinstance(value, list):
-                for index, positional_name in enumerate(positional_arguments):
-                    if positional_name is None or index >= len(value):
-                        continue
-                    positional_value = value[index]
-                    if isinstance(positional_value, str):
-                        yield (
-                            _append_config_path(argument_path, f"[{index}]"),
-                            positional_name,
-                            positional_value,
-                            "model_load_path",
-                        )
-                    elif positional_name in structured_config_keys and isinstance(positional_value, dict | list):
-                        yield from cls._iter_structured_config_argument_strings(
-                            positional_value,
-                            _append_config_path(argument_path, f"[{index}]"),
-                            positional_name,
-                            helper_scan_state,
-                            config_root,
-                        )
-
-    @classmethod
-    def _iter_dynamic_config_selector_strings(
-        cls,
-        target_config: dict[Any, Any],
-        target_config_path: str,
-        helper_scan_state: dict[str, Any],
-        config_root: Any,
-    ) -> Iterator[tuple[str, str, str, str]]:
-        """Yield only the value that supplies Hydra's nested config selector."""
-        if "config" in target_config:
-            config_value = target_config["config"]
-            config_path = _append_config_path(target_config_path, "config")
-            if isinstance(config_value, str):
-                yield (
-                    config_path,
-                    "config",
-                    config_value,
-                    "dynamic_config_selector",
-                )
-            elif isinstance(config_value, dict | list):
-                yield from cls._iter_structured_config_argument_strings(
-                    config_value,
-                    config_path,
-                    "config",
-                    helper_scan_state,
-                    config_root,
-                )
+    def _iter_helper_arguments(
+        config: dict[Any, Any], parent_path: str, suffix: str | None
+    ) -> Iterator[tuple[str, str, str, Any]]:
+        """Yield the parent path, source key, logical name and value in Hydra argument order."""
+        if suffix is None:
+            # An explicit config, even null, takes precedence over _args_[0].
+            if "config" in config:
+                yield parent_path, "config", "config", config["config"]
+            else:
+                args = config.get("_args_")
+                if isinstance(args, list) and args:
+                    path = _append_config_path(parent_path, "_args_")
+                    yield path, "[0]", "config", args[0]
             return
 
-        positional_values = target_config.get("_args_")
-        if isinstance(positional_values, list) and positional_values:
-            config_value = positional_values[0]
-            config_path = _append_config_path(_append_config_path(target_config_path, "_args_"), "[0]")
-            if isinstance(config_value, str):
-                yield config_path, "config", config_value, "dynamic_config_selector"
-            elif isinstance(config_value, dict | list):
-                yield from cls._iter_structured_config_argument_strings(
-                    config_value,
-                    config_path,
-                    "config",
-                    helper_scan_state,
-                    config_root,
-                )
+        positional = _MODEL_LOAD_POSITIONAL_ARGUMENTS_BY_SUFFIX[suffix]
+        for key, value in config.items():
+            if key == "_target_":
+                continue
+            name = str(key)
+            if name == "_args_" and isinstance(value, list):
+                path = _append_config_path(parent_path, name)
+                for index, argument in enumerate(positional):
+                    if argument is not None and index < len(value):
+                        yield path, f"[{index}]", argument, value[index]
+            elif name in positional or (suffix == ".from_pretrained" and name in _MODEL_IDENTIFIER_ARGUMENTS):
+                yield parent_path, name, name, value
 
     @classmethod
     def _iter_structured_config_argument_strings(
         cls,
         value: dict[Any, Any] | list[Any],
         config_path: str,
-        argument_name: str,
         helper_scan_state: dict[str, Any],
         config_root: Any,
-    ) -> Iterator[tuple[str, str, str, str]]:
+    ) -> Iterator[tuple[str, str]]:
         """Inspect structured loader overrides once under a scan-wide budget."""
         expanded_containers = helper_scan_state["expanded_containers"]
 
@@ -3553,7 +3464,7 @@ class NemoScanner(BaseScanner):
             depth: int,
             ancestors: frozenset[int],
             reference_chain: frozenset[str],
-        ) -> Iterator[tuple[str, str, str, str]]:
+        ) -> Iterator[tuple[str, str]]:
             identity: int | None = None
             if isinstance(nested_value, dict | list):
                 identity = id(nested_value)
@@ -3579,7 +3490,7 @@ class NemoScanner(BaseScanner):
             helper_scan_state["remaining"] = remaining - 1
 
             if isinstance(nested_value, str):
-                yield nested_path, argument_name, nested_value, "structured_config"
+                yield nested_path, nested_value
                 match = _EXACT_SIMPLE_CONFIG_INTERPOLATION_RE.fullmatch(nested_value.strip())
                 if match is not None and match.group(1) not in reference_chain:
                     referenced_value = cls._lookup_simple_config_reference(match.group(1), config_root)
@@ -3618,20 +3529,6 @@ class NemoScanner(BaseScanner):
                     )
 
         yield from walk(value, config_path, 0, frozenset(), frozenset())
-
-    @staticmethod
-    def _model_load_suffix(callable_target: str) -> str | None:
-        return next(
-            (suffix for suffix in _MODEL_LOAD_ARGUMENT_KEYS_BY_SUFFIX if callable_target.endswith(suffix)),
-            None,
-        )
-
-    @classmethod
-    def _model_load_argument_keys(cls, callable_target: str) -> frozenset[str]:
-        suffix = cls._model_load_suffix(callable_target)
-        if suffix is None:
-            return frozenset()
-        return _MODEL_LOAD_ARGUMENT_KEYS_BY_SUFFIX[suffix]
 
     @classmethod
     def _classify_hydra_helper_argument(
@@ -3735,124 +3632,3 @@ class NemoScanner(BaseScanner):
             else:
                 return _MISSING_CONFIG_REFERENCE
         return node
-
-    def _add_dangerous_hydra_helper_argument_check(
-        self,
-        target: str,
-        argument_name: str,
-        argument_path: str,
-        argument_value: str,
-        reason: str,
-        config_path: str,
-        config_name: str,
-        archive_path: str,
-        result: ScanResult,
-    ) -> None:
-        display_target = redact_evidence_string(target, max_chars=NEMO_MAX_CONFIG_EVIDENCE_CHARS)
-        display_argument_name = redact_evidence_string(argument_name, max_chars=NEMO_MAX_CONFIG_EVIDENCE_CHARS)
-        display_argument_path = redact_evidence_string(argument_path, max_chars=NEMO_MAX_CONFIG_EVIDENCE_CHARS)
-        display_argument_value = redact_evidence_string(argument_value, max_chars=NEMO_MAX_CONFIG_EVIDENCE_CHARS)
-        display_config_path = redact_evidence_string(config_path, max_chars=NEMO_MAX_CONFIG_EVIDENCE_CHARS)
-        display_config_name = redact_evidence_string(config_name, max_chars=NEMO_MAX_CONFIG_EVIDENCE_CHARS)
-        result.add_check(
-            name=f"{CVE_2025_23304_ID}: Dangerous Hydra helper argument",
-            passed=False,
-            message=(
-                f"{CVE_2025_23304_ID}: Safe-prefixed _target_ "
-                f"'{display_target}' has unsafe helper argument "
-                f"'{display_argument_path}' in {display_config_name}"
-            ),
-            severity=IssueSeverity.CRITICAL,
-            location=f"{archive_path}:{display_config_name}",
-            details={
-                "target": display_target,
-                "argument": display_argument_path,
-                "argument_name": display_argument_name,
-                "argument_value": display_argument_value,
-                "reason": reason,
-                "config_path": display_config_path,
-                "config_file": display_config_name,
-                "cve_id": CVE_2025_23304_ID,
-                "cvss": CVE_2025_23304_CVSS,
-                "cwe": CVE_2025_23304_CWE,
-                "description": CVE_2025_23304_DESCRIPTION,
-                "remediation": CVE_2025_23304_REMEDIATION,
-            },
-            why=(
-                "Hydra resolves interpolated helper configs before dispatch, and model loader targets can read "
-                "attacker-selected local or remote checkpoints."
-            ),
-        )
-
-    def _add_interpolated_target_check(
-        self,
-        target: str,
-        config_path: str,
-        config_name: str,
-        archive_path: str,
-        result: ScanResult,
-    ) -> None:
-        display_target = redact_evidence_string(target, max_chars=_NEMO_MAX_CONFIG_EVIDENCE_CHARS)
-        display_config_path = redact_evidence_string(config_path, max_chars=_NEMO_MAX_CONFIG_EVIDENCE_CHARS)
-        display_config_name = redact_evidence_string(config_name, max_chars=_NEMO_MAX_CONFIG_EVIDENCE_CHARS)
-        result.add_check(
-            name=f"{CVE_2025_23304_ID}: Interpolated Hydra _target_",
-            passed=False,
-            message=(
-                f"{CVE_2025_23304_ID}: Interpolated _target_ "
-                f"'{display_target}' at {display_config_path} in {display_config_name} "
-                "cannot be statically verified as a safe callable"
-            ),
-            severity=IssueSeverity.CRITICAL,
-            location=f"{archive_path}:{display_config_name}",
-            details={
-                "target": display_target,
-                "config_path": display_config_path,
-                "config_file": display_config_name,
-                "cve_id": CVE_2025_23304_ID,
-                "cvss": CVE_2025_23304_CVSS,
-                "cwe": CVE_2025_23304_CWE,
-                "description": CVE_2025_23304_DESCRIPTION,
-                "remediation": CVE_2025_23304_REMEDIATION,
-            },
-            why=(
-                "Hydra and OmegaConf can resolve interpolation expressions, including escaped forms across "
-                "repeated resolution passes, before instantiating _target_. "
-                "A static scan cannot prove this dynamic callable selector is safe, so the scanner fails closed."
-            ),
-        )
-
-    def _add_suspicious_target_check(
-        self,
-        target: str,
-        pattern: str,
-        config_path: str,
-        config_name: str,
-        archive_path: str,
-        result: ScanResult,
-    ) -> None:
-        display_target = redact_evidence_string(target, max_chars=NEMO_MAX_CONFIG_EVIDENCE_CHARS)
-        display_config_path = redact_evidence_string(config_path, max_chars=NEMO_MAX_CONFIG_EVIDENCE_CHARS)
-        display_config_name = redact_evidence_string(config_name, max_chars=NEMO_MAX_CONFIG_EVIDENCE_CHARS)
-        result.add_check(
-            name=f"{CVE_2025_23304_ID}: Suspicious Hydra _target_",
-            passed=False,
-            message=(
-                f"{CVE_2025_23304_ID}: Suspicious _target_ "
-                f"'{display_target}' (contains '{pattern}') at "
-                f"{display_config_path} in {display_config_name}"
-            ),
-            severity=IssueSeverity.CRITICAL,
-            location=f"{archive_path}:{display_config_name}",
-            details={
-                "target": display_target,
-                "pattern": pattern,
-                "config_path": display_config_path,
-                "config_file": display_config_name,
-                "cve_id": CVE_2025_23304_ID,
-                "cvss": CVE_2025_23304_CVSS,
-                "cwe": CVE_2025_23304_CWE,
-                "description": CVE_2025_23304_DESCRIPTION,
-                "remediation": CVE_2025_23304_REMEDIATION,
-            },
-        )

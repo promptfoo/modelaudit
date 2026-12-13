@@ -8,7 +8,6 @@ import os
 import re
 import shutil
 import socket
-import struct
 import tempfile
 import unicodedata
 import zipfile
@@ -24,10 +23,9 @@ import requests
 from requests.auth import AuthBase
 
 from modelaudit._size_format import _format_size_absolute
-from modelaudit.scanner_selection import _matching_path_extensions
 
-from ...config.constants import SCANNABLE_MODEL_EXTENSIONS
 from ..helpers.evidence import format_terminal_text
+from ._routing import _allows_detected_format, _filter_by_name, _has_mixed_suffix_owners, _selection_policy
 
 logger = logging.getLogger(__name__)
 
@@ -793,70 +791,17 @@ def format_size(size_bytes: int) -> str:
     return _format_size_absolute(size_bytes)
 
 
+def _jfrog_listing_path(file_path: str) -> Path:
+    return Path(urlparse(file_path).path if file_path.startswith(("http://", "https://")) else file_path)
+
+
 def filter_scannable_files(
     files: list[dict[str, Any]],
     scannable_extensions: Collection[str] | None = None,
     scannable_filenames: Collection[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Filter files to only include scannable model types."""
-    extensions = SCANNABLE_MODEL_EXTENSIONS if scannable_extensions is None else frozenset(scannable_extensions)
-    filenames = frozenset(str(filename).lower() for filename in (scannable_filenames or ()))
-    scannable = []
-    for file in files:
-        file_path = file["path"]
-
-        # Handle URLs safely on Windows by extracting URL path component
-        if file_path.startswith(("http://", "https://")):
-            from urllib.parse import urlparse
-
-            parsed_url = urlparse(file_path)
-            # Use the URL path component for suffix detection
-            path = Path(parsed_url.path)
-        else:
-            path = Path(file_path)
-
-        if path.name.lower() in filenames:
-            scannable.append(file)
-            continue
-        suffixes = [s.lower() for s in path.suffixes]
-        if not suffixes and "" in extensions:
-            scannable.append(file)
-            continue
-        for i in range(1, len(suffixes) + 1):
-            if "".join(suffixes[-i:]) in extensions:
-                scannable.append(file)
-                break
-    return scannable
-
-
-def _selected_suffix_needs_content_validation(
-    file_path: str,
-    extensions: Collection[str] | None,
-    scanner_selection: Mapping[str, Any] | None,
-) -> bool:
-    if extensions is None or scanner_selection is None:
-        return False
-
-    from modelaudit.scanner_selection import SCANNER_SELECTION_CONFIG_KEY, policy_from_config, scanner_ids_for_extension
-
-    policy = policy_from_config({SCANNER_SELECTION_CONFIG_KEY: scanner_selection})
-    if not policy.active:
-        return False
-    owners = {
-        scanner_id
-        for extension in _matching_path_extensions(
-            PurePosixPath(urlparse(file_path).path)
-            if file_path.startswith(("http://", "https://"))
-            else Path(file_path),
-            extensions,
-        )
-        for scanner_id in scanner_ids_for_extension(extension)
-    }
-    return (
-        bool(owners)
-        and any(policy.allows(scanner_id) for scanner_id in owners)
-        and any(not policy.allows(scanner_id) for scanner_id in owners)
-    )
+    return _filter_by_name(files, _jfrog_listing_path, scannable_extensions, scannable_filenames)
 
 
 def _build_jfrog_probe_auth_headers(
@@ -921,35 +866,6 @@ def _get_jfrog_response_with_redirect_policy(
         current_url = redirected_url
 
     raise requests.exceptions.TooManyRedirects(f"Exceeded {_MAX_JFROG_PROBE_REDIRECTS} redirects for JFrog URL {url}")
-
-
-def _looks_like_remote_safetensors(prefix: bytes, size_hint: int) -> bool:
-    """Recognize enough SafeTensors framing to preserve a remote candidate."""
-    if len(prefix) < 9:
-        return False
-    if 0 < size_hint <= 8:
-        return False
-
-    try:
-        header_len = struct.unpack("<Q", prefix[:8])[0]
-    except struct.error:
-        return False
-
-    if header_len <= 0:
-        return False
-    if prefix[8:9] != b"{":
-        return False
-    if size_hint > 0 and header_len > size_hint - 8:
-        return False
-
-    header = prefix[8 : 8 + header_len]
-    if len(header) < header_len:
-        return True
-
-    try:
-        return isinstance(json.loads(header.decode("utf-8")), dict)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return False
 
 
 def _read_jfrog_content_prefix(
@@ -1188,7 +1104,9 @@ def _detect_jfrog_content_route_format(
     except (TypeError, ValueError):
         size_hint = 0
 
-    if _looks_like_remote_safetensors(prefix, size_hint):
+    from ._routing import _is_remote_safetensors_candidate
+
+    if _is_remote_safetensors_candidate(prefix, size_hint if size_hint > 0 else None, read_prefix=None):
         return "safetensors", probe_download_url
 
     from modelaudit.utils.file.detection import (
@@ -1291,26 +1209,6 @@ def _detect_jfrog_content_route_format(
     return (None if detected_format == "unknown" else detected_format), probe_download_url
 
 
-def _scanner_ids_for_detected_jfrog_format(detected_format: str) -> set[str]:
-    from modelaudit.scanner_selection import scanner_ids_for_detected_format
-
-    return set(scanner_ids_for_detected_format(detected_format))
-
-
-def _jfrog_detected_format_allowed(detected_format: str, scanner_selection: Mapping[str, Any] | None) -> bool:
-    if not scanner_selection:
-        return True
-
-    from modelaudit.scanner_selection import SCANNER_SELECTION_CONFIG_KEY, policy_from_config
-
-    policy = policy_from_config({SCANNER_SELECTION_CONFIG_KEY: scanner_selection})
-    if not policy.active:
-        return True
-
-    scanner_ids = _scanner_ids_for_detected_jfrog_format(detected_format)
-    return any(policy.allows(scanner_id) for scanner_id in scanner_ids)
-
-
 def _filter_scannable_jfrog_files(
     files: list[dict[str, Any]],
     *,
@@ -1340,12 +1238,19 @@ def _filter_scannable_jfrog_files(
     for file_info in files:
         file_path = str(file_info["path"])
         suffix_selected = file_path in scannable_by_path
-        if suffix_selected and not _selected_suffix_needs_content_validation(
-            file_path,
-            scannable_extensions,
-            scanner_selection,
-        ):
-            continue
+        if suffix_selected:
+            if scannable_extensions is None or scanner_selection is None:
+                continue
+            policy = _selection_policy(scanner_selection)
+            if not policy.active:
+                continue
+            path = (
+                PurePosixPath(urlparse(file_path).path)
+                if file_path.startswith(("http://", "https://"))
+                else Path(file_path)
+            )
+            if not _has_mixed_suffix_owners(policy, path, scannable_extensions):
+                continue
         probe_count += 1
         if probe_count > _MAX_JFROG_CONTENT_PROBES:
             if suffix_selected:
@@ -1393,7 +1298,7 @@ def _filter_scannable_jfrog_files(
                     "JFrog folder selective filtering incomplete: content probe was truncated by the download budget"
                 )
             continue
-        if not _jfrog_detected_format_allowed(detected_format, scanner_selection):
+        if scanner_selection and not _allows_detected_format(_selection_policy(scanner_selection), detected_format):
             scannable_by_path.pop(file_path, None)
             continue
         routed_file_info = dict(file_info)

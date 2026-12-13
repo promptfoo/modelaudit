@@ -6,7 +6,6 @@ import ast
 import base64
 import binascii
 import hashlib
-import inspect
 import io
 import pickletools
 import re
@@ -2619,7 +2618,6 @@ class PickleScanner(BaseScanner):
         return False
 
     def _prepare_scan_context(self, source: str) -> None:
-        self._path_validation_result = None
         self._start_scan_timer()
         self._initialize_context(source)
         self.current_file_path = source
@@ -2702,30 +2700,10 @@ class PickleScanner(BaseScanner):
             result.metadata["analysis_incomplete"] = True
             result.metadata["scan_outcome"] = INCONCLUSIVE_SCAN_OUTCOME
             result.metadata["scan_outcome_reasons"] = ["max_file_read_size_exceeded"]
-            result.add_check(
-                name="File Size Limit",
-                passed=False,
-                message=f"File too large: {normalized_size} bytes (max: {self.max_file_read_size})",
-                severity=IssueSeverity.INFO,
-                location=source,
-                details={
-                    "file_size": normalized_size,
-                    "max_file_read_size": self.max_file_read_size,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "max_file_read_size_exceeded",
-                },
-            )
-            result.finish(success=False)
+            self._finish_size_limit_failure(result, source, normalized_size)
             return result
 
         return None
-
-    def _standalone_scan_stream_supports_pytorch_zip_context(self) -> bool:
-        try:
-            parameters = inspect.signature(self._standalone_pickle_scanner.scan_stream).parameters
-        except (TypeError, ValueError):
-            return False
-        return "_pytorch_zip_storage_member_sizes" in parameters
 
     def _scan_standalone_stream(
         self,
@@ -2735,15 +2713,12 @@ class PickleScanner(BaseScanner):
         source: str,
         pytorch_zip_storage_member_sizes: Mapping[str, int] | None = None,
     ) -> ScanResult:
-        if pytorch_zip_storage_member_sizes is not None and self._standalone_scan_stream_supports_pytorch_zip_context():
-            report = self._standalone_pickle_scanner.scan_stream(
-                file_obj,
-                source=source,
-                size=file_size,
-                _pytorch_zip_storage_member_sizes=pytorch_zip_storage_member_sizes,
-            )
-        else:
-            report = self._standalone_pickle_scanner.scan_stream(file_obj, source=source, size=file_size)
+        report = self._standalone_pickle_scanner.scan_stream(
+            file_obj,
+            source=source,
+            size=file_size,
+            _pytorch_zip_storage_member_sizes=pytorch_zip_storage_member_sizes,
+        )
         result = pickle_report_to_scan_result(report, scanner_name=self.name, scanner=self)
         result.metadata["pickle_primary_engine"] = "rust"
         return result
@@ -4998,13 +4973,10 @@ class PickleScanner(BaseScanner):
     ) -> ScanResult:
         """Scan pickle bytes from an already-open stream."""
         self._prepare_scan_context(source)
-        size_check = self._check_scan_stream_size_limit(file_size, source)
-        if size_check:
-            if not self._can_defer_size_limit_for_legacy_pytorch(source):
-                return size_check
-            deferred_size_check = size_check
-        else:
-            deferred_size_check = None
+        deferred_size_check = self._check_scan_stream_size_limit(file_size, source)
+        if deferred_size_check is not None and not self._can_defer_size_limit_for_legacy_pytorch(source):
+            return deferred_size_check
+
         standalone_size = file_size if file_size is not None and file_size >= 0 else None
         stream_is_seekable = _stream_is_seekable(file_obj)
         start_position: int | None = None
@@ -5346,14 +5318,11 @@ class PickleScanner(BaseScanner):
         """Scan a pickle file for suspicious content."""
         self._prepare_scan_context(path)
 
-        path_check = self._check_path(path)
-        if path_check:
-            return path_check
+        result = self._check_path(path)
+        if not result.success or result.has_errors:
+            return result
 
         if Path(path).is_dir():
-            result = self._create_result()
-            if self._path_validation_result is not None:
-                result.merge(self._path_validation_result)
             result.add_check(
                 name="Pickle File Open",
                 passed=False,
@@ -5371,20 +5340,18 @@ class PickleScanner(BaseScanner):
             result.finish(success=False)
             return result
 
-        size_check = self._check_size_limit(path)
-        if size_check:
-            if not self._can_defer_size_limit_for_legacy_pytorch(path):
-                return size_check
-            deferred_size_check = size_check
-        else:
-            deferred_size_check = None
+        result = self._check_size_limit(path, result)
+        deferred_size_check = result if not result.success else None
+        if deferred_size_check is not None and not self._can_defer_size_limit_for_legacy_pytorch(path):
+            return deferred_size_check
 
         zip_result = self._scan_zip_backed_pytorch_container(path)
         if zip_result is not None:
             return zip_result
 
         file_size = self.get_file_size(path)
-        result = self._create_result()
+        if deferred_size_check is not None:
+            result = self._create_result()
         result.metadata["file_size"] = file_size
         legacy_layout: _LegacyPyTorchStreamLayout | None = None
         legacy_storage_valid = False

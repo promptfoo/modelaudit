@@ -3989,10 +3989,10 @@ def test_shared_source_snapshot_staleness_reason_names_the_failing_gate(
 
     assert call_graph._shared_source_snapshot_staleness_reason(snapshot) == "source_search_context_changed"
 
-    snapshot.stable = False
-    assert call_graph._shared_source_snapshot_staleness_reason(snapshot) == "snapshot_marked_unstable"
+    snapshot.stability_reason = "loaded_package_search_path_changed"
+    assert call_graph._shared_source_snapshot_staleness_reason(snapshot) == "loaded_package_search_path_changed"
 
-    snapshot.stable = True
+    snapshot.stability_reason = None
     snapshot.import_runtime_trusted = False
     assert call_graph._shared_source_snapshot_staleness_reason(snapshot) == "import_runtime_untrusted"
 
@@ -4022,7 +4022,6 @@ def test_shared_source_tracker_preserves_specific_stability_reason_in_report_det
         ) as exc_info:
             call_graph._ensure_shared_source_snapshot_stable(report_generation)
         assert snapshot.stability_reason is None
-        assert snapshot.stable is True
         preserved_reason = snapshot.active_report_stability_reason
         assert preserved_reason == "source_search_context_changed"
 
@@ -4041,19 +4040,6 @@ def test_shared_source_tracker_preserves_specific_stability_reason_in_report_det
     assert error.stability_reason == "source_search_context_changed"
     assert details["source_stability_reason"] == "source_search_context_changed"
     assert details["analysis_incomplete"] is True
-
-
-def test_shared_source_snapshot_is_current_matches_staleness_reason() -> None:
-    """The boolean wrapper must stay consistent with the reason it delegates to."""
-    snapshot = call_graph._SharedSourceSnapshot(
-        search_context=("original",),
-        resolution_context=((), (), ()),
-        import_runtime_trusted=True,
-    )
-
-    assert call_graph._shared_source_snapshot_is_current(snapshot) is (
-        call_graph._shared_source_snapshot_staleness_reason(snapshot) is None
-    )
 
 
 def test_call_graph_stability_error_details_carry_the_reason_without_changing_the_message() -> None:

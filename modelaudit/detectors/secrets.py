@@ -1473,44 +1473,6 @@ class SecretsDetector:
             match.end(),
         )
 
-    def _record_basic_auth_finding(
-        self,
-        findings: list[dict[str, Any]],
-        token: str,
-        matched_text: str,
-        pattern: re.Pattern[str],
-        position: int,
-        context: str,
-        safe_context: str,
-    ) -> bool:
-        if len(matched_text) < self.min_secret_length:
-            return True
-        if self._is_whitelisted(token) or self._is_whitelisted(matched_text):
-            return True
-
-        confidence = max(
-            self._calculate_confidence(token, BASIC_AUTH_SECRET_TYPE, context),
-            BASIC_AUTH_CONFIDENCE,
-        )
-        severity = "CRITICAL" if confidence >= 0.8 else "WARNING"
-
-        return self._record_finding(
-            findings,
-            {
-                "type": "embedded_secret",
-                "severity": severity,
-                "secret_type": BASIC_AUTH_SECRET_TYPE,
-                "position": position,
-                "length": len(token),
-                "confidence": round(confidence, 2),
-                "pattern": pattern.pattern[:50] + "..." if len(pattern.pattern) > 50 else pattern.pattern,
-                "redacted_value": format_evidence_string(matched_text),
-                "message": f"{BASIC_AUTH_SECRET_TYPE} detected (confidence: {confidence:.0%})",
-                "context": f"{safe_context} pos:{position}" if safe_context else f"pos:{position}",
-                "recommendation": f"Remove {BASIC_AUTH_SECRET_TYPE} from model data immediately",
-            },
-        )
-
     def _scan_basic_auth_header_text_value(
         self,
         value: str,
@@ -1765,70 +1727,54 @@ class SecretsDetector:
             text = text[:max_text_size]
 
         for pattern, description in self._compiled_patterns:
-            matches = pattern.finditer(text)
-            for match in matches:
+            group = 1 if pattern.groups else 0
+            for match in pattern.finditer(text):
+                secret_text = match.group(group)
+                position = match.start(group)
+
                 if description == BASIC_AUTH_SECRET_TYPE and pattern.pattern == BASIC_AUTH_PATTERN and match.lastindex:
-                    token = match.group(1)
-                    if not self._basic_auth_match_is_valid(text, match, token):
+                    # Validated headers also count in binary weights. The token locates
+                    # the credential, but evidence and the minimum length include Basic.
+                    if not self._basic_auth_match_is_valid(text, match, secret_text):
                         continue
-                    if not self._record_basic_auth_finding(
-                        findings,
-                        token,
-                        match.group(0),
-                        pattern,
-                        match.start(1),
-                        context,
-                        safe_context,
-                    ):
-                        return findings
-                    continue
-
-                # Use capture group if available (for patterns like key=VALUE)
-                # This extracts just the secret value, not the key name
-                if match.groups():
-                    secret_text = match.group(1)  # Get first capture group
-                    position = match.start(1)  # Position of the capture group
+                    evidence = match.group(0)
+                    if len(evidence) < self.min_secret_length:
+                        continue
+                    if self._is_whitelisted(secret_text) or self._is_whitelisted(evidence):
+                        continue
+                    confidence = max(
+                        self._calculate_confidence(secret_text, description, context), BASIC_AUTH_CONFIDENCE
+                    )
                 else:
-                    secret_text = match.group(0)  # Get full match
-                    position = match.start()  # Position of the full match
+                    evidence = secret_text
+                    if (
+                        description == "Bitcoin Address"
+                        and pattern.pattern == BITCOIN_ADDRESS_PATTERN
+                        and not _is_mainnet_bitcoin_address(secret_text)
+                    ):
+                        continue
 
-                if (
-                    description == "Bitcoin Address"
-                    and pattern.pattern == BITCOIN_ADDRESS_PATTERN
-                    and not _is_mainnet_bitcoin_address(secret_text)
-                ):
-                    continue
+                    if len(secret_text) < self.min_secret_length or self._is_whitelisted(secret_text):
+                        continue
 
-                # Skip if too short
-                if len(secret_text) < self.min_secret_length:
-                    continue
+                    if self._is_likely_false_positive(secret_text, context):
+                        continue
 
-                # Skip if whitelisted
-                if self._is_whitelisted(secret_text):
-                    continue
+                    # Compare whole pattern names so an AWS Access Key ID is not treated like a raw AWS Access Key.
+                    if description in BINARY_FALSE_POSITIVE_TYPES and self._is_likely_binary_context(text, position):
+                        continue
 
-                if self._is_likely_false_positive(secret_text, context):
-                    continue
+                    confidence_context = context
+                    if exact_text and description == "Bearer Token" and pattern.pattern == BEARER_PATTERN:
+                        token = self._uuid_bearer_in_header(text, match, complete_input=complete_input)
+                        if token is not None:
+                            if len(token) < self.min_secret_length or self._is_whitelisted(token):
+                                continue
+                            confidence_context = "Authorization"
+                    confidence = self._calculate_confidence(secret_text, description, confidence_context)
 
-                # Skip patterns that commonly match random binary model weight data.
-                # Tensor weights are arbitrary byte sequences that frequently trigger
-                # regex patterns designed for structured text.
-                # NOTE: Use exact matching to avoid "AWS Access Key" also suppressing
-                # "AWS Access Key ID" (which is a structured key=value pattern).
-                if (description in BINARY_FALSE_POSITIVE_TYPES) and self._is_likely_binary_context(text, position):
-                    continue
-
-                confidence_context = context
-                if exact_text and description == "Bearer Token" and pattern.pattern == BEARER_PATTERN:
-                    token = self._uuid_bearer_in_header(text, match, complete_input=complete_input)
-                    if token is not None:
-                        if len(token) < self.min_secret_length or self._is_whitelisted(token):
-                            continue
-                        confidence_context = "Authorization"
-                confidence = self._calculate_confidence(secret_text, description, confidence_context)
-
-                if self.require_high_confidence and confidence < 0.6:
-                    continue
+                    if self.require_high_confidence and confidence < 0.6:
+                        continue
 
                 # Determine severity based on confidence and pattern type
                 if confidence >= 0.8:
@@ -1848,7 +1794,7 @@ class SecretsDetector:
                         "length": len(secret_text),
                         "confidence": round(confidence, 2),
                         "pattern": pattern.pattern[:50] + "..." if len(pattern.pattern) > 50 else pattern.pattern,
-                        "redacted_value": format_evidence_string(secret_text),
+                        "redacted_value": format_evidence_string(evidence),
                         "message": f"{description} detected (confidence: {confidence:.0%})",
                         "context": f"{safe_context} pos:{position}" if safe_context else f"pos:{position}",
                         "recommendation": f"Remove {description} from model data immediately"

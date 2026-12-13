@@ -4,13 +4,14 @@ import os
 import pickle
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
+from click.testing import CliRunner, Result
 
 from modelaudit import core as core_module
 from modelaudit.core import determine_exit_code, scan_model_directory_or_file
-from modelaudit.models import create_initial_audit_result
+from modelaudit.models import AssetModel, FileMetadataModel, ModelAuditResultModel, create_initial_audit_result
 from modelaudit.scanner_results import INCONCLUSIVE_SCAN_OUTCOME, Check, CheckStatus, Issue, IssueSeverity, ScanResult
 from modelaudit.utils.sources.dvc import (
     DVC_ANALYSIS_INCOMPLETE_REASON,
@@ -24,6 +25,35 @@ from modelaudit.utils.sources.dvc import (
     resolve_dvc_file_with_metadata,
 )
 from tests.helpers.file_creators import SystemCommandPayload
+
+if TYPE_CHECKING:
+    from modelaudit.cli import _ScanPathState
+
+
+def _record_cli_coverage(path: Path, result: ModelAuditResultModel) -> "_ScanPathState":
+    from modelaudit.cli import _ScanPathState
+
+    state = _ScanPathState(collect_dvc_coverage=True)
+    state.record_dvc_coverage(str(path), result)
+    return state
+
+
+def _detected_shards(tmp_path: Path, message: str) -> tuple[Path, Path, ModelAuditResultModel]:
+    first = tmp_path / "model-00001-of-00002.safetensors"
+    second = tmp_path / "model-00002-of-00002.safetensors"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    result = create_initial_audit_result()
+    result.assets.append(AssetModel(path=str(first), type="safetensors"))
+    result.checks.append(
+        Check(
+            name="Sharded Model Detection",
+            status=CheckStatus.PASSED,
+            message=message,
+            details={"shards": [str(first), str(second)]},
+        )
+    )
+    return first, second, result
 
 
 def _write_dvc_pickle(path: Path, payload_factory: Callable[[], object]) -> None:
@@ -538,8 +568,10 @@ class TestDvcIntegration:
 
         assert any("broken symlink" in issue.message.lower() for issue in result.issues)
 
+    @pytest.mark.parametrize("project_scan", [False, True], ids=["pointer", "project"])
     def test_escaping_dvc_file_symlink_marks_scan_incomplete(
         self,
+        project_scan: bool,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         requires_symlinks: None,
@@ -559,7 +591,7 @@ class TestDvcIntegration:
 
         _record_scanned_paths(monkeypatch, scanned_paths)
 
-        result = scan_model_directory_or_file(str(dvc_file), cache_scan_results=False)
+        result = scan_model_directory_or_file(str(tmp_path if project_scan else dvc_file), cache_scan_results=False)
         incomplete_issue = next(
             issue
             for issue in result.issues
@@ -567,43 +599,10 @@ class TestDvcIntegration:
             and issue.details.get("incomplete_reason") == "dvc_directory_symlink_unscanned"
         )
 
-        assert scanned_paths == [str(safe_file)]
-        assert result.has_errors is True
-        assert result.success is False
-        assert determine_exit_code(result) == 2
-        assert result.content_hash is None
-        assert str(linked_file) in incomplete_issue.details["unresolved_outputs"]
-
-    def test_project_scan_marks_dvc_file_symlink_escape_incomplete(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        requires_symlinks: None,
-    ) -> None:
-        """A broader project scan must not hide a symlink escape from the declared DVC output."""
-        output_dir = tmp_path / "model"
-        output_dir.mkdir()
-        safe_file = output_dir / "safe.pkl"
-        safe_file.write_bytes(pickle.dumps({"safe": True}))
-        outside_file = tmp_path / "outside.pkl"
-        outside_file.write_bytes(pickle.dumps({"outside": True}))
-        linked_file = output_dir / "linked.pkl"
-        linked_file.symlink_to(outside_file)
-        dvc_file = tmp_path / "model.dvc"
-        dvc_file.write_text("outs:\n- path: model\n")
-        scanned_paths: list[str] = []
-
-        _record_scanned_paths(monkeypatch, scanned_paths)
-
-        result = scan_model_directory_or_file(str(tmp_path), cache_scan_results=False)
-        incomplete_issue = next(
-            issue
-            for issue in result.issues
-            if issue.details.get("scan_outcome_reason") == DVC_ANALYSIS_INCOMPLETE_REASON
-            and issue.details.get("incomplete_reason") == "dvc_directory_symlink_unscanned"
-        )
-
-        assert set(scanned_paths) == {str(safe_file), str(outside_file)}
+        if project_scan:
+            assert set(scanned_paths) == {str(safe_file), str(outside_file)}
+        else:
+            assert scanned_paths == [str(safe_file)]
         assert result.has_errors is True
         assert result.success is False
         assert determine_exit_code(result) == 2
@@ -1231,38 +1230,21 @@ class TestDvcSecurity:
         assert output_limit_issues[0].details["scan_outcome"] == "inconclusive"
         assert output_limit_issues[0].details["omitted_output_count"] == 1
 
-    def test_duplicate_dvc_outputs_do_not_exhaust_cap_or_fail_closed(self, tmp_path: Path) -> None:
-        """Duplicate declarations do not omit any unique artifact or trigger repeated scans."""
+    @pytest.mark.parametrize(("declared", "omitted"), [(101, 1), (250, 150)])
+    def test_duplicate_dvc_outputs_do_not_exhaust_cap_or_fail_closed(
+        self, tmp_path: Path, declared: int, omitted: int
+    ) -> None:
+        """Repeated known outputs remain covered even beyond the verification window."""
         target = tmp_path / "model.pkl"
         _write_dvc_pickle(target, lambda: {"ok": True})
 
         dvc_file = tmp_path / "duplicate_outputs.dvc"
-        dvc_file.write_text("outs:\n" + "- path: model.pkl\n" * 101)
+        dvc_file.write_text("outs:\n" + "- path: model.pkl\n" * declared)
 
         resolution = resolve_dvc_file_with_metadata(str(dvc_file))
         assert resolution.targets == [str(target)]
-        assert resolution.omitted_output_count == 1
+        assert resolution.omitted_output_count == omitted
         assert resolution.omitted_targets == []
-        assert resolution.analysis_incomplete is False
-
-        result = scan_model_directory_or_file(str(dvc_file), cache_enabled=False)
-
-        assert result.files_scanned == 1
-        assert result.success is True
-        assert determine_exit_code(result) == 0
-        assert not any(issue.type == "dvc_output_limit_exceeded" for issue in result.issues)
-
-    def test_duplicate_dvc_tail_past_verification_window_does_not_fail_closed(self, tmp_path: Path) -> None:
-        """Repeated known outputs beyond the verification window do not represent omitted artifacts."""
-        target = tmp_path / "model.pkl"
-        _write_dvc_pickle(target, lambda: {"ok": True})
-
-        dvc_file = tmp_path / "duplicate_tail.dvc"
-        dvc_file.write_text("outs:\n" + "- path: model.pkl\n" * 250)
-
-        resolution = resolve_dvc_file_with_metadata(str(dvc_file))
-        assert resolution.targets == [str(target)]
-        assert resolution.omitted_output_count == 150
         assert resolution.unverified_omitted_output_count == 0
         assert resolution.analysis_incomplete is False
 
@@ -1375,6 +1357,48 @@ class TestDvcSecurity:
 
         assert resolved_paths == [str(dvc_file)]
 
+    @pytest.mark.usefixtures("two_output_limit")
+    def test_dvc_partial_outputs_remain_targets_only_before_the_cap(self, tmp_path: Path) -> None:
+        partial = tmp_path / "partial.pkl"
+        partial.write_bytes(b"short")
+        (tmp_path / "omitted.pkl").write_bytes(b"short")
+        pointer = tmp_path / "partial.dvc"
+        pointer.write_text("outs:\n" + "- path: partial.pkl\n  size: 6\n" * 2 + "- path: omitted.pkl\n  size: 6\n")
+
+        resolution = resolve_dvc_file_status(str(pointer))
+
+        assert resolution.resolved_paths == (str(partial),)
+        assert resolution.unresolved_outputs == (f"{partial} (declared-size-not-materialized)",) * 2
+        assert resolution.omitted_targets == []
+        assert resolution.unresolved_omitted_output_count == 1
+
+    @pytest.mark.usefixtures("two_output_limit")
+    def test_dvc_omitted_tree_requires_complete_directory_or_independent_file_coverage(self, tmp_path: Path) -> None:
+        tree = tmp_path / "models"
+        child = tree / "child"
+        child.mkdir(parents=True)
+        model = child / "weights.pkl"
+        _write_dvc_pickle(model, lambda: {"safe": True})
+        lines = _write_numbered_dvc_pickle_outputs(tmp_path, 2, "head")
+        pointer = tmp_path / "models.dvc"
+        pointer.write_text("\n".join([*lines, "- path: models"]) + "\n")
+        resolution = resolve_dvc_file_status(str(pointer))
+
+        def covered(*directories: Path) -> bool:
+            return core_module._dvc_omitted_outputs_covered_by_directory_walk(
+                str(pointer),
+                resolution,
+                {str(model.resolve())},
+                {str(directory.resolve()) for directory in directories},
+                skip_file_types=False,
+                metadata_scanner_available=False,
+                scanner_selection_extensions=None,
+            )
+
+        assert covered()
+        assert not covered(tree)
+        assert covered(tree, child)
+
     def test_dvc_tail_verification_is_bounded(
         self,
         tmp_path: Path,
@@ -1399,43 +1423,23 @@ class TestDvcSecurity:
         assert len(issues) == 1
         assert issues[0].details["tail_verification_truncated"] is True
 
-    def test_duplicate_dvc_tail_cannot_hide_new_output_past_verification_window(self, tmp_path: Path) -> None:
-        """A genuinely new output after duplicate padding must still fail closed."""
-        benign = tmp_path / "benign.pkl"
-        _write_dvc_pickle(benign, lambda: {"ok": True})
-
-        late_malicious = tmp_path / "late_malicious.pkl"
-        _write_dvc_pickle(late_malicious, lambda: SystemCommandPayload("echo c085", lambda: os.system))
-
-        dvc_file = tmp_path / "duplicate_tail_padding.dvc"
-        dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 200 + f"- path: {late_malicious.name}\n")
-
-        resolution = resolve_dvc_file_with_metadata(str(dvc_file))
-        assert resolution.targets == [str(benign)]
-        assert resolution.unverified_omitted_output_count == 1
-        assert resolution.analysis_incomplete is True
-
-        result = scan_model_directory_or_file(str(dvc_file), cache_enabled=False)
-
-        assert result.files_scanned == 1
-        assert result.success is False
-        assert determine_exit_code(result) == 2
-        assert any(issue.type == "dvc_output_limit_exceeded" for issue in result.issues)
-
-    def test_duplicate_dvc_outputs_cannot_hide_unique_late_output(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(("padding", "unverified"), [(100, 0), (200, 1)])
+    def test_duplicate_dvc_outputs_cannot_hide_unique_late_output(
+        self, tmp_path: Path, padding: int, unverified: int
+    ) -> None:
         """Duplicate padding must not discharge a unique output beyond the declaration cap."""
         benign = tmp_path / "benign.pkl"
         _write_dvc_pickle(benign, lambda: {"ok": True})
-
         late_malicious = tmp_path / "late_malicious.pkl"
         _write_dvc_pickle(late_malicious, lambda: SystemCommandPayload("echo c085", lambda: os.system))
 
         dvc_file = tmp_path / "duplicate_padding.dvc"
-        dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: late_malicious.pkl\n")
+        dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * padding + f"- path: {late_malicious.name}\n")
 
         resolution = resolve_dvc_file_with_metadata(str(dvc_file))
         assert resolution.targets == [str(benign)]
-        assert resolution.omitted_targets == [str(late_malicious)]
+        assert resolution.omitted_targets == ([] if unverified else [str(late_malicious)])
+        assert resolution.unverified_omitted_output_count == unverified
         assert resolution.analysis_incomplete is True
 
         result = scan_model_directory_or_file(str(dvc_file), cache_enabled=False)
@@ -1709,36 +1713,28 @@ class TestDvcSecurity:
 
     def test_cli_error_asset_does_not_count_as_dvc_coverage(self, tmp_path: Path) -> None:
         """An operationally failed sibling scan must not discharge a capped output."""
-        from modelaudit.cli import _ScanPathState
-        from modelaudit.models import AssetModel, create_initial_audit_result
-
         failed_path = tmp_path / "failed.pkl"
         failed_path.write_bytes(b"not-a-complete-scan")
         failed_result = create_initial_audit_result()
         failed_result.success = False
         failed_result.has_errors = True
         failed_result.assets.append(AssetModel(path=str(failed_path), type="error"))
-        path_state = _ScanPathState(collect_dvc_coverage=True)
 
-        path_state.record_dvc_coverage(str(failed_path), failed_result)
+        path_state = _record_cli_coverage(failed_path, failed_result)
 
         assert path_state.dvc_covered_paths == set()
         assert path_state.dvc_covered_directories == set()
 
     def test_cli_security_finding_asset_counts_as_dvc_coverage(self, tmp_path: Path) -> None:
         """A completed sibling scan remains coverage when it reports a critical finding."""
-        from modelaudit.cli import _ScanPathState
-        from modelaudit.models import AssetModel, create_initial_audit_result
-
         malicious_path = tmp_path / "malicious.pkl"
         malicious_path.write_bytes(pickle.dumps(SystemCommandPayload("echo c085", lambda: os.system)))
         finding_result = create_initial_audit_result()
         finding_result.success = True
         finding_result.has_errors = True
         finding_result.assets.append(AssetModel(path=str(malicious_path), type="pickle"))
-        path_state = _ScanPathState(collect_dvc_coverage=True)
 
-        path_state.record_dvc_coverage(str(malicious_path), finding_result)
+        path_state = _record_cli_coverage(malicious_path, finding_result)
 
         assert path_state.dvc_covered_paths == {str(malicious_path)}
 
@@ -1749,9 +1745,6 @@ class TestDvcSecurity:
         record_kind: str,
     ) -> None:
         """Issue/check-only incomplete coverage must not discharge capped DVC outputs."""
-        from modelaudit.cli import _ScanPathState
-        from modelaudit.models import AssetModel, create_initial_audit_result
-
         incomplete_path = tmp_path / "incomplete.pkl"
         incomplete_path.write_bytes(pickle.dumps({"incomplete": True}))
         incomplete_result = create_initial_audit_result()
@@ -1781,9 +1774,8 @@ class TestDvcSecurity:
                     details=details,
                 )
             )
-        path_state = _ScanPathState(collect_dvc_coverage=True)
 
-        path_state.record_dvc_coverage(str(incomplete_path), incomplete_result)
+        path_state = _record_cli_coverage(incomplete_path, incomplete_result)
 
         assert path_state.dvc_covered_paths == set()
         assert path_state.dvc_covered_directories == set()
@@ -1795,9 +1787,6 @@ class TestDvcSecurity:
         record_kind: str,
     ) -> None:
         """Relative asset:member diagnostics still apply to the outer DVC asset."""
-        from modelaudit.cli import _ScanPathState
-        from modelaudit.models import AssetModel, create_initial_audit_result
-
         incomplete_path = tmp_path / f"{record_kind}_archive_location_incomplete.pkl"
         incomplete_path.write_bytes(pickle.dumps({"incomplete": True}))
         incomplete_result = create_initial_audit_result()
@@ -1829,18 +1818,14 @@ class TestDvcSecurity:
                     details=details,
                 )
             )
-        path_state = _ScanPathState(collect_dvc_coverage=True)
 
-        path_state.record_dvc_coverage(str(incomplete_path), incomplete_result)
+        path_state = _record_cli_coverage(incomplete_path, incomplete_result)
 
         assert path_state.dvc_covered_paths == set()
         assert path_state.dvc_covered_directories == set()
 
     def test_cli_incomplete_sibling_location_does_not_block_dvc_coverage(self, tmp_path: Path) -> None:
         """Coverage matching should use path boundaries, not arbitrary substrings."""
-        from modelaudit.cli import _ScanPathState
-        from modelaudit.models import AssetModel, create_initial_audit_result
-
         model_path = tmp_path / "model.pkl"
         model_path.write_bytes(pickle.dumps({"safe": True}))
         sibling_path = tmp_path / "model.pkl.bak"
@@ -1855,17 +1840,13 @@ class TestDvcSecurity:
                 details={"analysis_incomplete": True, "scan_outcome_reason": "synthetic_detail_only_incomplete"},
             )
         )
-        path_state = _ScanPathState(collect_dvc_coverage=True)
 
-        path_state.record_dvc_coverage(str(model_path), result)
+        path_state = _record_cli_coverage(model_path, result)
 
         assert path_state.dvc_covered_paths == {str(model_path)}
 
     def test_cli_nested_incomplete_location_blocks_dvc_coverage(self, tmp_path: Path) -> None:
         """Nested archive-style locations should still mark the owning file incomplete."""
-        from modelaudit.cli import _ScanPathState
-        from modelaudit.models import AssetModel, create_initial_audit_result
-
         model_path = tmp_path / "model.pkl"
         model_path.write_bytes(pickle.dumps({"safe": True}))
         result = create_initial_audit_result()
@@ -1878,9 +1859,8 @@ class TestDvcSecurity:
                 details={"analysis_incomplete": True, "scan_outcome_reason": "synthetic_detail_only_incomplete"},
             )
         )
-        path_state = _ScanPathState(collect_dvc_coverage=True)
 
-        path_state.record_dvc_coverage(str(model_path), result)
+        path_state = _record_cli_coverage(model_path, result)
 
         assert path_state.dvc_covered_paths == set()
         assert path_state.dvc_covered_directories == set()
@@ -1890,9 +1870,6 @@ class TestDvcSecurity:
         tmp_path: Path,
     ) -> None:
         """A complete subdirectory remains DVC coverage when a sibling is incomplete."""
-        from modelaudit.cli import _ScanPathState
-        from modelaudit.models import AssetModel, FileMetadataModel, create_initial_audit_result
-
         models_dir = tmp_path / "models"
         covered_dir = models_dir / "covered"
         covered_dir.mkdir(parents=True)
@@ -1909,9 +1886,8 @@ class TestDvcSecurity:
             scan_outcome=INCONCLUSIVE_SCAN_OUTCOME,
             scan_outcome_reasons=["synthetic_metadata_only_incomplete"],
         )
-        path_state = _ScanPathState(collect_dvc_coverage=True)
 
-        path_state.record_dvc_coverage(str(models_dir), directory_result)
+        path_state = _record_cli_coverage(models_dir, directory_result)
 
         assert str(covered_payload.resolve()) in path_state.dvc_covered_paths
         assert str(incomplete.resolve()) not in path_state.dvc_covered_paths
@@ -1920,48 +1896,15 @@ class TestDvcSecurity:
 
     def test_cli_shard_check_paths_count_as_dvc_coverage(self, tmp_path: Path) -> None:
         """Shard siblings scanned by the advanced handler must discharge capped outputs."""
-        from modelaudit.cli import _ScanPathState
-        from modelaudit.models import AssetModel, create_initial_audit_result
+        first_shard, second_shard, shard_result = _detected_shards(tmp_path, "Detected complete sharded model")
 
-        first_shard = tmp_path / "model-00001-of-00002.safetensors"
-        second_shard = tmp_path / "model-00002-of-00002.safetensors"
-        first_shard.write_bytes(b"first")
-        second_shard.write_bytes(b"second")
-        shard_result = create_initial_audit_result()
-        shard_result.assets.append(AssetModel(path=str(first_shard), type="safetensors"))
-        shard_result.checks.append(
-            Check(
-                name="Sharded Model Detection",
-                status=CheckStatus.PASSED,
-                message="Detected complete sharded model",
-                details={"shards": [str(first_shard), str(second_shard)]},
-            )
-        )
-        path_state = _ScanPathState(collect_dvc_coverage=True)
-
-        path_state.record_dvc_coverage(str(first_shard), shard_result)
+        path_state = _record_cli_coverage(first_shard, shard_result)
 
         assert path_state.dvc_covered_paths == {str(first_shard), str(second_shard)}
 
     def test_cli_malformed_incomplete_shard_path_does_not_crash_dvc_coverage(self, tmp_path: Path) -> None:
         """Malformed retained coverage paths should fail closed instead of crashing coverage recording."""
-        from modelaudit.cli import _ScanPathState
-        from modelaudit.models import AssetModel, create_initial_audit_result
-
-        first_shard = tmp_path / "model-00001-of-00002.safetensors"
-        second_shard = tmp_path / "model-00002-of-00002.safetensors"
-        first_shard.write_bytes(b"first")
-        second_shard.write_bytes(b"second")
-        shard_result = create_initial_audit_result()
-        shard_result.assets.append(AssetModel(path=str(first_shard), type="safetensors"))
-        shard_result.checks.append(
-            Check(
-                name="Sharded Model Detection",
-                status=CheckStatus.PASSED,
-                message="Detected complete sharded model",
-                details={"shards": [str(first_shard), str(second_shard)]},
-            )
-        )
+        first_shard, second_shard, shard_result = _detected_shards(tmp_path, "Detected complete sharded model")
         shard_result.checks.append(
             Check(
                 name="Shard Scan",
@@ -1976,9 +1919,8 @@ class TestDvcSecurity:
                 },
             )
         )
-        path_state = _ScanPathState(collect_dvc_coverage=True)
 
-        path_state.record_dvc_coverage(str(first_shard), shard_result)
+        path_state = _record_cli_coverage(first_shard, shard_result)
 
         assert path_state.dvc_covered_paths == {str(first_shard)}
         assert str(second_shard) not in path_state.dvc_covered_paths
@@ -2043,54 +1985,22 @@ class TestDvcSecurity:
         complete_family = {str(complete_first.resolve()), str(complete_second.resolve())}
         failed_family = {str(failed_first.resolve()), str(failed_second.resolve())}
 
-        assert (
-            core_module._shard_family_has_incomplete_coverage(
-                (incomplete_record,),
-                complete_family,
-                only_detected_shard_family=False,
-            )
-            is False
-        )
-        assert (
-            core_module._shard_family_has_incomplete_coverage(
-                (incomplete_record,),
-                failed_family,
-                only_detected_shard_family=False,
-            )
-            is True
-        )
-        ambiguous_record = Check(
-            name="Shard Scan",
-            status=CheckStatus.FAILED,
-            message="Error scanning shard without a retained path",
-            details={
-                "analysis_incomplete": True,
-                "scan_outcome": "inconclusive",
-                "scan_outcome_reason": "shard_scan_error",
-            },
-        )
-        assert (
-            core_module._shard_family_has_incomplete_coverage(
-                (ambiguous_record,),
-                complete_family,
-                only_detected_shard_family=True,
-            )
-            is True
-        )
-        assert (
-            core_module._shard_family_has_incomplete_coverage(
-                (ambiguous_record,),
-                complete_family,
-                only_detected_shard_family=False,
-            )
-            is False
-        )
+        scan = ScanResult(scanner_name="safetensors")
+        scan.checks.append(incomplete_record)
+        has_gap = core_module._shard_family_has_incomplete_coverage
+        assert not has_gap(scan, complete_family, only_detected_shard_family=False)
+        assert has_gap(scan, failed_family, only_detected_shard_family=False)
 
-    def test_cli_incomplete_shard_family_does_not_block_complete_sibling_family(self, tmp_path: Path) -> None:
+        # Without a location we can only attribute the check to a single detected family.
+        incomplete_record.location = None
+        assert has_gap(scan, complete_family, only_detected_shard_family=True)
+        assert not has_gap(scan, complete_family, only_detected_shard_family=False)
+
+    @pytest.mark.parametrize("operational_only", [False, True])
+    def test_cli_incomplete_shard_family_does_not_block_complete_sibling_family(
+        self, tmp_path: Path, operational_only: bool
+    ) -> None:
         """A failed shard scan should only suppress DVC coverage for its own family."""
-        from modelaudit.cli import _ScanPathState
-        from modelaudit.models import AssetModel, create_initial_audit_result
-
         complete_first = tmp_path / "complete-00001-of-00002.safetensors"
         complete_second = tmp_path / "complete-00002-of-00002.safetensors"
         failed_first = tmp_path / "failed-00001-of-00002.safetensors"
@@ -2121,7 +2031,9 @@ class TestDvcSecurity:
                     status=CheckStatus.FAILED,
                     message="Error scanning shard",
                     location=str(failed_second),
-                    details={
+                    details={"operational_error": True}
+                    if operational_only
+                    else {
                         "analysis_incomplete": True,
                         "scan_outcome": "inconclusive",
                         "scan_outcome_reason": "shard_scan_error",
@@ -2129,9 +2041,8 @@ class TestDvcSecurity:
                 ),
             ]
         )
-        path_state = _ScanPathState(collect_dvc_coverage=True)
 
-        path_state.record_dvc_coverage(str(tmp_path), shard_result)
+        path_state = _record_cli_coverage(tmp_path, shard_result)
 
         assert path_state.dvc_covered_paths == {
             str(complete_first),
@@ -2139,68 +2050,48 @@ class TestDvcSecurity:
             str(failed_first),
         }
 
+        # The direct result already accounts for operational failures at the file level.
+        direct = ScanResult(scanner_name="safetensors")
+        direct.checks.extend(shard_result.checks)
+        expected = {str(complete_first.resolve()), str(complete_second.resolve())}
+        if operational_only:
+            expected.update((str(failed_first.resolve()), str(failed_second.resolve())))
+        assert (
+            core_module._covered_dvc_file_paths(
+                str(complete_first), str(complete_first.resolve()), direct, create_initial_audit_result()
+            )
+            == expected
+        )
+
     def test_cli_malformed_incomplete_shard_record_path_is_ignored_for_dvc_coverage(
         self,
         tmp_path: Path,
     ) -> None:
         """Malformed retained record paths must not crash DVC coverage accounting."""
-        from modelaudit.cli import _ScanPathState
-        from modelaudit.models import AssetModel, create_initial_audit_result
-
-        first_shard = tmp_path / "model-00001-of-00002.safetensors"
-        second_shard = tmp_path / "model-00002-of-00002.safetensors"
-        first_shard.write_bytes(b"first")
-        second_shard.write_bytes(b"second")
-        shard_result = create_initial_audit_result()
-        shard_result.assets.append(AssetModel(path=str(first_shard), type="safetensors"))
-        shard_result.checks.extend(
-            [
-                Check(
-                    name="Sharded Model Detection",
-                    status=CheckStatus.PASSED,
-                    message="Detected complete sharded model",
-                    details={"shards": [str(first_shard), str(second_shard)]},
-                ),
-                Check(
-                    name="Synthetic Incomplete Coverage",
-                    status=CheckStatus.FAILED,
-                    message="Malformed retained incomplete path",
-                    severity=IssueSeverity.INFO,
-                    location=f"{tmp_path}\0retained.pkl",
-                    details={
-                        "analysis_incomplete": True,
-                        "scan_outcome": "inconclusive",
-                        "scan_outcome_reason": "malformed_retained_path",
-                    },
-                ),
-            ]
+        first_shard, second_shard, shard_result = _detected_shards(tmp_path, "Detected complete sharded model")
+        shard_result.checks.append(
+            Check(
+                name="Synthetic Incomplete Coverage",
+                status=CheckStatus.FAILED,
+                message="Malformed retained incomplete path",
+                severity=IssueSeverity.INFO,
+                location=f"{tmp_path}\0retained.pkl",
+                details={
+                    "analysis_incomplete": True,
+                    "scan_outcome": "inconclusive",
+                    "scan_outcome_reason": "malformed_retained_path",
+                },
+            )
         )
-        path_state = _ScanPathState(collect_dvc_coverage=True)
 
-        path_state.record_dvc_coverage(str(first_shard), shard_result)
+        path_state = _record_cli_coverage(first_shard, shard_result)
 
         assert path_state.dvc_covered_paths == {str(first_shard), str(second_shard)}
 
     def test_cli_incomplete_shard_check_paths_do_not_count_as_dvc_coverage(self, tmp_path: Path) -> None:
         """Incomplete shard-family scans must not discharge omitted DVC shard outputs."""
-        from modelaudit.cli import _ScanPathState
-        from modelaudit.models import AssetModel, create_initial_audit_result
-
-        first_shard = tmp_path / "model-00001-of-00002.safetensors"
-        second_shard = tmp_path / "model-00002-of-00002.safetensors"
-        first_shard.write_bytes(b"first")
-        second_shard.write_bytes(b"second")
-        shard_result = create_initial_audit_result()
+        first_shard, second_shard, shard_result = _detected_shards(tmp_path, "Detected sharded model")
         shard_result.success = False
-        shard_result.assets.append(AssetModel(path=str(first_shard), type="safetensors"))
-        shard_result.checks.append(
-            Check(
-                name="Sharded Model Detection",
-                status=CheckStatus.PASSED,
-                message="Detected sharded model",
-                details={"shards": [str(first_shard), str(second_shard)]},
-            )
-        )
         shard_result.checks.append(
             Check(
                 name="Shard Scan",
@@ -2214,9 +2105,8 @@ class TestDvcSecurity:
                 },
             )
         )
-        path_state = _ScanPathState(collect_dvc_coverage=True)
 
-        path_state.record_dvc_coverage(str(first_shard), shard_result)
+        path_state = _record_cli_coverage(first_shard, shard_result)
 
         assert path_state.dvc_covered_paths == {str(first_shard)}
 
@@ -3086,26 +2976,24 @@ class TestDvcSecurity:
         assert len(security_issues) > 0
 
 
+def _invoke_scan(*args: str | Path) -> Result:
+    from modelaudit.cli import cli
+
+    return CliRunner().invoke(cli, ["scan", *(str(arg) for arg in args)])
+
+
 class TestDvcCliIntegration:
     """Test DVC integration through CLI."""
 
     @pytest.mark.usefixtures("two_output_limit")
     def test_cli_sibling_coverage_avoids_false_inconclusive_exit(self, tmp_path: Path) -> None:
         """A fully covered expanded argument list should complete without a DVC cap error."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
         dvc_lines = _write_numbered_dvc_pickle_outputs(tmp_path, 3, "model")
         targets = sorted(tmp_path.glob("*.pkl"))
         dvc_file = tmp_path / "cli_covered.dvc"
         dvc_file.write_text("\n".join(dvc_lines) + "\n")
 
-        runner = CliRunner()
-        result = runner.invoke(
-            cli,
-            ["scan", "--format", "json", str(dvc_file), *(str(target) for target in targets)],
-        )
+        result = _invoke_scan("--format", "json", dvc_file, *targets)
 
         assert result.exit_code == 0, result.output
         output_data = json.loads(result.output)
@@ -3114,10 +3002,6 @@ class TestDvcCliIntegration:
 
     def test_cli_directory_sibling_scans_malicious_omitted_output(self, tmp_path: Path) -> None:
         """Directory coverage must still surface a malicious omitted descendant."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
         benign = tmp_path / "benign.pkl"
         _write_dvc_pickle(benign, lambda: {"benign": True})
         models_dir = tmp_path / "models"
@@ -3127,123 +3011,56 @@ class TestDvcCliIntegration:
         dvc_file = tmp_path / "cli_directory_sibling.dvc"
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: models/malicious.pkl\n")
 
-        result = CliRunner().invoke(
-            cli,
-            ["scan", "--format", "json", str(dvc_file), str(models_dir)],
-        )
+        result = _invoke_scan("--format", "json", dvc_file, models_dir)
 
         assert result.exit_code == 1, result.output
         output_data = json.loads(result.output)
         assert any(issue.get("rule_code") == "S201" for issue in output_data["issues"])
         assert not any(issue.get("type") == "dvc_output_limit_exceeded" for issue in output_data["issues"])
 
-    def test_cli_directory_prior_coverage_survives_findings_and_incomplete_siblings(
+    @pytest.mark.parametrize(
+        ("tail", "payload_path", "malicious"),
+        [
+            ("models/malicious.pkl", "malicious.pkl", True),
+            ("models/covered", "covered/malicious.pkl", True),
+            ("models/covered", "covered/covered.pkl", False),
+        ],
+        ids=["malicious-file", "malicious-directory", "clean-directory"],
+    )
+    def test_cli_directory_prior_coverage_survives_incomplete_sibling(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
+        tail: str,
+        payload_path: str,
+        malicious: bool,
     ) -> None:
-        """Prior directory coverage should record complete files even when aggregate success is false."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
+        """A sibling gap cannot erase complete coverage or a security finding."""
         models_dir = tmp_path / "models"
-        models_dir.mkdir()
-        malicious = models_dir / "malicious.pkl"
-        malicious.write_bytes(pickle.dumps(SystemCommandPayload("echo c085", lambda: os.system)))
+        payload = models_dir / payload_path
+        payload.parent.mkdir(parents=True)
+        if malicious:
+            _write_dvc_pickle(payload, lambda: SystemCommandPayload("echo c085", lambda: os.system))
+        else:
+            _write_dvc_pickle(payload, lambda: {"covered": True})
         incomplete = models_dir / "incomplete.pkl"
-        incomplete.write_bytes(pickle.dumps({"incomplete": True}))
+        _write_dvc_pickle(incomplete, lambda: {"incomplete": True})
         _patch_metadata_only_incomplete_scan(monkeypatch, incomplete.name)
-        benign = tmp_path / "benign.pkl"
-        benign.write_bytes(pickle.dumps({"safe": True}))
-        dvc_file = tmp_path / "cli_directory_first.dvc"
-        dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: models/malicious.pkl\n")
-
-        result = CliRunner().invoke(
-            cli,
-            ["scan", str(models_dir), str(dvc_file), "--format", "json", "--no-cache"],
-        )
-
-        assert result.exit_code == 1, result.output
-        output_data = json.loads(result.output[result.output.index("{") :])
-        assert output_data["success"] is False
-        assert output_data["file_metadata"][str(incomplete)]["analysis_incomplete"] is True
-        assert any(
-            issue.get("rule_code") == "S201" and issue.get("location") and str(malicious) in issue["location"]
-            for issue in output_data["issues"]
-        )
-        assert not any(issue.get("type") == DVC_OUTPUT_LIMIT_EXCEEDED_REASON for issue in output_data["issues"])
-
-    def test_cli_complete_directory_prior_coverage_covers_tail_subdirectory_after_sibling_gap(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Prior directory scans can cover complete tail directories despite sibling gaps."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
-        models_dir = tmp_path / "models"
-        covered_dir = models_dir / "covered"
-        covered_dir.mkdir(parents=True)
-        covered_payload = covered_dir / "covered.pkl"
-        covered_payload.write_bytes(pickle.dumps({"covered": True}))
-        incomplete = models_dir / "incomplete.pkl"
-        incomplete.write_bytes(pickle.dumps({"incomplete": True}))
-        _patch_metadata_only_incomplete_scan(monkeypatch, incomplete.name)
-        benign = tmp_path / "benign.pkl"
-        benign.write_bytes(pickle.dumps({"safe": True}))
+        _write_dvc_pickle(tmp_path / "benign.pkl", lambda: {"safe": True})
         dvc_file = tmp_path / "cli_directory_tail.dvc"
-        dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: models/covered\n")
+        dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + f"- path: {tail}\n")
 
-        result = CliRunner().invoke(
-            cli,
-            ["scan", str(models_dir), str(dvc_file), "--format", "json", "--no-cache"],
-        )
+        result = _invoke_scan(models_dir, dvc_file, "--format", "json", "--no-cache")
 
-        assert result.exit_code == 2, result.output
+        assert result.exit_code == (1 if malicious else 2), result.output
         output_data = json.loads(result.output[result.output.index("{") :])
         assert output_data["success"] is False
         assert output_data["file_metadata"][str(incomplete)]["analysis_incomplete"] is True
-        assert not any(issue.get("type") == DVC_OUTPUT_LIMIT_EXCEEDED_REASON for issue in output_data["issues"])
-
-    def test_cli_complete_directory_prior_coverage_reports_malicious_tail_after_sibling_gap(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A covered tail directory still reports malicious descendants when a sibling is incomplete."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
-        models_dir = tmp_path / "models"
-        covered_dir = models_dir / "covered"
-        covered_dir.mkdir(parents=True)
-        malicious = covered_dir / "malicious.pkl"
-        malicious.write_bytes(pickle.dumps(SystemCommandPayload("echo c085", lambda: os.system)))
-        incomplete = models_dir / "incomplete.pkl"
-        incomplete.write_bytes(pickle.dumps({"incomplete": True}))
-        _patch_metadata_only_incomplete_scan(monkeypatch, incomplete.name)
-        benign = tmp_path / "benign.pkl"
-        benign.write_bytes(pickle.dumps({"safe": True}))
-        dvc_file = tmp_path / "cli_directory_tail_malicious.dvc"
-        dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: models/covered\n")
-
-        result = CliRunner().invoke(
-            cli,
-            ["scan", str(models_dir), str(dvc_file), "--format", "json", "--no-cache"],
-        )
-
-        assert result.exit_code == 1, result.output
-        output_data = json.loads(result.output[result.output.index("{") :])
-        assert output_data["success"] is False
-        assert output_data["file_metadata"][str(incomplete)]["analysis_incomplete"] is True
-        assert any(
-            issue.get("rule_code") == "S201" and issue.get("location") and str(malicious) in issue["location"]
-            for issue in output_data["issues"]
-        )
+        if malicious:
+            assert any(
+                issue.get("rule_code") == "S201" and issue.get("location") and str(payload) in issue["location"]
+                for issue in output_data["issues"]
+            )
         assert not any(issue.get("type") == DVC_OUTPUT_LIMIT_EXCEEDED_REASON for issue in output_data["issues"])
 
     @pytest.mark.parametrize(
@@ -3273,11 +3090,7 @@ class TestDvcCliIntegration:
         shard_failure_details: dict[str, Any],
     ) -> None:
         """An incomplete prior shard-family scan must not cover omitted DVC shard outputs."""
-        from click.testing import CliRunner
-
         from modelaudit import cli as cli_module
-        from modelaudit.cli import cli
-        from modelaudit.models import AssetModel
 
         model_dir = tmp_path / "model"
         model_dir.mkdir()
@@ -3318,10 +3131,7 @@ class TestDvcCliIntegration:
 
         monkeypatch.setattr(cli_module, "scan_model_directory_or_file", fake_scan_model_directory_or_file)
 
-        result = CliRunner().invoke(
-            cli,
-            ["scan", str(first_shard), str(dvc_file), "--format", "json", "--no-cache"],
-        )
+        result = _invoke_scan(first_shard, dvc_file, "--format", "json", "--no-cache")
 
         assert result.exit_code == 2, result.output
         output_data = json.loads(result.output[result.output.index("{") :])
@@ -3331,10 +3141,6 @@ class TestDvcCliIntegration:
 
     def test_cli_dvc_file_expansion(self, tmp_path: Path) -> None:
         """Test that CLI properly expands DVC files."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
         # Create target file
         target = tmp_path / "model.pkl"
         _write_dvc_pickle(target, lambda: {"cli_test": True})
@@ -3343,8 +3149,7 @@ class TestDvcCliIntegration:
         dvc_file = tmp_path / "model.pkl.dvc"
         dvc_file.write_text("outs:\n- path: model.pkl\n")
 
-        runner = CliRunner()
-        result = runner.invoke(cli, ["scan", str(dvc_file), "--format", "json"])
+        result = _invoke_scan(dvc_file, "--format", "json")
 
         assert result.exit_code in [0, 1]  # 0 for clean, 1 for issues found
 
@@ -3360,11 +3165,7 @@ class TestDvcCliIntegration:
         dvc_file = tmp_path / "late-output.dvc"
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: late.pkl\n")
 
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
-        result = CliRunner().invoke(cli, ["scan", str(dvc_file), str(late), "--format", "json", "--no-cache"])
+        result = _invoke_scan(dvc_file, late, "--format", "json", "--no-cache")
 
         assert result.exit_code == 0
         output_data = json.loads(result.output)
@@ -3389,11 +3190,7 @@ class TestDvcCliIntegration:
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: late.pkl\n")
         _patch_detail_only_incomplete_scan(monkeypatch, late.name, record_kind=record_kind)
 
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
-        result = CliRunner().invoke(cli, ["scan", str(dvc_file), str(late), "--format", "json", "--no-cache"])
+        result = _invoke_scan(dvc_file, late, "--format", "json", "--no-cache")
 
         assert result.exit_code == 2, result.output
         output_data = json.loads(result.output[result.output.index("{") :])
@@ -3421,11 +3218,7 @@ class TestDvcCliIntegration:
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: late.pkl\n")
         _patch_clean_detail_scan(monkeypatch, late.name)
 
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
-        result = CliRunner().invoke(cli, ["scan", str(dvc_file), str(late), "--format", "json", "--no-cache"])
+        result = _invoke_scan(dvc_file, late, "--format", "json", "--no-cache")
 
         assert result.exit_code == 0, result.output
         output_data = json.loads(result.output)
@@ -3444,11 +3237,7 @@ class TestDvcCliIntegration:
         dvc_file = tmp_path / "late-output.dvc"
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: late.pkl\n")
 
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
-        result = CliRunner().invoke(cli, ["scan", str(dvc_file), str(late), "--format", "json", "--no-cache"])
+        result = _invoke_scan(dvc_file, late, "--format", "json", "--no-cache")
 
         assert result.exit_code == 1
         output_data = json.loads(result.output)
@@ -3464,96 +3253,42 @@ class TestDvcCliIntegration:
         dvc_file = tmp_path / "late-output.dvc"
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: late.yaml\n")
 
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
-        result = CliRunner().invoke(
-            cli,
-            ["scan", str(dvc_file), str(late), "--scanners", "pickle", "--format", "json", "--no-cache"],
-        )
+        result = _invoke_scan(dvc_file, late, "--scanners", "pickle", "--format", "json", "--no-cache")
 
         assert result.exit_code == 2
         output_data = json.loads(result.output)
         assert output_data["success"] is False
         assert any(issue.get("type") == DVC_OUTPUT_LIMIT_EXCEEDED_REASON for issue in output_data["issues"])
 
-    def test_cli_scanner_selection_does_not_credit_excluded_directory_descendant(
-        self,
-        tmp_path: Path,
+    @pytest.mark.parametrize("selected", [False, True], ids=["excluded", "selected"])
+    def test_cli_scanner_selection_credits_only_selected_directory_descendants(
+        self, tmp_path: Path, selected: bool
     ) -> None:
-        """A walked directory is not coverage for descendants excluded by scanner selection."""
-        benign = tmp_path / "benign.pkl"
-        benign.write_bytes(pickle.dumps({"safe": True}))
+        _write_dvc_pickle(tmp_path / "benign.pkl", lambda: {"safe": True})
         models_dir = tmp_path / "models"
         models_dir.mkdir()
-        excluded = models_dir / "metadata.yaml"
-        excluded.write_text("framework: pytorch\n")
-        dvc_file = tmp_path / "late-directory-output.dvc"
-        dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: models/metadata.yaml\n")
+        target = models_dir / ("payload.pkl" if selected else "metadata.yaml")
+        if selected:
+            _write_dvc_pickle(target, lambda: SystemCommandPayload("echo c085", lambda: os.system))
+        else:
+            target.write_text("framework: pytorch\n")
+        dvc_file = tmp_path / "directory-output.dvc"
+        dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + f"- path: models/{target.name}\n")
 
-        from click.testing import CliRunner
+        result = _invoke_scan(dvc_file, models_dir, "--scanners", "pickle", "--format", "json", "--no-cache")
 
-        from modelaudit.cli import cli
-
-        result = CliRunner().invoke(
-            cli,
-            [
-                "scan",
-                str(dvc_file),
-                str(models_dir),
-                "--scanners",
-                "pickle",
-                "--format",
-                "json",
-                "--no-cache",
-            ],
-        )
-
-        assert result.exit_code == 2, result.output
+        assert result.exit_code == (1 if selected else 2), result.output
         output_data = json.loads(result.output[result.output.index("{") :])
-        assert output_data["success"] is False
-        assert any(issue.get("type") == DVC_OUTPUT_LIMIT_EXCEEDED_REASON for issue in output_data["issues"])
-
-    def test_cli_scanner_selection_credits_and_reports_selected_directory_descendant(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """A selected malicious descendant discharges the cap without hiding its finding."""
-        benign = tmp_path / "benign.pkl"
-        benign.write_bytes(pickle.dumps({"safe": True}))
-        models_dir = tmp_path / "models"
-        models_dir.mkdir()
-        malicious = models_dir / "payload.pkl"
-        malicious.write_bytes(pickle.dumps(SystemCommandPayload("echo c085", lambda: os.system)))
-        dvc_file = tmp_path / "selected-directory-output.dvc"
-        dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: models/payload.pkl\n")
-
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
-        result = CliRunner().invoke(
-            cli,
-            [
-                "scan",
-                str(dvc_file),
-                str(models_dir),
-                "--scanners",
-                "pickle",
-                "--format",
-                "json",
-                "--no-cache",
-            ],
-        )
-
-        assert result.exit_code == 1, result.output
-        output_data = json.loads(result.output[result.output.index("{") :])
-        assert any(
-            issue.get("rule_code") == "S201" and issue.get("location") and str(malicious) in issue["location"]
-            for issue in output_data["issues"]
-        )
-        assert not any(issue.get("type") == DVC_OUTPUT_LIMIT_EXCEEDED_REASON for issue in output_data["issues"])
+        cap_gap = any(issue.get("type") == DVC_OUTPUT_LIMIT_EXCEEDED_REASON for issue in output_data["issues"])
+        if selected:
+            assert not cap_gap
+            assert any(
+                issue.get("rule_code") == "S201" and issue.get("location") and str(target) in issue["location"]
+                for issue in output_data["issues"]
+            )
+        else:
+            assert output_data["success"] is False
+            assert cap_gap
 
     def test_cli_strict_mode_does_not_override_scanner_selection_for_coverage(self, tmp_path: Path) -> None:
         """Strict filtering cannot make a file covered when its scanner remains excluded."""
@@ -3564,24 +3299,7 @@ class TestDvcCliIntegration:
         dvc_file = tmp_path / "strict-selected-output.dvc"
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: payload.py\n")
 
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
-        result = CliRunner().invoke(
-            cli,
-            [
-                "scan",
-                str(dvc_file),
-                str(excluded),
-                "--strict",
-                "--scanners",
-                "pickle",
-                "--format",
-                "json",
-                "--no-cache",
-            ],
-        )
+        result = _invoke_scan(dvc_file, excluded, "--strict", "--scanners", "pickle", "--format", "json", "--no-cache")
 
         assert result.exit_code == 2, result.output
         output_data = json.loads(result.output[result.output.index("{") :])
@@ -3590,17 +3308,12 @@ class TestDvcCliIntegration:
 
     def test_cli_unresolved_dvc_output_exits_operational_error_with_json(self, tmp_path: Path) -> None:
         """CLI scans should surface unresolved DVC outputs as incomplete coverage."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
         dvc_file = tmp_path / "missing.dvc"
         dvc_file.write_text("""outs:
 - path: hidden_payload.pkl
 """)
 
-        runner = CliRunner()
-        result = runner.invoke(cli, ["scan", str(dvc_file), "--format", "json"])
+        result = _invoke_scan(dvc_file, "--format", "json")
 
         assert result.exit_code == 2
         output_data = json.loads(result.output)
@@ -3615,10 +3328,6 @@ class TestDvcCliIntegration:
 
     def test_cli_capped_pointer_uses_actual_sibling_coverage(self, tmp_path: Path) -> None:
         """A scanned sibling should discharge the cap without expanding the pointer."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
         benign = tmp_path / "benign.pkl"
         late_target = tmp_path / "late.pkl"
         benign.write_bytes(pickle.dumps({"benign": True}))
@@ -3626,10 +3335,7 @@ class TestDvcCliIntegration:
         dvc_file = tmp_path / "capped.dvc"
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: late.pkl\n")
 
-        result = CliRunner().invoke(
-            cli,
-            ["scan", str(dvc_file), str(late_target), "--format", "json", "--no-cache"],
-        )
+        result = _invoke_scan(dvc_file, late_target, "--format", "json", "--no-cache")
 
         assert result.exit_code == 0
         output_data = json.loads(result.output)
@@ -3642,10 +3348,6 @@ class TestDvcCliIntegration:
     @pytest.mark.usefixtures("two_output_limit")
     def test_cli_capped_pointer_uses_explicit_files_for_omitted_directory_coverage(self, tmp_path: Path) -> None:
         """Complete explicit file scans should cover a later omitted DVC directory target."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
         models_dir = tmp_path / "models"
         models_dir.mkdir()
         first = models_dir / "first.pkl"
@@ -3657,10 +3359,7 @@ class TestDvcCliIntegration:
         dvc_file = tmp_path / "capped_directory.dvc"
         dvc_file.write_text("\n".join(dvc_lines) + "\n")
 
-        result = CliRunner().invoke(
-            cli,
-            ["scan", str(first), str(second), str(dvc_file), "--format", "json", "--no-cache"],
-        )
+        result = _invoke_scan(first, second, dvc_file, "--format", "json", "--no-cache")
 
         assert result.exit_code == 0, result.output
         output_data = json.loads(result.output)
@@ -3669,10 +3368,6 @@ class TestDvcCliIntegration:
     @pytest.mark.usefixtures("two_output_limit")
     def test_cli_capped_pointer_reports_malicious_explicit_file_in_omitted_directory(self, tmp_path: Path) -> None:
         """Explicit-file directory coverage must not hide malicious scanned descendants."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
         models_dir = tmp_path / "models"
         models_dir.mkdir()
         malicious = models_dir / "malicious.pkl"
@@ -3682,10 +3377,7 @@ class TestDvcCliIntegration:
         dvc_file = tmp_path / "capped_malicious_directory.dvc"
         dvc_file.write_text("\n".join(dvc_lines) + "\n")
 
-        result = CliRunner().invoke(
-            cli,
-            ["scan", str(malicious), str(dvc_file), "--format", "json", "--no-cache"],
-        )
+        result = _invoke_scan(malicious, dvc_file, "--format", "json", "--no-cache")
 
         assert result.exit_code == 1, result.output
         output_data = json.loads(result.output)
@@ -3698,10 +3390,6 @@ class TestDvcCliIntegration:
     @pytest.mark.usefixtures("two_output_limit")
     def test_cli_capped_pointer_rejects_partially_scanned_omitted_directory(self, tmp_path: Path) -> None:
         """One scanned child file must not blanket-cover a later omitted directory target."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
         models_dir = tmp_path / "models"
         models_dir.mkdir()
         scanned = models_dir / "scanned.pkl"
@@ -3713,10 +3401,7 @@ class TestDvcCliIntegration:
         dvc_file = tmp_path / "capped_partial_directory.dvc"
         dvc_file.write_text("\n".join(dvc_lines) + "\n")
 
-        result = CliRunner().invoke(
-            cli,
-            ["scan", str(scanned), str(dvc_file), "--format", "json", "--no-cache"],
-        )
+        result = _invoke_scan(scanned, dvc_file, "--format", "json", "--no-cache")
 
         assert result.exit_code == 2, result.output
         output_data = json.loads(result.output)
@@ -3725,10 +3410,6 @@ class TestDvcCliIntegration:
 
     def test_cli_streamed_directory_sibling_covers_omitted_output(self, tmp_path: Path) -> None:
         """Streaming a sibling directory should provide concrete DVC coverage."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
         benign = tmp_path / "benign.pkl"
         benign.write_bytes(pickle.dumps({"benign": True}))
         models_dir = tmp_path / "models"
@@ -3738,10 +3419,7 @@ class TestDvcCliIntegration:
         dvc_file = tmp_path / "streamed-directory.dvc"
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: models/nested.pkl\n")
 
-        result = CliRunner().invoke(
-            cli,
-            ["scan", str(dvc_file), str(models_dir), "--stream", "--format", "json", "--no-cache"],
-        )
+        result = _invoke_scan(dvc_file, models_dir, "--stream", "--format", "json", "--no-cache")
 
         assert result.exit_code == 0
         output_data = json.loads(result.output)
@@ -3751,10 +3429,6 @@ class TestDvcCliIntegration:
 
     def test_cli_capped_pointer_respects_runtime_filtering_for_sibling_coverage(self, tmp_path: Path) -> None:
         """A filtered sibling covers an omitted output only when strict mode scans it."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
         benign = tmp_path / "benign.pkl"
         source_target = tmp_path / "payload.py"
         benign.write_bytes(pickle.dumps({"benign": True}))
@@ -3762,14 +3436,8 @@ class TestDvcCliIntegration:
         dvc_file = tmp_path / "filtered-sibling.dvc"
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: payload.py\n")
 
-        default_result = CliRunner().invoke(
-            cli,
-            ["scan", str(dvc_file), str(source_target), "--format", "json", "--no-cache"],
-        )
-        strict_result = CliRunner().invoke(
-            cli,
-            ["scan", str(dvc_file), str(source_target), "--strict", "--format", "json", "--no-cache"],
-        )
+        default_result = _invoke_scan(dvc_file, source_target, "--format", "json", "--no-cache")
+        strict_result = _invoke_scan(dvc_file, source_target, "--strict", "--format", "json", "--no-cache")
 
         assert default_result.exit_code == 2
         default_output = json.loads(default_result.output)
@@ -3786,10 +3454,6 @@ class TestDvcCliIntegration:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Sibling coverage must not split capped DVC outputs into fresh per-file budgets."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
         monkeypatch.setattr("modelaudit.utils.sources.dvc.MAX_DVC_OUTPUTS", 2)
         first = tmp_path / "first.pkl"
         second = tmp_path / "second.pkl"
@@ -3802,19 +3466,7 @@ class TestDvcCliIntegration:
         dvc_file = tmp_path / "budgeted-capped.dvc"
         dvc_file.write_text("outs:\n- path: first.pkl\n- path: second.pkl\n- path: sibling.pkl\n")
 
-        result = CliRunner().invoke(
-            cli,
-            [
-                "scan",
-                str(dvc_file),
-                str(sibling),
-                "--max-size",
-                f"{max_size}B",
-                "--format",
-                "json",
-                "--no-cache",
-            ],
-        )
+        result = _invoke_scan(dvc_file, sibling, "--max-size", f"{max_size}B", "--format", "json", "--no-cache")
 
         assert result.exit_code == 2
         output_data = json.loads(result.output)
@@ -3830,10 +3482,6 @@ class TestDvcCliIntegration:
 
     def test_cli_partial_dvc_directory_output_scans_nested_payload(self, tmp_path: Path) -> None:
         """CLI partial DVC scans should traverse resolved directory outputs."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
         output_dir = tmp_path / "model"
         output_dir.mkdir()
         nested_payload = output_dir / "nested.pkl"
@@ -3845,8 +3493,7 @@ class TestDvcCliIntegration:
 - path: missing.pkl
 """)
 
-        runner = CliRunner()
-        result = runner.invoke(cli, ["scan", str(dvc_file), "--format", "json"])
+        result = _invoke_scan(dvc_file, "--format", "json")
 
         assert result.exit_code == 2
         output_data = json.loads(result.output)
@@ -3856,10 +3503,6 @@ class TestDvcCliIntegration:
 
     def test_cli_resolved_outputs_share_total_size_budget(self, tmp_path: Path) -> None:
         """CLI scans must preserve the DVC pointer so core can share its total-size budget."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
         first = tmp_path / "first.pkl"
         second = tmp_path / "second.pkl"
         first.write_bytes(pickle.dumps({"payload": "x" * 30}))
@@ -3870,10 +3513,7 @@ class TestDvcCliIntegration:
         dvc_file = tmp_path / "model.dvc"
         dvc_file.write_text("outs:\n- path: first.pkl\n- path: second.pkl\n")
 
-        result = CliRunner().invoke(
-            cli,
-            ["scan", str(dvc_file), "--max-size", "100B", "--format", "json", "--no-cache"],
-        )
+        result = _invoke_scan(dvc_file, "--max-size", "100B", "--format", "json", "--no-cache")
 
         assert result.exit_code == 2
         output_data = json.loads(result.output)
@@ -3890,20 +3530,13 @@ class TestDvcCliIntegration:
 
     def test_cli_sbom_uses_resolved_dvc_artifact(self, tmp_path: Path) -> None:
         """SBOM output should name the scanned artifact rather than its DVC pointer."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
         target = tmp_path / "model.pkl"
         target.write_bytes(pickle.dumps({"model": True}))
         dvc_file = tmp_path / "model.dvc"
         dvc_file.write_text("outs:\n- path: model.pkl\n")
         sbom_file = tmp_path / "model.sbom.json"
 
-        result = CliRunner().invoke(
-            cli,
-            ["scan", str(dvc_file), "--sbom", str(sbom_file), "--quiet", "--no-cache"],
-        )
+        result = _invoke_scan(dvc_file, "--sbom", sbom_file, "--quiet", "--no-cache")
 
         assert result.exit_code == 0
         components = {component["name"] for component in json.loads(sbom_file.read_text())["components"]}
@@ -3912,18 +3545,11 @@ class TestDvcCliIntegration:
 
     def test_cli_sbom_omits_fully_unresolved_dvc_pointer(self, tmp_path: Path) -> None:
         """An unscanned DVC pointer must not be emitted as an SBOM component."""
-        from click.testing import CliRunner
-
-        from modelaudit.cli import cli
-
         dvc_file = tmp_path / "missing.dvc"
         dvc_file.write_text("outs:\n- path: missing.pkl\n")
         sbom_file = tmp_path / "missing.sbom.json"
 
-        result = CliRunner().invoke(
-            cli,
-            ["scan", str(dvc_file), "--sbom", str(sbom_file), "--quiet", "--no-cache"],
-        )
+        result = _invoke_scan(dvc_file, "--sbom", sbom_file, "--quiet", "--no-cache")
 
         assert result.exit_code == 2
         components = json.loads(sbom_file.read_text()).get("components", [])
