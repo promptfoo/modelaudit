@@ -47,6 +47,7 @@ from modelaudit.scanners.pickle_scanner import (
 )
 from tests.cache_lifecycle import IsolatedCacheManager
 from tests.helpers import create_mock_pytorch_zip
+from tests.helpers.assertions import _failed_checks
 from tests.helpers.cache import private_actionable_failed_checks as _private_actionable_failed_checks
 from tests.helpers.file_creators import ReadTrackingBuffer, SystemCommandPayload, legacy_pytorch_storage_list_prefix
 from tests.helpers.file_creators import (
@@ -341,12 +342,7 @@ def _assert_legacy_storage_layout_incomplete(result: ScanResult) -> None:
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "legacy_pytorch_storage_layout_incomplete" in result.metadata["scan_outcome_reasons"]
     assert not _trusted_legacy_storage_pid_checks(result)
-    assert any(
-        check.name == "Legacy PyTorch Storage Layout"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == "S902"
-        for check in result.checks
-    )
+    assert any(check.rule_code == "S902" for check in _failed_checks(result, "Legacy PyTorch Storage Layout"))
 
 
 @pytest.mark.parametrize("protocol", [4, 5])
@@ -829,10 +825,7 @@ def test_expensive_raw_prefilters_detect_embedded_python_payloads(tmp_path: Path
 
     assert result.metadata.get("pickle_expensive_raw_detectors_skipped") is not True
     assert result.metadata.get("pickle_jit_raw_detector_skipped") is not True
-    assert any(
-        check.name == "JIT/Script Code Execution Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "JIT/Script Code Execution Detection")
 
 
 def test_expensive_raw_prefilters_preserve_structured_secret_assignments(tmp_path: Path) -> None:
@@ -2508,10 +2501,7 @@ def test_scan_stream_fails_closed_when_supplemental_raw_analysis_cannot_read() -
         source="unreadable-supplement.pkl",
     )
 
-    assert not any(
-        check.name == "Network Communication Detection" and check.status == CheckStatus.FAILED
-        for check in readable_result.checks
-    )
+    assert not _failed_checks(readable_result, "Network Communication Detection")
     assert result.success is False
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert result.metadata["scan_outcome_reasons"] == ["stream_raw_read_failed"]
@@ -3993,7 +3983,7 @@ def test_large_non_legacy_pytorch_suffix_keeps_file_size_limit(tmp_path: Path) -
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "max_file_read_size_exceeded" in result.metadata["scan_outcome_reasons"]
     assert not result.metadata.get("legacy_pytorch_bounded_analysis")
-    assert any(check.name == "File Size Limit" and check.status == CheckStatus.FAILED for check in result.checks)
+    assert _failed_checks(result, "File Size Limit")
     assert not any(issue.rule_code == "S502" for issue in result.issues)
 
 
@@ -5198,12 +5188,7 @@ def test_legacy_pytorch_invalid_storage_header_fails_closed(tmp_path: Path) -> N
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "legacy_pytorch_storage_layout_incomplete" in result.metadata["scan_outcome_reasons"]
     assert not _trusted_legacy_storage_pid_checks(result)
-    assert any(
-        check.name == "Legacy PyTorch Storage Layout"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == "S902"
-        for check in result.checks
-    )
+    assert any(check.rule_code == "S902" for check in _failed_checks(result, "Legacy PyTorch Storage Layout"))
     assert not any(issue.rule_code == "S502" for issue in result.issues)
     assert determine_exit_code(aggregate_result) == 1
 
@@ -5598,10 +5583,8 @@ def test_pickle_scanner_delegates_jax_specific_patterns_for_jax_pickles(tmp_path
     result = PickleScanner().scan(str(path))
 
     assert any(
-        check.name == "JAX Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["pattern"] == r"jax\.experimental\.io_callback"
-        for check in result.checks
+        check.details["pattern"] == "jax\\.experimental\\.io_callback"
+        for check in _failed_checks(result, "JAX Pattern Security Check")
     )
 
 
@@ -5612,10 +5595,8 @@ def test_pickle_scanner_delegates_jax_patterns_for_pkl_suffixes(tmp_path: Path) 
     result = PickleScanner().scan(str(path))
 
     assert any(
-        check.name == "JAX Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["pattern"] == r"jax\.experimental\.io_callback"
-        for check in result.checks
+        check.details["pattern"] == "jax\\.experimental\\.io_callback"
+        for check in _failed_checks(result, "JAX Pattern Security Check")
     )
 
 
@@ -5653,10 +5634,8 @@ def test_pickle_scanner_uses_jax_window_beyond_root_raw_scan_limit(tmp_path: Pat
     ).scan(str(path))
 
     assert any(
-        check.name == "JAX Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["pattern"] == r"jax\.experimental\.io_callback"
-        for check in result.checks
+        check.details["pattern"] == "jax\\.experimental\\.io_callback"
+        for check in _failed_checks(result, "JAX Pattern Security Check")
     )
 
 
@@ -5667,10 +5646,8 @@ def test_pickle_scanner_delegates_late_jax_patterns_for_ckpt_suffixes(tmp_path: 
     result = PickleScanner().scan(str(path))
 
     assert any(
-        check.name == "JAX Pattern Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["pattern"] == r"jax\.experimental\.io_callback"
-        for check in result.checks
+        check.details["pattern"] == "jax\\.experimental\\.io_callback"
+        for check in _failed_checks(result, "JAX Pattern Security Check")
     )
 
 
@@ -5702,9 +5679,7 @@ def test_pickle_scanner_fails_closed_when_jax_payload_is_after_delegated_scan_wi
     prefix_limit_check = next(check for check in result.checks if check.name == "Pickle Checkpoint Prefix Scan Limit")
     assert prefix_limit_check.severity == IssueSeverity.INFO
     assert prefix_limit_check.details["analysis_incomplete"] is True
-    assert not any(
-        check.name == "JAX Pattern Security Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert not _failed_checks(result, "JAX Pattern Security Check")
 
 
 def test_policy_compatibility_exports_cover_required_dangerous_symbols() -> None:

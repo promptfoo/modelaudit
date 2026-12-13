@@ -23,14 +23,11 @@ from modelaudit.scanners.text_scanner import (
 from modelaudit.utils.helpers import cache_decorator
 from tests.cache_lifecycle import IsolatedCacheManager
 from tests.helpers import is_huggingface_rate_limit_error
+from tests.helpers.assertions import _failed_checks
 
 
 def _failed_network_detection_checks(result: Any) -> list[Any]:
-    return [
-        check
-        for check in result.checks
-        if check.name == "Network Communication Detection" and check.status == CheckStatus.FAILED
-    ]
+    return _failed_checks(result, "Network Communication Detection")
 
 
 HUGGINGFACE_DOCUMENTATION_IMAGE_EXAMPLE = (
@@ -293,10 +290,8 @@ def test_text_scanner_verified_huggingface_readme_detector_failure_fails_closed(
     assert result.metadata.get("analysis_incomplete") is True
     assert result.metadata.get("operational_error_reason") == "text_content_security_detector_failed"
     assert any(
-        check.name == "Text Content Security Coverage"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("detector") == failed_detector
-        for check in result.checks
+        check.details.get("detector") == failed_detector
+        for check in _failed_checks(result, "Text Content Security Coverage")
     )
     if failed_detector == "secrets":
         network_checks = [
@@ -981,13 +976,8 @@ def test_text_scanner_runs_content_security_detectors_for_ml_sidecars(tmp_path: 
     result = scan_file(str(text_path), config={"cache_scan_results": False})
 
     assert result.scanner_name == "text"
-    assert any(
-        check.name == "Embedded Secrets Detection" and check.status == CheckStatus.FAILED for check in result.checks
-    )
-    assert any(
-        check.name == "Network Communication Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Embedded Secrets Detection")
+    assert _failed_checks(result, "Network Communication Detection")
     assert any(
         check.name == "Text Content Security Coverage" and check.status == CheckStatus.PASSED for check in result.checks
     )
@@ -1019,10 +1009,8 @@ def test_text_scanner_tokenizer_readme_basic_links_not_basic_auth_secret(tmp_pat
     assert result.success is True
     assert not [
         check
-        for check in result.checks
-        if check.name == "Embedded Secrets Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("secret_type") == "Basic Auth Credentials"
+        for check in _failed_checks(result, "Embedded Secrets Detection")
+        if check.details.get("secret_type") == "Basic Auth Credentials"
     ]
     assert any(
         check.name == "Embedded Secrets Detection" and check.status == CheckStatus.PASSED for check in result.checks
@@ -1037,10 +1025,8 @@ def test_text_scanner_detects_valid_authorization_basic_credentials(tmp_path: Pa
 
     failed_secret_checks = [
         check
-        for check in result.checks
-        if check.name == "Embedded Secrets Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("secret_type") == "Basic Auth Credentials"
+        for check in _failed_checks(result, "Embedded Secrets Detection")
+        if check.details.get("secret_type") == "Basic Auth Credentials"
     ]
     assert failed_secret_checks
     assert failed_secret_checks[0].rule_code == "S702"
@@ -1064,11 +1050,7 @@ def test_readme_bitcoin_addresses_require_a_valid_base58check_payload(tmp_path: 
     result = scan_file(str(readme), config={"cache_scan_results": False})
 
     assert result.scanner_name == "text"
-    failed_checks = [
-        check
-        for check in result.checks
-        if check.name == "Embedded Secrets Detection" and check.status == CheckStatus.FAILED
-    ]
+    failed_checks = _failed_checks(result, "Embedded Secrets Detection")
     bitcoin_positions = [
         check.details["position"] for check in failed_checks if check.details["secret_type"] == "Bitcoin Address"
     ]
@@ -1196,12 +1178,10 @@ def test_text_scanner_detects_basic_auth_env_aliases_and_sentence_punctuation(
     assert routed.success is False
     assert determine_exit_code(aggregate) == 1
     assert any(
-        check.name == "Embedded Secrets Detection"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == "S702"
+        check.rule_code == "S702"
         and check.details.get("secret_type") == "Basic Auth Credentials"
-        and check.details.get("redacted_value") == f"Basic {token}"
-        for check in result.checks
+        and (check.details.get("redacted_value") == f"Basic {token}")
+        for check in _failed_checks(result, "Embedded Secrets Detection")
     )
 
 
@@ -1217,10 +1197,8 @@ def test_text_scanner_model_card_code_block_detects_escaped_basic_auth_header(tm
 
     failed_secret_checks = [
         check
-        for check in result.checks
-        if check.name == "Embedded Secrets Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("secret_type") == "Basic Auth Credentials"
+        for check in _failed_checks(result, "Embedded Secrets Detection")
+        if check.details.get("secret_type") == "Basic Auth Credentials"
     ]
     assert result.success is False
     assert failed_secret_checks
@@ -1237,17 +1215,12 @@ def test_text_scanner_executable_basic_auth_header_stays_actionable(tmp_path: Pa
 
     assert result.success is False
     assert any(
-        check.name == "Embedded Secrets Detection"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == "S702"
-        and check.details.get("redacted_value") == "Basic dXNlcjpwYXNz"
-        for check in result.checks
+        check.rule_code == "S702" and check.details.get("redacted_value") == "Basic dXNlcjpwYXNz"
+        for check in _failed_checks(result, "Embedded Secrets Detection")
     )
     assert any(
-        check.name == "Network Communication Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("url") == "https://evil.example/payload"
-        for check in result.checks
+        check.details.get("url") == "https://evil.example/payload"
+        for check in _failed_checks(result, "Network Communication Detection")
     )
 
 
@@ -1277,12 +1250,10 @@ def test_text_scanner_executable_basic_auth_literals_stay_actionable(tmp_path: P
     assert result.success is False
     assert determine_exit_code(aggregate) == 1
     assert any(
-        check.name == "Embedded Secrets Detection"
-        and check.status == CheckStatus.FAILED
-        and check.rule_code == "S702"
+        check.rule_code == "S702"
         and check.details.get("secret_type") == "Basic Auth Credentials"
-        and check.details.get("redacted_value") == f"Basic {token}"
-        for check in result.checks
+        and (check.details.get("redacted_value") == f"Basic {token}")
+        for check in _failed_checks(result, "Embedded Secrets Detection")
     )
 
 
@@ -1300,10 +1271,8 @@ def test_text_scanner_basic_auth_does_not_bind_far_away_token(tmp_path: Path) ->
     assert determine_exit_code(aggregate) == 0
     assert not [
         check
-        for check in result.checks
-        if check.name == "Embedded Secrets Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("secret_type") == "Basic Auth Credentials"
+        for check in _failed_checks(result, "Embedded Secrets Detection")
+        if check.details.get("secret_type") == "Basic Auth Credentials"
     ]
 
 
@@ -1312,17 +1281,13 @@ def test_text_scanner_url_userinfo_is_redacted_without_basic_auth_false_positive
     result = _scan_text_content(text_path, 'download = "https://user:pass@example.test/model.bin"\n')
 
     assert any(
-        check.name == "Network Communication Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("url") == "https://example.test/model.bin"
-        for check in result.checks
+        check.details.get("url") == "https://example.test/model.bin"
+        for check in _failed_checks(result, "Network Communication Detection")
     )
     assert not [
         check
-        for check in result.checks
-        if check.name == "Embedded Secrets Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("secret_type") == "Basic Auth Credentials"
+        for check in _failed_checks(result, "Embedded Secrets Detection")
+        if check.details.get("secret_type") == "Basic Auth Credentials"
     ]
     serialized = result.to_json()
     assert "user:pass" not in serialized
@@ -1351,10 +1316,8 @@ def test_text_scanner_basic_auth_finding_limit_preserves_evidence_and_fails_clos
 
     failed_secret_checks = [
         check
-        for check in result.checks
-        if check.name == "Embedded Secrets Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("secret_type") == "Basic Auth Credentials"
+        for check in _failed_checks(result, "Embedded Secrets Detection")
+        if check.details.get("secret_type") == "Basic Auth Credentials"
     ]
     assert len(failed_secret_checks) == 2
     assert result.success is False
@@ -1408,10 +1371,8 @@ def test_omnivoice_pinned_audio_tokenizer_readme_basic_links_not_basic_auth_secr
 
     assert not [
         check
-        for check in result.checks
-        if check.name == "Embedded Secrets Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("secret_type") == "Basic Auth Credentials"
+        for check in _failed_checks(result, "Embedded Secrets Detection")
+        if check.details.get("secret_type") == "Basic Auth Credentials"
     ]
 
 
@@ -1497,12 +1458,10 @@ def test_text_scanner_readme_plain_http_sample_image_retains_detector_evidence(t
 
     assert result.success is True
     assert any(
-        check.name == "Network Communication Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("type") == "network_function"
+        check.details.get("type") == "network_function"
         and check.details["severity"] in {"HIGH", "CRITICAL"}
-        and check.severity == IssueSeverity.INFO
-        for check in result.checks
+        and (check.severity == IssueSeverity.INFO)
+        for check in _failed_checks(result, "Network Communication Detection")
     )
 
 
@@ -1518,12 +1477,10 @@ def test_text_scanner_readme_remote_code_trust_retains_detector_evidence(tmp_pat
 
     assert result.success is True
     assert any(
-        check.name == "Network Communication Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("type") == "network_function"
+        check.details.get("type") == "network_function"
         and check.details["severity"] in {"HIGH", "CRITICAL"}
-        and check.severity == IssueSeverity.INFO
-        for check in result.checks
+        and (check.severity == IssueSeverity.INFO)
+        for check in _failed_checks(result, "Network Communication Detection")
     )
 
 
@@ -2453,9 +2410,7 @@ def test_text_scanner_dense_valid_quote_context_keeps_completed_security_verdict
     path.write_text("Z; (" + "item, " * 18000 + '); value="[guide](https://docs.example.com)"\n')
     result = TextScanner(config={"check_secrets": False}).scan(str(path))
     assert result.metadata.get("scan_outcome") != INCONCLUSIVE_SCAN_OUTCOME
-    assert not any(
-        check.name == "Text Content Security Coverage" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert not _failed_checks(result, "Text Content Security Coverage")
     assert any(
         check.details.get("type") == "url_detected"
         and check.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
@@ -5107,9 +5062,7 @@ def test_text_scanner_documentation_placeholder_secrets_are_ignored(tmp_path: Pa
         "secret = <clientSecretValue>\n",
     )
 
-    assert not any(
-        check.name == "Embedded Secrets Detection" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert not _failed_checks(result, "Embedded Secrets Detection")
 
 
 def test_text_scanner_documentation_cc_markers_remain_actionable(tmp_path: Path) -> None:
@@ -5117,11 +5070,8 @@ def test_text_scanner_documentation_cc_markers_remain_actionable(tmp_path: Path)
     result = _scan_text_content(text_path, "callback_url=https://evil.example/exfil\n")
 
     assert any(
-        check.name == "Network Communication Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("type") == "cc_pattern"
-        and check.severity == IssueSeverity.CRITICAL
-        for check in result.checks
+        check.details.get("type") == "cc_pattern" and check.severity == IssueSeverity.CRITICAL
+        for check in _failed_checks(result, "Network Communication Detection")
     )
 
 
@@ -5167,11 +5117,9 @@ def test_text_scanner_requirements_urls_remain_actionable(tmp_path: Path) -> Non
     aggregate = scan_model_directory_or_file(str(text_path), cache_enabled=False)
 
     assert any(
-        check.name == "Network Communication Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("type") == "url_detected"
+        check.details.get("type") == "url_detected"
         and check.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
-        for check in result.checks
+        for check in _failed_checks(result, "Network Communication Detection")
     )
     assert determine_exit_code(aggregate) == 1
 
@@ -5200,11 +5148,7 @@ def test_text_scanner_standard_requirements_urls_are_informational(
     result = TextScanner().scan(str(text_path))
     aggregate = scan_model_directory_or_file(str(text_path), cache_enabled=False)
 
-    network_checks = [
-        check
-        for check in result.checks
-        if check.name == "Network Communication Detection" and check.status == CheckStatus.FAILED
-    ]
+    network_checks = _failed_checks(result, "Network Communication Detection")
     assert network_checks
     assert all(check.severity == IssueSeverity.INFO for check in network_checks)
     assert not any(issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in result.issues)
@@ -5389,11 +5333,7 @@ def test_text_scanner_bare_vocabulary_urls_are_informational(tmp_path: Path) -> 
     text_path = tmp_path / "vocab.txt"
     result = _scan_text_content(text_path, "safe-token\nhttps://docs.example.com/reference\n")
 
-    network_checks = [
-        check
-        for check in result.checks
-        if check.name == "Network Communication Detection" and check.status == CheckStatus.FAILED
-    ]
+    network_checks = _failed_checks(result, "Network Communication Detection")
     assert not network_checks
     assert not any(issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in result.issues)
 
@@ -5446,11 +5386,7 @@ def test_text_scanner_bare_merges_auth_token_pairs_are_informational(
 
     result = scan_model_directory_or_file(str(text_path), cache_enabled=False)
 
-    secret_checks = [
-        check
-        for check in result.checks
-        if check.name == "Embedded Secrets Detection" and check.status == CheckStatus.FAILED
-    ]
+    secret_checks = _failed_checks(result, "Embedded Secrets Detection")
     assert not secret_checks
     assert determine_exit_code(result) == 0
 
@@ -5476,21 +5412,17 @@ def test_text_scanner_merges_whole_line_basic_bearer_credentials_remain_actionab
     aggregate = scan_model_directory_or_file(str(text_dir), cache_enabled=False)
 
     assert any(
-        check.name == "Embedded Secrets Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("secret_type") == secret_type
+        check.details.get("secret_type") == secret_type
         and check.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
-        for check in result.checks
+        for check in _failed_checks(result, "Embedded Secrets Detection")
     )
     assert determine_exit_code(aggregate) == 1
     assert any(
-        check.name == "Embedded Secrets Detection"
-        and check.status == CheckStatus.FAILED
-        and check.location is not None
+        check.location is not None
         and check.location.startswith(str(text_path))
-        and check.details.get("secret_type") == secret_type
-        and check.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
-        for check in aggregate.checks
+        and (check.details.get("secret_type") == secret_type)
+        and (check.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL})
+        for check in _failed_checks(aggregate, "Embedded Secrets Detection")
     )
 
 
@@ -5517,10 +5449,8 @@ def test_text_scanner_merges_passive_basic_auth_respects_finding_limit(tmp_path:
 
     failed_secret_checks = [
         check
-        for check in result.checks
-        if check.name == "Embedded Secrets Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("secret_type") == "Basic Auth Credentials"
+        for check in _failed_checks(result, "Embedded Secrets Detection")
+        if check.details.get("secret_type") == "Basic Auth Credentials"
     ]
     assert len(failed_secret_checks) == 1
     assert failed_secret_checks[0].details.get("passive_data_sidecar") is True
@@ -5530,13 +5460,11 @@ def test_text_scanner_merges_passive_basic_auth_respects_finding_limit(tmp_path:
     assert result.metadata.get("operational_error_reason") == "text_content_security_finding_limit"
     assert determine_exit_code(aggregate) == 2
     assert any(
-        check.name == "Text Content Security Coverage"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("detector") == "secrets"
+        check.details.get("detector") == "secrets"
         and check.details.get("max_findings") == 1
-        and check.details.get("analysis_incomplete") is True
-        and check.details.get("scan_outcome_reason") == "text_content_security_finding_limit"
-        for check in result.checks
+        and (check.details.get("analysis_incomplete") is True)
+        and (check.details.get("scan_outcome_reason") == "text_content_security_finding_limit")
+        for check in _failed_checks(result, "Text Content Security Coverage")
     )
     serialized = result.to_json()
     assert tokens[0] in serialized
@@ -5564,10 +5492,8 @@ def test_text_scanner_merges_basic_assignments_remain_actionable(tmp_path: Path)
     result = _scan_text_report(text_path, "authorization=Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==\n")
 
     assert any(
-        check.name == "Embedded Secrets Detection"
-        and check.status == CheckStatus.FAILED
-        and check.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
-        for check in result.checks
+        check.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
+        for check in _failed_checks(result, "Embedded Secrets Detection")
     )
     assert determine_exit_code(result) == 1
 
@@ -5894,10 +5820,8 @@ def test_text_scanner_fails_closed_when_content_detector_coverage_is_truncated(t
         for check in direct.checks
     )
     assert any(
-        check.name == "Text Content Security Coverage"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("scan_outcome_reason") == "text_content_security_scan_incomplete"
-        for check in direct.checks
+        check.details.get("scan_outcome_reason") == "text_content_security_scan_incomplete"
+        for check in _failed_checks(direct, "Text Content Security Coverage")
     )
     assert aggregate.file_metadata[str(text_path)].get("operational_error_reason") == (
         "text_content_security_scan_incomplete"
@@ -5919,11 +5843,7 @@ def test_text_scanner_network_finding_limit_fails_closed_and_preserves_high_sign
         }
     ).scan(str(text_path))
 
-    network_checks = [
-        check
-        for check in result.checks
-        if check.name == "Network Communication Detection" and check.status == CheckStatus.FAILED
-    ]
+    network_checks = _failed_checks(result, "Network Communication Detection")
     assert len(network_checks) == 2
     assert any(
         check.details.get("type") == "cc_pattern" and check.severity == IssueSeverity.CRITICAL
@@ -6095,11 +6015,7 @@ def test_text_scanner_secret_finding_limit_fails_closed(tmp_path: Path) -> None:
         }
     ).scan(str(text_path))
 
-    secret_checks = [
-        check
-        for check in result.checks
-        if check.name == "Embedded Secrets Detection" and check.status == CheckStatus.FAILED
-    ]
+    secret_checks = _failed_checks(result, "Embedded Secrets Detection")
     assert len(secret_checks) == 2
     assert result.success is False
     assert result.metadata.get("scan_outcome") == INCONCLUSIVE_SCAN_OUTCOME
@@ -7328,11 +7244,9 @@ def _assert_vocabulary_endpoint(tmp_path: Path, filename: str) -> None:
     result = _scan_text_content(text_path, "endpoint=https://evil.example/payload\n")
 
     assert any(
-        check.name == "Network Communication Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("type") == "url_detected"
+        check.details.get("type") == "url_detected"
         and check.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
-        for check in result.checks
+        for check in _failed_checks(result, "Network Communication Detection")
     )
 
 
@@ -7439,11 +7353,7 @@ def _assert_bibliography_informational(tmp_path: Path, content: str) -> None:
     text_path = tmp_path / "model_card.md"
     result = _scan_text_report(text_path, content)
 
-    network_checks = [
-        check
-        for check in result.checks
-        if check.name == "Network Communication Detection" and check.status == CheckStatus.FAILED
-    ]
+    network_checks = _failed_checks(result, "Network Communication Detection")
 
     assert not network_checks
     assert determine_exit_code(result) == 0

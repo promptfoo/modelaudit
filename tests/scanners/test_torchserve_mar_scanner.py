@@ -22,6 +22,7 @@ from modelaudit.scanners.torchserve_mar_scanner import TorchServeMarScanner
 from modelaudit.scanners.zip_scanner import ZipScanner
 from tests.cache_lifecycle import IsolatedCacheManager
 from tests.helpers import create_mock_pytorch_zip
+from tests.helpers.assertions import _failed_checks
 from tests.helpers.file_creators import SystemCommandPayload
 
 
@@ -115,10 +116,6 @@ def _build_malicious_pickle() -> bytes:
     # This helper intentionally builds a malicious pickle for scanner coverage.
     # The payload command is a harmless `echo` so test fixtures stay safe.
     return pickle.dumps(SystemCommandPayload("echo torchserve-mar-test", lambda: os_module.system))
-
-
-def _failed_checks(result: ScanResult | ModelAuditResultModel, check_name: str) -> list[Any]:
-    return [check for check in result.checks if check.name == check_name and check.status == CheckStatus.FAILED]
 
 
 def _checks_named(result: ScanResult | ModelAuditResultModel, check_name: str) -> list[Any]:

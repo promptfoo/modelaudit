@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 
 from tests.cache_lifecycle import IsolatedCacheManager
+from tests.helpers.assertions import _failed_checks
 from tests.helpers.cache import assert_inconclusive_not_cached as _assert_inconclusive_aggregate_not_cached
 
 # Skip if msgpack is not available before importing it
@@ -412,9 +413,7 @@ def test_flax_msgpack_respects_file_size_limit(tmp_path: Path) -> None:
     result = FlaxMsgpackScanner(config={"max_file_read_size": 10}).scan(str(path))
 
     assert result.success is False
-    size_checks = [
-        check for check in result.checks if check.name == "File Size Limit" and check.status == CheckStatus.FAILED
-    ]
+    size_checks = _failed_checks(result, "File Size Limit")
     assert len(size_checks) == 1
 
 
@@ -531,11 +530,7 @@ def test_flax_msgpack_benign_trailing_dict_object_is_info_only(tmp_path: Path) -
 
     assert result.success is True
     assert result.metadata.get("msgpack_object_count") == 2
-    stream_checks = [
-        check
-        for check in result.checks
-        if check.name == "Msgpack Stream Integrity Check" and check.status == CheckStatus.FAILED
-    ]
+    stream_checks = _failed_checks(result, "Msgpack Stream Integrity Check")
     assert len(stream_checks) == 1
     assert stream_checks[0].severity == IssueSeverity.INFO
     assert stream_checks[0].details["trailing_objects_are_container_like"] is True
@@ -550,11 +545,7 @@ def test_flax_msgpack_scalar_trailing_junk_stays_warning(tmp_path: Path) -> None
     result = FlaxMsgpackScanner().scan(str(path))
 
     assert result.success is True
-    stream_checks = [
-        check
-        for check in result.checks
-        if check.name == "Msgpack Stream Integrity Check" and check.status == CheckStatus.FAILED
-    ]
+    stream_checks = _failed_checks(result, "Msgpack Stream Integrity Check")
     assert len(stream_checks) == 1
     assert stream_checks[0].severity == IssueSeverity.WARNING
     assert stream_checks[0].details["trailing_objects_are_container_like"] is False
@@ -586,12 +577,10 @@ def test_flax_msgpack_incomplete_trailing_object_fails_closed(
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert result.metadata["scan_outcome_reasons"] == [FlaxMsgpackScanner.TRUNCATED_STREAM_INCONCLUSIVE_REASON]
     assert any(
-        check.name == "Msgpack Parse Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["parse_error"] == "incomplete trailing msgpack object"
+        check.details["parse_error"] == "incomplete trailing msgpack object"
         and check.details["analysis_incomplete"] is True
-        and check.details["stream_size"] == len(payload)
-        for check in result.checks
+        and (check.details["stream_size"] == len(payload))
+        for check in _failed_checks(result, "Msgpack Parse Check")
     )
 
 
@@ -672,11 +661,7 @@ def test_flax_msgpack_caps_trailing_stream_object_count(tmp_path: Path) -> None:
     assert result.success is False
     assert result.metadata.get("operational_error") is True
     assert result.metadata.get("operational_error_reason") == "msgpack_stream_object_limit_exceeded"
-    object_limit_checks = [
-        check
-        for check in result.checks
-        if check.name == "Msgpack Stream Object Limit" and check.status == CheckStatus.FAILED
-    ]
+    object_limit_checks = _failed_checks(result, "Msgpack Stream Object Limit")
     assert len(object_limit_checks) == 1
     assert object_limit_checks[0].details["max_msgpack_stream_objects"] == 4
 
@@ -1250,10 +1235,7 @@ def test_flax_msgpack_decode_limit_is_inconclusive(tmp_path: Path) -> None:
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert FlaxMsgpackScanner.DECODE_LIMIT_INCONCLUSIVE_REASON in result.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "Msgpack Decode Budget"
-        and check.status == CheckStatus.FAILED
-        and check.details["analysis_incomplete"] is True
-        for check in result.checks
+        check.details["analysis_incomplete"] is True for check in _failed_checks(result, "Msgpack Decode Budget")
     )
 
 
@@ -1712,11 +1694,8 @@ def test_flax_msgpack_decode_limit_scans_visible_jax_transform_prefix(tmp_path: 
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     jax_checks = [
         check
-        for check in result.checks
-        if check.name == "JAX Transform Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details["transform"] == "jit_compile"
+        for check in _failed_checks(result, "JAX Transform Security Check")
+        if check.severity == IssueSeverity.CRITICAL and check.details["transform"] == "jit_compile"
     ]
     assert len(jax_checks) == 1
 
@@ -1730,11 +1709,8 @@ def test_flax_msgpack_scans_byte_encoded_jax_transform_metadata(tmp_path: Path) 
 
     assert result.success is False
     assert any(
-        check.name == "JAX Transform Security Check"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details["transform"] == "jit_compile"
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details["transform"] == "jit_compile"
+        for check in _failed_checks(result, "JAX Transform Security Check")
     )
 
 

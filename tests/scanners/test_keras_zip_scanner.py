@@ -40,6 +40,7 @@ from modelaudit.utils.file.hdf5 import (
 from modelaudit.utils.helpers import cache_decorator as cache_decorator_module
 from tests.cache_lifecycle import IsolatedCacheManager
 from tests.helpers import create_mock_onnx, prefix_mock_onnx_with_unknown_field
+from tests.helpers.assertions import _failed_checks
 from tests.helpers.cache import assert_inconclusive_not_cached as _assert_inconclusive_keras_zip_scan_not_cached
 from tests.helpers.scanners import assert_preflighted_archive_survives_replacement
 
@@ -428,10 +429,7 @@ class TestKerasZipScanner:
         assert cve_issues[0].details["keras_version"] == "3.12.1"
         assert cve_issues[0].details["parse_status"] == "metadata_non_vulnerable"
         assert cve_issues[0].details["metadata_only_assessment"] is True
-        assert any(
-            check.name == "HDF5 External Weight Reference Metadata Check" and check.status == CheckStatus.FAILED
-            for check in result.checks
-        )
+        assert _failed_checks(result, "HDF5 External Weight Reference Metadata Check")
         assert not any(
             check.name == "HDF5 External Weight Reference Version Check" and check.status == CheckStatus.PASSED
             for check in result.checks
@@ -1036,11 +1034,8 @@ class TestKerasZipScanner:
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert reason in result.metadata["scan_outcome_reasons"]
         assert any(
-            check.name == "Embedded Weights H5PY Library Check"
-            and check.status == CheckStatus.FAILED
-            and check.details["entry"] == "model.weights.h5"
-            and check.details["scan_outcome_reason"] == reason
-            for check in result.checks
+            check.details["entry"] == "model.weights.h5" and check.details["scan_outcome_reason"] == reason
+            for check in _failed_checks(result, "Embedded Weights H5PY Library Check")
         )
         assert not any(issue.severity in (IssueSeverity.WARNING, IssueSeverity.CRITICAL) for issue in result.issues)
 
@@ -1241,11 +1236,8 @@ class TestKerasZipScanner:
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert reason in result.metadata["scan_outcome_reasons"]
         assert any(
-            check.name == "Embedded Weights H5PY Library Check"
-            and check.status == CheckStatus.FAILED
-            and check.details["hdf5_signature_offset"] == 512
-            and check.details["scan_outcome_reason"] == reason
-            for check in result.checks
+            check.details["hdf5_signature_offset"] == 512 and check.details["scan_outcome_reason"] == reason
+            for check in _failed_checks(result, "Embedded Weights H5PY Library Check")
         )
         assert not any(check.name == "H5PY Library Check" for check in result.checks)
         assert not any(issue.severity in (IssueSeverity.WARNING, IssueSeverity.CRITICAL) for issue in result.issues)
@@ -1838,9 +1830,7 @@ class TestKerasZipScanner:
         assert result.has_errors is False
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert "keras_zip_config_missing" in result.metadata["scan_outcome_reasons"]
-        assert any(
-            check.name == "Keras ZIP Format Check" and check.status == CheckStatus.FAILED for check in result.checks
-        )
+        assert _failed_checks(result, "Keras ZIP Format Check")
 
     def test_recursive_member_scan_reuses_preflighted_archive_after_path_replacement(
         self,
@@ -2126,11 +2116,8 @@ class TestKerasZipScanner:
         result = KerasZipScanner({"max_embedded_weights_bytes": 1024}).scan(str(keras_path))
 
         assert any(
-            check.name == "Compression Ratio Check"
-            and check.status == CheckStatus.FAILED
-            and check.details["entry"] == "model.weights.h5"
-            and check.rule_code == "S410"
-            for check in result.checks
+            check.details["entry"] == "model.weights.h5" and check.rule_code == "S410"
+            for check in _failed_checks(result, "Compression Ratio Check")
         )
 
     def test_configured_recursive_member_skip_is_never_clean(self, tmp_path: Path) -> None:
@@ -2144,10 +2131,8 @@ class TestKerasZipScanner:
         assert result.success is False
         assert "zip_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
         assert any(
-            check.name == "ZIP Member Analysis Coverage"
-            and check.status == CheckStatus.FAILED
-            and check.details["entry"] == "metadata.json"
-            for check in result.checks
+            check.details["entry"] == "metadata.json"
+            for check in _failed_checks(result, "ZIP Member Analysis Coverage")
         )
 
     def test_embedded_weights_size_limit_runs_without_h5py(
@@ -2527,9 +2512,7 @@ class TestKerasZipScanner:
         assert result.success is False
         assert result.metadata.get("model_class") == "Sequential"
         assert "keras_version" not in result.metadata
-        assert any(
-            check.name == "MXNet Symbol Routing" and check.status == CheckStatus.FAILED for check in result.checks
-        )
+        assert _failed_checks(result, "MXNet Symbol Routing")
         assert not any(issue.severity in (IssueSeverity.WARNING, IssueSeverity.CRITICAL) for issue in result.issues)
 
     def test_scan_validates_symlink_metadata_before_skipping_recursive_content(self, tmp_path: Path) -> None:
@@ -2545,10 +2528,7 @@ class TestKerasZipScanner:
         result = scanner.scan(str(keras_path))
 
         assert any(
-            check.name == "Symlink Safety Validation"
-            and check.status == CheckStatus.FAILED
-            and check.details["entry"] == "metadata.json"
-            for check in result.checks
+            check.details["entry"] == "metadata.json" for check in _failed_checks(result, "Symlink Safety Validation")
         )
 
     def test_scan_recurses_pickle_payload_disguised_as_metadata(self, tmp_path: Path) -> None:
@@ -2647,9 +2627,7 @@ class TestKerasZipScanner:
         result = KerasZipScanner().scan(str(keras_path))
 
         assert result.success is False
-        assert any(
-            check.name == "MXNet Symbol Routing" and check.status == CheckStatus.FAILED for check in result.checks
-        )
+        assert _failed_checks(result, "MXNet Symbol Routing")
 
     def test_scan_fails_closed_for_mxnet_nodes_after_visible_head_metadata_padding(
         self,
@@ -2702,9 +2680,7 @@ class TestKerasZipScanner:
         result = KerasZipScanner().scan(str(keras_path))
 
         assert result.success is False
-        assert any(
-            check.name == "MXNet Symbol Routing" and check.status == CheckStatus.FAILED for check in result.checks
-        )
+        assert _failed_checks(result, "MXNet Symbol Routing")
 
     def test_oversized_root_weights_skip_does_not_hide_nested_pickle_weights(self, tmp_path: Path) -> None:
         nested_path = tmp_path / "payload.zip"
@@ -2775,12 +2751,10 @@ class TestKerasZipScanner:
         result = KerasZipScanner().scan(str(create_configured_keras_zip(tmp_path, config)))
 
         assert any(
-            check.name == "Lambda Layer Module Reference Check"
-            and check.status == CheckStatus.FAILED
-            and check.severity == IssueSeverity.CRITICAL
+            check.severity == IssueSeverity.CRITICAL
             and check.details.get("module") == module_name
-            and check.details.get("function") == "system"
-            for check in result.checks
+            and (check.details.get("function") == "system")
+            for check in _failed_checks(result, "Lambda Layer Module Reference Check")
         )
 
     @pytest.mark.parametrize(
@@ -2833,12 +2807,10 @@ class TestKerasZipScanner:
         result = KerasZipScanner().scan(str(create_configured_keras_zip(tmp_path, config)))
 
         assert any(
-            check.name == "Lambda Layer Module Reference Check"
-            and check.status == CheckStatus.FAILED
-            and check.severity == IssueSeverity.CRITICAL
+            check.severity == IssueSeverity.CRITICAL
             and check.details.get("module") == module_name
-            and check.details.get("function") == function_name
-            for check in result.checks
+            and (check.details.get("function") == function_name)
+            for check in _failed_checks(result, "Lambda Layer Module Reference Check")
         )
 
     @pytest.mark.parametrize(
@@ -3443,9 +3415,7 @@ class TestKerasZipScanner:
 
         result = KerasZipScanner().scan(str(archive_path))
 
-        assert not any(
-            check.name == "Executable File Detection" and check.status == CheckStatus.FAILED for check in result.checks
-        )
+        assert not _failed_checks(result, "Executable File Detection")
 
     def test_configured_classes_apply_to_the_root_and_single_layer(self, tmp_path: Path) -> None:
         config = {"class_name": "Sequential", "config": {"layer": {"class_name": "Dense", "name": "single"}}}
@@ -3545,10 +3515,8 @@ class TestKerasZipScanner:
         result = KerasZipScanner().scan(str(keras_path))
 
         assert any(
-            check.name == "Custom Layer Class Detection"
-            and check.status == CheckStatus.FAILED
-            and check.details.get("layer_class") == "MaliciousLayer"
-            for check in result.checks
+            check.details.get("layer_class") == "MaliciousLayer"
+            for check in _failed_checks(result, "Custom Layer Class Detection")
         )
 
     def test_wrapped_layer_config_backward_layer_scans_nested_custom_layer(self, tmp_path: Path) -> None:
@@ -3586,10 +3554,8 @@ class TestKerasZipScanner:
 
         assert result.metadata["model_class"] == "Functional"
         assert any(
-            check.name == "Custom Layer Class Detection"
-            and check.status == CheckStatus.FAILED
-            and check.details.get("layer_class") == "MaliciousRecurrentLayer"
-            for check in result.checks
+            check.details.get("layer_class") == "MaliciousRecurrentLayer"
+            for check in _failed_checks(result, "Custom Layer Class Detection")
         )
         assert determine_exit_code(audit_result) == 1
 
@@ -3627,10 +3593,8 @@ class TestKerasZipScanner:
         result = KerasZipScanner().scan(str(keras_path))
 
         assert any(
-            check.name == "Custom Layer Class Detection"
-            and check.status == CheckStatus.FAILED
-            and check.details.get("layer_class") == "MaliciousCell"
-            for check in result.checks
+            check.details.get("layer_class") == "MaliciousCell"
+            for check in _failed_checks(result, "Custom Layer Class Detection")
         )
 
     @pytest.mark.parametrize(
@@ -3655,10 +3619,7 @@ class TestKerasZipScanner:
 
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert "keras_zip_wrapped_layer_invalid_type" in result.metadata["scan_outcome_reasons"]
-        assert any(
-            check.name == "Wrapped Layer Type Validation" and check.status == CheckStatus.FAILED
-            for check in result.checks
-        )
+        assert _failed_checks(result, "Wrapped Layer Type Validation")
         assert determine_exit_code(audit_result) == expected_exit_code
 
     def test_qualified_safe_wrapper_layer_does_not_raise_custom_layer_warning(self, tmp_path: Path) -> None:
@@ -3771,9 +3732,7 @@ class TestKerasZipScanner:
             issue.details.get("cve_id") == "CVE-2024-3660" and issue.details.get("layer_name") == "nested_lambda"
             for issue in result.issues
         )
-        assert not any(
-            check.name == "Subclassed Model Detection" and check.status == CheckStatus.FAILED for check in result.checks
-        )
+        assert not _failed_checks(result, "Subclassed Model Detection")
         assert determine_exit_code(audit_result) == 1
 
     def test_untrusted_qualified_nested_model_still_scans_nested_lambda(self, tmp_path: Path) -> None:
@@ -3823,10 +3782,7 @@ class TestKerasZipScanner:
 
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert "keras_zip_wrapped_layer_structure_invalid" in result.metadata["scan_outcome_reasons"]
-        assert any(
-            check.name == "Wrapped Layer Structure Validation" and check.status == CheckStatus.FAILED
-            for check in result.checks
-        )
+        assert _failed_checks(result, "Wrapped Layer Structure Validation")
         assert determine_exit_code(audit_result) == 2
 
     @pytest.mark.parametrize(
@@ -3857,11 +3813,8 @@ class TestKerasZipScanner:
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert "keras_zip_wrapped_layer_invalid_type" in result.metadata["scan_outcome_reasons"]
         assert any(
-            check.name == "Wrapped Layer Type Validation"
-            and check.status == CheckStatus.FAILED
-            and check.details.get("config_key") == config_key
-            and check.details.get("actual_type") == "NoneType"
-            for check in result.checks
+            check.details.get("config_key") == config_key and check.details.get("actual_type") == "NoneType"
+            for check in _failed_checks(result, "Wrapped Layer Type Validation")
         )
         assert determine_exit_code(audit_result) == 2
 
@@ -3894,10 +3847,8 @@ class TestKerasZipScanner:
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert "keras_zip_wrapped_layer_required_config_missing" in result.metadata["scan_outcome_reasons"]
         assert any(
-            check.name == "Wrapped Layer Config Validation"
-            and check.status == CheckStatus.FAILED
-            and check.details.get("config_key") == config_key
-            for check in result.checks
+            check.details.get("config_key") == config_key
+            for check in _failed_checks(result, "Wrapped Layer Config Validation")
         )
         assert determine_exit_code(audit_result) == 2
 
@@ -4018,10 +3969,8 @@ class TestKerasZipScanner:
         assert metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert "keras_zip_nested_layer_depth_exceeded" in metadata["scan_outcome_reasons"]
         assert any(
-            c.name == "Nested Layer Depth Validation"
-            and c.status == CheckStatus.FAILED
-            and (c.details["actual_depth"], c.details["max_nested_layer_depth"]) == (depth + 1, depth)
-            for c in result.checks
+            (c.details["actual_depth"], c.details["max_nested_layer_depth"]) == (depth + 1, depth)
+            for c in _failed_checks(result, "Nested Layer Depth Validation")
         )
         if malicious:
             assert any(
@@ -4062,11 +4011,8 @@ class TestKerasZipScanner:
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert "keras_zip_nested_layer_item_limit_exceeded" in result.metadata["scan_outcome_reasons"]
         assert any(
-            check.name == "Nested Layer Item Limit"
-            and check.status == CheckStatus.FAILED
-            and check.details.get("actual_items") == 3
-            and check.details.get("max_nested_layer_items") == 2
-            for check in result.checks
+            check.details.get("actual_items") == 3 and check.details.get("max_nested_layer_items") == 2
+            for check in _failed_checks(result, "Nested Layer Item Limit")
         )
         assert determine_exit_code(audit_result) == 2
         _assert_inconclusive_keras_zip_scan_not_cached(
@@ -5974,11 +5920,7 @@ class TestKerasZipConfigTraversalBudget:
         assert cve_issues[0].severity == IssueSeverity.CRITICAL
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert "keras_zip_config_traversal_depth_exceeded" in result.metadata["scan_outcome_reasons"]
-        budget_checks = [
-            check
-            for check in result.checks
-            if check.name == "Config Traversal Depth Limit" and check.status == CheckStatus.FAILED
-        ]
+        budget_checks = _failed_checks(result, "Config Traversal Depth Limit")
         assert len(budget_checks) == 1
         assert budget_checks[0].details["scan_outcome_reason"] == "keras_zip_config_traversal_depth_exceeded"
 
@@ -7332,4 +7274,4 @@ def _assert_ambiguous_mxnet_metadata(
     result = KerasZipScanner().scan(str(keras_path))
 
     assert result.success is False
-    assert any(check.name == "MXNet Symbol Routing" and check.status == CheckStatus.FAILED for check in result.checks)
+    assert _failed_checks(result, "MXNet Symbol Routing")

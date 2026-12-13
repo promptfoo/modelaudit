@@ -43,6 +43,7 @@ from modelaudit.scanners.safetensors_scanner import (
     _safetensors_name_preview,
 )
 from tests.cache_lifecycle import IsolatedCacheManager
+from tests.helpers.assertions import _failed_checks
 
 CYRILLIC_SMALL_A = chr(0x0430)
 FULLWIDTH_PERCENT = chr(0xFF05)
@@ -452,10 +453,7 @@ def test_tensor_cardinality_limit_still_reports_custom_metadata_attacks(tmp_path
         "Metadata Pattern Check",
     }.issubset({check.name for check in result.checks if check.status == CheckStatus.FAILED})
     assert "tensor_name_injection_count" not in result.metadata
-    assert any(
-        check.name == "SafeTensors Tensor Cardinality Limit" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "SafeTensors Tensor Cardinality Limit")
 
 
 def test_tensor_cardinality_limit_keeps_benign_custom_metadata_clean(tmp_path: Path) -> None:
@@ -469,10 +467,7 @@ def test_tensor_cardinality_limit_keeps_benign_custom_metadata_clean(tmp_path: P
 
     assert result.success is False
     assert result.metadata["custom_metadata_security_flags"] == []
-    assert any(
-        check.name == "SafeTensors Tensor Cardinality Limit" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "SafeTensors Tensor Cardinality Limit")
     assert not [
         check
         for check in result.checks
@@ -720,9 +715,7 @@ def test_empty_tensor_offset_sort_matches_safetensors(tmp_path: Path) -> None:
 
     assert result.success is True
     assert result.metadata.get("scan_outcome") != "inconclusive"
-    assert not any(
-        check.status == CheckStatus.FAILED and check.name == "Offset Continuity Check" for check in result.checks
-    )
+    assert not _failed_checks(result, "Offset Continuity Check")
     assert determine_exit_code(aggregate) == 0
 
 
@@ -753,12 +746,7 @@ def test_shape_size_overflow_cannot_be_masked_by_zero_dimension(
 
     assert result.success is False
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert any(
-        check.name == "Tensor Size Computation Check"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("shape") == shape
-        for check in result.checks
-    )
+    assert any(check.details.get("shape") == shape for check in _failed_checks(result, "Tensor Size Computation Check"))
 
 
 def test_zero_before_large_dimensions_remains_valid_empty_shape(tmp_path: Path) -> None:
@@ -807,11 +795,8 @@ def test_offsets_must_fit_native_usize(tmp_path: Path, monkeypatch: pytest.Monke
 
     assert result.success is False
     assert any(
-        check.name == "Tensor Offset Validation"
-        and check.status == CheckStatus.FAILED
-        and check.severity == IssueSeverity.CRITICAL
-        and check.details.get("max_platform_offset") == 3
-        for check in result.checks
+        check.severity == IssueSeverity.CRITICAL and check.details.get("max_platform_offset") == 3
+        for check in _failed_checks(result, "Tensor Offset Validation")
     )
 
 
@@ -836,20 +821,13 @@ def _assert_suspicious_long_license_finding(result: ScanResult) -> None:
 
 
 def _assert_failed_license_length_check(result: ScanResult) -> None:
-    assert any(
-        check.name == "Metadata Length Check"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("key") == "license"
-        for check in result.checks
-    )
+    assert any(check.details.get("key") == "license" for check in _failed_checks(result, "Metadata Length Check"))
 
 
 def _assert_failed_license_pattern(result: ScanResult, pattern: str) -> None:
     assert any(
-        check.name == "Metadata Pattern Check"
-        and check.status == CheckStatus.FAILED
-        and check.details == {"key": "license", "pattern": pattern}
-        for check in result.checks
+        check.details == {"key": "license", "pattern": pattern}
+        for check in _failed_checks(result, "Metadata Pattern Check")
     )
 
 
@@ -1040,17 +1018,9 @@ def test_license_metadata_executable_content_is_not_suppressed(tmp_path: Path) -
         "suspicious_pattern",
         "unusually_long_value",
     }
-    assert any(
-        check.name == "SafeTensors Code Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "SafeTensors Code Injection Detection")
     _assert_failed_license_length_check(result)
-    assert any(
-        check.name == "Metadata Pattern Check"
-        and check.status == CheckStatus.FAILED
-        and check.details.get("key") == "license"
-        for check in result.checks
-    )
+    assert any(check.details.get("key") == "license" for check in _failed_checks(result, "Metadata Pattern Check"))
 
 
 @pytest.mark.parametrize(
@@ -1109,10 +1079,7 @@ def test_safetensors_metadata_outbound_call_is_reported(tmp_path: Path) -> None:
     )
 
     assert "code_injection" in result.metadata["custom_metadata_security_flags"]
-    assert any(
-        check.name == "SafeTensors Code Injection Detection" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "SafeTensors Code Injection Detection")
 
 
 def test_safetensors_metadata_url_credentials_are_reported(tmp_path: Path) -> None:
@@ -1122,10 +1089,7 @@ def test_safetensors_metadata_url_credentials_are_reported(tmp_path: Path) -> No
 
     assert "credential_exposure" in result.metadata["custom_metadata_security_flags"]
     assert any(
-        check.name == "SafeTensors Metadata URL Credential Check"
-        and check.status == CheckStatus.FAILED
-        and check.details["url"] == url
-        for check in result.checks
+        check.details["url"] == url for check in _failed_checks(result, "SafeTensors Metadata URL Credential Check")
     )
 
 
@@ -1144,11 +1108,7 @@ def test_license_metadata_short_trusted_url_is_not_suspicious(tmp_path: Path, ur
     aggregate = scan_model_directory_or_file(str(file_path), cache_scan_results=False)
 
     assert direct.metadata["custom_metadata_security_flags"] == []
-    assert not [
-        check
-        for check in direct.checks
-        if check.name == "Metadata Pattern Check" and check.status == CheckStatus.FAILED
-    ]
+    assert not _failed_checks(direct, "Metadata Pattern Check")
     assert not [issue for issue in direct.issues if issue.rule_code == "S905"]
     assert not [issue for issue in aggregate.issues if issue.rule_code == "S905"]
 
@@ -1180,11 +1140,7 @@ def test_license_metadata_mixed_case_trusted_url_is_not_suspicious(tmp_path: Pat
 
     assert result.success is True
     assert result.metadata["custom_metadata_security_flags"] == []
-    assert not [
-        check
-        for check in result.checks
-        if check.name == "Metadata Pattern Check" and check.status == CheckStatus.FAILED
-    ]
+    assert not _failed_checks(result, "Metadata Pattern Check")
     assert not [issue for issue in result.issues if issue.rule_code == "S905"]
 
 
@@ -1972,10 +1928,8 @@ def test_malicious_long_non_license_metadata_still_reports_length(tmp_path: Path
 
     assert result.metadata["custom_metadata_security_flags"] == ["unusually_long_value"]
     assert any(
-        check.name == "Metadata Length Check"
-        and check.status == CheckStatus.FAILED
-        and check.details == {"key": "payload", "length": 1001, "threshold": 1000}
-        for check in result.checks
+        check.details == {"key": "payload", "length": 1001, "threshold": 1000}
+        for check in _failed_checks(result, "Metadata Length Check")
     )
 
 
@@ -1993,10 +1947,7 @@ def test_malformed_safetensors_custom_metadata_is_inconclusive(tmp_path: Path, c
     assert result.metadata["custom_metadata_valid"] is False
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "safetensors_structure_validation_failed" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "SafeTensors Metadata Structure Validation" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "SafeTensors Metadata Structure Validation")
 
 
 @pytest.mark.parametrize(
@@ -2251,10 +2202,8 @@ def test_invalid_utf8_license_metadata_is_inconclusive(tmp_path: Path) -> None:
     assert direct.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "safetensors_header_validation_failed" in direct.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "SafeTensors JSON Parse"
-        and check.status == CheckStatus.FAILED
-        and check.details["exception_type"] == "UnicodeDecodeError"
-        for check in direct.checks
+        check.details["exception_type"] == "UnicodeDecodeError"
+        for check in _failed_checks(direct, "SafeTensors JSON Parse")
     )
 
 
@@ -2275,10 +2224,8 @@ def test_duplicate_safetensors_metadata_keys_fail_closed(tmp_path: Path) -> None
     assert direct.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "safetensors_header_validation_failed" in direct.metadata["scan_outcome_reasons"]
     assert any(
-        check.name == "SafeTensors Duplicate Key Detection"
-        and check.status == CheckStatus.FAILED
-        and check.details["duplicate_keys"] == ["license"]
-        for check in direct.checks
+        check.details["duplicate_keys"] == ["license"]
+        for check in _failed_checks(direct, "SafeTensors Duplicate Key Detection")
     )
 
 
@@ -2389,9 +2336,7 @@ def test_unclaimed_safetensors_data_is_inconclusive_not_clean(tmp_path: Path) ->
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "safetensors_structure_validation_failed" in result.metadata["scan_outcome_reasons"]
     assert not any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
-    assert any(
-        check.name == "Tensor Data Coverage Check" and check.status == CheckStatus.FAILED for check in result.checks
-    )
+    assert _failed_checks(result, "Tensor Data Coverage Check")
 
 
 def test_unclaimed_safetensors_data_returns_exit2(tmp_path: Path) -> None:
@@ -2417,10 +2362,7 @@ def test_malformed_data_offsets_are_inconclusive_not_scanner_crash(tmp_path: Pat
     assert result.has_errors is False
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "safetensors_structure_validation_failed" in result.metadata["scan_outcome_reasons"]
-    assert any(
-        check.name == "Tensor Offset Structure Validation" and check.status == CheckStatus.FAILED
-        for check in result.checks
-    )
+    assert _failed_checks(result, "Tensor Offset Structure Validation")
     assert not any("Error scanning SafeTensors file" in issue.message for issue in result.issues)
 
 
@@ -2607,9 +2549,7 @@ def test_subbyte_dtype_requires_byte_aligned_tensor(tmp_path: Path, dtype: str) 
     assert direct.scanner_name == "safetensors"
     assert direct.success is False
     assert direct.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert any(
-        check.name == "Tensor Size Computation Check" and check.status == CheckStatus.FAILED for check in direct.checks
-    )
+    assert _failed_checks(direct, "Tensor Size Computation Check")
     assert determine_exit_code(aggregate) == 2
 
 
@@ -2778,16 +2718,8 @@ def test_safetensors_benign_path_like_metadata_not_flagged(tmp_path: Path) -> No
 
     result = SafeTensorsScanner().scan(str(file_path))
 
-    assert not [
-        check
-        for check in result.checks
-        if check.name == "SafeTensors Path Traversal Detection" and check.status == CheckStatus.FAILED
-    ]
-    assert not [
-        check
-        for check in result.checks
-        if check.name == "Metadata Code Pattern Check" and check.status == CheckStatus.FAILED
-    ]
+    assert not _failed_checks(result, "SafeTensors Path Traversal Detection")
+    assert not _failed_checks(result, "Metadata Code Pattern Check")
 
 
 def test_safetensors_traversal_metadata_still_detected(tmp_path: Path) -> None:
@@ -2802,11 +2734,7 @@ def test_safetensors_traversal_metadata_still_detected(tmp_path: Path) -> None:
 
     result = SafeTensorsScanner().scan(str(file_path))
 
-    traversal_checks = [
-        check
-        for check in result.checks
-        if check.name == "SafeTensors Path Traversal Detection" and check.status == CheckStatus.FAILED
-    ]
+    traversal_checks = _failed_checks(result, "SafeTensors Path Traversal Detection")
     assert traversal_checks
     assert any((check.details or {}).get("attack_type") == "path_traversal" for check in traversal_checks)
 
@@ -2820,11 +2748,7 @@ def test_metadata_windows_drive_path_no_code_pattern_false_positive(tmp_path: Pa
 
     result = SafeTensorsScanner().scan(str(file_path))
 
-    assert not [
-        check
-        for check in result.checks
-        if check.name == "Metadata Code Pattern Check" and check.status == CheckStatus.FAILED
-    ]
+    assert not _failed_checks(result, "Metadata Code Pattern Check")
 
 
 def test_mixed_suspicious_patterns(tmp_path: Path) -> None:
