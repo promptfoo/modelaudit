@@ -3444,6 +3444,45 @@ def _add_legacy_storage_pid_finding(result: ScanResult, *, key: str, location: s
     )
 
 
+def test_legacy_pytorch_annotation_skips_already_structured_findings(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = ScanResult("pickle")
+    _add_legacy_storage_pid_finding(result, key="0", location="model.pkl (pos 42)")
+
+    def unexpected_parse(_payload: bytes) -> None:
+        pytest.fail("No storage finding needs annotation")
+
+    monkeypatch.setattr(pickle_scanner, "_legacy_pytorch_storage_persistent_id_records", unexpected_parse)
+    PickleScanner._annotate_legacy_pytorch_storage_persistent_id_details_from_payload(result, b"N.")
+
+
+@pytest.mark.parametrize("issue_only", [False, True], ids=["check-only", "issue-only"])
+def test_legacy_pytorch_annotation_preserves_partial_evidence_at_offset(issue_only: bool) -> None:
+    offset = 17
+    prefix = b"\x80\x02" + _legacy_pytorch_storage_pid_tuple("0", 1)
+    result = ScanResult("pickle")
+    result.add_check(
+        name="Standalone Pickle Finding",
+        passed=False,
+        message="Persistent ID usage detected",
+        location=f"model.pkl (pos {offset + len(prefix)})",
+        details={"opcode": "BINPERSID", "pickle_rule_code": "PERSISTENT_ID"},
+        rule_code="S212",
+    )
+    if issue_only:
+        result.checks.clear()
+    else:
+        result.issues.clear()
+
+    PickleScanner._annotate_legacy_pytorch_storage_persistent_id_details_from_payload(
+        result, prefix + b"Q\xff", position_offset=offset
+    )
+
+    finding = result.issues[0] if issue_only else result.checks[0]
+    assert finding.details["pytorch_storage_persistent_id"] is True
+    assert finding.details["pytorch_storage_key"] == "0"
+    assert "trusted_legacy_pytorch_context" not in finding.details
+
+
 def _add_byte_storage_global_call_graph_finding(result: ScanResult, *, location: str) -> None:
     result.add_check(
         name="Standalone Pickle Finding",

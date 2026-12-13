@@ -120,6 +120,48 @@ def test_setitem_target_survives_many_stack_operations(tmp_path: Path) -> None:
     _require_system(_scan(tmp_path, payload))
 
 
+@pytest.mark.parametrize("updates", [b"h\x01h\x02s" * 64, b"(" + b"h\x01h\x02" * 64 + b"u"])
+def test_unknown_target_classifies_memoized_documentation_once(monkeypatch: pytest.MonkeyPatch, updates: bytes) -> None:
+    check = Mock(wraps=pickle_scanner._is_primarily_documentation)
+    monkeypatch.setattr(pickle_scanner, "_is_primarily_documentation", check)
+    # Slot zero belongs to a preceding stream. Replace slot two after repeated negative matches.
+    doc = _binunicode8("# _rebuild_tensor\n" * 64)
+    stream = b"h\x00" + SYSTEM_GLOBAL + b"q\x010" + doc + b"q\x020" + updates
+    analysis = pickle_scanner._analyze_pickle_setitem_entries(stream + REBUILD_KEY + b"q\x020" + b"h\x01h\x02s")
+    assert analysis.parse_incomplete and analysis.system and analysis.rebuild
+    assert check.call_count == 2
+
+
+def test_mixed_setitem_targets_keep_both_sources_in_one_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    analysis = Mock(wraps=pickle_scanner._analyze_pickle_setitem_entries)
+    monkeypatch.setattr(pickle_scanner, "_analyze_pickle_setitem_entries", analysis)
+    # Memoize the rebuild result, update the system result, then retrieve and update the rebuild result.
+    payload = b"\x80\x04" + REBUILD_RESULT + b"\x94" + SYSTEM_RESULT + SETITEM + b"h\x00" + SETITEM + b"."
+    result = _analyze_without_metadata(payload)
+    _require_system(result)
+    [attribution] = result.metadata["cve_attributions"]
+    assert attribution["patterns_matched"] == ["_rebuild_tensor", "SETITEM opcode"]
+    analysis.assert_called_once()
+
+
+@pytest.mark.parametrize("update", [REBUILD_KEY + SYSTEM_GLOBAL + b"s", b"(" + REBUILD_KEY + SYSTEM_GLOBAL + b"u"])
+def test_unknown_target_promotes_both_sources_only_on_parse_error(update: bytes) -> None:
+    prefix = pickle.dumps(None, protocol=4)
+    payload = prefix + b"\x80\x04h\x01" + update
+    assert not _issues(_analyze_without_metadata(payload + b"."))
+    result = _analyze_without_metadata(payload)
+    _require_system(result, index=1, offset=len(prefix), incomplete=True)
+    [attribution] = result.metadata["cve_attributions"]
+    assert attribution["patterns_matched"] == ["_rebuild_tensor", "SETITEM opcode"]
+
+
+def test_later_unknown_system_entry_preserves_confirmed_rebuild_until_parse_error() -> None:
+    prefix = b"\x80\x04" + REBUILD_RESULT + SETITEM + b"."
+    payload = prefix + b"\x80\x04h\x01" + KEY + SYSTEM_GLOBAL + b"s"
+    _require_rebuild(_analyze_without_metadata(payload + b"."))
+    _require_system(_analyze_without_metadata(payload), index=1, offset=len(prefix), incomplete=True)
+
+
 def test_escaped_globals_need_no_preexisting_opcode_or_import_metadata() -> None:
     update = b"S'key'\nS'value'\ns."
     _require_system(_analyze_without_metadata(b"S'\\x6f\\x73'\nS'\\x73ystem'\n\x93)R" + update))
