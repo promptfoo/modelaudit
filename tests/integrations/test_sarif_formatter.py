@@ -1232,13 +1232,13 @@ def test_bare_and_protocol_relative_opaque_source_text_redaction(text: str, expe
 def test_huggingface_acquisition_fingerprints_match_baseline(
     source: str, expected: tuple[str, str], scanned_artifact_count: int
 ) -> None:
-    from modelaudit.cli import _record_huggingface_acquisition_error, _ScanPathState
+    from modelaudit.cli import _record_huggingface_acquisition_error
     from modelaudit.models import ModelAuditResultModel, create_initial_audit_result
 
     # Captured from the parent before raw output changes, including punctuation.
     result = create_initial_audit_result()
     _record_huggingface_acquisition_error(
-        result, _ScanPathState(), path=source, error_msg="HTTP 503", scanned_artifact_count=scanned_artifact_count
+        result, path=source, error_msg="HTTP 503", scanned_artifact_count=scanned_artifact_count
     )
     for converted in [result, ModelAuditResultModel.model_validate_json(result.model_dump_json())]:
         sarif_result = _create_results(converted.issues)[0]

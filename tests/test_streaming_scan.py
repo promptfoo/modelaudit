@@ -966,7 +966,6 @@ def _missing_shard_result() -> tuple[ModelAuditResultModel, dict[str, dict[str, 
     result = create_initial_audit_result()
     result.files_scanned = 2
     result.success = False
-    result.has_errors = True
     targets: dict[str, dict[str, int | str]] = {}
     for index in (1, 2):
         path = f"stage-{index}/model-{index:05d}-of-00002.safetensors"
@@ -981,12 +980,13 @@ def _missing_shard_result() -> tuple[ModelAuditResultModel, dict[str, dict[str, 
     return result, targets
 
 
-def test_shard_reconciliation_removes_disproven_metadata_and_its_error() -> None:
+def test_shard_reconciliation_removes_disproven_metadata_and_restores_success() -> None:
     result, targets = _missing_shard_result()
 
-    _reconcile_cross_directory_shard_coverage(result, targets, missing_shard_errors_only=True)
+    _reconcile_cross_directory_shard_coverage(result, targets)
 
     assert result.has_errors is False
+    assert result.success is True
     assert determine_exit_code(result) == 0
     for path in targets:
         metadata = result.file_metadata[path].model_dump(exclude_none=True)
@@ -1008,7 +1008,9 @@ def test_shard_reconciliation_removes_disproven_metadata_and_its_error() -> None
         ("duplicate_shard_count", "duplicate_model_shard_targets", "duplicate"),
     ],
 )
+@pytest.mark.parametrize("existing_check", [False, True])
 def test_reconciled_shard_reports_secondary_gap_consistently(
+    existing_check: bool,
     count_field: str,
     remaining_reason: str,
     message: str,
@@ -1041,10 +1043,22 @@ def test_reconciled_shard_reports_secondary_gap_consistently(
     )
     result.checks = list(incomplete.checks)
     result.issues = list(incomplete.issues)
+    if existing_check:
+        # An existing check after the placeholder takes precedence, but its issue still needs replacement.
+        check = incomplete.checks[0].model_copy()
+        check.message = f"Existing gap: {message}"
+        check.details = {
+            "analysis_incomplete": True,
+            "scan_outcome": "inconclusive",
+            "scan_outcome_reason": remaining_reason,
+            "scan_outcome_reasons": [remaining_reason],
+        }
+        result.checks.append(check)
 
-    _reconcile_cross_directory_shard_coverage(result, targets, missing_shard_errors_only=True)
+    _reconcile_cross_directory_shard_coverage(result, targets)
 
     assert len(result.checks) == len(result.issues) == 1
+    assert result.checks[0].message.startswith("Existing gap:") is existing_check
     for item in (result.issues[0], result.checks[0]):
         assert message in item.message
         assert "missing_shard_count" not in item.details
@@ -1061,6 +1075,7 @@ def test_reconciled_shard_reports_secondary_gap_consistently(
 @pytest.mark.parametrize("failure", ["unattributed", "retained-issue", "other-file"])
 def test_shard_reconciliation_retains_independent_aggregate_errors(failure: str) -> None:
     result, targets = _missing_shard_result()
+    result.has_errors = failure != "other-file"
     if failure == "retained-issue":
         result.issues.append(
             Issue(message="Size limit exceeded", severity=IssueSeverity.INFO, details={"analysis_incomplete": True})
@@ -1071,11 +1086,7 @@ def test_shard_reconciliation_retains_independent_aggregate_errors(failure: str)
             operational_error=True, operational_error_reason="download_failed"
         )
 
-    reconciled = _reconcile_cross_directory_shard_coverage(
-        result,
-        targets,
-        missing_shard_errors_only=failure != "unattributed",
-    )
+    reconciled = _reconcile_cross_directory_shard_coverage(result, targets)
 
     assert reconciled
     assert result.has_errors is True

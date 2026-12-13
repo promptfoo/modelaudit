@@ -16,7 +16,7 @@ import unicodedata
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
-from typing import Any, NoReturn, cast
+from typing import Any, NoReturn, TypeGuard, cast
 
 import click
 from pydantic import TypeAdapter
@@ -41,18 +41,19 @@ from .config.local_config import find_local_config_for_paths
 from .core import (
     DVC_EXTERNAL_COVERED_DIRECTORIES_CONFIG_KEY,
     DVC_EXTERNAL_COVERED_PATHS_CONFIG_KEY,
+    _dvc_asset_covered,
     _make_trusted_stream_shard_root,
     _reconcile_cross_directory_shard_coverage,
+    _resolve_dvc_coverage_path,
+    _shard_family_has_incomplete_coverage,
     _snapshot_validated_shard_target,
     determine_exit_code,
     scan_model_directory_or_file,
 )
 from .core_results import (
     details_have_incomplete_coverage,
-    details_match_shard_family_paths,
     metadata_has_incomplete_coverage,
     record_details_have_incomplete_coverage,
-    records_have_incomplete_coverage_for_path,
     results_have_incomplete_coverage_under_directory,
     results_have_inconclusive_outcome,
 )
@@ -156,31 +157,23 @@ def _display_error(error: object, path: str) -> str:
     return _escape_terminal_text(str(error))
 
 
-def _preview_size_text(size_bytes: object) -> str:
-    """Return a stable human-readable byte size for dry-run previews."""
-    if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes <= 0:
+def _is_positive_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _preview_size_text(size_bytes: object, unknown_size_count: object = None) -> str:
+    """Show a lower bound when only some selected file sizes are known."""
+    if not _is_positive_int(size_bytes):
         return "Unknown size"
     if size_bytes >= 1024 * 1024 * 1024:
-        return f"{size_bytes / (1024 * 1024 * 1024):.2f} GB"
-    if size_bytes >= 1024 * 1024:
-        return f"{size_bytes / (1024 * 1024):.2f} MB"
-    if size_bytes >= 1024:
-        return f"{size_bytes / 1024:.2f} KB"
-    return f"{size_bytes} bytes"
-
-
-def _preview_inventory_size_text(size_bytes: object, unknown_size_count: object) -> str:
-    """Return a dry-run size string that marks incomplete selected-size inventory."""
-    if (
-        isinstance(size_bytes, int)
-        and not isinstance(size_bytes, bool)
-        and size_bytes > 0
-        and isinstance(unknown_size_count, int)
-        and not isinstance(unknown_size_count, bool)
-        and unknown_size_count > 0
-    ):
-        return f"At least {_preview_size_text(size_bytes)}"
-    return _preview_size_text(size_bytes)
+        text = f"{size_bytes / (1024 * 1024 * 1024):.2f} GB"
+    elif size_bytes >= 1024 * 1024:
+        text = f"{size_bytes / (1024 * 1024):.2f} MB"
+    elif size_bytes >= 1024:
+        text = f"{size_bytes / 1024:.2f} KB"
+    else:
+        text = f"{size_bytes} bytes"
+    return f"At least {text}" if _is_positive_int(unknown_size_count) else text
 
 
 def _build_huggingface_dry_run_preview(
@@ -227,15 +220,11 @@ def _format_huggingface_dry_run_preview_text(preview: dict[str, Any]) -> str:
     if "total_size_bytes" in preview or "size_bytes" in preview:
         lines.append(f"   Size: {_escape_terminal_text(preview.get('human_size', 'Unknown size'))}")
     inaccessible_gated_file_count = preview.get("inaccessible_gated_file_count")
-    if (
-        isinstance(inaccessible_gated_file_count, int)
-        and not isinstance(inaccessible_gated_file_count, bool)
-        and inaccessible_gated_file_count > 0
-    ):
+    if _is_positive_int(inaccessible_gated_file_count):
         gated_file_count = _escape_terminal_text(str(inaccessible_gated_file_count))
         lines.append(f"   Access: {gated_file_count} selected file(s) are gated/inaccessible")
     unknown_size_count = preview.get("unknown_size_count")
-    if isinstance(unknown_size_count, int) and not isinstance(unknown_size_count, bool) and unknown_size_count > 0:
+    if _is_positive_int(unknown_size_count):
         lines.append(f"   Access: {_escape_terminal_text(str(unknown_size_count))} selected file size(s) unavailable")
     lines.append(f"   Mode: {'Streaming dry run' if preview.get('mode') == 'streaming' else 'Dry run'}")
     lines.append("   Artifact downloads: 0")
@@ -257,19 +246,6 @@ def _is_huggingface_dry_run_preview_path(path: str) -> bool:
     return is_huggingface_file_url(path) or is_huggingface_url(path)
 
 
-def _remaining_huggingface_plan_timeout_seconds(plan: Any) -> float | None:
-    """Return the remaining plan deadline for follow-up metadata requests."""
-    raw_deadline = getattr(plan, "deadline", None)
-    deadline = raw_deadline if isinstance(raw_deadline, (int, float)) and not isinstance(raw_deadline, bool) else None
-    if deadline is None:
-        return None
-    remaining = float(deadline) - time.monotonic()
-    if remaining <= 0:
-        repo_id = getattr(plan, "repo_id", "repository")
-        raise TimeoutError(f"Hugging Face acquisition timed out for {repo_id}")
-    return remaining
-
-
 def _build_huggingface_model_dry_run_preview(path: str, runtime: "_ScanRuntimeConfig") -> dict[str, Any]:
     """Preview a Hugging Face repository scan without artifact downloads or scanners."""
     from .utils.sources.huggingface import (
@@ -278,37 +254,35 @@ def _build_huggingface_model_dry_run_preview(path: str, runtime: "_ScanRuntimeCo
         plan_huggingface_streaming_download,
     )
 
+    selection: dict[str, Any] = {"allow_content_probes": False}
     if runtime.scan_and_delete:
+        selection.update(
+            scannable_extensions=runtime.scannable_extensions,
+            scannable_filenames=runtime.scannable_filenames,
+            scannable_scanner_ids=runtime.scannable_scanner_ids,
+            include_all_files=runtime.hf_stream_include_all_files,
+        )
         plan = plan_huggingface_streaming_download(
             path,
             runtime.max_download_bytes,
             timeout_seconds=runtime.timeout,
-            scannable_extensions=runtime.scannable_extensions,
-            scannable_filenames=runtime.scannable_filenames,
-            scannable_scanner_ids=runtime.scannable_scanner_ids,
-            allow_content_probes=False,
-            include_all_files=runtime.hf_stream_include_all_files,
             _stream_safetensors_headers=True,
+            **selection,
         )
+        selection["streaming_selection"] = True
     else:
         plan = plan_huggingface_model_download(
-            path,
-            runtime.max_download_bytes,
-            timeout_seconds=runtime.timeout,
-            allow_content_probes=False,
+            path, runtime.max_download_bytes, timeout_seconds=runtime.timeout, **selection
         )
 
-    preview_timeout = _remaining_huggingface_plan_timeout_seconds(plan)
-    model_info_kwargs: dict[str, Any] = {"allow_content_probes": False}
-    if preview_timeout is not None:
-        model_info_kwargs["timeout_seconds"] = preview_timeout
-    if runtime.scan_and_delete:
-        model_info_kwargs["streaming_selection"] = True
-        model_info_kwargs["scannable_extensions"] = runtime.scannable_extensions
-        model_info_kwargs["scannable_filenames"] = runtime.scannable_filenames
-        model_info_kwargs["scannable_scanner_ids"] = runtime.scannable_scanner_ids
-        model_info_kwargs["include_all_files"] = runtime.hf_stream_include_all_files
-    model_info = get_model_info(path, **model_info_kwargs)
+    deadline = getattr(plan, "deadline", None)
+    if isinstance(deadline, (int, float)) and not isinstance(deadline, bool):
+        remaining = float(deadline) - time.monotonic()
+        if remaining <= 0:
+            repo_id = getattr(plan, "repo_id", "repository")
+            raise TimeoutError(f"Hugging Face acquisition timed out for {repo_id}")
+        selection["timeout_seconds"] = remaining
+    model_info = get_model_info(path, **selection)
     total_size = model_info.get("total_size")
     preserved_metadata: dict[str, Any] = {
         key: model_info[key]
@@ -335,7 +309,7 @@ def _build_huggingface_model_dry_run_preview(path: str, runtime: "_ScanRuntimeCo
             "total_size_bytes": total_size
             if isinstance(total_size, int) and not isinstance(total_size, bool)
             else None,
-            "human_size": _preview_inventory_size_text(total_size, model_info.get("unknown_size_count")),
+            "human_size": _preview_size_text(total_size, model_info.get("unknown_size_count")),
             "selected_file_count": len(plan.selected_files),
             "metadata_only": True,
             **preserved_metadata,
@@ -348,78 +322,42 @@ def _get_huggingface_file_metadata(
     revision: str,
     filename: str,
     *,
-    timeout_seconds: float | None = None,
+    timeout_seconds: float,
 ) -> dict[str, Any]:
     """Fetch direct Hugging Face file metadata without downloading file content."""
     try:
-        from huggingface_hub import HfApi
+        from huggingface_hub import HfApi  # noqa: F401
     except ImportError as exc:
         raise ImportError(
             "huggingface-hub package is required for HuggingFace URL support. "
             "Install with 'pip install modelaudit[huggingface]'"
         ) from exc
 
-    def remaining_request_timeout() -> float | None:
-        if deadline is None:
-            return None
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(f"Hugging Face acquisition timed out for {repo_id}")
-        return min(30.0, remaining)
+    deadline = time.monotonic() + timeout_seconds
+    from .utils.sources.huggingface import _huggingface_request_timeout, _run_huggingface_worker_with_deadline
 
-    deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
-    if deadline is not None:
-        from .utils.sources.huggingface import _run_huggingface_worker_with_deadline
-
-        worker_result = _run_huggingface_worker_with_deadline(
-            "get_path_sizes",
-            {
-                "repo_id": repo_id,
-                "filenames": [filename],
-                "requested_revision": revision,
-                "resolved_revision": None,
-                "request_timeout": remaining_request_timeout(),
-            },
-            deadline,
-            repo_id,
-        )
-        value = worker_result.get("value")
-        if not isinstance(value, dict):
-            raise RuntimeError(f"Hugging Face file metadata unavailable for {repo_id}/{filename} at {revision}")
-        resolved_revision = value.get("revision")
-        raw_sizes = value.get("sizes")
-        if not isinstance(raw_sizes, list):
-            raise RuntimeError(f"Hugging Face file metadata unavailable for {repo_id}/{filename} at {revision}")
-        file_size: int | None = None
-        found_file = False
-        for item in raw_sizes:
-            if not isinstance(item, dict) or item.get("path") != filename:
-                continue
-            found_file = True
-            raw_size = item.get("size")
-            file_size = (
-                raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
-            )
-            break
-        if not found_file:
-            raise FileNotFoundError(f"Hugging Face file metadata unavailable for {repo_id}/{filename} at {revision}")
-        bounded_metadata: dict[str, Any] = {"size_bytes": file_size}
-        if isinstance(resolved_revision, str) and resolved_revision and resolved_revision != revision:
-            bounded_metadata["resolved_revision"] = resolved_revision
-        return bounded_metadata
-
-    api = HfApi()
-    repo_info_kwargs: dict[str, Any] = {"revision": revision, "files_metadata": False}
-    repo_info = api.repo_info(repo_id, **repo_info_kwargs)
-    resolved_revision = getattr(repo_info, "sha", None)
-    metadata_revision = resolved_revision if isinstance(resolved_revision, str) and resolved_revision else revision
-    paths_info_kwargs: dict[str, Any] = {"revision": metadata_revision}
-    paths_info = api.get_paths_info(repo_id, [filename], **paths_info_kwargs)
-    file_info = next((item for item in paths_info if getattr(item, "path", None) == filename), None)
+    worker_result = _run_huggingface_worker_with_deadline(
+        "get_path_sizes",
+        {
+            "repo_id": repo_id,
+            "filenames": [filename],
+            "requested_revision": revision,
+            "resolved_revision": None,
+            "request_timeout": _huggingface_request_timeout(repo_id, deadline),
+        },
+        deadline,
+        repo_id,
+    )
+    value = worker_result.get("value")
+    unavailable = f"Hugging Face file metadata unavailable for {repo_id}/{filename} at {revision}"
+    if not isinstance(value, dict) or not isinstance(value.get("sizes"), list):
+        raise RuntimeError(unavailable)
+    file_info = next((item for item in value["sizes"] if isinstance(item, dict) and item.get("path") == filename), None)
     if file_info is None:
-        raise FileNotFoundError(f"Hugging Face file metadata unavailable for {repo_id}/{filename} at {revision}")
+        raise FileNotFoundError(unavailable)
 
-    raw_size = getattr(file_info, "size", None)
+    resolved_revision = value.get("revision")
+    raw_size = file_info.get("size")
     size_bytes = raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
     metadata: dict[str, Any] = {"size_bytes": size_bytes}
     if isinstance(resolved_revision, str) and resolved_revision and resolved_revision != revision:
@@ -440,7 +378,7 @@ def _build_huggingface_file_dry_run_preview(path: str, runtime: "_ScanRuntimeCon
     file_metadata = _get_huggingface_file_metadata(repo_id, revision, filename, timeout_seconds=runtime.timeout)
     size_bytes = file_metadata.get("size_bytes")
     size_limit = runtime.max_download_bytes
-    if isinstance(size_limit, int) and not isinstance(size_limit, bool) and size_limit > 0:
+    if _is_positive_int(size_limit):
         resolved_revision = file_metadata.get("resolved_revision")
         checked_revision = resolved_revision if isinstance(resolved_revision, str) else revision
         if not _is_huggingface_commit_sha(checked_revision):
@@ -1506,12 +1444,6 @@ class _ScanPathState:
     dvc_covered_directories: set[str] = field(default_factory=set)
     validated_shard_targets: ValidatedShardTargets = field(default_factory=dict)
     explicit_shard_family_groups: dict[str, str] = field(default_factory=dict)
-    has_errors_outside_reconciled_shards: bool = False
-
-    def mark_non_shard_error(self, audit_result: ModelAuditResultModel) -> None:
-        """Record an aggregate error that shard reconciliation does not own."""
-        self.has_errors_outside_reconciled_shards = True
-        audit_result.has_errors = True
 
     def record_dry_run_preview(self, preview: dict[str, Any]) -> None:
         """Record a source that was previewed without scanning."""
@@ -1527,11 +1459,6 @@ class _ScanPathState:
             and not audit_result.assets
             and not audit_result.scanner_names
         )
-
-    def record_non_shard_result_errors(self, scan_result: ModelAuditResultModel) -> None:
-        """Preserve errors from results that cannot join final CLI shard reconciliation."""
-        if scan_result.has_errors:
-            self.has_errors_outside_reconciled_shards = True
 
     def explicit_shard_family_group_for(self, path: str) -> str | None:
         """Return the opt-in family group only for an exact explicit file argument."""
@@ -1567,28 +1494,21 @@ class _ScanPathState:
                     continue
             self.validated_shard_targets.update(post_scan_target)
 
-    def track_streaming_paths_for_sbom(
+    def track_asset_paths_for_sbom(
         self,
-        streaming_result: ModelAuditResultModel,
-        fallback_path: str | None,
+        scan_result: ModelAuditResultModel,
+        fallback_path: str | None = None,
     ) -> None:
-        """Track concrete streamed artifact paths so SBOM includes all scanned components."""
+        """Use scanned assets for SBOM, falling back only to a missing stream path."""
         self.sbom_paths_resolved = True
         added_path = False
-        for asset in streaming_result.assets:
+        for asset in scan_result.assets:
             if asset.path:
                 self.scanned_paths.append(asset.path)
                 added_path = True
 
         if not added_path and fallback_path is not None and not os.path.exists(fallback_path):
             self.scanned_paths.append(fallback_path)
-
-    def track_directory_paths_for_sbom(self, scan_result: ModelAuditResultModel) -> None:
-        """Track completed directory scan assets, including an authoritative empty set."""
-        self.sbom_paths_resolved = True
-        for asset in scan_result.assets:
-            if asset.path:
-                self.scanned_paths.append(asset.path)
 
     def defer_temp_cleanup(self, temp_path: str | None, *, cache_enabled: bool, verbose: bool) -> None:
         """Track temporary artifacts for post-SBOM cleanup."""
@@ -1612,97 +1532,19 @@ class _ScanPathState:
         if scanner_policy.active:
             from modelaudit.scanners import get_scanner_for_file
 
-        def resolve_coverage_path(file_path: str | None, *, base: Path | None = None) -> Path | None:
-            if not isinstance(file_path, str):
-                return None
-            try:
-                path = Path(file_path)
-                if base is not None and not path.is_absolute():
-                    path = base / path
-                return path.resolve()
-            except (OSError, RuntimeError, ValueError):
-                return None
-
         def record_covered_file(file_path: str) -> None:
             if scanner_policy.active and get_scanner_for_file(file_path, config=scanner_config) is None:
                 return
-            resolved_path = resolve_coverage_path(file_path)
+            resolved_path = _resolve_dvc_coverage_path(file_path)
             if resolved_path is None:
                 return
             if not resolved_path.is_file():
                 return
             self.dvc_covered_paths.add(str(resolved_path))
 
-        def path_matches_shard_family(candidate_path: str | None, shard_paths: set[Path]) -> bool:
-            resolved_candidate = resolve_coverage_path(candidate_path)
-            if resolved_candidate is None:
-                return False
-            if resolved_candidate in shard_paths:
-                return True
-            if resolved_candidate.is_dir():
-                return any(shard_path.is_relative_to(resolved_candidate) for shard_path in shard_paths)
-            return False
-
-        def shard_family_has_incomplete_coverage(
-            shard_paths: set[Path],
-            *,
-            only_detected_shard_family: bool,
-        ) -> bool:
-            for metadata_path, metadata in scan_result.file_metadata.items():
-                if not (metadata.get("operational_error") is True or metadata_has_incomplete_coverage(metadata)):
-                    continue
-                if path_matches_shard_family(metadata_path, shard_paths):
-                    return True
-
-            incomplete_shard_checks = {
-                "Shard Scan",
-                "Sharded Model Coverage Check",
-                "Sharded Model Membership Check",
-            }
-            for records, allow_skipped_check_exemption in (
-                (scan_result.checks, True),
-                (scan_result.issues, False),
-            ):
-                for record in records:
-                    details = getattr(record, "details", None)
-                    details = details if isinstance(details, dict) else None
-                    if details is None:
-                        continue
-                    if not (
-                        details.get("operational_error") is True
-                        or record_details_have_incomplete_coverage(
-                            record,
-                            allow_skipped_check_exemption=allow_skipped_check_exemption,
-                        )
-                    ):
-                        continue
-                    if path_matches_shard_family(getattr(record, "location", None), shard_paths):
-                        return True
-                    if details_match_shard_family_paths(
-                        details,
-                        lambda candidate: path_matches_shard_family(candidate, shard_paths),
-                    ):
-                        return True
-                    if only_detected_shard_family and getattr(record, "name", None) in incomplete_shard_checks:
-                        return True
-
-            return False
-
         for asset in scan_result.assets:
-            if not asset.path or asset.type == "error":
-                continue
-            metadata = scan_result.file_metadata.get(asset.path)
-            if metadata is not None and (
-                metadata.get("operational_error") is True or metadata_has_incomplete_coverage(metadata)
-            ):
-                continue
-            if records_have_incomplete_coverage_for_path(
-                scan_result.checks,
-                asset.path,
-                allow_skipped_check_exemption=True,
-            ) or records_have_incomplete_coverage_for_path(scan_result.issues, asset.path):
-                continue
-            record_covered_file(asset.path)
+            if asset.path and asset.type != "error" and _dvc_asset_covered(scan_result, asset.path):
+                record_covered_file(asset.path)
 
         sharded_detection_families: list[tuple[list[Any], set[Path]]] = []
         for check in scan_result.checks:
@@ -1712,14 +1554,13 @@ class _ScanPathState:
             resolved_shard_paths = {
                 resolved_path
                 for shard_path in shard_paths
-                if isinstance(shard_path, str) and (resolved_path := resolve_coverage_path(shard_path)) is not None
+                if (resolved_path := _resolve_dvc_coverage_path(shard_path)) is not None
             }
             sharded_detection_families.append((shard_paths, resolved_shard_paths))
         only_detected_shard_family = len(sharded_detection_families) <= 1
         for shard_paths, resolved_shard_paths in sharded_detection_families:
-            if shard_family_has_incomplete_coverage(
-                resolved_shard_paths,
-                only_detected_shard_family=only_detected_shard_family,
+            if _shard_family_has_incomplete_coverage(
+                scan_result, resolved_shard_paths, only_detected_shard_family=only_detected_shard_family
             ):
                 continue
             for shard_path in shard_paths:
@@ -1865,7 +1706,6 @@ def _huggingface_acquisition_source_key(path: str, requested_revision: str | Non
 
 def _record_huggingface_acquisition_error(
     audit_result: ModelAuditResultModel,
-    path_state: _ScanPathState,
     *,
     path: str,
     error_msg: str,
@@ -1945,7 +1785,6 @@ def _record_huggingface_acquisition_error(
     )
     audit_result.has_errors = True
     audit_result.success = False
-    path_state.mark_non_shard_error(audit_result)
 
 
 def should_use_color() -> bool:
@@ -2284,9 +2123,11 @@ def _resolve_scan_paths(paths: tuple[str, ...], scan_start_time: float) -> list[
     return list(dict.fromkeys([*ordered_paths, *capped_dvc_paths]))
 
 
-def _build_user_scan_overrides(
+def _resolve_scan_runtime_config(
+    expanded_paths: list[str],
     *,
     format: str | None,
+    output: str | None,
     timeout: int | None,
     max_size: str | None,
     cache_dir: str | None,
@@ -2299,18 +2140,23 @@ def _build_user_scan_overrides(
     quiet: bool,
     scanners: tuple[str, ...],
     exclude_scanners: tuple[str, ...],
+    suppress: tuple[str, ...],
+    severity: tuple[str, ...],
     scan_start_time: float,
-) -> dict[str, Any]:
-    """Normalize scan command flags into config overrides."""
+) -> _ScanRuntimeConfig:
+    """Build the effective scan runtime settings and apply rule config."""
+    auto_defaults = generate_auto_defaults(expanded_paths)
     user_overrides: dict[str, Any] = {}
     if format is not None:
         user_overrides["format"] = format
     if timeout is not None:
         user_overrides["timeout"] = timeout
+    explicit_max_download_bytes = None
     if max_size is not None:
         try:
-            user_overrides["max_file_size"] = parse_size_string(max_size)
-            user_overrides["max_total_size"] = parse_size_string(max_size)
+            explicit_max_download_bytes = parse_size_string(max_size)
+            user_overrides["max_file_size"] = explicit_max_download_bytes
+            user_overrides["max_total_size"] = explicit_max_download_bytes
         except ValueError as exc:
             click.echo(f"Error parsing --max-size: {exc}", err=True)
             record_scan_failed(time.time() - scan_start_time, f"Invalid max-size: {exc}")
@@ -2352,48 +2198,6 @@ def _build_user_scan_overrides(
             flush_telemetry()
             sys.exit(2)
 
-    return user_overrides
-
-
-def _resolve_scan_runtime_config(
-    expanded_paths: list[str],
-    *,
-    format: str | None,
-    output: str | None,
-    timeout: int | None,
-    max_size: str | None,
-    cache_dir: str | None,
-    progress: bool,
-    no_cache: bool,
-    no_whitelist: bool,
-    stream: bool,
-    strict: bool,
-    verbose: bool,
-    quiet: bool,
-    scanners: tuple[str, ...],
-    exclude_scanners: tuple[str, ...],
-    suppress: tuple[str, ...],
-    severity: tuple[str, ...],
-    scan_start_time: float,
-) -> _ScanRuntimeConfig:
-    """Build the effective scan runtime settings and apply rule config."""
-    auto_defaults = generate_auto_defaults(expanded_paths)
-    user_overrides = _build_user_scan_overrides(
-        format=format,
-        timeout=timeout,
-        max_size=max_size,
-        cache_dir=cache_dir,
-        progress=progress,
-        no_cache=no_cache,
-        no_whitelist=no_whitelist,
-        stream=stream,
-        strict=strict,
-        verbose=verbose,
-        quiet=quiet,
-        scanners=scanners,
-        exclude_scanners=exclude_scanners,
-        scan_start_time=scan_start_time,
-    )
     config_values = apply_auto_overrides(user_overrides, auto_defaults)
 
     final_cache = config_values.get("use_cache", True)
@@ -2422,16 +2226,11 @@ def _resolve_scan_runtime_config(
             click.echo(style_text(f"Using local ModelAudit config: {local_config_path}", fg="cyan"))
             click.echo(style_text("Scan result cache disabled for this run.", fg="yellow"))
 
-    explicit_max_download_bytes = None
-    max_download_bytes = None
-    if max_size is not None:
-        with contextlib.suppress(ValueError):
-            explicit_max_download_bytes = parse_size_string(max_size)
-            max_download_bytes = explicit_max_download_bytes
-    else:
-        configured_max_file_size = config_values.get("max_file_size", 0)
-        if isinstance(configured_max_file_size, int) and configured_max_file_size > 0:
-            max_download_bytes = configured_max_file_size
+    # JFrog accepts only explicit download budgets. Other sources also use positive file defaults.
+    max_file_size = config_values.get("max_file_size", 0)
+    max_download_bytes = explicit_max_download_bytes
+    if max_download_bytes is None and isinstance(max_file_size, int) and max_file_size > 0:
+        max_download_bytes = max_file_size
 
     scanner_selection = config_values.get(SCANNER_SELECTION_CONFIG_KEY)
     scanner_policy = policy_from_config(config_values)
@@ -2452,7 +2251,6 @@ def _resolve_scan_runtime_config(
         selected_scanner_filenames(scanner_policy, conservative=True) if scanner_policy.active else None
     )
     scannable_scanner_ids = scanner_policy.enabled_scanner_ids if scanner_policy.active else None
-    hf_stream_include_all_files = not scanner_policy.active or scannable_extensions is None
 
     return _ScanRuntimeConfig(
         config=config_values,
@@ -2465,7 +2263,7 @@ def _resolve_scan_runtime_config(
         selective_download=config_values.get("selective_download", True),
         stream_analysis=config_values.get("stream_analysis", False),
         scan_and_delete=config_values.get("scan_and_delete", False),
-        max_file_size=config_values.get("max_file_size", 0),
+        max_file_size=max_file_size,
         max_total_size=config_values.get("max_total_size", 0),
         skip_non_model_files=config_values.get("skip_non_model_files", True),
         strict_license=config_values.get("strict_license", False),
@@ -2481,32 +2279,44 @@ def _resolve_scan_runtime_config(
         pytorch_hub_scannable_extensions=pytorch_hub_scannable_extensions,
         scannable_filenames=scannable_filenames,
         scannable_scanner_ids=scannable_scanner_ids,
-        hf_stream_include_all_files=hf_stream_include_all_files,
+        hf_stream_include_all_files=scannable_extensions is None,
     )
 
 
-def _scanner_policy_overrides(runtime: _ScanRuntimeConfig) -> dict[str, Any]:
-    """Forward explicit scanner policies through local, remote, and streaming scans."""
-    overrides: dict[str, Any] = {}
-    if runtime.scanner_selection is not None:
-        overrides[SCANNER_SELECTION_CONFIG_KEY] = runtime.scanner_selection
-    if "tokenizer_audit" in runtime.config:
-        overrides["tokenizer_audit"] = runtime.config["tokenizer_audit"]
-    return overrides
+def _download_filters(runtime: _ScanRuntimeConfig) -> dict[str, Any]:
+    """Pass explicit file filters, including empty sets, to selective downloads."""
+    filters: dict[str, Any] = {}
+    if runtime.scannable_extensions is not None:
+        filters["scannable_extensions"] = runtime.scannable_extensions
+    if runtime.scannable_filenames is not None:
+        filters["scannable_filenames"] = runtime.scannable_filenames
+    return filters
 
 
-def _streaming_scan_options(runtime: _ScanRuntimeConfig, blacklist: tuple[str, ...]) -> dict[str, Any]:
-    """Return the common scanner options without source-specific streaming controls."""
-    return {
+def _common_scan_options(runtime: _ScanRuntimeConfig, blacklist: tuple[str, ...]) -> dict[str, Any]:
+    """Build fresh options supported by every scan entry point, including MLflow."""
+    options: dict[str, Any] = {
+        "timeout": runtime.timeout,
         "blacklist_patterns": list(blacklist) if blacklist else None,
         "max_file_size": runtime.max_file_size,
         "max_total_size": runtime.max_total_size,
-        "strict_license": runtime.strict_license,
-        "skip_file_types": runtime.skip_non_model_files,
         "use_hf_whitelist": runtime.use_hf_whitelist,
         "cache_enabled": runtime.cache_enabled,
         "cache_dir": runtime.cache_dir,
     }
+    if runtime.scanner_selection is not None:
+        options[SCANNER_SELECTION_CONFIG_KEY] = runtime.scanner_selection
+    if "tokenizer_audit" in runtime.config:
+        options["tokenizer_audit"] = runtime.config["tokenizer_audit"]
+    return options
+
+
+def _scan_options(runtime: _ScanRuntimeConfig, blacklist: tuple[str, ...]) -> dict[str, Any]:
+    """Include license and file filtering policies for local, streaming and JFrog scans."""
+    options = _common_scan_options(runtime, blacklist)
+    options["strict_license"] = runtime.strict_license
+    options["skip_file_types"] = runtime.skip_non_model_files
+    return options
 
 
 def _show_scan_runtime_defaults(
@@ -2573,28 +2383,18 @@ def _initialize_progress_tracking(
     *,
     output: str | None,
     verbose: bool,
-) -> tuple[Any | None, list[Any]]:
-    """Create optional progress tracking/reporters for text stdout scans."""
-    progress_tracker = None
-    progress_reporters: list[Any] = []
-
+) -> Any | None:
+    """Track progress when requested, displaying it only for text on stdout."""
     if not runtime.show_progress or not expanded_paths:
-        return progress_tracker, progress_reporters
+        return None
 
+    progress_tracker = None
     try:
         from .progress import ConsoleProgressReporter, ProgressTracker
 
         progress_tracker = ProgressTracker(update_interval=2.0)
-
-        if progress_tracker and runtime.output_format == "text" and not output:
-            console_reporter = ConsoleProgressReporter(  # type: ignore[possibly-unresolved-reference]
-                update_interval=2.0,
-                disable_on_non_tty=True,
-                show_bytes=True,
-                show_items=True,
-            )
-            progress_reporters.append(console_reporter)
-            progress_tracker.add_reporter(console_reporter)
+        if runtime.output_format == "text" and not output:
+            progress_tracker.add_reporter(ConsoleProgressReporter(update_interval=2.0))
     except (ImportError, RecursionError) as exc:
         if verbose:
             if isinstance(exc, RecursionError):
@@ -2603,7 +2403,7 @@ def _initialize_progress_tracking(
                 click.echo("Progress tracking not available (missing dependencies)", err=True)
         runtime.show_progress = False
 
-    return progress_tracker, progress_reporters
+    return progress_tracker
 
 
 def _complete_progress_tracking(progress_tracker: Any | None, *, verbose: bool) -> None:
@@ -2622,15 +2422,9 @@ def _complete_progress_tracking(progress_tracker: Any | None, *, verbose: bool) 
     except Exception as exc:
         logger.warning(f"Error completing progress tracking: {exc}")
 
-
-def _cleanup_progress_reporters(progress_reporters: list[Any]) -> None:
-    """Close progress reporters safely."""
-    for reporter in progress_reporters:
+    for reporter in progress_tracker.reporters:
         try:
-            if hasattr(reporter, "cleanup"):
-                reporter.cleanup()
-            elif hasattr(reporter, "close"):
-                reporter.close()
+            reporter.cleanup()
         except Exception as exc:
             logger.warning(f"Error cleaning up progress reporter: {exc}")
 
@@ -2948,36 +2742,29 @@ def _create_path_progress_callback(
     progress_tracker: Any | None,
     actual_path: str,
 ) -> Any | None:
-    """Build the legacy spinner callback or enhanced tracker callback for one path."""
-    if spinner and not progress_tracker:
+    """Create one path-local callback for the tracker, the spinner, or both."""
+    if progress_tracker:
+        try:
+            from .progress import ProgressPhase
 
-        def update_progress(message: str, percentage: float, spinner_bound: Any = spinner) -> None:
-            spinner_bound.text = f"{_escape_terminal_text(message)} ({percentage:.1f}%)"
+            if os.path.isfile(actual_path):
+                total_bytes = os.path.getsize(actual_path)
+                total_items = 1
+            elif os.path.isdir(actual_path):
+                total_bytes, total_items = _summarize_progress_tree(actual_path)
+            else:
+                total_bytes = 0
+                total_items = 1
 
-        return update_progress
-
-    if not progress_tracker:
+            progress_tracker.stats.total_bytes = total_bytes
+            progress_tracker.stats.total_items = total_items
+            progress_tracker.set_phase(ProgressPhase.INITIALIZING, f"Starting scan: {_display_path(actual_path)}")
+        except (ImportError, RecursionError):
+            return None
+    elif not spinner:
         return None
 
-    try:
-        from .progress import ProgressPhase
-
-        if os.path.isfile(actual_path):
-            total_bytes = os.path.getsize(actual_path)
-            total_items = 1
-        elif os.path.isdir(actual_path):
-            total_bytes, total_items = _summarize_progress_tree(actual_path)
-        else:
-            total_bytes = 0
-            total_items = 1
-
-        progress_tracker.stats.total_bytes = total_bytes
-        progress_tracker.stats.total_items = total_items
-        progress_tracker.set_phase(ProgressPhase.INITIALIZING, f"Starting scan: {_display_path(actual_path)}")
-    except (ImportError, RecursionError):
-        return None
-
-    def enhanced_progress_callback(message: str, percentage: float) -> None:
+    def update_progress(message: str, percentage: float) -> None:
         display_message = _escape_terminal_text(message)
         if progress_tracker:
             bytes_processed = int((percentage / 100.0) * total_bytes) if total_bytes > 0 else 0
@@ -2994,7 +2781,7 @@ def _create_path_progress_callback(
         if spinner:
             spinner.text = f"{display_message} ({percentage:.1f}%)"
 
-    return enhanced_progress_callback
+    return update_progress
 
 
 def _summarize_progress_tree(path: str) -> tuple[int, int]:
@@ -3062,17 +2849,14 @@ def _scan_local_or_downloaded_path(
             file_generator = iterate_files_streaming(actual_path)
             streaming_result = scan_model_streaming(
                 file_generator=file_generator,
-                timeout=runtime.timeout,
                 delete_after_scan=False,
                 scan_root=actual_path,
                 progress_callback=progress_callback,
-                **_streaming_scan_options(runtime, blacklist),
-                **_scanner_policy_overrides(runtime),
+                **_scan_options(runtime, blacklist),
             )
-            path_state.record_non_shard_result_errors(streaming_result)
             audit_result.aggregate_scan_result(streaming_result.model_dump())
             path_state.record_dvc_coverage(actual_path, streaming_result, scanner_config=runtime.config)
-            path_state.track_streaming_paths_for_sbom(streaming_result, actual_path)
+            path_state.track_asset_paths_for_sbom(streaming_result, actual_path)
 
             if spinner:
                 spinner.ok(style_text("✅ Streaming scan complete", fg="green", bold=True))
@@ -3083,9 +2867,7 @@ def _scan_local_or_downloaded_path(
         config_overrides: dict[str, Any] = {
             "enable_progress": bool(progress_tracker),
             "progress_update_interval": 2.0,
-            "cache_enabled": runtime.cache_enabled,
-            "cache_dir": runtime.cache_dir,
-            **_scanner_policy_overrides(runtime),
+            **_scan_options(runtime, blacklist),
         }
         is_dvc_pointer = actual_path.lower().endswith(".dvc")
         has_prior_dvc_coverage = bool(path_state.dvc_covered_paths or path_state.dvc_covered_directories)
@@ -3111,14 +2893,7 @@ def _scan_local_or_downloaded_path(
 
         scan_results: ModelAuditResultModel = scan_model_directory_or_file(
             actual_path,
-            blacklist_patterns=list(blacklist) if blacklist else None,
-            timeout=runtime.timeout,
-            max_file_size=runtime.max_file_size,
-            max_total_size=runtime.max_total_size,
-            strict_license=runtime.strict_license,
             progress_callback=progress_callback,
-            skip_file_types=runtime.skip_non_model_files,
-            use_hf_whitelist=runtime.use_hf_whitelist,
             **config_overrides,
         )
         path_state.record_validated_shard_targets(
@@ -3129,10 +2904,8 @@ def _scan_local_or_downloaded_path(
         if is_dvc_pointer and has_prior_dvc_coverage:
             audit_result.content_hash = None
         path_state.record_dvc_coverage(actual_path, scan_results, scanner_config=runtime.config)
-        if is_dvc_pointer:
-            path_state.track_streaming_paths_for_sbom(scan_results, None)
-        elif os.path.isdir(actual_path):
-            path_state.track_directory_paths_for_sbom(scan_results)
+        if is_dvc_pointer or os.path.isdir(actual_path):
+            path_state.track_asset_paths_for_sbom(scan_results)
         else:
             path_state.scanned_paths.append(actual_path)
 
@@ -3195,7 +2968,7 @@ def _scan_local_or_downloaded_path(
 
         logger.error(f"Error during scan of {display_path}: {display_error}")
         click.echo(f"Error scanning {display_path}: {display_error}", err=True)
-        path_state.mark_non_shard_error(audit_result)
+        audit_result.has_errors = True
         path_state.scanned_paths.append(actual_path)
 
         if progress_tracker:
@@ -3215,12 +2988,12 @@ def _resolve_scan_source_for_path(
     """Resolve one source path and execute source-native scans when they should bypass local scanning."""
     if is_cleartext_cloud_url(path):
         click.echo(f"Error: Cleartext cloud storage URL is not supported: {_display_path(path)}", err=True)
-        path_state.mark_non_shard_error(audit_result)
+        audit_result.has_errors = True
         return None
 
     if is_cleartext_pytorch_hub_url(path):
         click.echo(f"Error: Cleartext PyTorch Hub URL is not supported: {_display_path(path)}", err=True)
-        path_state.mark_non_shard_error(audit_result)
+        audit_result.has_errors = True
         return None
 
     is_hf_file = is_huggingface_file_url(path)
@@ -3242,7 +3015,6 @@ def _resolve_scan_source_for_path(
             click.echo(f"Error previewing {source_kind} from {display_path}: {error_msg}", err=True)
             _record_huggingface_acquisition_error(
                 audit_result,
-                path_state,
                 path=path,
                 error_msg=error_msg,
                 classification_error=getattr(exc, "_modelaudit_classification_text", raw_error),
@@ -3311,7 +3083,6 @@ def _resolve_scan_source_for_path(
             click.echo(f"Error downloading file from {display_path}: {error_msg}", err=True)
             _record_huggingface_acquisition_error(
                 audit_result,
-                path_state,
                 path=path,
                 error_msg=error_msg,
                 classification_error=getattr(exc, "_modelaudit_classification_text", raw_error),
@@ -3325,18 +3096,13 @@ def _resolve_scan_source_for_path(
 
     if is_huggingface_url(path):
         display_path = _display_path(path)
-        hf_stream_kwargs: dict[str, Any] = {}
+        hf_preview_kwargs: dict[str, Any] = {"timeout_seconds": runtime.timeout}
         if runtime.scan_and_delete:
-            if runtime.scannable_extensions is not None:
-                hf_stream_kwargs["scannable_extensions"] = runtime.scannable_extensions
-            if runtime.scannable_filenames is not None:
-                hf_stream_kwargs["scannable_filenames"] = runtime.scannable_filenames
+            hf_stream_kwargs = _download_filters(runtime)
             if runtime.scannable_scanner_ids is not None:
                 hf_stream_kwargs["scannable_scanner_ids"] = runtime.scannable_scanner_ids
             if runtime.hf_stream_include_all_files:
                 hf_stream_kwargs["include_all_files"] = True
-        hf_preview_kwargs: dict[str, Any] = {"timeout_seconds": runtime.timeout}
-        if runtime.scan_and_delete:
             hf_preview_kwargs.update(hf_stream_kwargs)
             hf_preview_kwargs["streaming_selection"] = True
             hf_preview_kwargs.setdefault("include_all_files", False)
@@ -3449,7 +3215,6 @@ def _resolve_scan_source_for_path(
                             streaming_kwargs["_trusted_source_provenance"] = trusted_source_provenance
                         streaming_kwargs[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] = stream_repository_file_inventory
                         streaming_kwargs[REPOSITORY_SCAN_ROOT_CONFIG_KEY] = str(stream_repository_scan_root)
-                        streaming_kwargs.update(_scanner_policy_overrides(runtime))
 
                         try:
                             streaming_result = scan_model_streaming(
@@ -3460,23 +3225,21 @@ def _resolve_scan_source_for_path(
                                     if runtime.cache_enabled and trusted_source_provenance is not None
                                     else None
                                 ),
-                                timeout=runtime.timeout,
                                 # The invocation-owned staging context is the sole cleanup
                                 # authority. Per-file path deletion would reintroduce
                                 # ancestor-swap races against streamed path strings.
                                 delete_after_scan=False,
                                 scan_root=str(stream_hf_cache_root),
-                                **_streaming_scan_options(runtime, blacklist),
+                                **_scan_options(runtime, blacklist),
                                 **streaming_kwargs,
                             )
                         except _HuggingFaceAcquisitionError:
                             raise
                         except Exception as exc:
                             raise _HuggingFaceStreamInterruptedError(str(exc)) from exc
-                        path_state.record_non_shard_result_errors(streaming_result)
                         audit_result.aggregate_scan_result(streaming_result.model_dump())
                         streaming_result_aggregated = True
-                        path_state.track_streaming_paths_for_sbom(streaming_result, path)
+                        path_state.track_asset_paths_for_sbom(streaming_result, path)
 
                 download_duration = time.time() - download_start
                 record_download_completed("huggingface", download_duration, 0, display_path)
@@ -3536,7 +3299,7 @@ def _resolve_scan_source_for_path(
             error_msg = _display_error(exc, path)
             logger.error(f"Streaming scan interrupted for {display_path}: {error_msg}")
             click.echo(f"Error processing model from {display_path}: {error_msg}", err=True)
-            path_state.mark_non_shard_error(audit_result)
+            audit_result.has_errors = True
             audit_result.success = False
             path_state.defer_temp_cleanup(
                 temp_dir,
@@ -3567,7 +3330,6 @@ def _resolve_scan_source_for_path(
 
             _record_huggingface_acquisition_error(
                 audit_result,
-                path_state,
                 path=path,
                 error_msg=error_msg,
                 classification_error=getattr(exc, "_modelaudit_classification_text", raw_error),
@@ -3619,7 +3381,7 @@ def _resolve_scan_source_for_path(
             except Exception as exc:
                 error_msg = _display_error(exc, path)
                 click.echo(f"Error analyzing {display_path}: {error_msg}", err=True)
-                path_state.mark_non_shard_error(audit_result)
+                audit_result.has_errors = True
                 return None
 
         download_spinner = None
@@ -3629,12 +3391,8 @@ def _resolve_scan_source_for_path(
             record_feature_used(f"{provider}_download", cache_enabled=runtime.cache_enabled)
             download_start = time.time()
 
-            cloud_download_kwargs: dict[str, Any] = {}
             if not pytorch_hub:
-                if runtime.scannable_extensions is not None:
-                    cloud_download_kwargs["scannable_extensions"] = runtime.scannable_extensions
-                if runtime.scannable_filenames is not None:
-                    cloud_download_kwargs["scannable_filenames"] = runtime.scannable_filenames
+                cloud_download_kwargs = _download_filters(runtime)
                 if runtime.scanner_selection is not None:
                     cloud_download_kwargs["scanner_selection"] = runtime.scanner_selection
 
@@ -3671,13 +3429,10 @@ def _resolve_scan_source_for_path(
                 streaming_result = scan_model_streaming(
                     file_generator=file_generator,
                     shard_family_group=f"stream-invocation:{id(file_generator):x}",
-                    timeout=runtime.timeout,
                     delete_after_scan=True,
-                    **_streaming_scan_options(runtime, blacklist),
-                    **_scanner_policy_overrides(runtime),
+                    **_scan_options(runtime, blacklist),
                 )
-                path_state.track_streaming_paths_for_sbom(streaming_result, path)
-                path_state.record_non_shard_result_errors(streaming_result)
+                path_state.track_asset_paths_for_sbom(streaming_result, path)
                 audit_result.aggregate_scan_result(streaming_result.model_dump())
                 record_download_completed(provider, time.time() - download_start, 0, path)
 
@@ -3751,7 +3506,7 @@ def _resolve_scan_source_for_path(
                 logger.error(f"Failed to download {subject} {display_path}: {error_msg}")
                 click.echo(f"Error downloading {subject} {display_path}: {error_msg}", err=True)
 
-            path_state.mark_non_shard_error(audit_result)
+            audit_result.has_errors = True
             return None
 
     if is_mlflow_uri(path):
@@ -3773,17 +3528,9 @@ def _resolve_scan_source_for_path(
             results: ModelAuditResultModel = scan_mlflow_model(
                 path,
                 registry_uri=runtime.mlflow_registry_uri,
-                timeout=runtime.timeout,
-                blacklist_patterns=list(blacklist) if blacklist else None,
-                max_file_size=runtime.max_file_size,
-                max_total_size=runtime.max_total_size,
-                cache_enabled=runtime.cache_enabled,
-                cache_dir=runtime.cache_dir,
-                use_hf_whitelist=runtime.use_hf_whitelist,
-                **_scanner_policy_overrides(runtime),
+                **_common_scan_options(runtime, blacklist),
             )
 
-            path_state.record_non_shard_result_errors(results)
             audit_result.aggregate_scan_result(results.model_dump())
             download_refusal_type = next(
                 (
@@ -3824,7 +3571,7 @@ def _resolve_scan_source_for_path(
             error_msg = _display_error(exc, path)
             logger.error(f"Failed to download model from {display_path}: {error_msg}")
             click.echo(f"Error downloading model from {display_path}: {error_msg}", err=True)
-            path_state.mark_non_shard_error(audit_result)
+            audit_result.has_errors = True
             return None
 
     if is_jfrog_url(path):
@@ -3844,29 +3591,16 @@ def _resolve_scan_source_for_path(
             record_feature_used("jfrog_download")
             download_start = time.time()
 
-            jfrog_scan_kwargs: dict[str, Any] = {}
-            if runtime.scannable_extensions is not None:
-                jfrog_scan_kwargs["scannable_extensions"] = runtime.scannable_extensions
-            if runtime.scannable_filenames is not None:
-                jfrog_scan_kwargs["scannable_filenames"] = runtime.scannable_filenames
+            jfrog_scan_kwargs = _download_filters(runtime)
             if runtime.explicit_max_download_bytes is not None:
                 jfrog_scan_kwargs["max_download_size"] = runtime.explicit_max_download_bytes
             jfrog_results: ModelAuditResultModel = scan_jfrog_artifact(
                 path,
                 api_token=runtime.jfrog_api_token,
                 access_token=runtime.jfrog_access_token,
-                timeout=runtime.timeout,
-                blacklist_patterns=list(blacklist) if blacklist else None,
-                max_file_size=runtime.max_file_size,
-                max_total_size=runtime.max_total_size,
-                strict_license=runtime.strict_license,
-                skip_file_types=runtime.skip_non_model_files,
-                cache_enabled=runtime.cache_enabled,
-                cache_dir=runtime.cache_dir,
                 selective_download=runtime.selective_download,
-                use_hf_whitelist=runtime.use_hf_whitelist,
                 **jfrog_scan_kwargs,
-                **_scanner_policy_overrides(runtime),
+                **_scan_options(runtime, blacklist),
             )
 
             if download_spinner:
@@ -3874,7 +3608,6 @@ def _resolve_scan_source_for_path(
             elif runtime.show_styled_output:
                 click.echo("Downloaded and scanned successfully")
 
-            path_state.record_non_shard_result_errors(jfrog_results)
             audit_result.aggregate_scan_result(jfrog_results.model_dump())
             record_download_completed("jfrog", time.time() - download_start, jfrog_results.bytes_scanned, path)
             return _SourceDispatchResult(actual_path=path, local_scan_required=False)
@@ -3887,12 +3620,12 @@ def _resolve_scan_source_for_path(
             error_msg = _display_error(exc, path)
             logger.error(f"Failed to download/scan model from {display_path}: {error_msg}")
             click.echo(f"Error downloading/scanning model from {display_path}: {error_msg}", err=True)
-            path_state.mark_non_shard_error(audit_result)
+            audit_result.has_errors = True
             return None
 
     if not os.path.exists(path):
         click.echo(f"Error: Path does not exist: {_display_path(path)}", err=True)
-        path_state.mark_non_shard_error(audit_result)
+        audit_result.has_errors = True
         return None
 
     return _SourceDispatchResult(actual_path=path)
@@ -4595,7 +4328,7 @@ def scan_command(
         verbose=verbose,
     )
     _configure_scan_logging(verbose)
-    progress_tracker, progress_reporters = _initialize_progress_tracking(
+    progress_tracker = _initialize_progress_tracking(
         runtime,
         expanded_paths,
         output=output,
@@ -4653,7 +4386,7 @@ def scan_command(
                 logger.error(f"Unexpected error processing {display_path}: {display_error}")
                 click.echo(f"Unexpected error processing {display_path}: {display_error}", err=True)
                 path_state.scanned_paths.append(source_result.actual_path)
-                path_state.mark_non_shard_error(audit_result)
+                audit_result.has_errors = True
 
                 if progress_tracker:
                     progress_tracker.report_error(Exception(display_error))
@@ -4684,12 +4417,7 @@ def scan_command(
                 break
 
     _complete_progress_tracking(progress_tracker, verbose=verbose)
-    _cleanup_progress_reporters(progress_reporters)
-    _reconcile_cross_directory_shard_coverage(
-        audit_result,
-        path_state.validated_shard_targets,
-        missing_shard_errors_only=not path_state.has_errors_outside_reconciled_shards,
-    )
+    _reconcile_cross_directory_shard_coverage(audit_result, path_state.validated_shard_targets)
     if (
         tokenizer_audit
         and not dry_run

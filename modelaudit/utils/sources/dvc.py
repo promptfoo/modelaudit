@@ -1,7 +1,7 @@
 import hashlib
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -78,7 +78,7 @@ def _load_dvc_data(pointer_bytes: bytes) -> Any:
     return yaml.load(pointer_bytes, Loader=UniqueKeyLoader) or {}
 
 
-def _matches_resolved_artifact(target: Path, resolved_paths: list[str]) -> bool:
+def _matches_resolved_artifact(target: Path, resolved_paths: Iterable[str]) -> bool:
     """Return whether target aliases an artifact already selected for scanning."""
     for resolved_path in resolved_paths:
         try:
@@ -171,7 +171,7 @@ def _canonical_output_target(
 
 def resolve_dvc_file(file_path: str) -> list[str]:
     """Return local paths of artifacts tracked by a DVC pointer file."""
-    return list(resolve_dvc_file_status(file_path).resolved_paths)
+    return resolve_dvc_file_status(file_path).targets
 
 
 def resolve_dvc_file_with_metadata(file_path: str) -> DvcResolution:
@@ -220,59 +220,49 @@ def resolve_dvc_file_status(file_path: str) -> DvcResolution:
     declared_output_count = len(declared_outs)
     omitted_output_count = max(declared_output_count - MAX_DVC_OUTPUTS, 0)
     verification_limit = MAX_DVC_OUTPUTS * 2
-    bounded_outs = declared_outs[:verification_limit]
     dvc_dir = path.parent.resolve()
 
-    resolved: list[str] = []
-    resolved_seen: set[str] = set()
+    resolved: dict[str, None] = {}
     unresolved: list[str] = []
-    omitted_targets: list[str] = []
-    omitted_seen: set[str] = set()
+    omitted_targets: dict[str, None] = {}
     bounded_declared_targets: set[str] = set()
     unresolved_omitted_output_count = 0
 
-    for index, out in enumerate(bounded_outs):
+    def record_gap(omitted: bool, description: str) -> None:
+        nonlocal unresolved_omitted_output_count
+        if omitted:
+            unresolved_omitted_output_count += 1
+        else:
+            unresolved.append(description)
+
+    for index, out in enumerate(declared_outs[:verification_limit]):
         is_omitted = index >= MAX_DVC_OUTPUTS
         if not isinstance(out, dict) or "path" not in out:
             logger.debug("Invalid output entry in DVC file %s: %s", file_path, out)
-            if is_omitted:
-                unresolved_omitted_output_count += 1
-            else:
-                unresolved.append("<invalid-output-entry>")
+            record_gap(is_omitted, "<invalid-output-entry>")
             continue
 
         out_path = out["path"]
         if not isinstance(out_path, str):
             logger.debug("Invalid path type in DVC file %s: %s", file_path, type(out_path))
-            if is_omitted:
-                unresolved_omitted_output_count += 1
-            else:
-                unresolved.append(f"<invalid-output-path:{type(out_path).__name__}>")
+            record_gap(is_omitted, f"<invalid-output-path:{type(out_path).__name__}>")
             continue
         if not out_path.strip():
             logger.debug("Empty output path in DVC file %s", file_path)
-            if is_omitted:
-                unresolved_omitted_output_count += 1
-            else:
-                unresolved.append("<empty-output-path>")
+            record_gap(is_omitted, "<empty-output-path>")
             continue
 
         target = _canonical_output_target(output_base, dvc_dir, resolved_pointer, out_path)
         if target is None:
             logger.warning(f"DVC target path is unsafe or points to a pointer: {file_path} -> {out_path}")
-            if is_omitted:
-                unresolved_omitted_output_count += 1
-            else:
-                unresolved.append(out_path)
+            record_gap(is_omitted, out_path)
             continue
-        bounded_declared_targets.add(str(target))
+        target_str = str(target)
+        bounded_declared_targets.add(target_str)
 
         if target.is_dir() and (pointer_location.is_relative_to(target) or resolved_pointer.is_relative_to(target)):
             logger.warning(f"DVC target directory contains its own pointer: {file_path} -> {target}")
-            if is_omitted:
-                unresolved_omitted_output_count += 1
-            else:
-                unresolved.append(out_path)
+            record_gap(is_omitted, out_path)
             continue
 
         try:
@@ -284,23 +274,23 @@ def resolve_dvc_file_status(file_path: str) -> DvcResolution:
             metadata_gap = _declared_output_metadata_gap(out, target) if target_exists else None
         except (OSError, ValueError) as exc:
             logger.warning(f"Error resolving DVC target path {out_path}: {exc}")
-            if is_omitted:
-                unresolved_omitted_output_count += 1
-            else:
-                unresolved.append(out_path)
+            record_gap(is_omitted, out_path)
             continue
 
         if not target_exists:
             logger.debug(f"DVC target missing: {target}")
-            if is_omitted:
-                unresolved_omitted_output_count += 1
-            else:
-                unresolved.append(str(target))
+            record_gap(is_omitted, target_str)
             continue
-        target_str = str(target)
-        if not is_omitted and target_str not in resolved_seen and not _matches_resolved_artifact(target, resolved):
-            resolved.append(target_str)
-            resolved_seen.add(target_str)
+
+        # Scan a present partial output, but never credit an incomplete omitted one.
+        if (
+            (not is_omitted or metadata_gap is None)
+            and target_str not in resolved
+            and target_str not in omitted_targets
+            and not _matches_resolved_artifact(target, resolved)
+        ):
+            targets = omitted_targets if is_omitted else resolved
+            targets[target_str] = None
 
         if metadata_gap is not None:
             logger.warning(
@@ -309,38 +299,23 @@ def resolve_dvc_file_status(file_path: str) -> DvcResolution:
                 target,
                 metadata_gap,
             )
-            if is_omitted:
-                unresolved_omitted_output_count += 1
-            else:
-                unresolved.append(f"{target} ({metadata_gap})")
-            continue
-
-        if (
-            is_omitted
-            and target_str not in resolved_seen
-            and target_str not in omitted_seen
-            and not _matches_resolved_artifact(target, resolved)
-        ):
-            omitted_targets.append(target_str)
-            omitted_seen.add(target_str)
+            record_gap(is_omitted, f"{target} ({metadata_gap})")
 
     unverified_output_targets: set[str] = set()
     invalid_unverified_output_count = 0
-    unverified_outs = declared_outs[verification_limit:]
-    tail_verification_truncated = len(unverified_outs) > MAX_DVC_TAIL_DECLARATIONS
-    for out in unverified_outs[:MAX_DVC_TAIL_DECLARATIONS]:
-        if not isinstance(out, dict):
+    tail_limit = verification_limit + MAX_DVC_TAIL_DECLARATIONS
+    tail_verification_truncated = declared_output_count > tail_limit
+    for out in declared_outs[verification_limit:tail_limit]:
+        out_path = out.get("path") if isinstance(out, dict) else None
+        target = (
+            _canonical_output_target(output_base, dvc_dir, resolved_pointer, out_path)
+            if isinstance(out_path, str) and out_path.strip()
+            else None
+        )
+        if target is None:
             invalid_unverified_output_count += 1
-        else:
-            out_path = out.get("path")
-            if not isinstance(out_path, str) or not out_path.strip():
-                invalid_unverified_output_count += 1
-            else:
-                target = _canonical_output_target(output_base, dvc_dir, resolved_pointer, out_path)
-                if target is None:
-                    invalid_unverified_output_count += 1
-                elif str(target) not in bounded_declared_targets:
-                    unverified_output_targets.add(str(target))
+        elif str(target) not in bounded_declared_targets:
+            unverified_output_targets.add(str(target))
         if len(unverified_output_targets) + invalid_unverified_output_count >= MAX_TRACKED_UNVERIFIED_DVC_OUTPUTS:
             break
 
@@ -372,7 +347,7 @@ def resolve_dvc_file_status(file_path: str) -> DvcResolution:
         declared_output_count=declared_output_count,
         output_limit=MAX_DVC_OUTPUTS,
         omitted_output_count=omitted_output_count,
-        omitted_targets=omitted_targets,
+        omitted_targets=list(omitted_targets),
         unresolved_omitted_output_count=unresolved_omitted_output_count,
         unverified_omitted_output_count=unverified_omitted_output_count,
         source_digest=hashlib.sha256(pointer_bytes).hexdigest(),
@@ -419,7 +394,8 @@ def dvc_omitted_outputs_covered(
     outs = data.get("outs", [])
     if not isinstance(outs, list) or len(outs) != resolution.declared_output_count:
         return False
-    if len(outs) - MAX_DVC_OUTPUTS * 2 > MAX_DVC_TAIL_DECLARATIONS:
+    verification_limit = MAX_DVC_OUTPUTS * 2
+    if len(outs) > verification_limit + MAX_DVC_TAIL_DECLARATIONS:
         return False
 
     path = Path(file_path)
@@ -429,7 +405,7 @@ def dvc_omitted_outputs_covered(
     dvc_dir = path.parent.resolve()
     resolved_pointer = path.resolve()
     known_targets: set[str] = set()
-    for out in outs[: MAX_DVC_OUTPUTS * 2]:
+    for out in outs[:verification_limit]:
         if not isinstance(out, dict):
             continue
         out_path = out.get("path")
@@ -440,7 +416,7 @@ def dvc_omitted_outputs_covered(
             known_targets.add(str(target))
 
     verified_targets: set[str] = set()
-    for out in outs[MAX_DVC_OUTPUTS * 2 :]:
+    for out in outs[verification_limit:]:
         if not isinstance(out, dict):
             return False
         out_path = out.get("path")

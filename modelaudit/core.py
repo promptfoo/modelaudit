@@ -13,7 +13,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from pydantic import AnyUrl, BaseModel
 
@@ -39,7 +39,7 @@ from modelaudit.integrations.license_checker import (
     check_commercial_use_warnings,
     collect_license_metadata,
 )
-from modelaudit.models import ModelAuditResultModel, ScanConfigModel, create_initial_audit_result
+from modelaudit.models import FileMetadataModel, ModelAuditResultModel, ScanConfigModel, create_initial_audit_result
 from modelaudit.scanner_registry_metadata import EXTENSION_FORMAT_MAP
 from modelaudit.scanner_results import (
     ACTIONABLE_FAILED_CHECKS_METADATA_KEY,
@@ -295,7 +295,7 @@ def _record_dvc_output_limit_incomplete(
             "reason": "dvc_output_limit_exceeded",
             "declared_output_count": resolution.declared_output_count,
             "output_limit": resolution.output_limit,
-            "resolved_output_count": len(resolution.targets),
+            "resolved_output_count": len(resolution.resolved_paths),
             "omitted_output_count": resolution.omitted_output_count,
             "unresolved_omitted_output_count": resolution.unresolved_omitted_output_count,
             "unverified_omitted_output_count": resolution.unverified_omitted_output_count,
@@ -317,54 +317,28 @@ def _dvc_omitted_outputs_covered_by_directory_walk(
 ) -> bool:
     """Return whether a directory walk independently covers every bounded omitted DVC target."""
 
-    def directory_files_are_covered(target: Path) -> bool:
-        walk_errors: list[OSError] = []
-        for root, dirs, files in os.walk(target, followlinks=False, onerror=walk_errors.append):
-            for directory_name in dirs:
-                directory_path = Path(root) / directory_name
-                if directory_path.is_symlink():
-                    return False
-            for filename in files:
-                file_path = os.path.join(root, filename)
-                if _is_huggingface_cache_file(file_path):
-                    continue
-                if (
-                    skip_file_types
-                    and should_skip_file(
-                        file_path,
-                        metadata_scanner_available=metadata_scanner_available,
-                        scanner_selection_extensions=scanner_selection_extensions,
-                    )
-                    and not _preserve_hf_download_sidecar_asset(file_path, scanner_selection_extensions)
-                ):
-                    continue
-                try:
-                    file_path_obj = Path(file_path)
-                    if file_path_obj.is_symlink() or not file_path_obj.is_file():
-                        return False
-                    resolved_file = str(file_path_obj.resolve())
-                except OSError:
-                    return False
-                if resolved_file not in directory_walk_covered_paths:
-                    return False
-        return not walk_errors
-
     def is_covered(target: Path) -> bool:
         target_str = str(target)
         if target.is_file():
             return target_str in directory_walk_covered_paths
         if not target.is_dir():
             return False
-        if target_str not in directory_walk_covered_directories:
-            return directory_files_are_covered(target)
 
+        # A credited tree needs directory coverage throughout. Otherwise require
+        # independent file coverage and reject links the walk wouldn't follow.
+        require_directory_credit = target_str in directory_walk_covered_directories
         walk_errors: list[OSError] = []
         for root, dirs, files in os.walk(target, followlinks=False, onerror=walk_errors.append):
-            if str(Path(root).resolve()) not in directory_walk_covered_directories:
+            if require_directory_credit and str(Path(root).resolve()) not in directory_walk_covered_directories:
                 return False
             for directory_name in dirs:
+                directory_path = Path(root) / directory_name
+                if not require_directory_credit:
+                    if directory_path.is_symlink():
+                        return False
+                    continue
                 try:
-                    resolved_directory = str((Path(root) / directory_name).resolve())
+                    resolved_directory = str(directory_path.resolve())
                 except OSError:
                     return False
                 if resolved_directory not in directory_walk_covered_directories:
@@ -384,7 +358,10 @@ def _dvc_omitted_outputs_covered_by_directory_walk(
                 ):
                     continue
                 try:
-                    resolved_file = str(Path(file_path).resolve())
+                    path = Path(file_path)
+                    if not require_directory_credit and (path.is_symlink() or not path.is_file()):
+                        return False
+                    resolved_file = str(path.resolve())
                 except OSError:
                     return False
                 if resolved_file not in directory_walk_covered_paths:
@@ -428,43 +405,58 @@ _INCOMPLETE_SHARD_CHECK_NAMES = frozenset(
 )
 
 
-def _path_matches_shard_family(candidate_path: str | None, shard_paths: set[str]) -> bool:
-    if not isinstance(candidate_path, str):
-        return False
+def _resolve_dvc_coverage_path(path: str | None) -> Path | None:
+    """Resolve paths in retained coverage evidence without crediting malformed paths."""
+    if not isinstance(path, str):
+        return None
     try:
-        resolved_candidate = Path(candidate_path).resolve(strict=False)
+        return Path(path).resolve()
     except (OSError, RuntimeError, ValueError):
-        return False
-    resolved_candidate_str = str(resolved_candidate)
-    if resolved_candidate_str in shard_paths:
-        return True
-    if not resolved_candidate.is_dir():
-        return False
-    return any(Path(shard_path).is_relative_to(resolved_candidate) for shard_path in shard_paths)
+        return None
+
+
+def _dvc_metadata_blocks_credit(metadata: FileMetadataModel) -> bool:
+    return metadata.get("operational_error") is True or _metadata_has_incomplete_coverage(metadata)
 
 
 def _shard_family_has_incomplete_coverage(
-    records: Iterable[Any],
-    shard_paths: set[str],
+    result: ScanResult | ModelAuditResultModel,
+    shard_paths: set[str] | set[Path],
     *,
-    only_detected_shard_family: bool = True,
-    allow_skipped_check_exemption: bool = False,
+    only_detected_shard_family: bool,
 ) -> bool:
-    for record in records:
-        if not _record_details_have_incomplete_coverage(
-            record,
-            allow_skipped_check_exemption=allow_skipped_check_exemption,
-        ):
-            continue
-        if _path_matches_shard_family(getattr(record, "location", None), shard_paths):
+    """Limit DVC credit to families without incomplete evidence in this result."""
+
+    def matches(candidate: str | None) -> bool:
+        resolved = _resolve_dvc_coverage_path(candidate)
+        if resolved is None:
+            return False
+        # Direct discovery uses exact strings. CLI Path membership follows the platform's case rules.
+        if str(resolved) in shard_paths or resolved in shard_paths:
             return True
-        details = getattr(record, "details", None)
-        if _details_match_shard_family_paths(
-            details, lambda candidate: _path_matches_shard_family(candidate, shard_paths)
-        ):
-            return True
-        if only_detected_shard_family and getattr(record, "name", None) in _INCOMPLETE_SHARD_CHECK_NAMES:
-            return True
+        return resolved.is_dir() and any(Path(path).is_relative_to(resolved) for path in shard_paths)
+
+    if isinstance(result, ModelAuditResultModel):
+        for path, metadata in result.file_metadata.items():
+            if _dvc_metadata_blocks_credit(metadata) and matches(path):
+                return True
+
+    for records, allow_skips in ((result.checks, True), (result.issues, False)):
+        for record in records:
+            details = getattr(record, "details", None)
+            operational_error = False
+            if isinstance(result, ModelAuditResultModel):
+                if not isinstance(details, dict):
+                    continue
+                operational_error = details.get("operational_error") is True
+            if not operational_error and not _record_details_have_incomplete_coverage(
+                record, allow_skipped_check_exemption=allow_skips
+            ):
+                continue
+            if matches(getattr(record, "location", None)) or _details_match_shard_family_paths(details, matches):
+                return True
+            if only_detected_shard_family and getattr(record, "name", None) in _INCOMPLETE_SHARD_CHECK_NAMES:
+                return True
     return False
 
 
@@ -525,6 +517,7 @@ def _record_directory_special_file_unscanned(
 
 
 _ShardFamilyKey = tuple[str, str, int | None]
+_ShardRecord = TypeVar("_ShardRecord", Check, Issue)
 _ScanEntry = tuple[str, list[str], _ShardFamilyKey | None, str | None]
 _FileTargetIdentityKey = tuple[Any, ...]
 _SHARD_FAMILY_CACHE_FINGERPRINT_CONFIG_KEY = "shard_family_cache_fingerprint"
@@ -1742,16 +1735,11 @@ def _update_missing_shard_coverage_record(record: Check | Issue, reason: str, me
     record.message = message
 
 
-def _results_have_explicit_operational_error(results: ModelAuditResultModel) -> bool:
-    """Return whether retained result evidence identifies an operational failure."""
-    if any(
-        bool(metadata.get("operational_error")) and not _metadata_has_coverage_only_operational_error(metadata)
-        for metadata in results.file_metadata.values()
-    ):
+def _results_have_retained_operational_error(results: ModelAuditResultModel) -> bool:
+    """Include asset and record failures retained after shard reconciliation."""
+    if _results_have_operational_error(results) or any(asset.type == "error" for asset in results.assets):
         return True
-    if any(asset.type == "error" for asset in results.assets):
-        return True
-    records: list[Check | Issue] = [*results.checks, *results.issues]
+    records: Iterable[Check | Issue] = itertools.chain(results.checks, results.issues)
     return any(
         isinstance(record.details, dict)
         and bool(record.details.get("operational_error"))
@@ -1760,28 +1748,11 @@ def _results_have_explicit_operational_error(results: ModelAuditResultModel) -> 
     )
 
 
-def _results_have_retained_incomplete_outcome(results: ModelAuditResultModel) -> bool:
-    """Return whether retained evidence still identifies incomplete analysis."""
-    if any(
-        bool(metadata.get("analysis_incomplete")) or metadata.get("scan_outcome") == "inconclusive"
-        for metadata in results.file_metadata.values()
-    ):
-        return True
-    records: list[Check | Issue] = [*results.checks, *results.issues]
-    return any(
-        isinstance(record.details, dict)
-        and (bool(record.details.get("analysis_incomplete")) or record.details.get("scan_outcome") == "inconclusive")
-        for record in records
-    )
-
-
 def _reconcile_cross_directory_shard_coverage(
     results: ModelAuditResultModel,
     validated_targets: ValidatedShardTargets,
-    *,
-    missing_shard_errors_only: bool = False,
 ) -> bool:
-    """Remove missing-shard outcomes, clearing errors only with explicit ownership proof."""
+    """Remove disproven coverage gaps without clearing independent operational failures."""
     partial_coverage: dict[str, tuple[list[int], int, bool]] = {}
     complete_sources = _complete_validated_shard_family_sources(validated_targets, partial_coverage)
     if partial_coverage:
@@ -1807,81 +1778,53 @@ def _reconcile_cross_directory_shard_coverage(
     if not complete_sources:
         return False
 
-    def source_is_complete(path: str | None) -> bool:
+    def completed_source(path: str | None) -> str | None:
         if not isinstance(path, str):
-            return False
-        normalized_path = os.path.normcase(os.path.normpath(os.path.abspath(path)))
-        return normalized_path in complete_sources
-
-    def record_key(record: Check | Issue, reason: str) -> tuple[str, str] | None:
-        if not source_is_complete(record.location):
             return None
-        assert isinstance(record.location, str)
-        normalized_location = os.path.normcase(os.path.normpath(os.path.abspath(record.location)))
-        return (normalized_location, reason)
+        normalized = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+        return normalized if normalized in complete_sources else None
+
+    def record_reason(record: Check | Issue) -> str | None:
+        if isinstance(record, Check) and record.name != "Sharded Model Coverage Check":
+            return None
+        reason = record.details.get("scan_outcome_reason") if isinstance(record.details, dict) else None
+        return reason if isinstance(reason, str) else None
 
     reconciled = False
-    existing_check_reasons = {
-        key
-        for check in results.checks
-        if check.name == "Sharded Model Coverage Check"
-        and isinstance(check.details, dict)
-        and isinstance((reason := check.details.get("scan_outcome_reason")), str)
-        and reason != "missing_model_shards"
-        and (key := record_key(check, reason)) is not None
-    }
-    retained_checks: list[Check] = []
-    for check in results.checks:
-        details = check.details if isinstance(check.details, dict) else {}
-        if (
-            check.name == "Sharded Model Coverage Check"
-            and details.get("scan_outcome_reason") == "missing_model_shards"
-            and source_is_complete(check.location)
-        ):
-            reconciled = True
-            replacement = _remaining_shard_coverage_outcome(details)
-            if replacement is None:
-                continue
-            reason, message = replacement
-            key = record_key(check, reason)
-            if key in existing_check_reasons:
-                continue
-            _update_missing_shard_coverage_record(check, reason, message)
-            if key is not None:
-                existing_check_reasons.add(key)
-        retained_checks.append(check)
-    results.checks = retained_checks
 
-    existing_issue_reasons = {
-        key
-        for issue in results.issues
-        if isinstance(issue.details, dict)
-        and isinstance((reason := issue.details.get("scan_outcome_reason")), str)
-        and reason != "missing_model_shards"
-        and (key := record_key(issue, reason)) is not None
-    }
-    retained_issues: list[Issue] = []
-    for issue in results.issues:
-        details = issue.details if isinstance(issue.details, dict) else {}
-        if details.get("scan_outcome_reason") == "missing_model_shards" and source_is_complete(issue.location):
-            reconciled = True
-            replacement = _remaining_shard_coverage_outcome(details)
-            if replacement is None:
-                continue
-            reason, message = replacement
-            key = record_key(issue, reason)
-            if key in existing_issue_reasons:
-                continue
-            _update_missing_shard_coverage_record(issue, reason, message)
-            if key is not None:
-                existing_issue_reasons.add(key)
-        retained_issues.append(issue)
-    results.issues = retained_issues
+    def reconcile_records(records: list[_ShardRecord]) -> list[_ShardRecord]:
+        nonlocal reconciled
+        # Prefer an existing reason even if it follows the placeholder. Checks and issues deduplicate separately.
+        existing = {
+            (source, reason)
+            for record in records
+            if (reason := record_reason(record)) is not None
+            and reason != "missing_model_shards"
+            and (source := completed_source(record.location)) is not None
+        }
+        retained: list[_ShardRecord] = []
+        for record in records:
+            if (
+                record_reason(record) == "missing_model_shards"
+                and (source := completed_source(record.location)) is not None
+            ):
+                reconciled = True
+                replacement = _remaining_shard_coverage_outcome(record.details)
+                if replacement is None:
+                    continue
+                reason, message = replacement
+                if (source, reason) in existing:
+                    continue
+                _update_missing_shard_coverage_record(record, reason, message)
+                existing.add((source, reason))
+            retained.append(record)
+        return retained
 
-    from .models import FileMetadataModel
+    results.checks = reconcile_records(results.checks)
+    results.issues = reconcile_records(results.issues)
 
     for source_path, metadata_model in list(results.file_metadata.items()):
-        if not source_is_complete(source_path):
+        if completed_source(source_path) is None:
             continue
         metadata = metadata_model.model_dump(mode="python")
         reasons = metadata.get("scan_outcome_reasons")
@@ -1904,10 +1847,8 @@ def _reconcile_cross_directory_shard_coverage(
         reconciled = True
 
     if reconciled:
-        had_errors = results.has_errors
-        results.has_errors = _results_have_explicit_operational_error(results) or (
-            had_errors and (not missing_shard_errors_only or _results_have_retained_incomplete_outcome(results))
-        )
+        # Missing peers affect coverage, never the aggregate operational error flag.
+        results.has_errors = _results_have_retained_operational_error(results)
         results.success = not _results_should_be_unsuccessful(results)
     return reconciled
 
@@ -3244,8 +3185,6 @@ def scan_model_directory_or_file(
             details={"exception_type": type(e).__name__},
         )
         if is_stream_url(path):
-            from .models import FileMetadataModel
-
             scan.results.file_metadata[report_path] = FileMetadataModel(
                 source_identity={"producer": "stream", "path": f"stream://{redact_stream_url_for_display(path[9:])}"}
             )
@@ -3285,9 +3224,7 @@ class _DvcCoverage:
 def _dvc_asset_covered(results: ModelAuditResultModel, path: str) -> bool:
     """A returned asset alone is insufficient evidence that a DVC output was covered."""
     metadata = results.file_metadata.get(path)
-    if metadata is not None and (
-        metadata.get("operational_error") is True or _metadata_has_incomplete_coverage(metadata)
-    ):
+    if metadata is not None and _dvc_metadata_blocks_credit(metadata):
         return False
     return not (
         _records_have_incomplete_coverage_for_path(results.checks, path, allow_skipped_check_exemption=True)
@@ -3330,18 +3267,10 @@ def _covered_dvc_file_paths(
             )
     only_detected_shard_family = len(sharded_detection_families) <= 1
     for resolved_shard_paths in sharded_detection_families:
-        if _shard_family_has_incomplete_coverage(
-            file_result.checks,
-            resolved_shard_paths,
-            only_detected_shard_family=only_detected_shard_family,
-            allow_skipped_check_exemption=True,
-        ) or _shard_family_has_incomplete_coverage(
-            file_result.issues,
-            resolved_shard_paths,
-            only_detected_shard_family=only_detected_shard_family,
+        if not _shard_family_has_incomplete_coverage(
+            file_result, resolved_shard_paths, only_detected_shard_family=only_detected_shard_family
         ):
-            continue
-        covered.update(resolved_shard_paths)
+            covered.update(resolved_shard_paths)
     return covered
 
 
@@ -3417,8 +3346,6 @@ def _add_directory_asset(
     grouped: bool,
 ) -> None:
     """Attach physical file metadata even when one result covers a whole shard family."""
-    from .models import FileMetadataModel
-
     combined_metadata = {**file_result.metadata, **license_metadata}
     if grouped and "file_size" in combined_metadata:
         with suppress(OSError):
@@ -3992,8 +3919,6 @@ class _ScanRun:
                                     )
                                 finally:
                                     _finish_phase_timing(phase_timings, "license_metadata", license_metadata_started_at)
-                                from .models import FileMetadataModel
-
                                 results.file_metadata[str(resolved_file)] = FileMetadataModel(**license_metadata)
                                 logger.debug(f"Collected license metadata from skipped file: {file_path}")
                             except Exception as e:
@@ -5233,8 +5158,6 @@ class _ScanRun:
 
             license_metadata = self.collect_license(target, file_result, target_config)
             if license_metadata:
-                from .models import FileMetadataModel
-
                 existing = results.file_metadata.get(target)
                 metadata = existing.model_dump() if existing is not None else {}
                 results.file_metadata[target] = FileMetadataModel(**{**metadata, **license_metadata})
@@ -6852,7 +6775,6 @@ def scan_model_streaming(
     preserved_openvino_companion_snapshots: dict[Path, _FileIdentitySnapshot] = {}
     deferred_openvino_sidecars: dict[Path, Path] = {}
     consumed_openvino_companions: set[Path] = set()
-    preserve_shard_reconciliation_errors = False
     streamed_item_count = 0
     received_pretransferred_bytes = False
 
@@ -6918,7 +6840,7 @@ def scan_model_streaming(
 
     def record_max_total_size_failure(location: str) -> bool:
         """Record the shared streaming size failure after any accounting contribution."""
-        nonlocal aggregate_hash_complete, preserve_shard_reconciliation_errors
+        nonlocal aggregate_hash_complete
 
         if max_total_size <= 0 or results.bytes_scanned <= max_total_size:
             return False
@@ -6931,7 +6853,6 @@ def scan_model_streaming(
             details={"max_total_size": max_total_size, "analysis_incomplete": True},
         )
         results.has_errors = True
-        preserve_shard_reconciliation_errors = True
         return True
 
     def snapshot_streamed_shard(source_path: Path, resolved_path: str) -> ValidatedShardTargets:
@@ -7145,7 +7066,6 @@ def scan_model_streaming(
         except TypeError as error:
             logger.error(f"Streaming file source is not iterable: {error}", exc_info=True)
             results.has_errors = True
-            preserve_shard_reconciliation_errors = True
             aggregate_hash_complete = False
             _add_issue_to_model(
                 results,
@@ -7175,7 +7095,6 @@ def scan_model_streaming(
                 logger.error(f"Streaming source interrupted after partial scan: {e}")
                 results.has_errors = True
                 results.success = False
-                preserve_shard_reconciliation_errors = True
                 aggregate_hash_complete = False
                 _add_issue_to_model(
                     results,
@@ -7269,7 +7188,6 @@ def scan_model_streaming(
             # Check timeout
             if time.time() - start_time > timeout:
                 results.has_errors = True
-                preserve_shard_reconciliation_errors = True
                 aggregate_hash_complete = False
                 logger.error(f"Streaming scan timeout after {timeout}s")
                 if not is_precomputed_streamed_result:
@@ -7297,8 +7215,6 @@ def scan_model_streaming(
                             "repository_directory": report_path.rpartition("/")[0],
                             "repository_inventory_only": True,
                         }
-                    if operational_scan_failure:
-                        preserve_shard_reconciliation_errors = True
                     aggregate_hash_complete = False
                     aggregate_streamed_file(
                         precomputed_result,
@@ -7330,13 +7246,11 @@ def scan_model_streaming(
                     )
                     if entry_unavailable:
                         results.has_errors = True
-                        preserve_shard_reconciliation_errors = True
                     if resolved_path is None:
                         continue
                     scan_path = resolved_path
                     if not scan_path.is_file():
                         aggregate_hash_complete = False
-                        preserve_shard_reconciliation_errors = True
                         results.has_errors = True
                         _add_issue_to_model(
                             results,
@@ -7426,8 +7340,6 @@ def scan_model_streaming(
                                 str(scan_path),
                                 nearby_license_cache=nearby_license_cache,
                             )
-                            from .models import FileMetadataModel
-
                             results.file_metadata[report_path] = FileMetadataModel(**license_metadata)
                             logger.debug(f"Collected license metadata from skipped file: {source_path}")
                         except Exception as e:
@@ -7454,7 +7366,6 @@ def scan_model_streaming(
                                 candidate_companion,
                                 "openvino_weights_changed_before_xml_scan",
                             )
-                            preserve_shard_reconciliation_errors = True
                             aggregate_hash_complete = False
 
                 # Build config dict for scan_file
@@ -7504,7 +7415,6 @@ def scan_model_streaming(
                         scan_config[_SHARD_ALREADY_PINNED_CONFIG_KEY] = True
                     except _ShardPinUnavailableError as error:
                         record_shard_pin_failure(source_path, error)
-                        preserve_shard_reconciliation_errors = True
                         aggregate_hash_complete = False
                         files_processed += 1
                         continue
@@ -7647,7 +7557,6 @@ def scan_model_streaming(
                         openvino_scan_companion_path,
                         "openvino_weights_changed_during_xml_scan",
                     )
-                    preserve_shard_reconciliation_errors = True
                     aggregate_hash_complete = False
                 if any(
                     _snapshot_file_identity(onnx_external_data_path) != pre_scan_identity
@@ -7703,8 +7612,6 @@ def scan_model_streaming(
                         metadata_dict.setdefault("source_path", report_path)
                         metadata_dict.setdefault("resolved_path", selected_resolved_path)
                     operational_scan_failure = _scan_result_has_operational_error(scan_result)
-                    if operational_scan_failure:
-                        preserve_shard_reconciliation_errors = True
                     if stable_shard:
                         for path, target in final_shard_target.items():
                             if huggingface_shard_source is not None and huggingface_shard_source.endswith(
@@ -7735,8 +7642,6 @@ def scan_model_streaming(
                 if independent_openvino_sidecar_result is not None and independent_openvino_sidecar_path is not None:
                     _normalize_unclassified_scan_failure(independent_openvino_sidecar_result)
                     operational_scan_failure = _scan_result_has_operational_error(independent_openvino_sidecar_result)
-                    if operational_scan_failure:
-                        preserve_shard_reconciliation_errors = True
                     sidecar_report_path = str(independent_openvino_sidecar_path)
                     sidecar_metadata = dict(independent_openvino_sidecar_result.metadata or {})
                     sidecar_metadata.setdefault("file_size", independent_openvino_sidecar_path.stat().st_size)
@@ -7756,7 +7661,6 @@ def scan_model_streaming(
             except Exception as e:
                 logger.error(f"Error processing {source_path}: {e}", exc_info=True)
                 results.has_errors = True
-                preserve_shard_reconciliation_errors = True
                 aggregate_hash_complete = False
 
             finally:
@@ -7771,11 +7675,7 @@ def scan_model_streaming(
                     deferred_openvino_sidecars.pop(openvino_scan_companion_key, None)
                     preserved_openvino_companion_snapshots.pop(openvino_scan_companion_key, None)
 
-        _reconcile_cross_directory_shard_coverage(
-            results,
-            validated_shard_targets,
-            missing_shard_errors_only=not preserve_shard_reconciliation_errors,
-        )
+        _reconcile_cross_directory_shard_coverage(results, validated_shard_targets)
 
         # Compute aggregate hash from all file hashes
         if file_hashes and aggregate_hash_complete:

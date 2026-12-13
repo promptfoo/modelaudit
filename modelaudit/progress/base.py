@@ -7,7 +7,6 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from enum import Enum
-from typing import Literal
 
 from modelaudit._size_format import _format_size_scaled
 
@@ -239,25 +238,12 @@ class ProgressTracker:
                 except Exception as e:
                     logger.warning(f"Progress reporter failed during phase change: {e}")
 
-    def _update_progress_counter(
-        self,
-        counter_name: Literal["bytes_processed", "items_processed"],
-        counter_value: int,
-        current_item: str,
-        *,
-        increment: bool,
-    ) -> None:
-        """Update one progress counter and report the new state."""
-        with self._lock:
-            if increment:
-                setattr(self.stats, counter_name, getattr(self.stats, counter_name) + counter_value)
-            else:
-                setattr(self.stats, counter_name, counter_value)
-
-            if current_item:
-                self.stats.current_item = current_item
-            self.stats.update_performance_metrics()
-            self._maybe_report_progress()
+    def _report_update(self, current_item: str = "") -> None:
+        """Refresh metrics and notify observers while holding the tracker lock."""
+        if current_item:
+            self.stats.current_item = current_item
+        self.stats.update_performance_metrics()
+        self._maybe_report_progress()
 
     def update_bytes(self, bytes_processed: int, current_item: str = "") -> None:
         """Update bytes processed.
@@ -266,12 +252,9 @@ class ProgressTracker:
             bytes_processed: Number of bytes processed so far
             current_item: Name of current item being processed
         """
-        self._update_progress_counter(
-            "bytes_processed",
-            bytes_processed,
-            current_item,
-            increment=False,
-        )
+        with self._lock:
+            self.stats.bytes_processed = bytes_processed
+            self._report_update(current_item)
 
     def increment_bytes(self, bytes_delta: int, current_item: str = "") -> None:
         """Increment bytes processed by a delta.
@@ -280,12 +263,9 @@ class ProgressTracker:
             bytes_delta: Additional bytes processed
             current_item: Name of current item being processed
         """
-        self._update_progress_counter(
-            "bytes_processed",
-            bytes_delta,
-            current_item,
-            increment=True,
-        )
+        with self._lock:
+            self.stats.bytes_processed = self.stats.bytes_processed + bytes_delta
+            self._report_update(current_item)
 
     def update_items(self, items_processed: int, current_item: str = "") -> None:
         """Update items processed.
@@ -294,12 +274,9 @@ class ProgressTracker:
             items_processed: Number of items processed so far
             current_item: Name of current item being processed
         """
-        self._update_progress_counter(
-            "items_processed",
-            items_processed,
-            current_item,
-            increment=False,
-        )
+        with self._lock:
+            self.stats.items_processed = items_processed
+            self._report_update(current_item)
 
     def increment_items(self, items_delta: int = 1, current_item: str = "") -> None:
         """Increment items processed by a delta.
@@ -308,12 +285,9 @@ class ProgressTracker:
             items_delta: Additional items processed
             current_item: Name of current item being processed
         """
-        self._update_progress_counter(
-            "items_processed",
-            items_delta,
-            current_item,
-            increment=True,
-        )
+        with self._lock:
+            self.stats.items_processed = self.stats.items_processed + items_delta
+            self._report_update(current_item)
 
     def set_status(self, message: str) -> None:
         """Set status message.
@@ -337,8 +311,7 @@ class ProgressTracker:
                 self.stats.total_bytes = total_bytes
             if total_items is not None:
                 self.stats.total_items = total_items
-            self.stats.update_performance_metrics()
-            self._maybe_report_progress()
+            self._report_update()
 
     def force_update(self) -> None:
         """Force an immediate progress update."""

@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -8,6 +9,7 @@ from modelaudit.progress import (
     FileProgressReporter,
     ProgressPhase,
     ProgressStats,
+    ProgressTracker,
     SimpleConsoleReporter,
 )
 from modelaudit.progress.hooks import CustomFunctionHook, ProgressHookManager
@@ -68,6 +70,25 @@ def test_noninteractive_console_reports_both_counters(capsys: pytest.CaptureFixt
             assert "25.0%" in output
 
 
+def test_console_bars_clamp_each_counter_and_show_distinct_rates() -> None:
+    stats = ProgressStats(total_bytes=512, total_items=3, bytes_processed=600, items_processed=8)
+    stats.bytes_per_second, stats.items_per_second = 2048, 4
+    byte_bar, item_bar = MagicMock(), MagicMock()
+    with (
+        patch("modelaudit.progress.console.TQDM_AVAILABLE", True),
+        patch("modelaudit.progress.console.tqdm", side_effect=[byte_bar, item_bar], create=True),
+    ):
+        reporter = ConsoleProgressReporter(disable_on_non_tty=False, show_eta=False)
+        reporter.report_progress(stats)
+        reporter.cleanup()
+    assert (byte_bar.n, item_bar.n) == (512, 3)
+    byte_bar.set_postfix.assert_called_once_with({"Speed": "2.0 KB/s"})
+    item_bar.set_postfix.assert_called_once_with({"Speed": "4.0/s"})
+    for bar in (byte_bar, item_bar):
+        bar.refresh.assert_called_once()
+        bar.close.assert_called_once()
+
+
 def test_file_reporter_writes_structured_progress(tmp_path: Path) -> None:
     path = tmp_path / "progress.log"
     path.write_text("stale log", encoding="utf-8")
@@ -116,6 +137,19 @@ def test_hook_manager_dispatches_to_enabled_hooks() -> None:
     assert len(other) == 2
     manager.clear_hooks()
     assert manager.list_hooks() == []
+
+
+def test_manual_tracker_still_accepts_observers_when_automatic_progress_is_off() -> None:
+    scanner = PickleScanner(config={"enable_progress": False})
+    updates: list[ProgressStats] = []
+    scanner.add_progress_callback(updates.append)
+    assert scanner.progress_tracker is None
+
+    tracker = ProgressTracker(update_interval=0)
+    scanner.progress_tracker = tracker
+    scanner.add_progress_callback(updates.append)
+    scanner._increment_progress_items()
+    assert updates == [tracker.stats] and tracker.stats.items_processed == 1
 
 
 @pytest.mark.integration
