@@ -276,7 +276,7 @@ def test_compressed_tokenizer_keeps_its_name_across_archive_members(
     wrapped = tmp_path / f"{archive.name}.gz"
     wrapped.write_bytes(gzip.compress(archive.read_bytes(), mtime=0))
 
-    result = scan_model_directory_or_file(str(wrapped), cache_enabled=False)
+    result = scan_model_directory_or_file(str(wrapped), cache_enabled=False, sandbox_render_timeout_seconds=5)
     assert result.success
     assert determine_exit_code(result) == int(malicious)
     assert sum(issue.details.get("indicator") == "email" for issue in result.issues) == int(malicious)
