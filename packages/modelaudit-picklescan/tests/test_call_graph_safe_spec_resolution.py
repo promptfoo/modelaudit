@@ -15,8 +15,9 @@ import sysconfig
 import tarfile
 import zipfile
 import zipimport
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import copy_context
 from importlib.abc import Loader
 from importlib.machinery import (
     BYTECODE_SUFFIXES,
@@ -32,7 +33,7 @@ from importlib.machinery import (
     SourcelessFileLoader,
 )
 from pathlib import Path
-from types import BuiltinFunctionType, FunctionType, ModuleType, SimpleNamespace
+from types import BuiltinFunctionType, CodeType, FunctionType, ModuleType, SimpleNamespace
 from typing import Any, cast
 from zipimport import zipimporter
 
@@ -1839,6 +1840,17 @@ def test_zipimporter_cache_restoration_rechecks_importer_after_read(
     assert entry not in directory_cache
 
 
+def _install_test_zip_reader(monkeypatch: pytest.MonkeyPatch, reader: Callable[[str], object]) -> None:
+    namespace = ModuleType.__getattribute__(zipimport, "__dict__")
+    monkeypatch.setitem(namespace, "_read_directory", reader)
+    monkeypatch.setattr(call_graph, "_ZIP_READ_DIRECTORY", reader)
+    # The cached references belong to the original reader, not the test wrapper.
+    monkeypatch.setattr(call_graph, "_ZIP_READER_REFERENCES", ())
+    snapshot = call_graph._trusted_executable_value_snapshot(reader)
+    monkeypatch.setattr(call_graph, "_ZIP_READ_DIRECTORY_SNAPSHOT", snapshot)
+    assert call_graph._trusted_executable_value_matches_snapshot(reader, snapshot)
+
+
 def test_zipimporter_cache_restoration_rejects_archive_change_during_read(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1861,14 +1873,7 @@ def test_zipimporter_cache_restoration_rejects_archive_change_during_read(
         _write_zipimporter_archive(archive_path, "replacement_module", include_module=True)
         return files
 
-    namespace = ModuleType.__getattribute__(zipimport, "__dict__")
-    monkeypatch.setitem(namespace, "_read_directory", replace_archive_while_reading)
-    monkeypatch.setattr(call_graph, "_ZIP_READ_DIRECTORY", replace_archive_while_reading)
-    monkeypatch.setattr(
-        call_graph,
-        "_ZIP_READ_DIRECTORY_SNAPSHOT",
-        call_graph._trusted_executable_value_snapshot(replace_archive_while_reading),
-    )
+    _install_test_zip_reader(monkeypatch, replace_archive_while_reading)
 
     assert call_graph._zipimporter_resolution_identity(finder, entry) is None
     assert entry not in directory_cache
@@ -1915,14 +1920,7 @@ def test_zipimporter_missing_cache_bounds_reader_and_constructor(
         calls.append(archive)
         raise AssertionError("unbounded directory reader invoked")
 
-    namespace = ModuleType.__getattribute__(zipimport, "__dict__")
-    monkeypatch.setitem(namespace, "_read_directory", forbidden_reader)
-    monkeypatch.setattr(call_graph, "_ZIP_READ_DIRECTORY", forbidden_reader)
-    monkeypatch.setattr(
-        call_graph,
-        "_ZIP_READ_DIRECTORY_SNAPSHOT",
-        call_graph._trusted_executable_value_snapshot(forbidden_reader),
-    )
+    _install_test_zip_reader(monkeypatch, forbidden_reader)
 
     assert call_graph._zipimporter_resolution_identity(finder, entry) is None
     assert calls == []
@@ -2207,6 +2205,61 @@ def test_zipimporter_directory_validation_does_not_execute_mutated_reader(tmp_pa
     assert marker.exists() is False
 
 
+def test_qualified_lookups_share_parsing_but_recheck_source_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "targets.py"
+    source.write_text("def first(): pass\ndef second(x): return repr(x)\n", encoding="utf-8")
+    monkeypatch.setattr(call_graph, "_resolve_module_source", lambda module: source)
+    with call_graph.shared_source_sensitive_caches():
+        first = call_graph._qualified_source_statements("targets.first")
+        second = call_graph._qualified_source_statements("targets.second")
+        assert first is not None and second is not None
+        assert first[3][1] is second[3][1]
+        inherited = copy_context()
+
+        # Same size and timestamp, different call target.
+        before = source.stat()
+        source.write_bytes(source.read_bytes().replace(b"repr", b"eval"))
+        os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+        refreshed = call_graph._qualified_source_statements("targets.second")
+        assert refreshed is not None
+        assert [node.id for node in ast.walk(refreshed[3][1]) if isinstance(node, ast.Name)] == ["eval", "x"]
+
+    # Standalone lookups and work handed off past the scan must not retain syntax.
+    for context in (copy_context(), inherited):
+        left = context.run(call_graph._qualified_source_statements, "targets.first")
+        right = context.run(call_graph._qualified_source_statements, "targets.first")
+        assert left is not None and right is not None
+        assert left[3][1] is not right[3][1]
+
+
+def test_zip_reader_rechecks_helper_code_without_repeated_disassembly(monkeypatch: pytest.MonkeyPatch) -> None:
+    helper = vars(zipimport)["_unpack_uint32"]
+    assert isinstance(helper, FunctionType)
+    assert call_graph._zipimport_runtime_is_trusted()
+
+    inspected: list[object] = []
+    original = call_graph._code_global_attribute_paths
+
+    def observe(code: CodeType) -> Mapping[str, tuple[tuple[str, ...], ...]]:
+        inspected.append(code)
+        return original(code)
+
+    monkeypatch.setattr(call_graph, "_code_global_attribute_paths", observe)
+    assert call_graph._zipimport_runtime_is_trusted()
+    assert not inspected
+
+    def replaced(data: bytes) -> int:
+        raise AssertionError("executed modified ZIP helper")
+
+    # Untrusted constants must never become cache keys.
+    code = replaced.__code__.replace(co_consts=(*replaced.__code__.co_consts, []))
+    monkeypatch.setattr(helper, "__code__", code)
+    assert not call_graph._zipimport_runtime_is_trusted()
+    assert not inspected
+
+
 def test_zipimporter_directory_validation_does_not_execute_mutated_reader_global(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2296,14 +2349,7 @@ def test_zipimporter_directory_validation_bounds_entries_before_reader(
         calls.append(archive)
         return original_reader(archive)
 
-    zipimport_namespace = ModuleType.__getattribute__(zipimport, "__dict__")
-    monkeypatch.setitem(zipimport_namespace, "_read_directory", counted_reader)
-    monkeypatch.setattr(call_graph, "_ZIP_READ_DIRECTORY", counted_reader)
-    monkeypatch.setattr(
-        call_graph,
-        "_ZIP_READ_DIRECTORY_SNAPSHOT",
-        call_graph._trusted_executable_value_snapshot(counted_reader),
-    )
+    _install_test_zip_reader(monkeypatch, counted_reader)
 
     assert call_graph._zipimport_archive_files_match(str(archive_path), {}) is False
     assert calls == []

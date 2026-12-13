@@ -365,8 +365,16 @@ def _runtime_value_snapshot(value: object) -> _RuntimeValueSnapshot:
 
 def _runtime_value_matches_snapshot(value: object, expected: _RuntimeValueSnapshot) -> bool:
     current = _runtime_value_snapshot(value)
-    if not all(current[index] is expected[index] for index in range(5)):
+    if (
+        current[0] is not expected[0]
+        or current[1] is not expected[1]
+        or current[2] is not expected[2]
+        or current[3] is not expected[3]
+        or current[4] is not expected[4]
+    ):
         return False
+    if not (current[5] or expected[5] or current[6] or expected[6]):
+        return True
     current_keyword_defaults = current[5]
     expected_keyword_defaults = expected[5]
     if len(current_keyword_defaults) != len(expected_keyword_defaults) or any(
@@ -1049,6 +1057,14 @@ def _value_is_data_descriptor(value: object) -> bool:
     return False
 
 
+_CodeReferences = tuple[tuple[str, ...], Mapping[str, tuple[tuple[str, ...], ...]]]
+_ZIP_READER_REFERENCES: tuple[tuple[FunctionType, CodeType, _CodeReferences], ...] = ()
+
+
+def _code_references(code: CodeType) -> _CodeReferences:
+    return tuple(sorted(_code_referenced_names(code))), _code_global_attribute_paths(code)
+
+
 def _trusted_executable_value_snapshot(value: object) -> _TrustedExecutableValueSnapshot:
     referenced_globals: list[_FunctionReferencedGlobalsSnapshot] = []
     functions = deque(_executable_value_functions(value))
@@ -1066,15 +1082,19 @@ def _trusted_executable_value_snapshot(value: object) -> _TrustedExecutableValue
         if type(globals_namespace) is not dict or type(builtins_namespace) is not dict:
             return _runtime_value_snapshot(value), tuple(referenced_globals), False
         code = function.__code__
-        referenced_names = _code_referenced_names(code)
-        attribute_paths = (
-            _zip_reader_paths()
-            if code is _ZIP_READER_CODE and _zip_reader_paths is not None
-            else _code_global_attribute_paths(code)
-        )
-        global_names = tuple(name for name in sorted(referenced_names) if name in globals_namespace)
+        if value is _ZIP_READ_DIRECTORY and _ZIP_READER_REFERENCES:
+            # Only reuse bytecode analysis. Read globals, builtins and attributes live.
+            for known_function, known_code, references in _ZIP_READER_REFERENCES:
+                if function is known_function and code is known_code:
+                    referenced_names, attribute_paths = references
+                    break
+            else:
+                return _runtime_value_snapshot(value), tuple(referenced_globals), False
+        else:
+            referenced_names, attribute_paths = _code_references(code)
+        global_names = tuple(name for name in referenced_names if name in globals_namespace)
         builtin_names = tuple(
-            name for name in sorted(referenced_names) if name not in globals_namespace and name in builtins_namespace
+            name for name in referenced_names if name not in globals_namespace and name in builtins_namespace
         )
         globals_seen += len(global_names) + len(builtin_names)
         if globals_seen > _MAX_TRUSTED_REFERENCE_GLOBALS:
@@ -1237,14 +1257,13 @@ def _trusted_executable_value_matches_snapshot(
     return True
 
 
-# Reuse only immutable bytecode paths, after the usual namespace checks. Never hash untrusted code.
-_ZIP_READER_CODE = _ZIP_READ_DIRECTORY.__code__ if _is_exact_function(_ZIP_READ_DIRECTORY) else None
-_zip_reader_paths = (
-    lru_cache(maxsize=1)(partial(_code_global_attribute_paths, _ZIP_READER_CODE))
-    if _ZIP_READER_CODE is not None
-    else None
-)
+# Keep the reader and its small, bounded set of helpers by code identity. Hashing
+# arbitrary replacement code can invoke hooks on untrusted constants.
 _ZIP_READ_DIRECTORY_SNAPSHOT = _trusted_executable_value_snapshot(_ZIP_READ_DIRECTORY)
+_ZIP_READER_REFERENCES = tuple(
+    (function, function.__code__, _code_references(function.__code__))
+    for function, *_ in _ZIP_READ_DIRECTORY_SNAPSHOT[1]
+)
 
 
 def _trusted_reference_executable_matches_snapshot(
@@ -1824,6 +1843,7 @@ class _SharedSourceSnapshot:
     stability_reason: str | None = None
     reusable: bool = True
     lock: Any = field(default_factory=threading.RLock)
+    parse_module: Callable[[str, str], tuple[ast.stmt, ...]] | None = None
 
 
 def _register_source_sensitive_cache(function: _CachedFunctionT) -> _CachedFunctionT:
@@ -3485,18 +3505,20 @@ def shared_source_sensitive_caches() -> Iterator[None]:
         _clear_source_sensitive_caches_now()
         import_runtime_trusted = _interpreter_import_runtime_matches_snapshot()
         resolution_context = _source_resolution_context()
-        snapshot_token = _SHARED_SOURCE_SENSITIVE_SNAPSHOT.set(
-            _SharedSourceSnapshot(
-                search_context=_source_search_context(),
-                resolution_context=resolution_context,
-                import_runtime_trusted=import_runtime_trusted,
-                reusable=import_runtime_trusted
-                and all(":unreusable:" not in identity for identities in resolution_context for identity in identities),
-            )
+        snapshot = _SharedSourceSnapshot(
+            search_context=_source_search_context(),
+            resolution_context=resolution_context,
+            import_runtime_trusted=import_runtime_trusted,
+            reusable=import_runtime_trusted
+            and all(":unreusable:" not in identity for identities in resolution_context for identity in identities),
+            parse_module=lru_cache(maxsize=2)(_parse_module_body),
         )
+        snapshot_token = _SHARED_SOURCE_SENSITIVE_SNAPSHOT.set(snapshot)
         try:
             yield
         finally:
+            # An inherited context may outlive the scan that owns the cache.
+            snapshot.parse_module = None
             _SHARED_SOURCE_SENSITIVE_SNAPSHOT.reset(snapshot_token)
 
 
@@ -3950,7 +3972,7 @@ def _is_skippable_pytorch_storage_persistent_id_reference(item: Mapping[str, obj
     if not _is_pytorch_storage_persistent_id_reference(item):
         return False
     source_path = _resolve_module_source("torch")
-    return source_path is None or _is_library_source_path(str(source_path))
+    return source_path is None or _is_library_source_path(source_path)
 
 
 def _is_torch_extension_global_reference(module: str, name: str) -> bool:
@@ -3961,7 +3983,7 @@ def _is_skippable_torch_extension_global_reference(module: str, name: str) -> bo
     if not _is_torch_extension_global_reference(module, name):
         return False
     source_path = _resolve_module_source(module)
-    if source_path is not None and not _is_library_source_path(str(source_path)):
+    if source_path is not None and not _is_library_source_path(source_path):
         return False
     try:
         return not _has_static_torch_extension_global_target(module, name)
@@ -4882,7 +4904,10 @@ def _file_finder_state(
             for name in ("_loaders", "path", "_path_mtime", "_path_cache", "_relaxed_path_cache")
         )
         and type(finder_path) is str
-        and Path(finder_path).absolute() == Path(cache_key).absolute()
+        and (
+            (type(cache_key) is str and finder_path == cache_key and os.path.isabs(finder_path))
+            or Path(finder_path).absolute() == Path(cache_key).absolute()
+        )
         and _file_finder_loaders_are_standard(loaders)
         and type(path_mtime) in {int, float}
         and len(typed_path_cache) <= _MAX_SOURCE_FINGERPRINT_CANDIDATES
@@ -8020,6 +8045,17 @@ def _typing_uses_reviewed_annotationlib_proxy(context: _ModuleSourceContext) -> 
     )
 
 
+def _parse_module_body(source: str, filename: str) -> tuple[ast.stmt, ...]:
+    # Reuse only syntax. Both callers reread the bounded source and select live branches.
+    return tuple(ast.parse(source, filename=filename).body)
+
+
+def _module_body(source: str, source_path: Path) -> tuple[ast.stmt, ...]:
+    snapshot = _SHARED_SOURCE_SENSITIVE_SNAPSHOT.get()
+    parse = snapshot.parse_module if snapshot is not None else None
+    return (parse or _parse_module_body)(source, str(source_path))
+
+
 @_register_source_sensitive_cache
 @lru_cache(maxsize=4096)
 def _module_source_context(module_name: str) -> _ModuleSourceContext | None:
@@ -8034,12 +8070,12 @@ def _module_source_context(module_name: str) -> _ModuleSourceContext | None:
         } and _source_has_importable_untrusted_cache(source_path, source):
             _mark_shared_source_snapshot_unreusable()
             return None
-        tree = ast.parse(source, filename=str(source_path))
+        body = _module_body(source, source_path)
     except Exception:
         return None
 
     is_package = source_path.name == "__init__.py"
-    module_body = _runtime_selected_module_statements(tree.body, module_name)
+    module_body = _runtime_selected_module_statements(body, module_name)
     module_statements = _definition_scope_statements(module_body)
     lazy_names: frozenset[str] = frozenset()
     if sys.version_info >= (3, 15):
@@ -8942,11 +8978,11 @@ def _qualified_source_statements(target: str) -> tuple[str, str, Path, tuple[ast
         return None
     try:
         source = _read_bounded_source_text(source_path)
-        tree = ast.parse(source, filename=str(source_path))
+        body = _module_body(source, source_path)
     except Exception:
         return None
 
-    statements = _definition_scope_statements(_runtime_selected_module_statements(tree.body, module_name))
+    statements = _definition_scope_statements(_runtime_selected_module_statements(body, module_name))
     return module_name, qualified_name, source_path, statements
 
 
@@ -9427,7 +9463,7 @@ def _assignment_alias_value(
     if alias_target.startswith(f"{module_name}."):
         return None
     current_source_path = _resolve_module_source(module_name)
-    if current_source_path is None or _is_library_source_path(str(current_source_path)):
+    if current_source_path is None or _is_library_source_path(current_source_path):
         return None
     imported_module, imported_name = _split_source_qualified_name(alias_target)
     source_path = _resolve_module_source(imported_module) if imported_module is not None else None
@@ -9530,7 +9566,7 @@ def _should_expand_imported_class_reference(function_name: str, module_name: str
     if not _looks_like_class_reference(function_name) or function_name.startswith(f"{module_name}."):
         return False
     current_source_path = _resolve_module_source(module_name)
-    if current_source_path is None or _is_library_source_path(str(current_source_path)):
+    if current_source_path is None or _is_library_source_path(current_source_path):
         return False
     imported_module, imported_name = _split_source_qualified_name(function_name)
     if imported_module is None or not imported_name:
@@ -9539,8 +9575,12 @@ def _should_expand_imported_class_reference(function_name: str, module_name: str
     return source_path is not None and not _is_stdlib_source_path(str(source_path))
 
 
-def _is_library_source_path(source_path: str) -> bool:
-    return _is_stdlib_source_path(source_path) or _is_installed_package_source_path(source_path)
+def _is_library_source_path(source_path: Path) -> bool:
+    return (
+        _is_stdlib_source_path(str(source_path))
+        or "site-packages" in source_path.parts
+        or "dist-packages" in source_path.parts
+    )
 
 
 @lru_cache(maxsize=1024)
@@ -9555,11 +9595,6 @@ def _is_stdlib_source_path(source_path: str) -> bool:
         and "site-packages" not in resolved.parts
         and "dist-packages" not in resolved.parts
     )
-
-
-def _is_installed_package_source_path(source_path: str) -> bool:
-    parts = Path(source_path).parts
-    return "site-packages" in parts or "dist-packages" in parts
 
 
 def _collect_class_instance_default_aliases(
@@ -9866,8 +9901,8 @@ def _calls_in_function(
 ) -> tuple[str, ...]:
     calls: list[str] = []
     call_nodes = _iter_call_nodes(function_node)
-    local_aliases = _cached_import_aliases(_function_imports(function_node), module_name, is_package)
-    function_aliases = {**aliases, **local_aliases}
+    imports = _function_imports(function_node)
+    function_aliases = aliases | _cached_import_aliases(imports, module_name, is_package) if imports else aliases
     instance_aliases, parameter_controlled_names = _collect_function_instance_aliases(
         function_node,
         call_nodes,
@@ -9877,7 +9912,8 @@ def _calls_in_function(
         local_class_targets,
         class_name=class_name,
     )
-    function_aliases.update(instance_aliases)
+    if instance_aliases:
+        function_aliases = function_aliases | instance_aliases
     tcl_command_controlled_names: set[str] | None = None
     resolve_getattr = None
     if any(_call_node_may_be_getattr_call(node, function_aliases) for node in call_nodes):
@@ -9921,21 +9957,12 @@ def _calls_in_function(
                 calls.extend(class_entrypoints)
                 continue
             calls.append(resolved)
-    calls.extend(_import_execution_calls(function_node, module_name, is_package))
-    return tuple(calls)
-
-
-def _import_execution_calls(
-    function_node: ast.FunctionDef | ast.AsyncFunctionDef,
-    module_name: str,
-    is_package: bool,
-) -> tuple[str, ...]:
-    if (
-        not _can_enter_function_with_arguments(function_node, 0, ())
-        and function_node.name not in _PICKLE_LIFECYCLE_ENTRYPOINT_METHOD_SET
+    if imports and (
+        function_node.name in _PICKLE_LIFECYCLE_ENTRYPOINT_METHOD_SET
+        or _can_enter_function_with_arguments(function_node, 0, ())
     ):
-        return ()
-    return _direct_import_execution_calls(function_node, module_name, is_package)
+        calls.extend(_direct_import_execution_calls(function_node, module_name, is_package))
+    return tuple(calls)
 
 
 def _direct_import_execution_calls(
