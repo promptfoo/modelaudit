@@ -13,7 +13,7 @@ import zipfile
 from collections.abc import Callable
 from typing import Any, TypeVar
 
-from ...cache.optimized_config import CacheConfiguration, _extract_config_and_path, get_config_extractor
+from ...cache.optimized_config import CacheConfiguration, _extract_config_and_path
 from ..file.hdf5 import find_hdf5_signature_offset
 
 logger = logging.getLogger(__name__)
@@ -405,9 +405,7 @@ def should_bypass_cache_for_max_file_size(file_path: str, config: dict[str, Any]
     return not should_use_advanced_handler(file_path)
 
 
-def _can_cache_file(
-    file_path: str, cache_config: CacheConfiguration, args: tuple[Any, ...], kwargs: dict[str, Any]
-) -> bool:
+def _can_cache_file(file_path: str, cache_config: CacheConfiguration, raw_config: dict[str, Any]) -> bool:
     """Check cheap exclusions and bounded format probes before any cache hashing."""
     file_stat = os.stat(file_path)
     file_ext = os.path.splitext(file_path)[1]
@@ -428,7 +426,6 @@ def _can_cache_file(
         logger.debug(f"Bypassing cache for OpenVINO sidecar-dependent scan: {file_path}")
         return False
 
-    raw_config, _ = _extract_config_and_path(args, kwargs)
     if should_bypass_cache_for_zip_entry_preflight(file_path, raw_config or {}):
         logger.debug(f"Bypassing cache for bounded ZIP entry preflight: {file_path}")
         return False
@@ -553,7 +550,7 @@ def cached_scan(cache_enabled_key: str = "cache_enabled", cache_dir_key: str = "
     Usage:
         @cached_scan()
         def scan_file(path: str, config: Optional[dict] = None) -> ScanResult:
-            return _scan_file_internal(path, config)
+            return scan_model(path, config)
 
         @cached_scan()
         def scan(self, path: str) -> ScanResult:
@@ -561,27 +558,21 @@ def cached_scan(cache_enabled_key: str = "cache_enabled", cache_dir_key: str = "
     """
 
     def decorator(func: F) -> F:
-        # Initialize optimized config extractor once
-        config_extractor = get_config_extractor()
-
         @functools.wraps(func)
-        def wrapper(*args, **kwargs):
-            # Use optimized configuration extraction
-            cache_config, file_path = config_extractor.extract_fast(args, kwargs)
-
-            # Fast path for disabled caching or no config
-            if not cache_config or not cache_config.enabled:
-                logger.debug(f"Cache disabled for {file_path}, calling function directly")
-                return _normalize_uncached_scan_result(func(*args, **kwargs))
-
-            # If no file path, can't cache - call directly
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            raw_config, file_path = _extract_config_and_path(args, kwargs)
             if not file_path:
                 logger.debug("No file path found, calling function directly")
                 return _normalize_uncached_scan_result(func(*args, **kwargs))
 
+            cache_config = CacheConfiguration(raw_config)
+            if not cache_config.enabled:
+                logger.debug(f"Cache disabled for {file_path}, calling function directly")
+                return _normalize_uncached_scan_result(func(*args, **kwargs))
+
             # Check if file should be cached based on characteristics
             try:
-                if not _can_cache_file(file_path, cache_config, args, kwargs):
+                if not _can_cache_file(file_path, cache_config, raw_config):
                     return _normalize_uncached_scan_result(func(*args, **kwargs))
             except OSError:
                 # File doesn't exist or can't be accessed, call function directly

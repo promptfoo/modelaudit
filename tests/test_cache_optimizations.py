@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable, Iterable
 from copy import deepcopy
 from pathlib import Path
+from statistics import median
 from typing import Any, TypeVar
 
 import pytest
@@ -13,7 +14,7 @@ import pytest
 from modelaudit.cache.adaptive_cache_keys import AdaptiveCacheKeyGenerator, FileFingerprint
 from modelaudit.cache.batch_operations import BatchCacheOperations
 from modelaudit.cache.cache_manager import CacheManager
-from modelaudit.cache.optimized_config import CacheConfiguration, ConfigurationExtractor
+from modelaudit.cache.optimized_config import CacheConfiguration, _extract_config_and_path
 from modelaudit.cache.scan_results_cache import ScannedFileIdentity
 
 T = TypeVar("T")
@@ -148,10 +149,7 @@ class TestCacheOptimizationPerformance:
         print("Batch cache operations test completed successfully")
 
     def test_configuration_extraction_performance(self, tmp_path: Path) -> None:
-        """Test optimized configuration extraction and identity reuse."""
-        config_extractor = ConfigurationExtractor()
-        # Keep this test focused on cache reuse rather than expiry behavior.
-        config_extractor._cache_expiry = 3600.0
+        """Measure repeated argument decoding and fresh cache configuration snapshots."""
         test_configs: list[dict[str, Any]] = [
             {"cache_enabled": True, "cache_dir": str(tmp_path / "cache")},
             {"cache_enabled": False},
@@ -173,69 +171,44 @@ class TestCacheOptimizationPerformance:
             for path in ("test_file.bin", "another_file.pkl", "scanner_file.h5")
         ]
 
-        def optimized_extraction() -> list[tuple[bool, str | None]]:
+        def extract() -> list[tuple[bool, str | None]]:
             results = []
             for args, kwargs in test_cases:
-                cache_config, file_path = config_extractor.extract_fast(args, kwargs)
-                if cache_config is not None:
-                    results.append((cache_config.enabled, file_path))
-                else:
-                    results.append((False, file_path))
+                settings, path = _extract_config_and_path(args, kwargs)
+                enabled = CacheConfiguration(settings).enabled
+                assert isinstance(enabled, bool)
+                results.append((enabled, path))
             return results
 
-        # Prime both caches before measuring warm extraction.
-        assert optimized_extraction() == expected_results
-        expected_config_ids = {
-            config_key: id(cache_config)
-            for config_key, (cache_config, _created_at) in config_extractor._config_cache.items()
-        }
-        expected_result_keys = set(config_extractor._result_cache)
-        assert len(expected_config_ids) == 4
-        assert len(set(expected_config_ids.values())) == 4
-        assert len(expected_result_keys) == 12
-
-        opt_result, opt_time = _time_repeated(optimized_extraction, 200)
-        assert opt_result == expected_results
-        assert {
-            config_key: id(cache_config)
-            for config_key, (cache_config, _created_at) in config_extractor._config_cache.items()
-        } == expected_config_ids
-        assert set(config_extractor._result_cache) == expected_result_keys
-        print(f"\nOptimized extraction: {opt_time:.4f}s ({len(opt_result)} configurations)")
+        assert extract() == expected_results
+        result, elapsed = _time_repeated(extract, 200)
+        assert result == expected_results
+        print(f"\nConfiguration extraction: {elapsed:.4f}s ({len(result)} configurations)")
 
     def test_file_fingerprint_performance(self, tmp_path: Path) -> None:
-        """Test file fingerprint generation performance."""
+        """Compare 300 batches per method, using median times to limit scheduling noise."""
         test_files = _write_files(
             tmp_path,
             ((f"test_{size_mb}mb.bin", b"X" * int(size_mb * 1024 * 1024)) for size_mb in [0.001, 0.1, 1, 5]),
         )
 
-        def optimized_fingerprints() -> list[str]:
-            fingerprints = []
-            for file_path in test_files:
-                stat_result = os.stat(file_path)
-                fp = FileFingerprint.from_stat(file_path, stat_result)
-                fingerprints.append(fp.quick_key())
-            return fingerprints
+        def fingerprints(*, reuse_stat: bool) -> list[str]:
+            keys = []
+            for path in test_files:
+                file_stat = os.stat(path)
+                fp = FileFingerprint.from_stat(path, file_stat) if reuse_stat else FileFingerprint.from_path(path)
+                keys.append(fp.quick_key())
+            return keys
 
-        def traditional_fingerprints() -> list[str]:
-            fingerprints = []
-            for file_path in test_files:
-                os.stat(file_path)
-                fp = FileFingerprint.from_path(file_path)  # Another stat call
-                fingerprints.append(fp.quick_key())
-            return fingerprints
-
-        opt_result, opt_time = _time_repeated(optimized_fingerprints, 300)
-        traditional_result, traditional_time = _time_repeated(traditional_fingerprints, 300)
-        assert opt_result == traditional_result
-        print(f"\nOptimized fingerprints: {opt_time:.4f}s ({len(opt_result)} fingerprints)")
-        print(f"Traditional fingerprints: {traditional_time:.4f}s")
-        if opt_time > 0:
-            print(f"Performance improvement: {traditional_time / opt_time:.1f}x")
-            # Micro-benchmarks are noisy in shared CI/dev environments.
-            # Guard against major regressions without requiring a strict speedup.
-            assert opt_time <= traditional_time * 1.5
+        reuse_times = []
+        fresh_times = []
+        for _ in range(15):
+            reused, reuse_time = _time_repeated(lambda: fingerprints(reuse_stat=True), 20)
+            fresh, fresh_time = _time_repeated(lambda: fingerprints(reuse_stat=False), 20)
+            assert reused == fresh
+            reuse_times.append(reuse_time)
+            fresh_times.append(fresh_time)
+        assert median(reuse_times) <= median(fresh_times) * 1.5
 
     def test_cache_configuration_decisions(self) -> None:
         """Test cache configuration decision making performance."""
@@ -293,17 +266,19 @@ class TestCacheOptimizationCorrectness:
                 assert result is None
 
     def test_optimized_config_extraction_correctness(self, tmp_path: Path) -> None:
-        extractor = ConfigurationExtractor()
         expected_cache_dir = str(tmp_path / "cache")
         test_config = {"cache_enabled": True, "cache_dir": expected_cache_dir, "max_cache_file_size": 1000000}
         test_cases: list[tuple[tuple[Any, ...], dict[str, Any]]] = [
             (("file.bin", test_config), {}),
             (("file.bin",), {"config": test_config}),
+            ((), {"path": "file.bin", "config": test_config}),
             ((MockScanner(test_config), "file.bin"), {}),
+            ((MockScanner(test_config),), {"path": "file.bin"}),
         ]
         for args, kwargs in test_cases:
-            cache_config, file_path = extractor.extract_fast(args, kwargs)
-            assert cache_config is not None
+            settings, file_path = _extract_config_and_path(args, kwargs)
+            assert settings is test_config
+            cache_config = CacheConfiguration(settings)
             assert cache_config.enabled is True
             assert cache_config.cache_dir == expected_cache_dir
             assert cache_config.max_file_size == 1000000

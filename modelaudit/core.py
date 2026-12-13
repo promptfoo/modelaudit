@@ -5827,7 +5827,7 @@ def scan_file(path: str, config: dict[str, Any] | None = None) -> ScanResult:
     Returns:
         ScanResult object with the scan results
     """
-    config = normalize_scanner_selection_config({} if config is None else dict(config))
+    config = normalize_scanner_selection_config(config)
     config.setdefault(NESTED_SCAN_CALLBACK_CONFIG_KEY, scan_file)
     validate_scan_config(config)
 
@@ -5850,22 +5850,9 @@ def scan_file(path: str, config: dict[str, Any] | None = None) -> ScanResult:
     return result
 
 
-def _scan_file_internal(path: str, config: dict[str, Any] | None = None) -> ScanResult:
-    """
-    Internal implementation of file scanning (cache-agnostic).
-
-    Args:
-        path: Path to the file to scan
-        config: Optional scanner configuration
-
-    Returns:
-        ScanResult object with the scan results
-    """
-    if config is None:
-        config = {}
-    config = normalize_scanner_selection_config(config)
+def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
+    """Scan using the private, normalized and validated configuration from scan_file."""
     scanner_selection = policy_from_config(config)
-    validate_scan_config(config)
     from modelaudit.scanners.zip_scanner import ZipPreflightRejected, ZipScanner
 
     allowed_shard_paths = _allowed_shard_paths_from_config(config)

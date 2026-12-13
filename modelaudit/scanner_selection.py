@@ -117,7 +117,7 @@ def _scanner_aliases() -> dict[str, str]:
             add(class_name[: -len("Scanner")], scanner_id)
 
     # Common user-facing aliases from docs and issue examples.
-    aliases.setdefault("H5Scanner".strip().lower().replace("_", "").replace("-", ""), "keras_h5")
+    add("H5Scanner", "keras_h5")
     return aliases
 
 
@@ -256,13 +256,10 @@ def _resolve_scanner_selection_policy_cached(
     scanners: tuple[str, ...],
     exclude_scanners: tuple[str, ...],
 ) -> ScannerSelectionPolicy:
-    metadata = _scanner_metadata()
-    all_scanner_ids = frozenset(metadata.keys())
-
+    all_scanner_ids = frozenset(_scanner_metadata())
     exact_ids = frozenset(resolve_scanner_ids(scanners))
     exclude_ids = frozenset(resolve_scanner_ids(exclude_scanners))
-    base_ids = set(exact_ids or all_scanner_ids)
-    enabled = frozenset(base_ids - set(exclude_ids))
+    enabled = (exact_ids or all_scanner_ids) - exclude_ids
     active = bool(exact_ids or exclude_ids)
 
     if active and not enabled:
@@ -298,10 +295,7 @@ def policy_from_config(config: Mapping[str, Any] | None) -> ScannerSelectionPoli
         normalized_policy = _policy_from_normalized_selection(raw_selection)
         if normalized_policy is not None:
             return normalized_policy
-        return resolve_scanner_selection_policy(
-            scanners=raw_selection.get("scanners"),
-            exclude_scanners=raw_selection.get("exclude_scanners"),
-        )
+        raw_config = raw_selection
 
     return resolve_scanner_selection_policy(
         scanners=raw_config.get("scanners"),
@@ -316,7 +310,7 @@ def _policy_from_normalized_selection(selection: Mapping[str, Any]) -> ScannerSe
     if not isinstance(active, bool) or not isinstance(enabled_values, list):
         return None
 
-    all_scanner_ids = frozenset(_scanner_metadata().keys())
+    all_scanner_ids = frozenset(_scanner_metadata())
 
     def parse_ids(value: Any, *, allow_none: bool = False) -> frozenset[str] | None:
         if value is None and allow_none:
@@ -332,7 +326,7 @@ def _policy_from_normalized_selection(selection: Mapping[str, Any]) -> ScannerSe
     if enabled_ids is None or exact_ids is None or exclude_ids is None:
         return None
 
-    expected_enabled = frozenset((exact_ids or all_scanner_ids) - exclude_ids)
+    expected_enabled = (exact_ids or all_scanner_ids) - exclude_ids
     if enabled_ids != expected_enabled or active != bool(exact_ids or exclude_ids):
         return None
     if active and not enabled_ids:
@@ -349,20 +343,15 @@ def _policy_from_normalized_selection(selection: Mapping[str, Any]) -> ScannerSe
 
 def normalize_scanner_selection_config(config: Mapping[str, Any] | None) -> dict[str, Any]:
     """Return a mutable config with a normalized scanner selection payload."""
-    normalized = dict(config or {})
-    raw_selection = normalized.get(SCANNER_SELECTION_CONFIG_KEY)
-    if (
-        "scanners" not in normalized
-        and "exclude_scanners" not in normalized
-        and isinstance(raw_selection, Mapping)
-        and _policy_from_normalized_selection(raw_selection) is not None
-    ):
-        return normalized
+    normalized = {} if config is None else dict(config)
+    if "scanners" not in normalized and "exclude_scanners" not in normalized:
+        if SCANNER_SELECTION_CONFIG_KEY not in normalized:
+            return normalized
+        raw_selection = normalized[SCANNER_SELECTION_CONFIG_KEY]
+        if isinstance(raw_selection, Mapping) and _policy_from_normalized_selection(raw_selection) is not None:
+            return normalized
 
-    has_raw_selection = any(key in normalized for key in (SCANNER_SELECTION_CONFIG_KEY, "scanners", "exclude_scanners"))
-    policy = policy_from_config(normalized)
-    if policy.active or has_raw_selection:
-        normalized[SCANNER_SELECTION_CONFIG_KEY] = policy.to_config()
+    normalized[SCANNER_SELECTION_CONFIG_KEY] = policy_from_config(normalized).to_config()
     normalized.pop("scanners", None)
     normalized.pop("exclude_scanners", None)
     return normalized

@@ -189,6 +189,23 @@ def test_normalized_selection_rehydrates_without_alias_resolution(monkeypatch: p
     assert policy.exclude_scanner_ids == frozenset({"zip"})
 
 
+def test_nested_selection_ignores_forged_fields_and_conflicting_top_level_options(tmp_path: Path) -> None:
+    expected = normalize_scanner_selection_config({"scanners": ["pickle"], "exclude_scanners": ["zip"]})
+    forged = {**expected["scanner_selection"], "active": False, "enabled_scanner_ids": ["zip"]}
+    config: dict[str, Any] = {"scanner_selection": forged, "scanners": "zip", "exclude_scanners": "pickle"}
+
+    assert policy_from_config(config).enabled_scanner_ids == frozenset({"pickle"})
+    assert normalize_scanner_selection_config(config) == expected
+    path = tmp_path / "payload.pkl"
+    config["cache_enabled"] = False
+    path.write_bytes(malicious_pickle_bytes())
+    _assert_critical_pickle(scan_file(str(path), config).issues, "posix.system", str(path))
+    path.write_bytes(pickle.dumps([1, 2]))
+    clean = scan_file(str(path), config)
+    assert clean.scanner_name == "pickle" and clean.success and not clean.issues
+    assert forged["enabled_scanner_ids"] == ["zip"]
+
+
 def test_normalized_selection_rejects_payloads_that_disable_every_scanner() -> None:
     all_scanner_ids = sorted(get_scanner_registry_metadata())
     config = {

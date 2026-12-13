@@ -45,9 +45,7 @@ from modelaudit.cache import CacheManager, get_cache_manager, reset_cache_manage
 from modelaudit.cache import scan_results_cache as scan_results_cache_module
 from modelaudit.cache.batch_operations import BatchCacheOperations
 from modelaudit.cache.optimized_config import (
-    ConfigurationExtractor,
     build_cache_version_context,
-    get_config_extractor,
     normalize_material_scan_config,
 )
 from modelaudit.cache.scan_results_cache import (
@@ -75,16 +73,9 @@ from tests.helpers.pickle_framework import (
 def reset_cache_state() -> Iterator[None]:
     reset_cache_manager()
     reset_config()
-    extractor = get_config_extractor()
-    extractor._config_cache.clear()
-    extractor._result_cache.clear()
-    extractor._last_cleanup = time.monotonic()
     yield
     reset_cache_manager()
     reset_config()
-    extractor._config_cache.clear()
-    extractor._result_cache.clear()
-    extractor._last_cleanup = time.monotonic()
 
 
 def _make_cacheable_file(tmp_path: Path, name: str = "model.cache") -> Path:
@@ -4981,18 +4972,30 @@ def test_cached_scan_persists_deterministic_validation_findings(tmp_path: Path) 
     _assert_dict_result_cacheability(tmp_path, {"issues": [issue]}, cacheable=True)
 
 
-def test_configuration_extractor_rebuilds_cached_config_after_mutation() -> None:
-    extractor = ConfigurationExtractor()
-    config = {"cache_enabled": True, "timeout": 30}
+def test_cached_scan_tracks_in_place_config_changes(tmp_path: Path) -> None:
+    path = str(_make_cacheable_file(tmp_path))
 
-    first, _ = extractor.extract_fast(("file.bin", config), {})
-    config["timeout"] = 5
-    second, _ = extractor.extract_fast(("file.bin", config), {})
+    class Scanner:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.config: dict[str, Any] = {
+                "cache_dir": str(tmp_path / "cache"),
+                "use_cache": False,
+                "cache_enabled": True,
+                "policy": {"limits": [30]},
+            }
 
-    assert first is not None
-    assert second is not None
-    assert first is not second
-    assert first.get_version_context() != second.get_version_context()
+        @cached_scan()
+        def scan(self, path: str) -> dict[str, int]:
+            self.calls += 1
+            return {"calls": self.calls, "limit": self.config["policy"]["limits"][0]}
+
+    scanner = Scanner()
+    assert scanner.scan(path) == scanner.scan(path=path) == {"calls": 1, "limit": 30}
+    scanner.config["policy"]["limits"][0] = 5
+    assert scanner.scan(path) == scanner.scan(path) == {"calls": 2, "limit": 5}
+    scanner.config["cache_enabled"] = False
+    assert scanner.scan(path) == {"calls": 3, "limit": 5}
 
 
 def test_get_cache_manager_reinitializes_for_new_cache_dir(tmp_path: Path) -> None:
