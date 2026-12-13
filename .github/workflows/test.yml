@@ -28,6 +28,7 @@ jobs:
     outputs:
       integration: ${{ steps.classify.outputs.integration }}
       python: ${{ steps.filter.outputs.python }}
+      cache: ${{ steps.filter.outputs.cache }}
       picklescan: ${{ steps.filter.outputs.picklescan }}
       docker: ${{ steps.filter.outputs.docker }}
       workflows: ${{ steps.filter.outputs.workflows }}
@@ -81,6 +82,9 @@ jobs:
               - 'scripts/check-release-links.mjs'
               - 'pyproject.toml'
               - 'uv.lock'
+            cache:
+              - 'modelaudit/cache/**'
+              - 'tests/cache/**'
             picklescan:
               - 'packages/modelaudit-picklescan/!(changes/**)'
             docker:
@@ -112,6 +116,8 @@ jobs:
         name: Checkout repo
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
+      # Let setup-uv manage its cache. Restoring whole virtualenvs across Python
+      # versions transferred several GB even when uv had to recreate them.
       - &install-uv
         name: Install uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
@@ -123,36 +129,12 @@ jobs:
         run: |
           uv python pin 3.12
 
-      - &install-rust-toolchain
-        name: Install Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-
-      - &cache-python-312-dependencies
-        name: Cache Python dependencies
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: &python-cache-paths |
-            .venv
-            ~/.cache/pip
-            ~/.cache/uv
-          key: ${{ runner.os }}-uv-py3.12-${{ hashFiles('**/uv.lock', '**/pyproject.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-uv-py3.12-
-            ${{ runner.os }}-uv-
-
-      - &sync-all-ci-dependencies
-        name: Sync dependencies
-        run: |
-          uv sync --extra all-ci
-
       # Root lockfile updates can change Ruff without triggering the standalone matrix.
       - name: Lint with Ruff
-        run: uv run --locked ruff check modelaudit/ packages/modelaudit-picklescan/src packages/modelaudit-picklescan/tests tests/
+        run: uv run --locked --only-group lint ruff check modelaudit/ packages/modelaudit-picklescan/src packages/modelaudit-picklescan/tests tests/
 
       - name: Check formatting with Ruff
-        run: uv run --locked ruff format --check modelaudit/ packages/modelaudit-picklescan/src packages/modelaudit-picklescan/tests tests/
+        run: uv run --locked --only-group lint ruff format --check modelaudit/ packages/modelaudit-picklescan/src packages/modelaudit-picklescan/tests tests/
 
   dependency-audit:
     name: Dependency Audit
@@ -200,9 +182,16 @@ jobs:
 
       - *pin-python-312
 
-      - *install-rust-toolchain
+      - &install-rust-toolchain
+        name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
 
-      - *sync-all-ci-dependencies
+      - &sync-all-ci-dependencies
+        name: Sync dependencies
+        run: |
+          uv sync --extra all-ci
 
       - name: Check dependency licenses
         run: |
@@ -361,15 +350,6 @@ jobs:
 
       - *install-rust-toolchain
 
-      - name: Cache Python dependencies
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: *python-cache-paths
-          key: ${{ runner.os }}-uv-py3.11-${{ hashFiles('**/uv.lock', '**/pyproject.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-uv-py3.11-
-            ${{ runner.os }}-uv-
-
       - *sync-all-ci-dependencies
 
       - name: Type checking
@@ -390,7 +370,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: &fast-shards ${{ github.event_name == 'pull_request' && needs.changes.outputs.workflows != 'true' && fromJSON('[{"count":1,"index":0,"name":"1/1"}]') || fromJSON('[{"count":2,"index":0,"name":"1/2"},{"count":2,"index":1,"name":"2/2"}]') }}
+        shard: &fast-shards
+          - { count: 2, index: 0, name: "1/2" }
+          - { count: 2, index: 1, name: "2/2" }
     steps:
       - *checkout-repo
 
@@ -414,7 +396,7 @@ jobs:
           uv run pytest tests -n auto -m "not slow and not integration and not performance"
           --modelaudit-shard-count ${{ matrix.shard.count }}
           --modelaudit-shard-index ${{ matrix.shard.index }}
-          --maxfail=${{ matrix.shard.count == 1 && 1 || 0 }}
+          --maxfail=${{ github.event_name == 'pull_request' && needs.changes.outputs.workflows != 'true' && 1 || 0 }}
           --tb=short --durations=15
 
       - name: Capture benign pickle scanner diagnostics
@@ -450,15 +432,6 @@ jobs:
 
       - *install-rust-toolchain
 
-      - name: Cache Python dependencies
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: *python-cache-paths
-          key: ${{ runner.os }}-uv-py${{ matrix.python-version }}-${{ hashFiles('**/uv.lock', '**/pyproject.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-uv-py${{ matrix.python-version }}-
-            ${{ runner.os }}-uv-
-
       # Create bytecode before parallel workers check dependency source stability.
       - &sync-parallel-dependencies
         name: Sync dependencies
@@ -467,6 +440,16 @@ jobs:
       - name: Install the Markdown parser for release link tests
         if: matrix.python-version == '3.12'
         run: npm ci --ignore-scripts
+
+      # Catch process-wide patches that can break coverage workers or pytest cleanup.
+      - name: Test cache monitor isolation under coverage
+        if: matrix.python-version == '3.12' && matrix.shard.index == 0 && (needs.changes.outputs.cache == 'true' || needs.changes.outputs.workflows == 'true')
+        env:
+          COVERAGE_FILE: ${{ runner.temp }}/.coverage
+          PROMPTFOO_DISABLE_TELEMETRY: "1"
+        run: >-
+          uv run pytest tests/cache/test_cache_correctness.py -k darwin_path_monitor
+          -n 2 -o tmp_path_retention_policy=failed --cov=modelaudit --cov-report= --tb=short
 
       - *run-fast-tests
 
@@ -520,8 +503,6 @@ jobs:
 
       - *install-rust-toolchain
 
-      - *cache-python-312-dependencies
-
       - *sync-parallel-dependencies
 
       - name: Run slow and integration tests
@@ -557,15 +538,6 @@ jobs:
           uv python pin 3.11
 
       - *install-rust-toolchain
-
-      - name: Cache Python dependencies
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: *python-cache-paths
-          key: ${{ runner.os }}-uv-py3.11-${{ hashFiles('**/uv.lock', '**/pyproject.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-uv-py3.11-
-            ${{ runner.os }}-uv-
 
       - *sync-parallel-dependencies
 
@@ -663,16 +635,6 @@ jobs:
       - *pin-matrix-python
 
       - *install-rust-toolchain
-
-      - name: Cache Python dependencies
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: *python-cache-paths
-          key: ${{ runner.os }}-uv-py${{ matrix.python-version }}-numpy2.x-${{ hashFiles('**/uv.lock', '**/pyproject.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-uv-py${{ matrix.python-version }}-numpy2.x-
-            ${{ runner.os }}-uv-py${{ matrix.python-version }}-
-            ${{ runner.os }}-uv-
 
       - name: Install dependencies
         run: |
@@ -881,10 +843,6 @@ jobs:
 
       - *install-rust-toolchain
 
-      - *cache-python-312-dependencies
-
-      - *sync-all-ci-dependencies
-
       - name: Build standalone pickle package
         run: |
           uv build packages/modelaudit-picklescan --out-dir /tmp/modelaudit-picklescan-dist
@@ -932,7 +890,7 @@ jobs:
   picklescan-package:
     name: Standalone Pickle Package (${{ matrix.os }}, ${{ matrix.python-version }})
     needs: changes
-    if: needs.changes.outputs.integration == 'true' || needs.changes.outputs.picklescan == 'true' || needs.changes.outputs.workflows == 'true'
+    if: &run-picklescan needs.changes.outputs.integration == 'true' || needs.changes.outputs.picklescan == 'true' || needs.changes.outputs.workflows == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout-minutes || 30 }}
     strategy:
@@ -944,18 +902,18 @@ jobs:
           - macos-15-intel
           - ubuntu-24.04-arm
           - windows-latest
-        python-version: ["3.14", "3.15"]
+        python-version: &recent-python ["3.14", "3.15"]
         include:
           - { os: macos-15, timeout-minutes: 60 }
-          - { os: macos-15-intel, timeout-minutes: 75 }
-          - { os: windows-latest, timeout-minutes: 90 }
+          - { os: macos-15-intel, timeout-minutes: 75, split-imports: true }
+          - { os: windows-latest, timeout-minutes: 90, split-imports: true }
           - { os: ubuntu-latest, python-version: "3.11" }
           - { os: ubuntu-latest, python-version: "3.12" }
           - { os: ubuntu-latest, python-version: "3.13" }
           # Exercise the release platform where scalar-probe timing regressed.
           - { os: macos-15-intel, python-version: "3.11", timeout-minutes: 45 }
           - { os: macos-15-intel, python-version: "3.12", timeout-minutes: 45 }
-    defaults:
+    defaults: &picklescan-defaults
       run:
         shell: bash
         working-directory: packages/modelaudit-picklescan
@@ -972,16 +930,17 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup default stable
 
-      - name: Cache Cargo dependencies
+      - &cache-cargo
+        name: Cache Cargo dependencies
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             packages/modelaudit-picklescan/target
-          key: ${{ runner.os }}-cargo-picklescan-${{ hashFiles('packages/modelaudit-picklescan/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-picklescan-${{ hashFiles('packages/modelaudit-picklescan/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-picklescan-
+            ${{ runner.os }}-${{ runner.arch }}-cargo-picklescan-
 
       - name: Check standalone package lock is in sync
         run: *check-uv-lock
@@ -1017,14 +976,18 @@ jobs:
           uv run --with 'mypy>=2.4.0,<2.5.0' --with pytest mypy src tests
 
       - name: Run standalone package tests
-        run: |
-          uv run --with pytest --with pytest-xdist --with 'typing-extensions>=4.14' pytest -n auto tests --tb=short --junitxml="$RUNNER_TEMP/picklescan-test-results.xml"
+        env:
+          PYTEST_ADDOPTS: ${{ matrix.split-imports && '--ignore=tests/test_call_graph_import_statements.py' || '' }}
+        run: >-
+          uv run --with pytest --with pytest-xdist --with 'typing-extensions>=4.14'
+          pytest -n auto tests --tb=short --durations=15 --junitxml="$RUNNER_TEMP/picklescan-test-results.xml"
 
-      - name: Preserve Windows standalone test evidence
+      - &preserve-picklescan-tests
+        name: Preserve Windows standalone test evidence
         if: always() && runner.os == 'Windows'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: picklescan-tests-${{ matrix.os }}-${{ matrix.python-version }}
+          name: picklescan-tests-${{ matrix.os }}-${{ matrix.python-version }}${{ github.job == 'picklescan-imports' && '-imports' || '' }}
           path: ${{ runner.temp }}/picklescan-test-results.xml
           retention-days: 7
           if-no-files-found: warn
@@ -1123,6 +1086,35 @@ jobs:
           PY
           )
 
+  # The import-statement cases account for over half the standalone test time
+  # on these runners. Keep wheel builds and Rust checks in the package job.
+  picklescan-imports:
+    name: Standalone Import Tests (${{ matrix.os }}, ${{ matrix.python-version }})
+    needs: changes
+    if: *run-picklescan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, windows-latest]
+        python-version: *recent-python
+    defaults: *picklescan-defaults
+    steps:
+      - *checkout-repo
+      - *install-uv
+      - *pin-matrix-python
+      - *install-rust-toolchain
+      - *cache-cargo
+      - name: Run standalone import tests
+        run: |
+          # This entire module skips when the native extension is missing.
+          runner=(uv run --with pytest --with pytest-xdist --with 'typing-extensions>=4.14')
+          "${runner[@]}" python -c 'import modelaudit_picklescan._rust'
+          "${runner[@]}" pytest -n auto tests/test_call_graph_import_statements.py --tb=short --durations=15 \
+            --junitxml="$RUNNER_TEMP/picklescan-test-results.xml"
+      - *preserve-picklescan-tests
+
   # Summary job to ensure all required checks pass
   ci-success:
     name: CI Success
@@ -1145,6 +1137,7 @@ jobs:
         test-extras-smoke,
         build,
         picklescan-package,
+        picklescan-imports,
       ]
     if: always()
     runs-on: ubuntu-latest
@@ -1179,6 +1172,7 @@ jobs:
           EXTRAS_RESULT="${{ needs.test-extras-smoke.result }}"
           BUILD_RESULT="${{ needs.build.result }}"
           PICKLESCAN_RESULT="${{ needs.picklescan-package.result }}"
+          PICKLESCAN_IMPORTS_RESULT="${{ needs.picklescan-imports.result }}"
           CHANGES_RESULT="${{ needs.changes.result }}"
 
           # Check if conditional jobs should have run
@@ -1210,6 +1204,7 @@ jobs:
           echo "  test-extras-smoke: $EXTRAS_RESULT"
           echo "  build: $BUILD_RESULT"
           echo "  picklescan-package: $PICKLESCAN_RESULT"
+          echo "  picklescan-imports: $PICKLESCAN_IMPORTS_RESULT"
           echo "  changes: $CHANGES_RESULT"
           echo "Expected job groups:"
           echo "  integration-event: $INTEGRATION_EVENT"
@@ -1243,6 +1238,7 @@ jobs:
           require_success "$EXPECT_OPTIONAL_DEPENDENCY_LANES" "$EXTRAS_RESULT" "test-extras-smoke"
           require_success "$EXPECT_BUILD" "$BUILD_RESULT" "build"
           require_success "$EXPECT_PICKLESCAN" "$PICKLESCAN_RESULT" "picklescan-package"
+          require_success "$EXPECT_PICKLESCAN" "$PICKLESCAN_IMPORTS_RESULT" "picklescan-imports"
 
           if [[ "$FAILED" == "true" ]]; then
             echo "One or more required jobs failed"

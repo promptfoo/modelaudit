@@ -190,7 +190,7 @@ def test_standalone_package_lint_uses_locked_root_ruff_version() -> None:
     targets = "modelaudit/ packages/modelaudit-picklescan/src packages/modelaudit-picklescan/tests tests/"
 
     for workflow, job_name, expected in (
-        (ci, "lint", {f"uv run --locked ruff {check} {targets}" for check in checks}),
+        (ci, "lint", {f"uv run --locked --only-group lint ruff {check} {targets}" for check in checks}),
         (ci, "picklescan-package", standalone),
         (_load_release_workflow(), "build-picklescan-package", standalone),
     ):
