@@ -2299,39 +2299,37 @@ def test_darwin_path_monitor_closes_descriptors_when_registration_fails(
     assert closed_descriptors == opened_descriptors[::-1]
 
 
-def test_darwin_path_monitor_closes_queue_when_path_setup_fails(
-    monkeypatch: pytest.MonkeyPatch,
+def _assert_darwin_queue_closed_on_path_error(
+    monkeypatch: pytest.MonkeyPatch, error: type[BaseException], message: str
 ) -> None:
     queue = _StubDarwinQueue()
     monkeypatch.setattr(scan_results_cache_module, "select", _stub_darwin_select(queue))
+    target = "relative.bin"
+    abspath = os.path.abspath
 
-    def fail_abspath(_path: str) -> str:
-        raise FileNotFoundError("cwd disappeared")
+    def fail_abspath(path: str) -> str:
+        # Coverage can resolve its own source paths while the patch is active.
+        if path == target:
+            raise error(message)
+        return abspath(path)
 
-    monkeypatch.setattr(scan_results_cache_module.os.path, "abspath", fail_abspath)
+    with monkeypatch.context() as path_patch:
+        path_patch.setattr(scan_results_cache_module.os.path, "abspath", fail_abspath)
+        with pytest.raises(error, match=message) as failure:
+            scan_results_cache_module._DarwinPathMonitor(target, ())
 
-    with pytest.raises(FileNotFoundError, match="cwd disappeared"):
-        scan_results_cache_module._DarwinPathMonitor("relative.bin", ())
-
+    assert failure.traceback is not None
     assert queue.closed is True
+
+
+def test_darwin_path_monitor_closes_queue_when_path_setup_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    _assert_darwin_queue_closed_on_path_error(monkeypatch, FileNotFoundError, "cwd disappeared")
 
 
 def test_darwin_path_monitor_closes_queue_on_retained_keyboard_interrupt_during_path_setup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    queue = _StubDarwinQueue()
-    monkeypatch.setattr(scan_results_cache_module, "select", _stub_darwin_select(queue))
-
-    def interrupt_abspath(_path: str) -> str:
-        raise KeyboardInterrupt("path setup interrupted")
-
-    with monkeypatch.context() as path_patch:
-        path_patch.setattr(scan_results_cache_module.os.path, "abspath", interrupt_abspath)
-        with pytest.raises(KeyboardInterrupt, match="path setup interrupted") as interruption:
-            scan_results_cache_module._DarwinPathMonitor("relative.bin", ())
-
-    assert interruption.traceback is not None
-    assert queue.closed is True
+    _assert_darwin_queue_closed_on_path_error(monkeypatch, KeyboardInterrupt, "path setup interrupted")
 
 
 @pytest.mark.parametrize("failed_at", [1, 2])
