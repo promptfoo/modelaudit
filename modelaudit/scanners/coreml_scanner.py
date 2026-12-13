@@ -7,7 +7,7 @@ import binascii
 import ntpath
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path, PurePosixPath
 from typing import ClassVar, NamedTuple
 
@@ -38,14 +38,13 @@ _COMMAND_PATTERN = re.compile(
     r")"
 )
 _BASE64_PATTERN = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
-_SAFE_VALUE_PATTERN = re.compile(r"^[A-Za-z0-9._:/\-\s]{1,256}$")
 
 
 class _ProtoField(NamedTuple):
     field_number: int
     wire_type: int
     value: int | bytes
-    declared_length: int | None = None
+
     truncated: bool = False
 
 
@@ -113,7 +112,7 @@ def _parse_message(
             if truncated and not allow_truncated:
                 return fields, f"truncated length-delimited field {field_number}"
             if not groups:
-                fields.append(_ProtoField(field_number, wire_type, data[offset:end], declared_length, truncated))
+                fields.append(_ProtoField(field_number, wire_type, data[offset:end], truncated=truncated))
             offset = end
         elif wire_type == 3:
             groups.append(field_number)
@@ -141,6 +140,14 @@ def _first_varint(fields: list[_ProtoField], field_number: int) -> int | None:
     return None
 
 
+def _first_text(fields: list[_ProtoField], field_number: int, max_bytes: int) -> str | None:
+    """Decode the first length-delimited value, preserving empty strings."""
+    for field in fields:
+        if field.field_number == field_number and field.wire_type == 2 and isinstance(field.value, bytes):
+            return field.value[:max_bytes].decode("utf-8", errors="ignore").strip()
+    return None
+
+
 class CoreMLScanner(BaseScanner):
     """Scanner for CoreML protobuf models."""
 
@@ -157,7 +164,6 @@ class CoreMLScanner(BaseScanner):
     MAX_USER_METADATA_ENTRIES: ClassVar[int] = 512
     MAX_RECURSIVE_MESSAGE_DEPTH: ClassVar[int] = 16
     MAX_RECURSIVE_PROTOBUF_DEPTH: ClassVar[int] = 64
-    _allow_truncated_field_parse = False
 
     MODEL_TYPE_FIELDS: ClassVar[frozenset[int]] = _COREML_MODEL_TYPE_FIELDS
     NEURAL_NETWORK_FIELDS: ClassVar[frozenset[int]] = frozenset({303, 403, 500})
@@ -199,31 +205,6 @@ class CoreMLScanner(BaseScanner):
         return isinstance(format_validation, dict) and (
             format_validation.get("routed_format") == PROTOBUF_MODEL_CANDIDATE_FORMAT
         )
-
-    @staticmethod
-    def _is_inconclusive_result(result: ScanResult) -> bool:
-        return result.metadata.get("scan_outcome") == INCONCLUSIVE_SCAN_OUTCOME
-
-    @staticmethod
-    def _preserve_tentative_inconclusive(result: ScanResult) -> None:
-        result.scanner_name = "unknown"
-        result.metadata["tentative_protobuf_candidate_unresolved"] = "coreml_analysis_incomplete"
-
-    @staticmethod
-    def _reject_tentative_candidate(result: ScanResult) -> ScanResult:
-        result.scanner_name = "unknown"
-        result.metadata["tentative_protobuf_candidate_rejected"] = True
-        for key in (
-            "analysis_incomplete",
-            "coreml_bounded_read_truncated",
-            "scan_outcome",
-            "scan_outcome_message",
-            "scan_outcome_reasons",
-        ):
-            result.metadata.pop(key, None)
-        result.checks = [check for check in result.checks if check.name != "CoreML Bounded Parse Window"]
-        result.finish(success=True)
-        return result
 
     @classmethod
     def can_handle(cls, path: str) -> bool:
@@ -289,14 +270,12 @@ class CoreMLScanner(BaseScanner):
         return any(field.field_number in _COREML_DESCRIPTION_FIELD_HINTS for field in parsed_desc)
 
     def scan(self, path: str) -> ScanResult:
-        preflight_result = self._run_preflight_checks(path, on_unreadable=self._finish_read_failure)
-        if preflight_result:
-            return preflight_result
+        result = self._run_preflight_checks(path, on_unreadable=self._finish_read_failure)
+        if not result.success or result.has_errors:
+            return result
 
-        result = self._create_result()
         self.current_file_path = path
         file_size = self.get_file_size(path)
-        self._allow_truncated_field_parse = file_size > self.MAX_PARSE_BYTES
         result.metadata["file_size"] = file_size
 
         # Add file integrity check for compliance.
@@ -344,36 +323,38 @@ class CoreMLScanner(BaseScanner):
             max_fields=self.MAX_TOP_LEVEL_FIELDS,
             allow_truncated=file_size > self.MAX_PARSE_BYTES,
         )
-        if parse_error:
-            if parse_error.startswith("field count exceeded limit"):
+        if parse_error or not self._has_coreml_structure(top_fields):
+            if parse_error and parse_error.startswith("field count exceeded limit"):
                 mark_inconclusive_scan_result(result, "coreml_top_level_field_limit")
-            elif self._is_tentative_protobuf_route() and not self._is_inconclusive_result(result):
-                return self._reject_tentative_candidate(result)
-            result.add_check(
-                name="CoreML Protobuf Parse",
-                passed=False,
-                message=f"Invalid CoreML protobuf structure: {parse_error}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={"parse_error": parse_error},
-            )
-            if self._is_tentative_protobuf_route() and self._is_inconclusive_result(result):
-                self._preserve_tentative_inconclusive(result)
-            result.finish(success=False)
-            return result
 
-        if not self._has_coreml_structure(top_fields):
-            if self._is_tentative_protobuf_route() and not self._is_inconclusive_result(result):
-                return self._reject_tentative_candidate(result)
-            result.add_check(
-                name="CoreML Structural Validation",
-                passed=False,
-                message="File does not match expected CoreML .mlmodel protobuf structure",
-                severity=IssueSeverity.INFO,
-                location=path,
-            )
-            if self._is_tentative_protobuf_route() and self._is_inconclusive_result(result):
-                self._preserve_tentative_inconclusive(result)
+            # A tentative route may fall back only after a complete rejection.
+            tentative = self._is_tentative_protobuf_route()
+            if tentative and result.metadata.get("scan_outcome") != INCONCLUSIVE_SCAN_OUTCOME:
+                result.scanner_name = "unknown"
+                result.metadata["tentative_protobuf_candidate_rejected"] = True
+                result.finish(success=True)
+                return result
+
+            if parse_error:
+                result.add_check(
+                    name="CoreML Protobuf Parse",
+                    passed=False,
+                    message=f"Invalid CoreML protobuf structure: {parse_error}",
+                    severity=IssueSeverity.INFO,
+                    location=path,
+                    details={"parse_error": parse_error},
+                )
+            else:
+                result.add_check(
+                    name="CoreML Structural Validation",
+                    passed=False,
+                    message="File does not match expected CoreML .mlmodel protobuf structure",
+                    severity=IssueSeverity.INFO,
+                    location=path,
+                )
+            if tentative:
+                result.scanner_name = "unknown"
+                result.metadata["tentative_protobuf_candidate_unresolved"] = "coreml_analysis_incomplete"
             result.finish(success=False)
             return result
 
@@ -410,35 +391,29 @@ class CoreMLScanner(BaseScanner):
                 model_path=model_path,
             )
 
-        scan_truncated = bool(
-            result.metadata.get("coreml_bounded_read_truncated") or result.metadata.get("coreml_traversal_truncated")
-        )
-        if scan_truncated:
+        if result.metadata.get("coreml_bounded_read_truncated") or result.metadata.get("coreml_traversal_truncated"):
             mark_inconclusive_scan_result(result, "coreml_analysis_incomplete")
-
-        if metadata_findings == 0 and not scan_truncated:
-            result.add_check(
-                name="CoreML Metadata Security Check",
-                passed=True,
-                message="No suspicious CoreML metadata patterns detected",
-                location=path,
-            )
-
-        if custom_findings == 0 and not scan_truncated:
-            result.add_check(
-                name="CoreML Custom Code Path Check",
-                passed=True,
-                message="No custom layer or custom model code paths detected",
-                location=path,
-            )
-
-        if linked_path_findings == 0 and not scan_truncated:
-            result.add_check(
-                name="CoreML Linked Model Path Check",
-                passed=True,
-                message="No unsafe linked-model path references detected",
-                location=path,
-            )
+        else:
+            # Suppressing a failed check must not turn it into a clean summary.
+            for findings, name, message in (
+                (
+                    metadata_findings,
+                    "CoreML Metadata Security Check",
+                    "No suspicious CoreML metadata patterns detected",
+                ),
+                (
+                    custom_findings,
+                    "CoreML Custom Code Path Check",
+                    "No custom layer or custom model code paths detected",
+                ),
+                (
+                    linked_path_findings,
+                    "CoreML Linked Model Path Check",
+                    "No unsafe linked-model path references detected",
+                ),
+            ):
+                if findings == 0:
+                    result.add_check(name=name, passed=True, message=message, location=path)
 
         result.finish(
             success=result.metadata.get("scan_outcome") != INCONCLUSIVE_SCAN_OUTCOME and not result.has_errors,
@@ -455,33 +430,12 @@ class CoreMLScanner(BaseScanner):
         model_depth: int = 0,
         message_depth: int = 0,
     ) -> Iterator[tuple[list[_ProtoField], str]]:
-        yield fields, model_path
-        yield from self._iter_child_model_messages(
-            fields,
-            path=path,
-            result=result,
-            message_path=model_path,
-            model_depth=model_depth,
-            message_depth=message_depth,
-        )
+        if message_depth == 0:
+            yield fields, model_path
 
-    def _iter_child_model_messages(
-        self,
-        fields: list[_ProtoField],
-        *,
-        path: str,
-        result: ScanResult,
-        message_path: str,
-        model_depth: int,
-        message_depth: int,
-    ) -> Iterator[tuple[list[_ProtoField], str]]:
         if message_depth >= self.MAX_RECURSIVE_PROTOBUF_DEPTH:
             self._add_traversal_limit_check(
-                path=path,
-                result=result,
-                message_path=message_path,
-                model_depth=model_depth,
-                message_depth=message_depth,
+                path=path, result=result, message_path=model_path, model_depth=model_depth, message_depth=message_depth
             )
             return
 
@@ -499,7 +453,8 @@ class CoreMLScanner(BaseScanner):
             if nested_error or not nested_fields:
                 continue
 
-            child_path = f"{message_path}[{field.field_number}:{field_index}]"
+            child_path = f"{model_path}[{field.field_number}:{field_index}]"
+            child_depth = model_depth
             if self._has_coreml_structure(nested_fields):
                 if model_depth >= self.MAX_RECURSIVE_MESSAGE_DEPTH:
                     self._add_traversal_limit_check(
@@ -511,23 +466,17 @@ class CoreMLScanner(BaseScanner):
                     )
                     continue
 
-                yield from self._iter_model_messages(
-                    nested_fields,
-                    path=path,
-                    result=result,
-                    model_path=child_path,
-                    model_depth=model_depth + 1,
-                    message_depth=message_depth + 1,
-                )
-            else:
-                yield from self._iter_child_model_messages(
-                    nested_fields,
-                    path=path,
-                    result=result,
-                    message_path=child_path,
-                    model_depth=model_depth,
-                    message_depth=message_depth + 1,
-                )
+                yield nested_fields, child_path
+                child_depth += 1
+
+            yield from self._iter_model_messages(
+                nested_fields,
+                path=path,
+                result=result,
+                model_path=child_path,
+                model_depth=child_depth,
+                message_depth=message_depth + 1,
+            )
 
     def _add_traversal_limit_check(
         self,
@@ -561,7 +510,7 @@ class CoreMLScanner(BaseScanner):
         )
 
     @staticmethod
-    def _store_model_metadata(result: ScanResult, key: str, model_path: str, value: dict[str, str]) -> None:
+    def _store_model_metadata(result: ScanResult, key: str, model_path: str, value: Mapping[str, object]) -> None:
         metadata_by_model = result.metadata.get(key)
         if not isinstance(metadata_by_model, dict):
             metadata_by_model = {}
@@ -569,39 +518,52 @@ class CoreMLScanner(BaseScanner):
         metadata_by_model[model_path] = value
 
     @staticmethod
-    def _store_custom_block_stats(
-        result: ScanResult,
-        model_path: str,
-        *,
-        layer_count: int,
-        custom_layer_count: int,
-        has_custom_model: bool,
-    ) -> None:
-        stats_by_model = result.metadata.get("coreml_custom_block_stats")
-        if not isinstance(stats_by_model, dict):
-            stats_by_model = {}
-            result.metadata["coreml_custom_block_stats"] = stats_by_model
-        stats_by_model[model_path] = {
-            "layer_count": layer_count,
-            "custom_layer_count": custom_layer_count,
-            "has_custom_model": has_custom_model,
-        }
-
     def _parse_field_message(
-        self,
-        field: _ProtoField,
-        *,
-        max_fields: int,
+        field: _ProtoField, result: ScanResult, max_fields: int
     ) -> tuple[list[_ProtoField], str | None]:
-        payload = field.value
-        if not isinstance(payload, bytes):
+        if not isinstance(field.value, bytes):
             return [], None
 
+        # Wrapper discovery accepts prefixes even for complete files. A nested
+        # field is allowed to be short only when this scan actually hit its cap.
         return _parse_message(
-            payload,
+            field.value,
             max_fields=max_fields,
-            allow_truncated=self._allow_truncated_field_parse and field.truncated,
+            allow_truncated=bool(result.metadata.get("coreml_bounded_read_truncated")) and field.truncated,
         )
+
+    def _checked_message(
+        self,
+        field: _ProtoField,
+        path: str,
+        result: ScanResult,
+        *,
+        name: str,
+        message: str,
+        field_path: str,
+        max_fields: int | None = None,
+        parameter_key: str | None = None,
+    ) -> list[_ProtoField] | None:
+        """Report malformed blocks and distinguish them from valid empty messages."""
+        fields, error = self._parse_field_message(
+            field, result, self.MAX_NESTED_FIELDS if max_fields is None else max_fields
+        )
+        if error is None:
+            return fields
+
+        details = {"field_path": field_path}
+        if parameter_key is not None:
+            details["parameter_key"] = parameter_key
+        details["parse_error"] = error
+        result.add_check(
+            name=name,
+            passed=False,
+            message=f"{message}: {error}",
+            severity=IssueSeverity.CRITICAL,
+            location=path,
+            details=details,
+        )
+        return None
 
     def _analyze_description(
         self,
@@ -617,39 +579,31 @@ class CoreMLScanner(BaseScanner):
         if not description_messages:
             return findings
 
-        desc_fields, desc_error = self._parse_field_message(
+        desc_fields = self._checked_message(
             description_messages[0],
-            max_fields=self.MAX_NESTED_FIELDS,
+            path,
+            result,
+            name="CoreML Description Parse",
+            message="Unable to parse CoreML model description",
+            field_path=description_path,
         )
-        if desc_error:
-            result.add_check(
-                name="CoreML Description Parse",
-                passed=False,
-                message=f"Unable to parse CoreML model description: {desc_error}",
-                severity=IssueSeverity.CRITICAL,
-                location=path,
-                details={"field_path": description_path, "parse_error": desc_error},
-            )
-            return findings + 1
+        if desc_fields is None:
+            return 1
 
         metadata_messages = _len_fields(desc_fields, 100)
         if not metadata_messages:
-            return findings
+            return 0
 
-        metadata_fields, metadata_error = self._parse_field_message(
+        metadata_fields = self._checked_message(
             metadata_messages[0],
-            max_fields=self.MAX_NESTED_FIELDS,
+            path,
+            result,
+            name="CoreML Metadata Parse",
+            message="Unable to parse CoreML metadata section",
+            field_path=f"{description_path}.metadata",
         )
-        if metadata_error:
-            result.add_check(
-                name="CoreML Metadata Parse",
-                passed=False,
-                message=f"Unable to parse CoreML metadata section: {metadata_error}",
-                severity=IssueSeverity.CRITICAL,
-                location=path,
-                details={"field_path": f"{description_path}.metadata", "parse_error": metadata_error},
-            )
-            return findings + 1
+        if metadata_fields is None:
+            return 1
 
         builtin_metadata_fields = {
             1: "shortDescription",
@@ -660,14 +614,7 @@ class CoreMLScanner(BaseScanner):
         model_metadata: dict[str, str] = {}
 
         for field_number, field_name in builtin_metadata_fields.items():
-            values = _len_fields(metadata_fields, field_number)
-            if not values:
-                continue
-            raw_value = values[0].value
-            if not isinstance(raw_value, bytes):
-                continue
-            # Decode UTF-8 safely with bounded length.
-            text_value = raw_value[:8192].decode("utf-8", errors="ignore").strip()
+            text_value = _first_text(metadata_fields, field_number, 8192)
             if text_value:
                 model_metadata[field_name] = text_value
                 findings += self._scan_metadata_value(
@@ -687,34 +634,23 @@ class CoreMLScanner(BaseScanner):
         user_defined: dict[str, str] = {}
         user_defined_fields = _len_fields(metadata_fields, 100)[: self.MAX_USER_METADATA_ENTRIES]
         for index, entry_field in enumerate(user_defined_fields):
-            entry_fields, entry_error = self._parse_field_message(entry_field, max_fields=32)
-            if entry_error:
-                result.add_check(
-                    name="CoreML User Metadata Entry Parse",
-                    passed=False,
-                    message=f"Malformed user-defined metadata entry at index {index}: {entry_error}",
-                    severity=IssueSeverity.CRITICAL,
-                    location=path,
-                    details={
-                        "field_path": f"{description_path}.metadata.userDefined[{index}]",
-                        "parse_error": entry_error,
-                    },
-                )
+            entry_fields = self._checked_message(
+                entry_field,
+                path,
+                result,
+                name="CoreML User Metadata Entry Parse",
+                message=f"Malformed user-defined metadata entry at index {index}",
+                field_path=f"{description_path}.metadata.userDefined[{index}]",
+                max_fields=32,
+            )
+            if entry_fields is None:
                 findings += 1
                 continue
 
-            key_field = _len_fields(entry_fields, 1)
-            value_field = _len_fields(entry_fields, 2)
-            if not key_field or not value_field:
+            key = _first_text(entry_fields, 1, 512)
+            value = _first_text(entry_fields, 2, 8192)
+            if key is None or value is None:
                 continue
-
-            raw_key = key_field[0].value
-            raw_value = value_field[0].value
-            if not isinstance(raw_key, bytes) or not isinstance(raw_value, bytes):
-                continue
-
-            key = raw_key[:512].decode("utf-8", errors="ignore").strip()
-            value = raw_value[:8192].decode("utf-8", errors="ignore").strip()
             if not key:
                 key = f"<empty-key-{index}>"
 
@@ -749,9 +685,6 @@ class CoreMLScanner(BaseScanner):
         key_lower = key.lower()
         value_for_scan = value.strip()
         executable_context = any(hint in key_lower for hint in self.EXECUTABLE_METADATA_KEY_HINTS)
-        safe_user_metadata = (
-            user_defined and key_lower in self.SAFE_USER_METADATA_KEYS and _SAFE_VALUE_PATTERN.fullmatch(value_for_scan)
-        )
 
         has_command_pattern = bool(_COMMAND_PATTERN.search(value_for_scan))
         has_network_pattern = bool(METADATA_NETWORK_CALL_PATTERN.search(value_for_scan))
@@ -767,9 +700,6 @@ class CoreMLScanner(BaseScanner):
             )
             findings += 1
         decoded_payload = self._decode_base64_payload(value_for_scan)
-
-        if safe_user_metadata and not has_command_pattern and not has_network_pattern and decoded_payload is None:
-            return findings
 
         if has_command_pattern or has_network_pattern:
             severity = IssueSeverity.CRITICAL if (has_command_pattern and executable_context) else IssueSeverity.WARNING
@@ -862,86 +792,53 @@ class CoreMLScanner(BaseScanner):
         for model_field in top_fields:
             if model_field.field_number not in self.NEURAL_NETWORK_FIELDS or model_field.wire_type != 2:
                 continue
-            network_fields, network_error = self._parse_field_message(
+            network_path = f"{model_path}[{model_field.field_number}]"
+            network_fields = self._checked_message(
                 model_field,
-                max_fields=self.MAX_NESTED_FIELDS,
+                path,
+                result,
+                name="CoreML Neural Network Parse",
+                message="Unable to parse CoreML neural network block",
+                field_path=network_path,
             )
-            if network_error:
-                result.add_check(
-                    name="CoreML Neural Network Parse",
-                    passed=False,
-                    message=f"Unable to parse CoreML neural network block: {network_error}",
-                    severity=IssueSeverity.CRITICAL,
-                    location=path,
-                    details={
-                        "field_path": f"{model_path}[{model_field.field_number}]",
-                        "parse_error": network_error,
-                    },
-                )
+            if network_fields is None:
                 findings += 1
                 continue
 
-            layer_fields = _len_fields(network_fields, 1)
-            for layer_index, layer_field in enumerate(layer_fields):
+            for layer_index, layer_field in enumerate(_len_fields(network_fields, 1)):
                 layer_count += 1
-                parsed_layer, layer_error = self._parse_field_message(
+                layer_path = f"{network_path}.layers[{layer_index}]"
+                parsed_layer = self._checked_message(
                     layer_field,
-                    max_fields=self.MAX_NESTED_FIELDS,
+                    path,
+                    result,
+                    name="CoreML Layer Parse",
+                    message="Unable to parse CoreML layer definition",
+                    field_path=layer_path,
                 )
-                if layer_error:
-                    result.add_check(
-                        name="CoreML Layer Parse",
-                        passed=False,
-                        message=f"Unable to parse CoreML layer definition: {layer_error}",
-                        severity=IssueSeverity.CRITICAL,
-                        location=path,
-                        details={
-                            "field_path": f"{model_path}[{model_field.field_number}].layers[{layer_index}]",
-                            "parse_error": layer_error,
-                        },
-                    )
+                if parsed_layer is None:
                     findings += 1
                     continue
 
-                layer_name = ""
-                layer_name_field = _len_fields(parsed_layer, 1)
-                if layer_name_field and isinstance(layer_name_field[0].value, bytes):
-                    layer_name = layer_name_field[0].value[:256].decode("utf-8", errors="ignore").strip()
-                if not layer_name:
-                    layer_name = f"layer_{layer_index}"
-
-                custom_fields = _len_fields(parsed_layer, 500)
-                for custom_field in custom_fields:
+                layer_name = _first_text(parsed_layer, 1, 256) or f"layer_{layer_index}"
+                for custom_field in _len_fields(parsed_layer, 500):
                     custom_layer_count += 1
-                    parsed_custom, custom_error = self._parse_field_message(
+                    field_path = f"{layer_path}.custom"
+                    parsed_custom = self._checked_message(
                         custom_field,
-                        max_fields=self.MAX_NESTED_FIELDS,
+                        path,
+                        result,
+                        name="CoreML Custom Layer Parse",
+                        message="Unable to parse CoreML custom layer block",
+                        field_path=field_path,
                     )
-                    if custom_error:
-                        result.add_check(
-                            name="CoreML Custom Layer Parse",
-                            passed=False,
-                            message=f"Unable to parse CoreML custom layer block: {custom_error}",
-                            severity=IssueSeverity.CRITICAL,
-                            location=path,
-                            details={
-                                "field_path": f"{model_path}[{model_field.field_number}].layers[{layer_index}].custom",
-                                "parse_error": custom_error,
-                            },
-                        )
+                    if parsed_custom is None:
                         findings += 1
                         continue
 
-                    class_name = ""
-                    class_name_fields = _len_fields(parsed_custom, 10)
-                    if class_name_fields and isinstance(class_name_fields[0].value, bytes):
-                        class_name = class_name_fields[0].value[:256].decode("utf-8", errors="ignore").strip()
-
-                    field_path = (
-                        f"{model_path}[{model_field.field_number}].layers[{layer_index}].custom"
-                        if class_name
-                        else f"{model_path}[{model_field.field_number}].layers[{layer_index}].custom(<unnamed>)"
-                    )
+                    class_name = _first_text(parsed_custom, 10, 256)
+                    if not class_name:
+                        field_path += "(<unnamed>)"
                     result.add_check(
                         name="CoreML Custom Layer Check",
                         passed=False,
@@ -970,30 +867,19 @@ class CoreMLScanner(BaseScanner):
 
         custom_model_fields = _len_fields(top_fields, self.CUSTOM_MODEL_FIELD)
         for custom_model_field in custom_model_fields:
-            custom_model, custom_model_error = self._parse_field_message(
+            custom_model = self._checked_message(
                 custom_model_field,
-                max_fields=self.MAX_NESTED_FIELDS,
+                path,
+                result,
+                name="CoreML Custom Model Parse",
+                message="Unable to parse CoreML custom model block",
+                field_path=f"{model_path}[555]",
             )
-            if custom_model_error:
-                result.add_check(
-                    name="CoreML Custom Model Parse",
-                    passed=False,
-                    message=f"Unable to parse CoreML custom model block: {custom_model_error}",
-                    severity=IssueSeverity.CRITICAL,
-                    location=path,
-                    details={
-                        "field_path": f"{model_path}[555]",
-                        "parse_error": custom_model_error,
-                    },
-                )
+            if custom_model is None:
                 findings += 1
                 continue
 
-            class_name = ""
-            class_name_fields = _len_fields(custom_model, 10)
-            if class_name_fields and isinstance(class_name_fields[0].value, bytes):
-                class_name = class_name_fields[0].value[:256].decode("utf-8", errors="ignore").strip()
-
+            class_name = _first_text(custom_model, 10, 256)
             result.add_check(
                 name="CoreML Custom Model Class Check",
                 passed=False,
@@ -1015,18 +901,14 @@ class CoreMLScanner(BaseScanner):
                 field_path=f"{model_path}[555].parameters",
             )
 
-        has_custom_model = bool(custom_model_fields)
-        self._store_custom_block_stats(
-            result,
-            model_path,
-            layer_count=layer_count,
-            custom_layer_count=custom_layer_count,
-            has_custom_model=has_custom_model,
-        )
+        stats = {
+            "layer_count": layer_count,
+            "custom_layer_count": custom_layer_count,
+            "has_custom_model": bool(custom_model_fields),
+        }
+        self._store_model_metadata(result, "coreml_custom_block_stats", model_path, stats)
         if model_path == "model":
-            result.metadata["layer_count"] = layer_count
-            result.metadata["custom_layer_count"] = custom_layer_count
-            result.metadata["has_custom_model"] = has_custom_model
+            result.metadata.update(stats)
         return findings
 
     def _scan_custom_parameter_map(
@@ -1041,57 +923,40 @@ class CoreMLScanner(BaseScanner):
 
         parameter_entries = _len_fields(message_fields, 30)
         for entry_index, parameter_entry in enumerate(parameter_entries):
-            entry_fields, entry_error = self._parse_field_message(parameter_entry, max_fields=32)
-            if entry_error:
-                result.add_check(
-                    name="CoreML Custom Parameter Entry Parse",
-                    passed=False,
-                    message=f"Unable to parse CoreML custom parameter entry: {entry_error}",
-                    severity=IssueSeverity.CRITICAL,
-                    location=path,
-                    details={
-                        "field_path": f"{field_path}[{entry_index}]",
-                        "parse_error": entry_error,
-                    },
-                )
+            entry_path = f"{field_path}[{entry_index}]"
+            entry_fields = self._checked_message(
+                parameter_entry,
+                path,
+                result,
+                name="CoreML Custom Parameter Entry Parse",
+                message="Unable to parse CoreML custom parameter entry",
+                field_path=entry_path,
+                max_fields=32,
+            )
+            if entry_fields is None:
                 findings += 1
                 continue
 
-            key_fields = _len_fields(entry_fields, 1)
+            param_key = _first_text(entry_fields, 1, 256)
             value_fields = _len_fields(entry_fields, 2)
-            if not key_fields or not value_fields:
+            if param_key is None or not value_fields:
                 continue
 
-            raw_key = key_fields[0].value
-            if not isinstance(raw_key, bytes):
-                continue
-
-            param_key = raw_key[:256].decode("utf-8", errors="ignore").strip()
-            value_message_fields, value_error = self._parse_field_message(value_fields[0], max_fields=32)
-            if value_error:
-                result.add_check(
-                    name="CoreML Custom Parameter Value Parse",
-                    passed=False,
-                    message=f"Unable to parse CoreML custom parameter value: {value_error}",
-                    severity=IssueSeverity.CRITICAL,
-                    location=path,
-                    details={
-                        "field_path": f"{field_path}[{entry_index}].{param_key or '<unnamed>'}",
-                        "parameter_key": param_key or "<unnamed>",
-                        "parse_error": value_error,
-                    },
-                )
+            value_message_fields = self._checked_message(
+                value_fields[0],
+                path,
+                result,
+                name="CoreML Custom Parameter Value Parse",
+                message="Unable to parse CoreML custom parameter value",
+                field_path=f"{entry_path}.{param_key or '<unnamed>'}",
+                max_fields=32,
+                parameter_key=param_key or "<unnamed>",
+            )
+            if value_message_fields is None:
                 findings += 1
                 continue
 
-            string_values = _len_fields(value_message_fields, 20)
-            if not string_values:
-                continue
-
-            raw_string_value = string_values[0].value
-            if not isinstance(raw_string_value, bytes):
-                continue
-            string_value = raw_string_value[:8192].decode("utf-8", errors="ignore").strip()
+            string_value = _first_text(value_message_fields, 20, 8192)
             if not string_value:
                 continue
 
@@ -1110,7 +975,7 @@ class CoreMLScanner(BaseScanner):
                 severity=severity,
                 location=path,
                 details={
-                    "field_path": f"{field_path}[{entry_index}]",
+                    "field_path": entry_path,
                     "parameter_key": param_key,
                     "has_command_pattern": has_command,
                     "has_network_pattern": has_network,
@@ -1135,51 +1000,43 @@ class CoreMLScanner(BaseScanner):
             return findings
 
         base_dir = Path(path).resolve().parent
+        linked_path = f"{model_path}[556]"
+        file_path = f"{linked_path}.linkedModelFile"
         for linked_model_field in linked_model_fields:
-            linked_model_message, parse_error = self._parse_field_message(linked_model_field, max_fields=64)
-            if parse_error:
-                result.add_check(
-                    name="CoreML Linked Model Parse",
-                    passed=False,
-                    message=f"Unable to parse CoreML linked-model block: {parse_error}",
-                    severity=IssueSeverity.CRITICAL,
-                    location=path,
-                    details={
-                        "field_path": f"{model_path}[556]",
-                        "parse_error": parse_error,
-                    },
-                )
+            linked_model_message = self._checked_message(
+                linked_model_field,
+                path,
+                result,
+                name="CoreML Linked Model Parse",
+                message="Unable to parse CoreML linked-model block",
+                field_path=linked_path,
+                max_fields=64,
+            )
+            if linked_model_message is None:
                 findings += 1
                 continue
 
-            linked_model_file_fields = _len_fields(linked_model_message, 1)
-            for linked_model_file_field in linked_model_file_fields:
-                linked_model_file, file_error = self._parse_field_message(
+            for linked_model_file_field in _len_fields(linked_model_message, 1):
+                linked_model_file = self._checked_message(
                     linked_model_file_field,
+                    path,
+                    result,
+                    name="CoreML Linked Model File Parse",
+                    message="Unable to parse CoreML linked-model file entry",
+                    field_path=file_path,
                     max_fields=64,
                 )
-                if file_error:
-                    result.add_check(
-                        name="CoreML Linked Model File Parse",
-                        passed=False,
-                        message=f"Unable to parse CoreML linked-model file entry: {file_error}",
-                        severity=IssueSeverity.CRITICAL,
-                        location=path,
-                        details={
-                            "field_path": f"{model_path}[556].linkedModelFile",
-                            "parse_error": file_error,
-                        },
-                    )
+                if linked_model_file is None:
                     findings += 1
                     continue
 
-                file_name = self._extract_string_parameter(linked_model_file, field_number=1)
-                search_path = self._extract_string_parameter(linked_model_file, field_number=2)
+                file_name = self._extract_string_parameter(linked_model_file, result, field_number=1)
+                search_path = self._extract_string_parameter(linked_model_file, result, field_number=2)
 
                 if file_name:
                     findings += self._evaluate_linked_path(
                         raw_value=file_name,
-                        field_path=f"{model_path}[556].linkedModelFile.linkedModelFileName.defaultValue",
+                        field_path=f"{file_path}.linkedModelFileName.defaultValue",
                         base_dir=base_dir,
                         path=path,
                         result=result,
@@ -1190,9 +1047,7 @@ class CoreMLScanner(BaseScanner):
                     for index, segment in enumerate(segments):
                         findings += self._evaluate_linked_path(
                             raw_value=segment,
-                            field_path=(
-                                f"{model_path}[556].linkedModelFile.linkedModelSearchPath.defaultValue[{index}]"
-                            ),
+                            field_path=(f"{file_path}.linkedModelSearchPath.defaultValue[{index}]"),
                             base_dir=base_dir,
                             path=path,
                             result=result,
@@ -1200,21 +1055,18 @@ class CoreMLScanner(BaseScanner):
 
         return findings
 
-    def _extract_string_parameter(self, message_fields: list[_ProtoField], field_number: int) -> str | None:
+    def _extract_string_parameter(
+        self, message_fields: list[_ProtoField], result: ScanResult, field_number: int
+    ) -> str | None:
         parameter_fields = _len_fields(message_fields, field_number)
         if not parameter_fields:
             return None
 
-        parsed_parameter, parse_error = self._parse_field_message(parameter_fields[0], max_fields=16)
+        parsed_parameter, parse_error = self._parse_field_message(parameter_fields[0], result, max_fields=16)
         if parse_error:
             return None
 
-        default_value_fields = _len_fields(parsed_parameter, 1)
-        if not default_value_fields or not isinstance(default_value_fields[0].value, bytes):
-            return None
-
-        value = default_value_fields[0].value[:512].decode("utf-8", errors="ignore").strip()
-        return value if value else None
+        return _first_text(parsed_parameter, 1, 512) or None
 
     @staticmethod
     def _split_linked_search_path(search_path: str) -> list[str]:
@@ -1266,41 +1118,20 @@ class CoreMLScanner(BaseScanner):
         result: ScanResult,
     ) -> int:
         normalized_value = raw_value.strip()
-        if not normalized_value:
-            return 0
-
-        severity = IssueSeverity.WARNING
+        has_macro, value = self._split_safe_linked_path_suffix(normalized_value)
         reason: str | None = None
-        has_safe_macro_prefix, suffix_value = self._split_safe_linked_path_suffix(normalized_value)
-        value_to_check = normalized_value
-
-        if has_safe_macro_prefix:
-            if suffix_value is None:
-                severity = IssueSeverity.CRITICAL
-                reason = "malformed bundle macro in linked model path"
-            elif not suffix_value:
-                return 0
-            else:
-                value_to_check = suffix_value
-
-        if reason is None and value_to_check.startswith("~"):
-            severity = IssueSeverity.CRITICAL
+        if value is None:
+            reason = "malformed bundle macro in linked model path"
+        elif not value:
+            return 0
+        elif value.startswith("~"):
             reason = "home-path expansion in linked model reference"
-        elif reason is None and (
-            os.path.isabs(value_to_check) or self._has_windows_absolute_or_drive_path(value_to_check)
-        ):
-            severity = IssueSeverity.CRITICAL
+        elif os.path.isabs(value) or self._has_windows_absolute_or_drive_path(value):
             reason = "absolute linked model path"
-        elif reason is None:
-            posix_parts = PurePosixPath(value_to_check.replace("\\", "/")).parts
-            if ".." in posix_parts:
-                severity = IssueSeverity.CRITICAL
-                reason = "path traversal segments in linked model path"
-            elif not has_safe_macro_prefix:
-                resolved_path = (base_dir / value_to_check).resolve()
-                if not resolved_path.is_relative_to(base_dir):
-                    severity = IssueSeverity.CRITICAL
-                    reason = "linked model path resolves outside model directory"
+        elif ".." in PurePosixPath(value.replace("\\", "/")).parts:
+            reason = "path traversal segments in linked model path"
+        elif not has_macro and not (base_dir / value).resolve().is_relative_to(base_dir):
+            reason = "linked model path resolves outside model directory"
 
         if reason is None:
             return 0
@@ -1309,7 +1140,7 @@ class CoreMLScanner(BaseScanner):
             name="CoreML Linked Model Path Check",
             passed=False,
             message=f"Unsafe CoreML linked-model path reference: {normalized_value}",
-            severity=severity,
+            severity=IssueSeverity.CRITICAL,
             location=path,
             details={
                 "field_path": field_path,

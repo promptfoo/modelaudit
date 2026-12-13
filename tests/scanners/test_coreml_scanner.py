@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from modelaudit.config import ModelAuditConfig
 from modelaudit.core import determine_exit_code, scan_file, scan_model_directory_or_file
 from modelaudit.scanner_results import INCONCLUSIVE_SCAN_OUTCOME
 from modelaudit.scanners.base import FORMAT_VALIDATION_CONFIG_KEY, CheckStatus, IssueSeverity
@@ -814,7 +815,7 @@ def test_coreml_scanner_oversized_truncated_benign_layers_fail_closed(tmp_path: 
     assert not any(check.name == "CoreML Custom Code Path Check" for check in result.checks)
 
 
-def test_coreml_scanner_malformed_custom_model_fails_closed(tmp_path: Path) -> None:
+def test_coreml_scanner_malformed_custom_model_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     model_path = _write_model(
         tmp_path / "malformed_custom_model.mlmodel",
         _field_varint(1, 8) + _field_bytes(2, _build_description()) + _field_bytes(555, b"\x00"),
@@ -828,6 +829,12 @@ def test_coreml_scanner_malformed_custom_model_fails_closed(tmp_path: Path) -> N
         and "Unable to parse CoreML custom model block" in issue.message
         and issue.details.get("field_path") == "model[555]"
         for issue in result.issues
+    )
+
+    monkeypatch.setattr("modelaudit.config.get_config", lambda: ModelAuditConfig(suppress={"S1108"}))
+    suppressed = CoreMLScanner().scan(str(model_path))
+    assert not any(
+        check.name in {"CoreML Custom Model Parse", "CoreML Custom Code Path Check"} for check in suppressed.checks
     )
 
 
@@ -854,7 +861,9 @@ def test_coreml_scanner_truncated_linked_model_file_fails_closed(tmp_path: Path)
     )
 
 
-def test_coreml_scanner_truncated_nested_linked_model_fails_closed_without_bounded_read(tmp_path: Path) -> None:
+def test_coreml_scanner_truncated_nested_linked_model_fails_closed_without_bounded_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     malformed_nested_model = (
         _field_varint(1, 8)
         + _field_bytes(2, _build_description())
@@ -870,7 +879,17 @@ def test_coreml_scanner_truncated_nested_linked_model_fails_closed_without_bound
         ),
     )
 
-    result = CoreMLScanner().scan(str(model_path))
+    scanner = CoreMLScanner()
+    bounded = tmp_path / "bounded.mlmodel"
+    bounded.write_bytes(model_path.read_bytes() + b"padding")
+    with monkeypatch.context() as patch:
+        patch.setattr(CoreMLScanner, "MAX_PARSE_BYTES", model_path.stat().st_size)
+        incomplete = scanner.scan(str(bounded))
+    assert incomplete.success is False
+    assert incomplete.metadata["coreml_bounded_read_truncated"] is True
+    assert not any(check.name == "CoreML Linked Model Parse" for check in incomplete.checks)
+
+    result = scanner.scan(str(model_path))
 
     assert result.success is False
     assert result.metadata.get("coreml_bounded_read_truncated") is not True
@@ -895,3 +914,19 @@ def test_coreml_scanner_corrupt_protobuf_handling(tmp_path: Path) -> None:
         "Invalid CoreML protobuf structure" in issue.message or "CoreML .mlmodel protobuf structure" in issue.message
         for issue in result.issues
     )
+
+
+def test_empty_coreml_blocks_still_record_layers_and_unknown_custom_model(tmp_path: Path) -> None:
+    data = _build_model(description=_build_description(), neural_network=_build_neural_network(layers=[b""]))
+    path = _write_model(tmp_path / "empty.mlmodel", data + _field_bytes(555, b""))
+
+    result = CoreMLScanner().scan(str(path))
+    assert result.success is False
+    assert result.metadata["coreml_custom_block_stats"]["model"] == {
+        "layer_count": 1,
+        "custom_layer_count": 0,
+        "has_custom_model": True,
+    }
+    custom = next(check for check in result.checks if check.name == "CoreML Custom Model Class Check")
+    assert custom.details["class_name"] == "<unknown>"
+    assert custom.severity == IssueSeverity.CRITICAL

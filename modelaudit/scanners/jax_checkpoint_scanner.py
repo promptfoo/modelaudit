@@ -2010,11 +2010,9 @@ class JaxCheckpointScanner(BaseScanner):
 
     def scan(self, path: str) -> ScanResult:
         """Scan JAX checkpoint file or directory."""
-        path_check_result = self._check_path(path)
-        if path_check_result:
-            return path_check_result
-
-        result = self._create_result()
+        result = self._check_path(path)
+        if not result.success or result.has_errors:
+            return result
 
         # Add file integrity check for compliance
         self.add_file_integrity_check(path, result)

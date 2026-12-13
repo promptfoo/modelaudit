@@ -1068,11 +1068,10 @@ class NemoScanner(BaseScanner):
             return self._scan_with_shared_tar_budget(path)
 
     def _scan_with_shared_tar_budget(self, path: str) -> ScanResult:
-        path_check_result = self._check_path(path)
-        if path_check_result:
-            return path_check_result
+        result = self._check_path(path)
+        if not result.success or result.has_errors:
+            return result
 
-        result = self._create_result()
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size
         is_declared_nemo = os.path.splitext(path)[1].lower() in self.supported_extensions

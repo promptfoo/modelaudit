@@ -53,7 +53,7 @@ from modelaudit.scanner_results import (
 )
 from modelaudit.scanners import pytorch_zip_scanner as pytorch_zip_scanner_module
 from modelaudit.scanners.archive_dispatch import NESTED_SCAN_CALLBACK_CONFIG_KEY
-from modelaudit.scanners.base import CheckStatus, IssueSeverity
+from modelaudit.scanners.base import FORMAT_VALIDATION_CONFIG_KEY, CheckStatus, IssueSeverity
 from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner
 from modelaudit.utils.repository_context import (
     REPOSITORY_CURRENT_FILE_CONFIG_KEY,
@@ -7936,6 +7936,21 @@ def test_pytorch_zip_scanner_corrupt_pk_zip_keeps_s902(tmp_path: Path) -> None:
     assert format_checks[0].severity == IssueSeverity.CRITICAL
     assert format_checks[0].rule_code == "S902"
     assert format_checks[0].message == f"Not a valid zip file: {invalid_path}"
+
+
+@pytest.mark.parametrize("severity", [Severity.MEDIUM, Severity.HIGH])
+def test_corrupt_pytorch_zip_preserves_a_critical_format_mismatch(tmp_path: Path, severity: Severity) -> None:
+    invalid_path = tmp_path / "corrupt.pt"
+    invalid_path.write_bytes(b"PK\x03\x04truncated-local-header")
+    set_config(ModelAuditConfig(severity={"S901": severity}))
+    validation = {"path": str(invalid_path), "file_type_valid": False, "header_format": "pickle"}
+    result = PyTorchZipScanner({FORMAT_VALIDATION_CONFIG_KEY: validation}).scan(str(invalid_path))
+
+    assert not result.success
+    expected = ["Path Exists", "Path Readable", "File Type Validation"] if severity == Severity.HIGH else []
+    assert [c.name for c in result.checks] == [*expected, "PyTorch ZIP Format Validation"]
+    assert [i.rule_code for i in result.issues] == (["S901", "S902"] if expected else ["S902"])
+    assert "file_hashes" not in result.metadata
 
 
 def test_pytorch_zip_scanner_missing_data_pkl(tmp_path):

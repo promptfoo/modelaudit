@@ -14,10 +14,11 @@ import pickletools
 import struct
 import zlib
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from importlib.metadata import version as distribution_version
+from itertools import chain
 from typing import Any, ClassVar, cast
 
 import numpy as np
@@ -594,7 +595,7 @@ _SafeJoblibUnpickler.dispatch[pickle.EXT4[0]] = _SafeJoblibUnpickler.load_unsupp
 
 def _pickle_without_joblib_numpy_array_data(payload: bytes) -> _SanitizedJoblibPayload | None:
     """Remove only raw ndarray spans proven by static NumpyArrayWrapper state."""
-    if b"NumpyArrayWrapper" not in payload:
+    if _JOBLIB_NUMPY_ARRAY_WRAPPER_NAME.encode("ascii") not in payload:
         return None
 
     stream = io.BytesIO(payload)
@@ -799,15 +800,7 @@ class JoblibScanner(BaseScanner):
     ) -> None:
         """Analyze a raw or decompressed pickle payload with CVE and opcode checks."""
         sanitized = _pickle_without_joblib_numpy_array_data(payload)
-        numpy_wrapper_validation_failed = (
-            sanitized is None and _JOBLIB_NUMPY_ARRAY_WRAPPER_NAME.encode("ascii") in payload
-        )
         scan_payload = sanitized.payload if sanitized is not None else payload
-        raw_array_count = sanitized.raw_array_count if sanitized is not None else 0
-        has_only_validated_codec_encodes = (
-            sanitized.has_only_validated_codec_encodes if sanitized is not None else False
-        )
-        validated_control_occurrences = sanitized.validated_control_occurrences if sanitized is not None else {}
         self._detect_cve_patterns(scan_payload, result, context)
         self._scan_for_joblib_specific_threats(scan_payload, result, context)
 
@@ -836,30 +829,28 @@ class JoblibScanner(BaseScanner):
             result.merge(sub_result)
         else:
             result.merge_member_result(sub_result, member_identity)
-        if numpy_wrapper_validation_failed:
+        if sanitized is not None:
+            if sanitized.has_only_validated_codec_encodes:
+                self._remove_validated_dtype_codec_findings(result)
+            if sanitized.raw_array_count and self._numpy_array_wrapper_origin_is_trusted():
+                self._remove_validated_numpy_array_wrapper_findings(result, sanitized.validated_control_occurrences)
+        elif _JOBLIB_NUMPY_ARRAY_WRAPPER_NAME.encode("ascii") in payload:
             self._record_numpy_wrapper_validation_failure(result, context)
             self._record_joblib_operational_error(result, "joblib_numpy_array_wrapper_validation_failed")
-        if has_only_validated_codec_encodes:
-            self._remove_validated_dtype_codec_findings(result)
-        if raw_array_count and self._numpy_array_wrapper_origin_is_trusted():
-            self._remove_validated_numpy_array_wrapper_findings(result, validated_control_occurrences)
+
         result.metadata.pop("trusted_incomplete_tail", None)
         result.metadata.pop("trusted_incomplete_tail_reason", None)
-        has_security_findings = any(
-            issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in result.issues
-        ) or any(
-            check.status == CheckStatus.FAILED and check.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
-            for check in result.checks
-        )
+        has_security_findings = PickleScanner._has_warning_or_critical_findings(result)
         if (
-            raw_array_count
+            sanitized is not None
+            and sanitized.raw_array_count
             and result.metadata.get("scan_outcome") != INCONCLUSIVE_SCAN_OUTCOME
             and not has_security_findings
         ):
             result.trust_merged_child_failures()
             result.metadata["trusted_incomplete_tail"] = True
             result.metadata["trusted_incomplete_tail_reason"] = "joblib_numpy_array_payload"
-            result.metadata["joblib_numpy_array_payload_count"] = raw_array_count
+            result.metadata["joblib_numpy_array_payload_count"] = sanitized.raw_array_count
             if result.metadata.get("pickle_verdict") in {"suspicious", "unknown"}:
                 result.metadata["pickle_verdict"] = "clean"
         else:
@@ -881,7 +872,7 @@ class JoblibScanner(BaseScanner):
                 and details.get("category") == "parse_error"
             )
 
-        has_parse_failure = any(is_parse_failure(finding) for finding in (*result.issues, *result.checks))
+        has_parse_failure = any(is_parse_failure(finding) for finding in chain(result.issues, result.checks))
         if has_parse_failure:
             return
         result.add_check(
@@ -914,16 +905,7 @@ class JoblibScanner(BaseScanner):
                 and finding.details.get("associated_global") == "_codecs.encode"
             )
 
-        removed_private_entries = [
-            entry
-            for check in result.checks
-            if is_validated_dtype_codec_finding(check)
-            for entry in [JoblibScanner._private_actionable_failed_check_entry(check)]
-            if entry is not None
-        ]
-        result.issues = [issue for issue in result.issues if not is_validated_dtype_codec_finding(issue)]
-        result.checks = [check for check in result.checks if not is_validated_dtype_codec_finding(check)]
-        JoblibScanner._remove_private_actionable_failed_check_entries(result, removed_private_entries)
+        JoblibScanner._remove_validated_findings(result, is_validated_dtype_codec_finding)
 
     @staticmethod
     def _numpy_array_wrapper_origin_is_trusted() -> bool:
@@ -936,24 +918,29 @@ class JoblibScanner(BaseScanner):
             return False
 
     @staticmethod
-    def _private_actionable_failed_check_entry(check: Check) -> dict[str, str] | None:
-        if check.status != CheckStatus.FAILED or check.rule_code is None:
-            return None
-        return {
-            "name": check.name,
-            "rule_code": check.rule_code,
-        }
+    def _remove_validated_findings(result: ScanResult, matches: Callable[[Any], bool]) -> None:
+        # Private entries retain their original severity after a public downgrade.
+        removed = [
+            {"name": check.name, "rule_code": check.rule_code}
+            for check in result.checks
+            if matches(check) and check.status == CheckStatus.FAILED and check.rule_code is not None
+        ]
+        result.issues = [issue for issue in result.issues if not matches(issue)]
+        result.checks = [check for check in result.checks if not matches(check)]
+        JoblibScanner._remove_private_actionable_failed_check_entries(result, removed)
 
     @staticmethod
     def _remove_validated_numpy_array_wrapper_findings(
         result: ScanResult,
         validated_control_occurrences: dict[str, frozenset[int]],
     ) -> None:
-        def reference_origin_is_trusted(*, finding: Any = None, reference: dict[str, Any] | None = None) -> bool:
-            if reference is None:
-                reference = getattr(finding, "details", {})
-                if not isinstance(reference, dict):
-                    return False
+        # Position, input order, import reference, and the original review or finding.
+        Candidate = tuple[int | None, int, str, Any]
+        GroupKey = tuple[str, tuple[Any, ...]]
+
+        def reference_origin_is_trusted(reference: object) -> bool:
+            if not isinstance(reference, dict):
+                return False
             module = reference.get("module")
             name = reference.get("name")
             if not isinstance(module, str) or not isinstance(name, str):
@@ -967,58 +954,43 @@ class JoblibScanner(BaseScanner):
             position = reference.get("position")
             return position if type(position) is int else None
 
-        def position_sort_key(position: int | None, sequence: int) -> tuple[int, int, int]:
-            return (1 if position is None else 0, position if position is not None else 0, sequence)
+        def mixed_position_references(records: list[Candidate]) -> set[str]:
+            known = {ref for position, _, ref, _ in records if position is not None}
+            missing = {ref for position, _, ref, _ in records if position is None}
+            return known & missing
 
-        def mixed_position_references(records: Iterable[tuple[str, int | None]]) -> set[str]:
-            known: set[str] = set()
-            missing: set[str] = set()
-            for reference, position in records:
-                if position is None:
-                    missing.add(reference)
-                else:
-                    known.add(reference)
-            return missing & known
+        def order_key(candidate: Candidate) -> tuple[bool, int]:
+            position, sequence, _, _ = candidate
+            return position is None, sequence if position is None else position
+
+        def control_occurrences(records: Iterable[Candidate]) -> Iterator[tuple[Any, bool]]:
+            """Count a tied coordinate once per reference, checking trust separately for each record."""
+            seen: dict[str, tuple[tuple[bool, int], int]] = {}
+            for candidate in sorted(records, key=order_key):
+                _, _, ref, record = candidate
+                coordinate = order_key(candidate)
+                previous, ordinal = seen.get(ref, (None, 0))
+                if previous != coordinate:
+                    ordinal += 1
+                    seen[ref] = coordinate, ordinal
+                yield record, ordinal in validated_control_occurrences.get(ref, frozenset())
 
         def origin_review_references_are_validated() -> bool:
             import_references = result.metadata.get("import_references")
             if not isinstance(import_references, list | tuple):
                 return False
-            origin_review_references = [
-                reference
-                for reference in import_references
-                if isinstance(reference, dict)
-                and reference.get("requires_origin_verification") is True
-                and reference.get("import_reference") in _VALIDATED_JOBLIB_NUMPY_ARRAY_CONTROL_REFERENCES
+            reviews: list[Candidate] = [
+                (reference_position(item), sequence, str(item.get("import_reference")), item)
+                for sequence, item in enumerate(import_references)
+                if isinstance(item, dict)
+                and item.get("requires_origin_verification") is True
+                and item.get("import_reference") in _VALIDATED_JOBLIB_NUMPY_ARRAY_CONTROL_REFERENCES
             ]
-            if not origin_review_references:
+            if not reviews or mixed_position_references(reviews):
                 return False
-
-            if mixed_position_references(
-                (str(reference.get("import_reference")), reference_position(reference))
-                for reference in origin_review_references
-            ):
-                return False
-
-            seen_occurrences: dict[str, int] = {}
-            seen_occurrence_keys: dict[str, tuple[str, int]] = {}
-            sorted_references = sorted(
-                enumerate(origin_review_references),
-                key=lambda item: position_sort_key(reference_position(item[1]), item[0]),
+            return all(
+                validated and reference_origin_is_trusted(review) for review, validated in control_occurrences(reviews)
             )
-            for sequence, reference in sorted_references:
-                import_reference = str(reference.get("import_reference"))
-                position = reference_position(reference)
-                occurrence_key = ("position", position) if position is not None else ("missing", sequence)
-                if seen_occurrence_keys.get(import_reference) != occurrence_key:
-                    seen_occurrences[import_reference] = seen_occurrences.get(import_reference, 0) + 1
-                seen_occurrence_keys[import_reference] = occurrence_key
-                occurrence = seen_occurrences[import_reference]
-                if occurrence not in validated_control_occurrences.get(
-                    import_reference, frozenset()
-                ) or not reference_origin_is_trusted(reference=reference):
-                    return False
-            return True
 
         def no_position_finding_signature(finding: Any) -> tuple[Any, ...]:
             details = getattr(finding, "details", {})
@@ -1032,9 +1004,6 @@ class JoblibScanner(BaseScanner):
                 details.get("name") if isinstance(details, dict) else None,
                 details.get("import_reference") if isinstance(details, dict) else None,
             )
-
-        Candidate = tuple[int | None, int, str, Any]
-        GroupKey = tuple[str, tuple[Any, ...]]
 
         def missing_position_groups(records: list[Candidate]) -> tuple[dict[GroupKey, int], set[GroupKey]]:
             first_sequence: dict[GroupKey, int] = {}
@@ -1052,111 +1021,57 @@ class JoblibScanner(BaseScanner):
                 seen_kinds.add(group_kind)
             return first_sequence, ambiguous
 
-        candidates: list[Candidate] = []
-        for sequence, finding in enumerate((*result.issues, *result.checks)):
+        def unambiguous_globals(records: list[Candidate]) -> Iterator[Candidate]:
+            mixed = mixed_position_references(records)
+            first, ambiguous = missing_position_groups(records)
+            for candidate in records:
+                position, _, ref, finding = candidate
+                if ref in mixed:
+                    continue
+                if position is None:
+                    group = (ref, no_position_finding_signature(finding))
+                    if group in ambiguous:
+                        continue
+                    # Pair issue and check before numbering. Ambiguous groups consume no ordinal.
+                    candidate = (None, first[group], ref, finding)
+                yield candidate
+
+        global_findings: list[Candidate] = []
+        notices: list[Candidate] = []
+        for sequence, finding in enumerate(chain(result.issues, result.checks)):
             details = getattr(finding, "details", {})
             if not isinstance(details, dict):
                 continue
-            import_reference = details.get("import_reference")
-            if import_reference not in _VALIDATED_JOBLIB_NUMPY_ARRAY_CONTROL_REFERENCES:
+            reference = details.get("import_reference")
+            if reference not in _VALIDATED_JOBLIB_NUMPY_ARRAY_CONTROL_REFERENCES:
                 continue
-            if (
-                getattr(finding, "rule_code", None) == "NON_ALLOWLISTED_GLOBAL"
-                or details.get("notice_code") == "call_graph_source_unavailable"
-            ):
-                candidates.append((reference_position(details), sequence, str(import_reference), finding))
-        occurrence_candidates = [
-            candidate
-            for candidate in candidates
-            if getattr(candidate[3], "rule_code", None) == "NON_ALLOWLISTED_GLOBAL"
-        ]
+            candidate = (reference_position(details), sequence, str(reference), finding)
+            if getattr(finding, "rule_code", None) == "NON_ALLOWLISTED_GLOBAL":
+                global_findings.append(candidate)
+            if details.get("notice_code") == "call_graph_source_unavailable":
+                notices.append(candidate)
 
-        ambiguous_missing_position_references = mixed_position_references(
-            (import_reference, position) for position, _sequence, import_reference, _finding in occurrence_candidates
-        )
-        no_position_group_first_sequence, ambiguous_no_position_groups = missing_position_groups(occurrence_candidates)
-
-        def candidate_sort_key(candidate: Candidate) -> tuple[int, int, int]:
-            position, sequence, import_reference, finding = candidate
-            if position is not None:
-                return position_sort_key(position, sequence)
-            group_key = (import_reference, no_position_finding_signature(finding))
-            return (1, no_position_group_first_sequence[group_key], sequence)
-
-        validated_finding_ids: set[int] = set()
-        seen_occurrences: dict[str, int] = {}
-        seen_occurrence_keys: dict[str, tuple[str, Any]] = {}
-        for _position, _sequence, import_reference, finding in sorted(
-            occurrence_candidates,
-            key=candidate_sort_key,
-        ):
-            no_position_group_key = (import_reference, no_position_finding_signature(finding))
-            if import_reference in ambiguous_missing_position_references or (
-                _position is None and no_position_group_key in ambiguous_no_position_groups
-            ):
-                continue
-            occurrence_key = (
-                ("position", _position)
-                if _position is not None
-                else ("missing", no_position_finding_signature(finding))
-            )
-            if seen_occurrence_keys.get(import_reference) != occurrence_key:
-                seen_occurrences[import_reference] = seen_occurrences.get(import_reference, 0) + 1
-            seen_occurrence_keys[import_reference] = occurrence_key
-            occurrence = seen_occurrences[import_reference]
-            if occurrence in validated_control_occurrences.get(
-                import_reference, frozenset()
-            ) and reference_origin_is_trusted(finding=finding):
-                validated_finding_ids.add(builtins.id(finding))
+        validated_finding_ids = {
+            builtins.id(finding)
+            for finding, validated in control_occurrences(unambiguous_globals(global_findings))
+            if validated and reference_origin_is_trusted(finding.details)
+        }
 
         origin_review_validated = origin_review_references_are_validated()
         if origin_review_validated:
-            source_unavailable_candidates = [
-                candidate
-                for candidate in candidates
-                if isinstance(getattr(candidate[3], "details", {}), dict)
-                and candidate[3].details.get("notice_code") == "call_graph_source_unavailable"
-            ]
-            source_missing_position_groups, ambiguous_source_unavailable_groups = missing_position_groups(
-                source_unavailable_candidates
-            )
-            source_missing_position_group_counts = Counter(
-                import_reference for import_reference, _signature in source_missing_position_groups
-            )
-            ambiguous_source_unavailable_references = {
-                import_reference
-                for import_reference, count in source_missing_position_group_counts.items()
-                if count > 1
-            }
-            for _position, _sequence, import_reference, finding in source_unavailable_candidates:
-                no_position_group_key = (import_reference, no_position_finding_signature(finding))
-                if (
-                    reference_origin_is_trusted(finding=finding)
-                    and import_reference not in ambiguous_source_unavailable_references
-                    and no_position_group_key not in ambiguous_source_unavailable_groups
-                ):
+            first, ambiguous = missing_position_groups(notices)
+            counts = Counter(ref for ref, _ in first)
+            for _, _, ref, finding in notices:
+                group = (ref, no_position_finding_signature(finding))
+                if reference_origin_is_trusted(finding.details) and counts[ref] <= 1 and group not in ambiguous:
                     validated_finding_ids.add(builtins.id(finding))
 
-        removed = bool(validated_finding_ids) or (origin_review_validated and not candidates)
+        removed = bool(validated_finding_ids) or (origin_review_validated and not global_findings and not notices)
         if not removed:
             return
 
-        removed_private_entries = [
-            entry
-            for check in result.checks
-            if builtins.id(check) in validated_finding_ids
-            for entry in [JoblibScanner._private_actionable_failed_check_entry(check)]
-            if entry is not None
-        ]
-        result.issues = [issue for issue in result.issues if builtins.id(issue) not in validated_finding_ids]
-        result.checks = [check for check in result.checks if builtins.id(check) not in validated_finding_ids]
-        JoblibScanner._remove_private_actionable_failed_check_entries(result, removed_private_entries)
-        has_security_findings = any(
-            issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in result.issues
-        ) or any(
-            check.status == CheckStatus.FAILED and check.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
-            for check in result.checks
-        )
+        JoblibScanner._remove_validated_findings(result, lambda finding: builtins.id(finding) in validated_finding_ids)
+        has_security_findings = PickleScanner._has_warning_or_critical_findings(result)
         if has_security_findings or result.metadata.get("scan_outcome_reasons") != ["pickle_analysis_incomplete"]:
             return
 
@@ -1296,15 +1211,10 @@ class JoblibScanner(BaseScanner):
 
     def scan(self, path: str) -> ScanResult:
         """Scan one Joblib file as direct pickle, compressed pickle, or zip-backed content."""
-        path_check_result = self._check_path(path)
-        if path_check_result:
-            return path_check_result
+        result = self._run_preflight_checks(path)
+        if not result.success or result.has_errors:
+            return result
 
-        size_check = self._check_size_limit(path)
-        if size_check:
-            return size_check
-
-        result = self._create_result()
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size
 

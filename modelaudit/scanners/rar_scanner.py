@@ -38,11 +38,10 @@ class RarScanner(BaseScanner):
         return _has_rar_magic(path)
 
     def scan(self, path: str) -> ScanResult:
-        path_check_result = self._check_path(path)
-        if path_check_result:
-            return path_check_result
+        result = self._check_path(path)
+        if not result.success or result.has_errors:
+            return result
 
-        result = self._create_result()
         file_size = self.get_file_size(path)
         result.bytes_scanned = file_size
         result.metadata["file_size"] = file_size

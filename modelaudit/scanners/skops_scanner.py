@@ -520,16 +520,10 @@ class SkopsScanner(BaseScanner):
 
     def scan(self, path: str) -> ScanResult:
         """Scan a skops file for security vulnerabilities."""
-        # Perform standard path checks
-        path_check_result = self._check_path(path)
-        if path_check_result:
-            return path_check_result
+        result = self._run_preflight_checks(path)
+        if not result.success or result.has_errors:
+            return result
 
-        size_check = self._check_size_limit(path)
-        if size_check:
-            return size_check
-
-        result = self._create_result()
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size
 

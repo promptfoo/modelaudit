@@ -754,16 +754,15 @@ class TensorFlowSavedModelScanner(BaseScanner):
 
     def scan(self, path: str) -> ScanResult:
         """Scan a TensorFlow SavedModel file or directory"""
-        preflight_result = self._run_preflight_checks(path, on_unreadable=self._finish_read_failure)
-        if preflight_result:
-            return preflight_result
+        result = self._run_preflight_checks(path, on_unreadable=self._finish_read_failure)
+        if not result.success or result.has_errors:
+            return result
 
         # Store the file path for use in issue locations
         self.current_file_path = path
 
         # Check if TensorFlow protos are available (vendored or from TensorFlow)
         if not has_tensorflow_protobuf_stubs():
-            result = self._create_result()
             result.add_check(
                 name="TensorFlow Protos Check",
                 passed=False,
@@ -782,10 +781,9 @@ class TensorFlowSavedModelScanner(BaseScanner):
 
         # Determine if path is file or directory
         if os.path.isfile(path):
-            return self._scan_saved_model_file(path)
+            return self._scan_saved_model_file(path, result)
         if os.path.isdir(path):
-            return self._scan_saved_model_directory(path)
-        result = self._create_result()
+            return self._scan_saved_model_directory(path, result)
         result.add_check(
             name="Path Type Validation",
             passed=False,
@@ -798,9 +796,8 @@ class TensorFlowSavedModelScanner(BaseScanner):
         result.finish(success=False)
         return result
 
-    def _scan_saved_model_file(self, path: str) -> ScanResult:
+    def _scan_saved_model_file(self, path: str, result: ScanResult) -> ScanResult:
         """Scan a single SavedModel protobuf file"""
-        result = self._create_result()
         path_obj = Path(path)
         try:
             expected_stat = path_obj.lstat()
@@ -898,9 +895,8 @@ class TensorFlowSavedModelScanner(BaseScanner):
         )
         return result
 
-    def _scan_saved_model_directory(self, dir_path: str) -> ScanResult:
+    def _scan_saved_model_directory(self, dir_path: str, result: ScanResult) -> ScanResult:
         """Scan a SavedModel directory"""
-        result = self._create_result()
         model_root = Path(dir_path)
 
         # Look for saved_model.pb in the directory
@@ -918,7 +914,7 @@ class TensorFlowSavedModelScanner(BaseScanner):
             return result
 
         # Scan the saved_model.pb file
-        file_scan_result = self._scan_saved_model_file(str(saved_model_path))
+        file_scan_result = self._scan_saved_model_file(str(saved_model_path), self._create_result())
         result.merge(file_scan_result)
 
         # Check for keras_metadata.pb which contains Lambda layer definitions

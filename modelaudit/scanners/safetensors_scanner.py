@@ -1024,15 +1024,13 @@ class SafeTensorsScanner(BaseScanner):
     def scan(self, path: str) -> ScanResult:
         """Scan a SafeTensors file."""
         remote_header_only = bool(self.config.get(_REMOTE_HEADER_ONLY_CONFIG_KEY))
-        preflight_result = self._run_preflight_checks(
+        result = self._run_preflight_checks(
             path, check_size_limit=not remote_header_only, on_unreadable=self._finish_read_failure
         )
-        if preflight_result:
-            return preflight_result
+        if not result.success or result.has_errors:
+            return result
 
         if remote_header_only:
-            if self._path_validation_result is None:
-                self._path_validation_result = ScanResult(scanner_name=self.name, scanner=self)
             remote_integrity = self.config.get(_REMOTE_HEADER_INTEGRITY_CONFIG_KEY)
             remote_declared_size = (
                 remote_integrity.get("remote_declared_size") if isinstance(remote_integrity, dict) else None
@@ -1044,11 +1042,9 @@ class SafeTensorsScanner(BaseScanner):
                 and remote_declared_size >= 0
                 else self.get_file_size(path)
             )
-            self._path_validation_result.metadata["file_size"] = file_size
         else:
             file_size = self.get_file_size(path)
 
-        result = self._create_result()
         result.metadata["file_size"] = file_size
         structural_validation_failed = False
 
