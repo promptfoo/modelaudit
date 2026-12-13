@@ -370,21 +370,33 @@ class TestShardedModelDetector:
         assert gaps == ([] if valid_manifest else [[1]])
         assert determine_exit_code(result) == (0 if valid_manifest else 2)
 
-    def test_zero_based_single_shard_rechecks_manifest_before_scanning(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("before_scan", [True, False], ids=["before", "during"])
+    def test_zero_based_single_shard_rechecks_manifest(self, tmp_path: Path, before_scan: bool) -> None:
         shard = tmp_path / "model-00000-of-00001.safetensors"
         shard.write_bytes(b"shard")
         manifest = tmp_path / "model.safetensors.index.json"
         manifest.write_text(json.dumps({"weight_map": {"t": shard.name}}))
-        handler = AdvancedFileHandler(str(shard), CompletingShardScanner())
 
+        replacement = json.dumps({"weight_map": {"t": "other.safetensors"}})
+        progress: list[float] = []
+
+        def replace_manifest(_message: str, percent: float) -> None:
+            progress.append(percent)
+            manifest.write_text(replacement)
+
+        handler = AdvancedFileHandler(str(shard), CompletingShardScanner(), progress_callback=replace_manifest)
         assert handler.shard_info is not None
         assert "missing_shard_count" not in handler.shard_info
-        manifest.write_text(json.dumps({"weight_map": {"t": "other.safetensors"}}))
+        if before_scan:
+            manifest.write_text(replacement)
         result = handler.scan()
 
         assert result.success is False
+        assert progress == ([] if before_scan else [100.0])
         assert "shard_family_changed" in result.metadata["scan_outcome_reasons"]
-        assert any("manifest changed" in str(check.details.get("error", "")) for check in result.checks)
+        details = next(check.details for check in result.checks if check.name == "Sharded Model Membership Check")
+        assert "manifest changed" in details["error"]
+        assert details.get("removed_shards") == (None if before_scan else [str(shard)])
 
     def test_detect_shards_bounds_missing_expected_indices(self, tmp_path: Path) -> None:
         """Huge declared shard totals should not expand into huge missing-index lists."""
@@ -601,7 +613,12 @@ class TestShardedModelDetector:
         assert shard_info["duplicate_shard_count"] == 1
         assert shard_info["duplicate_shards"] == [str(shard_two)]
         assert result.success is False
-        assert "duplicate_model_shard_targets" in result.metadata["scan_outcome_reasons"]
+        reasons = ["missing_model_shards", "duplicate_model_shard_targets"]
+        assert result.metadata["scan_outcome_reasons"][-2:] == reasons
+        coverage = [check.details for check in result.checks if check.name == "Sharded Model Coverage Check"]
+        assert [details["scan_outcome_reason"] for details in coverage] == reasons
+        assert coverage[0]["missing_shard_indices"] == [2]
+        assert coverage[0]["duplicate_shards"] == coverage[1]["duplicate_shards"] == [str(shard_two)]
 
     def test_detect_shards_rejects_duplicate_hardlink_targets(self, tmp_path: Path) -> None:
         """Hardlinked shard names must not be double-counted as distinct coverage."""

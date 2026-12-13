@@ -7,10 +7,11 @@ import re
 import shutil
 import stat
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -58,10 +59,9 @@ _IS_WINDOWS = os.name == "nt"
 
 @dataclass(frozen=True)
 class _MlflowArtifact:
-    path: str
+    source_root: Path
+    source_path: str
     size: int
-    source_root: Path | None = None
-    source_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -72,8 +72,8 @@ class _MlflowLocalSource:
 
 
 @dataclass(frozen=True)
-class _MlflowDownloadPlan:
-    artifacts: tuple[_MlflowArtifact, ...]
+class _MlflowLocalSnapshot:
+    artifacts: Mapping[str, _MlflowArtifact]
     root_uri: str
     max_artifact_entries: int
     local_sources: tuple[_MlflowLocalSource, ...]
@@ -88,9 +88,9 @@ class _MlflowDelegatedDownloadTarget:
 
 
 @dataclass(frozen=True)
-class _MlflowDelegatedDownloadPlan:
+class _MlflowDownloadPlan:
     targets: tuple[_MlflowDelegatedDownloadTarget, ...]
-    local_plan: _MlflowDownloadPlan | None = None
+    local_snapshot: _MlflowLocalSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -213,17 +213,29 @@ def _mlflow_acquisition_failure_result(
     return result
 
 
-def _mlflow_budget_failure_result(model_uri: str, message: str, details: dict[str, Any]) -> ModelAuditResultModel:
+def _mlflow_budget_failure_result(
+    model_uri: str, message: str, details: dict[str, Any], **evidence: object
+) -> ModelAuditResultModel:
     return _mlflow_acquisition_failure_result(
         model_uri,
         message,
-        details,
+        details | evidence,
         check_name=_MLFLOW_DOWNLOAD_BUDGET_CHECK,
         issue_type="mlflow_download_budget",
         why=(
             "ModelAudit cannot safely acquire this MLflow artifact within the configured scan budget. "
             "Refusing the download avoids unbounded network, disk, or elapsed-time use before scanning begins."
         ),
+    )
+
+
+def _mlflow_size_unavailable(model_uri: str, details: dict[str, Any], error: Exception) -> ModelAuditResultModel:
+    return _mlflow_budget_failure_result(
+        model_uri,
+        "Unable to determine MLflow artifact size before download",
+        details,
+        reason="artifact_size_unavailable",
+        error=_format_mlflow_error(error),
     )
 
 
@@ -567,9 +579,9 @@ def _partition_mlflow_delegated_targets(
 def _unbounded_mlflow_download_policy_result(
     model_uri: str,
     details: dict[str, Any],
-    targets: tuple[_MlflowDelegatedDownloadTarget, ...] | None,
+    targets: tuple[_MlflowDelegatedDownloadTarget, ...],
 ) -> ModelAuditResultModel | None:
-    artifact_uris = _mlflow_artifact_repository_uris(targets) if targets is not None else None
+    artifact_uris = _mlflow_artifact_repository_uris(targets)
     untrusted_artifact_uris = (
         [artifact_uri for artifact_uri in artifact_uris if not _mlflow_artifact_uri_is_allowlisted(artifact_uri)]
         if artifact_uris is not None
@@ -597,16 +609,9 @@ def _unbounded_mlflow_download_policy_result(
     )
 
 
-def _trusted_mlflow_delegated_download_plan(
-    model_uri: str,
-    root_uri: str,
-    details: dict[str, Any],
-    artifact_repository: Any,
-    *,
-    max_file_size: int,
-    max_total_size: int,
-    max_artifact_entries: int,
-) -> _MlflowDelegatedDownloadPlan | ModelAuditResultModel:
+def _trusted_mlflow_delegated_targets(
+    model_uri: str, details: dict[str, Any], artifact_repository: Any
+) -> tuple[tuple[_MlflowDelegatedDownloadTarget, ...], tuple[_MlflowLocalSource, ...]] | ModelAuditResultModel:
     targets = _mlflow_delegated_download_targets(artifact_repository, details.get("artifact_path"))
     if targets is None:
         return _mlflow_artifact_trust_failure_result(
@@ -621,26 +626,12 @@ def _trusted_mlflow_delegated_download_plan(
             "Unable to safely compose remote MLflow artifacts before a local overlay",
             details,
         )
-    remote_targets, local_sources = partitioned_targets
+    remote_targets, _ = partitioned_targets
     policy_failure = _unbounded_mlflow_download_policy_result(model_uri, details, remote_targets)
     if policy_failure is not None:
         return policy_failure
 
-    local_plan: _MlflowDownloadPlan | None = None
-    if local_sources:
-        local_plan_result = _preflight_local_mlflow_sources(
-            model_uri,
-            root_uri,
-            local_sources,
-            details,
-            max_file_size=max_file_size,
-            max_total_size=max_total_size,
-            max_artifact_entries=max_artifact_entries,
-        )
-        if isinstance(local_plan_result, ModelAuditResultModel):
-            return local_plan_result
-        local_plan = local_plan_result
-    return _MlflowDelegatedDownloadPlan(remote_targets, local_plan)
+    return partitioned_targets
 
 
 def _format_mlflow_error(error: object) -> str:
@@ -809,17 +800,13 @@ def _local_runs_mlflow_sources(
     return tuple(sources)
 
 
-def _copy_local_mlflow_artifact(
-    source_root: Path,
-    artifact: _MlflowArtifact,
-    destination: Path,
-) -> None:
+def _copy_local_mlflow_artifact(artifact: _MlflowArtifact, destination: Path) -> None:
     """Copy one local artifact without writing more than its preflight size."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     copied_size = 0
     source_fd: int | None = None
     try:
-        source_fd = _open_local_mlflow_artifact(source_root, artifact.source_path or artifact.path)
+        source_fd = _open_local_mlflow_artifact(artifact.source_root, artifact.source_path)
         source_stat = os.fstat(source_fd)
         if not stat.S_ISREG(source_stat.st_mode):
             raise ValueError("artifact source path is not a regular file")
@@ -1035,12 +1022,7 @@ def _snapshot_local_mlflow_sources(
         entry_count += source_entry_count
         for source_path, size in snapshot.items():
             artifact_path = _normalize_mlflow_artifact_path(_map_local_source_path(source, source_path))
-            artifacts[artifact_path] = _MlflowArtifact(
-                path=artifact_path,
-                size=size,
-                source_root=source.root,
-                source_path=source_path,
-            )
+            artifacts[artifact_path] = _MlflowArtifact(source.root, source_path, size)
 
     if not source_found:
         raise FileNotFoundError("requested artifact was not present in any local MLflow source")
@@ -1055,22 +1037,16 @@ def _snapshot_local_mlflow_sources(
     return artifacts, entry_count
 
 
-def _verify_local_mlflow_artifact_set(plan: _MlflowDownloadPlan) -> None:
-    current_plan, _ = _snapshot_local_mlflow_sources(plan.local_sources, plan.max_artifact_entries)
-    current_artifacts = {artifact.path: artifact.size for artifact in current_plan.values()}
-    expected_artifacts = {artifact.path: artifact.size for artifact in plan.artifacts}
-    added_paths = current_artifacts.keys() - expected_artifacts.keys()
-    removed_paths = expected_artifacts.keys() - current_artifacts.keys()
+def _verify_local_mlflow_artifact_set(plan: _MlflowLocalSnapshot) -> None:
+    current, _ = _snapshot_local_mlflow_sources(plan.local_sources, plan.max_artifact_entries)
+    added_paths = current.keys() - plan.artifacts.keys()
+    removed_paths = plan.artifacts.keys() - current.keys()
     if added_paths or removed_paths:
         raise _MlflowArtifactSetChangedError(set(added_paths), set(removed_paths))
-    for artifact_path, expected_size in expected_artifacts.items():
-        actual_size = current_artifacts[artifact_path]
-        if actual_size != expected_size:
-            raise _MlflowArtifactSizeChangedError(
-                actual_size,
-                artifact_path=artifact_path,
-                expected_size=expected_size,
-            )
+    for path, expected in plan.artifacts.items():
+        actual_size = current[path].size
+        if actual_size != expected.size:
+            raise _MlflowArtifactSizeChangedError(actual_size, artifact_path=path, expected_size=expected.size)
 
 
 def _bounded_artifact_listing(
@@ -1148,67 +1124,45 @@ def _preflight_local_mlflow_sources(
     max_file_size: int,
     max_total_size: int,
     max_artifact_entries: int,
-) -> _MlflowDownloadPlan | ModelAuditResultModel:
+) -> _MlflowLocalSnapshot | ModelAuditResultModel:
     try:
         planned_artifacts, entry_count = _snapshot_local_mlflow_sources(sources, max_artifact_entries)
     except _MlflowArtifactListingExceededError:
-        details.update(
-            {
-                "reason": "artifact_listing_budget_exceeded",
-                "artifact_entry_count": max_artifact_entries + 1,
-            }
-        )
         return _mlflow_budget_failure_result(
             model_uri,
             f"MLflow artifact listing exceeded {max_artifact_entries} entries before download",
             details,
+            reason="artifact_listing_budget_exceeded",
+            artifact_entry_count=max_artifact_entries + 1,
         )
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        details.update(
-            {
-                "reason": "artifact_size_unavailable",
-                "error": _format_mlflow_error(exc),
-            }
-        )
-        return _mlflow_budget_failure_result(
-            model_uri,
-            "Unable to determine MLflow artifact size before download",
-            details,
-        )
+        return _mlflow_size_unavailable(model_uri, details, exc)
 
     total_size = 0
-    for artifact in planned_artifacts.values():
+    for path, artifact in planned_artifacts.items():
         total_size += artifact.size
         if max_file_size > 0 and artifact.size > max_file_size:
-            details.update(
-                {
-                    "reason": "artifact_file_size_exceeded",
-                    "artifact_path": artifact.path,
-                    "artifact_file_size": artifact.size,
-                }
-            )
             return _mlflow_budget_failure_result(
                 model_uri,
                 f"MLflow artifact file too large to download: {artifact.size} bytes (max: {max_file_size})",
                 details,
+                reason="artifact_file_size_exceeded",
+                artifact_path=path,
+                artifact_file_size=artifact.size,
             )
         if max_total_size > 0 and total_size > max_total_size:
-            details.update(
-                {
-                    "reason": "artifact_total_size_exceeded",
-                    "artifact_total_size": total_size,
-                    "artifact_file_count": len(planned_artifacts),
-                    "artifact_entry_count": entry_count,
-                }
-            )
             return _mlflow_budget_failure_result(
                 model_uri,
                 f"MLflow artifact total size too large to download: {total_size} bytes (max: {max_total_size})",
                 details,
+                reason="artifact_total_size_exceeded",
+                artifact_total_size=total_size,
+                artifact_file_count=len(planned_artifacts),
+                artifact_entry_count=entry_count,
             )
 
-    return _MlflowDownloadPlan(
-        artifacts=tuple(planned_artifacts.values()),
+    return _MlflowLocalSnapshot(
+        artifacts=MappingProxyType(planned_artifacts),
         root_uri=root_uri,
         max_artifact_entries=max_artifact_entries,
         local_sources=sources,
@@ -1222,7 +1176,7 @@ def _preflight_mlflow_download_budget(
     max_file_size: int,
     max_total_size: int,
     max_artifact_entries: int,
-) -> _MlflowDownloadPlan | _MlflowDelegatedDownloadPlan | ModelAuditResultModel:
+) -> _MlflowDownloadPlan | ModelAuditResultModel:
     has_finite_budget = max_file_size > 0 or max_total_size > 0
     root_uri, initial_artifact_path = _split_mlflow_artifact_uri(mlflow_module, model_uri)
     details: dict[str, Any] = {
@@ -1238,80 +1192,52 @@ def _preflight_mlflow_download_budget(
         artifact_repository = _terminal_mlflow_artifact_repository(artifact_repository)
         if artifact_repository is None:
             raise ValueError("Artifact repository wrapper chain could not be resolved")
-    except Exception as e:
-        details["reason"] = "artifact_size_unavailable"
-        details["error"] = _format_mlflow_error(e)
-        return _mlflow_budget_failure_result(
-            model_uri,
-            "Unable to determine MLflow artifact size before download",
-            details,
-        )
+    except Exception as exc:
+        return _mlflow_size_unavailable(model_uri, details, exc)
 
+    local_sources: tuple[_MlflowLocalSource, ...] | None = None
     if _is_runs_mlflow_artifact_repository(artifact_repository):
         try:
             local_sources = _local_runs_mlflow_sources(artifact_repository, initial_artifact_path)
         except Exception as exc:
-            details.update(
-                {
-                    "reason": "artifact_size_unavailable",
-                    "error": _format_mlflow_error(exc),
-                }
-            )
+            return _mlflow_size_unavailable(model_uri, details, exc)
+    else:
+        root = _local_mlflow_artifact_root(artifact_repository)
+        if root is not None:
+            local_sources = (_MlflowLocalSource(root, initial_artifact_path, initial_artifact_path),)
+
+    remote_targets: tuple[_MlflowDelegatedDownloadTarget, ...] = ()
+    if local_sources is None:
+        if has_finite_budget:
             return _mlflow_budget_failure_result(
                 model_uri,
-                "Unable to determine MLflow artifact size before download",
+                "MLflow artifact repository cannot enforce the configured download budget",
                 details,
+                reason="artifact_streaming_budget_unavailable",
             )
-        if local_sources is not None:
-            return _preflight_local_mlflow_sources(
-                model_uri,
-                root_uri,
-                local_sources,
-                details,
-                max_file_size=max_file_size,
-                max_total_size=max_total_size,
-                max_artifact_entries=max_artifact_entries,
-            )
-        local_artifact_root = None
-    else:
-        local_artifact_root = _local_mlflow_artifact_root(artifact_repository)
-    if local_artifact_root is None:
-        if not has_finite_budget:
-            return _trusted_mlflow_delegated_download_plan(
-                model_uri,
-                root_uri,
-                details,
-                artifact_repository,
-                max_file_size=max_file_size,
-                max_total_size=max_total_size,
-                max_artifact_entries=max_artifact_entries,
-            )
-        details["reason"] = "artifact_streaming_budget_unavailable"
-        return _mlflow_budget_failure_result(
-            model_uri,
-            "MLflow artifact repository cannot enforce the configured download budget",
-            details,
-        )
+        targets = _trusted_mlflow_delegated_targets(model_uri, details, artifact_repository)
+        if isinstance(targets, ModelAuditResultModel):
+            return targets
+        remote_targets, local_sources = targets
 
-    return _preflight_local_mlflow_sources(
+    if not local_sources:
+        return _MlflowDownloadPlan(remote_targets)
+    snapshot = _preflight_local_mlflow_sources(
         model_uri,
         root_uri,
-        (
-            _MlflowLocalSource(
-                local_artifact_root,
-                initial_artifact_path,
-                initial_artifact_path,
-            ),
-        ),
+        local_sources,
         details,
         max_file_size=max_file_size,
         max_total_size=max_total_size,
         max_artifact_entries=max_artifact_entries,
     )
+    if isinstance(snapshot, ModelAuditResultModel):
+        return snapshot
+    return _MlflowDownloadPlan(remote_targets, snapshot)
 
 
 def _download_preflighted_mlflow_artifacts(
-    plan: _MlflowDownloadPlan,
+    plan: _MlflowLocalSnapshot,
     model_uri: str,
     download_dir: str,
     *,
@@ -1326,132 +1252,88 @@ def _download_preflighted_mlflow_artifacts(
         "artifact_file_count": len(plan.artifacts),
     }
 
-    download_root = Path(download_dir).resolve()
-    try:
-        _verify_local_mlflow_artifact_set(plan)
-    except _MlflowArtifactListingExceededError:
-        details.update(
-            {
-                "reason": "artifact_listing_budget_exceeded",
-                "artifact_entry_count": plan.max_artifact_entries + 1,
-                "max_artifact_entries": plan.max_artifact_entries,
-            }
-        )
-        return _mlflow_budget_failure_result(
-            model_uri,
-            f"MLflow artifact listing exceeded {plan.max_artifact_entries} entries before download",
-            details,
-        )
-    except _MlflowArtifactSetChangedError as exc:
-        details.update(
-            {
-                "reason": "artifact_download_set_changed",
-                "added_artifact_paths": sorted(exc.added_paths)[:10],
-                "removed_artifact_paths": sorted(exc.removed_paths)[:10],
-            }
-        )
-        return _mlflow_budget_failure_result(
-            model_uri,
-            "MLflow artifact file set changed after preflight",
-            details,
-        )
-    except _MlflowArtifactSizeChangedError as exc:
-        details.update(
-            {
-                "reason": "artifact_download_size_changed",
-                "artifact_path": exc.artifact_path,
-                "expected_artifact_size": exc.expected_size,
-                "downloaded_artifact_size": exc.actual_size,
-            }
-        )
-        return _mlflow_budget_failure_result(
-            model_uri,
-            "MLflow artifact size changed after preflight",
-            details,
-        )
-    except (OSError, ValueError) as exc:
-        details.update(
-            {
-                "reason": "artifact_download_verification_failed",
-                "error": _format_mlflow_error(exc),
-            }
-        )
+    def verification_failure(error: Exception, *, artifact_path: str | None = None) -> ModelAuditResultModel:
+        evidence = {"artifact_path": artifact_path} if artifact_path is not None else {}
         return _mlflow_budget_failure_result(
             model_uri,
             "Unable to verify downloaded MLflow artifact",
             details,
+            reason="artifact_download_verification_failed",
+            **evidence,
+            error=_format_mlflow_error(error),
         )
 
-    for artifact in plan.artifacts:
-        local_path = download_root.joinpath(*PurePosixPath(artifact.path).parts)
+    def size_changed(path: str | None, expected: int | None, actual: int) -> ModelAuditResultModel:
+        return _mlflow_budget_failure_result(
+            model_uri,
+            "MLflow artifact size changed after preflight",
+            details,
+            reason="artifact_download_size_changed",
+            artifact_path=path,
+            expected_artifact_size=expected,
+            downloaded_artifact_size=actual,
+        )
+
+    download_root = Path(download_dir).resolve()
+    try:
+        _verify_local_mlflow_artifact_set(plan)
+    except _MlflowArtifactListingExceededError:
+        return _mlflow_budget_failure_result(
+            model_uri,
+            f"MLflow artifact listing exceeded {plan.max_artifact_entries} entries before download",
+            details,
+            reason="artifact_listing_budget_exceeded",
+            artifact_entry_count=plan.max_artifact_entries + 1,
+            max_artifact_entries=plan.max_artifact_entries,
+        )
+    except _MlflowArtifactSetChangedError as exc:
+        return _mlflow_budget_failure_result(
+            model_uri,
+            "MLflow artifact file set changed after preflight",
+            details,
+            reason="artifact_download_set_changed",
+            added_artifact_paths=sorted(exc.added_paths)[:10],
+            removed_artifact_paths=sorted(exc.removed_paths)[:10],
+        )
+    except _MlflowArtifactSizeChangedError as exc:
+        return size_changed(exc.artifact_path, exc.expected_size, exc.actual_size)
+    except (OSError, ValueError) as exc:
+        return verification_failure(exc)
+
+    for path, artifact in plan.artifacts.items():
+        local_path = download_root.joinpath(*PurePosixPath(path).parts)
         local_path.parent.mkdir(parents=True, exist_ok=True)
         if not local_path.parent.resolve().is_relative_to(download_root):
-            details.update({"reason": "artifact_path_escape", "artifact_path": artifact.path})
             return _mlflow_budget_failure_result(
                 model_uri,
                 "MLflow artifact path escaped the download directory",
                 details,
+                reason="artifact_path_escape",
+                artifact_path=path,
             )
 
         try:
-            _copy_local_mlflow_artifact(
-                artifact.source_root or plan.local_sources[0].root,
-                artifact,
-                local_path,
-            )
+            _copy_local_mlflow_artifact(artifact, local_path)
             if local_path.is_symlink() or not local_path.is_file():
                 raise ValueError("downloaded path is not a regular file")
             if not local_path.resolve().is_relative_to(download_root):
                 raise ValueError("downloaded path escaped the download directory")
         except _MlflowArtifactSizeChangedError as exc:
-            details.update(
-                {
-                    "reason": "artifact_download_size_changed",
-                    "artifact_path": artifact.path,
-                    "expected_artifact_size": artifact.size,
-                    "downloaded_artifact_size": exc.actual_size,
-                }
-            )
-            return _mlflow_budget_failure_result(
-                model_uri,
-                "MLflow artifact size changed after preflight",
-                details,
-            )
+            return size_changed(path, artifact.size, exc.actual_size)
         except (OSError, ValueError) as exc:
-            details.update(
-                {
-                    "reason": "artifact_download_verification_failed",
-                    "artifact_path": artifact.path,
-                    "error": _format_mlflow_error(exc),
-                }
-            )
-            return _mlflow_budget_failure_result(
-                model_uri,
-                "Unable to verify downloaded MLflow artifact",
-                details,
-            )
+            return verification_failure(exc, artifact_path=path)
 
     try:
         _verify_local_mlflow_artifact_set(plan)
     except (_MlflowArtifactListingExceededError, _MlflowArtifactSetChangedError, _MlflowArtifactSizeChangedError):
-        details["reason"] = "artifact_download_set_changed"
         return _mlflow_budget_failure_result(
             model_uri,
             "MLflow artifact file set changed during download",
             details,
+            reason="artifact_download_set_changed",
         )
     except (OSError, ValueError) as exc:
-        details.update(
-            {
-                "reason": "artifact_download_verification_failed",
-                "error": _format_mlflow_error(exc),
-            }
-        )
-        return _mlflow_budget_failure_result(
-            model_uri,
-            "Unable to verify downloaded MLflow artifact",
-            details,
-        )
+        return verification_failure(exc)
 
     return str(download_root)
 
@@ -1589,7 +1471,7 @@ def _download_validated_mlflow_files(
 
 
 def _download_trusted_mlflow_artifacts(
-    plan: _MlflowDelegatedDownloadPlan,
+    plan: _MlflowDownloadPlan,
     model_uri: str,
     download_dir: str,
     max_artifact_entries: int,
@@ -2146,11 +2028,10 @@ def scan_mlflow_model(
         logger.debug(
             f"Downloading MLflow model {format_terminal_text(_format_mlflow_error(model_uri))} to {download_dir}"
         )
-        local_plan = download_plan if isinstance(download_plan, _MlflowDownloadPlan) else download_plan.local_plan
         local_path: str | None = None
-        if local_plan is not None:
+        if download_plan.local_snapshot is not None:
             local_download_result = _download_preflighted_mlflow_artifacts(
-                local_plan,
+                download_plan.local_snapshot,
                 model_uri,
                 download_dir,
                 max_file_size=max_file_size,
@@ -2159,7 +2040,7 @@ def scan_mlflow_model(
             if isinstance(local_download_result, ModelAuditResultModel):
                 return local_download_result
             local_path = local_download_result
-        if isinstance(download_plan, _MlflowDelegatedDownloadPlan) and download_plan.targets:
+        if download_plan.targets:
             delegated_path = _download_trusted_mlflow_artifacts(
                 download_plan,
                 model_uri,

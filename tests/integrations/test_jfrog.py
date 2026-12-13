@@ -22,6 +22,7 @@ import requests
 
 from modelaudit.scanner_selection import (
     resolve_scanner_selection_policy,
+    scanner_ids_for_detected_format,
     scanner_selection_config_from_inputs,
     selected_scanner_extensions,
     selected_scanner_filenames,
@@ -38,7 +39,6 @@ from modelaudit.utils.sources.jfrog import (
     JFROG_DOWNLOAD_CHUNK_SIZE,
     _filter_scannable_jfrog_files,
     _local_download_path_collision_key,
-    _scanner_ids_for_detected_jfrog_format,
     detect_jfrog_target_type,
     download_artifact,
     download_jfrog_folder,
@@ -60,11 +60,17 @@ from tests.helpers.file_creators import (
 )
 from tests.helpers.http import FakeStreamingResponse
 
-_download_models_folder = partial(
-    download_jfrog_folder,
-    "https://company.jfrog.io/artifactory/repo/models/",
-    show_progress=False,
-)
+_MODELS_URL = "https://company.jfrog.io/artifactory/repo/models/"
+_download_models_folder = partial(download_jfrog_folder, _MODELS_URL, show_progress=False)
+
+
+def _model_entry(name: str, size: int, human_size: str, *, size_known: bool | None = None) -> dict[str, object]:
+    """Preserve raw names and the listing's distinction between omitted and explicit size knowledge."""
+    entry: dict[str, object] = {"name": name, "path": _MODELS_URL + name, "size": size}
+    if size_known is not None:
+        entry["size_known"] = size_known
+    entry["human_size"] = human_size
+    return entry
 
 
 class _FakeStreamingResponse(FakeStreamingResponse):
@@ -186,7 +192,16 @@ def _mock_jfrog_folder_sources() -> Iterator[tuple[MagicMock, MagicMock, MagicMo
         patch("modelaudit.utils.sources.jfrog.download_artifact") as mock_download,
         patch("modelaudit.utils.sources.jfrog.requests.get") as mock_get,
     ):
+        mock_download.side_effect = partial(_write_mock_download, b"mock file content")
         yield mock_list, mock_download, mock_get
+
+
+def _list_jfrog_payloads(mock_list: MagicMock, mock_get: MagicMock, payloads: dict[str, bytes]) -> None:
+    mock_list.return_value = [
+        {"name": Path(urlparse(url).path).name, "path": url, "size": len(payload), "human_size": "Unknown"}
+        for url, payload in payloads.items()
+    ]
+    mock_get.side_effect = lambda url, **_kwargs: _FakeStreamingResponse(payloads[url])
 
 
 class TestJFrogURLDetection:
@@ -1626,18 +1641,8 @@ class TestJFrogFolderDownload:
         """Test successful folder download."""
         # Mock folder contents
         mock_list.return_value = [
-            {
-                "name": "model1.pkl",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model1.pkl",
-                "size": 1024,
-                "human_size": "1.0 KB",
-            },
-            {
-                "name": "model2.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model2.pt",
-                "size": 2048,
-                "human_size": "2.0 KB",
-            },
+            _model_entry("model1.pkl", 1024, "1.0 KB"),
+            _model_entry("model2.pt", 2048, "2.0 KB"),
         ]
 
         # Mock individual file downloads
@@ -1662,15 +1667,7 @@ class TestJFrogFolderDownload:
         self, mock_list: MagicMock, mock_download: MagicMock, tmp_path: Path
     ) -> None:
         """Selected files that exceed the configured file budget should not be fetched."""
-        mock_list.return_value = [
-            {
-                "name": "large-model.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/large-model.pt",
-                "size": 6,
-                "size_known": True,
-                "human_size": "6.0 B",
-            }
-        ]
+        mock_list.return_value = [_model_entry("large-model.pt", 6, "6.0 B", size_known=True)]
 
         with pytest.raises(ValueError, match="exceeds maximum allowed size"):
             _download_models_folder(
@@ -1724,15 +1721,7 @@ class TestJFrogFolderDownload:
         self, mock_list: MagicMock, mock_download: MagicMock, tmp_path: Path
     ) -> None:
         """Unknown selected-file sizes should fail closed when a total download cap is active."""
-        mock_list.return_value = [
-            {
-                "name": "model.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model.pt",
-                "size": 0,
-                "size_known": False,
-                "human_size": "Unknown",
-            }
-        ]
+        mock_list.return_value = [_model_entry("model.pt", 0, "Unknown", size_known=False)]
 
         with pytest.raises(ValueError, match="Cannot verify JFrog selected artifact size"):
             _download_models_folder(
@@ -1751,20 +1740,8 @@ class TestJFrogFolderDownload:
     ) -> None:
         """Folder downloads should enforce one cumulative budget across selected files."""
         mock_list.return_value = [
-            {
-                "name": "model1.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model1.pt",
-                "size": 4,
-                "size_known": True,
-                "human_size": "4.0 B",
-            },
-            {
-                "name": "model2.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model2.pt",
-                "size": 5,
-                "size_known": True,
-                "human_size": "5.0 B",
-            },
+            _model_entry("model1.pt", 4, "4.0 B", size_known=True),
+            _model_entry("model2.pt", 5, "5.0 B", size_known=True),
         ]
         seen_limits: list[int | None] = []
 
@@ -1849,14 +1826,7 @@ class TestJFrogFolderDownload:
         """An exhausted probe budget must abort instead of silently skipping later artifacts."""
         monkeypatch.setenv("MODELAUDIT_JFROG_ALLOWED_HOSTS", "company.jfrog.io")
         mock_list.return_value = [
-            {
-                "name": f"model-{index}.payload",
-                "path": f"https://company.jfrog.io/artifactory/repo/models/model-{index}.payload",
-                "size": 20,
-                "size_known": True,
-                "human_size": "20 B",
-            }
-            for index in range(2)
+            _model_entry(f"model-{index}.payload", 20, "20 B", size_known=True) for index in range(2)
         ]
         mock_get.return_value = _FakeStreamingResponse(b"not-a-model")
 
@@ -1918,20 +1888,8 @@ class TestJFrogFolderDownload:
     ) -> None:
         """A zero remaining total must stay enforceable for a declared empty artifact."""
         mock_list.return_value = [
-            {
-                "name": "model1.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model1.pt",
-                "size": 4,
-                "size_known": True,
-                "human_size": "4.0 B",
-            },
-            {
-                "name": "model2.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model2.pt",
-                "size": 0,
-                "size_known": True,
-                "human_size": "Unknown",
-            },
+            _model_entry("model1.pt", 4, "4.0 B", size_known=True),
+            _model_entry("model2.pt", 0, "Unknown", size_known=True),
         ]
         seen_limits: list[tuple[int | None, bool]] = []
 
@@ -1963,20 +1921,8 @@ class TestJFrogFolderDownload:
     ) -> None:
         """Declared selected-file totals should be capped before any artifact body is fetched."""
         mock_list.return_value = [
-            {
-                "name": "model1.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model1.pt",
-                "size": 6,
-                "size_known": True,
-                "human_size": "6.0 B",
-            },
-            {
-                "name": "model2.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model2.pt",
-                "size": 5,
-                "size_known": True,
-                "human_size": "5.0 B",
-            },
+            _model_entry("model1.pt", 6, "6.0 B", size_known=True),
+            _model_entry("model2.pt", 5, "5.0 B", size_known=True),
         ]
 
         with pytest.raises(ValueError, match="folder selected-file total"):
@@ -1997,15 +1943,7 @@ class TestJFrogFolderDownload:
         """Folder abort cleanup must not delete caller-owned cache files."""
         existing_file = tmp_path / "model.pt"
         existing_file.write_bytes(b"keep me")
-        mock_list.return_value = [
-            {
-                "name": "model.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model.pt",
-                "size": 4,
-                "size_known": True,
-                "human_size": "4.0 B",
-            }
-        ]
+        mock_list.return_value = [_model_entry("model.pt", 4, "4.0 B", size_known=True)]
         mock_download.side_effect = Exception("exceeds maximum allowed size")
 
         with pytest.raises(Exception, match="JFrog folder download failed"):
@@ -2027,15 +1965,7 @@ class TestJFrogFolderDownload:
         """Backup failures should not make caller-owned files eligible for abort cleanup."""
         existing_file = tmp_path / "model.pt"
         existing_file.write_bytes(b"keep me")
-        mock_list.return_value = [
-            {
-                "name": "model.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model.pt",
-                "size": 4,
-                "size_known": True,
-                "human_size": "4.0 B",
-            }
-        ]
+        mock_list.return_value = [_model_entry("model.pt", 4, "4.0 B", size_known=True)]
         mock_copy.side_effect = OSError("backup volume full")
 
         with pytest.raises(Exception, match="JFrog folder download failed"):
@@ -2062,20 +1992,8 @@ class TestJFrogFolderDownload:
         backup_dir.mkdir()
         mock_mkdtemp.return_value = str(backup_dir)
         mock_list.return_value = [
-            {
-                "name": "model1.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model1.pt",
-                "size": 4,
-                "size_known": True,
-                "human_size": "4.0 B",
-            },
-            {
-                "name": "model2.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model2.pt",
-                "size": 4,
-                "size_known": True,
-                "human_size": "4.0 B",
-            },
+            _model_entry("model1.pt", 4, "4.0 B", size_known=True),
+            _model_entry("model2.pt", 4, "4.0 B", size_known=True),
         ]
 
         def mock_download_side_effect(url: str, cache_dir: Path, **kwargs: object) -> Path:
@@ -2122,20 +2040,8 @@ class TestJFrogFolderDownload:
         existing_file = tmp_path / "model1.pt"
         existing_file.write_bytes(b"original")
         mock_list.return_value = [
-            {
-                "name": "model1.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model1.pt",
-                "size": 3,
-                "size_known": True,
-                "human_size": "3.0 B",
-            },
-            {
-                "name": "model2.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model2.pt",
-                "size": 3,
-                "size_known": True,
-                "human_size": "3.0 B",
-            },
+            _model_entry("model1.pt", 3, "3.0 B", size_known=True),
+            _model_entry("model2.pt", 3, "3.0 B", size_known=True),
         ]
 
         def download_side_effect(url: str, cache_dir: Path, **_kwargs: object) -> Path:
@@ -2168,20 +2074,8 @@ class TestJFrogFolderDownload:
         existing_link = cache_dir / "model1.pt"
         existing_link.symlink_to(target)
         mock_list.return_value = [
-            {
-                "name": "model1.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model1.pt",
-                "size": 3,
-                "size_known": True,
-                "human_size": "3.0 B",
-            },
-            {
-                "name": "model2.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model2.pt",
-                "size": 3,
-                "size_known": True,
-                "human_size": "3.0 B",
-            },
+            _model_entry("model1.pt", 3, "3.0 B", size_known=True),
+            _model_entry("model2.pt", 3, "3.0 B", size_known=True),
         ]
 
         def download_side_effect(url: str, cache_dir: Path, **kwargs: object) -> Path:
@@ -2232,12 +2126,7 @@ class TestJFrogFolderDownload:
             large_safetensors_probe = struct.pack("<Q", 70_000) + b"{" + (b" " * (64 * 1024 - 9))
             preview_payload = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
             mock_list.return_value = [
-                {
-                    "name": "model.pkl",
-                    "path": "https://company.jfrog.io/artifactory/repo/models/model.pkl",
-                    "size": 1024,
-                    "human_size": "1.0 KB",
-                },
+                _model_entry("model.pkl", 1024, "1.0 KB"),
                 {"name": "evil.payload", "path": tflite_url, "size": len(tflite_payload), "human_size": "24 B"},
                 {
                     "name": "pickle.payload",
@@ -2274,8 +2163,6 @@ class TestJFrogFolderDownload:
                 raise AssertionError(f"unexpected content probe: {url}")
 
             mock_get.side_effect = get_side_effect
-            mock_download.side_effect = _write_plain_mock_download
-
             result_dir = _download_models_folder(
                 cache_dir=tmp_path,
                 api_token="test-token",
@@ -2383,13 +2270,7 @@ class TestJFrogFolderDownload:
                 "https://company.jfrog.io/artifactory/repo/models/pickle.payload": pickle_payload,
                 "https://company.jfrog.io/artifactory/repo/models/bounded-pickle.payload": bounded_pickle_payload,
             }
-            mock_list.return_value = [
-                {"name": Path(url).name, "path": url, "size": len(payload), "human_size": "Unknown"}
-                for url, payload in payloads.items()
-            ]
-            mock_get.side_effect = lambda url, **_kwargs: _FakeStreamingResponse(payloads[url])
-
-            mock_download.side_effect = partial(_write_mock_download, b"mock file content")
+            _list_jfrog_payloads(mock_list, mock_get, payloads)
 
             _download_models_folder(
                 cache_dir=tmp_path / "downloads",
@@ -2411,8 +2292,6 @@ class TestJFrogFolderDownload:
                 {"name": "checkpoint.payload", "path": payload_url, "size": len(payload), "human_size": "Unknown"}
             ]
             mock_get.return_value = _FakeStreamingResponse(payload)
-
-            mock_download.side_effect = partial(_write_mock_download, b"mock file content")
 
             _download_models_folder(
                 cache_dir=tmp_path,
@@ -2444,13 +2323,7 @@ class TestJFrogFolderDownload:
                 late_object_url: (b" " * 70_000) + b'{"framework":"jax"}',
                 near_match_url: b'{"framework":"ajax","format":"checkpoint"}',
             }
-            mock_list.return_value = [
-                {"name": Path(urlparse(url).path).name, "path": url, "size": len(payload), "human_size": "Unknown"}
-                for url, payload in payloads.items()
-            ]
-            mock_get.side_effect = lambda url, **_kwargs: _FakeStreamingResponse(payloads[url])
-
-            mock_download.side_effect = partial(_write_mock_download, b"mock file content")
+            _list_jfrog_payloads(mock_list, mock_get, payloads)
 
             _download_models_folder(
                 cache_dir=tmp_path,
@@ -2472,8 +2345,6 @@ class TestJFrogFolderDownload:
                 {"name": "checkpoint.payload", "path": payload_url, "size": len(payload), "human_size": "Unknown"}
             ]
             mock_get.return_value = _FakeStreamingResponse(payload)
-
-            mock_download.side_effect = partial(_write_mock_download, b"mock file content")
 
             _download_models_folder(
                 cache_dir=tmp_path,
@@ -2502,8 +2373,6 @@ class TestJFrogFolderDownload:
                 {"name": "checkpoint.payload", "path": payload_url, "size": len(payload), "human_size": "Unknown"}
             ]
             mock_get.return_value = _FakeStreamingResponse(payload)
-
-            mock_download.side_effect = partial(_write_mock_download, b"mock file content")
 
             _download_models_folder(
                 cache_dir=tmp_path,
@@ -2563,13 +2432,7 @@ class TestJFrogFolderDownload:
                 overlap_url: overlap_payload,
                 benign_url: benign_payload,
             }
-            mock_list.return_value = [
-                {"name": Path(urlparse(url).path).name, "path": url, "size": len(payload), "human_size": "Unknown"}
-                for url, payload in payloads.items()
-            ]
-            mock_get.side_effect = lambda url, **_kwargs: _FakeStreamingResponse(payloads[url])
-
-            mock_download.side_effect = partial(_write_mock_download, b"mock file content")
+            _list_jfrog_payloads(mock_list, mock_get, payloads)
 
             _download_models_folder(
                 cache_dir=tmp_path,
@@ -2583,16 +2446,6 @@ class TestJFrogFolderDownload:
             }
             assert not (tmp_path / "manifest").exists()
 
-    def test_jfrog_inconclusive_xgboost_ubjson_candidates_include_xgboost_owner(self) -> None:
-        scanner_ids = _scanner_ids_for_detected_jfrog_format(XGBOOST_UBJSON_ROUTING_INCONCLUSIVE_FORMAT)
-
-        assert scanner_ids == {"xgboost"}
-
-    def test_jfrog_inconclusive_json_candidates_include_jax_and_mxnet_owners(self) -> None:
-        scanner_ids = _scanner_ids_for_detected_jfrog_format(MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT)
-
-        assert scanner_ids == {"jax_checkpoint", "mxnet"}
-
     def test_download_jfrog_folder_json_probe_stays_within_sniff_cap(
         self,
         tmp_path: Path,
@@ -2605,8 +2458,6 @@ class TestJFrogFolderDownload:
                 {"name": "large-json.payload", "path": payload_url, "size": 0, "human_size": "Unknown"}
             ]
             mock_get.return_value = _FakeStreamingResponse(payload)
-
-            mock_download.side_effect = partial(_write_mock_download, b"mock file content")
 
             with pytest.raises(ValueError, match="No scannable model files found"):
                 _download_models_folder(
@@ -2640,11 +2491,7 @@ class TestJFrogFolderDownload:
                     b"\x7fELF" + (b"\x00" * 16) + b"generic runtime"
                 ),
             }
-            mock_list.return_value = [
-                {"name": Path(url).name, "path": url, "size": len(payload), "human_size": "Unknown"}
-                for url, payload in payloads.items()
-            ]
-            mock_get.side_effect = lambda url, **_kwargs: _FakeStreamingResponse(payloads[url])
+            _list_jfrog_payloads(mock_list, mock_get, payloads)
 
             with pytest.raises(ValueError, match="No scannable model files found"):
                 _download_models_folder(
@@ -2663,13 +2510,7 @@ class TestJFrogFolderDownload:
                 f"https://company.jfrog.io/artifactory/repo/models/{name}": payload
                 for name, payload in _build_tensorflow_remote_route_payloads().items()
             }
-            mock_list.return_value = [
-                {"name": Path(url).name, "path": url, "size": len(payload), "human_size": "Unknown"}
-                for url, payload in payloads.items()
-            ]
-            mock_get.side_effect = lambda url, **_kwargs: _FakeStreamingResponse(payloads[url])
-
-            mock_download.side_effect = partial(_write_mock_download, b"mock file content")
+            _list_jfrog_payloads(mock_list, mock_get, payloads)
 
             _download_models_folder(
                 cache_dir=tmp_path,
@@ -2677,36 +2518,37 @@ class TestJFrogFolderDownload:
 
             assert {call.args[0] for call in mock_download.call_args_list} == set(payloads)
 
-    def test_jfrog_protobuf_candidate_scanner_selection_preserves_tensorflow_routes(self) -> None:
-        """Ambiguous remote protobufs should remain eligible for TensorFlow scanner selection."""
-        scanner_ids = _scanner_ids_for_detected_jfrog_format(PROTOBUF_MODEL_CANDIDATE_FORMAT)
-
-        assert {"coreml", "onnx", "protobuf_model_candidate", "tf_metagraph", "tf_savedmodel"} <= scanner_ids
-
-    @pytest.mark.parametrize("detected_format", ["tar", "gzip", "bzip2", "xz"])
-    def test_jfrog_tar_candidates_include_nemo_scanner_owner(self, detected_format: str) -> None:
-        """Selected NeMo scans should preserve renamed TAR-backed candidates."""
-        assert "nemo" in _scanner_ids_for_detected_jfrog_format(detected_format)
-
-    @pytest.mark.parametrize("detected_format", ["gzip", "bzip2", "xz"])
-    def test_jfrog_compressed_candidates_include_tar_scanner_owner(self, detected_format: str) -> None:
-        """Selected TAR scans should preserve renamed compressed TAR candidates."""
-        assert "tar" in _scanner_ids_for_detected_jfrog_format(detected_format)
-
-    @pytest.mark.parametrize("detected_format", [EXECUTABLE_ZIP_POLYGLOT_FORMAT, LLAMAFILE_ROUTING_INCONCLUSIVE_FORMAT])
-    def test_jfrog_executable_candidates_include_zip_scanner_owners(self, detected_format: str) -> None:
-        """Executable ZIP candidates should remain eligible for local archive routing."""
-        scanner_ids = _scanner_ids_for_detected_jfrog_format(detected_format)
-
-        assert "zip" in scanner_ids
-        if detected_format == LLAMAFILE_ROUTING_INCONCLUSIVE_FORMAT:
-            assert "llamafile" in scanner_ids
-
-    def test_jfrog_inconclusive_xml_candidates_include_model_scanner_owners(self) -> None:
-        """Truncated renamed XML probes should remain eligible for both XML model scanners."""
-        scanner_ids = _scanner_ids_for_detected_jfrog_format("xml_model_inconclusive")
-
-        assert {"openvino", "pmml"} <= scanner_ids
+    @pytest.mark.parametrize(
+        ("detected_format", "owners"),
+        [
+            (XGBOOST_UBJSON_ROUTING_INCONCLUSIVE_FORMAT, {"xgboost"}),
+            (MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT, {"jax_checkpoint", "mxnet"}),
+            (
+                PROTOBUF_MODEL_CANDIDATE_FORMAT,
+                {"coreml", "onnx", "protobuf_model_candidate", "tf_metagraph", "tf_savedmodel"},
+            ),
+            ("tar", {"nemo"}),
+            ("gzip", {"nemo", "tar"}),
+            ("bzip2", {"nemo", "tar"}),
+            ("xz", {"nemo", "tar"}),
+            (EXECUTABLE_ZIP_POLYGLOT_FORMAT, {"zip"}),
+            (LLAMAFILE_ROUTING_INCONCLUSIVE_FORMAT, {"zip", "llamafile"}),
+            ("xml_model_inconclusive", {"openvino", "pmml"}),
+        ],
+    )
+    @patch("modelaudit.utils.sources.jfrog._detect_jfrog_content_route_format")
+    def test_jfrog_preserves_each_content_owner(
+        self, detect: MagicMock, detected_format: str, owners: set[str]
+    ) -> None:
+        if detected_format in {XGBOOST_UBJSON_ROUTING_INCONCLUSIVE_FORMAT, MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT}:
+            assert scanner_ids_for_detected_format(detected_format) == owners
+        url = "https://company.jfrog.io/artifactory/repo/models/model.payload"
+        detect.return_value = detected_format, url
+        for scanner in sorted(owners):
+            selection = scanner_selection_config_from_inputs(scanners=[scanner])
+            assert _filter_scannable_jfrog_files([{"path": url}], scanner_selection=selection) == [
+                {"path": url, "content_detected_format": detected_format, "content_probe_download_url": url}
+            ], scanner
 
     def test_download_jfrog_folder_probe_fails_closed_on_untrusted_redirect(
         self,
@@ -2786,8 +2628,6 @@ class TestJFrogFolderDownload:
                 {"name": "evil.payload", "path": hidden_url, "size": len(payload), "human_size": "24 B"}
             ]
 
-            mock_download.side_effect = partial(_write_mock_download, b"mock file content")
-
             _download_models_folder(
                 cache_dir=tmp_path,
                 api_token="test-token",
@@ -2827,8 +2667,6 @@ class TestJFrogFolderDownload:
                 {"name": "model.payload", "path": hidden_url, "size": len(payload), "human_size": "24 B"}
             ]
 
-            mock_download.side_effect = partial(_write_mock_download, b"mock file content")
-
             _download_models_folder(
                 cache_dir=tmp_path,
                 api_token="test-token",
@@ -2866,13 +2704,7 @@ class TestJFrogFolderDownload:
                 "https://company.jfrog.io/artifactory/repo/models/network.payload": coreml_payload,
                 "https://company.jfrog.io/artifactory/repo/models/archive.payload": tar_payload,
             }
-            mock_list.return_value = [
-                {"name": Path(url).name, "path": url, "size": len(payload), "human_size": "Unknown"}
-                for url, payload in payloads.items()
-            ]
-            mock_get.side_effect = lambda url, **_kwargs: _FakeStreamingResponse(payloads[url])
-
-            mock_download.side_effect = partial(_write_mock_download, b"mock file content")
+            _list_jfrog_payloads(mock_list, mock_get, payloads)
 
             result_dir = _download_models_folder(
                 cache_dir=tmp_path / "downloads",
@@ -2894,8 +2726,6 @@ class TestJFrogFolderDownload:
                 {"name": "model.payload", "path": payload_url, "size": 128 * 1024, "human_size": "128 KiB"}
             ]
             mock_get.return_value = _FakeStreamingResponse(payload)
-
-            mock_download.side_effect = partial(_write_mock_download, b"mock file content")
 
             _download_models_folder(
                 cache_dir=tmp_path,
@@ -2927,8 +2757,6 @@ class TestJFrogFolderDownload:
                 {"name": "model.payload", "path": zip_url, "size": len(payload), "human_size": f"{len(payload)} B"}
             ]
             mock_get.return_value = _FakeStreamingResponse(payload)
-
-            mock_download.side_effect = partial(_write_mock_download, b"mock file content")
 
             _download_models_folder(
                 cache_dir=tmp_path,
@@ -3001,13 +2829,7 @@ class TestJFrogFolderDownload:
                 polyglot_url: b"\x7fELF" + (b"\x00" * 16) + archive.getvalue(),
                 benign_url: b"\x7fELF" + (b"\x00" * 64) + b"ordinary executable",
             }
-            mock_list.return_value = [
-                {"name": Path(url).name, "path": url, "size": len(payload), "human_size": "Unknown"}
-                for url, payload in payloads.items()
-            ]
-            mock_get.side_effect = lambda url, **_kwargs: _FakeStreamingResponse(payloads[url])
-
-            mock_download.side_effect = partial(_write_mock_download, b"mock file content")
+            _list_jfrog_payloads(mock_list, mock_get, payloads)
 
             _download_models_folder(
                 cache_dir=tmp_path,
@@ -3035,8 +2857,6 @@ class TestJFrogFolderDownload:
             ]
             mock_get.return_value = _FakeStreamingResponse(payload)
 
-            mock_download.side_effect = partial(_write_mock_download, b"mock file content")
-
             _download_models_folder(
                 cache_dir=tmp_path,
                 scanner_selection=scanner_selection_config_from_inputs(scanners=["tar"]),
@@ -3053,15 +2873,7 @@ class TestJFrogFolderDownload:
         tmp_path: Path,
     ) -> None:
         """Selective routing should abort instead of probing an unbounded skipped-file listing."""
-        mock_list.return_value = [
-            {
-                "name": f"artifact-{index}.payload",
-                "path": f"https://company.jfrog.io/artifactory/repo/models/artifact-{index}.payload",
-                "size": 8,
-                "human_size": "8 B",
-            }
-            for index in range(257)
-        ]
+        mock_list.return_value = [_model_entry(f"artifact-{index}.payload", 8, "8 B") for index in range(257)]
         mock_detect.return_value = (None, "")
 
         with pytest.raises(ValueError, match="content probe limit"):
@@ -3081,12 +2893,7 @@ class TestJFrogFolderDownload:
                 "https://user:leaky-pass@company.jfrog.io/artifactory/repo/models/evil.payload?token=leaky-token"
             )
             mock_list.return_value = [
-                {
-                    "name": "model.pkl",
-                    "path": "https://company.jfrog.io/artifactory/repo/models/model.pkl",
-                    "size": 1024,
-                    "human_size": "1.0 KB",
-                },
+                _model_entry("model.pkl", 1024, "1.0 KB"),
                 {"name": "evil.payload", "path": hidden_url, "size": 24, "human_size": "24 B"},
             ]
             mock_get.side_effect = PermissionError(f"denied {hidden_url}")
@@ -3103,47 +2910,36 @@ class TestJFrogFolderDownload:
             mock_download.assert_not_called()
             assert not any(tmp_path.iterdir())
 
+    @pytest.mark.parametrize(
+        ("scanner", "suffix", "expected"),
+        [
+            ("safetensors", ".safetensors", ["weights.jpg"]),
+            # SafeTensors overlaps are also relevant to pickle-only analysis.
+            ("pickle", ".pkl", ["weights.jpg", "pickle.payload"]),
+        ],
+    )
     def test_download_jfrog_folder_scanner_selection_includes_matching_content_route_only(
-        self,
-        tmp_path: Path,
+        self, tmp_path: Path, scanner: str, suffix: str, expected: list[str]
     ) -> None:
-        """Scanner allowlists should admit matching renamed content without pulling unrelated formats."""
+        """Admit matching renamed content without downloading unrelated formats."""
         with _mock_jfrog_folder_sources() as (mock_list, mock_download, mock_get):
-            safetensors_url = "https://company.jfrog.io/artifactory/repo/models/weights.jpg"
-            pickle_url = "https://company.jfrog.io/artifactory/repo/models/pickle.payload"
-            safetensors_header = b'{"tensor":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}'
-            safetensors_payload = struct.pack("<Q", len(safetensors_header)) + safetensors_header + b"\x00\x00\x00\x00"
-            pickle_payload = b"\x80\x04cos\nsystem\n."
-            mock_list.return_value = [
-                {
-                    "name": "weights.jpg",
-                    "path": safetensors_url,
-                    "size": len(safetensors_payload),
-                    "human_size": "72 B",
-                },
-                {"name": "pickle.payload", "path": pickle_url, "size": len(pickle_payload), "human_size": "16 B"},
-            ]
-
-            def get_side_effect(url: str, **_kwargs: object) -> _FakeStreamingResponse:
-                if url == safetensors_url:
-                    return _FakeStreamingResponse(safetensors_payload)
-                if url == pickle_url:
-                    return _FakeStreamingResponse(pickle_payload)
-                raise AssertionError(f"unexpected content probe: {url}")
-
-            mock_get.side_effect = get_side_effect
-            mock_download.side_effect = _write_plain_mock_download
-
+            header = b'{"tensor":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}'
+            weights = struct.pack("<Q", len(header)) + header + bytes(4)
+            payloads = {
+                "https://company.jfrog.io/artifactory/repo/models/weights.jpg": weights,
+                "https://company.jfrog.io/artifactory/repo/models/pickle.payload": b"\x80\x04cos\nsystem\n.",
+                "https://company.jfrog.io/artifactory/repo/models/preview.jpg": b"\xff\xd8\xff\xd9",
+            }
+            _list_jfrog_payloads(mock_list, mock_get, payloads)
             _download_models_folder(
                 cache_dir=tmp_path,
-                scannable_extensions={".safetensors"},
-                scanner_selection=scanner_selection_config_from_inputs(scanners=["safetensors"]),
+                scannable_extensions={suffix},
+                scanner_selection=scanner_selection_config_from_inputs(scanners=[scanner]),
             )
 
-            assert {call.args[0] for call in mock_get.call_args_list} == {safetensors_url, pickle_url}
-            assert [call.args[0].rsplit("/", 1)[-1] for call in mock_download.call_args_list] == ["weights.jpg"]
-            assert (tmp_path / "weights.jpg").exists()
-            assert not (tmp_path / "pickle.payload").exists()
+            assert [call.args[0] for call in mock_get.call_args_list] == list(payloads)
+            assert [call.args[0].rsplit("/", 1)[-1] for call in mock_download.call_args_list] == expected
+            assert {file.name for file in tmp_path.iterdir()} == set(expected)
 
     @patch("modelaudit.utils.sources.jfrog.download_artifact")
     @patch("modelaudit.utils.sources.jfrog.list_jfrog_folder_contents")
@@ -3183,21 +2979,9 @@ class TestJFrogFolderDownload:
         """Explicit scanner-extension filtering should not pull in content for excluded scanners."""
         with _mock_jfrog_folder_sources() as (mock_list, mock_download, mock_get):
             mock_list.return_value = [
-                {
-                    "name": "weights.safetensors",
-                    "path": "https://company.jfrog.io/artifactory/repo/models/weights.safetensors",
-                    "size": 1024,
-                    "human_size": "1.0 KB",
-                },
-                {
-                    "name": "evil.payload",
-                    "path": "https://company.jfrog.io/artifactory/repo/models/evil.payload",
-                    "size": 24,
-                    "human_size": "24 B",
-                },
+                _model_entry("weights.safetensors", 1024, "1.0 KB"),
+                _model_entry("evil.payload", 24, "24 B"),
             ]
-
-            mock_download.side_effect = _write_plain_mock_download
 
             _download_models_folder(
                 cache_dir=tmp_path,
@@ -3218,14 +3002,7 @@ class TestJFrogFolderDownload:
         tmp_path: Path,
     ) -> None:
         """Test that traversal paths from JFrog metadata are rejected."""
-        mock_list.return_value = [
-            {
-                "name": "../../escape.pkl",
-                "path": "https://company.jfrog.io/artifactory/repo/models/../../escape.pkl",
-                "size": 1024,
-                "human_size": "1.0 KB",
-            }
-        ]
+        mock_list.return_value = [_model_entry("../../escape.pkl", 1024, "1.0 KB")]
 
         with pytest.raises(ValueError, match="Unsafe JFrog artifact path"):
             _download_models_folder(
@@ -3302,14 +3079,7 @@ class TestJFrogFolderDownload:
         tmp_path: Path,
     ) -> None:
         """NTFS alternate data streams must not hide selected artifacts from directory scans."""
-        mock_list.return_value = [
-            {
-                "name": "model.pkl:payload",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model.pkl:payload",
-                "size": 8,
-                "human_size": "8 B",
-            }
-        ]
+        mock_list.return_value = [_model_entry("model.pkl:payload", 8, "8 B")]
 
         with pytest.raises(ValueError, match="Unsafe JFrog artifact path"):
             _download_models_folder(
@@ -3329,14 +3099,7 @@ class TestJFrogFolderDownload:
         tmp_path: Path,
     ) -> None:
         """DOS device basenames remain reserved even when an extension is present."""
-        mock_list.return_value = [
-            {
-                "name": "NUL.pkl",
-                "path": "https://company.jfrog.io/artifactory/repo/models/NUL.pkl",
-                "size": 8,
-                "human_size": "8 B",
-            }
-        ]
+        mock_list.return_value = [_model_entry("NUL.pkl", 8, "8 B")]
 
         with pytest.raises(ValueError, match="Unsafe JFrog artifact path"):
             _download_models_folder(
@@ -3418,18 +3181,8 @@ class TestJFrogFolderDownload:
             pytest.skip(f"directory symlinks unavailable: {exc}")
 
         mock_list.return_value = [
-            {
-                "name": "alias/model.pkl",
-                "path": "https://company.jfrog.io/artifactory/repo/models/alias/model.pkl",
-                "size": 8,
-                "human_size": "8 B",
-            },
-            {
-                "name": "real/model.pkl",
-                "path": "https://company.jfrog.io/artifactory/repo/models/real/model.pkl",
-                "size": 8,
-                "human_size": "8 B",
-            },
+            _model_entry("alias/model.pkl", 8, "8 B"),
+            _model_entry("real/model.pkl", 8, "8 B"),
         ]
 
         with pytest.raises(ValueError, match="Colliding local JFrog artifact paths"):
@@ -3471,24 +3224,9 @@ class TestJFrogFolderDownload:
     def test_download_jfrog_folder_aborts_on_partial_failure(self, mock_list, mock_download, tmp_path):
         """Test that a single file download error aborts the folder download."""
         mock_list.return_value = [
-            {
-                "name": "model1.pkl",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model1.pkl",
-                "size": 1024,
-                "human_size": "1.0 KB",
-            },
-            {
-                "name": "model2.pt",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model2.pt",
-                "size": 2048,
-                "human_size": "2.0 KB",
-            },
-            {
-                "name": "model3.safetensors",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model3.safetensors",
-                "size": 4096,
-                "human_size": "4.0 KB",
-            },
+            _model_entry("model1.pkl", 1024, "1.0 KB"),
+            _model_entry("model2.pt", 2048, "2.0 KB"),
+            _model_entry("model3.safetensors", 4096, "4.0 KB"),
         ]
 
         attempted_downloads: list[str] = []
@@ -3527,14 +3265,7 @@ class TestJFrogFolderDownload:
         owned_download_dir = tmp_path / "owned-jfrog-downloads"
         owned_download_dir.mkdir()
         mock_mkdtemp.return_value = str(owned_download_dir)
-        mock_list.return_value = [
-            {
-                "name": "model1.pkl",
-                "path": "https://company.jfrog.io/artifactory/repo/models/model1.pkl",
-                "size": 1024,
-                "human_size": "1.0 KB",
-            }
-        ]
+        mock_list.return_value = [_model_entry("model1.pkl", 1024, "1.0 KB")]
         mock_download.side_effect = Exception("boom")
 
         with pytest.raises(Exception, match=r"failed after 0 of 1 file\(s\) completed"):
@@ -3549,12 +3280,6 @@ class TestJFrogFolderDownload:
 def _write_mock_download(payload: bytes, /, url: str, cache_dir: Path, **_kwargs: object) -> Path:
     downloaded_file = cache_dir / Path(urlparse(url).path).name
     downloaded_file.write_bytes(payload)
-    return downloaded_file
-
-
-def _write_plain_mock_download(url: str, cache_dir: Path, **_kwargs: object) -> Path:
-    downloaded_file = cache_dir / Path(url).name
-    downloaded_file.write_bytes(b"mock file content")
     return downloaded_file
 
 
