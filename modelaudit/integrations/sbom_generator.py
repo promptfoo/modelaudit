@@ -40,28 +40,6 @@ def _serialize_member_file_hashes(value: object) -> str:
     return json.dumps(serialize_source_value(value), sort_keys=True, separators=(",", ":"))
 
 
-def _append_member_file_hash_summary_properties(props: list[Property], metadata: FileMetadataModel) -> None:
-    summary_values = {
-        "modelaudit:member_file_hashes_total": metadata.member_file_hashes_total,
-        "modelaudit:member_file_hashes_truncated": metadata.member_file_hashes_truncated,
-        "modelaudit:member_file_hashes_omitted": metadata.member_file_hashes_omitted,
-    }
-    for name, value in summary_values.items():
-        if value is not None:
-            props.append(Property(name=name, value=_sbom_property_value(value)))
-
-
-def _append_member_file_hash_summary_properties_from_dict(props: list[Property], metadata: dict[str, Any]) -> None:
-    summary_values = {
-        "modelaudit:member_file_hashes_total": metadata.get("member_file_hashes_total"),
-        "modelaudit:member_file_hashes_truncated": metadata.get("member_file_hashes_truncated"),
-        "modelaudit:member_file_hashes_omitted": metadata.get("member_file_hashes_omitted"),
-    }
-    for name, value in summary_values.items():
-        if isinstance(value, (bool, int)):
-            props.append(Property(name=name, value=_sbom_property_value(value)))
-
-
 @dataclass
 class _BomRefState:
     counts: dict[str, int] = field(default_factory=dict)
@@ -601,122 +579,102 @@ def _trusted_metadata_fallback_paths(assets: Iterable[Any] | None) -> set[str]:
     return trusted_paths
 
 
-def _calculate_risk_score(path: str, issues: list[Issue]) -> int:
-    """Calculate risk score for a file based on associated issues."""
+def _calculate_risk_score(path: str, issues: Iterable[Issue | dict[str, Any]], *, typed: bool) -> int:
+    """Score producer locations using the original severity representation."""
+    critical, warning, info = (
+        (IssueSeverity.CRITICAL, IssueSeverity.WARNING, IssueSeverity.INFO)
+        if typed
+        else ("critical", "warning", "info")
+    )
     score = 0
-    for issue in issues:
-        issue = finding_identity(issue)
-        if issue.location == path:
-            if issue.severity == IssueSeverity.CRITICAL:
-                score += 5
-            elif issue.severity == IssueSeverity.WARNING:
-                score += 2
-            elif issue.severity == IssueSeverity.INFO:
-                score += 1
-    return min(score, 10)  # Cap at 10
-
-
-def _calculate_legacy_risk_score(path: str, issues: Iterable[dict[str, Any]]) -> int:
-    """Calculate the legacy dict-based risk score for a component."""
-    score = 0
-    for issue in issues:
-        issue = finding_identity(issue)
-        if issue.get("location") != path:
-            continue
-        severity = issue.get("severity")
-        if severity == "critical":
+    for record in issues:
+        issue = finding_identity(record)
+        if typed:
+            matches = issue.location == path
+            if not matches:
+                continue
+            severity = issue.severity
+        else:
+            if issue.get("location") != path:
+                continue
+            severity = issue.get("severity")
+        if severity == critical:
             score += 5
-        elif severity == "warning":
+        elif severity == warning:
             score += 2
-        elif severity == "info":
+        elif severity == info:
             score += 1
     return min(score, 10)
 
 
-def _license_expressions(identifiers: list[str]) -> list[LicenseExpression]:
-    """Combine identifiers in order into a single CycloneDX license expression."""
-    unique_licenses = list(dict.fromkeys(identifiers))
-    return [LicenseExpression(" OR ".join(unique_licenses))] if unique_licenses else []
+def _license_expression(legacy: object, detected: Iterable[Any], *, typed: bool) -> LicenseExpression | None:
+    """Combine first-seen identifiers, starting with the legacy license field."""
+    identifiers = [str(legacy)] if legacy else []
+    for item in detected:
+        if typed:
+            identifier = item.spdx_id or item.name
+            if identifier:
+                identifiers.append(str(identifier))
+        elif isinstance(item, dict):
+            if item.get("spdx_id"):
+                identifiers.append(str(item["spdx_id"]))
+            elif item.get("name"):
+                identifiers.append(str(item["name"]))
+
+    return LicenseExpression(" OR ".join(dict.fromkeys(identifiers))) if identifiers else None
 
 
-def _extract_license_expressions(metadata: FileMetadataModel) -> list[LicenseExpression]:
-    """Extract license expressions from file metadata."""
-    license_identifiers: list[str] = []
+def _append_metadata_properties(props: list[Property], metadata: FileMetadataModel | dict[str, Any]) -> None:
+    """Emit properties in order, retaining the typed and legacy representations."""
+    typed = isinstance(metadata, FileMetadataModel)
 
-    # Check for legacy license field
-    if metadata.license:
-        license_identifiers.append(str(metadata.license))
+    def field(key: str) -> Any:
+        # A typed model may expose serialized nested objects through its mapping view.
+        return getattr(metadata, key) if typed else metadata.get(key)
 
-    # Check for new license metadata
-    if metadata.license_info:
-        for lic in metadata.license_info:
-            if lic.spdx_id:
-                license_identifiers.append(str(lic.spdx_id))
-            elif lic.name:
-                license_identifiers.append(str(lic.name))
-
-    return _license_expressions(license_identifiers)
-
-
-def _create_metadata_properties(metadata: FileMetadataModel) -> list[Property]:
-    """Create CycloneDX v1.6 enhanced properties from file metadata."""
-    props: list[Property] = []
-
-    # ML/AI model properties (enhanced for v1.6 ML-BOM support)
-    if metadata.is_dataset:
+    if field("is_dataset"):
         props.append(Property(name="ml:is_dataset", value="true"))
-    if metadata.is_model:
+    if field("is_model"):
         props.append(Property(name="ml:is_model", value="true"))
 
-    # Add ML context information if available
-    if hasattr(metadata, "ml_context") and metadata.ml_context:
-        ml_ctx = metadata.ml_context
-        if hasattr(ml_ctx, "framework") and ml_ctx.framework:
-            props.append(Property(name="ml:framework", value=str(ml_ctx.framework)))
-        if hasattr(ml_ctx, "model_type") and ml_ctx.model_type:
-            props.append(Property(name="ml:model_type", value=str(ml_ctx.model_type)))
-        if hasattr(ml_ctx, "confidence") and ml_ctx.confidence is not None:
-            props.append(Property(name="ml:confidence_score", value=str(ml_ctx.confidence)))
+    context = getattr(metadata, "ml_context", None) if typed else metadata.get("ml_context")
+    if context and (typed or isinstance(context, dict)):
+        for field_name in ("framework", "model_type", "confidence"):
+            value = getattr(context, field_name, None) if typed else context.get(field_name)
+            if field_name == "confidence":
+                if value is None:
+                    continue
+                name = "ml:confidence_score"
+            elif value:
+                name = f"ml:{field_name}"
+            else:
+                continue
+            props.append(Property(name=name, value=str(value if typed else context[field_name])))
 
-    # Add copyright information
-    if metadata.copyright_notices:
-        copyright_holders = []
-        for cr in metadata.copyright_notices:
-            if cr.holder:
-                copyright_holders.append(cr.holder)
-
-        if copyright_holders:
-            props.append(
-                Property(
-                    name="copyright_holders",
-                    value=", ".join(copyright_holders),
-                )
-            )
-
-    # Add license files information
-    if metadata.license_files_nearby:
-        props.append(Property(name="license_files_found", value=str(len(metadata.license_files_nearby))))
-
-    if metadata.member_file_hashes:
-        props.append(
-            Property(
-                name="modelaudit:member_file_hashes",
-                value=_serialize_member_file_hashes(
-                    {
-                        member_path: record.model_dump(mode="json", exclude_none=True)
-                        for member_path, record in metadata.member_file_hashes.items()
-                    }
-                ),
-            )
+    notices = field("copyright_notices")
+    if notices:
+        # Legacy output keeps empty holder slots between separators.
+        holders = (
+            [notice.holder for notice in notices if notice.holder]
+            if typed
+            else [notice.get("holder", "") for notice in notices if isinstance(notice, dict)]
         )
-    _append_member_file_hash_summary_properties(props, metadata)
+        if holders:
+            props.append(Property(name="copyright_holders", value=", ".join(holders)))
 
-    # Security and compliance properties
-    props.append(Property(name="security:scanned", value="true"))
-    props.append(Property(name="security:scanner", value="ModelAudit"))
-    props.append(Property(name="security:scanner_version", value=SCANNER_VERSION))
+    files = field("license_files_nearby")
+    if files:
+        props.append(Property(name="license_files_found", value=str(len(files))))
 
-    return props
+    members = field("member_file_hashes")
+    if (typed or isinstance(members, dict)) and members:
+        if typed:
+            members = {path: record.model_dump(mode="json", exclude_none=True) for path, record in members.items()}
+        props.append(Property(name="modelaudit:member_file_hashes", value=_serialize_member_file_hashes(members)))
+    for key in ("member_file_hashes_total", "member_file_hashes_truncated", "member_file_hashes_omitted"):
+        value = field(key)
+        if value is not None and (typed or isinstance(value, (bool, int))):
+            props.append(Property(name=f"modelaudit:{key}", value=_sbom_property_value(value)))
 
 
 def _component_for_file(
@@ -747,86 +705,21 @@ def _component_for_file(
 
     # Compute risk score based on issues related to this file
     identity_path = _source_identity_path(path, metadata) if classification_path is None else classification_path
-    score = (
-        _calculate_risk_score(identity_path, cast(list[Issue], issues))
-        if typed
-        else _calculate_legacy_risk_score(identity_path, issues)
-    )
+    score = _calculate_risk_score(identity_path, issues, typed=typed)
     props.append(Property(name="risk_score", value=str(score)))
 
-    # Enhanced license handling
-    license_expressions = []
+    license_expression = None
     if typed:
         if metadata:
-            typed_metadata = cast(FileMetadataModel, metadata)
-            license_expressions = _extract_license_expressions(typed_metadata)
-            props.extend(_create_metadata_properties(typed_metadata))
+            model = cast(FileMetadataModel, metadata)
+            license_expression = _license_expression(model.license, model.license_info or (), typed=True)
+            _append_metadata_properties(props, model)
     elif isinstance(metadata, dict):
-        # Collect all license identifiers
-        license_identifiers = []
-
-        # Check for legacy license field
-        legacy_license = metadata.get("license")
-        if legacy_license:
-            license_identifiers.append(str(legacy_license))
-
-        # Check for new license metadata
-        detected_licenses = metadata.get("license_info", [])
-        for lic in detected_licenses:
-            if isinstance(lic, dict) and lic.get("spdx_id"):
-                license_identifiers.append(str(lic["spdx_id"]))
-            elif isinstance(lic, dict) and lic.get("name"):
-                license_identifiers.append(str(lic["name"]))
-
-        license_expressions = _license_expressions(license_identifiers)
-
-        # Add ML/AI-related properties (enhanced for v1.6 ML-BOM support)
-        if metadata.get("is_dataset"):
-            props.append(Property(name="ml:is_dataset", value="true"))
-        if metadata.get("is_model"):
-            props.append(Property(name="ml:is_model", value="true"))
-
-        # Add ML context if available
-        ml_context = metadata.get("ml_context")
-        if ml_context and isinstance(ml_context, dict):
-            if ml_context.get("framework"):
-                props.append(Property(name="ml:framework", value=str(ml_context["framework"])))
-            if ml_context.get("model_type"):
-                props.append(Property(name="ml:model_type", value=str(ml_context["model_type"])))
-            if ml_context.get("confidence") is not None:
-                props.append(Property(name="ml:confidence_score", value=str(ml_context["confidence"])))
-
-        # Add copyright information
-        copyrights = metadata.get("copyright_notices", [])
-        if copyrights:
-            copyright_holders = [cr.get("holder", "") for cr in copyrights if isinstance(cr, dict)]
-            if copyright_holders:
-                props.append(
-                    Property(
-                        name="copyright_holders",
-                        value=", ".join(copyright_holders),
-                    ),
-                )
-
-        # Add license files information
-        license_files = metadata.get("license_files_nearby", [])
-        if license_files:
-            props.append(
-                Property(name="license_files_found", value=str(len(license_files))),
-            )
-
-        member_file_hashes = metadata.get("member_file_hashes")
-        if isinstance(member_file_hashes, dict) and member_file_hashes:
-            props.append(
-                Property(
-                    name="modelaudit:member_file_hashes",
-                    value=_serialize_member_file_hashes(member_file_hashes),
-                )
-            )
-        _append_member_file_hash_summary_properties_from_dict(props, metadata)
+        license_expression = _license_expression(metadata.get("license"), metadata.get("license_info", []), typed=False)
+        _append_metadata_properties(props, metadata)
 
     # The legacy entrypoint also marks files without metadata as scanned.
-    if not typed:
+    if not typed or metadata:
         props.append(Property(name="security:scanned", value="true"))
         props.append(Property(name="security:scanner", value="ModelAudit"))
         props.append(Property(name="security:scanner_version", value=SCANNER_VERSION))
@@ -850,9 +743,8 @@ def _component_for_file(
         properties=props,
     )
 
-    if license_expressions:
-        for license_expr in license_expressions:
-            component.licenses.add(license_expr)
+    if license_expression is not None:
+        component.licenses.add(license_expression)
 
     return component
 
@@ -878,17 +770,13 @@ def _generate_sbom(
             return metadata
         return metadata.model_dump() if metadata is not None and hasattr(metadata, "model_dump") else metadata or {}
 
-    ordered_paths = _source_order(
-        paths,
-        lambda path: (
-            _calculate_risk_score(
-                (classification_paths or {}).get(path, _source_identity_path(path, file_meta.get(path))), issues
-            )
-            if typed
-            else _calculate_legacy_risk_score(_source_identity_path(path, file_meta.get(path)), issues)
-        ),
-        file_meta.get,
-    )
+    def path_score(path: str) -> int:
+        identity = _source_identity_path(path, file_meta.get(path))
+        if typed and classification_paths:
+            identity = classification_paths.get(path, identity)
+        return _calculate_risk_score(identity, issues, typed=typed)
+
+    ordered_paths = _source_order(paths, path_score, file_meta.get)
     bom_ref_state = _BomRefState(reserved={path for path in ordered_paths if serialize_source_identifier(path) == path})
     for input_path in ordered_paths:
         is_remote_identifier = _is_non_filesystem_identifier(input_path)

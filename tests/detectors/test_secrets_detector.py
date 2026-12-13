@@ -1148,6 +1148,16 @@ class TestSecretsDetector:
 
         assert _basic_auth_findings(findings) == []
 
+    @pytest.mark.parametrize("binary", [True, False])
+    def test_basic_auth_short_token_keeps_header_evidence_in_weights(self, binary: bool) -> None:
+        text = "Authorization: Basic YTo="
+        findings = SecretsDetector().scan_text(text, context="model.weights", is_binary_source=binary)
+
+        (finding,) = _basic_auth_findings(findings)
+        assert (finding["position"], finding["length"]) == (text.index("YTo="), 4)
+        assert finding["redacted_value"] == "Basic YTo="
+        assert (finding["confidence"], finding["severity"]) == (0.8, "CRITICAL")
+
     def test_basic_auth_honors_min_secret_length_override(self) -> None:
         token = _basic_auth_token(b"user:pass")
         detector = SecretsDetector(config={"min_secret_length": 100})

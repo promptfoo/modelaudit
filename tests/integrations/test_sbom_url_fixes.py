@@ -538,8 +538,18 @@ def test_oversized_source_refs_preserve_risk_and_content_identity(legacy: bool, 
     } == {("1", "0", ("a" * 64,) if content_hashes else ()), ("2", "5", ("b" * 64,) if content_hashes else ())}
 
 
+def test_legacy_sbom_scores_only_exact_severity_strings() -> None:
+    path = "https://example.test/model.pkl"
+    severities = ["critical", "CRITICAL", IssueSeverity.CRITICAL, {}, None]
+    issues = [{"location": path, "severity": severity} for severity in severities]
+
+    components = json.loads(generate_sbom([path], {"issues": issues}))["components"]
+
+    assert _component_property_values(components, "risk_score") == {path: "5"}
+
+
 @pytest.mark.parametrize("legacy", [False, True])
-@pytest.mark.parametrize("case", ["missing", "copyright", "members", "serializer", "licenses"])
+@pytest.mark.parametrize("case", ["missing", "copyright", "members", "serializer", "licenses", "mapping"])
 def test_sbom_entrypoint_metadata_contracts(legacy: bool, case: str) -> None:
     from pydantic import field_serializer
 
@@ -548,12 +558,17 @@ def test_sbom_entrypoint_metadata_contracts(legacy: bool, case: str) -> None:
         def serialize_license(self, value: str | None) -> str:
             return "Apache-2.0"
 
+    class SerializedMapping(FileMetadataModel):
+        def get(self, key: str, default: Any = None) -> Any:
+            return self.model_dump(mode="json").get(key, default)
+
     path = "https://models.example/model.pkl"
     result = _scan_result()
     metadata: dict[str, FileMetadataModel] = {
         "copyright": FileMetadataModel(copyright_notices=[{"holder": ""}, {"holder": "Example"}]),
         "members": FileMetadataModel(member_file_hashes={"weights": {"file_size": 1}}),
         "serializer": SerializedMetadata(license="MIT"),
+        "mapping": SerializedMapping(ml_context={"framework": "example", "confidence": 0.0}),
         "licenses": FileMetadataModel(
             license="MIT",
             license_info=[{"spdx_id": "MIT", "name": "Ignored"}, {"name": "Apache-2.0"}, {"name": "MIT"}],
@@ -570,6 +585,9 @@ def test_sbom_entrypoint_metadata_contracts(legacy: bool, case: str) -> None:
         assert props["copyright_holders"] == (", Example" if legacy else "Example")
     elif case == "serializer":
         assert component["licenses"] == [{"expression": "Apache-2.0" if legacy else "MIT"}]
+    elif case == "mapping":
+        assert props["ml:framework"] == "example"
+        assert props["ml:confidence_score"] == "0.0"
     elif case == "licenses":
         assert component["licenses"] == [{"expression": "MIT OR Apache-2.0"}]
     else:
