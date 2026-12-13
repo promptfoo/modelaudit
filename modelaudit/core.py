@@ -2576,37 +2576,19 @@ def _calculate_file_hash(
                 FlaxKeyAbsenceProbe.for_hash_stream(source, opened_stat.st_size) if proof_identity is not None else None
             )
             hash_sha256 = hashlib.sha256()
-            coarse_read_seconds: float | None = None
-            calibration_read_seconds: float | None = None
-            calibration_mode = False
+            base_window = _DEADLINE_HASH_FINE_READ_WINDOW_SECONDS
+            latency_factor = _DEADLINE_HASH_READ_LATENCY_SAFETY_FACTOR
+            fine_read_window = base_window
+            calibration_window = base_window * latency_factor
             while True:
                 read_chunk_size = DEFAULT_READ_CHUNK_SIZE
                 if deadline is not None:
                     remaining_seconds = deadline - time.time()
                     if remaining_seconds < 0:
                         raise TimeoutError(f"File hashing timed out: {file_path}")
-                    fine_read_window = _DEADLINE_HASH_FINE_READ_WINDOW_SECONDS
-                    if coarse_read_seconds is not None:
-                        fine_read_window += coarse_read_seconds * _DEADLINE_HASH_READ_LATENCY_SAFETY_FACTOR
                     if remaining_seconds <= fine_read_window:
                         read_chunk_size = _DEADLINE_HASH_FINE_READ_CHUNK_SIZE
-                    elif calibration_mode and calibration_read_seconds is not None:
-                        estimated_coarse_read_seconds = (
-                            calibration_read_seconds
-                            * DEFAULT_READ_CHUNK_SIZE
-                            / _DEADLINE_HASH_CALIBRATION_READ_CHUNK_SIZE
-                        )
-                        promotion_window = (
-                            _DEADLINE_HASH_FINE_READ_WINDOW_SECONDS
-                            + estimated_coarse_read_seconds * _DEADLINE_HASH_READ_LATENCY_SAFETY_FACTOR
-                        )
-                        if remaining_seconds <= promotion_window:
-                            read_chunk_size = _DEADLINE_HASH_CALIBRATION_READ_CHUNK_SIZE
-                    elif (
-                        coarse_read_seconds is None
-                        and remaining_seconds
-                        <= _DEADLINE_HASH_FINE_READ_WINDOW_SECONDS * _DEADLINE_HASH_READ_LATENCY_SAFETY_FACTOR
-                    ):
+                    elif remaining_seconds <= calibration_window:
                         read_chunk_size = _DEADLINE_HASH_CALIBRATION_READ_CHUNK_SIZE
 
                 read_started = time.monotonic()
@@ -2614,14 +2596,13 @@ def _calculate_file_hash(
                 read_elapsed = max(0.0, time.monotonic() - read_started)
                 if not chunk:
                     break
-                if read_chunk_size == DEFAULT_READ_CHUNK_SIZE:
-                    coarse_read_seconds = read_elapsed
-                    calibration_read_seconds = None
-                    calibration_mode = False
-                elif read_chunk_size == _DEADLINE_HASH_CALIBRATION_READ_CHUNK_SIZE:
-                    coarse_read_seconds = read_elapsed
-                    calibration_read_seconds = read_elapsed
-                    calibration_mode = True
+                if deadline is not None and read_chunk_size != _DEADLINE_HASH_FINE_READ_CHUNK_SIZE:
+                    fine_read_window = base_window + read_elapsed * latency_factor
+                    # Only a calibration read needs to estimate the cost of a larger read.
+                    calibration_window = fine_read_window
+                    if read_chunk_size == _DEADLINE_HASH_CALIBRATION_READ_CHUNK_SIZE:
+                        estimated_coarse_seconds = read_elapsed * DEFAULT_READ_CHUNK_SIZE / read_chunk_size
+                        calibration_window = base_window + estimated_coarse_seconds * latency_factor
                 hash_sha256.update(chunk)
                 if key_probe is not None:
                     key_probe.observe(chunk)
