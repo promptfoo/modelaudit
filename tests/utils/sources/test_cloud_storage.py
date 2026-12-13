@@ -14,7 +14,7 @@ from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fsspec.implementations.memory import MemoryFileSystem
@@ -42,10 +42,9 @@ from modelaudit.utils.sources.cloud_storage import (
     _cloud_object_prefix_conflicts,
     _cloud_probe_basename,
     _cloud_url_local_basename,
-    _CloudContentSniffBudget,
+    _CloudDownloadBudget,
     _download_cloud_object,
     _filter_scannable_cloud_files,
-    _run_coroutine_sync,
     analyze_cloud_target,
     download_from_cloud,
     download_from_cloud_streaming,
@@ -60,7 +59,7 @@ from tests.helpers import create_mock_coreml
 
 
 def _cloud_download_patches() -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    analyze = patch("modelaudit.utils.sources.cloud_storage.analyze_cloud_target", new_callable=AsyncMock)
+    analyze = patch("modelaudit.utils.sources.cloud_storage._analyze_cloud_target")
     filesystem = patch("fsspec.filesystem")
     return lambda test: analyze(filesystem(test))
 
@@ -75,8 +74,23 @@ def _file_metadata(name: str, size: int, human_size: str, *, estimated_time: str
     }
 
 
-async def mock_analyze(_url: str) -> dict[str, object]:
-    return _file_metadata("model.pt", 1024, "1.0 KB", estimated_time="1 second")
+def _download_one(
+    url: str, tmp_path: Path | None, *, streaming: bool, max_size: int | None = None, selective: bool = True
+) -> Path:
+    """Exercise the same acquisition contract and check each mode's success and cleanup."""
+    if streaming:
+        streamed = list(download_from_cloud_streaming(url, max_size=max_size, show_progress=False, selective=selective))
+        assert len(streamed) == 1
+        path, is_last = streamed[0]
+        assert is_last is True
+        assert not path.exists()
+        return path
+    result = download_from_cloud(
+        url, cache_dir=tmp_path, max_size=max_size, use_cache=False, show_progress=False, selective=selective
+    )
+    assert isinstance(result, Path)
+    assert result.exists()
+    return result
 
 
 def _directory_file(path: str, name: str, size: int, human_size: str) -> dict[str, object]:
@@ -262,16 +276,6 @@ def configure_partial_metadata_failure(fs: MagicMock, url: str) -> tuple[str, st
     fs.info.side_effect = info_side_effect
     fs.glob.return_value = [model_url, hidden_url]
     return model_url, hidden_url
-
-
-def test_run_coroutine_sync_without_running_loop() -> None:
-    """_run_coroutine_sync should use asyncio.run() when no loop is active."""
-
-    async def return_value() -> str:
-        return "ok"
-
-    result = _run_coroutine_sync(lambda: return_value())
-    assert result == "ok"
 
 
 class TestCloudURLDetection:
@@ -525,7 +529,7 @@ class TestCloudURLDetection:
     def test_download_from_https_provider_uses_normalized_fsspec_path(
         self,
         mock_filesystem: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
     ) -> None:
         url = "https://bucket.s3.us-west-2.amazonaws.com/models/model.pkl"
@@ -704,24 +708,7 @@ def test_bounded_cloud_download_stops_directory_analysis_over_max_size(
     fs.glob.return_value = file_urls
 
     with pytest.raises(ValueError, match="exceeds maximum allowed size"):
-        if streaming:
-            list(
-                download_from_cloud_streaming(
-                    url,
-                    max_size=1,
-                    show_progress=False,
-                    selective=False,
-                )
-            )
-        else:
-            download_from_cloud(
-                url,
-                cache_dir=tmp_path,
-                max_size=1,
-                use_cache=False,
-                show_progress=False,
-                selective=False,
-            )
+        _download_one(url, tmp_path, streaming=streaming, max_size=1, selective=False)
 
     assert [entry.args[0] for entry in fs.info.call_args_list] == [url, file_urls[0]]
     fs.get.assert_not_called()
@@ -1312,75 +1299,60 @@ def test_filter_scannable_cloud_files_ignores_underreported_size(reported_size: 
     assert _filter_scannable_cloud_files(files, fs=fs) == [{**files[0], "content_detected_format": "tflite"}]
 
 
-def test_filter_scannable_cloud_files_routes_within_tiny_sniff_budget() -> None:
-    url = "s3://bucket/models/model.payload"
-    payload = b"\x08\x00\x00\x00TFL3" + b"\x00" * 16
+def _assert_cloud_probe(
+    name: str, payload: bytes, expected_format: str | None, *, declared_size: int, budget: int, expected_bytes: int
+) -> None:
     transferred = [0]
     fs = make_fs_mock()
     fs.open.side_effect = lambda _path, _mode="rb": _CountingBytesIO(payload, transferred)
-    files = [{"path": url, "name": "model.payload", "size": 1, "human_size": "1 B"}]
+    entry = {
+        "path": f"s3://bucket/models/{name}",
+        "name": name,
+        "size": declared_size,
+        "human_size": f"{declared_size} B",
+    }
+    expected = [] if expected_format is None else [{**entry, "content_detected_format": expected_format}]
 
-    assert _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=8) == [
-        {**files[0], "content_detected_format": "tflite"}
-    ]
-    assert transferred == [8]
+    assert _filter_scannable_cloud_files([entry], fs=fs, sniff_budget=_CloudDownloadBudget(budget)) == expected
+    assert transferred == [expected_bytes]
+
+
+def test_filter_scannable_cloud_files_routes_within_tiny_sniff_budget() -> None:
+    payload = b"\x08\x00\x00\x00TFL3" + b"\x00" * 16
+    _assert_cloud_probe("model.payload", payload, "tflite", declared_size=1, budget=8, expected_bytes=8)
 
 
 def test_filter_scannable_cloud_files_skips_complete_benign_content_at_exact_sniff_budget() -> None:
-    url = "s3://bucket/models/preview.payload"
     payload = b"\x89PNG\r\n\x1a\n"
-    transferred = [0]
-    fs = make_fs_mock()
-    fs.open.side_effect = lambda _path, _mode="rb": _CountingBytesIO(payload, transferred)
-    files = [{"path": url, "name": "preview.payload", "size": len(payload), "human_size": "8 B"}]
-
-    assert _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=len(payload)) == []
-    assert transferred == [len(payload)]
+    _assert_cloud_probe(
+        "preview.payload", payload, None, declared_size=len(payload), budget=len(payload), expected_bytes=len(payload)
+    )
 
 
 def test_filter_scannable_cloud_files_routes_protocolless_pickle_at_exact_sniff_budget() -> None:
-    url = "s3://bucket/models/evil.payload"
     payload = b"\x8c\x02os\x94\x8c\x06system\x94\x93\x94\x8c\x02id\x94\x85\x94R\x94."
-    transferred = [0]
-    fs = make_fs_mock()
-    fs.open.side_effect = lambda _path, _mode="rb": _CountingBytesIO(payload, transferred)
-    files = [{"path": url, "name": "evil.payload", "size": len(payload), "human_size": f"{len(payload)} B"}]
-
-    assert _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=len(payload)) == [
-        {**files[0], "content_detected_format": "pickle"}
-    ]
-    assert transferred == [len(payload)]
+    _assert_cloud_probe(
+        "evil.payload", payload, "pickle", declared_size=len(payload), budget=len(payload), expected_bytes=len(payload)
+    )
 
 
 def test_filter_scannable_cloud_files_reclassifies_complete_benign_content_beyond_initial_prefix() -> None:
-    url = "s3://bucket/models/preview.payload"
     sniff_budget = _CLOUD_CONTENT_SNIFF_BYTES + 32
     string_size = sniff_budget - 12
     payload = b"\x88\x89\x8d" + struct.pack("<Q", string_size) + b"a" * string_size + b"."
-    transferred = [0]
-    fs = make_fs_mock()
-    fs.open.side_effect = lambda _path, _mode="rb": _CountingBytesIO(payload, transferred)
-    files = [{"path": url, "name": "preview.payload", "size": 1, "human_size": "1 B"}]
-
     assert len(payload) == sniff_budget
-    assert _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=sniff_budget) == []
-    assert transferred == [len(payload)]
+    _assert_cloud_probe(
+        "preview.payload", payload, None, declared_size=1, budget=sniff_budget, expected_bytes=len(payload)
+    )
 
 
 def test_filter_scannable_cloud_files_routes_large_protocolless_pickle_at_exact_sniff_budget() -> None:
-    url = "s3://bucket/models/evil.payload"
     pickle_payload = b"\x8c\x02os\x94\x8c\x06system\x94\x93\x94\x8c\x02id\x94\x85\x94R\x94."
     sniff_budget = _CLOUD_CONTENT_SNIFF_BYTES + 32
     payload = pickle_payload + b"x" * (sniff_budget - len(pickle_payload))
-    transferred = [0]
-    fs = make_fs_mock()
-    fs.open.side_effect = lambda _path, _mode="rb": _CountingBytesIO(payload, transferred)
-    files = [{"path": url, "name": "evil.payload", "size": 1, "human_size": "1 B"}]
-
-    assert _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=sniff_budget) == [
-        {**files[0], "content_detected_format": "pickle"}
-    ]
-    assert transferred == [len(payload)]
+    _assert_cloud_probe(
+        "evil.payload", payload, "pickle", declared_size=1, budget=sniff_budget, expected_bytes=len(payload)
+    )
 
 
 def test_filter_scannable_cloud_files_rejects_underreported_end_for_delayed_pickle_payload() -> None:
@@ -1395,9 +1367,9 @@ def test_filter_scannable_cloud_files_rejects_underreported_end_for_delayed_pick
     )
     files = [{"path": url, "name": "evil.payload", "size": len(payload), "human_size": f"{len(payload)} B"}]
 
-    assert _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=_CLOUD_CONTENT_SNIFF_BYTES) == [
-        {**files[0], "content_detected_format": PICKLE_ROUTING_INCONCLUSIVE_FORMAT}
-    ]
+    assert _filter_scannable_cloud_files(
+        files, fs=fs, sniff_budget=_CloudDownloadBudget(_CLOUD_CONTENT_SNIFF_BYTES)
+    ) == [{**files[0], "content_detected_format": PICKLE_ROUTING_INCONCLUSIVE_FORMAT}]
 
     assert transferred == [_CLOUD_CONTENT_SNIFF_BYTES]
 
@@ -1414,26 +1386,18 @@ def test_filter_scannable_cloud_files_probes_past_underreported_end_with_stale_m
     )
     files = [{"path": url, "name": "evil.payload", "size": 1, "human_size": "1 B"}]
 
-    assert _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=_CLOUD_CONTENT_SNIFF_BYTES + 1) == [
-        {**files[0], "content_detected_format": PICKLE_ROUTING_INCONCLUSIVE_FORMAT}
-    ]
+    assert _filter_scannable_cloud_files(
+        files, fs=fs, sniff_budget=_CloudDownloadBudget(_CLOUD_CONTENT_SNIFF_BYTES + 1)
+    ) == [{**files[0], "content_detected_format": PICKLE_ROUTING_INCONCLUSIVE_FORMAT}]
 
     assert transferred == [_CLOUD_CONTENT_SNIFF_BYTES + 1]
 
 
 def test_filter_scannable_cloud_files_routes_delayed_pickle_security_signal() -> None:
-    url = "s3://bucket/models/evil.payload"
     payload = make_delayed_pickle_security_payload()
-    transferred = [0]
-    fs = make_fs_mock()
-    fs.open.side_effect = lambda _path, _mode="rb": _CountingBytesIO(payload, transferred)
-    files = [{"path": url, "name": "evil.payload", "size": len(payload), "human_size": f"{len(payload)} B"}]
-
-    assert _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=len(payload)) == [
-        {**files[0], "content_detected_format": "pickle"}
-    ]
-
-    assert transferred == [len(payload)]
+    _assert_cloud_probe(
+        "evil.payload", payload, "pickle", declared_size=len(payload), budget=len(payload), expected_bytes=len(payload)
+    )
 
 
 def test_filter_scannable_cloud_files_charges_partial_prefix_extension_before_failure() -> None:
@@ -1452,7 +1416,7 @@ def test_filter_scannable_cloud_files_charges_partial_prefix_extension_before_fa
 
     fs.open.side_effect = open_side_effect
     files = [{"path": url, "name": "evil.payload", "size": len(payload), "human_size": f"{len(payload)} B"}]
-    sniff_budget = _CloudContentSniffBudget(len(payload))
+    sniff_budget = _CloudDownloadBudget(len(payload))
 
     assert _filter_scannable_cloud_files(files, fs=fs, sniff_budget=sniff_budget) == [
         {**files[0], "content_detected_format": "pickle"}
@@ -1470,7 +1434,7 @@ def test_filter_scannable_cloud_files_preserves_prefix_only_pickle_route_without
     fs.open.side_effect = lambda _path, _mode="rb": _NoTailSeekCountingBytesIO(payload, transferred)
     files = [{"path": url, "name": "evil.payload", "size": len(payload), "human_size": f"{len(payload)} B"}]
 
-    assert _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=len(payload)) == [
+    assert _filter_scannable_cloud_files(files, fs=fs, sniff_budget=_CloudDownloadBudget(len(payload))) == [
         {**files[0], "content_detected_format": "pickle"}
     ]
     assert transferred == [_CLOUD_CONTENT_SNIFF_BYTES]
@@ -1485,7 +1449,7 @@ def test_filter_scannable_cloud_files_fails_closed_for_benign_near_match_without
     files = [{"path": url, "name": "preview.payload", "size": len(payload), "human_size": f"{len(payload)} B"}]
 
     with pytest.raises(ValueError, match="unable to inspect skipped object"):
-        _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=len(payload))
+        _filter_scannable_cloud_files(files, fs=fs, sniff_budget=_CloudDownloadBudget(len(payload)))
 
     assert transferred == [_CLOUD_CONTENT_SNIFF_BYTES]
 
@@ -1496,7 +1460,7 @@ def test_filter_scannable_cloud_files_preserves_pickle_route_when_prefix_extensi
     fs, transferred, open_count = _prefix_extension_failure_fs(payload)
     files = [{"path": url, "name": "evil.payload", "size": len(payload), "human_size": f"{len(payload)} B"}]
 
-    assert _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=len(payload)) == [
+    assert _filter_scannable_cloud_files(files, fs=fs, sniff_budget=_CloudDownloadBudget(len(payload))) == [
         {**files[0], "content_detected_format": "pickle"}
     ]
     assert open_count == [3]
@@ -1510,24 +1474,17 @@ def test_filter_scannable_cloud_files_fails_closed_for_benign_near_match_when_pr
     files = [{"path": url, "name": "preview.payload", "size": len(payload), "human_size": f"{len(payload)} B"}]
 
     with pytest.raises(ValueError, match="unable to inspect skipped object"):
-        _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=len(payload))
+        _filter_scannable_cloud_files(files, fs=fs, sniff_budget=_CloudDownloadBudget(len(payload)))
 
     assert open_count == [3]
     assert transferred == [_CLOUD_CONTENT_SNIFF_BYTES]
 
 
 def test_filter_scannable_cloud_files_caps_json_probe_at_shared_sniff_budget() -> None:
-    url = "s3://bucket/models/model.payload"
     payload = b"{" + b" " * (64 * 1024)
-    transferred = [0]
-    fs = make_fs_mock()
-    fs.open.side_effect = lambda _path, _mode="rb": _CountingBytesIO(payload, transferred)
-    files = [{"path": url, "name": "model.payload", "size": 1, "human_size": "1 B"}]
-
-    assert _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=32) == [
-        {**files[0], "content_detected_format": "mxnet_symbol_routing_inconclusive"}
-    ]
-    assert transferred == [32]
+    _assert_cloud_probe(
+        "model.payload", payload, "mxnet_symbol_routing_inconclusive", declared_size=1, budget=32, expected_bytes=32
+    )
 
 
 def test_filter_scannable_cloud_files_fails_closed_when_shared_sniff_budget_is_exhausted() -> None:
@@ -1546,7 +1503,7 @@ def test_filter_scannable_cloud_files_fails_closed_when_shared_sniff_budget_is_e
     ]
 
     with pytest.raises(ValueError) as excinfo:
-        _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=32)
+        _filter_scannable_cloud_files(files, fs=fs, sniff_budget=_CloudDownloadBudget(32))
 
     error = str(excinfo.value)
     assert "maximum content inspection budget" in error
@@ -1564,23 +1521,16 @@ def test_filter_scannable_cloud_files_caps_zip_classification_at_sniff_budget() 
     files = [{"path": url, "name": "archive.payload", "size": 1, "human_size": "1 B"}]
 
     with pytest.raises(ValueError, match="selective filtering incomplete"):
-        _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=16)
+        _filter_scannable_cloud_files(files, fs=fs, sniff_budget=_CloudDownloadBudget(16))
 
     assert transferred == [16]
 
 
 def test_filter_scannable_cloud_files_reuses_complete_budgeted_zip_prefix() -> None:
-    url = "s3://bucket/models/archive.payload"
     payload = make_zip_payload({"model.pkl": b"cos\nsystem\n(S'echo pwned'\ntR."})
-    transferred = [0]
-    fs = make_fs_mock()
-    fs.open.side_effect = lambda _path, _mode="rb": _CountingBytesIO(payload, transferred)
-    files = [{"path": url, "name": "archive.payload", "size": 1, "human_size": "1 B"}]
-
-    assert _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=len(payload)) == [
-        {**files[0], "content_detected_format": "zip"}
-    ]
-    assert transferred == [len(payload)]
+    _assert_cloud_probe(
+        "archive.payload", payload, "zip", declared_size=1, budget=len(payload), expected_bytes=len(payload)
+    )
 
 
 @pytest.mark.parametrize("pad_beyond_prefix", [False, True])
@@ -1611,7 +1561,7 @@ def test_filter_scannable_cloud_files_reuses_partial_prefix_at_exact_zip_budget(
 
     assert (len(payload) > PROTO0_1_MAX_PROBE_BYTES) is pad_beyond_prefix
     expected = [] if expected_format is None else [{**files[0], "content_detected_format": expected_format}]
-    assert _filter_scannable_cloud_files(files, fs=fs, max_sniff_bytes=len(payload)) == expected
+    assert _filter_scannable_cloud_files(files, fs=fs, sniff_budget=_CloudDownloadBudget(len(payload))) == expected
     assert transferred[0] <= len(payload)
 
 
@@ -1781,11 +1731,13 @@ def test_filter_scannable_cloud_files_skips_benign_content_near_matches(
     assert _filter_scannable_cloud_files(files, fs=fs) == []
 
 
+@pytest.mark.parametrize("streaming", [False, True])
 @_cloud_download_patches()
 def test_download_from_cloud_selective_includes_content_routed_tflite(
     mock_fs_class: MagicMock,
-    mock_analyze: AsyncMock,
+    mock_analyze: MagicMock,
     tmp_path: Path,
+    streaming: bool,
 ) -> None:
     url = "s3://bucket/models/"
     tflite_url = "s3://bucket/models/evil.payload"
@@ -1796,9 +1748,8 @@ def test_download_from_cloud_selective_includes_content_routed_tflite(
     configure_remote_open_payloads(fs, {tflite_url: tflite_payload})
     mock_analyze.return_value = _single_file_directory_metadata(tflite_url, "evil.payload", len(tflite_payload), "24 B")
 
-    result = download_from_cloud(url, cache_dir=tmp_path, use_cache=False, show_progress=False)
+    _download_one(url, tmp_path, streaming=streaming)
 
-    assert isinstance(result, Path)
     fs.open.assert_called_once_with(tflite_url, "rb")
     fs.get.assert_called_once()
     assert fs.get.call_args.args[0] == tflite_url
@@ -1807,7 +1758,7 @@ def test_download_from_cloud_selective_includes_content_routed_tflite(
 @_cloud_download_patches()
 def test_download_from_cloud_selective_skips_benign_unsupported_content(
     mock_fs_class: MagicMock,
-    mock_analyze: AsyncMock,
+    mock_analyze: MagicMock,
     tmp_path: Path,
 ) -> None:
     url = "s3://bucket/models/"
@@ -1830,7 +1781,7 @@ def test_download_from_cloud_selective_skips_benign_unsupported_content(
 @_cloud_download_patches()
 def test_download_from_cloud_selective_fails_closed_when_skipped_content_cannot_be_inspected(
     mock_fs_class: MagicMock,
-    mock_analyze: AsyncMock,
+    mock_analyze: MagicMock,
     tmp_path: Path,
 ) -> None:
     url = "s3://bucket/models/"
@@ -1854,7 +1805,7 @@ def test_download_from_cloud_selective_fails_closed_when_skipped_content_cannot_
 @_cloud_download_patches()
 def test_selective_cloud_download_caps_content_sniffing_at_max_size(
     mock_fs_class: MagicMock,
-    mock_analyze: AsyncMock,
+    mock_analyze: MagicMock,
     tmp_path: Path,
     streaming: bool,
 ) -> None:
@@ -1867,16 +1818,7 @@ def test_selective_cloud_download_caps_content_sniffing_at_max_size(
     mock_analyze.return_value = _single_file_directory_metadata(hidden_url, "hidden.payload", 1, "1 B")
 
     with pytest.raises(ValueError) as excinfo:
-        if streaming:
-            list(download_from_cloud_streaming(url, max_size=32, show_progress=False))
-        else:
-            download_from_cloud(
-                url,
-                cache_dir=tmp_path,
-                max_size=32,
-                use_cache=False,
-                show_progress=False,
-            )
+        _download_one(url, tmp_path, streaming=streaming, max_size=32)
 
     error = str(excinfo.value)
     assert "maximum content inspection budget" in error
@@ -1891,7 +1833,7 @@ def test_selective_cloud_download_caps_content_sniffing_at_max_size(
 @_cloud_download_patches()
 def test_selective_cloud_download_preserves_prefix_only_pickle_route_after_optional_probe_failure(
     mock_fs_class: MagicMock,
-    mock_analyze: AsyncMock,
+    mock_analyze: MagicMock,
     tmp_path: Path,
     probe_failure: str,
     streaming: bool,
@@ -1906,20 +1848,7 @@ def test_selective_cloud_download_preserves_prefix_only_pickle_route_after_optio
     )
     max_size = _CLOUD_CONTENT_SNIFF_BYTES + len(payload)
 
-    if streaming:
-        streamed = list(download_from_cloud_streaming(url, max_size=max_size, show_progress=False))
-        assert len(streamed) == 1
-        assert streamed[0][1] is True
-    else:
-        download_path = download_from_cloud(
-            url,
-            cache_dir=tmp_path,
-            max_size=max_size,
-            use_cache=False,
-            show_progress=False,
-        )
-        assert isinstance(download_path, Path)
-        assert download_path.exists()
+    _download_one(url, tmp_path, streaming=streaming, max_size=max_size)
 
     assert transferred == [_CLOUD_CONTENT_SNIFF_BYTES + len(payload)]
 
@@ -1929,7 +1858,7 @@ def test_selective_cloud_download_preserves_prefix_only_pickle_route_after_optio
 @_cloud_download_patches()
 def test_selective_cloud_download_fails_closed_for_benign_near_match_after_optional_probe_failure(
     mock_fs_class: MagicMock,
-    mock_analyze: AsyncMock,
+    mock_analyze: MagicMock,
     tmp_path: Path,
     probe_failure: str,
     streaming: bool,
@@ -1945,16 +1874,7 @@ def test_selective_cloud_download_fails_closed_for_benign_near_match_after_optio
     max_size = _CLOUD_CONTENT_SNIFF_BYTES + len(payload)
 
     with pytest.raises(ValueError, match="unable to inspect skipped object"):
-        if streaming:
-            list(download_from_cloud_streaming(url, max_size=max_size, show_progress=False))
-        else:
-            download_from_cloud(
-                url,
-                cache_dir=tmp_path,
-                max_size=max_size,
-                use_cache=False,
-                show_progress=False,
-            )
+        _download_one(url, tmp_path, streaming=streaming, max_size=max_size)
 
     assert transferred == [_CLOUD_CONTENT_SNIFF_BYTES]
 
@@ -1963,7 +1883,7 @@ def test_selective_cloud_download_fails_closed_for_benign_near_match_after_optio
 @_cloud_download_patches()
 def test_selective_cloud_download_counts_content_probes_toward_total_budget(
     mock_fs_class: MagicMock,
-    mock_analyze: AsyncMock,
+    mock_analyze: MagicMock,
     tmp_path: Path,
     streaming: bool,
 ) -> None:
@@ -1978,76 +1898,28 @@ def test_selective_cloud_download_counts_content_probes_toward_total_budget(
     )
 
     with pytest.raises(ValueError, match="exceeds maximum allowed size"):
-        if streaming:
-            list(download_from_cloud_streaming(url, max_size=(2 * len(payload)) - 1, show_progress=False))
-        else:
-            download_from_cloud(
-                url,
-                cache_dir=tmp_path,
-                max_size=(2 * len(payload)) - 1,
-                use_cache=False,
-                show_progress=False,
-            )
+        _download_one(url, tmp_path, streaming=streaming, max_size=(2 * len(payload)) - 1)
 
     fs.open.assert_called_once_with(model_url, "rb")
     fs.get.assert_not_called()
 
 
-@_cloud_download_patches()
-def test_download_from_cloud_streaming_selective_includes_content_routed_tflite(
-    mock_fs_class: MagicMock,
-    mock_analyze: AsyncMock,
-) -> None:
-    url = "s3://bucket/models/"
-    tflite_url = "s3://bucket/models/evil.payload"
-    tflite_payload = b"\x08\x00\x00\x00TFL3" + b"\x00" * 16
-    fs = make_fs_mock(mock_fs_class)
-    fs.get.side_effect = lambda _src, dst: Path(dst).write_bytes(tflite_payload)
-    configure_remote_open_payloads(fs, {tflite_url: tflite_payload})
-    mock_analyze.return_value = _single_file_directory_metadata(tflite_url, "evil.payload", len(tflite_payload), "24 B")
-
-    streamed = list(download_from_cloud_streaming(url, show_progress=False))
-
-    assert len(streamed) == 1
-    assert streamed[0][1] is True
-    fs.open.assert_called_once_with(tflite_url, "rb")
-    fs.get.assert_called_once()
-    assert fs.get.call_args.args[0] == tflite_url
-
-
+@pytest.mark.parametrize("streaming", [False, True])
 @patch("fsspec.filesystem")
 def test_download_from_cloud_fails_closed_on_partial_directory_metadata_error(
     mock_fs_class: MagicMock,
     tmp_path: Path,
+    streaming: bool,
 ) -> None:
     url = "s3://bucket/path/"
     fs = make_fs_mock(mock_fs_class)
     configure_partial_metadata_failure(fs, url)
 
     with pytest.raises(ValueError, match="Cloud directory analysis incomplete"):
-        download_from_cloud(
-            url,
-            cache_dir=tmp_path,
-            use_cache=False,
-            selective=False,
-            show_progress=False,
-        )
+        _download_one(url, tmp_path, streaming=streaming, selective=False)
 
     fs.get.assert_not_called()
-
-
-@patch("fsspec.filesystem")
-def test_download_from_cloud_streaming_fails_closed_on_partial_directory_metadata_error(
-    mock_fs_class: MagicMock,
-) -> None:
-    url = "s3://bucket/path/"
-    fs = make_fs_mock(mock_fs_class)
-    configure_partial_metadata_failure(fs, url)
-
-    with pytest.raises(ValueError, match="Cloud directory analysis incomplete"):
-        list(download_from_cloud_streaming(url, selective=False, show_progress=False))
-
-    fs.get.assert_not_called()
+    fs.open.assert_not_called()
 
 
 @patch("fsspec.filesystem")
@@ -2062,8 +1934,10 @@ def test_download_from_cloud(mock_fs: MagicMock, tmp_path: Path) -> None:
     mock_fs.side_effect = [fs_meta, fs]
 
     url = "s3://bucket/model.pt"
-    result = download_from_cloud(url, cache_dir=tmp_path)
+    with patch("asyncio.run", side_effect=AssertionError("Unexpected event loop")):
+        result = download_from_cloud(url, cache_dir=tmp_path)
 
+    fs_meta.info.assert_called_once_with(url)
     # Verify fs.get was called (path will include cache subdirectories)
     fs.get.assert_called_once()
     call_args = fs.get.call_args[0]
@@ -2108,7 +1982,7 @@ def test_download_from_cloud_uses_normalized_https_object_path(mock_fs: MagicMoc
 @_cloud_download_patches()
 def test_download_from_cloud_preserves_normalized_directory_hierarchy(
     mock_fs_class: MagicMock,
-    mock_analyze: AsyncMock,
+    mock_analyze: MagicMock,
     tmp_path: Path,
 ) -> None:
     base_url = "https://s3.us-west-2.amazonaws.com/bucket/models"
@@ -2146,7 +2020,7 @@ def test_download_from_cloud_preserves_normalized_directory_hierarchy(
 @_cloud_download_patches()
 def test_download_from_cloud_separates_object_from_same_name_prefix(
     mock_fs_class: MagicMock,
-    mock_analyze: AsyncMock,
+    mock_analyze: MagicMock,
     tmp_path: Path,
 ) -> None:
     base_url = "s3://bucket/models"
@@ -2213,7 +2087,7 @@ def test_download_from_cloud_reuses_cache_with_matching_etag(mock_fs: MagicMock,
 @_cloud_download_patches()
 def test_download_from_cloud_isolates_selective_directory_cache_by_scanner_selection(
     mock_fs_class: MagicMock,
-    mock_analyze: AsyncMock,
+    mock_analyze: MagicMock,
     tmp_path: Path,
 ) -> None:
     url = "s3://bucket/models/"
@@ -2453,11 +2327,11 @@ def test_download_from_cloud_replaces_symlinked_directory_cache_without_touching
     assert outside_marker.read_text(encoding="utf-8") == "keep"
 
 
-@patch("modelaudit.utils.sources.cloud_storage.analyze_cloud_target", new_callable=AsyncMock)
+@patch("modelaudit.utils.sources.cloud_storage._analyze_cloud_target")
 @patch("modelaudit.utils.sources.cloud_storage.check_disk_space")
 @patch("fsspec.filesystem")
 def test_download_from_cloud_preserves_native_query_text_in_local_path(
-    mock_fs: MagicMock, mock_disk_space: MagicMock, mock_analyze: AsyncMock, tmp_path: Path
+    mock_fs: MagicMock, mock_disk_space: MagicMock, mock_analyze: MagicMock, tmp_path: Path
 ) -> None:
     url = "s3://bucket/model?variant.bin"
     fs = make_fs_mock(mock_fs)
@@ -2480,11 +2354,11 @@ def test_download_from_cloud_preserves_native_query_text_in_local_path(
     assert result.read_bytes() == b"data"
 
 
-@patch("modelaudit.utils.sources.cloud_storage.analyze_cloud_target", new_callable=AsyncMock)
+@patch("modelaudit.utils.sources.cloud_storage._analyze_cloud_target")
 @patch("modelaudit.utils.sources.cloud_storage.check_disk_space")
 @patch("fsspec.filesystem")
 def test_download_from_cloud_omits_https_credentials_from_local_path(
-    mock_fs: MagicMock, mock_disk_space: MagicMock, mock_analyze: AsyncMock, tmp_path: Path
+    mock_fs: MagicMock, mock_disk_space: MagicMock, mock_analyze: MagicMock, tmp_path: Path
 ) -> None:
     url = "https://bucket.s3.amazonaws.com/model.bin?X-Amz-Signature=secret#access_token=fragment-secret"
     fs = make_fs_mock(mock_fs)
@@ -2834,14 +2708,14 @@ def test_cloud_url_local_basename_logs_parse_fallback_without_url(
     assert "token=secret" not in caplog.text
 
 
-@patch("modelaudit.utils.sources.cloud_storage.analyze_cloud_target", new_callable=AsyncMock)
+@patch("modelaudit.utils.sources.cloud_storage._analyze_cloud_target")
 @patch("modelaudit.utils.sources.cloud_storage.check_disk_space")
 @patch("fsspec.filesystem")
 @pytest.mark.parametrize("show_progress", [False, True])
 def test_download_from_cloud_retains_source_url_in_disk_space_errors(
     mock_fs: MagicMock,
     mock_disk_space: MagicMock,
-    mock_analyze: AsyncMock,
+    mock_analyze: MagicMock,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     show_progress: bool,
@@ -2867,8 +2741,9 @@ def test_download_from_cloud_retains_source_url_in_disk_space_errors(
     fs.get.assert_not_called()
 
 
+@pytest.mark.parametrize("streaming", [False, True])
 @patch("modelaudit.utils.helpers.retry.time.sleep")
-@patch("modelaudit.utils.sources.cloud_storage.analyze_cloud_target", new_callable=AsyncMock)
+@patch("modelaudit.utils.sources.cloud_storage._analyze_cloud_target")
 @patch("modelaudit.utils.sources.cloud_storage.check_disk_space")
 @patch("fsspec.filesystem")
 def test_download_from_cloud_retains_signed_url_retry_logs(
@@ -2878,6 +2753,7 @@ def test_download_from_cloud_retains_signed_url_retry_logs(
     mock_sleep: MagicMock,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    streaming: bool,
 ) -> None:
     url = "s3://bucket/model.bin?X-Amz-Signature=secret"
     fs = make_fs_mock(mock_fs)
@@ -2887,16 +2763,17 @@ def test_download_from_cloud_retains_signed_url_retry_logs(
     mock_disk_space.return_value = (True, "")
     caplog.set_level(logging.DEBUG, logger="modelaudit.utils.helpers.retry")
 
-    with pytest.raises(RetryError):
-        download_from_cloud(url, cache_dir=tmp_path, use_cache=False, show_progress=False)
+    operation = "download_file" if streaming else "download_single_file"
+    with pytest.raises(RetryError, match=f"Failed after 4 attempts: {operation}$"):
+        _download_one(url, tmp_path, streaming=streaming)
 
     assert url in caplog.text
     assert fs.get.call_count == 4
     assert mock_sleep.call_count == 3
 
 
-@patch("modelaudit.utils.sources.cloud_storage.analyze_cloud_target", new_callable=AsyncMock)
-def test_download_from_cloud_retains_raw_analyzer_error_url(mock_analyze: AsyncMock) -> None:
+@patch("modelaudit.utils.sources.cloud_storage._analyze_cloud_target")
+def test_download_from_cloud_retains_raw_analyzer_error_url(mock_analyze: MagicMock) -> None:
     url = "s3://bucket/model.bin?X-Amz-Signature=secret"
     mock_analyze.return_value = {
         "type": "unknown",
@@ -2925,9 +2802,8 @@ async def test_download_from_cloud_async_context(tmp_path: Path) -> None:
     await asyncio.sleep(0)
     with (
         patch("fsspec.filesystem", return_value=fs),
-        patch("modelaudit.utils.sources.cloud_storage.analyze_cloud_target", new=mock_analyze),
         patch(
-            "modelaudit.utils.sources.cloud_storage.asyncio.run_coroutine_threadsafe",
+            "asyncio.run_coroutine_threadsafe",
             side_effect=AssertionError("run_coroutine_threadsafe should not be used"),
         ),
     ):
@@ -2935,6 +2811,7 @@ async def test_download_from_cloud_async_context(tmp_path: Path) -> None:
 
     assert isinstance(result, Path)
     assert result.name == "model.pt"
+    assert [call.args[0] for call in fs.info.call_args_list] == ["s3://bucket/model.pt"] * 2
     fs.get.assert_called_once()
     get_args = fs.get.call_args.args
     assert get_args[0] == "s3://bucket/model.pt"
@@ -2946,13 +2823,13 @@ async def test_download_from_cloud_async_context(tmp_path: Path) -> None:
     assert result.read_bytes() == downloaded_content
 
 
-@patch("modelaudit.utils.sources.cloud_storage.analyze_cloud_target", new_callable=AsyncMock)
+@patch("modelaudit.utils.sources.cloud_storage._analyze_cloud_target")
 @patch("fsspec.filesystem")
 @patch("modelaudit.utils.file.streaming.get_streaming_preview")
 def test_download_from_cloud_streaming_returns_stream_url(
     mock_preview: MagicMock,
     mock_fs_class: MagicMock,
-    mock_analyze: AsyncMock,
+    mock_analyze: MagicMock,
     tmp_path: Path,
 ) -> None:
     url = "s3://bucket/model.pt"
@@ -2966,13 +2843,13 @@ def test_download_from_cloud_streaming_returns_stream_url(
     mock_preview.assert_called_once_with(url, max_bytes=1024)
 
 
-@patch("modelaudit.utils.sources.cloud_storage.analyze_cloud_target", new_callable=AsyncMock)
+@patch("modelaudit.utils.sources.cloud_storage._analyze_cloud_target")
 @patch("fsspec.filesystem")
 @patch("modelaudit.utils.file.streaming.get_streaming_preview")
 def test_download_from_cloud_stream_analyze_avoids_duplicate_capped_preview(
     mock_preview: MagicMock,
     mock_fs_class: MagicMock,
-    mock_analyze: AsyncMock,
+    mock_analyze: MagicMock,
     tmp_path: Path,
 ) -> None:
     url = "s3://bucket/model.pt"
@@ -2996,13 +2873,13 @@ def test_download_from_cloud_stream_analyze_avoids_duplicate_capped_preview(
     fs.open.assert_not_called()
 
 
-@patch("modelaudit.utils.sources.cloud_storage.analyze_cloud_target", new_callable=AsyncMock)
+@patch("modelaudit.utils.sources.cloud_storage._analyze_cloud_target")
 @patch("fsspec.filesystem")
 @patch("modelaudit.utils.file.streaming.get_streaming_preview")
 def test_download_from_cloud_stream_analyze_rejects_late_size_before_preview(
     mock_preview: MagicMock,
     mock_fs_class: MagicMock,
-    mock_analyze: AsyncMock,
+    mock_analyze: MagicMock,
     tmp_path: Path,
 ) -> None:
     url = "s3://bucket/model.pt"
@@ -3035,9 +2912,8 @@ async def test_download_from_cloud_streaming_async_context(tmp_path: Path) -> No
     await asyncio.sleep(0)
     with (
         patch("fsspec.filesystem", return_value=fs),
-        patch("modelaudit.utils.sources.cloud_storage.analyze_cloud_target", new=mock_analyze),
         patch(
-            "modelaudit.utils.sources.cloud_storage.asyncio.run_coroutine_threadsafe",
+            "asyncio.run_coroutine_threadsafe",
             side_effect=AssertionError("run_coroutine_threadsafe should not be used"),
         ),
         patch("modelaudit.utils.sources.cloud_storage.tempfile.mkdtemp", return_value=str(temp_dir)) as mock_mkdtemp,
@@ -3047,6 +2923,7 @@ async def test_download_from_cloud_streaming_async_context(tmp_path: Path) -> No
     assert len(streamed) == 1
     streamed_path, is_last = streamed[0]
     assert streamed_path.name == "model.pt"
+    fs.info.assert_called_once_with("s3://bucket/model.pt")
     assert is_last is True
     fs.get.assert_called_once()
     mock_mkdtemp.assert_called_once_with(prefix="modelaudit_stream_")
@@ -3080,8 +2957,8 @@ def test_analyze_cloud_target_returns_metadata(mock_fs):
 
 
 @patch("fsspec.filesystem")
-@patch("modelaudit.utils.sources.cloud_storage.analyze_cloud_target", new_callable=AsyncMock)
-def test_download_from_cloud_analysis_failure(mock_analyze, mock_fs):
+@patch("modelaudit.utils.sources.cloud_storage._analyze_cloud_target")
+def test_download_from_cloud_analysis_failure(mock_analyze: MagicMock, mock_fs: MagicMock) -> None:
     mock_analyze.return_value = {"type": "unknown", "error": "boom"}
     with pytest.raises(ValueError, match="Failed to analyze cloud target"):
         download_from_cloud("s3://bucket/model.pt", use_cache=False)
@@ -3393,7 +3270,7 @@ class TestCloudObjectSize:
 
 @_cloud_download_patches()
 def test_cloud_disk_preflight_uses_current_object_size_and_cleans_up_on_failure(
-    filesystem: MagicMock, analyze: AsyncMock, tmp_path: Path
+    filesystem: MagicMock, analyze: MagicMock, tmp_path: Path
 ) -> None:
     url = "s3://bucket/model.bin"
     analyze.return_value = _file_metadata("model.bin", 3, "3 B")
@@ -3424,7 +3301,7 @@ class TestCloudPathSecurity:
     def test_download_rejects_empty_single_file_basename_before_get(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
     ) -> None:
         url = "s3://bucket/"
@@ -3442,7 +3319,7 @@ class TestCloudPathSecurity:
     def test_download_encodes_dot_single_file_basename(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
         url: str,
     ) -> None:
@@ -3463,7 +3340,7 @@ class TestCloudPathSecurity:
     def test_download_rejects_symlink_destination_before_write(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
         max_size: int | None,
     ) -> None:
@@ -3745,7 +3622,7 @@ class TestCloudPathSecurity:
     def test_download_rejects_symlink_destination_swap_before_commit(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
     ) -> None:
         url = "s3://bucket/model.pkl"
@@ -3781,7 +3658,7 @@ class TestCloudPathSecurity:
     def test_download_rejects_nested_parent_symlink_swap_before_commit(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
     ) -> None:
         url = "s3://bucket/models"
@@ -3822,7 +3699,7 @@ class TestCloudPathSecurity:
     def test_download_encodes_dot_components_as_object_key_text(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
     ) -> None:
         fs = make_fs_mock(mock_fs_class)
@@ -3855,7 +3732,7 @@ class TestCloudPathSecurity:
     def test_download_separates_directory_destination_aliases(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
     ) -> None:
         fs = make_fs_mock(mock_fs_class)
@@ -3884,27 +3761,25 @@ class TestCloudPathSecurity:
         assert len({path.relative_to(tmp_path) for path in final_paths}) == 2
         assert fs.get.call_count == 2
 
+    @pytest.mark.parametrize("prefix_alias", [False, True], ids=["destination-alias", "prefix-alias"])
     @_cloud_download_patches()
-    def test_download_separates_destination_alias_when_refreshing_cache(
+    def test_download_separates_aliases_when_refreshing_cache(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
+        prefix_alias: bool,
     ) -> None:
         url = "s3://bucket/models"
         cache_dir = tmp_path / "cache"
-        metadata = {
-            "type": "directory",
-            "etag": "etag-v2",
-            "file_count": 2,
-            "total_size": 8,
-            "human_size": "8 B",
-            "estimated_time": "instant",
-            "files": [
-                _directory_file(f"{url}/model.pkl", "model.pkl", 4, "4 B"),
-                _directory_file(f"{url}/subdir/../model.pkl", "model.pkl", 4, "4 B"),
-            ],
-        }
+        keys = ("artifact", "artifact/model.pkl") if prefix_alias else ("model.pkl", "subdir/../model.pkl")
+        metadata = _directory_metadata(
+            file_count=2,
+            total_size=8,
+            human_size="8 B",
+            files=[_directory_file(f"{url}/{key}", Path(key).name, 4, "4 B") for key in keys],
+        )
+        metadata["etag"] = "etag-v2"
         cache_scope = _cloud_directory_cache_scope(
             metadata,
             selective=False,
@@ -3931,59 +3806,11 @@ class TestCloudPathSecurity:
         )
 
         assert isinstance(result, Path)
-        assert len(list(result.rglob("model.pkl"))) == 2
-        assert (cached_path / "old-model.pkl").read_bytes() == b"old"
-        assert fs.get.call_count == 2
-
-    @_cloud_download_patches()
-    def test_download_separates_prefix_alias_when_refreshing_cache(
-        self,
-        mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
-        tmp_path: Path,
-    ) -> None:
-        url = "s3://bucket/models"
-        cache_dir = tmp_path / "cache"
-        metadata = {
-            "type": "directory",
-            "etag": "etag-v2",
-            "file_count": 2,
-            "total_size": 8,
-            "human_size": "8 B",
-            "estimated_time": "instant",
-            "files": [
-                _directory_file(f"{url}/artifact", "artifact", 4, "4 B"),
-                _directory_file(f"{url}/artifact/model.pkl", "model.pkl", 4, "4 B"),
-            ],
-        }
-        cache_scope = _cloud_directory_cache_scope(
-            metadata,
-            selective=False,
-            scannable_extensions=None,
-            scannable_filenames=None,
-            scanner_selection=None,
-        )
-        cache = GCSCache(cache_dir=cache_dir)
-        cache_key = cache.get_cache_key(url, cache_scope=cache_scope)
-        cached_path = cache.cache_dir / cache_key[:2] / cache_key[2:4]
-        cached_path.mkdir(parents=True)
-        (cached_path / "old-model.pkl").write_bytes(b"old")
-        cache.cache_file(url, cached_path, etag="etag-v1", cache_scope=cache_scope)
-
-        fs = make_fs_mock(mock_fs_class)
-        fs.info.return_value = {"type": "file", "size": 8}
-        mock_analyze.return_value = metadata
-
-        result = download_from_cloud(
-            url,
-            cache_dir=cache_dir,
-            selective=False,
-            show_progress=False,
-        )
-
-        assert isinstance(result, Path)
-        assert (result / "artifact").is_file()
-        assert len(list(result.glob("artifact~*/model.pkl"))) == 1
+        if prefix_alias:
+            assert (result / "artifact").is_file()
+            assert len(list(result.glob("artifact~*/model.pkl"))) == 1
+        else:
+            assert len(list(result.rglob("model.pkl"))) == 2
         assert (cached_path / "old-model.pkl").read_bytes() == b"old"
         assert fs.get.call_count == 2
 
@@ -3991,7 +3818,7 @@ class TestCloudPathSecurity:
     def test_download_refresh_migrates_legacy_cache_with_nested_symlink_without_touching_target(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
     ) -> None:
         url = "s3://bucket/models"
@@ -4046,7 +3873,7 @@ class TestCloudPathSecurity:
     def test_streaming_separates_directory_destination_aliases(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
     ) -> None:
         fs = make_fs_mock(mock_fs_class)
         mock_analyze.return_value = _directory_metadata(
@@ -4070,7 +3897,7 @@ class TestCloudPathSecurity:
     def test_download_preserves_benign_nested_directory_files(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
     ) -> None:
         fs = make_fs_mock(mock_fs_class)
@@ -4106,7 +3933,7 @@ class TestCloudPathSecurity:
     def test_streaming_preserves_benign_nested_directory_files(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
     ) -> None:
         fs = make_fs_mock(mock_fs_class)
@@ -4139,7 +3966,7 @@ class TestCloudPathSecurity:
     def test_download_continues_when_size_cannot_be_determined(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
     ) -> None:
         fs = make_fs_mock(mock_fs_class)
         fs.info.side_effect = RuntimeError("permission denied")
@@ -4156,26 +3983,24 @@ class TestCloudPathSecurity:
         assert result.name == "model.bin"
         fs.get.assert_called_once()
 
+    @pytest.mark.parametrize("streaming", [False, True])
     @_cloud_download_patches()
     def test_download_with_zero_max_size_remains_uncapped(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
+        streaming: bool,
     ) -> None:
         fs = make_fs_mock(mock_fs_class)
         fs.info.side_effect = RuntimeError("permission denied")
         mock_analyze.return_value = _file_metadata("model.bin", 0, "0 B")
 
-        result = download_from_cloud(
-            "s3://bucket/model.bin",
-            cache_dir=tmp_path,
-            max_size=0,
-            use_cache=False,
-            show_progress=False,
-        )
+        result = _download_one("s3://bucket/model.bin", tmp_path, streaming=streaming, max_size=0)
 
-        assert result == tmp_path / "model.bin"
+        assert result.name == "model.bin"
+        if not streaming:
+            assert result == tmp_path / "model.bin"
         fs.get.assert_called_once()
         source, destination = fs.get.call_args.args
         assert source == "s3://bucket/model.bin"
@@ -4185,13 +4010,15 @@ class TestCloudPathSecurity:
         assert not temporary_path.exists()
         fs.open.assert_not_called()
 
+    @pytest.mark.parametrize("streaming", [False, True])
     @_cloud_download_patches()
     @pytest.mark.parametrize("metadata_size", [0, 1])
     def test_download_with_max_size_fails_when_size_cannot_be_determined(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         metadata_size: int,
+        streaming: bool,
     ) -> None:
         fs = make_fs_mock(mock_fs_class)
         fs.info.side_effect = RuntimeError("permission denied")
@@ -4199,23 +4026,20 @@ class TestCloudPathSecurity:
         mock_analyze.return_value = _file_metadata("model.bin", metadata_size, f"{metadata_size} B")
 
         with pytest.raises(ValueError, match="Unable to enforce maximum cloud download size"):
-            download_from_cloud(
-                "s3://bucket/model.bin",
-                max_size=1024,
-                use_cache=False,
-                show_progress=False,
-            )
+            _download_one("s3://bucket/model.bin", None, streaming=streaming, max_size=1024)
 
         fs.get.assert_not_called()
 
+    @pytest.mark.parametrize("streaming", [False, True])
     @pytest.mark.parametrize("prefix_size", [2048, "unknown"])
     @_cloud_download_patches()
     def test_download_with_max_size_applies_to_selected_directory_files(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
         prefix_size: int | str,
+        streaming: bool,
     ) -> None:
         fs = make_fs_mock(mock_fs_class)
         fs.info.return_value = {"type": "file", "size": 512}
@@ -4239,26 +4063,25 @@ class TestCloudPathSecurity:
             ],
         )
 
-        result = download_from_cloud(
-            "s3://bucket/models",
-            cache_dir=tmp_path,
-            max_size=1024,
-            use_cache=False,
-            show_progress=False,
-        )
+        result = _download_one("s3://bucket/models", tmp_path, streaming=streaming, max_size=1024)
 
-        assert result == tmp_path
+        if streaming:
+            assert result.name == "model.pkl"
+        else:
+            assert result == tmp_path
         fs.info.assert_called_once_with(model_url)
         fs.open.assert_any_call(preview_url, "rb")
         fs.open.assert_any_call(model_url, "rb")
         fs.get.assert_not_called()
 
+    @pytest.mark.parametrize("streaming", [False, True])
     @_cloud_download_patches()
     def test_download_with_max_size_rejects_selected_directory_total_over_limit(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
+        streaming: bool,
     ) -> None:
         fs = make_fs_mock(mock_fs_class)
         fs.info.return_value = {"type": "file", "size": 600}
@@ -4273,22 +4096,19 @@ class TestCloudPathSecurity:
         )
 
         with pytest.raises(ValueError, match="exceeds maximum allowed size"):
-            download_from_cloud(
-                "s3://bucket/models",
-                cache_dir=tmp_path,
-                max_size=1024,
-                use_cache=False,
-                show_progress=False,
-            )
+            _download_one("s3://bucket/models", tmp_path, streaming=streaming, max_size=1024)
 
+        fs.open.assert_not_called()
         fs.get.assert_not_called()
 
+    @pytest.mark.parametrize("streaming", [False, True])
     @_cloud_download_patches()
     def test_download_with_max_size_rejects_underreported_transfer_without_retry(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
+        streaming: bool,
     ) -> None:
         fs = make_fs_mock(mock_fs_class)
         fs.info.return_value = {"type": "file", "size": 4}
@@ -4296,26 +4116,22 @@ class TestCloudPathSecurity:
         mock_analyze.return_value = _file_metadata("model.bin", 4, "4 B")
 
         with pytest.raises(ValueError, match="Cloud download exceeds maximum allowed size"):
-            download_from_cloud(
-                "s3://bucket/model.bin",
-                cache_dir=tmp_path,
-                max_size=4,
-                use_cache=False,
-                show_progress=False,
-            )
+            _download_one("s3://bucket/model.bin", tmp_path, streaming=streaming, max_size=4)
 
         fs.open.assert_called_once_with("s3://bucket/model.bin", "rb")
         fs.get.assert_not_called()
         assert not (tmp_path / "model.bin").exists()
 
+    @pytest.mark.parametrize("streaming", [False, True])
     @patch("modelaudit.utils.helpers.retry.time.sleep")
     @_cloud_download_patches()
     def test_download_with_max_size_counts_failed_attempts_against_budget(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         mock_sleep: MagicMock,
         tmp_path: Path,
+        streaming: bool,
     ) -> None:
         fs = make_fs_mock(mock_fs_class)
         fs.info.return_value = {"type": "file", "size": 3}
@@ -4323,13 +4139,7 @@ class TestCloudPathSecurity:
         mock_analyze.return_value = _file_metadata("model.bin", 3, "3 B")
 
         with pytest.raises(ValueError, match="Cloud download exceeds maximum allowed size"):
-            download_from_cloud(
-                "s3://bucket/model.bin",
-                cache_dir=tmp_path,
-                max_size=4,
-                use_cache=False,
-                show_progress=False,
-            )
+            _download_one("s3://bucket/model.bin", tmp_path, streaming=streaming, max_size=4)
 
         assert fs.open.call_count == 2
         mock_sleep.assert_called_once()
@@ -4339,7 +4149,7 @@ class TestCloudPathSecurity:
     def test_download_with_max_size_rejects_late_object_size_over_limit(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
     ) -> None:
         fs = make_fs_mock(mock_fs_class)
         fs.info.return_value = {"type": "file", "size": 2048}
@@ -4360,7 +4170,7 @@ class TestCloudPathSecurity:
     def test_streaming_download_encodes_dot_components_as_object_key_text(
         self,
         mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
     ) -> None:
         fs = make_fs_mock(mock_fs_class)
 
@@ -4383,116 +4193,6 @@ class TestCloudPathSecurity:
         assert destination.name.startswith(".modelaudit-")
         assert ".." not in final_path.parts
         assert final_path.name == "evil.pkl"
-
-    @_cloud_download_patches()
-    def test_streaming_download_with_max_size_fails_when_size_cannot_be_determined(
-        self,
-        mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
-    ) -> None:
-        fs = make_fs_mock(mock_fs_class)
-        fs.info.side_effect = RuntimeError("permission denied")
-        mock_analyze.return_value = _file_metadata("model.bin", 0, "0 B")
-
-        with pytest.raises(ValueError, match="Unable to enforce maximum cloud download size"):
-            list(download_from_cloud_streaming("s3://bucket/model.bin", max_size=1024, show_progress=False))
-
-        fs.get.assert_not_called()
-
-    @_cloud_download_patches()
-    def test_streaming_download_with_zero_max_size_remains_uncapped(
-        self,
-        mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
-    ) -> None:
-        fs = make_fs_mock(mock_fs_class)
-        mock_analyze.return_value = _file_metadata("model.bin", 0, "0 B")
-
-        streamed = list(download_from_cloud_streaming("s3://bucket/model.bin", max_size=0, show_progress=False))
-
-        assert len(streamed) == 1
-        fs.get.assert_called_once()
-        fs.open.assert_not_called()
-
-    @pytest.mark.parametrize("prefix_size", [2048, "unknown"])
-    @_cloud_download_patches()
-    def test_streaming_download_with_max_size_applies_to_selected_directory_files(
-        self,
-        mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
-        prefix_size: int | str,
-    ) -> None:
-        fs = make_fs_mock(mock_fs_class)
-        fs.info.return_value = {"type": "file", "size": 512}
-
-        model_url = "s3://bucket/models/model.pkl"
-        preview_url = "s3://bucket/models/preview.png"
-        configure_remote_open_payloads(
-            fs,
-            {
-                model_url: b"model",
-                preview_url: b"\x89PNG\r\n\x1a\n",
-            },
-        )
-        mock_analyze.return_value = _directory_metadata(
-            file_count=2,
-            total_size=prefix_size,
-            human_size="2.0 KB",
-            files=[
-                _directory_file(model_url, "model.pkl", 512, "512 B"),
-                _directory_file(preview_url, "preview.png", 1536, "1.5 KB"),
-            ],
-        )
-
-        streamed = list(
-            download_from_cloud_streaming(
-                "s3://bucket/models",
-                max_size=1024,
-                show_progress=False,
-            )
-        )
-
-        assert len(streamed) == 1
-        fs.info.assert_called_once_with(model_url)
-        fs.open.assert_any_call(preview_url, "rb")
-        fs.open.assert_any_call(model_url, "rb")
-        fs.get.assert_not_called()
-
-    @_cloud_download_patches()
-    def test_streaming_download_with_max_size_rejects_underreported_transfer_without_retry(
-        self,
-        mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
-    ) -> None:
-        fs = make_fs_mock(mock_fs_class)
-        fs.info.return_value = {"type": "file", "size": 4}
-        fs.open.return_value = BytesIO(b"oversized")
-        mock_analyze.return_value = _file_metadata("model.bin", 4, "4 B")
-
-        with pytest.raises(ValueError, match="Cloud download exceeds maximum allowed size"):
-            list(download_from_cloud_streaming("s3://bucket/model.bin", max_size=4, show_progress=False))
-
-        fs.open.assert_called_once_with("s3://bucket/model.bin", "rb")
-        fs.get.assert_not_called()
-
-    @patch("modelaudit.utils.helpers.retry.time.sleep")
-    @_cloud_download_patches()
-    def test_streaming_download_with_max_size_counts_failed_attempts_against_budget(
-        self,
-        mock_fs_class: MagicMock,
-        mock_analyze: AsyncMock,
-        mock_sleep: MagicMock,
-    ) -> None:
-        fs = make_fs_mock(mock_fs_class)
-        fs.info.return_value = {"type": "file", "size": 3}
-        fs.open.side_effect = lambda *_args: _FailAfterPayload(b"abc")
-        mock_analyze.return_value = _file_metadata("model.bin", 3, "3 B")
-
-        with pytest.raises(ValueError, match="Cloud download exceeds maximum allowed size"):
-            list(download_from_cloud_streaming("s3://bucket/model.bin", max_size=4, show_progress=False))
-
-        assert fs.open.call_count == 2
-        mock_sleep.assert_called_once()
 
 
 class TestCloudCacheSafety:
@@ -4725,14 +4425,14 @@ class TestCloudCacheSafety:
 class TestCloudDownloadCleanup:
     """Regression tests for temporary download directory cleanup."""
 
-    @patch("modelaudit.utils.sources.cloud_storage.analyze_cloud_target", new_callable=AsyncMock)
+    @patch("modelaudit.utils.sources.cloud_storage._analyze_cloud_target")
     @patch("modelaudit.utils.sources.cloud_storage.retry_with_backoff")
     @patch("fsspec.filesystem")
     def test_download_failure_cleans_temp_dir(
         self,
         mock_fs_class: MagicMock,
         mock_retry_with_backoff: MagicMock,
-        mock_analyze: AsyncMock,
+        mock_analyze: MagicMock,
         tmp_path: Path,
     ) -> None:
         """Failed single-file downloads should remove auto-created temp directories."""
@@ -4880,7 +4580,7 @@ def test_cloud_unknown_size_progress_filters_controls(
     metadata = _file_metadata("model.bin", size, "4 B")
     with (
         patch("fsspec.filesystem", return_value=fs),
-        patch("modelaudit.utils.sources.cloud_storage.analyze_cloud_target", new=AsyncMock(return_value=metadata)),
+        patch("modelaudit.utils.sources.cloud_storage._analyze_cloud_target", return_value=metadata),
         patch("modelaudit.utils.sources.cloud_storage.check_disk_space", return_value=(True, "")),
     ):
         result = download_from_cloud(url, cache_dir=tmp_path, use_cache=False, show_progress=True)
