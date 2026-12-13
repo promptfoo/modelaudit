@@ -52,7 +52,6 @@ from ..utils.file.detection import (
     PROTO0_1_MAX_PROBE_BYTES,
     PROTO0_1_PREFIX_TRUNCATION_ERROR_PREFIXES,
     PROTO0_1_START_BYTES,
-    PROTO0_1_TRIVIAL_LEADING_OPCODES,
     _looks_like_proto0_or_1_pickle,
 )
 from ..utils.repository_context import (
@@ -139,7 +138,6 @@ _PICKLE_SECURITY_RELEVANT_OPCODES = frozenset(
         "STACK_GLOBAL",
     }
 )
-_PICKLE_EXTENSION_OPCODES = frozenset({"EXT1", "EXT2", "EXT4"})
 # Only these argument-free operations cannot add strings or invoke user code.
 _RAW_NESTED_INERT_STACK_GAP_RE = re.compile(
     b"[^"
@@ -238,7 +236,6 @@ _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES = 8 * 1024
 _MAX_NESTED_LITERAL_SCAN_DEPTH = 8
 _RAW_NESTED_MEMO_OPCODE_RE = re.compile(rb"[pqr\x94ghj]")
 _RAW_NESTED_MEMO_GET_RE = re.compile(rb"[ghj]")
-_PROTO0_GLOBAL_OR_INST_PREFIX_WITHOUT_NEWLINE_RE = re.compile(rb"[ci][A-Za-z_][A-Za-z0-9_.]*")
 _PROTO0_NAME_OPERAND_START_RE = re.compile(rb"[ci](?=[A-Za-z_\xc2-\xf4])")
 _PROTO0_GLOBAL_NAME_START_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
 _PROTO0_GLOBAL_NAME_BYTES = _PROTO0_GLOBAL_NAME_START_BYTES | frozenset(b"0123456789.")
@@ -412,7 +409,6 @@ _PICKLE_DISCOVERY_SHORT_PROBE_BYTES = 16
 _TRUSTED_STORAGE_PICKLE_PROBE_BYTES = 4 * 1024
 _PICKLE_FRAME_OPCODE = b"\x95"
 _PICKLE_FRAME_OPCODE_BYTES = 9
-_PROTO0_1_TEXT_WHITESPACE_BYTES = b" \t\r\n"
 _PICKLE_DISCOVERY_PADDING_PROBE_BYTES = 256 * 1024
 _PICKLE_DISCOVERY_NUL_PADDING_VERIFY_CHUNK_BYTES = 64 * 1024
 # Full-member recovery has a separate ledger. An exhausted ledger never clears a failure.
@@ -3179,45 +3175,9 @@ class PyTorchZipScanner(BaseScanner):
             _looks_like_proto0_or_1_pickle(candidate, sample_is_prefix=True)
         )
 
-    @staticmethod
-    def _looks_like_truncated_proto0_or_1_operand_prefix(candidate: bytes) -> bool:
-        if candidate.startswith(b"S"):
-            if len(candidate) == 1:
-                return True
-            if candidate.startswith((b"S'", b'S"')):
-                return b"\n" not in candidate[2:]
-            return False
-        if candidate.startswith(b"P"):
-            return b"\n" not in candidate[1:]
-        if candidate.startswith((b"c", b"i")):
-            if len(candidate) == 1:
-                return True
-            if b"\n" in candidate:
-                return candidate.count(b"\n") < 2
-            return (
-                len(candidate) <= _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
-                and _PROTO0_GLOBAL_OR_INST_PREFIX_WITHOUT_NEWLINE_RE.fullmatch(candidate) is not None
-            )
-        if candidate.startswith((b"F", b"I", b"L")):
-            return b"\n" not in candidate[1:]
-        if candidate.startswith(b"V"):
-            return b"\n" not in candidate[1:]
-        if candidate.startswith(b"T"):
-            if len(candidate) < 5:
-                return True
-            declared_size = int.from_bytes(candidate[1:5], "little", signed=True)
-            return declared_size < 0 or len(candidate) - 5 < declared_size
-        if candidate.startswith(b"X"):
-            if len(candidate) < 5:
-                return True
-            declared_size = int.from_bytes(candidate[1:5], "little")
-            return len(candidate) - 5 < declared_size
-        if candidate.startswith(b"U"):
-            if len(candidate) < 2:
-                return True
-            declared_size = candidate[1]
-            return len(candidate) - 2 < declared_size
-        return False
+    _looks_like_truncated_proto0_or_1_operand_prefix = staticmethod(
+        _picklescan_api._looks_like_truncated_proto0_or_1_operand_prefix
+    )
 
     _candidate_starts_with_binary_security_opcode_requiring_existing_stack = staticmethod(
         _picklescan_api._candidate_starts_with_binary_security_opcode_requiring_existing_stack
@@ -3231,168 +3191,11 @@ class PyTorchZipScanner(BaseScanner):
         _picklescan_api._looks_like_truncated_fixed_width_pickle_operand_prefix
     )
 
-    _looks_like_truncated_security_opcode_prefix = staticmethod(
-        _picklescan_api._looks_like_truncated_security_opcode_prefix
-    )
-
     _candidate_truncates_extension_operand = staticmethod(_picklescan_api._candidate_truncates_extension_operand)
 
-    @staticmethod
-    def _has_executable_extension_opcode_before_stop(
-        candidate: bytes,
-        *,
-        fail_closed_on_truncated_extension: bool = True,
-        fail_closed_on_unknown_after_extension: bool = False,
-    ) -> bool:
-        stack: list[str] = []
-        memo: dict[str, str] = {}
-        saw_extension_opcode = False
-        parsed_after_extension = False
-
-        def push(value: str) -> None:
-            stack.append(value)
-
-        def pop() -> str:
-            return stack.pop() if stack else "other"
-
-        def pop_until_mark() -> None:
-            while stack:
-                if stack.pop() == "mark":
-                    break
-
-        def memo_key(arg: object) -> str:
-            return str(arg)
-
-        def callable_is_extension(offset_from_top: int) -> bool:
-            return len(stack) >= offset_from_top and stack[-offset_from_top] == "extension"
-
-        def last_mark_index() -> int:
-            try:
-                return len(stack) - 1 - stack[::-1].index("mark")
-            except ValueError:
-                return -1
-
-        def mark_target_is_extension() -> bool:
-            mark_index = last_mark_index()
-            return mark_index > 0 and stack[mark_index - 1] == "extension"
-
-        try:
-            for opcode, arg, _pos in pickletools.genops(candidate):
-                if opcode.name in _PICKLE_EXTENSION_OPCODES:
-                    saw_extension_opcode = True
-                    push("extension")
-                    continue
-                if saw_extension_opcode:
-                    parsed_after_extension = True
-                if opcode.name == "MARK":
-                    push("mark")
-                    continue
-                if opcode.name == "STOP":
-                    return False
-                if opcode.name == "POP":
-                    pop()
-                    continue
-                if opcode.name == "POP_MARK":
-                    pop_until_mark()
-                    continue
-                if opcode.name in {"BINPUT", "LONG_BINPUT", "PUT"}:
-                    if stack:
-                        memo[memo_key(arg)] = stack[-1]
-                    continue
-                if opcode.name == "MEMOIZE":
-                    if stack:
-                        memo[str(len(memo))] = stack[-1]
-                    continue
-                if opcode.name in {"BINGET", "LONG_BINGET", "GET"}:
-                    push(memo.get(memo_key(arg), "other"))
-                    continue
-                if opcode.name == "DUP":
-                    push(stack[-1] if stack else "other")
-                    continue
-                if opcode.name == "TUPLE":
-                    pop_until_mark()
-                    push("other")
-                    continue
-                if opcode.name in {"LIST", "DICT", "FROZENSET"}:
-                    pop_until_mark()
-                    push("other")
-                    continue
-                if opcode.name in {"APPENDS", "SETITEMS", "ADDITEMS"}:
-                    if mark_target_is_extension():
-                        return True
-                    pop_until_mark()
-                    continue
-                if opcode.name == "APPEND":
-                    if callable_is_extension(2):
-                        return True
-                    pop()
-                    continue
-                if opcode.name == "SETITEM":
-                    if callable_is_extension(3):
-                        return True
-                    pop()
-                    pop()
-                    continue
-                if opcode.name == "EMPTY_TUPLE":
-                    push("other")
-                    continue
-                if opcode.name in {"TUPLE1", "TUPLE2", "TUPLE3"}:
-                    for _ in range(int(opcode.name[-1])):
-                        pop()
-                    push("other")
-                    continue
-                if opcode.name == "REDUCE":
-                    if callable_is_extension(2):
-                        return True
-                    pop()
-                    pop()
-                    push("other")
-                    continue
-                if opcode.name == "NEWOBJ":
-                    if callable_is_extension(2):
-                        return True
-                    pop()
-                    pop()
-                    push("other")
-                    continue
-                if opcode.name == "NEWOBJ_EX":
-                    if callable_is_extension(3):
-                        return True
-                    pop()
-                    pop()
-                    pop()
-                    push("other")
-                    continue
-                if opcode.name == "OBJ":
-                    mark_index = last_mark_index()
-                    if mark_index >= 0 and mark_index + 1 < len(stack) and stack[mark_index + 1] == "extension":
-                        return True
-                    pop_until_mark()
-                    push("other")
-                    continue
-                if opcode.name == "BUILD":
-                    if callable_is_extension(2):
-                        return True
-                    pop()
-                    pop()
-                    push("other")
-                    continue
-                if opcode.stack_before:
-                    for _ in opcode.stack_before:
-                        pop()
-                if opcode.stack_after:
-                    for _ in opcode.stack_after:
-                        push("other")
-        except Exception as error:
-            if not saw_extension_opcode:
-                return False
-            message = str(error)
-            if "opcode" in message and "unknown" in message:
-                return parsed_after_extension or fail_closed_on_unknown_after_extension
-            if "pickle exhausted before seeing STOP" in message:
-                return fail_closed_on_truncated_extension
-            return True
-        return False
+    _has_executable_extension_opcode_before_stop = staticmethod(
+        _picklescan_api._has_executable_extension_opcode_before_stop
+    )
 
     @staticmethod
     def _trivial_complete_pickle_prefix_trailing_should_scan(
@@ -3414,47 +3217,9 @@ class PyTorchZipScanner(BaseScanner):
             known_size=None if known_size is None else known_size - (len(sample) - len(trailing)),
         )
 
-    @staticmethod
-    def _trivial_complete_pickle_prefix_has_ambiguous_trivial_trailing(sample: bytes) -> bool:
-        trailing = PyTorchZipScanner._trivial_complete_pickle_prefix_trailing(sample)
-        if trailing is None:
-            return False
-        candidate = trailing.lstrip(PROTO0_1_IGNORABLE_TRAILING_BYTES)
-        if not candidate:
-            return True
-        if PyTorchZipScanner._looks_like_truncated_proto0_or_1_operand_prefix(candidate):
-            return True
-        while candidate:
-            active_frame_end = 0
-            opcode_count = 0
-            saw_opcode = False
-            try:
-                for opcode, arg, pos in pickletools.genops(candidate):
-                    saw_opcode = True
-                    opcode_count += 1
-                    if pos is None:
-                        continue
-                    if opcode.name == "FRAME":
-                        if not isinstance(arg, int):
-                            return False
-                        active_frame_end = max(active_frame_end, pos + _PICKLE_FRAME_OPCODE_BYTES + arg)
-                    elif opcode.name == "STOP":
-                        if opcode_count < 2 or active_frame_end > len(candidate):
-                            return False
-                        candidate = candidate[pos + 1 :].lstrip(PROTO0_1_IGNORABLE_TRAILING_BYTES)
-                        break
-                    elif opcode.name not in PROTO0_1_TRIVIAL_LEADING_OPCODES:
-                        return False
-                else:
-                    return saw_opcode
-            except ValueError as exc:
-                exc_message = str(exc)
-                return saw_opcode and any(
-                    exc_message.startswith(error_prefix) for error_prefix in PROTO0_1_PREFIX_TRUNCATION_ERROR_PREFIXES
-                )
-            except Exception:
-                return False
-        return True
+    _trivial_complete_pickle_prefix_has_ambiguous_trivial_trailing = staticmethod(
+        _picklescan_api._trivial_complete_pickle_prefix_has_ambiguous_trivial_trailing
+    )
 
     @staticmethod
     def _trivial_complete_pickle_prefix_needs_more_bytes(sample: bytes) -> bool:
@@ -3500,8 +3265,6 @@ class PyTorchZipScanner(BaseScanner):
                 return True
             if PyTorchZipScanner._looks_like_truncated_fixed_width_pickle_operand_prefix(candidate):
                 return True
-            if PyTorchZipScanner._looks_like_truncated_security_opcode_prefix(candidate):
-                return True
             if PyTorchZipScanner._has_security_relevant_pickle_opcode(candidate):
                 return not PyTorchZipScanner._has_complete_pickle_stream_without_frame_stop_overrun(candidate)
             return any(
@@ -3510,42 +3273,27 @@ class PyTorchZipScanner(BaseScanner):
             )
         return False
 
-    @staticmethod
-    def _strip_optional_proto0_comment_prefix(candidate: bytes) -> bytes:
-        if len(candidate) >= 2 and candidate[0:1] == b"#" and candidate[1] in PROTO0_1_START_BYTES:
-            return candidate[1:]
-        return candidate
+    _strip_optional_proto0_comment_prefix = staticmethod(_picklescan_api._strip_optional_proto0_comment_prefix)
 
-    @staticmethod
-    def _trivial_complete_pickle_prefix_has_only_padding(sample: bytes) -> bool:
-        trailing = PyTorchZipScanner._trivial_complete_pickle_prefix_trailing(sample)
-        return trailing is not None and not trailing.strip(PROTO0_1_IGNORABLE_TRAILING_BYTES)
+    _trivial_complete_pickle_prefix_has_only_padding = staticmethod(
+        _picklescan_api._trivial_complete_pickle_prefix_has_only_padding
+    )
 
-    @staticmethod
-    def _complete_headerless_byte_literal_prefix_has_only_padding(sample: bytes) -> bool:
-        trailing = PyTorchZipScanner._complete_headerless_byte_literal_prefix_trailing(sample)
-        return trailing is not None and not trailing.strip(PROTO0_1_IGNORABLE_TRAILING_BYTES)
+    _complete_headerless_byte_literal_prefix_has_only_padding = staticmethod(
+        _picklescan_api._complete_headerless_byte_literal_prefix_has_only_padding
+    )
 
-    @staticmethod
-    def _trivial_complete_pickle_prefix_has_only_nul_padding(sample: bytes) -> bool:
-        trailing = PyTorchZipScanner._trivial_complete_pickle_prefix_trailing(sample)
-        return trailing is not None and bool(trailing) and not trailing.strip(b"\x00")
+    _trivial_complete_pickle_prefix_has_only_nul_padding = staticmethod(
+        _picklescan_api._trivial_complete_pickle_prefix_has_only_nul_padding
+    )
 
-    @staticmethod
-    def _trivial_complete_pickle_prefix_has_only_text_padding(sample: bytes) -> bool:
-        trailing = PyTorchZipScanner._trivial_complete_pickle_prefix_trailing(sample)
-        return trailing is not None and bool(trailing) and not trailing.strip(_PROTO0_1_TEXT_WHITESPACE_BYTES)
+    _trivial_complete_pickle_prefix_has_only_text_padding = staticmethod(
+        _picklescan_api._trivial_complete_pickle_prefix_has_only_text_padding
+    )
 
-    @staticmethod
-    def _trivial_complete_pickle_prefix_has_mixed_nonpickle_trailing(sample: bytes) -> bool:
-        trailing = PyTorchZipScanner._trivial_complete_pickle_prefix_trailing(sample)
-        if trailing is None:
-            return False
-        candidate = trailing.lstrip(PROTO0_1_IGNORABLE_TRAILING_BYTES)
-        if len(candidate) < 2 or candidate[0] in PROTO0_1_START_BYTES:
-            return False
-        first_byte = candidate[0]
-        return any(byte != first_byte and byte not in PROTO0_1_IGNORABLE_TRAILING_BYTES for byte in candidate[1:])
+    _trivial_complete_pickle_prefix_has_mixed_nonpickle_trailing = staticmethod(
+        _picklescan_api._trivial_complete_pickle_prefix_has_mixed_nonpickle_trailing
+    )
 
     @staticmethod
     def _malformed_separator_proto0_literal_has_nested_security_pickle(
@@ -3566,11 +3314,9 @@ class PyTorchZipScanner(BaseScanner):
             work_budget_remaining=work_budget_remaining,
         )
 
-    @staticmethod
-    def _looks_like_malformed_separator_run_prefix(candidate: bytes) -> bool:
-        if not candidate or candidate[0] in PROTO0_1_START_BYTES or candidate[0] in PROTO0_1_IGNORABLE_TRAILING_BYTES:
-            return False
-        return not candidate.strip(bytes([candidate[0]]))
+    _looks_like_malformed_separator_run_prefix = staticmethod(
+        _picklescan_api._looks_like_malformed_separator_run_prefix
+    )
 
     _trivial_complete_pickle_prefix_trailing = staticmethod(_picklescan_api._trivial_complete_pickle_prefix_trailing)
 
@@ -3684,15 +3430,7 @@ class PyTorchZipScanner(BaseScanner):
             work_budget_remaining=work_budget_remaining,
         )
 
-    @staticmethod
-    def _literal_arg_bytes(opcode_name: str, value: Any) -> bytes | None:
-        if isinstance(value, bytes):
-            return value
-        if isinstance(value, bytearray):
-            return bytes(value)
-        if isinstance(value, str) and opcode_name in _PROTO0_1_LITERAL_OPCODES:
-            return PyTorchZipScanner._literal_str_to_scan_bytes(value)
-        return None
+    _literal_arg_bytes = staticmethod(_picklescan_api._literal_arg_bytes)
 
     _literal_str_to_scan_bytes = staticmethod(_picklescan_api._literal_str_to_scan_bytes)
 
@@ -5011,12 +4749,9 @@ class PyTorchZipScanner(BaseScanner):
         work_budget_remaining[0] -= work_bytes
         return True
 
-    @staticmethod
-    def _consume_raw_nested_structural_parse_budget(parse_budget_remaining: list[int]) -> bool:
-        if parse_budget_remaining[0] <= 0:
-            return False
-        parse_budget_remaining[0] -= 1
-        return True
+    _consume_raw_nested_structural_parse_budget = staticmethod(
+        _picklescan_api._consume_raw_nested_structural_parse_budget
+    )
 
     @staticmethod
     def _raw_nested_proto0_global_ref_seen(
@@ -6714,14 +6449,9 @@ class PyTorchZipScanner(BaseScanner):
 
     _has_complete_extension_opcode_stream = staticmethod(_picklescan_api._has_complete_extension_opcode_stream)
 
-    @staticmethod
-    def _extension_candidate_after_exhausted_context_should_scan(candidate: bytes) -> bool:
-        return PyTorchZipScanner._has_complete_extension_opcode_stream(
-            candidate
-        ) or PyTorchZipScanner._has_executable_extension_opcode_before_stop(
-            candidate,
-            fail_closed_on_truncated_extension=False,
-        )
+    _extension_candidate_after_exhausted_context_should_scan = staticmethod(
+        _picklescan_api._extension_candidate_after_exhausted_context_should_scan
+    )
 
     @staticmethod
     def _raw_nested_binary_opcode_candidate_has_structural_signal(
@@ -8533,12 +8263,7 @@ class PyTorchZipScanner(BaseScanner):
         storage_ref = cls._storage_ref_from_protocol0_persid_text(pid_text, trusted_storage_keys)
         return storage_ref[0] if storage_ref is not None else None
 
-    @staticmethod
-    def _is_canonical_pytorch_zip_member_name(name: str) -> bool:
-        if not name or "\\" in name or name.startswith("/"):
-            return False
-        parts = name.split("/")
-        return all(part and part not in {".", ".."} for part in parts)
+    _is_canonical_pytorch_zip_member_name = staticmethod(_picklescan_api._is_canonical_pytorch_zip_member_name)
 
     @classmethod
     def _trusted_storage_keys_from_pickle_bytes(
@@ -8802,19 +8527,9 @@ class PyTorchZipScanner(BaseScanner):
                 },
             )
 
-    @staticmethod
-    def _is_ascii_decimal_digits(value: str) -> bool:
-        return value.isascii() and value.isdecimal()
+    _is_ascii_decimal_digits = staticmethod(_picklescan_api._is_ascii_decimal_digits)
 
-    @staticmethod
-    def _protocol0_persid_text_from_preview(preview: Any) -> str | None:
-        if not isinstance(preview, str) or not preview.startswith("str:") or len(preview) > 4096:
-            return None
-        try:
-            value = ast.literal_eval(preview[len("str:") :])
-        except (SyntaxError, TypeError, ValueError):
-            return None
-        return value if isinstance(value, str) else None
+    _protocol0_persid_text_from_preview = staticmethod(_picklescan_api._protocol0_persid_text_from_preview)
 
     @classmethod
     def _storage_key_from_redacted_binary_persid_preview(
