@@ -11,7 +11,7 @@ import time
 import zipfile
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from importlib.abc import MetaPathFinder
 from importlib.machinery import (
@@ -2062,7 +2062,6 @@ def _install_portable_darwin_monitor(
 ) -> None:
     original_open = os.open
     original_darwin_monitor = scan_results_cache_module._DarwinPathMonitor
-
     previous_descriptor: int | None = None
 
     def open_regular_file(path: str, _flags: int) -> int:
@@ -2071,13 +2070,9 @@ def _install_portable_darwin_monitor(
         if path != str(file_path):
             return descriptor
         # Make stale file registrations observable even when the OS recycles a descriptor.
-        if descriptor == previous_descriptor:
-            try:
-                descriptor = os.dup(descriptor)
-            finally:
-                os.close(previous_descriptor)
-        previous_descriptor = descriptor
-        return descriptor
+        with os.fdopen(descriptor, "rb") if descriptor == previous_descriptor else nullcontext() as recycled:
+            previous_descriptor = os.dup(recycled.fileno()) if recycled is not None else descriptor
+        return previous_descriptor
 
     def create_darwin_monitor(monitored_path: str, ancestor_identity: tuple[Any, ...]) -> Any:
         with monkeypatch.context() as constructor_patch:
