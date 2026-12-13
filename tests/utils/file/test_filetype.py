@@ -3492,14 +3492,30 @@ def test_detect_file_format_rejects_invalid_zlib_header_near_match(tmp_path: Pat
     assert validate_file_type(str(zlib_path)) is False
 
 
-def test_detect_file_format_tar_wrappers_preserve_tar_routing(tmp_path: Path) -> None:
-    tar_gz = tmp_path / "archive.tar.gz"
-    with tarfile.open(tar_gz, "w:gz") as archive:
+@pytest.mark.parametrize(
+    ("suffix", "mode", "codec"),
+    [
+        (".tar.gz", "w:gz", "gzip"),
+        (".TGZ", "w:gz", "gzip"),
+        (".tar.bz2", "w:bz2", "bzip2"),
+        (".tbz2", "w:bz2", "bzip2"),
+        (".tar.xz", "w:xz", "xz"),
+        (".txz", "w:xz", "xz"),
+    ],
+)
+def test_detect_file_format_tar_wrappers_preserve_tar_routing(
+    tmp_path: Path, suffix: str, mode: Literal["w:gz", "w:bz2", "w:xz"], codec: str
+) -> None:
+    path = tmp_path / f"archive{suffix}"
+    with tarfile.open(path, mode) as archive:
         add_tar_bytes(archive, "weights.bin", b"weights")
 
-    _assert_full_and_magic_format(tar_gz, "tar")
-    assert detect_format_from_extension(str(tar_gz)) == "tar"
-    assert validate_file_type(str(tar_gz)) is True
+    _assert_full_and_magic_format(path, "tar")
+    assert detect_format_from_extension(str(path)) == "tar"
+    assert validate_file_type(str(path)) is True
+    assert file_detection.validate_file_type_with_formats(str(path), codec, "tar")
+    wrong_codec = "gzip" if codec != "gzip" else "xz"
+    assert not file_detection.validate_file_type_with_formats(str(path), wrong_codec, "tar")
 
 
 def test_detect_file_format_tar_wrapper_requires_inner_tar_header(tmp_path: Path) -> None:
