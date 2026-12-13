@@ -25,30 +25,28 @@ Comparable tools: [`picklescan`](https://github.com/mmaitre314/picklescan) (pick
 
 ## Quick Start
 
-**Requires standard CPython 3.11–3.15**
+Use standard CPython 3.11–3.15. In a new directory, create a virtual environment
+and scan a small pickle you generate yourself. This example needs only the core package.
 
 ```bash
-pip install "modelaudit[all]"
-
-# Scan a file or directory
-modelaudit model.pkl
-modelaudit ./models/
-
-# Export results for CI/CD
-modelaudit model.pkl --format json --output results.json
+python -m venv .venv
+source .venv/bin/activate  # PowerShell users can run .\.venv\Scripts\Activate.ps1
+python -m pip install modelaudit
+python -c "import pickle; pickle.dump({'weights': [1, 2, 3]}, open('example.pkl', 'xb'))"
+modelaudit scan example.pkl --no-triage
 ```
 
-```
-$ modelaudit suspicious_model.pkl
+Expect one file scanned and exit code `0`. To scan your own files, replace
+`example.pkl` with a path such as `./models/`. For broader format support,
+run `python -m pip install "modelaudit[all]"` and check
+`modelaudit doctor --show-failed`. See [Installation](#installation) for platform limits.
 
-Files scanned: 1 | Issues found: 2 critical, 1 warning
-
-1. suspicious_model.pkl (pos 28): [CRITICAL] Malicious code execution attempt
-   Why: Contains os.system() call that could run arbitrary commands
-
-2. suspicious_model.pkl (pos 52): [WARNING] Dangerous pickle deserialization
-   Why: Could execute code when the model loads
-```
+For each finding, check the file location, severity and explanation. In
+`--format json` output, look for `issues[].rule_code`. If present, use
+the code with `modelaudit rules`, for example `modelaudit rules S206`.
+Review [coverage gaps](https://github.com/promptfoo/modelaudit/blob/main/docs/user/security-model.md#interpreting-an-incomplete-scan)
+before loading a model. A clean scan cannot prove a model is safe.
+See [exit codes](#exit-codes) for a [CI example](#ci-example).
 
 Scan evidence and source errors can include original credential values, including in JSON, SARIF, SBOM, and shared reports. Credential normalization remains where it affects detection, grouping, or suppression.
 
@@ -66,7 +64,9 @@ On POSIX systems, new `--output` and `--sbom` files have owner-only permissions 
 
 ## Supported Formats
 
-ModelAudit includes 45 registered scanners covering model, archive, and configuration formats:
+Use `modelaudit scan --list-scanners` to see registered scanner IDs, extensions and declared dependencies.
+Run `modelaudit doctor --show-failed` to diagnose import failures. A scanner can load with
+limited coverage when an optional dependency is missing.
 
 | Format                  | Extensions                                                                                  | Risk   |
 | ----------------------- | ------------------------------------------------------------------------------------------- | ------ |
@@ -214,6 +214,7 @@ modelaudit scan [OPTIONS] PATHS...              # Explicit scan command
 modelaudit scan --list-scanners                 # List scanner IDs for targeted scans
 modelaudit metadata [OPTIONS] PATH              # Extract model metadata safely (no deserialization by default)
 modelaudit doctor [--show-failed]               # Diagnose scanner/dependency availability
+modelaudit rules S206                           # Explain a rule by code
 modelaudit debug [--json] [--verbose]           # Environment and configuration diagnostics
 modelaudit cache [stats|clear|cleanup] [OPTIONS]
 ```
@@ -233,6 +234,7 @@ Common scan options:
 --verbose / --quiet          Control output detail
 --blacklist PATTERN          Additional patterns to flag
 --no-cache                   Disable result caching
+--no-triage                  Skip advisory AI triage when OPENAI_API_KEY is set
 --cache-dir DIR              Set cache directory for downloads and scan results
 --progress                   Force progress display
 --scanners LIST              Only run selected scanners (IDs/classes; comma-separated or repeated)
@@ -328,9 +330,23 @@ modelaudit metadata model.onnx --security-only
 
 ## Exit Codes
 
-- `0`: No security issues detected
-- `1`: Security issues detected
-- `2`: Scan errors
+For a regular scan, use the process exit code to decide whether a CI job should pass.
+
+- `0` means the enabled scanners completed without warning or critical findings. Check that the scan included the expected artifacts and scanners. A targeted scan can skip a preferred scanner and still return `0`. Look for `scanner_selection.suppressed_preferred_scanner_ids` in the JSON report.
+- `1` means warning or critical findings. Block use and review the findings. Coverage may still be incomplete.
+- `2` means an operational error, or an unsuccessful, inconclusive or empty scan without warning or critical findings. An operational error takes precedence over findings. Review any available report, check paths, permissions and scanner dependencies, then rescan.
+
+### CI example
+
+Run this as a separate step on an isolated runner. Keep reports outside the scanned directory.
+
+```bash
+modelaudit scan ./models/ --no-triage --format json --output results.json
+```
+
+Let any nonzero status fail the step. Keep the report and logs private, including on failure.
+In JSON, review `issues` and failed `checks` alongside `files_scanned`, `has_errors` and
+`incomplete_coverage`. A report can have `"success": true` and critical findings.
 
 ## Telemetry and Privacy
 
@@ -360,9 +376,6 @@ If you use `PROMPTFOO_POSTHOG_HOST` to route telemetry through a custom reverse 
 ## Output Examples
 
 ```bash
-# JSON for CI/CD pipelines
-modelaudit model.pkl --format json --output results.json
-
 # SARIF for code scanning platforms
 modelaudit model.pkl --format sarif --output results.sarif
 
@@ -401,7 +414,7 @@ Source availability and storage coverage are separate checks. A dangerous call i
 storage blocks is also inconclusive, **Pickle Discovery** lists them and identifies the
 dangerous loading call. Keep the checkpoint blocked even if all checks finish.
 
-- Run `modelaudit doctor --show-failed` to list unavailable scanners and missing optional deps.
+- Run `modelaudit doctor --show-failed` to diagnose scanner imports. Check the optional dependency notices even if every scanner loads. For example, Keras HDF5 inspection requires `h5py`.
 - Run `modelaudit debug --json` to collect environment/config diagnostics for bug reports. Inspect the raw output and remove sensitive values before sharing it.
 - Use `modelaudit cache cleanup --max-age 30` to remove stale cache entries safely.
 - If `pip` installs an older release, check `python --version` against the supported range in [Quick Start](#quick-start).
