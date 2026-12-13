@@ -243,7 +243,12 @@ _ZIP_MAGIC_SIGNATURES = (
 _TAR_BLOCK_SIZE = 512
 _TAR_EMPTY_ARCHIVE_PROBE_BYTES = 2 * _TAR_BLOCK_SIZE
 _TAR_EMPTY_ARCHIVE_MAX_VERIFY_BYTES = 10 * 1024 * 1024
-_COMPRESSED_TAR_SUFFIXES = (".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
+_COMPRESSED_TAR_SUFFIXES_BY_CODEC = {
+    "gzip": (".tar.gz", ".tgz"),
+    "bzip2": (".tar.bz2", ".tbz2"),
+    "xz": (".tar.xz", ".txz"),
+}
+_COMPRESSED_TAR_SUFFIXES = tuple(suffix for group in _COMPRESSED_TAR_SUFFIXES_BY_CODEC.values() for suffix in group)
 _TAR_FORMAT_SUFFIXES = (".tar", *_COMPRESSED_TAR_SUFFIXES)
 _TAR_USTAR_OFFSET = 257
 _TAR_USTAR_MAGIC_SIZE = 5
@@ -3198,7 +3203,9 @@ def _read_proto_varint(
     data: bytes, offset: int, end: int | None = None, *, max_bytes: int = 10
 ) -> tuple[int, int] | None:
     """Read a protobuf varint from bounded in-memory data."""
-    limit = len(data) if end is None else min(end, len(data))
+    limit = len(data)
+    if end is not None and end < limit:
+        limit = end
     value = 0
     shift = 0
     cursor = offset
@@ -10397,7 +10404,7 @@ def detect_format_from_extension(path: FilePath) -> FileFormat:
         return "directory"
 
     filename_lower = file_path.name.lower()
-    if filename_lower.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")):
+    if filename_lower.endswith(_COMPRESSED_TAR_SUFFIXES):
         return "tar"
     if file_path.suffix.lower() == ".json" and filename_lower.endswith("-symbol.json"):
         return "mxnet"
@@ -10425,31 +10432,29 @@ def validate_file_type_with_formats(
         if file_path.is_file() and file_path.stat().st_size < 4:
             return compressed_wrapper_name is None
 
-        # Handle special cases where different formats are compatible first
-        # before doing the unknown header check
-
-        # Pickle files can be stored in various ways
-        if ext_format == "pickle" and header_format in {"pickle", "zip", "jax_checkpoint"}:
-            return True
-        if (
-            ext_format == "pickle"
-            and file_path.suffix.lower() == ".joblib"
-            and header_format in _COMPRESSED_EXTENSION_CODECS.values()
-        ):
+        # These formats rely on scanner-level structural validation instead of fixed magic.
+        if ext_format in ("paddle", "flax_msgpack", "tflite", "tensorrt", "llamafile", "mxnet", "r_serialized"):
             return True
 
-        # PyTorch binary files are flexible in format
+        # These require positive identification even when generic unknown magic would be allowed.
+        if ext_format in ("safetensors", "gguf", "ggml", "tensorflow_directory", "catboost", "rknn", "torchserve_mar"):
+            return header_format == ext_format
+
+        if ext_format == "pickle":
+            if header_format in {"pickle", "zip", "jax_checkpoint"}:
+                return True
+            if file_path.suffix.lower() == ".joblib" and header_format in _COMPRESSED_EXTENSION_CODECS.values():
+                return True
+
         if ext_format == "pytorch_binary":
-            if header_format in {
-                "pytorch_binary",
-                "pickle",
-                "r_serialized",
-                "zip",
-                "unknown",  # .bin files can contain arbitrary binary data
-            }:
-                return True
-            if header_format == "onnx" and file_path.suffix.lower() == ".bin":
-                return True
+            # A .bin can hold arbitrary binary data or an ONNX model.
+            return header_format in {"pytorch_binary", "pickle", "r_serialized", "zip", "unknown"} or (
+                header_format == "onnx" and file_path.suffix.lower() == ".bin"
+            )
+
+        # Bounded probes may not distinguish these protobuf-based models.
+        if ext_format in ("onnx", "coreml"):
+            return header_format == ext_format or header_format in {"unknown", PROTOBUF_MODEL_CANDIDATE_FORMAT}
 
         # TensorFlow protobuf files (.pb extension)
         if ext_format == "protobuf" and header_format in {
@@ -10468,46 +10473,18 @@ def validate_file_type_with_formats(
                 return True
             return _is_tensorflow_metagraph_file(path)
 
-        # PMML files are XML-based with <PMML> tag detection
-        if ext_format == "pmml" and header_format == "pmml":
-            return True
-
-        # OpenVINO IR XML can be identified structurally by the dedicated scanner
-        # even when bounded magic-byte detection returns unknown for normal XML.
         if ext_format == "openvino":
             return header_format in {"openvino", "unknown"}
 
-        if ext_format == "torchserve_mar":
-            return header_format == "torchserve_mar"
-
-        # ZIP files can have various extensions (.zip, .pt, .pth, .ckpt, .ptl, .pte)
-        if header_format == "zip" and ext_format in {
-            "zip",
-            "pickle",
-            "pytorch_binary",
-            "executorch",
-        }:
-            return True
-
-        # TAR-backed NeMo artifacts remain valid under either declared container suffix.
         if ext_format == "tar":
-            filename_lower = Path(path).name.lower()
-            if filename_lower.endswith((".tar.gz", ".tgz")):
-                return header_format in {"tar", "nemo"} or (
-                    header_format == "gzip"
-                    and _detect_tar_route(path, allow_incomplete_generic_tar_route=True) is not None
-                )
-            if filename_lower.endswith((".tar.bz2", ".tbz2")):
-                return header_format in {"tar", "nemo"} or (
-                    header_format == "bzip2"
-                    and _detect_tar_route(path, allow_incomplete_generic_tar_route=True) is not None
-                )
-            if filename_lower.endswith((".tar.xz", ".txz")):
-                return header_format in {"tar", "nemo"} or (
-                    header_format == "xz"
-                    and _detect_tar_route(path, allow_incomplete_generic_tar_route=True) is not None
-                )
-            return header_format in {"tar", "nemo"}
+            if header_format in {"tar", "nemo"}:
+                return True
+            suffixes = _COMPRESSED_TAR_SUFFIXES_BY_CODEC.get(header_format)
+            return (
+                suffixes is not None
+                and file_path.name.lower().endswith(suffixes)
+                and _detect_tar_route(path, allow_incomplete_generic_tar_route=True) is not None
+            )
 
         # Standalone compressed wrappers must match their declared codecs.
         if ext_format == "compressed":
@@ -10538,110 +10515,30 @@ def validate_file_type_with_formats(
                 return True
             return _is_valid_executorch_binary(path) and not zipfile.is_zipfile(path)
 
-        # Keras files can be either ZIP (Keras 3.x) or HDF5 (legacy Keras)
-        if ext_format == "keras":
-            return header_format in {"zip", "hdf5"} or find_hdf5_signature_offset(path) is not None
+        # Legacy Keras uses HDF5. Keras 3 also accepts ZIP.
+        if ext_format in ("keras", "hdf5"):
+            return (
+                header_format == "hdf5"
+                or (ext_format == "keras" and header_format == "zip")
+                or find_hdf5_signature_offset(path) is not None
+            )
 
-        # HDF5 files should always match
-        if ext_format == "hdf5":
-            return header_format == "hdf5" or find_hdf5_signature_offset(path) is not None
-
-        # SafeTensors files should always match
-        if ext_format == "safetensors":
-            return header_format == "safetensors"
-
-        # GGUF/GGML files should match their format
-        if ext_format in {"gguf", "ggml"}:
-            return header_format == ext_format
-
-        # ONNX files (Protocol Buffer format - difficult to detect reliably)
-        if ext_format == "onnx":
-            return header_format in {"onnx", "unknown", PROTOBUF_MODEL_CANDIDATE_FORMAT}
-
-        # NumPy files (.npy should match, .npz is ZIP by design)
         if ext_format == "numpy":
-            # .npz files are ZIP archives containing multiple .npy files
-            # This is the standard NumPy compressed format, not spoofing
-            # Use case-insensitive suffix check to handle MODEL.NPZ, model.Npz, etc.
-            file_path = Path(path)
-            if file_path.suffix.lower() == ".npz":
-                return header_format in {"zip", "numpy"}
-            return header_format == "numpy"
+            return header_format == "numpy" or (file_path.suffix.lower() == ".npz" and header_format == "zip")
 
-        # skops files are ZIP containers by design.
         if ext_format == "skops":
             return header_format in {"skops", "zip"}
 
-        # PaddlePaddle files: .pdmodel files are protobuf serialised program
-        # descriptors and .pdiparams files are raw binary weight tensors.
-        # Neither format has distinctive magic bytes, so magic-based
-        # detection legitimately returns "unknown".  Accept that.
-        if ext_format == "paddle":
-            return True
-
-        # Flax msgpack files (less strict validation)
-        if ext_format == "flax_msgpack":
-            return True  # Hard to validate msgpack format reliably
-
-        # TensorFlow directories are special case
-        if ext_format == "tensorflow_directory":
-            return header_format == "tensorflow_directory"
-
-        # TensorFlow Lite files
-        if ext_format == "tflite":
-            return True  # TFLite format can be complex to validate
-
-        if ext_format == "tensorrt":
-            return True  # TensorRT engine files have complex binary format
-
-        # CatBoost native .cbm files are expected to have CBM1 header.
-        if ext_format == "catboost":
-            return header_format == "catboost"
-
-        # CNTK .dnn/.cmf signatures are marker-based and validated via bounded reads.
         if ext_format == "cntk":
-            cntk_prefix = read_magic_bytes(path, _CNTK_SIGNATURE_READ_BYTES)
-            return _is_cntk_signature(cntk_prefix)
-
-        # RKNN files require RKNN signature bytes.
-        if ext_format == "rknn":
-            return header_format == "rknn"
-
+            return _is_cntk_signature(read_magic_bytes(path, _CNTK_SIGNATURE_READ_BYTES))
         if ext_format == "torch7":
-            torch7_prefix = read_magic_bytes(path, _TORCH7_SIGNATURE_READ_BYTES)
-            return _is_torch7_signature(torch7_prefix)
-
-        # LightGBM native formats are validated with strict marker heuristics.
+            return _is_torch7_signature(read_magic_bytes(path, _TORCH7_SIGNATURE_READ_BYTES))
         if ext_format == "lightgbm":
-            lightgbm_prefix = read_magic_bytes(path, _LIGHTGBM_SIGNATURE_READ_BYTES)
-            return _is_lightgbm_signature(lightgbm_prefix)
+            return _is_lightgbm_signature(read_magic_bytes(path, _LIGHTGBM_SIGNATURE_READ_BYTES))
 
-        # Llamafiles are executable wrappers; scanner-level checks validate markers.
-        if ext_format == "llamafile":
-            return True
-
-        # MXNet params and symbol JSON artifacts rely on strict scanner-level
-        # structural checks rather than magic-byte signatures.
-        if ext_format == "mxnet":
-            return True
-
-        # CoreML .mlmodel files are protobuf-encoded with no stable magic bytes.
-        # Structural validation is performed by the dedicated scanner.
-        if ext_format == "coreml":
-            return header_format in {"coreml", "unknown", PROTOBUF_MODEL_CANDIDATE_FORMAT}
-
-        # R serialized workspace/data files may be uncompressed or wrapped;
-        # extension-based intent is authoritative for static scanning.
-        if ext_format == "r_serialized":
-            if header_format == "r_serialized":
-                return True
-            return True
-
-        # If header format is unknown but extension is known, this might be suspicious
-        # unless the file is very small or empty (checked after format-specific rules)
+        # Generic formats still allow unknown magic for missing or now-tiny files.
         if header_format == "unknown":
-            file_path = Path(path)
-            return not (file_path.is_file() and file_path.stat().st_size >= 4)  # Small files are acceptable
+            return not (file_path.is_file() and file_path.stat().st_size >= 4)
 
         # Default: exact match required
         return header_format == ext_format

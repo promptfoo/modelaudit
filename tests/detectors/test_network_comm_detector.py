@@ -15,6 +15,7 @@ from modelaudit.detectors import network_comm
 from modelaudit.detectors.network_comm import NetworkCommDetector, detect_network_communication
 from modelaudit.models import ModelAuditResultModel
 from modelaudit.scanner_results import IssueSeverity
+from tests.helpers.file_creators import protobuf_bytes_field
 
 _SPACES_IMAGE_URL = "https://huggingface.co/spaces/ds4sd/demo/resolve/main/examples/sample.png"
 _README_IMAGE_FENCE = (
@@ -145,6 +146,15 @@ def _onnx_model_with_metadata(entries: dict[str, str]) -> bytes:
     )
     onnx.checker.check_model(model)
     return bytes(model.SerializeToString())
+
+
+def _scan_model_metadata(
+    model_format: str, metadata: dict[str, str], *, pickle_protocol: int | None
+) -> list[dict[str, Any]]:
+    detector = NetworkCommDetector()
+    if model_format == "pickle":
+        return detector.scan(pickle.dumps(metadata, protocol=pickle_protocol), "checkpoint.pt")
+    return detector.scan(_onnx_model_with_metadata(metadata), "model.onnx")
 
 
 def _make_dense_named_callable_history_example(binding_count: int = 76) -> str:
@@ -3168,13 +3178,7 @@ class TestNetworkCommDetector:
         self, control: str, model_format: str, protocol: int | None
     ) -> None:
         metadata = {"license": f"https://example.invalid/license/{control}payload"}
-        data = (
-            pickle.dumps(metadata, protocol=protocol)
-            if model_format == "pickle"
-            else _onnx_model_with_metadata(metadata)
-        )
-
-        findings = NetworkCommDetector().scan(data, "checkpoint.pt" if model_format == "pickle" else "model.onnx")
+        findings = _scan_model_metadata(model_format, metadata, pickle_protocol=protocol)
 
         assert any(f["type"] == "explicit_network_pattern" and f["severity"] == "CRITICAL" for f in findings)
 
@@ -3221,13 +3225,7 @@ class TestNetworkCommDetector:
     )
     @pytest.mark.parametrize("model_format", ["pickle", "onnx"])
     def test_metadata_preserves_active_or_uncertain_destinations(self, url: str, model_format: str) -> None:
-        data = (
-            pickle.dumps({"license": url}, protocol=2)
-            if model_format == "pickle"
-            else _onnx_model_with_metadata({"license": url})
-        )
-
-        findings = NetworkCommDetector().scan(data, "checkpoint.pt" if model_format == "pickle" else "model.onnx")
+        findings = _scan_model_metadata(model_format, {"license": url}, pickle_protocol=2)
 
         assert any(f["type"] == "explicit_network_pattern" and f["severity"] == "CRITICAL" for f in findings)
 
@@ -3303,13 +3301,7 @@ class TestNetworkCommDetector:
     @pytest.mark.parametrize("model_format", ["pickle", "onnx"])
     def test_commands_in_metadata_remain_actionable(self, command: str, model_format: str) -> None:
         value = f"{command} https://example.invalid/license"
-        data = (
-            pickle.dumps({"license": value}, protocol=2)
-            if model_format == "pickle"
-            else _onnx_model_with_metadata({"license": value})
-        )
-
-        findings = NetworkCommDetector().scan(data, "checkpoint.pt" if model_format == "pickle" else "model.onnx")
+        findings = _scan_model_metadata(model_format, {"license": value}, pickle_protocol=2)
 
         assert any(f["type"] == "explicit_network_pattern" and f["severity"] == "CRITICAL" for f in findings)
 
@@ -3317,13 +3309,7 @@ class TestNetworkCommDetector:
     def test_metadata_prose_can_describe_download_instructions(self, model_format: str) -> None:
         url = "https://docs.example.invalid/license"
         value = f"For download instructions, see {url}"
-        data = (
-            pickle.dumps({"docs": value}, protocol=4)
-            if model_format == "pickle"
-            else _onnx_model_with_metadata({"docs": value})
-        )
-
-        findings = NetworkCommDetector().scan(data, "checkpoint.pt" if model_format == "pickle" else "model.onnx")
+        findings = _scan_model_metadata(model_format, {"docs": value}, pickle_protocol=4)
 
         assert any(f["type"] == "url_detected" and f["url"] == url and f["severity"] == "INFO" for f in findings)
         assert not any(f["type"] == "explicit_network_pattern" for f in findings)
@@ -7839,6 +7825,27 @@ class TestNetworkCommDetector:
         data = b"notes: plain text\nendpoint=server:4444"
         findings = detector.scan(data, "model.onnx", onnx_metadata_context=True)
         assert any(f.get("port") == 4444 for f in findings)
+
+    def test_onnx_metadata_uses_only_complete_entries_and_resets_between_scans(self) -> None:
+        detector = NetworkCommDetector()
+        docs = protobuf_bytes_field(1, b"docs")
+        endpoint = protobuf_bytes_field(1, b"endpoint")
+        passive = protobuf_bytes_field(14, docs + protobuf_bytes_field(2, b"endpoint=passive.org:4444"))
+        assert detector.scan(passive, "model.onnx", onnx_metadata_context=True) == []
+
+        # The first value exceeds its entry. The last field has an incomplete length.
+        malformed = protobuf_bytes_field(14, endpoint + b"\x12\x7fhost.bad:4444")
+        # The final key wins. A 65-byte value has an ASCII 'A' length prefix before the hostname.
+        value = protobuf_bytes_field(2, b"active.org:4444".ljust(65))
+        data = malformed + protobuf_bytes_field(14, docs + value + endpoint) + b"\x72\xff"
+        findings = detector.scan(data, "model.onnx", onnx_metadata_context=True, endpoint_is_active=lambda _: False)
+        assert [(f["type"], f.get("domain"), f.get("port"), f.get("position")) for f in findings] == [
+            ("domain", "active.org", None, data.index(b"active.org")),
+            ("suspicious_port", None, 4444, None),
+        ]
+
+        fallback = detector.scan(b"endpoint=host.org:4444", "model.onnx", onnx_metadata_context=True)
+        assert [f.get("port") for f in fallback] == [4444]
 
     def test_suspicious_port_after_decimal_near_match_keeps_actual_position(self) -> None:
         data = b"arxiv:2310.06825\nserver:23\n"
