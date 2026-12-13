@@ -379,7 +379,7 @@ jobs:
       - name: Check for circular imports
         run: |
           set -euo pipefail
-          python scripts/minimal_circular_check.py
+          python scripts/check_circular_imports.py
 
   windows-tests:
     name: Windows Tests (Python 3.11, Shard ${{ matrix.shard.name }})
