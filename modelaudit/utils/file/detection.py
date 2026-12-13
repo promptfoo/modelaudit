@@ -358,6 +358,8 @@ _FLAX_MSGPACK_PROBE_MAX_KEY_BYTES = 64
 # Keep cheap top-level padding bounded without treating ordinary 1 MiB data
 # as an incomplete nested structure walk.
 _FLAX_MSGPACK_PROBE_MAX_INLINE_SCALARS = FLAX_MSGPACK_STRUCTURE_READ_BYTES
+# The complete one-byte values are positive fixints, nil, booleans and negative fixints.
+_FLAX_MSGPACK_INLINE_SCALARS = bytes(range(0x80)) + b"\xc0\xc2\xc3" + bytes(range(0xE0, 0x100))
 _FLAX_MSGPACK_PROBE_SCALAR_SIZES = {
     0xCA: 4,
     0xCB: 8,
@@ -2460,6 +2462,7 @@ def _detect_mxnet_symbol_prefix_route(
     class InvalidJSON(Exception):
         pass
 
+    decoder = json.JSONDecoder()
     root_array_keys: set[str] = set()
     saw_root_nodes_key = False
     saw_mxnet_heads_shape = False
@@ -2494,7 +2497,7 @@ def _detect_mxnet_symbol_prefix_route(
         if end_offset - offset > _MXNET_SYMBOL_MAX_KEY_BYTES:
             return None, end_offset
         try:
-            value = json.JSONDecoder().decode(prefix[offset:end_offset].decode("utf-8"))
+            value = decoder.decode(prefix[offset:end_offset].decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise InvalidJSON from exc
         return (value if isinstance(value, str) else None), end_offset
@@ -2539,9 +2542,11 @@ def _detect_mxnet_symbol_prefix_route(
         if marker == ord('"'):
             return skip_string(offset)
         for literal in (b"true", b"false", b"null", b"NaN", b"Infinity", b"-Infinity"):
+            if marker != literal[0]:
+                continue
             if prefix.startswith(literal, offset):
                 return offset + len(literal)
-            if literal.startswith(prefix[offset:]):
+            if len(prefix) - offset < len(literal) and literal.startswith(prefix[offset:]):
                 raise IncompleteJSON
         if offset + 1 == len(prefix) and prefix[offset] == ord("-"):
             raise IncompleteJSON
@@ -7452,13 +7457,18 @@ def _classify_bounded_tensorflow_protobuf(path: Path, file_size: int) -> _Tensor
         return "unknown"
 
 
+def _has_non_source_control_bytes(payload: bytes) -> bool:
+    # Search in native code for each disallowed byte instead of iterating over the file in Python.
+    return any(control in payload for control in _CONTENT_ROUTE_NON_SOURCE_CONTROL_BYTES)
+
+
 def _has_bounded_non_source_control_signal(file_path: Path, file_size: int) -> bool:
     """Return whether a bounded prefix contains bytes invalid in ordinary source text."""
     try:
         payload = read_magic_bytes(str(file_path), min(file_size, _CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES))
     except OSError:
         return False
-    return any(byte in _CONTENT_ROUTE_NON_SOURCE_CONTROL_BYTES for byte in payload)
+    return _has_non_source_control_bytes(payload)
 
 
 def _detect_renamed_tensorflow_protobuf(
@@ -8352,11 +8362,6 @@ def _skip_msgpack_probe_value_after_marker(
         _skip_msgpack_probe_value(stream, file_size, remaining_nodes, depth + 1)
 
 
-def _is_inline_msgpack_probe_scalar(marker: int) -> bool:
-    """Return whether a marker is a complete single-byte scalar value."""
-    return marker <= 0x7F or marker >= 0xE0 or marker in {0xC0, 0xC2, 0xC3}
-
-
 def _read_msgpack_probe_map_count_after_marker(stream: BinaryIO, marker: int) -> int | None:
     if 0x80 <= marker <= 0x8F:
         return marker & 0x0F
@@ -8432,16 +8437,29 @@ def _probe_flax_msgpack_checkpoint_stream(
     remaining_nodes = [_FLAX_ONNX_DATA_PROBE_MAX_NODES if prove_impossible_extent else _FLAX_MSGPACK_PROBE_MAX_NODES]
     inline_scalars_seen = 0
     recognized_checkpoint_root = [False]
+    peeked_until = 0
     try:
-        while stream.tell() < file_size:
+        while (offset := stream.tell()) < file_size:
+            # Probe each buffer once. Custom prefix readers enforce their own read bounds.
+            if offset >= peeked_until and type(stream) is BufferedReader:
+                window = stream.peek(1)
+                peeked_until = offset + len(window)
+                limit = min(file_size - offset, _FLAX_MSGPACK_PROBE_MAX_INLINE_SCALARS - inline_scalars_seen)
+                prefix = window[:limit]
+                count = len(prefix) - len(prefix.lstrip(_FLAX_MSGPACK_INLINE_SCALARS))
+                if count:
+                    _read_msgpack_probe_bytes(stream, count)
+                    inline_scalars_seen += count
+                    continue
+
             marker = _read_msgpack_probe_bytes(stream, 1)[0]
-            map_count = _read_msgpack_probe_map_count_after_marker(stream, marker)
-            if map_count is None and _is_inline_msgpack_probe_scalar(marker):
+            if marker in _FLAX_MSGPACK_INLINE_SCALARS:
                 inline_scalars_seen += 1
                 if inline_scalars_seen > _FLAX_MSGPACK_PROBE_MAX_INLINE_SCALARS:
                     raise _MsgpackProbeLimit
                 continue
 
+            map_count = _read_msgpack_probe_map_count_after_marker(stream, marker)
             _consume_msgpack_probe_node(remaining_nodes)
             if map_count is None:
                 _skip_msgpack_probe_value_after_marker(stream, marker, file_size, remaining_nodes, 0)
@@ -8753,6 +8771,8 @@ def _is_complete_bounded_printable_text(file_path: Path, file_size: int) -> bool
         payload = read_magic_bytes(str(file_path), file_size)
     except OSError:
         return False
+    if payload.isascii():
+        return not _has_non_source_control_bytes(payload)
     try:
         text = payload.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -8991,7 +9011,7 @@ def _is_complete_bounded_printable_text_content_owner_bytes(
 
 def _is_complete_bounded_text_payload(payload: bytes) -> bool:
     """Return whether complete bounded bytes are safe text for declared text assets."""
-    if any(byte in _CONTENT_ROUTE_NON_SOURCE_CONTROL_BYTES for byte in payload):
+    if _has_non_source_control_bytes(payload):
         return False
     return _is_complete_bounded_printable_text_content_owner_bytes(Path("vocab.txt"), len(payload), payload)
 
