@@ -8,6 +8,7 @@ from importlib.machinery import ModuleSpec
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -701,16 +702,18 @@ def test_object_dtype_numpy_malformed_reconstruct_fails_closed(tmp_path: Path) -
     )
 
 
-def test_numpy_object_reconstruction_trust_fails_closed_without_picklescan_owner_helper(
+def test_numpy_object_reconstruction_trust_fails_closed_when_owner_proof_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("modelaudit.scanners.numpy_scanner.import_only_reference_is_proven_trusted", lambda *_: False)
-    monkeypatch.setattr(
-        "modelaudit.scanners.numpy_scanner._picklescan_loaded_site_package_reference_owner_matches",
-        None,
-    )
+    from modelaudit.scanners import numpy_scanner
 
-    assert _numpy_object_reconstruction_reference_is_trusted("numpy", "dtype") is False
+    unavailable = Mock(side_effect=RuntimeError("reference proof unavailable"))
+    monkeypatch.setattr(numpy_scanner, "import_only_reference_is_proven_trusted", unavailable)
+    monkeypatch.setattr(numpy_scanner, "_loaded_site_package_reference_owner_matches", unavailable)
+
+    with pytest.warns(RuntimeWarning, match="Falling back to loaded NumPy reconstruction owner proof"):
+        assert _numpy_object_reconstruction_reference_is_trusted("numpy", "dtype") is False
+    unavailable.assert_called_with("numpy", "dtype", np.dtype)
 
 
 def test_numpy_object_reconstruction_trust_does_not_import_unloaded_reference(
@@ -936,10 +939,6 @@ def test_numpy_object_dtype_cleanup_keeps_untrusted_numpy_reconstruction_warning
     monkeypatch.setattr(
         "modelaudit.scanners.numpy_scanner.import_only_reference_is_proven_trusted",
         trust_reconstruction_origin,
-    )
-    monkeypatch.setattr(
-        "modelaudit.scanners.numpy_scanner._picklescan_loaded_site_package_reference_owner_matches",
-        None,
     )
 
     NumPyScanner._remove_validated_numpy_object_reconstruction_findings(

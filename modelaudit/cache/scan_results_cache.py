@@ -11,7 +11,6 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable
 from contextlib import ExitStack, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
@@ -23,7 +22,15 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, BinaryIO, cast
 
-import modelaudit_picklescan.call_graph as _picklescan_call_graph
+from modelaudit_picklescan.call_graph import (
+    _current_module_source_path,
+    _path_importer_resolution_context,
+    _read_candidate_fingerprint,
+    _resolution_candidate_fingerprint,
+    _resolution_context_allows_trusted_cache_population,
+    _search_path_has_untrusted_importer,
+)
+from modelaudit_picklescan.call_graph import _source_resolution_context as _picklescan_source_resolution_context
 
 from ..utils.helpers.secure_hasher import SecureFileHasher
 from ..utils.repository_context import REPOSITORY_SCAN_ROOT_CONFIG_KEY
@@ -44,58 +51,6 @@ _MAX_SOURCE_MODULE_NAME_CHARS = 4096
 _PICKLE_CALL_GRAPH_INPUT_KEYS = frozenset({"import_references", "callable_invocations"})
 _PICKLE_RESULT_METADATA_KEYS = frozenset({"pickle_report_status", "pickle_verdict", "pickle_source"})
 _ResolutionContext = tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
-_UNAVAILABLE_PICKLESCAN_RESOLUTION_CONTEXT = (
-    "modelaudit_picklescan.call_graph:unreusable:resolution-context-unavailable",
-)
-
-
-# Older independent picklescan releases must fail closed as a group instead of
-# binding an earlier, incomplete subset of the resolution helpers.
-_PICKLESCAN_RESOLUTION_HELPERS_AVAILABLE = all(
-    callable(getattr(_picklescan_call_graph, name, None))
-    for name in (
-        "_current_module_source_path",
-        "_path_importer_resolution_context",
-        "_read_candidate_fingerprint",
-        "_resolution_candidate_fingerprint",
-        "_resolution_context_allows_trusted_cache_population",
-        "_search_path_has_untrusted_importer",
-        "_source_resolution_context",
-    )
-)
-if _PICKLESCAN_RESOLUTION_HELPERS_AVAILABLE:
-    _current_module_source_path: Callable[[str], str | None] = _picklescan_call_graph._current_module_source_path
-    _path_importer_resolution_context: Callable[[Iterable[str]], tuple[str, ...]] = (
-        _picklescan_call_graph._path_importer_resolution_context
-    )
-    _resolution_context_allows_trusted_cache_population: Callable[[_ResolutionContext, _ResolutionContext], bool] = (
-        _picklescan_call_graph._resolution_context_allows_trusted_cache_population
-    )
-    _search_path_has_untrusted_importer: Callable[[Iterable[str]], bool] = (
-        _picklescan_call_graph._search_path_has_untrusted_importer
-    )
-    _picklescan_source_resolution_context = _picklescan_call_graph._source_resolution_context
-else:
-
-    def _picklescan_source_resolution_context() -> _ResolutionContext:
-        unavailable = _UNAVAILABLE_PICKLESCAN_RESOLUTION_CONTEXT
-        return unavailable, unavailable, unavailable
-
-    def _path_importer_resolution_context(_search_path: Iterable[str]) -> tuple[str, ...]:
-        return _UNAVAILABLE_PICKLESCAN_RESOLUTION_CONTEXT
-
-    def _current_module_source_path(_module_name: str) -> str | None:
-        return None
-
-    def _search_path_has_untrusted_importer(_search_path: Iterable[str]) -> bool:
-        return True
-
-    def _resolution_context_allows_trusted_cache_population(
-        _before: _ResolutionContext,
-        _after: _ResolutionContext,
-    ) -> bool:
-        return False
-
 
 AncestorEntry = tuple[str, int, int, int, int, int]
 _DARWIN_STABLE_SYMLINK_ALIASES = {
@@ -1852,7 +1807,7 @@ class ScanResultsCache:
 
     @staticmethod
     def _bounded_source_fingerprint(path: Path) -> str | None:
-        reusable, fingerprint = _picklescan_call_graph._resolution_candidate_fingerprint(path)
+        reusable, fingerprint = _resolution_candidate_fingerprint(path)
         if not reusable:
             raise ValueError("source fingerprint unavailable or candidate changed while being read")
         return fingerprint.hex() if isinstance(fingerprint, bytes) else fingerprint
@@ -1861,7 +1816,7 @@ class ScanResultsCache:
     def _bounded_read_fingerprint(path: Path, read_limit: int, require_complete: bool) -> str | None:
         if read_limit < 0 or read_limit > _CALL_GRAPH_READ_FINGERPRINT_MAX_BYTES:
             raise ValueError("read fingerprint budget is invalid")
-        reusable, fingerprint = _picklescan_call_graph._read_candidate_fingerprint(
+        reusable, fingerprint = _read_candidate_fingerprint(
             path, read_limit=read_limit, require_complete=require_complete
         )
         if not reusable:
@@ -1893,8 +1848,6 @@ class ScanResultsCache:
                     scan_result,
                 )
             )
-        if not _PICKLESCAN_RESOLUTION_HELPERS_AVAILABLE:
-            return False
         if fingerprint_metadata.get("reusable") is not True:
             return False
         if fingerprint_metadata.get("search_context") != self._source_search_context():
