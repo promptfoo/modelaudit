@@ -6,7 +6,6 @@ import ast
 import base64
 import binascii
 import hashlib
-import inspect
 import io
 import pickletools
 import re
@@ -2706,13 +2705,6 @@ class PickleScanner(BaseScanner):
 
         return None
 
-    def _standalone_scan_stream_supports_pytorch_zip_context(self) -> bool:
-        try:
-            parameters = inspect.signature(self._standalone_pickle_scanner.scan_stream).parameters
-        except (TypeError, ValueError):
-            return False
-        return "_pytorch_zip_storage_member_sizes" in parameters
-
     def _scan_standalone_stream(
         self,
         file_obj: BinaryIO,
@@ -2721,15 +2713,12 @@ class PickleScanner(BaseScanner):
         source: str,
         pytorch_zip_storage_member_sizes: Mapping[str, int] | None = None,
     ) -> ScanResult:
-        if pytorch_zip_storage_member_sizes is not None and self._standalone_scan_stream_supports_pytorch_zip_context():
-            report = self._standalone_pickle_scanner.scan_stream(
-                file_obj,
-                source=source,
-                size=file_size,
-                _pytorch_zip_storage_member_sizes=pytorch_zip_storage_member_sizes,
-            )
-        else:
-            report = self._standalone_pickle_scanner.scan_stream(file_obj, source=source, size=file_size)
+        report = self._standalone_pickle_scanner.scan_stream(
+            file_obj,
+            source=source,
+            size=file_size,
+            _pytorch_zip_storage_member_sizes=pytorch_zip_storage_member_sizes,
+        )
         result = pickle_report_to_scan_result(report, scanner_name=self.name, scanner=self)
         result.metadata["pickle_primary_engine"] = "rust"
         return result

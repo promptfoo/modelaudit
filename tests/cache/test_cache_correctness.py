@@ -3771,7 +3771,7 @@ def test_cache_resolution_context_matches_picklescan_metadata() -> None:
     }
 
 
-def test_scan_cache_rejects_resolution_metadata_without_current_picklescan_helpers(
+def test_scan_cache_rejects_resolution_metadata_when_context_probe_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3780,10 +3780,10 @@ def test_scan_cache_rejects_resolution_metadata_without_current_picklescan_helpe
 
     assert _store_and_lookup(cache, file_path, scan_result, version_context) is not None
 
-    monkeypatch.setattr(
-        "modelaudit.cache.scan_results_cache._PICKLESCAN_RESOLUTION_HELPERS_AVAILABLE",
-        False,
-    )
+    def unavailable_context() -> None:
+        raise RuntimeError("resolution context unavailable")
+
+    monkeypatch.setattr(scan_results_cache_module, "_picklescan_source_resolution_context", unavailable_context)
 
     assert cache.get_cached_result(str(file_path), version_context=version_context) is None
 

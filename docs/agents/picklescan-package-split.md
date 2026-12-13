@@ -102,11 +102,10 @@ Report semantics keep these concepts separate:
 - Embedded-pickle wrapper scanners (`pytorch_zip`, `joblib`, `numpy`, and
   `executorch`) call the public `scan_stream(..., source=...)` API and preserve
   archive-member context in result locations/details.
-- When a root scan has multiple dispatch entries and the installed standalone
-  package exposes `shared_source_sensitive_caches()`, it reuses source-validated
-  call-graph analysis across those entries. Changed sources are refreshed
-  before a later report, and changes observed by final validation fail closed;
-  older supported installs scan correctly without this optimization.
+- Root scans with multiple dispatch entries use
+  `shared_source_sensitive_caches()` to reuse call-graph analysis across
+  entries. Before producing each later report, PickleScan refreshes changed
+  sources and fails closed if final validation observes a change.
 - CI lints, type-checks, tests, builds, and smoke-installs both the root
   `modelaudit` distribution and the standalone `modelaudit-picklescan`
   distribution. Root wheel smoke tests install the local standalone wheel via

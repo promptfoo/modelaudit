@@ -17,15 +17,9 @@ from typing import Any, Literal, TypeVar
 
 from pydantic import AnyUrl, BaseModel
 
-try:
-    from modelaudit_picklescan import shared_source_sensitive_caches
-except ImportError:
-
-    @contextmanager
-    def shared_source_sensitive_caches() -> Iterator[None]:
-        """Preserve compatibility with older independently versioned picklescan installs."""
-        yield
-
+# PickleScan snapshots trusted interpreter modules after Pydantic loads.
+# isort: split
+from modelaudit_picklescan import shared_source_sensitive_caches
 
 import modelaudit.core_results as core_results
 from modelaudit.finding_identity import preserve_finding_identity
