@@ -54,37 +54,6 @@ class ConsoleProgressReporter(ProgressReporter):
         self._byte_pbar: tqdm | None = None
         self._item_pbar: tqdm | None = None
 
-    def _create_byte_progress_bar(self, stats: ProgressStats) -> "tqdm | None":
-        """Create byte-level progress bar."""
-        if not self.use_tqdm or not self.show_bytes or stats.total_bytes <= 0:
-            return None
-
-        return tqdm(
-            total=stats.total_bytes,
-            desc="Bytes",
-            unit="B" if self.unit_scale else "bytes",
-            unit_scale=self.unit_scale,
-            unit_divisor=1024,
-            disable=False,
-            ncols=80,
-            leave=True,
-        )
-
-    def _create_item_progress_bar(self, stats: ProgressStats) -> "tqdm | None":
-        """Create item-level progress bar."""
-        if not self.use_tqdm or not self.show_items or stats.total_items <= 0:
-            return None
-
-        return tqdm(
-            total=stats.total_items,
-            desc="Items",
-            unit="item" if not self.unit_scale else "",
-            unit_scale=self.unit_scale,
-            disable=False,
-            ncols=80,
-            leave=True,
-        )
-
     def _update_progress_bar_desc(self, pbar: "tqdm", stats: ProgressStats) -> None:
         """Update progress bar description with current phase and item."""
         desc_parts = [stats.current_phase.value.capitalize()]
@@ -103,61 +72,49 @@ class ConsoleProgressReporter(ProgressReporter):
 
     def report_progress(self, stats: ProgressStats) -> None:
         """Report progress statistics."""
-        # Create progress bars if they don't exist and we have totals
-        if self._byte_pbar is None and self.show_bytes and stats.total_bytes > 0:
-            self._byte_pbar = self._create_byte_progress_bar(stats)
+        if self.use_tqdm and self._byte_pbar is None and self.show_bytes and stats.total_bytes > 0:
+            self._byte_pbar = tqdm(
+                total=stats.total_bytes,
+                desc="Bytes",
+                unit="B" if self.unit_scale else "bytes",
+                unit_scale=self.unit_scale,
+                unit_divisor=1024,
+                disable=False,
+                ncols=80,
+                leave=True,
+            )
+        if self.use_tqdm and self._item_pbar is None and self.show_items and stats.total_items > 0:
+            self._item_pbar = tqdm(
+                total=stats.total_items,
+                desc="Items",
+                unit="" if self.unit_scale else "item",
+                unit_scale=self.unit_scale,
+                disable=False,
+                ncols=80,
+                leave=True,
+            )
 
-        if self._item_pbar is None and self.show_items and stats.total_items > 0:
-            self._item_pbar = self._create_item_progress_bar(stats)
+        for bar, by_bytes in ((self._byte_pbar, True), (self._item_pbar, False)):
+            if bar is None:
+                continue
+            if by_bytes:
+                bar.n = min(stats.bytes_processed, stats.total_bytes)
+            else:
+                bar.n = min(stats.items_processed, stats.total_items)
+            self._update_progress_bar_desc(bar, stats)
 
-        # Update byte progress bar
-        if self._byte_pbar is not None:
-            # Update to current position
-            current_pos = min(stats.bytes_processed, stats.total_bytes)
-            self._byte_pbar.n = current_pos
-
-            # Update description
-            self._update_progress_bar_desc(self._byte_pbar, stats)
-
-            # Add performance metrics to postfix
             postfix = {}
-            if self.show_speed and stats.bytes_per_second > 0:
-                speed_str = stats.format_bytes(int(stats.bytes_per_second)) + "/s"
-                postfix["Speed"] = speed_str
-
+            if self.show_speed:
+                rate = stats.bytes_per_second if by_bytes else stats.items_per_second
+                if rate > 0:
+                    speed = stats.format_bytes(int(rate)) if by_bytes else f"{rate:.1f}"
+                    postfix["Speed"] = f"{speed}/s"
             if self.show_eta and stats.estimated_time_remaining > 0:
-                eta_str = stats.format_time(stats.estimated_time_remaining)
-                postfix["ETA"] = eta_str
-
+                postfix["ETA"] = stats.format_time(stats.estimated_time_remaining)
             if postfix:
-                self._byte_pbar.set_postfix(postfix)
+                bar.set_postfix(postfix)
+            bar.refresh()
 
-            self._byte_pbar.refresh()
-
-        # Update item progress bar
-        if self._item_pbar is not None:
-            # Update to current position
-            current_pos = min(stats.items_processed, stats.total_items)
-            self._item_pbar.n = current_pos
-
-            # Update description
-            self._update_progress_bar_desc(self._item_pbar, stats)
-
-            # Add performance metrics to postfix
-            postfix = {}
-            if self.show_speed and stats.items_per_second > 0:
-                postfix["Speed"] = f"{stats.items_per_second:.1f}/s"
-
-            if self.show_eta and stats.estimated_time_remaining > 0:
-                eta_str = stats.format_time(stats.estimated_time_remaining)
-                postfix["ETA"] = eta_str
-
-            if postfix:
-                self._item_pbar.set_postfix(postfix)
-
-            self._item_pbar.refresh()
-
-        # If no progress bars, fall back to simple text updates
         if not self.use_tqdm:
             self._print_simple_progress(stats)
 

@@ -2,15 +2,13 @@ import hashlib
 import logging
 import os
 import re
-
-# Progress tracking imports with circular dependency detection
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
-from typing import Any, ClassVar, Final, Literal
+from typing import Any, ClassVar, Final
 
 from ..analysis.unified_context import UnifiedMLContext
 from ..scanner_results import (
@@ -33,18 +31,12 @@ from ..utils.helpers.interrupt_handler import check_interrupted
 from ._evidence_redaction import redact_evidence_string, redact_untrusted_error_message
 from .rule_mapper import get_embedded_code_rule_code, get_network_rule_code, get_secret_rule_code
 
-# Progress tracking imports with circular dependency detection
-PROGRESS_AVAILABLE = False
-ProgressTracker = None
-
-# Try to import progress tracking, handle circular import gracefully
 try:
-    from ..progress import ProgressTracker  # type: ignore
-
-    PROGRESS_AVAILABLE = True
+    from ..progress import ProgressTracker
 except (ImportError, RecursionError):
-    # Keep None values to indicate unavailable
-    pass
+    ProgressTracker = None  # type: ignore[assignment, misc]
+
+PROGRESS_AVAILABLE = ProgressTracker is not None
 
 # Configure logging
 logger = logging.getLogger("modelaudit.scanners")
@@ -1689,41 +1681,13 @@ class BaseScanner(ABC):
         """
         check_interrupted()
 
-    def _initialize_progress_tracker(self) -> None:
-        """Initialize progress tracker for this scanner."""
-        if self._enable_progress and ProgressTracker:
-            self.progress_tracker = ProgressTracker()  # type: ignore
+    def _ensure_progress_tracker(self) -> Any | None:
+        """Create a tracker on demand or reuse one supplied by the caller."""
+        if PROGRESS_AVAILABLE and self._enable_progress and not self.progress_tracker and ProgressTracker is not None:
+            self.progress_tracker = ProgressTracker()
             logger.debug(f"Progress tracker initialized for {self.name} scanner")
+        return self.progress_tracker
 
-    def _setup_progress_for_file(self, path: str) -> None:
-        """Setup progress tracking for a specific file."""
-        if self.progress_tracker and PROGRESS_AVAILABLE:
-            file_size = self.get_file_size(path)
-            self.progress_tracker.stats.total_bytes = file_size
-            # Import locally to avoid circular import but ensure type safety
-            from ..progress import ProgressPhase
-
-            self.progress_tracker.set_phase(ProgressPhase.INITIALIZING, f"Starting scan: {path}")
-
-    def _prepare_progress_for_scan(self, path: str) -> None:
-        """Initialize progress tracking and set up file-level progress state."""
-        self.current_file_path = path
-
-        if PROGRESS_AVAILABLE and self._enable_progress and not self.progress_tracker:
-            self._initialize_progress_tracker()
-
-        if self.progress_tracker:
-            self._setup_progress_for_file(path)
-
-    def _finalize_progress_for_scan(self, error: Exception | None = None) -> None:
-        """Complete progress tracking or report a scan error."""
-        if error is None:
-            self._complete_progress()
-            return
-
-        self._report_progress_error(error)
-
-    # All progress tracking methods disabled to fix CI circular import issues
     def _update_progress_bytes(self, bytes_processed: int, current_item: str = "") -> None:
         """Update progress with bytes processed."""
         if self.progress_tracker:
@@ -1776,14 +1740,20 @@ class BaseScanner(ABC):
         This is a wrapper around the scan method that provides progress tracking.
         Subclasses should override scan() but can call this method for progress support.
         """
-        self._prepare_progress_for_scan(path)
+        self.current_file_path = path
+        tracker = self._ensure_progress_tracker()
+        if tracker and PROGRESS_AVAILABLE:
+            tracker.stats.total_bytes = self.get_file_size(path)
+            from ..progress import ProgressPhase
+
+            tracker.set_phase(ProgressPhase.INITIALIZING, f"Starting scan: {path}")
 
         try:
             result = self.scan(path)
-            self._finalize_progress_for_scan()
+            self._complete_progress()
             return result
         except Exception as e:
-            self._finalize_progress_for_scan(e)
+            self._report_progress_error(e)
             raise
 
     def get_progress_stats(self) -> dict[str, Any] | None:
@@ -1794,24 +1764,13 @@ class BaseScanner(ABC):
 
     def add_progress_reporter(self, reporter: Any) -> None:
         """Add a progress reporter to this scanner."""
-        self._add_progress_observer("add_reporter", reporter)
+        if tracker := self._ensure_progress_tracker():
+            tracker.add_reporter(reporter)
 
     def add_progress_callback(self, callback: Any) -> None:
         """Add a progress callback to this scanner."""
-        self._add_progress_observer("add_callback", callback)
-
-    def _add_progress_observer(
-        self,
-        method_name: Literal["add_reporter", "add_callback"],
-        observer: Any,
-    ) -> None:
-        """Attach a progress reporter or callback, initializing tracking if needed."""
-        # Initialize progress tracker if not already done
-        if PROGRESS_AVAILABLE and self._enable_progress and not self.progress_tracker:
-            self._initialize_progress_tracker()
-
-        if self.progress_tracker:
-            getattr(self.progress_tracker, method_name)(observer)
+        if tracker := self._ensure_progress_tracker():
+            tracker.add_callback(callback)
 
     def extract_metadata(self, file_path: str) -> dict[str, Any]:
         """Extract metadata from model file. Override in subclasses for format-specific extraction."""

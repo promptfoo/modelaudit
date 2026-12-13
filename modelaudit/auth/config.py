@@ -52,40 +52,48 @@ def _normalize_api_hostname(hostname: str) -> str:
     return ascii_hostname
 
 
-def _authority_from_config_value(value: str, *, allow_host_only: bool) -> tuple[str, int | None] | None:
-    """Normalize a configured hostname or base URL to an authority."""
-    candidate = value.strip()
+def _parse_api_authority(api_host: str) -> tuple[str, int | None]:
+    """Validate a stripped HTTPS base URL, retaining whether a port was specified."""
     if (
-        not candidate
-        or "\\" in candidate
-        or "%" in candidate
-        or any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in candidate)
+        not api_host
+        or "\\" in api_host
+        or "%" in api_host
+        or any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in api_host)
     ):
-        return None
+        raise ValueError("API host for bearer-token authentication must be a valid HTTPS URL")
 
     try:
-        has_scheme = "://" in candidate
-        parsed = urlparse(candidate if has_scheme else f"//{candidate}")
+        parsed = urlparse(api_host)
+        hostname = _normalize_api_hostname(parsed.hostname) if parsed.hostname else None
         port = parsed.port
-    except ValueError:
+    except ValueError as error:
+        raise ValueError("API host for bearer-token authentication must be a valid HTTPS URL") from error
+
+    if parsed.scheme.lower() != "https":
+        raise ValueError("API host for bearer-token authentication must use HTTPS")
+
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("API host for bearer-token authentication must not include credentials")
+
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        raise ValueError("API host for bearer-token authentication must be a base API URL")
+
+    if hostname is None:
+        raise ValueError("API host for bearer-token authentication must include a hostname")
+    if parsed.netloc.endswith(":") or port == 0:
+        raise ValueError("API host for bearer-token authentication must include a valid port")
+    return hostname, port
+
+
+def _authority_from_config_value(value: str, *, allow_host_only: bool) -> tuple[str, int | None] | None:
+    """Only bare allowlist hosts can authorize any port."""
+    candidate = value.strip()
+    if not candidate:
         return None
 
-    if (
-        parsed.hostname is None
-        or (parsed.scheme and parsed.scheme.lower() != "https")
-        or parsed.username is not None
-        or parsed.password is not None
-        or "@" in parsed.netloc
-        or parsed.path not in ("", "/")
-        or parsed.params
-        or parsed.query
-        or parsed.fragment
-        or port == 0
-        or parsed.netloc.endswith(":")
-    ):
-        return None
+    has_scheme = "://" in candidate
     try:
-        hostname = _normalize_api_hostname(parsed.hostname)
+        hostname, port = _parse_api_authority(candidate if has_scheme else f"https://{candidate}")
     except ValueError:
         return None
     if allow_host_only and not has_scheme and port is None:
@@ -126,39 +134,8 @@ def _is_trusted_api_host(hostname: str, port: int) -> bool:
 
 def validate_api_host_for_bearer_auth(api_host: str) -> str:
     """Return a normalized caller-selected or persisted HTTPS API host."""
-    stripped_host = api_host.strip()
-    if (
-        not stripped_host
-        or "\\" in stripped_host
-        or "%" in stripped_host
-        or any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in stripped_host)
-    ):
-        raise ValueError("API host for bearer-token authentication must be a valid HTTPS URL")
-
-    try:
-        parsed = urlparse(stripped_host)
-        hostname = _normalize_api_hostname(parsed.hostname) if parsed.hostname else None
-        port = parsed.port
-    except ValueError as error:
-        raise ValueError("API host for bearer-token authentication must be a valid HTTPS URL") from error
-
-    if parsed.scheme.lower() != "https":
-        raise ValueError("API host for bearer-token authentication must use HTTPS")
-
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        raise ValueError("API host for bearer-token authentication must not include credentials")
-
-    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
-        raise ValueError("API host for bearer-token authentication must be a base API URL")
-
-    if hostname is None:
-        raise ValueError("API host for bearer-token authentication must include a hostname")
-    if parsed.netloc.endswith(":"):
-        raise ValueError("API host for bearer-token authentication must include a valid port")
-    if port == 0:
-        raise ValueError("API host for bearer-token authentication must include a valid port")
-    normalized_port_number = port or 443
-    if not _is_trusted_api_host(hostname, normalized_port_number):
+    hostname, port = _parse_api_authority(api_host.strip())
+    if not _is_trusted_api_host(hostname, port or 443):
         raise ValueError(
             "API host for bearer-token authentication must be a trusted Promptfoo API host "
             f"or explicitly configured through {API_HOST_ALLOWED_HOSTS_ENV}, MODELAUDIT_API_HOST, or API_HOST"

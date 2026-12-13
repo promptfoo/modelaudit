@@ -434,6 +434,26 @@ def test_slack_default_host_uses_pinned_https(monkeypatch: pytest.MonkeyPatch) -
     assert payload["attachments"][0]["text"] == "scan finished"
 
 
+def test_disabled_slack_progress_consumes_the_interval_before_delivery() -> None:
+    stats = _stats()
+    hook = SlackProgressHook("scan", "https://hooks.slack.com/services/token", min_interval=2)
+    with (
+        patch("modelaudit.progress.hooks.time") as clock,
+        patch("modelaudit.progress.hooks._post_progress_payload") as post,
+    ):
+        hook.disable()
+        clock.time.return_value = 100
+        hook.on_progress(stats)
+        hook.enable()
+        clock.time.return_value = 101
+        hook.on_progress(stats)
+        post.assert_not_called()
+        clock.time.return_value = 102
+        hook.on_progress(stats)
+        post.assert_called_once()
+    assert "50.0% complete" in post.call_args.kwargs["payload"]["attachments"][0]["text"]
+
+
 def test_slack_custom_host_allowed_by_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MODELAUDIT_PROGRESS_WEBHOOK_ALLOWED_HOSTS", "hooks.example.net")
     monkeypatch.setattr("socket.getaddrinfo", lambda *_args, **_kwargs: _address_info())

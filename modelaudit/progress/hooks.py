@@ -505,6 +505,15 @@ class ProgressHook(ABC):
         """
         self.name = name
         self.enabled = True
+        self._last_progress_time = 0.0
+
+    def _progress_due(self, interval: float) -> bool:
+        """Consume the interval before attempting a periodic notification."""
+        now = time.time()
+        if now - self._last_progress_time >= interval:
+            self._last_progress_time = now
+            return True
+        return False
 
     @abstractmethod
     def on_start(self, stats: ProgressStats) -> None:
@@ -594,16 +603,6 @@ class WebhookProgressHook(ProgressHook):
         self.retry_attempts = retry_attempts
         self.min_interval = min_interval
 
-        self._last_webhook_time = 0.0
-
-    def _should_send_webhook(self) -> bool:
-        """Check if enough time has passed to send another webhook."""
-        now = time.time()
-        if now - self._last_webhook_time >= self.min_interval:
-            self._last_webhook_time = now
-            return True
-        return False
-
     def _send_webhook(self, payload: dict[str, Any]) -> bool:
         """Send webhook with payload.
 
@@ -675,7 +674,7 @@ class WebhookProgressHook(ProgressHook):
 
     def on_progress(self, stats: ProgressStats) -> None:
         """Called on progress updates."""
-        if self._should_send_webhook():
+        if self._progress_due(self.min_interval):
             payload = self._create_base_payload(stats, "progress")
             self._send_webhook(payload)
 
@@ -755,8 +754,6 @@ class EmailProgressHook(ProgressHook):
         self.send_on_error = send_on_error
         self.send_periodic = send_periodic
         self.periodic_interval = periodic_interval
-
-        self._last_periodic_email = 0.0
 
     def _send_email(self, subject: str, body: str) -> bool:
         """Send email notification.
@@ -861,14 +858,10 @@ class EmailProgressHook(ProgressHook):
 
     def on_progress(self, stats: ProgressStats) -> None:
         """Called on progress updates."""
-        if self.send_periodic:
-            now = time.time()
-            if now - self._last_periodic_email >= self.periodic_interval:
-                self._last_periodic_email = now
-
-                subject = f"ModelAudit Scan Progress - {self.name}"
-                body = f"ModelAudit scan progress update.\n\n{self._format_stats(stats)}"
-                self._send_email(subject, body)
+        if self.send_periodic and self._progress_due(self.periodic_interval):
+            subject = f"ModelAudit Scan Progress - {self.name}"
+            body = f"ModelAudit scan progress update.\n\n{self._format_stats(stats)}"
+            self._send_email(subject, body)
 
     def on_phase_change(self, old_phase: ProgressPhase, new_phase: ProgressPhase, stats: ProgressStats) -> None:
         """Called when phase changes."""
@@ -942,16 +935,6 @@ class SlackProgressHook(ProgressHook):
         self.send_on_error = send_on_error
         self.min_interval = min_interval
 
-        self._last_message_time = 0.0
-
-    def _should_send_message(self) -> bool:
-        """Check if enough time has passed to send another message."""
-        now = time.time()
-        if now - self._last_message_time >= self.min_interval:
-            self._last_message_time = now
-            return True
-        return False
-
     def _send_slack_message(self, message: str, color: str = "good") -> bool:
         """Send message to Slack.
 
@@ -999,55 +982,25 @@ class SlackProgressHook(ProgressHook):
             logger.warning(f"Failed to send Slack message from hook {self.name}: {e}")
             return False
 
-    def _format_progress_message(self, stats: ProgressStats, event_type: str) -> tuple[str, str]:
-        """Format progress statistics for Slack message.
-
-        Returns:
-            Tuple of (message, color)
-        """
-        if event_type == "start":
-            message = f"🚀 ModelAudit scan started\nPhase: {stats.current_phase.value.capitalize()}"
-            color = "good"
-        elif event_type == "complete":
-            elapsed_str = stats.format_time(stats.elapsed_time)
-            message = f"✅ ModelAudit scan completed in {elapsed_str}"
-            if stats.bytes_processed > 0:
-                processed_str = stats.format_bytes(stats.bytes_processed)
-                message += f"\nProcessed: {processed_str}"
-            color = "good"
-        elif event_type == "progress":
-            parts = [f"⚡ Scan Progress: {stats.current_phase.value.capitalize()}"]
-
-            if stats.total_bytes > 0:
-                parts.append(f"📊 {stats.bytes_percentage:.1f}% complete")
-
-            if stats.bytes_per_second > 0:
-                speed_str = stats.format_bytes(int(stats.bytes_per_second))
-                parts.append(f"🚀 Speed: {speed_str}/s")
-
-            if stats.estimated_time_remaining > 0:
-                eta_str = stats.format_time(stats.estimated_time_remaining)
-                parts.append(f"⏱️ ETA: {eta_str}")
-
-            message = "\n".join(parts)
-            color = "warning"
-        else:  # error
-            message = f"❌ ModelAudit scan error in {stats.current_phase.value} phase"
-            color = "danger"
-
-        return message, color
-
     def on_start(self, stats: ProgressStats) -> None:
         """Called when scanning starts."""
         if self.send_on_start:
-            message, color = self._format_progress_message(stats, "start")
-            self._send_slack_message(message, color)
+            message = f"🚀 ModelAudit scan started\nPhase: {stats.current_phase.value.capitalize()}"
+            self._send_slack_message(message, "good")
 
     def on_progress(self, stats: ProgressStats) -> None:
         """Called on progress updates."""
-        if self._should_send_message():
-            message, color = self._format_progress_message(stats, "progress")
-            self._send_slack_message(message, color)
+        if not self._progress_due(self.min_interval):
+            return
+
+        parts = [f"⚡ Scan Progress: {stats.current_phase.value.capitalize()}"]
+        if stats.total_bytes > 0:
+            parts.append(f"📊 {stats.bytes_percentage:.1f}% complete")
+        if stats.bytes_per_second > 0:
+            parts.append(f"🚀 Speed: {stats.format_bytes(int(stats.bytes_per_second))}/s")
+        if stats.estimated_time_remaining > 0:
+            parts.append(f"⏱️ ETA: {stats.format_time(stats.estimated_time_remaining)}")
+        self._send_slack_message("\n".join(parts), "warning")
 
     def on_phase_change(self, old_phase: ProgressPhase, new_phase: ProgressPhase, stats: ProgressStats) -> None:
         """Called when phase changes."""
@@ -1057,8 +1010,10 @@ class SlackProgressHook(ProgressHook):
     def on_complete(self, stats: ProgressStats) -> None:
         """Called when scanning completes."""
         if self.send_on_complete:
-            message, color = self._format_progress_message(stats, "complete")
-            self._send_slack_message(message, color)
+            message = f"✅ ModelAudit scan completed in {stats.format_time(stats.elapsed_time)}"
+            if stats.bytes_processed > 0:
+                message += f"\nProcessed: {stats.format_bytes(stats.bytes_processed)}"
+            self._send_slack_message(message, "good")
 
     def on_error(self, error: Exception, stats: ProgressStats) -> None:
         """Called when an error occurs."""
