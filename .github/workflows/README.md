@@ -18,7 +18,7 @@ Every PR validates both packages’ release notes before reporting `CI Success`.
 
 Code PRs test GitHub's merge ref. Both Linux (Python 3.12–3.15) and Windows (Python 3.11) split the fast suite across two runners per version. Cache and workflow changes also exercise the Darwin path monitor tests on fresh Python 3.12 coverage workers with immediate temporary directory cleanup.
 
-Standalone package changes and workflow edits run the Python 3.11–3.15 pickle matrix. On Intel macOS and Windows, Python 3.14 and 3.15 run the import-statement tests in a separate required job. All other standalone lanes run those tests with the rest of the package suite.
+Standalone package changes and workflow edits run the Python 3.11–3.15 pickle matrix. Python 3.14 and 3.15 on Intel macOS and Windows, plus Python 3.12 on Intel macOS, run the import-statement tests in a separate required job. The 3.14 job runs Cargo checks once per platform. Every Python version still builds the native extension, runs the package tests and checks the installed wheel.
 
 macOS and Windows smoke-test native pickle and ONNX scanning on Python 3.14 and 3.15, and H5 scanning on 3.14. Linux nightly runs also install the HDF5 development libraries and the explicit `h5` extra on Python 3.15. Workflow changes trigger the full sharded root matrix. Dependency changes trigger a reduced NumPy matrix and an audit on the PR merge ref. Merge-group candidates run the audit again. The optional `run-slow-tests` label applies only to PRs.
 

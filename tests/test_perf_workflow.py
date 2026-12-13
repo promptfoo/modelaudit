@@ -558,12 +558,16 @@ def test_standalone_import_suite_is_required_exactly_where_split() -> None:
     assert imports["defaults"] == package["defaults"]
     assert "picklescan-imports" in jobs["ci-success"]["needs"]
     matrix = package["strategy"]["matrix"]
-    split = {(lane["os"], lane.get("python-version")) for lane in matrix["include"] if lane.get("split-imports")}
-    assert split == {("macos-15-intel", None), ("windows-latest", None)}
-    assert imports["strategy"]["matrix"] == {
-        "os": sorted(os_name for os_name, _ in split),
-        "python-version": matrix["python-version"],
+    split = {
+        (lane["os"], version)
+        for lane in matrix["include"]
+        if lane.get("split-imports")
+        for version in ([lane["python-version"]] if "python-version" in lane else matrix["python-version"])
     }
+    extra_matrix = imports["strategy"]["matrix"]
+    lanes = {(os_name, version) for os_name in extra_matrix["os"] for version in extra_matrix["python-version"]}
+    lanes.update((lane["os"], lane["python-version"]) for lane in extra_matrix["include"])
+    assert split == lanes
     module = "tests/test_call_graph_import_statements.py"
     primary = _step_by_name(package["steps"], "Run standalone package tests")
     assert primary["env"]["PYTEST_ADDOPTS"] == f"${{{{ matrix.split-imports && '--ignore={module}' || '' }}}}"

@@ -912,7 +912,12 @@ jobs:
           - { os: ubuntu-latest, python-version: "3.13" }
           # Exercise the release platform where scalar-probe timing regressed.
           - { os: macos-15-intel, python-version: "3.11", timeout-minutes: 45 }
-          - { os: macos-15-intel, python-version: "3.12", timeout-minutes: 45 }
+          - {
+              os: macos-15-intel,
+              python-version: "3.12",
+              timeout-minutes: 45,
+              split-imports: true,
+            }
     defaults: &picklescan-defaults
       run:
         shell: bash
@@ -924,11 +929,7 @@ jobs:
 
       - *pin-matrix-python
 
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install 1.85.0 --profile minimal
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-          rustup default stable
+      - *install-rust-toolchain
 
       - &cache-cargo
         name: Cache Cargo dependencies
@@ -945,25 +946,18 @@ jobs:
       - name: Check standalone package lock is in sync
         run: *check-uv-lock
 
-      - name: Check Rust scanner formatting
+      # Cargo runs outside uv with the runner's system Python. Run once per
+      # platform. Every matrix entry still builds and tests the native wheel.
+      - name: Check and test the Rust scanner
+        if: matrix.python-version == '3.14'
         run: |
-          cargo fmt --manifest-path Cargo.toml -- --check
-
-      - name: Check Rust scanner crate
-        run: |
-          cargo check --manifest-path Cargo.toml
-
-      - name: Check Rust scanner MSRV
-        run: |
-          cargo +1.85.0 check --manifest-path Cargo.toml --locked
-
-      - name: Lint Rust scanner crate
-        run: |
-          cargo clippy --manifest-path Cargo.toml --all-targets -- -D warnings
-
-      - name: Test Rust scanner crate
-        run: |
-          cargo test --manifest-path Cargo.toml
+          rustup toolchain install 1.85.0 --profile minimal
+          rustup component add rustfmt clippy
+          cargo fmt -- --check
+          cargo check
+          cargo +1.85.0 check --locked
+          cargo clippy --all-targets -- -D warnings
+          cargo test
 
       - name: Lint standalone package with Ruff
         run: uv run --project ../.. --locked --isolated --only-group lint ruff check src tests
@@ -1086,8 +1080,8 @@ jobs:
           PY
           )
 
-  # The import-statement cases account for over half the standalone test time
-  # on these runners. Keep wheel builds and Rust checks in the package job.
+  # Split the long import suite on the slower runners. Wheel builds and
+  # Rust checks stay in the package job.
   picklescan-imports:
     name: Standalone Import Tests (${{ matrix.os }}, ${{ matrix.python-version }})
     needs: changes
@@ -1099,6 +1093,8 @@ jobs:
       matrix:
         os: [macos-15-intel, windows-latest]
         python-version: *recent-python
+        include:
+          - { os: macos-15-intel, python-version: "3.12" }
     defaults: *picklescan-defaults
     steps:
       - *checkout-repo
