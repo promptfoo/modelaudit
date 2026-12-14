@@ -1102,9 +1102,10 @@ class TestXGBoostJSONScanning:
         assert XGBoostScanner._is_probable_mxnet_overlap_candidate(str(path))
         assert any("System call in JSON" in issue.message for issue in XGBoostScanner().scan(str(path)).issues)
 
-        path.write_bytes(payload.replace(b"earner", b"ea rner"))
-        assert not XGBoostScanner.can_handle(str(path))
-        assert not XGBoostScanner._is_probable_mxnet_overlap_candidate(str(path))
+        for malformed in (payload.replace(b"earner", b"ea rner"), payload.replace(b" : ", b" = ", 1)):
+            path.write_bytes(malformed)
+            assert not XGBoostScanner.can_handle(str(path))
+            assert not XGBoostScanner._is_probable_mxnet_overlap_candidate(str(path))
 
     def test_can_handle_json_detects_malicious_xgboost_after_large_prefix(self, tmp_path: Path) -> None:
         """Routing should find malicious XGBoost JSON markers beyond the first read chunk."""

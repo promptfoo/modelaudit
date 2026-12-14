@@ -1678,20 +1678,26 @@ def test_detect_oversized_renamed_mxnet_before_structure_fails_closed(
     _assert_full_magic_and_skip_format(model_path, MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT)
 
 
-def test_detect_oversized_renamed_mxnet_partial_number_token_fails_closed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("token", "rest", "expected"),
+    [
+        ("1e", "2", MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT),
+        ("-Inf", "inity", MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT),
+        ("-Inx", "inity", "unknown"),
+    ],
+)
+def test_detect_renamed_mxnet_number_at_probe_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token: str, rest: str, expected: str
 ) -> None:
-    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 128)
-    prefix = '{"padding":' + (" " * 115) + "1e"
-    assert len(prefix.encode("utf-8")) == 128
+    prefix = '{"padding":' + token.rjust(117)
+    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", len(prefix))
     model_path = tmp_path / "partial-number.jpg"
     model_path.write_text(
-        prefix + '2,"nodes":[{"op":"Custom","name":"load"}],"arg_nodes":[0],"heads":[[0,0,0]]}',
+        prefix + rest + ',"nodes":[{"op":"Custom","name":"load"}],"arg_nodes":[0],"heads":[[0,0,0]]}',
         encoding="utf-8",
     )
 
-    _assert_full_magic_and_skip_format(model_path, MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT)
+    _assert_full_magic_and_skip_format(model_path, expected)
 
 
 def test_detect_small_renamed_mxnet_value_budget_before_structure_fails_closed(tmp_path: Path) -> None:
