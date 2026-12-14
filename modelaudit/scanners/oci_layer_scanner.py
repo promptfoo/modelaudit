@@ -8,6 +8,7 @@ import shutil
 import tarfile
 import tempfile
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
@@ -272,6 +273,25 @@ class _LayerLinkResolutionState:
             return False
         self.steps += 1
         return True
+
+
+def _member_extension_matcher(extensions: set[str]) -> Callable[[str], str | None]:
+    """Match the widest registered extension, then the leftmost, even before a trailing suffix."""
+    widths = sorted({ext.count(".") for ext in extensions}, reverse=True)
+
+    def match(member_name: str) -> str | None:
+        suffixes = [suffix.lower() for suffix in Path(member_name.rstrip(" .")).suffixes]
+        if not suffixes:
+            return None
+
+        for width in widths:
+            for start in range(len(suffixes) - width + 1):
+                candidate = "".join(suffixes[start : start + width])
+                if candidate in extensions:
+                    return candidate
+        return None
+
+    return match
 
 
 def _member_extraction_failed(
@@ -587,30 +607,6 @@ class OciLayerScanner(BaseScanner):
                         metrics.ratio_exceeded = True
                         return metrics
 
-    @staticmethod
-    def _get_scannable_extension(member_name: str) -> str | None:
-        suffixes = [suffix.lower() for suffix in Path(member_name.rstrip(" .")).suffixes]
-        if not suffixes:
-            return None
-
-        scannable_extensions = get_model_extensions()
-        best_candidate: tuple[int, int, str] | None = None
-
-        for start in range(len(suffixes)):
-            for end in range(len(suffixes), start, -1):
-                candidate = "".join(suffixes[start:end])
-                if candidate not in scannable_extensions:
-                    continue
-                candidate_width = end - start
-                if (
-                    best_candidate is None
-                    or candidate_width > best_candidate[0]
-                    or (candidate_width == best_candidate[0] and start < best_candidate[1])
-                ):
-                    best_candidate = (candidate_width, start, candidate)
-
-        return best_candidate[2] if best_candidate is not None else None
-
     def _validate_layer_member_metadata(
         self,
         result: ScanResult,
@@ -620,7 +616,7 @@ class OciLayerScanner(BaseScanner):
         member: tarfile.TarInfo,
         state: _LayerMetadataState,
     ) -> tuple[bool, bool]:
-        """Return whether metadata is valid and whether member bytes should be scanned."""
+        """Return whether metadata is valid and whether to consider the member for scanning."""
         name = member.name
         temp_base = os.path.join(tempfile.gettempdir(), "extract_oci_layer")
         resolved_name, is_safe = sanitize_archive_path(name, temp_base)
@@ -741,7 +737,7 @@ class OciLayerScanner(BaseScanner):
                     rule_code="S406",
                 )
                 return False, False
-            return metadata_valid, self._get_scannable_extension(name) is not None
+            return metadata_valid, True
 
         return metadata_valid, member.isfile()
 
@@ -1171,6 +1167,7 @@ class OciLayerScanner(BaseScanner):
         layer_paths = self._collect_layer_paths(manifest_data)
 
         manifest_dir = os.path.dirname(path)
+        match_extension = _member_extension_matcher(get_model_extensions())
         scan_complete = True
         total_extracted_member_bytes = 0
         total_extraction_budget_exhausted = False
@@ -1410,7 +1407,7 @@ class OciLayerScanner(BaseScanner):
                 with tarfile.open(layer_path, "r:gz") as tar:
                     members_by_name: dict[str, tarfile.TarInfo] = {}
                     ambiguous_member_names: set[str] = set()
-                    deferred_links: list[tarfile.TarInfo] = []
+                    deferred_links: list[tuple[tarfile.TarInfo, str]] = []
                     scanned_payloads: set[tuple[int, str | None]] = set()
                     resolved_payload_cache: dict[tarfile.TarInfo, tarfile.TarInfo | None] = {}
                     resolved_member_path_cache: dict[str, tarfile.TarInfo | None] = {}
@@ -1460,10 +1457,11 @@ class OciLayerScanner(BaseScanner):
                             members_by_name[normalized_member_name] = member
                         if not should_scan_member:
                             continue
+                        matched_ext = match_extension(member.name)
                         if member.issym() or member.islnk():
-                            deferred_links.append(member)
+                            if matched_ext is not None:
+                                deferred_links.append((member, matched_ext))
                             continue
-                        matched_ext = self._get_scannable_extension(member.name)
                         outcome = self._scan_layer_payload_member(
                             tar,
                             result,
@@ -1488,8 +1486,7 @@ class OciLayerScanner(BaseScanner):
                             break
 
                     if not layer_extraction_budget_exhausted:
-                        for link_member in deferred_links:
-                            matched_ext = self._get_scannable_extension(link_member.name)
+                        for link_member, matched_ext in deferred_links:
                             payload_member = self._resolve_link_payload_member(
                                 link_member,
                                 members_by_name,
