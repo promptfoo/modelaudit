@@ -1874,6 +1874,9 @@ class Jinja2TemplateScanner(BaseScanner):
                 return "map", None
             name = target.value
             offset += 1
+        if name == "format":
+            # map("format", ...) can expand a different pattern for every item.
+            return name, None
         if name != "map":
             if name not in _ATTRIBUTE_FILTER_ARGUMENTS:
                 return None
@@ -1889,6 +1892,20 @@ class Jinja2TemplateScanner(BaseScanner):
         if name == "attr" or node.dyn_kwargs is not None:
             return name, None
         return None
+
+    def _percent_format_needs_worker(self, pattern: Any) -> bool:
+        if not isinstance(pattern, jinja2.nodes.Const):
+            return True
+        value = pattern.value
+        if not isinstance(value, str):
+            return False  # Numeric modulo.
+        # Bound regex work and decimal conversion in the parent. Dynamic fields
+        # require the worker to check the actual width and precision arguments.
+        return (
+            len(value) > 512
+            or "*" in value
+            or _percent_format_exceeds_budget(value, None, self.sandbox_render_max_output_chars)
+        )
 
     def _static_sandbox_probe_risk(self, template_content: str) -> Literal["unsafe", "unresolved", "clear"]:
         if self._template_has_static_sandbox_risk(template_content):
@@ -1912,7 +1929,15 @@ class Jinja2TemplateScanner(BaseScanner):
         }
         unresolved = False
         key: Any
-        for node in parsed.find_all((jinja2.nodes.Getattr, jinja2.nodes.Getitem, jinja2.nodes.Filter)):
+        for node in parsed.find_all(
+            (jinja2.nodes.Getattr, jinja2.nodes.Getitem, jinja2.nodes.Filter, jinja2.nodes.Mod)
+        ):
+            if isinstance(node, jinja2.nodes.Mod):
+                unresolved |= self._percent_format_needs_worker(node.left)
+                continue
+            if isinstance(node, jinja2.nodes.Filter) and node.name == "format":
+                unresolved |= self._percent_format_needs_worker(node.node)
+                continue
             if isinstance(node, jinja2.nodes.Getattr):
                 lookup, key = "attr", jinja2.nodes.Const(node.attr)
             elif isinstance(node, jinja2.nodes.Getitem):
@@ -1925,6 +1950,24 @@ class Jinja2TemplateScanner(BaseScanner):
                     continue
                 lookup, key = filter_lookup
             value = self._constant_scalar_expression_value(key)
+            # A computed key can resolve to a different value than its default.
+            # Keep checking other lookups for definite violations.
+            if not isinstance(key, jinja2.nodes.Const) and not (
+                isinstance(key, jinja2.nodes.Concat)
+                and isinstance(value, str)
+                and all(isinstance(part, jinja2.nodes.Const) for part in key.nodes)
+            ):
+                unresolved = True
+            elif (
+                isinstance(node, jinja2.nodes.Getitem)
+                and isinstance(node.node, jinja2.nodes.Dict)
+                and isinstance(value, str)
+                and any(
+                    isinstance(pair.key, jinja2.nodes.Const) and pair.key.value == value for pair in node.node.items
+                )
+            ):
+                # An existing key wins over attribute fallback, even if it starts with "_".
+                continue
             if isinstance(value, str):
                 if lookup in {"attr", "getitem"}:
                     parts = [value]
@@ -1939,14 +1982,6 @@ class Jinja2TemplateScanner(BaseScanner):
                     # Format fields can traverse attributes outside the template AST.
                     if "format" in parts or "format_map" in parts:
                         unresolved = True
-            # A computed key can resolve to a different value than its default.
-            # Keep checking other lookups for definite violations.
-            if not isinstance(key, jinja2.nodes.Const) and not (
-                isinstance(key, jinja2.nodes.Concat)
-                and isinstance(value, str)
-                and all(isinstance(part, jinja2.nodes.Const) for part in key.nodes)
-            ):
-                unresolved = True
         return "unresolved" if unresolved else "clear"
 
     def _template_ast_has_static_render_budget_risk(self, template_content: str) -> bool:

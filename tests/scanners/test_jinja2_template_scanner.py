@@ -1453,6 +1453,8 @@ class TestJinja2TemplateScannerEdgeCases:
             "{{ rows | map('attr', '_' ~ '_class__') | list }}",
             "{{ ([1]|map('int'))['gi_' ~ 'frame'].f_lineno }}",
             "{{ ([1]|map('int')).gi_code.co_name }}",
+            "{{ {'_role': 'user'}['_' ~ '_class__'].x }}",
+            "{{ {'_role': ()}['_role']['_' ~ '_class__'].x }}",
         ],
     )
     def test_unsafe_jinja_version_retains_static_analysis(
@@ -1475,7 +1477,9 @@ class TestJinja2TemplateScannerEdgeCases:
         path.write_text(
             "{{ messages[0]['role'] }} {{ config['ro' ~ 'le'] }} {{ ('ok' | attr('up' ~ 'per'))() }}"
             "{{ rows | selectattr('active') | map(attribute='person.name') | map('upper') | join('_') }}"
-            "{{ [1, 2][0:1] }} {{ {'gi_code': 1}['gi_code'] }} {{ {'format': 'json'}.format }}",
+            "{{ 7 % 3 }} {{ '%10s' % 'ok' }}"
+            "{{ [1, 2][0:1] }} {{ {'gi_code': 1}['gi_code'] }} {{ {'format': 'json'}.format }}"
+            "{{ {'_role': 'user'}['_role'] }} {{ {'_role': 'user'}['_' ~ 'role'] }}",
             encoding="utf-8",
         )
         _assert_benign_sandbox_failure_clean(Jinja2TemplateScanner(), path)
@@ -1488,6 +1492,10 @@ class TestJinja2TemplateScannerEdgeCases:
             "{{ rows | join(',', key) }}",
             "{{ rows | unique(**options) | list }}",
             "{{ rows | map(*args) | list }}",
+            "{{ '%1000000000s' % '' }}",
+            "{{ '%*s' % (width, '') }}",
+            "{{ pattern % value }}",
+            "{{ patterns | map('format', value) | list }}",
             "{{ (('{0._' ~ '_class__.x}') | attr('format'))(1) }}",
             "{{ ('{v._' ~ '_class__.x}').format_map({'v': 1}) }}",
             "{% set key = '_' ~ '_class' ~ '_' ~ '_' %}{{ ()[key]() }}",
@@ -1499,7 +1507,7 @@ class TestJinja2TemplateScannerEdgeCases:
             "{% set key = '_' ~ '_class' ~ '_' ~ '_' %}{{ ()['' ~ (key | default('name'))]() }}",
         ],
     )
-    def test_unpatched_sandbox_cannot_clear_computed_lookups(
+    def test_unpatched_sandbox_reports_unresolved_lookups_and_formatting(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
     ) -> None:
         jinja2 = pytest.importorskip("jinja2")
