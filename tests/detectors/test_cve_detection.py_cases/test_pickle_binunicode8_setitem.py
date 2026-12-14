@@ -102,6 +102,7 @@ def test_setitem_mutates_rebuild_result(tmp_path: Path, update: bytes, key: str 
 @pytest.mark.parametrize(
     "payload",
     [
+        b"\x80\x04" + REBUILD_GLOBAL + b")}\x92" + SETITEM + b".",
         b"\x80\x02(" + REBUILD_GLOBAL + b"o" + SETITEM + b".",
         b"\x80\x02(i" + PROBE_MODULE.encode() + b"\n_rebuild_tensor_probe\n" + SETITEM + b".",
         b"\x80\x05" + REBUILD_RESULT + b"Popaque\n" + VALUE + b"s.",
@@ -109,7 +110,7 @@ def test_setitem_mutates_rebuild_result(tmp_path: Path, update: bytes, key: str 
         b"\x80\x05" + REBUILD_RESULT + b"\x97" + VALUE + b"s.",
         b"\x80\x04" + REBUILD_RESULT + b"(N1" + SETITEM + b".",
     ],
-    ids=["obj", "inst", "persistent-key", "extension-key", "buffer-key", "pop-mark"],
+    ids=["newobj-ex", "obj", "inst", "persistent-key", "extension-key", "buffer-key", "pop-mark"],
 )
 def test_stack_operations_preserve_rebuild_target(payload: bytes) -> None:
     _require_rebuild(_analyze_without_metadata(payload))

@@ -247,9 +247,6 @@ _RAW_TEXT_MODULE_ATTR_INDICATORS: tuple[tuple[bytes, bytes, str], ...] = (
     (b"nt", b"system", "nt.system"),
     (b"os", b"popen", "os.popen"),
 )
-_RAW_TEXT_REGEX_INDICATORS: tuple[tuple[bytes, str, str], ...] = (
-    (rb"(?<![A-Za-z0-9_])os\s*\.\s*spawn", "os.spawn", "os.spawn"),
-)
 _RAW_TEXT_TOKEN_INDICATORS: tuple[tuple[bytes, str, str], ...] = (
     (b"commands.getoutput", "commands.getoutput", "commands.getoutput"),
     (b"commands.getstatusoutput", "commands.getstatusoutput", "commands.getstatusoutput"),
@@ -1918,8 +1915,14 @@ def _contains_module_attr(
     module: bytes,
     attr: bytes,
     documentation_spans: tuple[tuple[int, int], ...] = (),
+    *,
+    attr_prefix: bool = False,
 ) -> bool:
-    pattern = rb"(?<![A-Za-z0-9_])" + re.escape(module) + rb"\s*\.\s*" + re.escape(attr) + rb"(?![A-Za-z0-9_])"
+    if attr not in data or module not in data:
+        return False
+    pattern = rb"(?<![A-Za-z0-9_])" + re.escape(module) + rb"\s*\.\s*" + re.escape(attr)
+    if not attr_prefix:
+        pattern += rb"(?![A-Za-z0-9_])"
     return any(
         not _is_documentation_match(data, match.start(), documentation_spans) for match in re.finditer(pattern, data)
     )
@@ -3876,8 +3879,8 @@ class PickleScanner(BaseScanner):
         raw_scan_data = _pickle_literal_url_stripped_scan_view(data, allow_filtering=allow_url_filtering)
         lower_data = data.lower()
         present_bytes = frozenset(lower_data)
-        raw_scan_lower = raw_scan_data.lower()
-        raw_scan_present_bytes = frozenset(raw_scan_lower)
+        raw_scan_lower = lower_data if raw_scan_data is data else raw_scan_data.lower()
+        raw_scan_present_bytes = present_bytes if raw_scan_data is data else frozenset(raw_scan_lower)
 
         self._scan_raw_text_indicators(
             data,
@@ -4306,12 +4309,8 @@ class PickleScanner(BaseScanner):
         for module_token, attr_token, associated_global in _RAW_TEXT_MODULE_ATTR_INDICATORS:
             if _contains_module_attr(lower, module_token, attr_token, documentation_spans):
                 add_indicator(associated_global)
-        for regex, label, associated_global in _RAW_TEXT_REGEX_INDICATORS:
-            if any(
-                not _is_documentation_match(lower, match.start(), documentation_spans)
-                for match in re.finditer(regex, lower)
-            ):
-                add_indicator(label, associated_global)
+        if _contains_module_attr(lower, b"os", b"spawn", documentation_spans, attr_prefix=True):
+            add_indicator("os.spawn")
         for token, label, associated_global in _RAW_TEXT_TOKEN_INDICATORS:
             if _contains_non_documentation_token(lower, token, documentation_spans):
                 add_indicator(label, associated_global)

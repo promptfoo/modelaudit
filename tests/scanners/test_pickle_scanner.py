@@ -1960,6 +1960,16 @@ def test_scan_stream_does_not_flag_importlib_comment_as_critical() -> None:
     )
 
 
+def test_raw_module_indicators_keep_spawn_prefix_and_identifier_boundaries() -> None:
+    payload = b"V os\t. SpAwNv( nos.popen( os.systematic( posix . system(\n."
+    result = PickleScanner().scan_stream(io.BytesIO(payload), len(payload), source="raw.pkl")
+    assert sorted(
+        issue.details["associated_global"]
+        for issue in result.issues
+        if issue.details.get("source") == "bounded_raw_pickle_window"
+    ) == ["os.spawn", "posix.system"]
+
+
 def test_scan_stream_does_not_flag_primarily_documentation_raw_text() -> None:
     payload = (
         b"V# eval(1)\n"
