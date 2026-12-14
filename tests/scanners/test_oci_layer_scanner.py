@@ -1355,7 +1355,8 @@ class TestOciLayerScanner:
         else:
             raw_tar += bytes(1024)
         layer = tmp_path / "sparse.tar.gz"
-        layer.write_bytes(gzip.compress(raw_tar))
+        # The ratio fixture must not depend on Python's default compression level.
+        layer.write_bytes(gzip.compress(raw_tar, compresslevel=9))
         manifest = tmp_path / "sparse.manifest"
         manifest.write_text(json.dumps({"layers": [layer.name]}))
         scanner = OciLayerScanner(config)
