@@ -4041,9 +4041,15 @@ def delegate_info() -> None:
 @click.option("--verbose", "-v", is_flag=True, help="Enable verbose output")
 @click.option("--quiet", "-q", is_flag=True, help="Silence detection messages")
 @click.option(
+    "--triage",
+    is_flag=True,
+    help="Send selected README/model-card findings and text, possibly including secrets, to OpenAI for advisory "
+    "triage (requires OPENAI_API_KEY).",
+)
+@click.option(
     "--no-triage",
     is_flag=True,
-    help="Skip advisory AI triage (enabled when OPENAI_API_KEY is set; sends documentation findings to OpenAI)",
+    help="Skip advisory AI triage (default). Overrides --triage.",
 )
 # Security behavior
 @click.option(
@@ -4157,6 +4163,7 @@ def scan_command(
     output: str | None,
     verbose: bool,
     quiet: bool,
+    triage: bool,
     no_triage: bool,
     blacklist: tuple[str, ...],
     strict: bool,
@@ -4494,7 +4501,8 @@ def scan_command(
         raise
 
     if (
-        not no_triage
+        triage
+        and not no_triage
         and not dry_run
         and not interrupt_handler.is_interrupted()
         and os.environ.get("OPENAI_API_KEY", "").strip()

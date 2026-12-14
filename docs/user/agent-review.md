@@ -1,18 +1,20 @@
 # Optional AI triage
 
-When `OPENAI_API_KEY` is set, `modelaudit scan` follows the scan with one advisory
-OpenAI API request for warning/critical findings in README/model-card text files.
-Without a key, scanning works as before. No additional dependencies are required.
+AI triage is off by default, even when `OPENAI_API_KEY` is set. To enable it for
+one scan, pass `--triage` with a configured key. ModelAudit can then make one
+advisory OpenAI API request for warning or critical findings in README/model-card
+text files. Without a key, the scan runs without triage. If both flags are
+present, `--no-triage` overrides `--triage` regardless of argument order.
 
 ```sh
-# Uses OPENAI_API_KEY from your environment.
-modelaudit scan ./model
+# Request advisory triage using OPENAI_API_KEY from your environment.
+modelaudit scan ./model --triage
 
-# Keep this scan local even when a key is configured.
+# Explicitly disable triage.
 modelaudit scan ./model --no-triage
 
 # Save the original report and the separate triage/diagnostic output.
-modelaudit scan ./model --format json > scan.json 2> triage.txt
+modelaudit scan ./model --triage --format json > scan.json 2> triage.txt
 ```
 
 Triage sends selected raw findings and available document text to OpenAI. This may

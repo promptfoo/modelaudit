@@ -75,14 +75,14 @@ def assessment(finding_id: str = "/issues/0", classification: str = "likely_beni
     return {"finding_id": finding_id, "classification": classification, "reason": "Routine clone instruction."}
 
 
+def _forbid_triage_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(triage, "_read_document", lambda *a, **kw: pytest.fail("unexpected triage document read"))
+    monkeypatch.setattr(triage.requests, "post", lambda *a, **kw: pytest.fail("unexpected triage request"))
+
+
 def test_no_key_means_no_file_reads_or_api_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    read = MagicMock(side_effect=AssertionError("unexpected read"))
-    post = MagicMock(side_effect=AssertionError("unexpected request"))
-    monkeypatch.setattr(triage, "_read_document", read)
-    monkeypatch.setattr(triage.requests, "post", post)
+    _forbid_triage_io(monkeypatch)
     assert triage.triage_findings(report_for_case(tmp_path)) is None
-    read.assert_not_called()
-    post.assert_not_called()
 
 
 @pytest.mark.parametrize("index", range(18), ids=[case["case_id"] for case in CORPUS["cases"]])
@@ -320,6 +320,29 @@ def _write_real_scan_case(tmp_path: Path, case_id: str, filename: str) -> Path:
 
 
 @pytest.mark.parametrize(
+    ("options", "api_key"),
+    [
+        (["scan"], "test-key"),
+        ([], "test-key"),
+        (["--no-triage", "--triage"], "test-key"),
+        (["scan", "--triage", "--no-triage"], "test-key"),
+        (["scan", "--triage"], "   "),
+    ],
+)
+def test_cli_requires_explicit_triage_and_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: list[str], api_key: str
+) -> None:
+    path = _write_real_scan_case(tmp_path, "clone_then_execute", "model_card.md")
+    _forbid_triage_io(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", api_key)
+
+    result = CliRunner().invoke(cli_module.cli, [*options, str(path), "--format", "json", "--no-cache", "--quiet"])
+    assert result.exit_code == 1, result.output
+    assert any(issue["severity"] == "critical" for issue in json.loads(result.stdout)["issues"])
+    assert "AI triage" not in result.stderr
+
+
+@pytest.mark.parametrize(
     ("case_id", "filename", "expected_exit"),
     [
         ("routine_clone", "README.md", 0),
@@ -333,7 +356,9 @@ def test_real_scan_triages_only_actionable_documentation(
     path = _write_real_scan_case(tmp_path, case_id, filename)
     post = mock_api(monkeypatch, [assessment(classification="needs_attention")])
 
-    result = CliRunner().invoke(cli_module.cli, ["scan", str(path), "--format", "json", "--no-cache", "--quiet"])
+    result = CliRunner().invoke(
+        cli_module.cli, ["scan", str(path), "--triage", "--format", "json", "--no-cache", "--quiet"]
+    )
     assert result.exit_code == expected_exit, result.output
     report = json.loads(result.stdout)
     assert report["file_metadata"][str(path)]["text_content_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
@@ -419,7 +444,7 @@ def test_cli_preserves_clean_and_error_exits(exit_code: int, tmp_path: Path, mon
     args = _configure_scan(monkeypatch, tmp_path, exit_code, "text")
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setattr(triage, "triage_findings", MagicMock(side_effect=requests.Timeout()))
-    result = CliRunner().invoke(cli_module.cli, args)
+    result = CliRunner().invoke(cli_module.cli, [*args, "--triage"])
     assert result.exit_code == exit_code, result.output
     assert "AI triage unavailable" in result.stderr
 
@@ -440,7 +465,7 @@ def test_cli_preserves_reports_and_exit_codes(
         post.side_effect = requests.Timeout("test timeout")
     elif behavior == "interrupt":
         post.side_effect = KeyboardInterrupt()
-    reviewed = runner.invoke(cli_module.cli, args)
+    reviewed = runner.invoke(cli_module.cli, [*args, "--triage"])
     assert reviewed.exit_code == baseline.exit_code == 1, reviewed.output
     assert reviewed.stdout == baseline.stdout
     assert "AI triage" in reviewed.stderr
@@ -476,18 +501,18 @@ def test_cancelled_scan_does_not_start_triage(tmp_path: Path, monkeypatch: pytes
     handler.is_interrupted.return_value = True
     monkeypatch.setattr(cli_module, "interruptible_scan", lambda: nullcontext(handler))
     monkeypatch.setattr(cli_module.time, "time", lambda: 123.0)
-    post = mock_api(monkeypatch, [assessment()])
+    _forbid_triage_io(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     args = ["scan", scanned.assets[0].path, str(other), "--format", "json", "--no-cache", "--quiet"]
     runner = CliRunner()
     baseline = runner.invoke(cli_module.cli, [*args, "--no-triage"])
     scan.reset_mock()
-    reviewed = runner.invoke(cli_module.cli, args)
+    reviewed = runner.invoke(cli_module.cli, [*args, "--triage"])
     assert reviewed.exit_code == baseline.exit_code == 1
     assert reviewed.stdout == baseline.stdout
     assert any(issue.get("details", {}).get("interrupted") for issue in json.loads(reviewed.stdout)["issues"])
     assert scan.call_count == 1
     assert "AI triage" not in reviewed.stderr
-    post.assert_not_called()
 
 
 def _run_triage_process() -> None:
@@ -508,7 +533,7 @@ def _run_triage_process() -> None:
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(triage, "triage_findings", advice)
-        sys.argv = ["modelaudit", *_configure_scan(patch, Path.cwd(), int(exit_code))]
+        sys.argv = ["modelaudit", *_configure_scan(patch, Path.cwd(), int(exit_code)), "--triage"]
         _run()
 
 
@@ -544,10 +569,10 @@ def test_process_interrupts_and_closed_stderr_preserve_scan_exit(behavior: str, 
 
 def test_dry_run_never_calls_triage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = _write_real_scan_case(tmp_path, "clone_then_execute", "model_card.md")
-    post = mock_api(monkeypatch, [])
-    result = CliRunner().invoke(cli_module.cli, ["scan", str(path), "--dry-run", "--no-cache", "--quiet"])
+    _forbid_triage_io(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    result = CliRunner().invoke(cli_module.cli, ["scan", str(path), "--triage", "--dry-run", "--no-cache", "--quiet"])
     assert result.exit_code == 1, result.output
-    post.assert_not_called()
 
 
 def test_triage_preserves_process_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
