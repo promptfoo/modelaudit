@@ -1817,6 +1817,9 @@ class TestAdvancedFileHandler:
         scanner = RecordingShardScanner({"cache_enabled": True, "cache_dir": str(cache_dir)})
 
         with IsolatedCacheManager(reset_cache_manager):
+            cache = get_cache_manager(str(cache_dir), enabled=True).cache
+            assert cache is not None
+            scope_cache_ancestor_identity_to_tree(cache, tmp_path, monkeypatch)
             first = scan_advanced_large_file(str(shard_one), scanner)
             assert Counter(scanned_payloads) == Counter([b"one", b"two"])
             first_scan_count = len(scanned_payloads)
@@ -1843,6 +1846,7 @@ class TestAdvancedFileHandler:
     def test_cached_advanced_scan_keys_selected_model_config(
         self,
         tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Adding, changing, or removing the selected config must select matching shard results."""
         shard_one = tmp_path / "checkpoint_1.pt"
@@ -1862,9 +1866,13 @@ class TestAdvancedFileHandler:
                 scanned_paths.append(shard_path)
                 return super().scan(shard_path)
 
-        scanner = RecordingShardScanner({"cache_enabled": True, "cache_dir": str(tmp_path / "cache")})
+        cache_dir = tmp_path / "cache"
+        scanner = RecordingShardScanner({"cache_enabled": True, "cache_dir": str(cache_dir)})
 
         with IsolatedCacheManager(reset_cache_manager):
+            cache = get_cache_manager(str(cache_dir), enabled=True).cache
+            assert cache is not None
+            scope_cache_ancestor_identity_to_tree(cache, tmp_path, monkeypatch)
             absent = scan_advanced_large_file(str(shard_one), scanner)
             assert len(scanned_paths) == 2
             assert not any(check.name == "PyTorch Configuration Detection" for check in absent.checks)
