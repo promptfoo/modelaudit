@@ -1,11 +1,16 @@
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.core import determine_exit_code, scan_file, scan_model_directory_or_file
+from modelaudit.scanners import openvino_scanner, pmml_scanner
 from modelaudit.scanners.base import CheckStatus, IssueSeverity
 from modelaudit.scanners.openvino_scanner import OpenVinoScanner
+from modelaudit.utils.file.detection import detect_file_format_from_magic
 from tests.helpers import create_malicious_pickle
+from tests.helpers.cache import assert_inconclusive_not_cached, scope_cache_ancestor_identity_to_tree
 
 
 def create_basic_model(dir_path: Path) -> Path:
@@ -304,6 +309,101 @@ def test_openvino_scanner_forbidden_doctype_fails_closed_with_exit_2(tmp_path: P
     assert result.metadata["operational_error_reason"] == "openvino_xml_parse_failed"
     assert any(check.name == "OpenVINO XML Parse" for check in result.checks)
     assert determine_exit_code(cli_result) == 2
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16", "utf-16-be"])
+def test_openvino_scanner_rejects_nested_entities(tmp_path: Path, encoding: str) -> None:
+    xml_path = tmp_path / "model.xml"
+    xml_path.write_text(
+        "<!DOCTYPE ov:net [<!ENTITY a '12'><!ENTITY b '&a;&a;'>]><ov:net xmlns:ov='urn:openvino' version='&b;&b;'/>",
+        encoding=encoding,
+    )
+
+    assert OpenVinoScanner.can_handle(str(xml_path))
+    result = OpenVinoScanner().scan(str(xml_path))
+    assert result.success is False
+    assert result.metadata["operational_error_reason"] == "openvino_xml_parse_failed"
+    assert "ir_version" not in result.metadata
+    assert any(check.details.get("exception_type") == "EntitiesForbidden" for check in result.checks)
+    aggregate = scan_model_directory_or_file(str(xml_path), cache_enabled=False)
+    assert determine_exit_code(aggregate) == 2
+
+
+@pytest.mark.parametrize("markup", ["<!-- ]><project/> -->", "<?test ]><project/> ?>"])
+def test_openvino_scanner_ignores_false_doctype_end(tmp_path: Path, markup: str) -> None:
+    xml_path = tmp_path / "model.xml"
+    xml_path.write_text(f"<!DOCTYPE net [{markup}<!ENTITY a '1'>]><net version='&a;&a;'/>", encoding="utf-8")
+
+    assert detect_file_format_from_magic(str(xml_path)) == "openvino"
+    assert OpenVinoScanner.can_handle(str(xml_path))
+    aggregate = scan_model_directory_or_file(str(xml_path), cache_enabled=False)
+    assert determine_exit_code(aggregate) == 2
+
+    xml_path.write_text("<!DOCTYPE project [<!-- ]><net/> -->]><project/>", encoding="utf-8")
+    assert detect_file_format_from_magic(str(xml_path)) != "openvino"
+    assert not OpenVinoScanner.can_handle(str(xml_path))
+
+
+def test_openvino_scanner_missing_defusedxml_never_parses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    xml_path = tmp_path / "model.xml"
+    xml_path.write_text("<!DOCTYPE net [<!ENTITY a '12'>]><net version='&a;&a;'/>", encoding="utf-8")
+    parser = Mock()
+    monkeypatch.setattr(openvino_scanner, "HAS_DEFUSEDXML", False)
+    monkeypatch.setattr(openvino_scanner, "DefusedET", parser)
+
+    assert OpenVinoScanner.can_handle(str(xml_path))
+    result = OpenVinoScanner().scan(str(xml_path))
+    assert result.success is False
+    assert result.metadata["scan_outcome"] == "inconclusive"
+    assert any("defusedxml is unavailable" in check.message for check in result.checks)
+    assert_inconclusive_not_cached(xml_path, "openvino_safe_xml_parser_unavailable", tmp_path / "cache")
+
+    xml_path.write_text("<ov:project xmlns:ov='urn:example'><ov:net/></ov:project>", encoding="utf-16")
+    assert not OpenVinoScanner.can_handle(str(xml_path))
+    parser.iterparse.assert_not_called()
+    parser.parse.assert_not_called()
+
+
+def test_openvino_cache_invalidates_when_only_openvino_parser_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Content-routed XML can be cached even though a .xml/.bin pair bypasses the cache.
+    path = str(create_basic_model(tmp_path).rename(tmp_path / "model.data"))
+    cache_dir = str(tmp_path / "cache")
+    reset_cache_manager()
+    try:
+        manager = get_cache_manager(cache_dir, enabled=True)
+        assert manager.cache is not None
+        scope_cache_ancestor_identity_to_tree(manager.cache, tmp_path, monkeypatch)
+        for _ in range(2):
+            clean = scan_model_directory_or_file(path, cache_enabled=True, cache_dir=cache_dir, min_cache_file_size=0)
+            assert clean.scanner_names == ["openvino"]
+            assert determine_exit_code(clean) == 0
+        assert manager.get_stats()["cache_hits"] > 0
+
+        monkeypatch.setattr(openvino_scanner, "HAS_DEFUSEDXML", False)
+        monkeypatch.setattr(openvino_scanner, "DefusedET", None)
+        assert pmml_scanner.HAS_DEFUSEDXML
+
+        result = scan_model_directory_or_file(path, cache_enabled=True, cache_dir=cache_dir, min_cache_file_size=0)
+        assert determine_exit_code(result) == 2
+        assert result.file_metadata[path]["scan_outcome_reasons"] == ["openvino_safe_xml_parser_unavailable"]
+    finally:
+        reset_cache_manager()
+
+
+def test_openvino_scanner_missing_defusedxml_preserves_weights_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    xml_path = create_basic_model(tmp_path)
+    create_malicious_pickle(tmp_path / "model.bin")
+    monkeypatch.setattr(openvino_scanner, "HAS_DEFUSEDXML", False)
+    monkeypatch.setattr(openvino_scanner, "DefusedET", None)
+
+    aggregate = scan_model_directory_or_file(str(xml_path), cache_enabled=False)
+    assert aggregate.file_metadata[str(xml_path)]["scan_outcome"] == "inconclusive"
+    assert any(issue.severity == IssueSeverity.CRITICAL for issue in aggregate.issues)
+    assert determine_exit_code(aggregate) == 1
 
 
 def test_openvino_scanner_custom_layer(tmp_path: Path) -> None:

@@ -126,6 +126,16 @@ def _defusedxml_availability() -> bool:
     return HAS_DEFUSEDXML
 
 
+def _openvino_defusedxml_availability() -> bool:
+    """OpenVINO requires parse and iterparse even when PMML's fromstring is available."""
+    try:
+        from ...scanners.openvino_scanner import HAS_DEFUSEDXML, DefusedET
+    except Exception:
+        return False
+
+    return HAS_DEFUSEDXML and DefusedET is not None
+
+
 def add_optional_dependency_availability_to_version_context(version_context: dict[str, Any]) -> dict[str, Any]:
     """Key caches on optional dependencies that change scan coverage."""
     return {
@@ -133,6 +143,7 @@ def add_optional_dependency_availability_to_version_context(version_context: dic
         "optional_dependency_availability": {
             "defusedxml": _defusedxml_availability(),
             "h5py": _h5py_availability(),
+            "openvino_defusedxml": _openvino_defusedxml_availability(),
         },
     }
 

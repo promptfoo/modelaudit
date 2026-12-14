@@ -585,6 +585,14 @@ def _skip_xml_doctype_declaration(xml_prefix: bytes, start_offset: int) -> int |
         if quote_char is not None:
             if byte == quote_char:
                 quote_char = None
+        elif byte == ord("<") and xml_prefix.startswith((b"<!--", b"<?"), index):
+            # A comment or processing instruction can contain a literal "]>".
+            opener, closer = (b"<!--", b"-->") if xml_prefix.startswith(b"<!--", index) else (b"<?", b"?>")
+            end = xml_prefix.find(closer, index + len(opener))
+            if end == -1:
+                return None
+            index = end + len(closer)
+            continue
         elif byte in {ord("'"), ord('"')}:
             quote_char = byte
         elif byte == ord("["):
