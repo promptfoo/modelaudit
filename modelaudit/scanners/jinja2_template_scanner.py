@@ -44,6 +44,7 @@ except ImportError:
     HAS_RESOURCE_LIMITS = False
 
 from modelaudit.detectors.suspicious_symbols import JINJA2_SSTI_PATTERNS
+from modelaudit.scanner_results import mark_inconclusive_scan_result
 from modelaudit.scanner_selection import add_scanner_selection_skip_check, policy_from_config
 from modelaudit.utils.file.detection import (
     huggingface_tokenizer_json_has_jax_route_evidence,
@@ -515,6 +516,7 @@ class Jinja2TemplateScanner(BaseScanner):
         if not result.success or result.has_errors:
             return result
 
+        self._start_scan_timer()
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size
 
@@ -661,6 +663,18 @@ class Jinja2TemplateScanner(BaseScanner):
             for reason in result.metadata.get(_INCONCLUSIVE_REASONS_METADATA_KEY, ())
         )
         for template_location, template_content in templates.items():
+            if self._check_timeout(allow_partial=True):
+                mark_inconclusive_scan_result(result, "jinja2_template_scan_timeout")
+                result.add_check(
+                    name="Template Scan Timeout",
+                    passed=False,
+                    message="Template scan timed out before all templates could be analyzed",
+                    severity=IssueSeverity.INFO,
+                    location=path,
+                )
+                result.bytes_scanned = file_size
+                result.finish(success=False)
+                return result
             detections, analysis_failures = self._analyze_template(
                 template_content,
                 context,
@@ -875,8 +889,8 @@ class Jinja2TemplateScanner(BaseScanner):
             context.file_type = "template"
             context.confidence += 1
 
-        # Framework detection from path
-        path_lower = path.lower()
+        # A parent directory must not suppress findings in a YAML config.
+        path_lower = filename if ext in {".yaml", ".yml"} and "config" in filename else path.lower()
         if "huggingface" in path_lower or "transformers" in path_lower:
             context.framework = "huggingface"
             context.confidence += 1
@@ -1286,6 +1300,13 @@ class Jinja2TemplateScanner(BaseScanner):
         self._add_template_size_failure(extraction_failures, config_format, template_path, template_size)
         return extraction_failures[0]
 
+    def scan_raw_yaml_fallback(self, path: str) -> ScanResult:
+        """Recover bounded template windows when a manifest could not parse YAML."""
+        templates: dict[str, str] = {}
+        key = "raw_yaml_parse_fallback" if HAS_YAML else "raw_yaml_dependency_fallback"
+        self._extract_raw_template_fallback(path, templates, key)
+        return self.scan_extracted_templates(path, templates)
+
     def _extract_raw_template_fallback(self, path: str, templates: dict[str, str], template_key: str) -> None:
         for index, fallback_text in enumerate(self._raw_template_fallback_windows_from_file(path)):
             fallback_key = template_key if index == 0 else f"{template_key}_{index + 1}"
@@ -1306,19 +1327,7 @@ class Jinja2TemplateScanner(BaseScanner):
         if not marker_offsets:
             return []
 
-        windows: list[tuple[int, int]] = []
-        for marker_offset in marker_offsets:
-            if any(start <= marker_offset < end for start, end in windows):
-                continue
-
-            start = max(0, marker_offset - _RAW_PARSE_FALLBACK_CONTEXT_BYTES)
-            end = min(file_size, start + window_size)
-            start = max(0, end - window_size)
-            windows.append((start, end))
-
-            if len(windows) >= _RAW_PARSE_FALLBACK_MAX_WINDOWS:
-                break
-
+        windows = [self._fallback_window_for_marker(offset, file_size, window_size) for offset in marker_offsets]
         fallback_windows: list[str] = []
         try:
             with open(path, "rb") as f:
@@ -1389,7 +1398,7 @@ class Jinja2TemplateScanner(BaseScanner):
 
     @staticmethod
     def _fallback_window_for_marker(marker_offset: int, content_size: int, window_size: int) -> tuple[int, int]:
-        start = max(0, marker_offset - _RAW_PARSE_FALLBACK_CONTEXT_BYTES)
+        start = max(0, marker_offset - min(_RAW_PARSE_FALLBACK_CONTEXT_BYTES, window_size // 2))
         end = min(content_size, start + window_size)
         start = max(0, end - window_size)
         return start, end
