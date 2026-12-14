@@ -1874,8 +1874,8 @@ class Jinja2TemplateScanner(BaseScanner):
                 return "map", None
             name = target.value
             offset += 1
-        if name == "format":
-            # map("format", ...) can expand a different pattern for every item.
+        if name in {"format", "center"}:
+            # Padding and mapped format strings can expand each item independently.
             return name, None
         if name != "map":
             if name not in _ATTRIBUTE_FILTER_ARGUMENTS:
@@ -1927,6 +1927,7 @@ class Jinja2TemplateScanner(BaseScanner):
             "ag_frame",
             "ag_code",
         }
+        formatting_methods = {"format", "format_map", "center", "ljust", "rjust", "zfill", "expandtabs"}
         unresolved = False
         key: Any
         for node in parsed.find_all(
@@ -1959,14 +1960,15 @@ class Jinja2TemplateScanner(BaseScanner):
             ):
                 unresolved = True
             elif (
-                isinstance(node, jinja2.nodes.Getitem)
+                isinstance(node, jinja2.nodes.Getitem | jinja2.nodes.Getattr)
                 and isinstance(node.node, jinja2.nodes.Dict)
                 and isinstance(value, str)
+                and (lookup == "getitem" or not hasattr(dict, value))
                 and any(
                     isinstance(pair.key, jinja2.nodes.Const) and pair.key.value == value for pair in node.node.items
                 )
             ):
-                # An existing key wins over attribute fallback, even if it starts with "_".
+                # Dot access falls back to keys only when the attribute is absent.
                 continue
             if isinstance(value, str):
                 if lookup in {"attr", "getitem"}:
@@ -1979,8 +1981,8 @@ class Jinja2TemplateScanner(BaseScanner):
                 if isinstance(node, jinja2.nodes.Filter) or not isinstance(node.node, jinja2.nodes.Dict):
                     if not risky_public_attrs.isdisjoint(parts):
                         return "unsafe"
-                    # Format fields can traverse attributes outside the template AST.
-                    if "format" in parts or "format_map" in parts:
+                    # Formatting may traverse hidden attributes or expand to a runtime width.
+                    if not formatting_methods.isdisjoint(parts):
                         unresolved = True
         return "unresolved" if unresolved else "clear"
 

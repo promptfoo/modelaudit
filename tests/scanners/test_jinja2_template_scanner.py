@@ -1479,7 +1479,7 @@ class TestJinja2TemplateScannerEdgeCases:
             "{{ rows | selectattr('active') | map(attribute='person.name') | map('upper') | join('_') }}"
             "{{ 7 % 3 }} {{ '%10s' % 'ok' }}"
             "{{ [1, 2][0:1] }} {{ {'gi_code': 1}['gi_code'] }} {{ {'format': 'json'}.format }}"
-            "{{ {'_role': 'user'}['_role'] }} {{ {'_role': 'user'}['_' ~ 'role'] }}",
+            "{{ {'_role': 'user'}['_role'] }} {{ {'_role': 'user'}['_' ~ 'role'] }} {{ {'_role': 'user'}._role }}",
             encoding="utf-8",
         )
         _assert_benign_sandbox_failure_clean(Jinja2TemplateScanner(), path)
@@ -1496,6 +1496,12 @@ class TestJinja2TemplateScannerEdgeCases:
             "{{ '%*s' % (width, '') }}",
             "{{ pattern % value }}",
             "{{ patterns | map('format', value) | list }}",
+            "{{ 'x' | center(100000) }}",
+            "{{ ['x'] | map('center', 100000) | list }}",
+            "{{ 'x'.ljust(100000) }}",
+            "{{ ('x' | attr('rjust'))(100000) }}",
+            "{{ 'x'['zfill'](100000) }}",
+            "{{ '\\t'.expandtabs(100000) }}",
             "{{ (('{0._' ~ '_class__.x}') | attr('format'))(1) }}",
             "{{ ('{v._' ~ '_class__.x}').format_map({'v': 1}) }}",
             "{% set key = '_' ~ '_class' ~ '_' ~ '_' %}{{ ()[key]() }}",
