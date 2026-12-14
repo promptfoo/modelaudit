@@ -144,7 +144,15 @@ def test_mixed_setitem_targets_keep_both_sources_in_one_pass(monkeypatch: pytest
     analysis.assert_called_once()
 
 
-@pytest.mark.parametrize("update", [REBUILD_KEY + SYSTEM_GLOBAL + b"s", b"(" + REBUILD_KEY + SYSTEM_GLOBAL + b"u"])
+@pytest.mark.parametrize(
+    "update",
+    [
+        REBUILD_KEY + SYSTEM_GLOBAL + b"s",
+        b"(" + REBUILD_KEY + SYSTEM_GLOBAL + b"u",
+        # A literal following a rebuild result must not mask a later system result.
+        b"(" + REBUILD_RESULT + VALUE + KEY + SYSTEM_RESULT + b"u",
+    ],
+)
 def test_unknown_target_promotes_both_sources_only_on_parse_error(update: bytes) -> None:
     prefix = pickle.dumps(None, protocol=4)
     payload = prefix + b"\x80\x04h\x01" + update
