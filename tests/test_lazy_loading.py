@@ -28,6 +28,10 @@ from modelaudit.scanners import PickleScanner
 assert PickleScanner.name == "pickle"
 loaded = {"tensorflow", "torch", "h5py", "onnx"} & sys.modules.keys()
 assert not loaded, loaded
+
+from modelaudit.scanners.text_scanner import TextScanner
+assert TextScanner.name == "text"
+assert "modelaudit.scanners.text_scanner_support.documentation_commands" not in sys.modules
 """
     subprocess.run([sys.executable, "-c", code], check=True)
 
