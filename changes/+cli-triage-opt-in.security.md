@@ -1,0 +1,1 @@
+AI triage now requires `--triage` and `OPENAI_API_KEY`. A configured key alone no longer sends README or model-card findings and document text to OpenAI. This content can include secrets. Existing `--no-triage` flags continue to disable triage.
