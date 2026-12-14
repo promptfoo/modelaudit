@@ -527,6 +527,50 @@ def test_yaml_config_rechecks_shared_names_without_expanding_aliases(tmp_path: P
     assert [c.details["model_name"] for c in checks] == ["malicious_model"]
 
 
+def test_yaml_model_name_aliases_bound_retained_findings(tmp_path: Path) -> None:
+    pytest.importorskip("yaml")
+    path = tmp_path / "hyperparams.yaml"
+    path.write_text("bad: &bad malicious\nmodel: [" + ", ".join(["*bad"] * 1000) + "]", encoding="utf-8")
+
+    result = ManifestScanner().scan(str(path))
+
+    checks = _failed_checks(result, "Model Name Policy Check")
+    assert 0 < len(checks) <= 128
+    assert all(check.severity == IssueSeverity.CRITICAL for check in checks)
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert "manifest_model_name_budget_exceeded" in result.metadata["scan_outcome_reasons"]
+    assert len(_failed_checks(result, "Model Name Policy Coverage")) == 1
+    assert determine_exit_code(scan_model_directory_or_file(str(path), cache_enabled=False)) == 1
+
+
+def test_yaml_model_name_aliases_bound_repeated_text_and_preserve_late_matches(tmp_path: Path) -> None:
+    pytest.importorskip("yaml")
+    path = tmp_path / "hyperparams.yaml"
+    aliases = ", ".join(["*ok"] * 512)
+    path.write_text(f"ref: &ok normal\nname: [{aliases}, malicious]", encoding="utf-8")
+    assert len(_failed_checks(ManifestScanner().scan(str(path)), "Model Name Policy Check")) == 1
+
+    path.write_text(f"ref: &ok {'x' * 4096}\nname: [{aliases}]", encoding="utf-8")
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert determine_exit_code(result) == 2
+    assert any("model name" in c.message.lower() and "budget" in c.message for c in result.checks)
+
+
+def test_yaml_model_name_pass_limit_preserves_complete_scans_and_later_findings(tmp_path: Path) -> None:
+    pytest.importorskip("yaml")
+    path = tmp_path / "hyperparams.yaml"
+    benign = "".join(f"- name: part{i}\n" for i in range(150))
+    path.write_text(benign, encoding="utf-8")
+    result = ManifestScanner().scan(str(path))
+
+    assert result.success
+    assert "scan_outcome" not in result.metadata
+    assert len([c for c in result.checks if c.name == "Model Name Policy Check"]) == 128
+
+    path.write_text(benign + "- name: malicious\n", encoding="utf-8")
+    assert len(_failed_checks(ManifestScanner().scan(str(path)), "Model Name Policy Check")) == 1
+
+
 def test_yaml_config_stops_at_manifest_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from modelaudit.scanners.jinja2_template_scanner import Jinja2TemplateScanner
 

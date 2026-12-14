@@ -90,6 +90,9 @@ MANIFEST_EXACT_FILENAMES = frozenset(
 )
 MANIFEST_EXACT_EXTENSIONS = frozenset({".manifest"})
 
+_YAML_NAME_MAX_CHECKS: Final = 128
+_YAML_NAME_MAX_CHARS: Final = 1024 * 1024
+
 # Keys that might contain model names
 MODEL_NAME_KEYS_LOWER = [
     "name",
@@ -990,8 +993,26 @@ class ManifestScanner(BaseScanner):
         visited_containers: set[tuple[int, bool]] = set()
         yaml_config = self.current_file_path.lower().endswith(_YAML_EXTENSIONS)
 
+        # Scalar aliases can repeat even when every container is visited only once.
+        chars_left = _YAML_NAME_MAX_CHARS
+        findings_left = passes_left = _YAML_NAME_MAX_CHECKS
+
         def check_name(name: str, key: str, *, report_pass: bool = True) -> None:
+            nonlocal chars_left, findings_left, passes_left
+            if yaml_config:
+                chars_left -= len(name) + len(key)
+                if chars_left < 0 or findings_left < 0:
+                    return
             blocked, reason = check_model_name_policies(name, self.blacklist_patterns)
+            if yaml_config:
+                if blocked:
+                    findings_left -= 1
+                    if findings_left < 0:
+                        return
+                elif report_pass:
+                    passes_left -= 1
+                    if passes_left < 0:
+                        return
             if blocked:
                 result.add_check(
                     name="Model Name Policy Check",
@@ -1041,6 +1062,19 @@ class ManifestScanner(BaseScanner):
                     check_value(item, key_path, in_name)
 
         check_value(content)
+        # Omitting redundant pass records does not reduce analysis coverage.
+        if chars_left < 0 or findings_left < 0:
+            reason = "manifest_model_name_budget_exceeded"
+            self._mark_inconclusive_scan_result(result, reason)
+            result.add_check(
+                name="Model Name Policy Coverage",
+                passed=False,
+                message="YAML model name analysis exceeded its text or reporting budget",
+                severity=IssueSeverity.INFO,
+                location=self.current_file_path,
+                details={"reason": reason, "analysis_incomplete": True},
+                rule_code="S902",
+            )
 
     def _read_manifest_text(self, path: str) -> str:
         cached_content = getattr(self, "_manifest_text_cache", {}).get(path)
