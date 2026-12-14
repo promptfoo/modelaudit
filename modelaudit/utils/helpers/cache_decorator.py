@@ -106,6 +106,15 @@ def should_bypass_cache_for_openvino_sidecar(file_path: str) -> bool:
     return weights_path is not None and (weights_path.is_file() or weights_path.is_symlink())
 
 
+def _jinja_sandbox_availability() -> bool | None:
+    try:
+        from ...scanners.jinja2_template_scanner import jinja_sandbox_supported
+    except Exception:
+        return None
+
+    return jinja_sandbox_supported()
+
+
 def _h5py_availability() -> bool:
     """Return whether Keras HDF5 analysis is available in this process."""
     try:
@@ -131,6 +140,7 @@ def add_optional_dependency_availability_to_version_context(version_context: dic
     return {
         **version_context,
         "optional_dependency_availability": {
+            "jinja_sandbox": _jinja_sandbox_availability(),
             "defusedxml": _defusedxml_availability(),
             "h5py": _h5py_availability(),
         },

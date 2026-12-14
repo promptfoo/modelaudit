@@ -114,6 +114,7 @@ _DEFAULT_SANDBOX_RENDER_MAX_OUTPUT_CHARS = 64 * 1024
 _DEFAULT_SANDBOX_RENDER_MAX_MEMORY_BYTES = 512 * 1024 * 1024
 _SANDBOX_RENDER_SPAWN_STARTUP_GRACE_SECONDS = 2.0
 _SANDBOX_RENDER_BUDGET_REASON = "jinja2_sandbox_render_budget_exceeded"
+_SANDBOX_VERSION_REASON = "jinja2_sandbox_version_unsupported"
 _STATIC_INT_EVAL_MAX_ABS = 10**100
 _MAX_STATIC_RENDER_ANALYSIS_STEPS = 20_000
 _MAX_STATIC_RANGE_PROJECTION_ITEMS = 200_000
@@ -326,7 +327,21 @@ def _create_budgeted_sandbox_environment(max_output_chars: int) -> Any:
     return _BudgetedSandboxEnvironment()
 
 
+def jinja_sandbox_supported() -> bool | None:
+    """Distinguish an absent sandbox from an installed version we cannot use."""
+    if not HAS_JINJA2_SANDBOX:
+        return None
+    # Before 3.1.6 the attr filter could bypass sandbox checks (CVE-2025-27516).
+    version = getattr(jinja2, "__version__", None)
+    if not isinstance(version, str):
+        return False
+    release = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:\.post\d+)?(?:\+[a-zA-Z0-9.-]+)?", version)
+    return release is not None and tuple(map(int, release.groups())) >= (3, 1, 6)
+
+
 def _run_budgeted_sandbox_render(template_content: str, max_output_chars: int) -> tuple[str, str | None]:
+    if not jinja_sandbox_supported():
+        return "worker_unavailable", _SANDBOX_VERSION_REASON
     try:
         env = _create_budgeted_sandbox_environment(max_output_chars)
         template = env.from_string(template_content)
@@ -792,11 +807,15 @@ class Jinja2TemplateScanner(BaseScanner):
             )
             return
 
-        if reason == _SANDBOX_RENDER_BUDGET_REASON:
+        if reason in {_SANDBOX_RENDER_BUDGET_REASON, _SANDBOX_VERSION_REASON}:
             result.add_check(
                 name="Template Sandbox Safety Probe",
                 passed=False,
-                message="Template sandbox safety probe incomplete because the render budget was exceeded",
+                message=(
+                    "Template sandbox safety probe requires Jinja2 3.1.6 or later"
+                    if reason == _SANDBOX_VERSION_REASON
+                    else "Template sandbox safety probe incomplete because the render budget was exceeded"
+                ),
                 severity=IssueSeverity.INFO,
                 location=location,
                 details=failure,
@@ -1792,7 +1811,9 @@ class Jinja2TemplateScanner(BaseScanner):
         if self._sandbox_probe_unavailable(status, detail):
             if self._template_has_static_sandbox_probe_risk(template_content):
                 return False, self._sandbox_render_budget_failure(location, "worker_unavailable", detail)
-            if self._template_has_static_render_budget_risk(template_content):
+            if self._template_has_static_render_budget_risk(template_content) or (
+                detail == _SANDBOX_VERSION_REASON and self._has_unresolved_sandbox_lookup(template_content)
+            ):
                 return True, self._sandbox_render_budget_failure(location, "worker_unavailable", detail)
             return True, None
         if status in {"budget_exceeded", "timeout", "worker_error"}:
@@ -1829,6 +1850,34 @@ class Jinja2TemplateScanner(BaseScanner):
             for executable_span in self._executable_template_spans(template_content)
         )
 
+    @staticmethod
+    def _attr_filter_argument(node: Any) -> Any:
+        return node.args[0] if node.args else next((kw.value for kw in node.kwargs if kw.key == "name"), None)
+
+    def _has_unresolved_sandbox_lookup(self, template_content: str) -> bool:
+        """A lookup can be used indirectly, including through an assigned variable."""
+        parsed = self._parse_template_ast(template_content)
+        if parsed is None:
+            return True
+        for target in parsed.find_all((jinja2.nodes.Getitem, jinja2.nodes.Filter)):
+            if isinstance(target, jinja2.nodes.Getitem):
+                key = target.arg
+            elif target.name == "attr":
+                key = self._attr_filter_argument(target)
+            else:
+                continue
+            # Static analysis already checked literal keys. A dynamic expression's
+            # default value does not establish which key will actually be used.
+            if isinstance(key, jinja2.nodes.Const):
+                continue
+            if not (
+                isinstance(key, jinja2.nodes.Concat)
+                and all(isinstance(part, jinja2.nodes.Const) for part in key.nodes)
+                and isinstance(self._constant_scalar_expression_value(key), str)
+            ):
+                return True
+        return False
+
     def _template_has_static_sandbox_probe_risk(self, template_content: str) -> bool:
         if self._template_has_static_sandbox_risk(template_content):
             return True
@@ -1844,19 +1893,18 @@ class Jinja2TemplateScanner(BaseScanner):
                 return True
 
         for node in parsed.find_all(jinja2.nodes.Getitem):
-            arg = node.arg
-            if isinstance(arg, jinja2.nodes.Const) and isinstance(arg.value, str) and arg.value.startswith("_"):
+            key = self._constant_scalar_expression_value(node.arg)
+            if isinstance(key, str) and key.startswith("_"):
                 return True
 
         for node in parsed.find_all(jinja2.nodes.Filter):
-            if node.name != "attr" or not node.args:
+            if node.name != "attr":
                 continue
-            attr_arg = node.args[0]
-            if (
-                isinstance(attr_arg, jinja2.nodes.Const)
-                and isinstance(attr_arg.value, str)
-                and (attr_arg.value.startswith("_") or attr_arg.value in risky_public_attrs)
-            ):
+            attr_arg = self._attr_filter_argument(node)
+            if attr_arg is None:
+                continue
+            attr_name = self._constant_scalar_expression_value(attr_arg)
+            if isinstance(attr_name, str) and (attr_name.startswith("_") or attr_name in risky_public_attrs):
                 return True
 
         return False
@@ -4524,7 +4572,7 @@ class Jinja2TemplateScanner(BaseScanner):
     ) -> dict[str, Any]:
         failure: dict[str, Any] = {
             "format": "sandbox",
-            "reason": _SANDBOX_RENDER_BUDGET_REASON,
+            "reason": _SANDBOX_VERSION_REASON if detail == _SANDBOX_VERSION_REASON else _SANDBOX_RENDER_BUDGET_REASON,
             "budget_type": budget_type,
             "sandbox_render_timeout_seconds": self.sandbox_render_timeout_seconds,
             "sandbox_render_max_output_chars": self.sandbox_render_max_output_chars,
