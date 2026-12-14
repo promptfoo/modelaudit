@@ -342,22 +342,22 @@ def _validated_numpy_dtype(
             ):
                 raise pickle.UnpicklingError("Invalid NumpyArrayWrapper structured dtype")
             context.consume(len(names) + len(fields))
-            for field_name, field in fields.items():
+            for field_name, field_spec in fields.items():
                 if (
                     not isinstance(field_name, str)
-                    or not isinstance(field, tuple)
-                    or len(field) not in {2, 3}
-                    or type(field[1]) is not int
-                    or field[1] < 0
-                    or (len(field) == 3 and field[2] is not None and not isinstance(field[2], str))
+                    or not isinstance(field_spec, tuple)
+                    or len(field_spec) not in {2, 3}
+                    or type(field_spec[1]) is not int
+                    or field_spec[1] < 0
+                    or (len(field_spec) == 3 and field_spec[2] is not None and not isinstance(field_spec[2], str))
                 ):
                     raise pickle.UnpicklingError("Invalid NumpyArrayWrapper dtype field")
                 field_dtype = _validated_numpy_dtype(
-                    field[0],
+                    field_spec[0],
                     depth=depth + 1,
                     context=context,
                 )
-                if field[1] > dtype.itemsize or field_dtype.itemsize > dtype.itemsize - field[1]:
+                if field_spec[1] > dtype.itemsize or field_dtype.itemsize > dtype.itemsize - field_spec[1]:
                     raise pickle.UnpicklingError("NumpyArrayWrapper dtype field exceeds its item size")
 
         if len(state) == 9 and not _is_safe_dtype_metadata(
