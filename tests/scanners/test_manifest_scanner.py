@@ -409,6 +409,194 @@ def test_manifest_scanner_owns_only_supported_config_names(tmp_path: Path) -> No
         assert ManifestScanner.can_handle(str(path)) is accepted, name
 
 
+@pytest.mark.parametrize("parent", ["data", "model", "huggingface"])
+@pytest.mark.parametrize(
+    ("name", "content", "location"),
+    [
+        ("custom_config.yaml", "deploy_script: '{{ cycler.__init__.__globals__.os }}'", "deploy_script"),
+        ("custom_config.yml", "{tasks: [{run: '{{ cycler.__init__.__globals__.os }}'}]}", "tasks[0].run"),
+        ("custom_config.yml", """run: "{% for cls in x['role'].__dict__ %}{{ cls }}{% endfor %}" """, "run"),
+        (
+            "tokenizer_config.yaml",
+            json.dumps({"run": "{% for cls in x['role'].__dict__ %}{{ cls }}{% endfor %}"}),
+            "run",
+        ),
+        ("custom_config.yaml", "bad: [\nrun: '{{ cycler.__init__.__globals__.os }}'", "raw_yaml_parse_fallback"),
+    ],
+    ids=["block", "flow", "role", "tokenizer", "malformed"],
+)
+def test_yaml_config_template_coverage_is_independent_of_parent(
+    tmp_path: Path, parent: str, name: str, content: str, location: str
+) -> None:
+    pytest.importorskip("yaml")
+    directory = tmp_path / parent
+    directory.mkdir()
+    path = directory / name
+    path.write_text(content, encoding="utf-8")
+
+    result = scan_model_directory_or_file(str(directory), cache_enabled=False, skip_file_types=False)
+
+    assert determine_exit_code(result) == 1
+    assert {i.details["template_location"] for i in result.issues if "template_location" in i.details} == {location}
+    assert result.bytes_scanned == path.stat().st_size
+
+
+def test_yaml_config_combines_manifest_and_template_checks_once(tmp_path: Path) -> None:
+    pytest.importorskip("yaml")
+    path = tmp_path / "custom_config.yaml"
+    path.write_text(
+        "model_name: malicious_model\n"
+        "chat_template: '{{ config.__class__.__init__.__globals__ }}'\n"
+        "run: '{{ cycler.__init__.__globals__.os }}'\n",
+        encoding="utf-8",
+    )
+
+    assert ManifestScanner.can_handle(str(path))
+    result = ManifestScanner().scan(str(path))
+
+    assert _failed_checks(result, "Model Name Policy Check")
+    checks = _failed_checks(result, "Jinja2 Template Injection Detection")
+    assert {c.details["template_location"] for c in checks} == {"chat_template", "run"}
+    assert result.bytes_scanned == path.stat().st_size
+    assert [c.details["templates_analyzed"] for c in result.checks if c.name == "Jinja2 SSTI Analysis Summary"] == [2]
+
+
+@pytest.mark.parametrize("patterns", [[], ["blocked"]])
+def test_yaml_config_recovers_raw_templates_on_invalid_utf8(tmp_path: Path, patterns: list[str]) -> None:
+    path = tmp_path / "custom_config.yaml"
+    path.write_bytes(b"#" + b"x" * 1200 + b"\xff\nrun: '{{ cycler.__init__.__globals__.os }}'\n")
+
+    result = ManifestScanner(config={"blacklist_patterns": patterns, "max_template_size": 128}).scan(str(path))
+
+    assert not result.success
+    assert result.metadata["operational_error"]
+    assert any(i.details.get("template_location") == "raw_yaml_parse_fallback" for i in result.issues)
+    assert result.bytes_scanned == path.stat().st_size
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_yaml_config_keeps_unicode_and_benign_template(tmp_path: Path, as_json: bool) -> None:
+    pytest.importorskip("yaml")
+    path = tmp_path / "custom_config.yml"
+    if as_json:
+        _write_json_manifest(path, model_name="hello\U0001f600", run="{{ message.content }}")
+    else:
+        path.write_text(
+            'model_name: "hello\\ud83d\\ude00"\n"\\ud83d\\ude00": ok\nlicense: "license\\ud83d\\ude00"\n'
+            'run: "{{ message.content }}"',
+            encoding="utf-8",
+        )
+    result = scan_model_directory_or_file(str(path), cache_enabled=False, skip_file_types=False)
+
+    assert determine_exit_code(result) == 0
+    assert "hello\U0001f600" in result.model_dump_json()
+    if not as_json:
+        assert "license\U0001f600" in result.model_dump_json()
+    assert [c.details["templates_analyzed"] for c in result.checks if c.name == "Jinja2 SSTI Analysis"] == [1]
+    assert result.bytes_scanned == path.stat().st_size
+
+
+def test_yaml_config_recovers_templates_on_unicode_key_collision(tmp_path: Path) -> None:
+    pytest.importorskip("yaml")
+    path = tmp_path / "custom_config.yml"
+    path.write_text('"\\ud83d\\ude00": "{{ cycler.__init__.__globals__.os }}"\n"\U0001f600": ok\n', encoding="utf-8")
+    result = ManifestScanner().scan(str(path))
+    assert "manifest_parse_failed" in result.metadata["scan_outcome_reasons"]
+    assert any(i.details.get("template_location") == "raw_yaml_parse_fallback" for i in result.issues)
+
+
+def test_yaml_config_merge_override_with_unrelated_unicode_key(tmp_path: Path) -> None:
+    pytest.importorskip("yaml")
+    path = tmp_path / "custom_config.yml"
+    path.write_text(
+        'defaults: &defaults {name: a}\nconfig: {<<: *defaults, name: b, "\\ud83d\\ude00": ok}\n', encoding="utf-8"
+    )
+    result = ManifestScanner().scan(str(path))
+    assert result.success
+    assert not result.issues
+
+
+def test_yaml_config_rechecks_shared_names_without_expanding_aliases(tmp_path: Path) -> None:
+    pytest.importorskip("yaml")
+    path = tmp_path / "custom_config.yaml"
+    path.write_text(
+        "other: &data [malicious_model]\nrefs: &refs [*data, *data]\nmodel: [*refs, *refs]\n", encoding="utf-8"
+    )
+    result = ManifestScanner().scan(str(path))
+    checks = _failed_checks(result, "Model Name Policy Check")
+    assert [c.details["model_name"] for c in checks] == ["malicious_model"]
+
+
+def test_yaml_model_name_aliases_bound_retained_findings(tmp_path: Path) -> None:
+    pytest.importorskip("yaml")
+    path = tmp_path / "hyperparams.yaml"
+    path.write_text("bad: &bad malicious\nmodel: [" + ", ".join(["*bad"] * 1000) + "]", encoding="utf-8")
+
+    result = ManifestScanner().scan(str(path))
+
+    checks = _failed_checks(result, "Model Name Policy Check")
+    assert 0 < len(checks) <= 128
+    assert all(check.severity == IssueSeverity.CRITICAL for check in checks)
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert "manifest_model_name_budget_exceeded" in result.metadata["scan_outcome_reasons"]
+    assert len(_failed_checks(result, "Model Name Policy Coverage")) == 1
+    assert determine_exit_code(scan_model_directory_or_file(str(path), cache_enabled=False)) == 1
+
+
+def test_yaml_model_name_aliases_bound_repeated_text_and_preserve_late_matches(tmp_path: Path) -> None:
+    pytest.importorskip("yaml")
+    path = tmp_path / "hyperparams.yaml"
+    aliases = ", ".join(["*ok"] * 512)
+    path.write_text(f"ref: &ok normal\nname: [{aliases}, malicious]", encoding="utf-8")
+    assert len(_failed_checks(ManifestScanner().scan(str(path)), "Model Name Policy Check")) == 1
+
+    path.write_text(f"ref: &ok {'x' * 4096}\nname: [{aliases}]", encoding="utf-8")
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert determine_exit_code(result) == 2
+    assert any("model name" in c.message.lower() and "budget" in c.message for c in result.checks)
+
+
+def test_yaml_model_name_pass_limit_preserves_complete_scans_and_later_findings(tmp_path: Path) -> None:
+    pytest.importorskip("yaml")
+    path = tmp_path / "hyperparams.yaml"
+    benign = "".join(f"- name: part{i}\n" for i in range(150))
+    path.write_text(benign, encoding="utf-8")
+    result = ManifestScanner().scan(str(path))
+
+    assert result.success
+    assert "scan_outcome" not in result.metadata
+    assert len([c for c in result.checks if c.name == "Model Name Policy Check"]) == 128
+
+    path.write_text(benign + "- name: malicious\n", encoding="utf-8")
+    assert len(_failed_checks(ManifestScanner().scan(str(path)), "Model Name Policy Check")) == 1
+
+
+def test_yaml_config_stops_at_manifest_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from modelaudit.scanners.jinja2_template_scanner import Jinja2TemplateScanner
+
+    pytest.importorskip("yaml")
+    path = tmp_path / "custom_config.yaml"
+    path.write_text("run: &task '{{ cycler.__init__.__globals__.os }}'\ntasks: [*task, *task]", encoding="utf-8")
+    scanner = ManifestScanner(config={"enable_sandbox_test": False})
+    original = Jinja2TemplateScanner._analyze_template
+    calls = 0
+
+    def expire_after_first(self: Jinja2TemplateScanner, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        scanner.scan_start_time = self.scan_start_time = 0.0
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Jinja2TemplateScanner, "_analyze_template", expire_after_first)
+    result = scanner.scan(str(path))
+
+    assert calls == 1
+    assert not result.success
+    assert "manifest_scan_timeout" in result.metadata["scan_outcome_reasons"]
+    assert _failed_checks(result, "Jinja2 Template Injection Detection")
+    assert result.bytes_scanned == path.stat().st_size
+
+
 def test_manifest_scanner_delegates_malicious_chat_templates_to_jinja_analysis(tmp_path: Path) -> None:
     config_path = tmp_path / "config.json"
     _write_json_manifest(

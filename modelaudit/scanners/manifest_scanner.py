@@ -36,11 +36,35 @@ try:
 except ImportError:
     HAS_YAML = False
 
+if HAS_YAML:
+
+    class _ManifestSafeLoader(yaml.SafeLoader):
+        def construct_mapping(self, node: yaml.nodes.MappingNode, deep: bool = False) -> dict[Any, Any]:
+            mapping = super().construct_mapping(node, deep)
+            if len(mapping) < len(node.value):
+                # Ordinary YAML merge overrides are valid. Only reject collisions introduced by
+                # joining surrogate pairs, so the raw scanner can recover overwritten templates.
+                originals: dict[str, str] = {}
+                for key, _ in node.value:
+                    if key.tag == "tag:yaml.org,2002:str":
+                        normalized = self.construct_object(key, deep=deep)
+                        if originals.setdefault(normalized, key.value) != key.value:
+                            raise ValueError("Ambiguous escaped Unicode keys in YAML mapping")
+            return mapping
+
+        def construct_scalar(self, node: Any) -> str:
+            text = super().construct_scalar(node)
+            # PyYAML leaves escaped surrogate pairs split, which breaks JSON report serialization.
+            if re.search(r"[\ud800-\udfff]", text):
+                return text.encode("utf-16", "surrogatepass").decode("utf-16", "backslashreplace")
+            return text
+
+
 # Common manifest and config file formats
+_YAML_EXTENSIONS = (".yaml", ".yml")
 MANIFEST_EXTENSIONS = [
     ".json",
-    ".yaml",
-    ".yml",
+    *_YAML_EXTENSIONS,
     ".xml",
     ".toml",
     ".ini",
@@ -65,6 +89,9 @@ MANIFEST_EXACT_FILENAMES = frozenset(
     }
 )
 MANIFEST_EXACT_EXTENSIONS = frozenset({".manifest"})
+
+_YAML_NAME_MAX_CHECKS: Final = 128
+_YAML_NAME_MAX_CHARS: Final = 1024 * 1024
 
 # Keys that might contain model names
 MODEL_NAME_KEYS_LOWER = [
@@ -262,12 +289,11 @@ class ManifestScanner(BaseScanner):
             "config.ini",
             "config.cfg",
         ]:
-            # Only if it's likely an ML model config
-            path_lower = path.lower()
-            if any(
-                ml_term in path_lower for ml_term in ["model", "checkpoint", "huggingface", "transformers"]
-            ) or os.path.splitext(path)[1].lower() in [".json"]:
+            # Config filenames already qualify for YAML template analysis, irrespective of parent directory.
+            if filename.endswith((".json", *_YAML_EXTENSIONS)):
                 return True
+            path_lower = path.lower()
+            return any(term in path_lower for term in ("model", "checkpoint", "huggingface", "transformers"))
 
         return False
 
@@ -337,6 +363,8 @@ class ManifestScanner(BaseScanner):
                     rule_code="S902",
                 )
                 self._mark_inconclusive_scan_result(result, "manifest_parse_failed")
+                if ext in _YAML_EXTENSIONS and not scan_result_has_operational_error(result):
+                    self._scan_embedded_jinja_templates(path, content, result)
             elif isinstance(content, (dict, list)):
                 result.bytes_scanned = file_size
                 if isinstance(content, dict):
@@ -376,7 +404,6 @@ class ManifestScanner(BaseScanner):
                 # templates, so preserve manifest checks while delegating those
                 # embedded fields to the dedicated Jinja analyzer.
                 self._scan_embedded_jinja_templates(path, content, result)
-                self._check_timeout()
 
             else:
                 result.add_check(
@@ -452,8 +479,8 @@ class ManifestScanner(BaseScanner):
 
         result.finish(success=True)
 
-    @staticmethod
     def _record_read_failure(
+        self,
         result: ScanResult,
         path: str,
         error: OSError | UnicodeError,
@@ -478,16 +505,18 @@ class ManifestScanner(BaseScanner):
             },
         )
 
-    @classmethod
+        if isinstance(error, UnicodeDecodeError) and path.lower().endswith(_YAML_EXTENSIONS):
+            self._scan_embedded_jinja_templates(path, _PARSE_FAILED, result)
+
     def _finish_read_failure(
-        cls,
+        self,
         result: ScanResult,
         path: str,
         error: OSError | UnicodeError,
         *,
         reason: str = "manifest_read_failed",
     ) -> ScanResult:
-        cls._record_read_failure(
+        self._record_read_failure(
             result,
             path,
             error,
@@ -577,18 +606,17 @@ class ManifestScanner(BaseScanner):
             if ext in [".ini", ".cfg"] or (ext == ".config" and self._looks_like_ini_file(stripped_content)):
                 return self._parse_ini_file(content)
 
-            # Try JSON format first
-            if ext in [
-                ".json",
-                ".manifest",
-                ".model",
-                ".metadata",
-            ] or stripped_content.startswith(("{", "[")):
-                return json.loads(content)
+            # Preserve JSON string decoding, including escaped surrogate pairs, in YAML configs.
+            if ext in {".json", ".manifest", ".model", ".metadata"} or stripped_content.startswith(("{", "[")):
+                try:
+                    return json.loads(content)
+                except json.JSONDecodeError:
+                    # Flow-style YAML collections can also start with "{" or "[".
+                    if ext not in _YAML_EXTENSIONS or not HAS_YAML:
+                        raise
 
-            # Try YAML format if available
-            if HAS_YAML and (ext in [".yaml", ".yml"] or stripped_content.startswith("---")):
-                return yaml.safe_load(content)
+            if HAS_YAML and (ext in _YAML_EXTENSIONS or stripped_content.startswith("---")):
+                return yaml.load(content, Loader=_ManifestSafeLoader)
 
             # For other formats, try JSON and then YAML if available
             try:
@@ -643,7 +671,19 @@ class ManifestScanner(BaseScanner):
                 )
             return
 
-        collection = self._collect_jinja_template_fields_with_budget(content)
+        if content is _PARSE_FAILED:
+            from .jinja2_template_scanner import Jinja2TemplateScanner
+
+            # Partial windows must never qualify as reviewed, complete templates.
+            scanner = Jinja2TemplateScanner(config={**self.config, "skip_common_patterns": False})
+            scanner.scan_start_time = self.scan_start_time
+            result.merge(scanner.scan_raw_yaml_fallback(path))
+            self._check_timeout()
+            return
+
+        collection = self._collect_jinja_template_fields_with_budget(
+            content, include_inline=path.lower().endswith(_YAML_EXTENSIONS)
+        )
         templates = collection.templates
         if collection.budget_exceeded:
             if os.path.basename(path).lower() == "model.safetensors.index.json":
@@ -659,19 +699,18 @@ class ManifestScanner(BaseScanner):
         from .jinja2_template_scanner import Jinja2TemplateScanner
 
         safe_templates = self._redact_jinja_template_locations(templates)
-        result.merge(Jinja2TemplateScanner(config=self.config).scan_extracted_templates(path, safe_templates))
+        scanner = Jinja2TemplateScanner(config=self.config)
+        scanner.scan_start_time = self.scan_start_time
+        embedded = scanner.scan_extracted_templates(path, safe_templates)
+        embedded.bytes_scanned = 0  # The manifest already accounts for the whole file.
+        result.merge(embedded)
+        self._check_timeout()
 
     def _collect_jinja_template_fields(self, value: Any, path: str = "") -> dict[str, str]:
         return self._collect_jinja_template_fields_with_budget(value, path).templates
 
-    def _collect_jinja_template_fields_with_budget(self, value: Any, path: str = "") -> _JinjaTemplateCollection:
-        return self._collect_jinja_templates_with_budget(value, path, _JINJA_COLLECTION_MODE_FIELDS)
-
-    def _collect_jinja_templates_with_budget(
-        self,
-        value: Any,
-        path: str,
-        mode: str,
+    def _collect_jinja_template_fields_with_budget(
+        self, value: Any, path: str = "", *, include_inline: bool = False
     ) -> _JinjaTemplateCollection:
         max_depth = self._get_positive_int_config(
             JINJA_TEMPLATE_COLLECTION_MAX_DEPTH_CONFIG_KEY,
@@ -688,11 +727,10 @@ class ManifestScanner(BaseScanner):
         )
         stack = [
             _JinjaTraversalFrame(
-                mode=mode,
+                mode=_JINJA_COLLECTION_MODE_FIELDS,
                 value=value,
                 path=path,
                 depth=0,
-                allow_plain_field_scalar=mode == _JINJA_COLLECTION_MODE_CONTAINER,
             )
         ]
         expanded_container_depths: dict[tuple[str, bool, int], int] = {}
@@ -725,13 +763,14 @@ class ManifestScanner(BaseScanner):
                     continue
 
                 if isinstance(frame.value, str):
-                    self._record_jinja_scalar_if_template(
-                        collection.templates,
-                        frame.mode,
-                        frame.path,
-                        frame.value,
-                        allow_plain_field_scalar=frame.allow_plain_field_scalar,
-                    )
+                    # YAML configs can embed templates under arbitrary keys, just like standalone YAML.
+                    in_scope = include_inline or frame.mode == _JINJA_COLLECTION_MODE_CONTAINER
+                    if (
+                        in_scope
+                        and (frame.allow_plain_field_scalar or self._looks_like_jinja(frame.value))
+                        and frame.value.strip()
+                    ):
+                        self._record_jinja_template(collection.templates, frame.path, frame.value)
                     stack.pop()
                     continue
 
@@ -806,20 +845,6 @@ class ManifestScanner(BaseScanner):
         collection.budget_exceeded = True
         collection.limit_type = limit_type
         collection.path = path
-
-    def _record_jinja_scalar_if_template(
-        self,
-        templates: dict[str, str],
-        mode: str,
-        path: str,
-        value: str,
-        *,
-        allow_plain_field_scalar: bool,
-    ) -> None:
-        if mode != _JINJA_COLLECTION_MODE_CONTAINER or not value.strip():
-            return
-        if allow_plain_field_scalar or self._looks_like_jinja(value):
-            self._record_jinja_template(templates, path, value)
 
     @staticmethod
     def _jinja_collection_child_path(path: str, key: Any, parent_is_list: bool) -> str:
@@ -965,13 +990,55 @@ class ManifestScanner(BaseScanner):
 
     def _check_model_name_policies(self, content: Any, result: ScanResult) -> None:
         """Check for blacklisted model names in config values"""
-        visited_containers: set[int] = set()
+        visited_containers: set[tuple[int, bool]] = set()
+        yaml_config = self.current_file_path.lower().endswith(_YAML_EXTENSIONS)
 
-        def check_value(value: Any, prefix: str = "") -> None:
+        # Scalar aliases can repeat even when every container is visited only once.
+        chars_left = _YAML_NAME_MAX_CHARS
+        findings_left = passes_left = _YAML_NAME_MAX_CHECKS
+
+        def check_name(name: str, key: str, *, report_pass: bool = True) -> None:
+            nonlocal chars_left, findings_left, passes_left
+            if yaml_config:
+                chars_left -= len(name) + len(key)
+                if chars_left < 0 or findings_left < 0:
+                    return
+            blocked, reason = check_model_name_policies(name, self.blacklist_patterns)
+            if yaml_config:
+                if blocked:
+                    findings_left -= 1
+                    if findings_left < 0:
+                        return
+                elif report_pass:
+                    passes_left -= 1
+                    if passes_left < 0:
+                        return
+            if blocked:
+                result.add_check(
+                    name="Model Name Policy Check",
+                    passed=False,
+                    message=f"Model name blocked by policy: {name}",
+                    severity=IssueSeverity.CRITICAL,
+                    location=self.current_file_path,
+                    details={"model_name": name, "reason": reason, "key": key},
+                    why=(
+                        "This model name matches a blacklist pattern. Organizations use model name "
+                        "blacklists to prevent use of banned, malicious, or policy-violating models."
+                    ),
+                )
+            elif report_pass:
+                result.add_check(
+                    name="Model Name Policy Check",
+                    passed=True,
+                    message=f"Model name '{name}' passed policy check",
+                    location=self.current_file_path,
+                    details={"model_name": name, "key": key},
+                )
+
+        def check_value(value: Any, prefix: str = "", in_name: bool = False) -> None:
             self._check_timeout()
-
             if isinstance(value, (dict, list)):
-                container_id = id(value)
+                container_id = (id(value), in_name)
                 if container_id in visited_containers:
                     return
                 visited_containers.add(container_id)
@@ -979,50 +1046,35 @@ class ManifestScanner(BaseScanner):
             if isinstance(value, dict):
                 for key, nested_value in value.items():
                     key_text = str(key)
-                    key_lower = key_text.lower()
                     full_key = f"{prefix}.{key_text}" if prefix else key_text
-
-                    # Check if this key might contain a model name
-                    if key_lower in MODEL_NAME_KEYS_LOWER:
-                        blocked, reason = check_model_name_policies(
-                            str(nested_value),
-                            self.blacklist_patterns,
-                        )
-                        if blocked:
-                            result.add_check(
-                                name="Model Name Policy Check",
-                                passed=False,
-                                message=f"Model name blocked by policy: {nested_value}",
-                                severity=IssueSeverity.CRITICAL,
-                                location=self.current_file_path,
-                                details={
-                                    "model_name": str(nested_value),
-                                    "reason": reason,
-                                    "key": full_key,
-                                },
-                                why=(
-                                    "This model name matches a blacklist pattern. Organizations use model name "
-                                    "blacklists to prevent use of banned, malicious, or policy-violating models."
-                                ),
-                            )
-                        else:
-                            result.add_check(
-                                name="Model Name Policy Check",
-                                passed=True,
-                                message=f"Model name '{nested_value}' passed policy check",
-                                location=self.current_file_path,
-                                details={
-                                    "model_name": str(nested_value),
-                                    "key": full_key,
-                                },
-                            )
-
-                    check_value(nested_value, full_key)
+                    if in_name:
+                        check_name(key_text, full_key, report_pass=False)
+                    is_name = in_name or key_text.lower() in MODEL_NAME_KEYS_LOWER
+                    # Calling str() on a YAML container expands every reference to shared aliases.
+                    if is_name and not (yaml_config and isinstance(nested_value, (dict, list))):
+                        check_name(str(nested_value), full_key, report_pass=not in_name)
+                    check_value(nested_value, full_key, yaml_config and is_name)
             elif isinstance(value, list):
                 for i, item in enumerate(value):
-                    check_value(item, f"{prefix}[{i}]")
+                    key_path = f"{prefix}[{i}]"
+                    if in_name and not isinstance(item, (dict, list)):
+                        check_name(str(item), key_path, report_pass=False)
+                    check_value(item, key_path, in_name)
 
         check_value(content)
+        # Omitting redundant pass records does not reduce analysis coverage.
+        if chars_left < 0 or findings_left < 0:
+            reason = "manifest_model_name_budget_exceeded"
+            self._mark_inconclusive_scan_result(result, reason)
+            result.add_check(
+                name="Model Name Policy Coverage",
+                passed=False,
+                message="YAML model name analysis exceeded its text or reporting budget",
+                severity=IssueSeverity.INFO,
+                location=self.current_file_path,
+                details={"reason": reason, "analysis_incomplete": True},
+                rule_code="S902",
+            )
 
     def _read_manifest_text(self, path: str) -> str:
         cached_content = getattr(self, "_manifest_text_cache", {}).get(path)
