@@ -4,6 +4,32 @@ All notable changes to this project will be documented in this file.
 
 Features and fixes increment the patch version. Breaking changes increment the minor version during 0.x. See the [version policy](docs/agents/release-process.md#version-scheme-0ver).
 
+## [0.3.1](https://github.com/promptfoo/modelaudit/compare/v0.3.0...v0.3.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* bound manifest reads and INI expansion ([#2220](https://github.com/promptfoo/modelaudit/issues/2220)) ([f782f1e](https://github.com/promptfoo/modelaudit/commit/f782f1ed8afd8b8726460078e2a817eded25fbef))
+* check Jinja sandbox support before rendering templates ([#2223](https://github.com/promptfoo/modelaudit/issues/2223)) ([496d9bf](https://github.com/promptfoo/modelaudit/commit/496d9bff44261bff95f04f34bba9681c2f2f4a26))
+* explain scan exit status and provide a first scan ([#2214](https://github.com/promptfoo/modelaudit/issues/2214)) ([f485673](https://github.com/promptfoo/modelaudit/commit/f485673cb8660ecc85be0432c391b70b33b472a2))
+* isolate scanner preflight findings between files ([#2201](https://github.com/promptfoo/modelaudit/issues/2201)) ([918140c](https://github.com/promptfoo/modelaudit/commit/918140ce573721a1c4487d47c0febe40fdf733b9))
+* preserve scan failures during shard reconciliation ([#2200](https://github.com/promptfoo/modelaudit/issues/2200)) ([2c8aea9](https://github.com/promptfoo/modelaudit/commit/2c8aea97de9ddd14481cf9a06c752ae72d74a2a2))
+* prevent cache reuse with sampled file hashes ([#2197](https://github.com/promptfoo/modelaudit/issues/2197)) ([ebb0dee](https://github.com/promptfoo/modelaudit/commit/ebb0dee671cf3873cfbb136b02910e96fc652bdb))
+* require explicit opt-in for external document triage ([#2221](https://github.com/promptfoo/modelaudit/issues/2221)) ([dcc4da2](https://github.com/promptfoo/modelaudit/commit/dcc4da2707429429dd85174b21163517c51f6afd))
+* require hardened XML parsing for OpenVINO scans ([#2224](https://github.com/promptfoo/modelaudit/issues/2224)) ([b06b7c6](https://github.com/promptfoo/modelaudit/commit/b06b7c60b6fa48678eea0ef00249f0d1c8c51692))
+* scan YAML configs consistently across parent directories ([#2219](https://github.com/promptfoo/modelaudit/issues/2219)) ([8b8464f](https://github.com/promptfoo/modelaudit/commit/8b8464f986824166730d98ede2d68e424932aaa5))
+* validate Keras HDF5 attribute types before reading values ([#2222](https://github.com/promptfoo/modelaudit/issues/2222)) ([b345ac1](https://github.com/promptfoo/modelaudit/commit/b345ac1f3014800b885f0f58cc4afda510b33308))
+* verify full file digests and preserve SHA-2 metadata ([#2225](https://github.com/promptfoo/modelaudit/issues/2225)) ([0ad421d](https://github.com/promptfoo/modelaudit/commit/0ad421d8427d969755fac78c88cc52c50dcbe8d0))
+
+
+### Performance Improvements
+
+* avoid redundant pickle scans for SETITEM and PyTorch findings ([#2215](https://github.com/promptfoo/modelaudit/issues/2215)) ([9df41cb](https://github.com/promptfoo/modelaudit/commit/9df41cbf2fb6de9478b6eb795e13fe8fc3dbff48))
+* bound OCI member extension matching ([#2211](https://github.com/promptfoo/modelaudit/issues/2211)) ([1faec37](https://github.com/promptfoo/modelaudit/commit/1faec37974756ee1639e22f926e264128bb38d28))
+* compile documentation command patterns only when needed ([#2218](https://github.com/promptfoo/modelaudit/issues/2218)) ([3855717](https://github.com/promptfoo/modelaudit/commit/3855717db3a1577505be1a53c3875cb78320045a))
+* reduce work on text and model format probes ([#2213](https://github.com/promptfoo/modelaudit/issues/2213)) ([de46af2](https://github.com/promptfoo/modelaudit/commit/de46af264a21d2b36b37819b661123965ce47331))
+* reuse syntax and bytecode in pickle call graph analysis ([#2216](https://github.com/promptfoo/modelaudit/issues/2216)) ([7427e63](https://github.com/promptfoo/modelaudit/commit/7427e6306f7648ace484923c0e4160dd6b02a70e))
+
 ## [Unreleased]
 
 [Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/v0.3.0...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit` from the repository root.

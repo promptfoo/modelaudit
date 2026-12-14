@@ -4,6 +4,13 @@ All notable changes to `modelaudit-picklescan` will be documented in this file.
 
 Features and fixes increment the patch version. Breaking changes increment the minor version during 0.x. See the [version policy](../../docs/agents/release-process.md#version-scheme-0ver).
 
+## [0.2.1](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.2.0...modelaudit-picklescan-v0.2.1) (2026-12-14)
+
+
+### Performance Improvements
+
+* reuse syntax and bytecode in pickle call graph analysis ([#2216](https://github.com/promptfoo/modelaudit/issues/2216)) ([7427e63](https://github.com/promptfoo/modelaudit/commit/7427e6306f7648ace484923c0e4160dd6b02a70e))
+
 ## [Unreleased]
 
 [Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.2.0...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit-picklescan` from the repository root.
