@@ -186,16 +186,18 @@ def _record_opened_descriptors(opened_descriptors: list[int]) -> Callable[[str, 
     return open_path
 
 
-def _count_identity_releases(monkeypatch: pytest.MonkeyPatch, cache: ScanResultsCache) -> list[int]:
-    release_calls = [0]
+def _record_identity_releases(
+    monkeypatch: pytest.MonkeyPatch, cache: ScanResultsCache
+) -> list[AncestorIdentity | None]:
+    released: list[AncestorIdentity | None] = []
     original_release = cache.release_ancestor_identity
 
     def release_identity(identity: AncestorIdentity | None) -> None:
-        release_calls[0] += 1
+        released.append(identity)
         original_release(identity)
 
     monkeypatch.setattr(cache, "release_ancestor_identity", release_identity)
-    return release_calls
+    return released
 
 
 def test_cache_config_hash_preserves_128_bits(tmp_path: Path) -> None:
@@ -4712,7 +4714,7 @@ def test_cached_scan_does_not_serialize_known_uncacheable_scan_result(
         return None, pre_scan_identity
 
     monkeypatch.setattr(cache_manager, "get_cached_result_with_identity", get_cached_result_with_identity)
-    release_calls = _count_identity_releases(monkeypatch, cache_manager.cache)
+    released = _record_identity_releases(monkeypatch, cache_manager.cache)
 
     class UnserializableFailedResult(ScanResult):
         def to_dict(self, *, include_private_metadata: bool = False) -> dict[str, Any]:
@@ -4729,7 +4731,7 @@ def test_cached_scan_does_not_serialize_known_uncacheable_scan_result(
     assert isinstance(result, ScanResult)
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert cache_manager.get_stats()["total_entries"] == 0
-    assert release_calls[0] == 1
+    assert len(released) == 1 and released[0] is pre_scan_identity[-1]
 
 
 def test_cached_scan_skips_persisting_scan_timed_out_messages(
@@ -4748,7 +4750,7 @@ def test_cached_scan_skips_persisting_scan_timed_out_messages(
         return None, pre_scan_identities.pop(0)
 
     monkeypatch.setattr(cache_manager, "get_cached_result_with_identity", get_cached_result_with_identity)
-    release_calls = _count_identity_releases(monkeypatch, cache_manager.cache)
+    released = _record_identity_releases(monkeypatch, cache_manager.cache)
 
     @cached_scan()
     def scan(path: str, config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -4767,7 +4769,7 @@ def test_cached_scan_skips_persisting_scan_timed_out_messages(
     assert calls["count"] == 2
     assert pre_scan_identities == []
     assert cache_manager.get_stats()["total_entries"] == 0
-    assert release_calls[0] == 2
+    assert len(released) == 2
 
 
 def test_cached_scan_persists_deterministic_validation_findings(tmp_path: Path) -> None:
@@ -4921,7 +4923,7 @@ def test_batch_store_skips_operational_failures(tmp_path: Path, monkeypatch: pyt
     cache_manager = get_cache_manager(str(cache_dir), enabled=True)
     assert cache_manager.cache is not None
     file_identity = cache_manager.cache.capture_file_identity(str(file_path))
-    release_calls = _count_identity_releases(monkeypatch, cache_manager.cache)
+    released = _record_identity_releases(monkeypatch, cache_manager.cache)
     batch_ops = BatchCacheOperations(cache_manager)
 
     stored_count = batch_ops.batch_store(
@@ -4943,7 +4945,7 @@ def test_batch_store_skips_operational_failures(tmp_path: Path, monkeypatch: pyt
 
     assert stored_count == 0
     assert cache_manager.get_stats()["total_entries"] == 0
-    assert release_calls[0] == 1
+    assert len(released) == 1 and released[0] is file_identity[-1]
 
 
 def test_batch_store_skips_results_without_scanned_identity(tmp_path: Path) -> None:
@@ -5240,7 +5242,17 @@ def test_cache_lookup_rechecks_source_after_atomic_access_update(
     assert cache_key is not None
     cache_file_path = cache._get_cache_file_path(cache_key)
     observed_entries: list[dict[str, Any]] = []
-    release_calls = _count_identity_releases(monkeypatch, cache)
+    # Identity capture may retry if a monitored directory changes mid-lookup.
+    monitored: list[AncestorIdentity] = []
+    monitor = cache._monitor_ancestor_identity
+
+    def record_monitor(path: str, identity: AncestorIdentity) -> AncestorIdentity:
+        active = monitor(path, identity)
+        monitored.append(active)
+        return active
+
+    monkeypatch.setattr(cache, "_monitor_ancestor_identity", record_monitor)
+    released = _record_identity_releases(monkeypatch, cache)
 
     def observe_published_entry(value: Any, destination: Any, *args: Any, **kwargs: Any) -> None:
         if isinstance(value, dict) and value.get("cache_key") == cache_key:
@@ -5257,7 +5269,8 @@ def test_cache_lookup_rechecks_source_after_atomic_access_update(
         result = cache.get_cached_result_by_key(cache_key, file_path=str(file_path), version_context=version_context)
 
     assert result == (None if rewrite_source else expected)
-    assert release_calls[0] == 1
+    assert len(released) == len(monitored) > 0
+    assert all(active is closed for active, closed in zip(monitored, released, strict=True))
     assert len(observed_entries) == 1
     assert observed_entries[0]["scan_result"] == expected
     assert json.loads(cache_file_path.read_text(encoding="utf-8"))["cache_metadata"]["access_count"] == 2

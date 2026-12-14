@@ -1139,7 +1139,6 @@ class TestShardedModelDetector:
         shard_two.write_bytes(b"two")
         config_path.write_text('{"model_type": "safe"}')
         outside_config.write_text('{"torch_dtype": "float16"}')
-        original_open = os.open
         swapped = False
 
         def swap_before_open(path: str, flags: int) -> int:
@@ -1148,10 +1147,10 @@ class TestShardedModelDetector:
                 config_path.unlink()
                 config_path.symlink_to(outside_config)
                 swapped = True
-            return original_open(path, flags)
+            return os.open(path, flags)
 
-        monkeypatch.setattr(os, "O_NOFOLLOW", 0, raising=False)
-        monkeypatch.setattr(os, "open", swap_before_open)
+        handler_os = SimpleNamespace(**(vars(os) | {"O_NOFOLLOW": 0, "open": swap_before_open}))
+        monkeypatch.setattr(handlers, "os", handler_os)
 
         result = AdvancedFileHandler(str(shard_one), CompletingShardScanner()).scan()
 

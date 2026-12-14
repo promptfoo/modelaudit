@@ -524,6 +524,7 @@ def test_python_ci_shards_every_fast_suite(job_name: str) -> None:
     assert all(shard["count"] == len(shards) for shard in shards)
     run = _step_by_name(job["steps"], "Run fast tests")["run"]
     assert '-m "not slow and not integration and not performance"' in run
+    assert "-o tmp_path_retention_policy=failed" in run
     assert (
         "--maxfail=${{ github.event_name == 'pull_request' && needs.changes.outputs.workflows != 'true' && 1 || 0 }}"
         in run

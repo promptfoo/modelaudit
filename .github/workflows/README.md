@@ -16,7 +16,7 @@ CodeQL runs the default and `security-extended` queries for Python and GitHub Ac
 
 Every PR validates both packages’ release notes before reporting `CI Success`. Documentation-only PRs skip the code and package matrices. Release fragments alone skip Docker builds and automatic benchmarks. The documentation workflow checks formatting and links.
 
-Code PRs test GitHub's merge ref. Both Linux (Python 3.12–3.15) and Windows (Python 3.11) split the fast suite across two runners per version. Cache and workflow changes also exercise the Darwin path monitor tests on fresh Python 3.12 coverage workers with immediate temporary directory cleanup.
+Code PRs test GitHub's merge ref. Both Linux (Python 3.12–3.15) and Windows (Python 3.11) split the fast suite across two runners per version. Fast tests clean up temporary directories after each passing test and retain failed cases for diagnosis. Cache and workflow changes also exercise the Darwin path monitor tests on fresh Python 3.12 coverage workers with immediate temporary directory cleanup.
 
 Standalone package changes and workflow edits run the Python 3.11–3.15 pickle matrix. Python 3.14 and 3.15 on Intel macOS and Windows, plus Python 3.12 on Intel macOS, run the import-statement tests in a separate required job. The 3.14 job runs Cargo checks once per platform. Every Python version still builds the native extension, runs the package tests and checks the installed wheel.
 

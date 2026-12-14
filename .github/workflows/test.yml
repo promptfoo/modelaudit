@@ -394,6 +394,7 @@ jobs:
         name: Run fast tests
         run: >-
           uv run pytest tests -n auto -m "not slow and not integration and not performance"
+          -o tmp_path_retention_policy=failed
           --modelaudit-shard-count ${{ matrix.shard.count }}
           --modelaudit-shard-index ${{ matrix.shard.index }}
           --maxfail=${{ github.event_name == 'pull_request' && needs.changes.outputs.workflows != 'true' && 1 || 0 }}
