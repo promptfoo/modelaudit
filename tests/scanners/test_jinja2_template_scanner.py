@@ -1470,7 +1470,9 @@ class TestJinja2TemplateScannerEdgeCases:
         assert "jinja2_sandbox_version_unsupported" in result.metadata["scan_outcome_reasons"]
         assert any(c.name == "Template Sandbox Safety Probe" and "3.1.6" in c.message for c in result.checks)
 
-    def test_unpatched_sandbox_clears_benign_lookups(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_unpatched_sandbox_reports_incomplete_coverage_without_a_false_alarm(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         jinja2 = pytest.importorskip("jinja2")
         monkeypatch.setattr(jinja2, "__version__", "3.1.5")
         path = tmp_path / "chat.jinja"
@@ -1482,7 +1484,11 @@ class TestJinja2TemplateScannerEdgeCases:
             "{{ {'_role': 'user'}['_role'] }} {{ {'_role': 'user'}['_' ~ 'role'] }} {{ {'_role': 'user'}._role }}",
             encoding="utf-8",
         )
-        _assert_benign_sandbox_failure_clean(Jinja2TemplateScanner(), path)
+        result = Jinja2TemplateScanner().scan(str(path))
+        assert not result.success
+        assert "jinja2_sandbox_version_unsupported" in result.metadata["scan_outcome_reasons"]
+        assert not _jinja_detection_checks(result)
+        _assert_benign_sandbox_failure_clean(Jinja2TemplateScanner({"enable_sandbox_test": False}), path)
 
     @pytest.mark.parametrize(
         "source",
@@ -1496,6 +1502,8 @@ class TestJinja2TemplateScannerEdgeCases:
             "{{ '%*s' % (width, '') }}",
             "{{ pattern % value }}",
             "{{ patterns | map('format', value) | list }}",
+            "{% for i in range(60000) %}{% for j in range(60000) %}x{% endfor %}{% endfor %}",
+            "{{ 'a\\nb' | indent(1000000000) }}",
             "{{ 'x' | center(100000) }}",
             "{{ ['x'] | map('center', 100000) | list }}",
             "{{ 'x'.ljust(100000) }}",

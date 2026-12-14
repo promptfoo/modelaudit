@@ -33,7 +33,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from pathlib import Path
-from typing import Any, ClassVar, Literal, cast
+from typing import Any, ClassVar, cast
 
 try:
     import resource
@@ -1824,12 +1824,12 @@ class Jinja2TemplateScanner(BaseScanner):
             return True, None
 
         failure = self._sandbox_render_budget_failure(location, status, detail)
-        risk = self._static_sandbox_probe_risk(template_content)
-        if risk == "unsafe":
+        if self._template_has_static_sandbox_probe_risk(template_content):
             return False, failure
+        # Static checks cannot bound cumulative output from arbitrary loops and filters.
         if (
             status != "worker_unavailable"
-            or (risk == "unresolved" and detail == _SANDBOX_VERSION_REASON)
+            or detail == _SANDBOX_VERSION_REASON
             or self._template_has_static_render_budget_risk(template_content)
         ):
             return True, failure
@@ -1864,19 +1864,16 @@ class Jinja2TemplateScanner(BaseScanner):
 
     @staticmethod
     def _sandbox_filter_lookup(node: Any) -> tuple[str, Any] | None:
-        """Return the filter and its lookup key. A missing key denotes a dynamic lookup."""
+        """Return a filter and its attribute argument for static checks."""
         name = node.name
         offset = 0
         # map(attribute=...) performs its own lookup. map("filter", ...) forwards arguments.
         while name == "map" and offset < len(node.args):
             target = node.args[offset]
             if not isinstance(target, jinja2.nodes.Const) or not isinstance(target.value, str):
-                return "map", None
+                return None
             name = target.value
             offset += 1
-        if name in {"format", "center"}:
-            # Padding and mapped format strings can expand each item independently.
-            return name, None
         if name != "map":
             if name not in _ATTRIBUTE_FILTER_ARGUMENTS:
                 return None
@@ -1884,36 +1881,20 @@ class Jinja2TemplateScanner(BaseScanner):
             if index < len(node.args):
                 return name, node.args[index]
         if node.dyn_args is not None:
-            return name, None
+            return None
         keyword = "name" if name == "attr" else "attribute"
         for arg in node.kwargs:
             if arg.key == keyword:
                 return name, arg.value
-        if name == "attr" or node.dyn_kwargs is not None:
-            return name, None
         return None
 
-    def _percent_format_needs_worker(self, pattern: Any) -> bool:
-        if not isinstance(pattern, jinja2.nodes.Const):
-            return True
-        value = pattern.value
-        if not isinstance(value, str):
-            return False  # Numeric modulo.
-        # Bound regex work and decimal conversion in the parent. Dynamic fields
-        # require the worker to check the actual width and precision arguments.
-        return (
-            len(value) > 512
-            or "*" in value
-            or _percent_format_exceeds_budget(value, None, self.sandbox_render_max_output_chars)
-        )
-
-    def _static_sandbox_probe_risk(self, template_content: str) -> Literal["unsafe", "unresolved", "clear"]:
+    def _template_has_static_sandbox_probe_risk(self, template_content: str) -> bool:
         if self._template_has_static_sandbox_risk(template_content):
-            return "unsafe"
+            return True
 
         parsed = self._parse_template_ast(template_content)
         if parsed is None:
-            return "unresolved"
+            return False
 
         # Include Jinja's generator and coroutine restrictions even on older installations.
         risky_public_attrs = {
@@ -1927,18 +1908,8 @@ class Jinja2TemplateScanner(BaseScanner):
             "ag_frame",
             "ag_code",
         }
-        formatting_methods = {"format", "format_map", "center", "ljust", "rjust", "zfill", "expandtabs"}
-        unresolved = False
         key: Any
-        for node in parsed.find_all(
-            (jinja2.nodes.Getattr, jinja2.nodes.Getitem, jinja2.nodes.Filter, jinja2.nodes.Mod)
-        ):
-            if isinstance(node, jinja2.nodes.Mod):
-                unresolved |= self._percent_format_needs_worker(node.left)
-                continue
-            if isinstance(node, jinja2.nodes.Filter) and node.name == "format":
-                unresolved |= self._percent_format_needs_worker(node.node)
-                continue
+        for node in parsed.find_all((jinja2.nodes.Getattr, jinja2.nodes.Getitem, jinja2.nodes.Filter)):
             if isinstance(node, jinja2.nodes.Getattr):
                 lookup, key = "attr", jinja2.nodes.Const(node.attr)
             elif isinstance(node, jinja2.nodes.Getitem):
@@ -1951,18 +1922,18 @@ class Jinja2TemplateScanner(BaseScanner):
                     continue
                 lookup, key = filter_lookup
             value = self._constant_scalar_expression_value(key)
-            # A computed key can resolve to a different value than its default.
-            # Keep checking other lookups for definite violations.
-            if not isinstance(key, jinja2.nodes.Const) and not (
-                isinstance(key, jinja2.nodes.Concat)
-                and isinstance(value, str)
-                and all(isinstance(part, jinja2.nodes.Const) for part in key.nodes)
-            ):
-                unresolved = True
-            elif (
-                isinstance(node, jinja2.nodes.Getitem | jinja2.nodes.Getattr)
-                and isinstance(node.node, jinja2.nodes.Dict)
-                and isinstance(value, str)
+            if not isinstance(value, str):
+                continue
+            literal_dict = isinstance(node, jinja2.nodes.Getitem | jinja2.nodes.Getattr) and isinstance(
+                node.node, jinja2.nodes.Dict
+            )
+            # A computed key might differ from its statically inferred default.
+            literal_key = isinstance(key, jinja2.nodes.Const) or (
+                isinstance(key, jinja2.nodes.Concat) and all(isinstance(part, jinja2.nodes.Const) for part in key.nodes)
+            )
+            if (
+                literal_dict
+                and literal_key
                 and (lookup == "getitem" or not hasattr(dict, value))
                 and any(
                     isinstance(pair.key, jinja2.nodes.Const) and pair.key.value == value for pair in node.node.items
@@ -1970,21 +1941,15 @@ class Jinja2TemplateScanner(BaseScanner):
             ):
                 # Dot access falls back to keys only when the attribute is absent.
                 continue
-            if isinstance(value, str):
-                if lookup in {"attr", "getitem"}:
-                    parts = [value]
-                else:
-                    parts = re.split(r"[.,]" if lookup == "sort" else r"\.", value)
-                if any(part.startswith("_") for part in parts):
-                    return "unsafe"
-                # Subscription may fall back to getattr. Literal dicts have none of these attributes.
-                if isinstance(node, jinja2.nodes.Filter) or not isinstance(node.node, jinja2.nodes.Dict):
-                    if not risky_public_attrs.isdisjoint(parts):
-                        return "unsafe"
-                    # Formatting may traverse hidden attributes or expand to a runtime width.
-                    if not formatting_methods.isdisjoint(parts):
-                        unresolved = True
-        return "unresolved" if unresolved else "clear"
+            if lookup in {"attr", "getitem"}:
+                parts = [value]
+            else:
+                parts = re.split(r"[.,]" if lookup == "sort" else r"\.", value)
+            if any(part.startswith("_") for part in parts):
+                return True
+            if not literal_dict and not risky_public_attrs.isdisjoint(parts):
+                return True
+        return False
 
     def _template_ast_has_static_render_budget_risk(self, template_content: str) -> bool:
         parsed = self._parse_template_ast(template_content)
