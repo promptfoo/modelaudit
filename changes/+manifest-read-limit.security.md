@@ -1,0 +1,1 @@
+Limit manifest reads to 32 MiB or the configured read limit, whichever is smaller. Scans report incomplete coverage if a manifest exceeds this budget, including when it grows after the initial size check.
