@@ -127,13 +127,12 @@ def _defusedxml_availability() -> bool:
 
 
 def _openvino_defusedxml_availability() -> bool:
-    """OpenVINO requires parse and iterparse even when PMML's fromstring is available."""
     try:
-        from ...scanners.openvino_scanner import HAS_DEFUSEDXML, DefusedET
+        from ...scanners.openvino_scanner import openvino_xml_parser_available
     except Exception:
         return False
 
-    return HAS_DEFUSEDXML and DefusedET is not None
+    return openvino_xml_parser_available()
 
 
 def add_optional_dependency_availability_to_version_context(version_context: dict[str, Any]) -> dict[str, Any]:

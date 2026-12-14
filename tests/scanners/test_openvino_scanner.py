@@ -9,6 +9,7 @@ from modelaudit.scanners import openvino_scanner, pmml_scanner
 from modelaudit.scanners.base import CheckStatus, IssueSeverity
 from modelaudit.scanners.openvino_scanner import OpenVinoScanner
 from modelaudit.utils.file.detection import detect_file_format_from_magic
+from tests.cache_lifecycle import IsolatedCacheManager
 from tests.helpers import create_malicious_pickle
 from tests.helpers.cache import assert_inconclusive_not_cached, scope_cache_ancestor_identity_to_tree
 
@@ -364,14 +365,14 @@ def test_openvino_scanner_missing_defusedxml_never_parses(tmp_path: Path, monkey
     parser.parse.assert_not_called()
 
 
+@pytest.mark.parametrize("missing", ["parse", "iterparse"])
 def test_openvino_cache_invalidates_when_only_openvino_parser_is_unavailable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
 ) -> None:
     # Content-routed XML can be cached even though a .xml/.bin pair bypasses the cache.
     path = str(create_basic_model(tmp_path).rename(tmp_path / "model.data"))
     cache_dir = str(tmp_path / "cache")
-    reset_cache_manager()
-    try:
+    with IsolatedCacheManager(reset_cache_manager):
         manager = get_cache_manager(cache_dir, enabled=True)
         assert manager.cache is not None
         scope_cache_ancestor_identity_to_tree(manager.cache, tmp_path, monkeypatch)
@@ -381,15 +382,12 @@ def test_openvino_cache_invalidates_when_only_openvino_parser_is_unavailable(
             assert determine_exit_code(clean) == 0
         assert manager.get_stats()["cache_hits"] > 0
 
-        monkeypatch.setattr(openvino_scanner, "HAS_DEFUSEDXML", False)
-        monkeypatch.setattr(openvino_scanner, "DefusedET", None)
+        monkeypatch.setattr(openvino_scanner.DefusedET, missing, None)
         assert pmml_scanner.HAS_DEFUSEDXML
 
         result = scan_model_directory_or_file(path, cache_enabled=True, cache_dir=cache_dir, min_cache_file_size=0)
         assert determine_exit_code(result) == 2
         assert result.file_metadata[path]["scan_outcome_reasons"] == ["openvino_safe_xml_parser_unavailable"]
-    finally:
-        reset_cache_manager()
 
 
 def test_openvino_scanner_missing_defusedxml_preserves_weights_findings(

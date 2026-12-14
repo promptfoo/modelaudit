@@ -21,8 +21,6 @@ from .base import BaseScanner, IssueSeverity, ScanResult
 try:
     from defusedxml import ElementTree as DefusedET
 
-    if not callable(DefusedET.iterparse) or not callable(DefusedET.parse):
-        raise ImportError("defusedxml.ElementTree parsers are unavailable")
     HAS_DEFUSEDXML = True
 except Exception:  # pragma: no cover - defusedxml may be unavailable or broken
     DefusedET = None  # type: ignore[assignment]
@@ -42,6 +40,15 @@ _OPENVINO_SUSPICIOUS_PATTERN = (
 )
 _OPENVINO_NATIVE_LIBRARY_SUFFIX = re.compile(r"(?:\.so(?:\.\d+)*|\.dll|\.dylib|\.lib)$", re.IGNORECASE)
 _URL_REFERENCE_PATTERN = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s\"'<>]+", re.IGNORECASE)
+
+
+def openvino_xml_parser_available() -> bool:
+    """OpenVINO needs both hardened parsers even when PMML's fromstring is available."""
+    return (
+        HAS_DEFUSEDXML
+        and callable(getattr(DefusedET, "iterparse", None))
+        and callable(getattr(DefusedET, "parse", None))
+    )
 
 
 def _companion_filename_key(filename: str) -> str:
@@ -319,7 +326,7 @@ class OpenVinoScanner(BaseScanner):
         try:
             with open(path, "rb") as xml_file:
                 xml_prefix = xml_file.read(cls.CAN_HANDLE_MAX_PARSE_BYTES)
-                if not HAS_DEFUSEDXML or DefusedET is None:
+                if not openvino_xml_parser_available():
                     return _looks_like_openvino_xml_prefix(xml_prefix)
                 try:
                     for _event, element in DefusedET.iterparse(BytesIO(xml_prefix), events=("start",)):
@@ -379,7 +386,7 @@ class OpenVinoScanner(BaseScanner):
                 rule_code="S701",
             )
 
-        if not HAS_DEFUSEDXML or DefusedET is None:
+        if not openvino_xml_parser_available():
             reason = "openvino_safe_xml_parser_unavailable"
             mark_inconclusive_scan_result(result, reason)
             result.add_check(
