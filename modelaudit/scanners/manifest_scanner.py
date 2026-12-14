@@ -969,7 +969,7 @@ class ManifestScanner(BaseScanner):
             if items_left < 0 or chars_left < 0:
                 raise _IniLimitExceeded
 
-        def expand(value: str, fields: dict[str, str], depth: int = 1) -> str:
+        def expand(value: str, section: str, depth: int = 1) -> str:
             charge(len(value))
             if "%" not in value:
                 return value
@@ -977,16 +977,12 @@ class ManifestScanner(BaseScanner):
                 raise ValueError("INI interpolation depth exceeded")
 
             def substitute(match: re.Match[str]) -> str:
-                key = match[1]
-                if key is None:
-                    if match[0] != "%%":
-                        raise ValueError("Invalid INI interpolation syntax")
+                if match[0] == "%%":
                     charge(0)
                     return "%"
-                option = parser.optionxform(key)
-                if option not in fields:
-                    raise ValueError(f"Unknown INI interpolation variable: {key}")
-                return expand(fields[option], fields, depth + 1)
+                if match[1] is None:
+                    raise ValueError("Invalid INI interpolation syntax")
+                return expand(parser.get(section, match[1]), section, depth + 1)
 
             return _INI_SUBSTITUTION.sub(substitute, value)
 
@@ -996,9 +992,10 @@ class ManifestScanner(BaseScanner):
             parsed["DEFAULT"] = defaults
 
         for section in parser.sections():
-            fields = dict(parser.items(section, raw=True))
-            charge(len(section) * len(fields) + sum(map(len, fields)))
-            parsed[section] = {key: expand(value, fields) for key, value in fields.items()}
+            fields = parser.items(section)
+            # Each inherited or local field contributes a section-qualified key.
+            charge(len(section) * len(fields) + sum(len(key) for key, _ in fields))
+            parsed[section] = {key: expand(value, section) for key, value in fields}
 
         return parsed
 
