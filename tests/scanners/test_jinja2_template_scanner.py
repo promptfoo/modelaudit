@@ -1447,6 +1447,12 @@ class TestJinja2TemplateScannerEdgeCases:
             "{{ ()['_' ~ '_class' ~ '_' ~ '_']() }}",
             "{{ (() | attr('_' ~ '_class' ~ '_' ~ '_'))() }}",
             "{{ (() | attr(name='_' ~ '_class' ~ '_' ~ '_'))() }}",
+            "{{ [()] | map(attribute='_' ~ '_class_' ~ '_.foo') | list }}",
+            "{{ rows[key] | selectattr('value._' ~ '_class__') | list }}",
+            "{{ rows | sort(false, false, 'name,_' ~ '_class__') }}",
+            "{{ rows | map('attr', '_' ~ '_class__') | list }}",
+            "{{ ([1]|map('int'))['gi_' ~ 'frame'].f_lineno }}",
+            "{{ ([1]|map('int')).gi_code.co_name }}",
         ],
     )
     def test_unsafe_jinja_version_retains_static_analysis(
@@ -1455,12 +1461,6 @@ class TestJinja2TemplateScannerEdgeCases:
         jinja2 = pytest.importorskip("jinja2")
         monkeypatch.setattr(jinja2, "__version__", "3.1.5")
         scanner = Jinja2TemplateScanner()
-        # Keep the simulated version in this interpreter on spawn platforms.
-        monkeypatch.setattr(
-            scanner,
-            "_test_template_safety_with_budget",
-            lambda source: jinja2_template_scanner._run_budgeted_sandbox_render(source, 64),
-        )
         path = tmp_path / "chat.jinja"
         path.write_text(template, encoding="utf-8")
         result = scanner.scan(str(path))
@@ -1468,15 +1468,28 @@ class TestJinja2TemplateScannerEdgeCases:
         assert "jinja2_sandbox_version_unsupported" in result.metadata["scan_outcome_reasons"]
         assert any(c.name == "Template Sandbox Safety Probe" and "3.1.6" in c.message for c in result.checks)
 
+    def test_unpatched_sandbox_clears_benign_lookups(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        jinja2 = pytest.importorskip("jinja2")
+        monkeypatch.setattr(jinja2, "__version__", "3.1.5")
+        path = tmp_path / "chat.jinja"
         path.write_text(
-            "{{ messages[0]['role'] }} {{ config['ro' ~ 'le'] }} {{ ('ok' | attr('up' ~ 'per'))() }}", encoding="utf-8"
+            "{{ messages[0]['role'] }} {{ config['ro' ~ 'le'] }} {{ ('ok' | attr('up' ~ 'per'))() }}"
+            "{{ rows | selectattr('active') | map(attribute='person.name') | map('upper') | join('_') }}"
+            "{{ [1, 2][0:1] }} {{ {'gi_code': 1}['gi_code'] }} {{ {'format': 'json'}.format }}",
+            encoding="utf-8",
         )
-        _assert_benign_sandbox_failure_clean(scanner, path)
+        _assert_benign_sandbox_failure_clean(Jinja2TemplateScanner(), path)
 
     @pytest.mark.parametrize(
         "source",
         [
             "{{ ()['_' + '_class' + '_' + '_']() }}",
+            "{{ rows | map(attribute=key) | list }}",
+            "{{ rows | join(',', key) }}",
+            "{{ rows | unique(**options) | list }}",
+            "{{ rows | map(*args) | list }}",
+            "{{ (('{0._' ~ '_class__.x}') | attr('format'))(1) }}",
+            "{{ ('{v._' ~ '_class__.x}').format_map({'v': 1}) }}",
             "{% set key = '_' ~ '_class' ~ '_' ~ '_' %}{{ ()[key]() }}",
             "{% set name = '_' ~ '_class' ~ '_' ~ '_' %}{{ (() | attr(name))() }}",
             "{% set key = '_' ~ '_class' ~ '_' ~ '_' %}{{ ()[key].foo }}",
@@ -1489,13 +1502,9 @@ class TestJinja2TemplateScannerEdgeCases:
     def test_unpatched_sandbox_cannot_clear_computed_lookups(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
     ) -> None:
-        pytest.importorskip("jinja2.sandbox")
+        jinja2 = pytest.importorskip("jinja2")
+        monkeypatch.setattr(jinja2, "__version__", "3.1.5")
         scanner = Jinja2TemplateScanner()
-        monkeypatch.setattr(
-            scanner,
-            "_test_template_safety_with_budget",
-            lambda _source: ("worker_unavailable", "jinja2_sandbox_version_unsupported"),
-        )
         path = tmp_path / "chat.jinja"
         path.write_text(source, encoding="utf-8")
         result = scanner.scan(str(path))
