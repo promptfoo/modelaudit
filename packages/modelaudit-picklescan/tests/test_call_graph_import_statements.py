@@ -7784,17 +7784,19 @@ def bridge(target, command):
 
     monkeypatch.setattr(call_graph, "_parameter_controlled_names", counting_parameter_controlled_names)
 
+    aliases = {"runner": "baseline"}
     resolved_calls = call_graph._calls_in_function(
         bridge,
         "benchmod",
         False,
-        {},
+        aliases,
         {"Runner", "bridge"},
         {"benchmod.Runner"},
         {"benchmod.Runner": ("benchmod.Runner.execute",)},
     )
 
     assert "benchmod.Runner.execute" in resolved_calls
+    assert aliases == {"runner": "baseline"}
     assert calls == 1
 
 
