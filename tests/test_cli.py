@@ -433,13 +433,12 @@ def test_format_scan_json_preserves_partial_sha256_prefix_only() -> None:
     assert payload["file_metadata"]["/models/legacy.pt"]["file_hashes"] == {"sha256_prefix": "c" * 64}
 
 
-def test_cli_help():
-    """Test the CLI help command."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["--help"])
+def test_cli_help() -> None:
+    result = CliRunner().invoke(cli, ["--help"])
     assert result.exit_code == 0
     assert "Usage:" in result.output
-    assert "scan" in result.output  # Should list the scan command
+    assert result.output.splitlines().count("Options:") == 1
+    assert "modelaudit scan --help" in result.output
 
 
 def test_cli_version():
@@ -471,22 +470,33 @@ def test_summarize_progress_tree_walks_once(tmp_path: Path, monkeypatch: pytest.
     assert rglob_calls == 1
 
 
-def test_scan_command_help():
-    """Test the scan command help."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--help"])
+def test_scan_command_help() -> None:
+    result = CliRunner().invoke(cli, ["scan", "--help"])
     assert result.exit_code == 0
-    assert "Usage:" in result.output
-    assert "--blacklist" in result.output
-    assert "--format" in result.output
-    assert "--output" in result.output
-    assert "--timeout" in result.output
-    assert "--verbose" in result.output
-    assert "--max-size" in result.output  # Updated from --max-file-size
-    assert "--strict" in result.output  # New consolidated flag
-    assert "--no-whitelist" in result.output
-    assert "--dry-run" in result.output  # New flag
-    assert "Defaults:" in result.output or "Automatic defaults:" in result.output
+    assert "Usage:" in result.output and "Defaults:" in result.output
+    # Click can reflow examples into the preceding comment or wrap their flags.
+    lines = {line.strip() for line in result.output.splitlines()}
+    assert "modelaudit scan ./models/ --no-triage --format json --output results.json" in lines
+    assert "modelaudit scan large-model.pt --strict --max-size 20GB --timeout 7200" in lines
+    assert "1 - Warning or critical findings. Coverage may be incomplete." in lines
+    for source in ("s3://bucket/models/", "hf://user/llama", "models:/model/v1"):
+        assert f"modelaudit scan {source}" in lines
+    assert "JFROG_API_TOKEN" in result.output and "MLFLOW_TRACKING_URI" in result.output
+    options = result.output.split("Options:")[1].split()
+    for flag in (
+        "--blacklist",
+        "--format",
+        "--output",
+        "--timeout",
+        "--verbose",
+        "--max-size",
+        "--strict",
+        "--no-whitelist",
+        "--dry-run",
+        "--stream",
+        "--no-triage",
+    ):
+        assert flag in options
 
 
 @pytest.mark.parametrize(
@@ -3899,33 +3909,6 @@ def test_format_text_output_fast_scan_duration():
     _assert_short_scan_duration_output((1), (512), (0.005), ("0.005s"), ("1"))
 
 
-def test_scan_huggingface_url_help():
-    """Test that HuggingFace URL examples are in the help text."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--help"])
-    assert result.exit_code == 0
-    assert "hf://user/llama" in result.output  # Updated to new example format
-    assert "s3://bucket/models/" in result.output
-    assert "models:/model/v1" in result.output
-
-
-def test_scan_jfrog_url_help():
-    """Test that JFrog authentication is mentioned in the help text."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--help"])
-    assert result.exit_code == 0
-    assert "JFROG_API_TOKEN" in result.output  # Updated to check for auth info instead of URL example
-
-
-def test_scan_mlflow_url_help():
-    """Test that MLflow URL examples are in the help text."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--help"])
-    assert result.exit_code == 0
-    assert "models:/model/v1" in result.output  # Updated to match new example format
-    assert "MLFLOW_TRACKING_URI" in result.output  # Check for auth info
-
-
 def test_scan_huggingface_url_success(tmp_path: Path) -> None:
     (tmp_path / "model.pkl").write_bytes(b"N.")
     with (
@@ -6411,15 +6394,6 @@ def test_scan_inconclusive_without_issues_reports_inconclusive(
     assert "Inconclusive" in text_result.output
     assert "Clean" not in text_result.output
     assert mock_scan.call_count == 2
-
-
-def test_scan_stream_help():
-    """Test that --stream flag appears in help."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "--help"])
-    assert result.exit_code == 0
-    assert "--stream" in result.output
-    assert "download files one-by-one" in result.output.lower() or "stream" in result.output.lower()
 
 
 @patch("modelaudit.cli.download_from_cloud")

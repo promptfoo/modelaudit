@@ -3655,14 +3655,14 @@ class DefaultCommandGroup(click.Group):
         formatter.write_text("Examples:")
         with formatter.indentation():
             formatter.write_text("modelaudit model.pkl")
-            formatter.write_text("modelaudit /path/to/models/")
+            formatter.write_text("modelaudit ./models/ --no-triage --format json --output results.json")
             formatter.write_text("modelaudit https://huggingface.co/user/model")
-            formatter.write_text("modelaudit https://pytorch.org/hub/pytorch_vision_resnet/")
 
         formatter.write_paragraph()
         formatter.write_text("Other commands:")
         with formatter.indentation():
             formatter.write_text("modelaudit doctor       # Diagnose scanner compatibility")
+            formatter.write_text("modelaudit rules S206   # Explain a finding by rule code")
             formatter.write_text("modelaudit cache clear  # Clear scan results cache")
             formatter.write_text("modelaudit cache stats  # Show cache statistics")
 
@@ -3671,8 +3671,6 @@ class DefaultCommandGroup(click.Group):
         with formatter.indentation():
             formatter.write_text("modelaudit scan --help")
 
-        formatter.write_paragraph()
-        formatter.write_text("Options:")
         self.format_options(ctx, formatter)
 
 
@@ -4188,16 +4186,12 @@ def scan_command(
 
     \b
     Examples:
-        modelaudit scan model.pkl                    # Local file - fast scan
-        modelaudit scan s3://bucket/models/          # Cloud - auto caching + progress
-        modelaudit scan hf://user/llama              # HuggingFace - selective download
-        modelaudit scan models:/model/v1             # MLflow - registry integration
-
-        # Override defaults when needed
-        modelaudit scan large-model.pt --max-size 20GB --timeout 7200
-
-        # Strict mode for security-critical scans
-        modelaudit scan model.pkl --strict --format json --output report.json
+        modelaudit scan model.pkl
+        modelaudit scan ./models/ --no-triage --format json --output results.json
+        modelaudit scan large-model.pt --strict --max-size 20GB --timeout 7200
+        modelaudit scan s3://bucket/models/
+        modelaudit scan hf://user/llama
+        modelaudit scan models:/model/v1
 
     \b
     Defaults:
@@ -4213,9 +4207,11 @@ def scan_command(
 
     \b
     Exit codes:
-        0 - Success, no security issues found
-        1 - Security issues found (scan completed successfully)
-        2 - Errors occurred during scanning
+        0 - No warning or critical findings from the enabled scanners.
+            Check that the expected scanners ran.
+        1 - Warning or critical findings. Coverage may be incomplete.
+        2 - Scan error (even with findings), or an incomplete or empty
+            scan without warning or critical findings
     """
     scan_start_time = time.time()
     baseline = None
