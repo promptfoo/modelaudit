@@ -348,385 +348,6 @@ DOCUMENTATION_NESTED_CONFIG_QUOTED_VALUE_LINE_PATTERN = re.compile(
     rb"[ \t]*(?:[-*+]\s+)?[\"']?(?:url|uri)[\"']?\s*:\s*(?P<quote>[\"'])",
     re.IGNORECASE,
 )
-DOCUMENTATION_PRIVILEGE_OPTION_WITH_ARGUMENT = (
-    rb"(?:-(?:C|D|g|h|p|R|T|u)|--(?:chdir|chroot|close-from|command-timeout|group|host|other-user|"
-    rb"prompt|role|type|user))"
-)
-DOCUMENTATION_PRIVILEGE_OPTION = (
-    rb"(?:"
-    + DOCUMENTATION_PRIVILEGE_OPTION_WITH_ARGUMENT
-    + rb"(?:=[^\s]+|\s+[^\s]+)|--?[A-Za-z][A-Za-z0-9_-]*(?:=[^\s]+)?)"
-)
-DOCUMENTATION_ENV_OPTION_ARGUMENT = rb"(?:[^\s\"']+|\"[^\"\r\n]{0,4096}\"|'[^'\r\n]{0,4096}')"
-DOCUMENTATION_ENV_OPTION_WITH_ARGUMENT = rb"(?:-(?:C|u)|--(?:chdir|unset))"
-DOCUMENTATION_ENV_OPTION_WITHOUT_ARGUMENT = (
-    rb"(?:-[0iv]{1,3}|--(?:debug|ignore-environment|list-signal-handling|null)"
-    rb"|--(?:block-signal|default-signal|ignore-signal)(?:=[^\s]+)?)"
-)
-DOCUMENTATION_ENV_OPTION = (
-    rb"(?:"
-    + DOCUMENTATION_ENV_OPTION_WITH_ARGUMENT
-    + rb"(?:="
-    + DOCUMENTATION_ENV_OPTION_ARGUMENT
-    + rb"|\s+"
-    + DOCUMENTATION_ENV_OPTION_ARGUMENT
-    + rb")|"
-    + DOCUMENTATION_ENV_OPTION_WITHOUT_ARGUMENT
-    + rb")"
-)
-DOCUMENTATION_ENV_ASSIGNMENT = rb"[A-Za-z_][A-Za-z0-9_]{0,127}=(?:[^\s\"']+|\"[^\"\r\n]{0,4096}\"|'[^'\r\n]{0,4096}')"
-DOCUMENTATION_ENV_SPLIT_STRING_WRAPPER = (
-    rb"env(?:\s+" + DOCUMENTATION_ENV_OPTION + rb"){0,8}\s+(?:-S|--split-string)(?:=|\s+)[\"']?\s*"
-)
-DOCUMENTATION_ENV_WRAPPER = (
-    rb"(?:(?:" + DOCUMENTATION_ENV_SPLIT_STRING_WRAPPER + rb")|(?:env(?:\s+" + DOCUMENTATION_ENV_OPTION + rb"){0,8}\s+"
-    rb"(?:--\s+)?(?:" + DOCUMENTATION_ENV_ASSIGNMENT + rb"\s+){0,16})"
-    rb"|(?:(?:" + DOCUMENTATION_ENV_ASSIGNMENT + rb"\s+){1,16}))?"
-)
-DOCUMENTATION_PRIVILEGE_WRAPPER = (
-    rb"(?:(?:sudo|doas)(?:\s+"
-    + DOCUMENTATION_PRIVILEGE_OPTION
-    + rb"){0,8}\s+(?:--\s+)?"
-    + DOCUMENTATION_ENV_WRAPPER
-    + rb")?"
-)
-DOCUMENTATION_SHELL_WRAPPERS = DOCUMENTATION_ENV_WRAPPER + DOCUMENTATION_PRIVILEGE_WRAPPER
-DOCUMENTATION_TIMEOUT_OPTION = (
-    rb"(?:-(?:k|s)|--(?:kill-after|signal))(?:=[^\s]+|\s+[^\s]+)"
-    rb"|--(?:foreground|preserve-status|verbose)"
-)
-DOCUMENTATION_POSIX_LAUNCHER_WRAPPER = (
-    rb"(?:(?:"
-    rb"(?:command|exec|nohup)(?:\s+--)?\s+"
-    rb"|time(?:\s+-[pv]+){0,2}\s+"
-    rb"|timeout(?:\s+(?:" + DOCUMENTATION_TIMEOUT_OPTION + rb")){0,4}\s+"
-    rb"[0-9]+(?:\.[0-9]+)?[smhd]?\s+"
-    rb"|nice(?:\s+(?:-n\s+[-+]?[0-9]+|--adjustment(?:=|\s+)[-+]?[0-9]+|[-+][0-9]+))?\s+"
-    rb"|setsid(?:\s+--?[A-Za-z][A-Za-z0-9_-]*(?:=[^\s]+)?){0,4}\s+"
-    rb")){0,2}"
-)
-DOCUMENTATION_SHELL_OPTION = rb"--?[A-Za-z][A-Za-z0-9_-]*(?:=[^\s]+)?"
-DOCUMENTATION_SHELL_COMMAND_OPTION = rb"-[A-Za-z]*c[A-Za-z]*"
-DOCUMENTATION_COMMAND_ARRAY_SEPARATOR = rb"[\"']?\s*,\s*[\"']?"
-DOCUMENTATION_CMD_OPTION = rb"/[A-Za-z](?::[^\s]+)?"
-DOCUMENTATION_SHELL_INTERPRETER_WRAPPER = (
-    rb"(?:(?:(?:bash|sh|zsh)(?:\s+"
-    + DOCUMENTATION_SHELL_OPTION
-    + rb"){0,8}\s+"
-    + DOCUMENTATION_SHELL_COMMAND_OPTION
-    + rb"|cmd(?:\.exe)?(?:\s+"
-    + DOCUMENTATION_CMD_OPTION
-    + rb"){0,8}\s+/(?:c|k)|eval)\s+[\"']?\s*)?"
-)
-DOCUMENTATION_SHELL_WRAPPED_COMMAND = (
-    DOCUMENTATION_SHELL_WRAPPERS
-    + DOCUMENTATION_POSIX_LAUNCHER_WRAPPER
-    + DOCUMENTATION_SHELL_INTERPRETER_WRAPPER
-    + DOCUMENTATION_SHELL_WRAPPERS
-    + DOCUMENTATION_POSIX_LAUNCHER_WRAPPER
-)
-DOCUMENTATION_SHELL_PROMPT = rb"(?:(?:[$>#]|[A-Za-z0-9._-]+[$#>])\s*)?"
-DOCUMENTATION_ROOT_PROMPT_NON_SHELL_PREFIX_PATTERN = re.compile(
-    rb"^(?:[A-Za-z][A-Za-z0-9 _-]{0,31}\s*:\s+|(?:ADD|CMD|ENTRYPOINT|RUN)\b)"
-)
-DOCUMENTATION_INLINE_CODE_OPEN = rb"(?:`{1,3}\s*)?"
-DOCUMENTATION_COMMAND_LABEL = rb"(?:[A-Za-z][A-Za-z0-9 _-]{0,31}\s*:\s*)?"
-DOCUMENTATION_DOCKER_RUN_OPTION = rb"--[A-Za-z][A-Za-z0-9_-]*(?:=[^\s]+)?"
-DOCUMENTATION_DOCKER_RUN = rb"(?:RUN(?:\s+" + DOCUMENTATION_DOCKER_RUN_OPTION + rb"){0,8}\s+)?"
-DOCUMENTATION_COMMAND_CONTEXT = DOCUMENTATION_COMMAND_LABEL + DOCUMENTATION_DOCKER_RUN
-DOCUMENTATION_SHELL_LINE_PREFIX = (
-    rb"^\s*(?:(?:[-*+>]|[0-9]{1,9}[.)])\s+){0,8}"
-    + DOCUMENTATION_INLINE_CODE_OPEN
-    + DOCUMENTATION_SHELL_PROMPT
-    + DOCUMENTATION_COMMAND_CONTEXT
-)
-DOCUMENTATION_COMMAND_PATH_PREFIX = rb"(?:/(?:usr/)?bin/)?(?:(?:busybox|toybox)(?:\.exe)?\s+)?"
-DOCUMENTATION_DOWNLOADER_COMMAND = (
-    DOCUMENTATION_COMMAND_PATH_PREFIX + rb"(?:curl|fetch|invoke-restmethod|invoke-webrequest|irm|iwr|wget)(?:\.exe)?"
-)
-DOCUMENTATION_COMMAND_ARRAY_PATTERN = re.compile(
-    DOCUMENTATION_SHELL_LINE_PREFIX
-    + rb"(?:RUN|CMD|ENTRYPOINT|command)\s*(?::|=)?\s*\[\s*[\"']?"
-    + DOCUMENTATION_DOWNLOADER_COMMAND
-    + rb"\b[\"']?\s*,\s*[\"']?"
-    + rb"(?:$|--?[A-Za-z]|[A-Za-z][A-Za-z0-9+.-]*://|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}|[$\\])",
-    re.IGNORECASE,
-)
-DOCUMENTATION_SHELL_COMMAND_ARRAY_PATTERN = re.compile(
-    DOCUMENTATION_SHELL_LINE_PREFIX
-    + rb"(?:RUN|CMD|ENTRYPOINT|command)\s*(?::|=)?\s*\[\s*[\"']?"
-    + DOCUMENTATION_COMMAND_PATH_PREFIX
-    + rb"(?:bash|sh|zsh)"
-    + DOCUMENTATION_COMMAND_ARRAY_SEPARATOR
-    + rb"(?:"
-    + DOCUMENTATION_SHELL_OPTION
-    + DOCUMENTATION_COMMAND_ARRAY_SEPARATOR
-    + rb"){0,8}"
-    + DOCUMENTATION_SHELL_COMMAND_OPTION
-    + DOCUMENTATION_COMMAND_ARRAY_SEPARATOR
-    + DOCUMENTATION_POSIX_LAUNCHER_WRAPPER
-    + DOCUMENTATION_DOWNLOADER_COMMAND
-    + rb"\b\s+",
-    re.IGNORECASE,
-)
-DOCUMENTATION_XARGS_DOWNLOADER_PATTERN = re.compile(
-    rb"(?:" + DOCUMENTATION_SHELL_LINE_PREFIX + rb"|[;&|]\s*)xargs"
-    rb"(?:\s+--?[A-Za-z][A-Za-z0-9_-]*(?:=[^\s]+)?){0,8}\s+" + DOCUMENTATION_DOWNLOADER_COMMAND + rb"\b",
-    re.IGNORECASE,
-)
-DOCUMENTATION_FIND_EXEC_DOWNLOADER_PATTERN = re.compile(
-    DOCUMENTATION_SHELL_LINE_PREFIX
-    + DOCUMENTATION_SHELL_WRAPPED_COMMAND
-    + rb"find\b[^\r\n]{0,4096}?\s+-(?:exec|execdir)\s+"
-    + DOCUMENTATION_SHELL_WRAPPED_COMMAND
-    + DOCUMENTATION_DOWNLOADER_COMMAND
-    + rb"\b\s+(?:--?[A-Za-z]|[A-Za-z][A-Za-z0-9+.-]*://|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}|[$\"'\\])",
-    re.IGNORECASE,
-)
-DOCUMENTATION_DOCKER_ADD_PATTERN = re.compile(
-    DOCUMENTATION_SHELL_LINE_PREFIX
-    + rb"ADD(?:\s+--[A-Za-z][A-Za-z0-9_-]*(?:=[^\s]+)?){0,8}\s+"
-    + rb"(?:$|[A-Za-z][A-Za-z0-9+.-]*://)",
-)
-DOCUMENTATION_DOCKER_ADD_CONTINUATION_PATTERN = re.compile(
-    DOCUMENTATION_SHELL_LINE_PREFIX + rb"ADD(?:\s+--[A-Za-z][A-Za-z0-9_-]*(?:=[^\s]+)?){0,8}\s+\\$"
-)
-DOCUMENTATION_CERTUTIL_OPTION = rb"-[A-Za-z][A-Za-z0-9_-]*"
-DOCUMENTATION_CERTUTIL_COMMAND_PATTERN = re.compile(
-    DOCUMENTATION_SHELL_LINE_PREFIX
-    + DOCUMENTATION_SHELL_WRAPPED_COMMAND
-    + DOCUMENTATION_COMMAND_PATH_PREFIX
-    + rb"certutil(?:\.exe)?"
-    + rb"(?:\s+"
-    + DOCUMENTATION_CERTUTIL_OPTION
-    + rb"){0,8}\s+-urlcache"
-    + rb"(?:\s+"
-    + DOCUMENTATION_CERTUTIL_OPTION
-    + rb"){0,8}\s+"
-    + rb"[\"']?(?:[A-Za-z][A-Za-z0-9+.-]*://|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})",
-    re.IGNORECASE,
-)
-DOCUMENTATION_NETCAT_OPTION_WITH_ARGUMENT = (
-    rb"(?:-(?:e|i|p|q|s|w)|--(?:exec|interval|proxy|proxy-type|source|source-port|wait))"
-    rb"(?:=[^\s]+|\s+[^\s]+)"
-)
-DOCUMENTATION_NETCAT_OPTION_WITHOUT_ARGUMENT = (
-    rb"(?:-[46bCdDhklNnrStUuvz]+|--(?:close|listen|no-shutdown|recv-only|send-only|telnet|udp|verbose|zero))"
-)
-DOCUMENTATION_NETCAT_OPTION = (
-    rb"(?:" + DOCUMENTATION_NETCAT_OPTION_WITH_ARGUMENT + rb"|" + DOCUMENTATION_NETCAT_OPTION_WITHOUT_ARGUMENT + rb")"
-)
-DOCUMENTATION_NETCAT_ENDPOINT = (
-    rb"(?:\[[0-9A-Fa-f:]+\]|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}|(?:[0-9]{1,3}\.){3}[0-9]{1,3}|localhost)"
-)
-DOCUMENTATION_NETWORK_PORT = (
-    rb"(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
-)
-DOCUMENTATION_NETCAT_COMMAND = (
-    DOCUMENTATION_COMMAND_PATH_PREFIX
-    + rb"(?:nc|ncat|netcat)(?:\.exe)?"
-    + rb"(?:\s+"
-    + DOCUMENTATION_NETCAT_OPTION
-    + rb"){0,8}\s+"
-    + DOCUMENTATION_NETCAT_ENDPOINT
-    + rb"\s+"
-    + DOCUMENTATION_NETWORK_PORT
-    + rb"\b"
-)
-DOCUMENTATION_NETCAT_COMMAND_PATTERN = re.compile(
-    DOCUMENTATION_SHELL_LINE_PREFIX + DOCUMENTATION_SHELL_WRAPPED_COMMAND + DOCUMENTATION_NETCAT_COMMAND,
-    re.IGNORECASE,
-)
-DOCUMENTATION_GIT_CLONE_OPTION_WITH_ARGUMENT = (
-    rb"(?:-(?:b|c|j|o|u)|--(?:branch|config|depth|filter|jobs|origin|reference|reference-if-able|"
-    rb"separate-git-dir|shallow-exclude|shallow-since|template|upload-pack))(?:=|\s+)[^\s]{1,4096}"
-)
-DOCUMENTATION_GIT_CLONE_OPTION = (
-    rb"(?:" + DOCUMENTATION_GIT_CLONE_OPTION_WITH_ARGUMENT + rb"|-[lnqsv]+|--[A-Za-z][A-Za-z0-9_-]*(?:=[^\s]{1,4096})?)"
-)
-DOCUMENTATION_GIT_CLONE_DESTINATION = (
-    rb"(?:[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]{1,4096}|(?:[A-Za-z0-9._-]+@)?"
-    + DOCUMENTATION_NETCAT_ENDPOINT
-    + rb":[^\s\"'<>]{1,4096})"
-)
-DOCUMENTATION_NETWORK_COMMAND_LINE_LIMIT = rb"(?=[^\r\n]{1,8192}(?:\r?\n)?$)"
-DOCUMENTATION_GIT_CLONE_COMMAND_PATTERN = re.compile(
-    DOCUMENTATION_SHELL_LINE_PREFIX
-    + DOCUMENTATION_NETWORK_COMMAND_LINE_LIMIT
-    + DOCUMENTATION_SHELL_WRAPPED_COMMAND
-    + DOCUMENTATION_COMMAND_PATH_PREFIX
-    + rb"git(?:\.exe)?\s+clone"
-    rb"(?:\s+"
-    + DOCUMENTATION_GIT_CLONE_OPTION
-    + rb"){0,8}\s+(?:--\s+)?"
-    + DOCUMENTATION_GIT_CLONE_DESTINATION
-    + rb"(?:\s+[^\s;&|#]{1,4096})?(?=\s*(?:$|[;&|#]))",
-    re.IGNORECASE,
-)
-DOCUMENTATION_SSH_OPTION_WITH_ARGUMENT = rb"-(?:B|b|c|D|E|F|I|i|J|L|l|m|O|o|p|Q|R|S|W|w)(?:=|\s+)?[^\s]{1,4096}"
-DOCUMENTATION_SSH_OPTION_WITHOUT_ARGUMENT = rb"-[46AaCfGgKkMNnqsTtVvXxYy]+"
-DOCUMENTATION_SSH_OPTION = (
-    rb"(?:" + DOCUMENTATION_SSH_OPTION_WITH_ARGUMENT + rb"|" + DOCUMENTATION_SSH_OPTION_WITHOUT_ARGUMENT + rb")"
-)
-DOCUMENTATION_SSH_COMMAND_PATTERN = re.compile(
-    DOCUMENTATION_SHELL_LINE_PREFIX
-    + DOCUMENTATION_SHELL_WRAPPED_COMMAND
-    + DOCUMENTATION_COMMAND_PATH_PREFIX
-    + rb"ssh(?:\.exe)?(?:\s+"
-    + DOCUMENTATION_SSH_OPTION
-    + rb"){0,8}\s+(?:[A-Za-z0-9._-]+@)?"
-    + DOCUMENTATION_NETCAT_ENDPOINT
-    + rb"(?=\s*(?:$|[;&|<>#]))",
-    re.IGNORECASE,
-)
-DOCUMENTATION_DOCKER_PULL_OPTION_WITH_ARGUMENT = rb"--(?:disable-content-trust|platform)(?:=|\s+)[^\s]{1,4096}"
-DOCUMENTATION_DOCKER_PULL_OPTION = (
-    rb"(?:" + DOCUMENTATION_DOCKER_PULL_OPTION_WITH_ARGUMENT + rb"|-[aq]+|--[A-Za-z][A-Za-z0-9_-]*(?:=[^\s]{1,4096})?)"
-)
-DOCUMENTATION_DOCKER_PULL_COMMAND_PATTERN = re.compile(
-    DOCUMENTATION_SHELL_LINE_PREFIX + DOCUMENTATION_SHELL_WRAPPED_COMMAND + rb"docker(?:\.exe)?\s+(?:image\s+)?pull"
-    rb"(?:\s+" + DOCUMENTATION_DOCKER_PULL_OPTION + rb"){0,8}\s+"
-    rb"(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::" + DOCUMENTATION_NETWORK_PORT + rb")?/[^\s\"'<>]{1,4096}"
-    rb"(?=\s*(?:$|[;&|#]))",
-    re.IGNORECASE,
-)
-DOCUMENTATION_INLINE_NETCAT_COMMAND_PATTERN = re.compile(
-    rb"(?:^|[;&|]\s*)"
-    + DOCUMENTATION_INLINE_CODE_OPEN
-    + DOCUMENTATION_SHELL_PROMPT
-    + DOCUMENTATION_COMMAND_CONTEXT
-    + DOCUMENTATION_SHELL_WRAPPED_COMMAND
-    + DOCUMENTATION_NETCAT_COMMAND,
-    re.IGNORECASE,
-)
-DOCUMENTATION_POWERSHELL_OPTION_WITH_ARGUMENT = (
-    rb"-(?:configurationname|executionpolicy|inputformat|outputformat|settingsfile|windowstyle|workingdirectory)"
-    rb"(?:=[^\s]+|\s+[^\s]+)"
-)
-DOCUMENTATION_POWERSHELL_OPTION_WITHOUT_ARGUMENT = rb"-(?:login|mta|nologo|noexit|noninteractive|noprofile|sta)"
-DOCUMENTATION_POWERSHELL_COMMAND = (
-    rb"(?:powershell(?:\.exe)?|pwsh)\b"
-    + rb"(?:\s+(?:"
-    + DOCUMENTATION_POWERSHELL_OPTION_WITH_ARGUMENT
-    + rb"|"
-    + DOCUMENTATION_POWERSHELL_OPTION_WITHOUT_ARGUMENT
-    + rb")){0,8}(?:\s+-(?:c|command|e|enc|encodedcommand)\b|\s+"
-    + DOCUMENTATION_DOWNLOADER_COMMAND
-    + rb"\b\s+)"
-)
-DOCUMENTATION_POWERSHELL_COMMAND_PATTERN = re.compile(
-    DOCUMENTATION_SHELL_LINE_PREFIX + DOCUMENTATION_SHELL_WRAPPED_COMMAND + DOCUMENTATION_POWERSHELL_COMMAND,
-    re.IGNORECASE,
-)
-DOCUMENTATION_INLINE_POWERSHELL_COMMAND_PATTERN = re.compile(
-    rb"(?:^|[;&|]\s*)"
-    + DOCUMENTATION_INLINE_CODE_OPEN
-    + DOCUMENTATION_SHELL_PROMPT
-    + DOCUMENTATION_COMMAND_CONTEXT
-    + DOCUMENTATION_SHELL_WRAPPED_COMMAND
-    + DOCUMENTATION_POWERSHELL_COMMAND,
-    re.IGNORECASE,
-)
-DOCUMENTATION_SHELL_COMMAND_PATTERN = re.compile(
-    DOCUMENTATION_SHELL_LINE_PREFIX + DOCUMENTATION_SHELL_WRAPPED_COMMAND + rb"(?:(?:\$\(|`)\s*)?"
-    rb"(?:" + DOCUMENTATION_DOWNLOADER_COMMAND + rb"\b\s+"
-    rb"(?:--?[A-Za-z]|[A-Za-z][A-Za-z0-9+.-]*://|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}|[$\"'\\])"
-    rb")",
-    re.IGNORECASE,
-)
-DOCUMENTATION_INLINE_SHELL_COMMAND_PATTERN = re.compile(
-    rb"(?:^|[;&|]\s*)"
-    + DOCUMENTATION_INLINE_CODE_OPEN
-    + DOCUMENTATION_SHELL_PROMPT
-    + DOCUMENTATION_COMMAND_CONTEXT
-    + DOCUMENTATION_SHELL_WRAPPED_COMMAND
-    + rb"(?:(?:\$\(|`)\s*)?(?:"
-    + DOCUMENTATION_DOWNLOADER_COMMAND
-    + rb"\b\s+"
-    rb"(?:--?[A-Za-z]|[A-Za-z][A-Za-z0-9+.-]*://|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}|[$\"'\\]|$)"
-    rb")",
-    re.IGNORECASE,
-)
-DOCUMENTATION_SHELL_SUBSTITUTION_PATTERN = re.compile(
-    rb"(?:\$\(|`)\s*" + DOCUMENTATION_SHELL_WRAPPED_COMMAND + DOCUMENTATION_DOWNLOADER_COMMAND + rb"\b\s+"
-    rb"(?:--?[A-Za-z]|[A-Za-z][A-Za-z0-9+.-]*://|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}|[$\"'\\]|$)",
-    re.IGNORECASE,
-)
-DOCUMENTATION_PIP_OPTION_WITH_ARGUMENT = (
-    rb"--(?:cache-dir|cert|client-cert|exists-action|keyring-provider|log|proxy|python|retries|"
-    rb"resume-retries|root-user-action|timeout|trusted-host|use-deprecated|use-feature)"
-)
-DOCUMENTATION_PIP_OPTION_WITHOUT_ARGUMENT = (
-    rb"(?:-[vq]{1,3}|--(?:debug|disable-pip-version-check|isolated|no-cache-dir|no-color|no-input|"
-    rb"no-python-version-warning|quiet|require-virtualenv|verbose))"
-)
-DOCUMENTATION_PIP_OPTION = (
-    rb"(?:"
-    + DOCUMENTATION_PIP_OPTION_WITH_ARGUMENT
-    + rb"(?:="
-    + DOCUMENTATION_ENV_OPTION_ARGUMENT
-    + rb"|\s+"
-    + DOCUMENTATION_ENV_OPTION_ARGUMENT
-    + rb")|"
-    + DOCUMENTATION_PIP_OPTION_WITHOUT_ARGUMENT
-    + rb")"
-)
-DOCUMENTATION_PYTHON_OPTION_WITH_ARGUMENT = (
-    rb"(?:-[WX](?:=|\s+)?|--check-hash-based-pycs(?:=|\s+))" + DOCUMENTATION_ENV_OPTION_ARGUMENT
-)
-DOCUMENTATION_PYTHON_OPTION_WITHOUT_ARGUMENT = rb"(?:-[BbEhiIOPqRsSuvVx]+|--(?:help|version))"
-DOCUMENTATION_PYTHON_OPTION = (
-    rb"(?:" + DOCUMENTATION_PYTHON_OPTION_WITH_ARGUMENT + rb"|" + DOCUMENTATION_PYTHON_OPTION_WITHOUT_ARGUMENT + rb")"
-)
-DOCUMENTATION_PYTHON_LAUNCHER = rb"(?:python(?:[0-9.]+)?|py(?:\s+-[0-9.]+)?)"
-DOCUMENTATION_JS_OPTION_WITH_ARGUMENT = rb"--(?:cache|cafile|https-proxy|prefix|proxy|registry|userconfig)"
-DOCUMENTATION_JS_OPTION = (
-    rb"(?:"
-    + DOCUMENTATION_JS_OPTION_WITH_ARGUMENT
-    + rb"(?:="
-    + DOCUMENTATION_ENV_OPTION_ARGUMENT
-    + rb"|\s+"
-    + DOCUMENTATION_ENV_OPTION_ARGUMENT
-    + rb")|--?[A-Za-z][A-Za-z0-9_-]*(?:=[^\s]+)?)"
-)
-DOCUMENTATION_PIP_INSTALL_COMMAND = (
-    rb"(?:"
-    + DOCUMENTATION_PYTHON_LAUNCHER
-    + rb"(?:\s+"
-    + DOCUMENTATION_PYTHON_OPTION
-    + rb"){0,8}\s+-m\s+)?pip(?:[0-9.]+)?"
-    rb"(?:\s+" + DOCUMENTATION_PIP_OPTION + rb"){0,8}\s+install"
-)
-DOCUMENTATION_PACKAGE_INSTALL_COMMAND = (
-    rb"(?:" + DOCUMENTATION_PIP_INSTALL_COMMAND + rb"|pipx\s+install"
-    rb"|uv\s+(?:pip\s+install|add)"
-    rb"|(?:conda|mamba|micromamba)\s+install"
-    rb"|poetry\s+add"
-    rb"|(?:npm|pnpm|bun)(?:\s+" + DOCUMENTATION_JS_OPTION + rb"){0,8}\s+"
-    rb"(?:install|add|i|in|ins|inst|insta|instal|isnt|isnta|isntal|isntall)"
-    rb"|yarn\s+add"
-    rb"|cargo\s+install"
-    rb"|gem\s+install"
-    rb"|go\s+install"
-    rb")\b"
-)
-DOCUMENTATION_PACKAGE_INSTALL_PATTERN = re.compile(
-    DOCUMENTATION_SHELL_LINE_PREFIX + DOCUMENTATION_SHELL_WRAPPED_COMMAND + DOCUMENTATION_PACKAGE_INSTALL_COMMAND,
-    re.IGNORECASE,
-)
-DOCUMENTATION_DIRECT_PACKAGE_INSTALL_PATTERN = re.compile(
-    DOCUMENTATION_SHELL_LINE_PREFIX + DOCUMENTATION_PIP_INSTALL_COMMAND + rb"\b",
-    re.IGNORECASE,
-)
-DOCUMENTATION_PACKAGE_VERSION_ARGUMENT_PATTERN = re.compile(
-    rb"\s+[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?"
-    rb"==(?P<version>[0-9]{1,3}(?:\.[0-9]{1,3}){3})\s*$"
-)
-DOCUMENTATION_PACKAGE_INSTALL_PROSE_TAIL_PATTERN = re.compile(
-    rb"(?:\b(?:is|are|was|were)\s+(?:covered|described|documented|explained)\s+(?:at|in|on)"
-    rb"|\b(?:docs?|documentation|guide|reference)\s+(?:at|in|on))\s*$",
-    re.IGNORECASE,
-)
 DOCUMENTATION_COMPOUND_IMPORT_PREFIX_PATTERN = re.compile(
     rb"^\s*(?:(?:if|elif|else|for|while|with|try|except|finally|match|case|def|class)\b"
     rb"|async\s+(?:for|with|def)\b)[^#\n]{0,4096}:\s*$"
@@ -1923,9 +1544,11 @@ class TextScanner(BaseScanner):
 
     @staticmethod
     def _documentation_package_install_is_actionable(line: bytes, position: int) -> bool:
+        from modelaudit.scanners.text_scanner_support import documentation_commands as commands
+
         stripped = line.lstrip()
         leading_bytes = len(line) - len(stripped)
-        match = DOCUMENTATION_PACKAGE_INSTALL_PATTERN.match(stripped)
+        match = commands.PACKAGE_INSTALL_PATTERN.match(stripped)
         if match is None:
             return False
         for url_match in BARE_NETWORK_URL_TOKEN_PATTERN.finditer(line):
@@ -1935,9 +1558,7 @@ class TextScanner(BaseScanner):
         relative_position = max(0, position - leading_bytes)
         if relative_position < match.end():
             return True
-        return (
-            DOCUMENTATION_PACKAGE_INSTALL_PROSE_TAIL_PATTERN.search(stripped[match.end() : relative_position]) is None
-        )
+        return commands.PACKAGE_INSTALL_PROSE_TAIL_PATTERN.search(stripped[match.end() : relative_position]) is None
 
     @classmethod
     def _documentation_package_version_is_informational(
@@ -1945,6 +1566,8 @@ class TextScanner(BaseScanner):
         payload: bytes,
         finding: dict[str, Any],
     ) -> bool:
+        from modelaudit.scanners.text_scanner_support import documentation_commands as commands
+
         if finding.get("type") != "ipv4_address":
             return False
         position = finding.get("position")
@@ -1976,10 +1599,10 @@ class TextScanner(BaseScanner):
         line_position = position - line_start
         stripped = line.lstrip()
         leading_bytes = len(line) - len(stripped)
-        install_match = DOCUMENTATION_DIRECT_PACKAGE_INSTALL_PATTERN.match(stripped)
+        install_match = commands.DIRECT_PACKAGE_INSTALL_PATTERN.match(stripped)
         if install_match is None:
             return False
-        argument_match = DOCUMENTATION_PACKAGE_VERSION_ARGUMENT_PATTERN.fullmatch(stripped[install_match.end() :])
+        argument_match = commands.PACKAGE_VERSION_ARGUMENT_PATTERN.fullmatch(stripped[install_match.end() :])
         if argument_match is None:
             return False
         version_position = leading_bytes + install_match.end() + argument_match.start("version")
@@ -2076,7 +1699,9 @@ class TextScanner(BaseScanner):
 
     @classmethod
     def _documentation_xargs_downloader_is_actionable(cls, line: bytes, position: int) -> bool:
-        for match in DOCUMENTATION_XARGS_DOWNLOADER_PATTERN.finditer(line):
+        from modelaudit.scanners.text_scanner_support import documentation_commands as commands
+
+        for match in commands.XARGS_DOWNLOADER_PATTERN.finditer(line):
             if position < match.start():
                 if cls._line_network_token_contains_position(line, 0, match.start(), position):
                     return True
@@ -2093,33 +1718,39 @@ class TextScanner(BaseScanner):
 
     @staticmethod
     def _documentation_anchored_network_command_is_actionable(line: bytes) -> bool:
+        from modelaudit.scanners.text_scanner_support import documentation_commands as commands
+
         return any(
             pattern.match(line) is not None
             for pattern in (
-                DOCUMENTATION_SHELL_COMMAND_PATTERN,
-                DOCUMENTATION_COMMAND_ARRAY_PATTERN,
-                DOCUMENTATION_SHELL_COMMAND_ARRAY_PATTERN,
-                DOCUMENTATION_FIND_EXEC_DOWNLOADER_PATTERN,
-                DOCUMENTATION_DOCKER_ADD_PATTERN,
-                DOCUMENTATION_CERTUTIL_COMMAND_PATTERN,
-                DOCUMENTATION_NETCAT_COMMAND_PATTERN,
-                DOCUMENTATION_GIT_CLONE_COMMAND_PATTERN,
-                DOCUMENTATION_SSH_COMMAND_PATTERN,
-                DOCUMENTATION_DOCKER_PULL_COMMAND_PATTERN,
-                DOCUMENTATION_POWERSHELL_COMMAND_PATTERN,
+                commands.SHELL_COMMAND_PATTERN,
+                commands.COMMAND_ARRAY_PATTERN,
+                commands.SHELL_COMMAND_ARRAY_PATTERN,
+                commands.FIND_EXEC_DOWNLOADER_PATTERN,
+                commands.DOCKER_ADD_PATTERN,
+                commands.CERTUTIL_COMMAND_PATTERN,
+                commands.NETCAT_COMMAND_PATTERN,
+                commands.GIT_CLONE_COMMAND_PATTERN,
+                commands.SSH_COMMAND_PATTERN,
+                commands.DOCKER_PULL_COMMAND_PATTERN,
+                commands.POWERSHELL_COMMAND_PATTERN,
             )
         )
 
     @classmethod
     def _documentation_root_prompt_command_is_actionable(cls, line: bytes) -> bool:
+        from modelaudit.scanners.text_scanner_support import documentation_commands as commands
+
         stripped = line.lstrip()
         if not stripped.startswith(b"#") or not cls._documentation_anchored_network_command_is_actionable(stripped):
             return False
         root_prompt_command = stripped[1:].lstrip()
-        return DOCUMENTATION_ROOT_PROMPT_NON_SHELL_PREFIX_PATTERN.match(root_prompt_command) is None
+        return commands.ROOT_PROMPT_NON_SHELL_PREFIX_PATTERN.match(root_prompt_command) is None
 
     @classmethod
     def _documentation_line_is_code_shaped(cls, line: bytes, position: int) -> bool:
+        from modelaudit.scanners.text_scanner_support import documentation_commands as commands
+
         prefix = line[:position]
         stripped = line.lstrip()
         passive_markdown_link_match = cls._documentation_passive_markdown_link_match(prefix)
@@ -2133,10 +1764,10 @@ class TextScanner(BaseScanner):
         shell_command_is_actionable = (
             cls._documentation_anchored_network_command_is_actionable(stripped)
             or cls._documentation_package_install_is_actionable(line, position)
-            or DOCUMENTATION_INLINE_NETCAT_COMMAND_PATTERN.search(line) is not None
-            or DOCUMENTATION_INLINE_POWERSHELL_COMMAND_PATTERN.search(line) is not None
-            or DOCUMENTATION_INLINE_SHELL_COMMAND_PATTERN.search(prefix) is not None
-            or DOCUMENTATION_SHELL_SUBSTITUTION_PATTERN.search(prefix) is not None
+            or commands.INLINE_NETCAT_COMMAND_PATTERN.search(line) is not None
+            or commands.INLINE_POWERSHELL_COMMAND_PATTERN.search(line) is not None
+            or commands.INLINE_SHELL_COMMAND_PATTERN.search(prefix) is not None
+            or commands.SHELL_SUBSTITUTION_PATTERN.search(prefix) is not None
             or cls._documentation_xargs_downloader_is_actionable(line, position)
         )
         if cls._documentation_shell_comment_before_position(
@@ -2181,6 +1812,8 @@ class TextScanner(BaseScanner):
 
     @classmethod
     def _documentation_previous_line_continues_command(cls, payload: bytes, position: int) -> bool:
+        from modelaudit.scanners.text_scanner_support import documentation_commands as commands
+
         line_start = payload.rfind(b"\n", 0, position) + 1
         if line_start <= 0:
             return False
@@ -2205,9 +1838,9 @@ class TextScanner(BaseScanner):
                 return False
 
             if (
-                DOCUMENTATION_SHELL_COMMAND_PATTERN.match(stripped) is not None
-                or DOCUMENTATION_PACKAGE_INSTALL_PATTERN.match(stripped) is not None
-                or DOCUMENTATION_DOCKER_ADD_CONTINUATION_PATTERN.match(stripped) is not None
+                commands.SHELL_COMMAND_PATTERN.match(stripped) is not None
+                or commands.PACKAGE_INSTALL_PATTERN.match(stripped) is not None
+                or commands.DOCKER_ADD_CONTINUATION_PATTERN.match(stripped) is not None
             ):
                 return True
             if previous_line_start == context_start:
