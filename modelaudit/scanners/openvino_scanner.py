@@ -12,6 +12,7 @@ from typing import Any, ClassVar
 from urllib.parse import urlsplit, urlunsplit
 
 from modelaudit.detectors.suspicious_symbols import SUSPICIOUS_STRING_PATTERNS
+from modelaudit.scanner_results import mark_inconclusive_scan_result
 from modelaudit.scanner_selection import add_scanner_selection_skip_check, embedded_pickle_scanner
 from modelaudit.utils.file.detection import _skip_xml_doctype_declaration as _skip_doctype_declaration
 
@@ -21,9 +22,8 @@ try:
     from defusedxml import ElementTree as DefusedET
 
     HAS_DEFUSEDXML = True
-except ImportError:  # pragma: no cover - optional dependency
-    import xml.etree.ElementTree as DefusedET
-
+except Exception:  # pragma: no cover - defusedxml may be unavailable or broken
+    DefusedET = None  # type: ignore[assignment]
     HAS_DEFUSEDXML = False
 
 
@@ -40,6 +40,15 @@ _OPENVINO_SUSPICIOUS_PATTERN = (
 )
 _OPENVINO_NATIVE_LIBRARY_SUFFIX = re.compile(r"(?:\.so(?:\.\d+)*|\.dll|\.dylib|\.lib)$", re.IGNORECASE)
 _URL_REFERENCE_PATTERN = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s\"'<>]+", re.IGNORECASE)
+
+
+def openvino_xml_parser_available() -> bool:
+    """OpenVINO needs both hardened parsers even when PMML's fromstring is available."""
+    return (
+        HAS_DEFUSEDXML
+        and callable(getattr(DefusedET, "iterparse", None))
+        and callable(getattr(DefusedET, "parse", None))
+    )
 
 
 def _companion_filename_key(filename: str) -> str:
@@ -80,11 +89,17 @@ def _get_doctype_root_tag(xml_prefix: bytes, start_offset: int) -> str | None:
     if index == name_start:
         return None
     # Return an XML tag's namespace-stripped local name.
-    return xml_prefix[name_start:index].decode("utf-8", "ignore").rsplit("}", 1)[-1].lower()
+    return xml_prefix[name_start:index].decode("utf-8", "ignore").rsplit(":", 1)[-1].lower()
 
 
 def _looks_like_openvino_xml_prefix(xml_prefix: bytes) -> bool:
     """Sniff the first root element without relying on entity-expanding XML parsing."""
+    # Keep UTF-16 models routable when the hardened parser rejects their prolog.
+    if xml_prefix.startswith((b"\xfe\xff", b"\x00")):
+        xml_prefix = xml_prefix.decode("utf-16-be", "replace").encode("utf-8")
+    elif xml_prefix.startswith(b"\xff\xfe") or xml_prefix[1:2] == b"\x00":
+        xml_prefix = xml_prefix.decode("utf-16-le", "replace").encode("utf-8")
+
     index = 3 if xml_prefix.startswith(b"\xef\xbb\xbf") else 0
     prefix_length = len(xml_prefix)
 
@@ -128,7 +143,7 @@ def _looks_like_openvino_xml_prefix(xml_prefix: bytes) -> bool:
         return False
 
     root_tag = xml_prefix[index + 1 : tag_end].decode("utf-8", "ignore")
-    return root_tag.rsplit("}", 1)[-1].lower() in _OPENVINO_ROOT_TAGS
+    return root_tag.rsplit(":", 1)[-1].lower() in _OPENVINO_ROOT_TAGS
 
 
 def _iter_element_attributes(layer: Any) -> Iterator[tuple[str, str, str]]:
@@ -311,6 +326,8 @@ class OpenVinoScanner(BaseScanner):
         try:
             with open(path, "rb") as xml_file:
                 xml_prefix = xml_file.read(cls.CAN_HANDLE_MAX_PARSE_BYTES)
+                if not openvino_xml_parser_available():
+                    return _looks_like_openvino_xml_prefix(xml_prefix)
                 try:
                     for _event, element in DefusedET.iterparse(BytesIO(xml_prefix), events=("start",)):
                         return str(element.tag).rsplit("}", 1)[-1].lower() in _OPENVINO_ROOT_TAGS
@@ -368,6 +385,21 @@ class OpenVinoScanner(BaseScanner):
                 details={"expected_file": str(bin_path)},
                 rule_code="S701",
             )
+
+        if not openvino_xml_parser_available():
+            reason = "openvino_safe_xml_parser_unavailable"
+            mark_inconclusive_scan_result(result, reason)
+            result.add_check(
+                name="XML Parser Security Check",
+                passed=False,
+                message="OpenVINO XML parsing skipped because defusedxml is unavailable",
+                severity=IssueSeverity.INFO,
+                location=path,
+                details={"required_package": "defusedxml", "analysis_incomplete": True, "scan_outcome_reason": reason},
+                rule_code="S902",
+            )
+            result.finish(success=False)
+            return result
 
         try:
             tree = DefusedET.parse(path)

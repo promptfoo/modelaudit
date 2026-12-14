@@ -1,0 +1,1 @@
+OpenVINO scans now report incomplete analysis when `defusedxml` is unavailable, preventing unsafe XML entity expansion. The scanner also recognizes UTF-16 and namespaced models with forbidden entity declarations.
