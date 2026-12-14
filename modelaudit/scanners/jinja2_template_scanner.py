@@ -1888,6 +1888,12 @@ class Jinja2TemplateScanner(BaseScanner):
                 return name, arg.value
         return None
 
+    @staticmethod
+    def _literal_dict_has_key(node: Any, key: str) -> bool:
+        return isinstance(node, jinja2.nodes.Dict) and any(
+            isinstance(pair.key, jinja2.nodes.Const) and pair.key.value == key for pair in node.items
+        )
+
     def _template_has_static_sandbox_probe_risk(self, template_content: str) -> bool:
         if self._template_has_static_sandbox_risk(template_content):
             return True
@@ -1924,30 +1930,35 @@ class Jinja2TemplateScanner(BaseScanner):
             value = self._constant_scalar_expression_value(key)
             if not isinstance(value, str):
                 continue
-            literal_dict = isinstance(node, jinja2.nodes.Getitem | jinja2.nodes.Getattr) and isinstance(
-                node.node, jinja2.nodes.Dict
-            )
             # A computed key might differ from its statically inferred default.
             literal_key = isinstance(key, jinja2.nodes.Const) or (
                 isinstance(key, jinja2.nodes.Concat) and all(isinstance(part, jinja2.nodes.Const) for part in key.nodes)
             )
+            if lookup not in {"attr", "getitem"}:
+                # Path filters try item access first. A delegated map operates on
+                # each item, so its receiver is not the outer literal sequence.
+                parts = re.split(r"[.,]" if lookup == "sort" else r"\.", value)
+                if (
+                    literal_key
+                    and len(parts) == 1
+                    and not (node.name == "map" and node.args)
+                    and isinstance(node.node, jinja2.nodes.List | jinja2.nodes.Tuple)
+                    and all(self._literal_dict_has_key(item, value) for item in node.node.items)
+                ):
+                    continue
+                if any(part.startswith("_") for part in parts) or not risky_public_attrs.isdisjoint(parts):
+                    return True
+                continue
+            # Dot access falls back to keys only when the attribute is absent.
+            literal_dict = not isinstance(node, jinja2.nodes.Filter) and isinstance(node.node, jinja2.nodes.Dict)
             if (
                 literal_dict
                 and literal_key
                 and (lookup == "getitem" or not hasattr(dict, value))
-                and any(
-                    isinstance(pair.key, jinja2.nodes.Const) and pair.key.value == value for pair in node.node.items
-                )
+                and self._literal_dict_has_key(node.node, value)
             ):
-                # Dot access falls back to keys only when the attribute is absent.
                 continue
-            if lookup in {"attr", "getitem"}:
-                parts = [value]
-            else:
-                parts = re.split(r"[.,]" if lookup == "sort" else r"\.", value)
-            if any(part.startswith("_") for part in parts):
-                return True
-            if not literal_dict and not risky_public_attrs.isdisjoint(parts):
+            if value.startswith("_") or (not literal_dict and value in risky_public_attrs):
                 return True
         return False
 

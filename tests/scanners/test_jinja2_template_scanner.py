@@ -1448,6 +1448,10 @@ class TestJinja2TemplateScannerEdgeCases:
             "{{ (() | attr('_' ~ '_class' ~ '_' ~ '_'))() }}",
             "{{ (() | attr(name='_' ~ '_class' ~ '_' ~ '_'))() }}",
             "{{ [()] | map(attribute='_' ~ '_class_' ~ '_.foo') | list }}",
+            "{{ [{'_role': ()}] | map(attribute='_role._' ~ '_class__.foo') | list }}",
+            "{{ [{'_role': 1}] | map('attr', '_role') | list }}",
+            "{{ [self] | map(attribute='_TemplateReference__context.name') | list }}",
+            "{{ [{'__class__': 1}] | map('map', attribute='__class__') | map('first') | map(attribute='foo') | list }}",
             "{{ rows[key] | selectattr('value._' ~ '_class__') | list }}",
             "{{ rows | sort(false, false, 'name,_' ~ '_class__') }}",
             "{{ rows | map('attr', '_' ~ '_class__') | list }}",
@@ -1481,6 +1485,9 @@ class TestJinja2TemplateScannerEdgeCases:
             "{{ rows | selectattr('active') | map(attribute='person.name') | map('upper') | join('_') }}"
             "{{ 7 % 3 }} {{ '%10s' % 'ok' }}"
             "{{ [1, 2][0:1] }} {{ {'gi_code': 1}['gi_code'] }} {{ {'format': 'json'}.format }}"
+            "{{ [{'_role': 'user'}] | map(attribute='_role') | list }}"
+            "{{ [{'gi_frame': 'a'}] | sort(attribute='gi_frame') }}"
+            "{{ [{'_role': 'user'}] | selectattr('_role') | list }}"
             "{{ {'_role': 'user'}['_role'] }} {{ {'_role': 'user'}['_' ~ 'role'] }} {{ {'_role': 'user'}._role }}",
             encoding="utf-8",
         )
