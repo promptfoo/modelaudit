@@ -188,6 +188,9 @@ def _read_one_attribute(h5_file, request):
         if storage_size > max_bytes:
             return {"status": "skipped", "reason": "storage_size_exceeded", "storage_size": storage_size}
 
+        # Mirror the in-process guard, including nested compound/array fields.
+        if attr_id.dtype.hasobject:
+            return {"status": "unsafe_dtype", "attribute": attr_name}
         value = obj.attrs[attr_name]
         if mode == "names":
             names = _decode_names(value)
@@ -250,6 +253,7 @@ class KerasH5Scanner(BaseKerasScanner):
     default_max_file_read_size: ClassVar[int] = 0
     _JSON_ATTRIBUTE_PARSE_FAILED: ClassVar[object] = object()
     _HDF5_ATTRIBUTE_READ_SKIPPED: ClassVar[object] = object()
+    _HDF5_ATTRIBUTE_UNSAFE: ClassVar[object] = object()
     _HDF5_ATTRIBUTE_MISSING: ClassVar[object] = object()
     _SAFE_K_BACKEND_LAMBDA_FUNCTIONS: ClassVar[frozenset[str]] = frozenset(
         {"abs", "elu", "hard_sigmoid", "l2_normalize", "relu", "sigmoid", "softmax", "softplus", "softsign", "tanh"}
@@ -786,6 +790,27 @@ class KerasH5Scanner(BaseKerasScanner):
             return "", truncated, total_bytes
         return (values[0] if len(values) == 1 else values), truncated, total_bytes
 
+    @classmethod
+    def _read_fixed_hdf5_attribute(cls, attrs: Any, attr_id: Any, attr_name: str) -> Any:
+        # Only the bounded string reader handles object-backed strings. All other
+        # attributes must be free of object fields, including nested fields.
+        if attr_id.dtype.hasobject:
+            return cls._HDF5_ATTRIBUTE_UNSAFE
+        return attrs[attr_name]
+
+    def _mark_unsafe_hdf5_attribute(self, result: ScanResult, attr_name: str) -> None:
+        reason = "keras_h5_unsafe_attribute_dtype"
+        self._mark_inconclusive_scan_result(result, reason)
+        result.add_check(
+            name="Keras H5 Attribute Type",
+            passed=False,
+            message=f"Rejected unsafe object dtype in Keras H5 {attr_name}",
+            severity=IssueSeverity.INFO,
+            location=self.current_file_path,
+            details={"attribute": attr_name, "analysis_incomplete": True, "scan_outcome_reason": reason},
+            rule_code="S902",
+        )
+
     def _mark_hdf5_attribute_size_limit(
         self,
         result: ScanResult,
@@ -1011,6 +1036,9 @@ class KerasH5Scanner(BaseKerasScanner):
                 return self._HDF5_ATTRIBUTE_MISSING
             if worker_status == "value":
                 return self._decode_hdf5_attribute_worker_value(worker_result.get("value"))
+            if worker_status == "unsafe_dtype":
+                self._mark_unsafe_hdf5_attribute(result, attr_name)
+                return self._HDF5_ATTRIBUTE_READ_SKIPPED
             if worker_status == "skipped":
                 attr_size = worker_result.get("storage_size")
                 if not isinstance(attr_size, int):
@@ -1066,7 +1094,10 @@ class KerasH5Scanner(BaseKerasScanner):
                 )
                 return self._HDF5_ATTRIBUTE_READ_SKIPPED
 
-        attr_value = attrs[attr_name]
+        attr_value = self._read_fixed_hdf5_attribute(attrs, attr_id, attr_name)
+        if attr_value is self._HDF5_ATTRIBUTE_UNSAFE:
+            self._mark_unsafe_hdf5_attribute(result, attr_name)
+            return self._HDF5_ATTRIBUTE_READ_SKIPPED
         attr_size = self._json_attribute_size(attr_value)
         if attr_size is not None and attr_size > max_bytes:
             self._mark_hdf5_attribute_size_limit(
@@ -1224,7 +1255,7 @@ class KerasH5Scanner(BaseKerasScanner):
         return isinstance(optimizer, h5py.Group) and cls._has_group_or_external_link(optimizer, "vars")
 
     @classmethod
-    def _hdf5_weight_scan_roots(cls, h5_file: Any) -> tuple[list[str], bool]:
+    def _hdf5_weight_scan_roots(cls, h5_file: Any, unsafe_attrs: set[str]) -> tuple[list[str], bool]:
         """Return loader-consumed HDF5 roots without following external links."""
         roots: list[str] = []
         root_set: set[str] = set()
@@ -1270,6 +1301,7 @@ class KerasH5Scanner(BaseKerasScanner):
             weight_names, weight_names_truncated = cls._read_bounded_hdf5_name_attribute(
                 group.attrs,
                 "weight_names",
+                unsafe_attrs,
             )
             if weight_names_truncated:
                 roots_truncated = True
@@ -1280,7 +1312,9 @@ class KerasH5Scanner(BaseKerasScanner):
             nonlocal roots_truncated
             if not add_weight_names(group, prefix):
                 return
-            layer_names, layer_names_truncated = cls._read_bounded_hdf5_name_attribute(group.attrs, "layer_names")
+            layer_names, layer_names_truncated = cls._read_bounded_hdf5_name_attribute(
+                group.attrs, "layer_names", unsafe_attrs
+            )
             if layer_names_truncated:
                 roots_truncated = True
                 return
@@ -1306,7 +1340,7 @@ class KerasH5Scanner(BaseKerasScanner):
                 return
 
             weight_name_results = cls._read_bounded_hdf5_name_attributes(
-                [(layer_group.attrs, "weight_names") for layer_group, _layer_path in layer_groups]
+                [(layer_group.attrs, "weight_names") for layer_group, _layer_path in layer_groups], unsafe_attrs
             )
             for (layer_group, layer_path), (weight_names, weight_names_truncated) in zip(
                 layer_groups,
@@ -1406,7 +1440,9 @@ class KerasH5Scanner(BaseKerasScanner):
                 add_keras3_roots(require_layers=False)
             return roots, roots_truncated
 
-        layer_names, layer_names_truncated = cls._read_bounded_hdf5_name_attribute(h5_file.attrs, "layer_names")
+        layer_names, layer_names_truncated = cls._read_bounded_hdf5_name_attribute(
+            h5_file.attrs, "layer_names", unsafe_attrs
+        )
         if layer_names_truncated:
             return roots, True
         if layer_names:
@@ -1456,8 +1492,19 @@ class KerasH5Scanner(BaseKerasScanner):
                 names.append(item)
         return [name for name in names if name]
 
+    @staticmethod
+    def _reject_hdf5_names(attr_name: str, unsafe_attrs: set[str] | None) -> tuple[list[str], bool]:
+        if unsafe_attrs is None:
+            # A layout probe must defer to the full weight scan.
+            return [], True
+        # Record incomplete coverage without stopping inspection of sibling roots.
+        unsafe_attrs.add(attr_name)
+        return [], False
+
     @classmethod
-    def _read_bounded_hdf5_name_attribute(cls, attrs: Any, attr_name: str) -> tuple[list[str], bool]:
+    def _read_bounded_hdf5_name_attribute(
+        cls, attrs: Any, attr_name: str, unsafe_attrs: set[str] | None = None
+    ) -> tuple[list[str], bool]:
         """Read Keras HDF5 name-list attributes only when their encoded size is bounded."""
         if cls._should_use_hdf5_attribute_worker(attrs):
             worker_result = cls._read_hdf5_attribute_in_worker(
@@ -1467,7 +1514,7 @@ class KerasH5Scanner(BaseKerasScanner):
                 max_bytes=cls._MAX_HDF5_NAME_ATTRIBUTE_BYTES,
                 max_items=cls._MAX_HDF5_LINK_VISITS,
             )
-            return cls._decode_hdf5_name_attribute_worker_result(worker_result)
+            return cls._decode_hdf5_name_attribute_worker_result(worker_result, unsafe_attrs)
 
         if attr_name not in attrs:
             return [], False
@@ -1496,9 +1543,11 @@ class KerasH5Scanner(BaseKerasScanner):
                 return [], True
 
         try:
-            attr_value = attrs[attr_name]
+            attr_value = cls._read_fixed_hdf5_attribute(attrs, attr_id, attr_name)
         except Exception:
             return [], True
+        if attr_value is cls._HDF5_ATTRIBUTE_UNSAFE:
+            return cls._reject_hdf5_names(attr_name, unsafe_attrs)
 
         attr_size = cls._json_attribute_size(attr_value)
         if attr_size is not None and attr_size > cls._MAX_HDF5_NAME_ATTRIBUTE_BYTES:
@@ -1510,8 +1559,12 @@ class KerasH5Scanner(BaseKerasScanner):
         return names, False
 
     @classmethod
-    def _decode_hdf5_name_attribute_worker_result(cls, worker_result: dict[str, Any]) -> tuple[list[str], bool]:
+    def _decode_hdf5_name_attribute_worker_result(
+        cls, worker_result: dict[str, Any], unsafe_attrs: set[str] | None
+    ) -> tuple[list[str], bool]:
         worker_status = worker_result.get("status")
+        if worker_status == "unsafe_dtype":
+            return cls._reject_hdf5_names(worker_result["attribute"], unsafe_attrs)
         if worker_status == "missing":
             return [], False
         if worker_status == "value":
@@ -1523,7 +1576,9 @@ class KerasH5Scanner(BaseKerasScanner):
         return [], True
 
     @classmethod
-    def _read_bounded_hdf5_name_attributes(cls, requests: list[tuple[Any, str]]) -> list[tuple[list[str], bool]]:
+    def _read_bounded_hdf5_name_attributes(
+        cls, requests: list[tuple[Any, str]], unsafe_attrs: set[str]
+    ) -> list[tuple[list[str], bool]]:
         """Read several name attributes with one isolated worker when they share a large HDF5 file."""
         if not requests:
             return []
@@ -1540,8 +1595,11 @@ class KerasH5Scanner(BaseKerasScanner):
                     for attrs, attr_name in requests
                 ]
             )
-            return [cls._decode_hdf5_name_attribute_worker_result(worker_result) for worker_result in worker_results]
-        return [cls._read_bounded_hdf5_name_attribute(attrs, attr_name) for attrs, attr_name in requests]
+            return [
+                cls._decode_hdf5_name_attribute_worker_result(worker_result, unsafe_attrs)
+                for worker_result in worker_results
+            ]
+        return [cls._read_bounded_hdf5_name_attribute(attrs, attr_name, unsafe_attrs) for attrs, attr_name in requests]
 
     @classmethod
     def _read_hdf5_variable_string_name_attribute(
@@ -1640,7 +1698,10 @@ class KerasH5Scanner(BaseKerasScanner):
         virtual_dataset_sources_truncated = False
         visited_virtual_source_count = 0
         soft_link_resolution_incomplete = False
-        weight_roots, weight_roots_truncated = self._hdf5_weight_scan_roots(h5_file)
+        unsafe_attrs: set[str] = set()
+        weight_roots, weight_roots_truncated = self._hdf5_weight_scan_roots(h5_file, unsafe_attrs)
+        for attr_name in sorted(unsafe_attrs):
+            self._mark_unsafe_hdf5_attribute(result, attr_name)
         visited_link_count = 0
         link_visits_truncated = False
         pending_soft_group_roots: list[tuple[str, str, Any]] = []
@@ -3240,8 +3301,32 @@ class KerasH5Scanner(BaseKerasScanner):
 
                 # Try to extract model configuration
                 if "model_config" in h5_file.attrs:
+                    self.current_file_path = file_path
+                    result = ScanResult(scanner_name=self.name)
+                    config_json = self._read_bounded_hdf5_attribute(
+                        h5_file.attrs,
+                        "model_config",
+                        result,
+                        max_bytes=self.max_hdf5_json_attribute_bytes,
+                        fail_closed=True,
+                    )
+                    keras_version = self._read_bounded_hdf5_attribute(
+                        h5_file.attrs,
+                        "keras_version",
+                        result,
+                        max_bytes=self._MAX_HDF5_REFERENCE_TEXT_CHARS,
+                        fail_closed=True,
+                    )
+                    if result.checks:
+                        metadata["extraction_error"] = ". ".join(check.message for check in result.checks)
+                    if config_json is self._HDF5_ATTRIBUTE_READ_SKIPPED:
+                        return metadata
+                    if (
+                        keras_version is self._HDF5_ATTRIBUTE_MISSING
+                        or keras_version is self._HDF5_ATTRIBUTE_READ_SKIPPED
+                    ):
+                        keras_version = "unknown"
                     with suppress(Exception):
-                        config_json = h5_file.attrs["model_config"]
                         if isinstance(config_json, bytes):
                             config_json = config_json.decode("utf-8")
 
@@ -3254,9 +3339,9 @@ class KerasH5Scanner(BaseKerasScanner):
                                     max_string_chars=200,
                                 ),
                                 "keras_version": redact_evidence_value(
-                                    h5_file.attrs.get("keras_version", "unknown").decode("utf-8")
-                                    if isinstance(h5_file.attrs.get("keras_version"), bytes)
-                                    else h5_file.attrs.get("keras_version", "unknown"),
+                                    keras_version.decode("utf-8")
+                                    if isinstance(keras_version, bytes)
+                                    else keras_version,
                                     max_string_chars=200,
                                 ),
                             }

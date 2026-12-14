@@ -1151,6 +1151,81 @@ def test_sparse_chunked_compressed_hdf5_dataset_does_not_materialize(
     assert any(issue.details.get("cve_id") == "CVE-2025-9905" for issue in result.issues)
 
 
+def _add_object_dtype_attribute(
+    group: Any, attr_name: str, monkeypatch: pytest.MonkeyPatch, *, nested: bool = False
+) -> None:
+    """HDF5 references map to object fields even inside compound arrays."""
+    dtype = h5py.h5t.STD_REF_OBJ
+    if nested:
+        field = h5py.h5t.array_create(dtype, (2,))
+        dtype = h5py.h5t.create(h5py.h5t.COMPOUND, field.get_size())
+        dtype.insert(b"names", 0, field)
+    h5py.h5a.create(group.id, attr_name.encode(), dtype, h5py.h5s.create(h5py.h5s.SCALAR)).close()
+
+    getitem = h5py.AttributeManager.__getitem__
+
+    def guarded_getitem(attrs: Any, name: str) -> Any:
+        if name == attr_name:
+            pytest.fail(f"attempted to materialize unsafe {attr_name}")
+        return getitem(attrs, name)
+
+    monkeypatch.setattr(h5py.AttributeManager, "__getitem__", guarded_getitem)
+
+
+@pytest.mark.parametrize(
+    ("attr_name", "worker"), [("model_config", False), ("keras_version", False), ("model_config", True)]
+)
+def test_keras_h5_rejects_object_dtype_in_scan_and_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attr_name: str, worker: bool
+) -> None:
+    model_path = tmp_path / "unsafe.h5"
+    with h5py.File(model_path, "w") as f:
+        if attr_name == "keras_version":
+            f.attrs["model_config"] = json.dumps(_single_unit_dense_config())
+        _add_object_dtype_attribute(f, attr_name, monkeypatch)
+    if worker:
+        monkeypatch.setattr(KerasH5Scanner, "_HDF5_ATTRIBUTE_WORKER_FILE_SIZE_THRESHOLD", 0)
+
+    scanner = KerasH5Scanner()
+    result = scanner.scan(str(model_path))
+    assert not result.success
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    reason = "keras_h5_unsafe_attribute_dtype"
+    assert reason in result.metadata["scan_outcome_reasons"]
+    assert any(
+        check.status == CheckStatus.FAILED
+        and "unsafe object dtype" in check.message
+        and check.details.get("attribute") == attr_name
+        for check in result.checks
+    )
+    assert attr_name in scanner.extract_metadata(str(model_path))["extraction_error"]
+    if attr_name == "model_config" and not worker:
+        _assert_inconclusive_keras_h5_scan_not_cached(model_path, reason, tmp_path / "cache")
+
+
+@pytest.mark.parametrize("worker", [False, True])
+def test_keras_h5_rejects_nested_object_weight_names_without_hiding_other_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker: bool
+) -> None:
+    model_path = create_custom_h5_file(tmp_path, _named_lambda_config("unsafe", {"function": "lambda x: eval('1')"}))
+    with h5py.File(model_path, "r+") as f:
+        f.create_dataset("vars", shape=(1,), dtype="u1", external=[("missing.bin", 0, 1)])
+        weights = f.create_group("model_weights")
+        if worker:
+            monkeypatch.setattr(KerasH5Scanner, "_HDF5_ATTRIBUTE_WORKER_FILE_SIZE_THRESHOLD", 0)
+            weights.attrs["layer_names"] = ["dense"]
+            weights = weights.create_group("dense")
+        _add_object_dtype_attribute(weights, "weight_names", monkeypatch, nested=True)
+
+    result = core_module.scan_model_directory_or_file(str(model_path))
+    metadata = result.file_metadata[str(model_path)]
+    assert metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert "keras_h5_unsafe_attribute_dtype" in metadata["scan_outcome_reasons"]
+    assert any("Lambda" in issue.message and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    assert any(issue.details.get("external_references") for issue in result.issues)
+    assert core_module.determine_exit_code(result) == 1
+
+
 def test_keras_h5_oversized_config_attribute_fails_closed_before_json_parse(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2404,6 +2479,7 @@ def test_keras_h5_metadata_extract_counts_internal_weights(tmp_path: Path) -> No
     )
     with h5py.File(model_path, "w") as f:
         f.attrs["model_config"] = json.dumps(model_config)
+        f.attrs["keras_version"] = "3.13.2"
         weights = f.create_group("model_weights")
         weights.create_dataset("dense/kernel:0", data=[[1.0], [2.0]])
         weights.create_dataset("dense/bias:0", data=[0.0])
@@ -2411,6 +2487,8 @@ def test_keras_h5_metadata_extract_counts_internal_weights(tmp_path: Path) -> No
     metadata = KerasH5Scanner().extract_metadata(str(model_path))
 
     assert "extraction_error" not in metadata
+    assert metadata["model_class"] == "Sequential"
+    assert metadata["keras_version"] == "3.13.2"
     assert metadata["total_parameters"] == 3
     assert metadata["weight_layers"] == 2
     assert "external_weight_entries_skipped" not in metadata
