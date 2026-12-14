@@ -224,6 +224,36 @@ def _build_summary(
     return "\n".join(lines), should_fail
 
 
+def _corpus_summary(directory: Path) -> tuple[str, bool]:
+    paths = [directory / f"corpus-{ref}.json" for ref in ("base", "head")]
+    if missing := [path.name for path in paths if not path.is_file()]:
+        return "\nMissing scan results for " + ", ".join(missing), True
+    base, head = (json.loads(path.read_text(encoding="utf-8")) for path in paths)
+    before, after = base["evidence"], head["evidence"]
+    changes = sorted(key for key in before.keys() | after.keys() if before.get(key) != after.get(key))
+    status = "Changed " + ", ".join(changes) if changes else "Matching scan evidence"
+    rows = [
+        "",
+        "### Uncached fixture scan",
+        "",
+        "| Revision | Files | Warning/critical issues | Failed security checks | Wall time | Peak RSS |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    failures = []
+    for label, data in (("Base", base), ("Head", head)):
+        evidence = data["evidence"]
+        if evidence["operational_error"] or not evidence["files"]:
+            failures.append(label)
+        rows.append(
+            f"| {label} | {evidence['files']} | {len(evidence['findings'])} | {len(evidence['failed_checks'])} | "
+            f"{_format_duration(data['total_wall_seconds'])} | {_format_bytes(data['max_rss_bytes'] or None)} |"
+        )
+    rows.extend(("", f"{status}. See the corpus JSON artifacts for details."))
+    for label in failures:
+        rows.append(f"\n{label} scan failed or scanned no files. Timing comparisons are unreliable.")
+    return "\n".join(rows), "Head" in failures
+
+
 def _write_summary(summary: str, summary_file: Path | None) -> None:
     print(summary)
     if summary_file is not None:
@@ -256,6 +286,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Fail when a baseline benchmark is missing from the current results.",
     )
+    parser.add_argument("--corpus-dir", type=Path, help="Include paired corpus-base.json and corpus-head.json results.")
     args = parser.parse_args(argv)
 
     current = _load_records(args.current)
@@ -270,6 +301,10 @@ def main(argv: list[str] | None = None) -> int:
         fail_on_regression=args.fail_on_regression,
         fail_on_missing=args.fail_on_missing,
     )
+    if args.corpus_dir:
+        corpus, head_failed = _corpus_summary(args.corpus_dir)
+        summary += "\n" + corpus
+        should_fail |= head_failed
     _write_summary(summary, args.summary_file)
     return int(should_fail)
 

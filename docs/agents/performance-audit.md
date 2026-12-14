@@ -86,6 +86,29 @@ uv run python scripts/benchmark_report.py \
   --current /tmp/modelaudit-benchmark.json
 ```
 
+### Compare an uncached scan
+
+PR benchmarks also run the same copy of `scripts/profile_scan.py` against both
+checkouts with the same absolute `tests/assets` path. The `--corpus` option
+records wall time, CPU time and process peak RSS without cProfile overhead.
+The profiler samples peak RSS before preparing the comparison.
+The paired JSON artifacts preserve asset types, per-file incomplete reasons,
+exit status and warning or critical findings, including duplicates, associated
+pickle globals, CVE IDs and the message when a rule code is missing.
+Failed security checks are counted separately since they can mirror issues
+or be the only record of a finding. Both reports include SHA-256 fingerprints
+of each issue, check, asset and file metadata record. The comparison ignores
+record timestamps, extraction names observed under the private temporary
+directory, temporary pins for reported shards, process-local IDs for files
+that could not be hashed, and the order of grouped findings.
+It preserves duplicates and includes nested evidence in each fingerprint.
+A difference can reflect a change in wording or metadata. Inspect the original
+scan results before deciding whether a detection changed.
+A base-only operational error stays visible. A head operational error, empty
+head scan or missing measurement fails the comparison.
+Review evidence changes before interpreting times. A single run can be noisy.
+The separate repeat-scan test still enforces the retained-memory limit.
+
 ### Local Profiling Run
 
 Use `scripts/profile_scan.py` when you need to explain a result rather than just

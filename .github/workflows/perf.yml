@@ -6,12 +6,14 @@ on:
       - "modelaudit/**"
       - "packages/modelaudit-picklescan/**"
       - "!packages/modelaudit-picklescan/changes/**"
+      - "tests/assets/**"
       - "tests/benchmarks/**"
       - "tests/helpers/**"
       - "tests/conftest.py"
       - "tests/test_benchmark_report.py"
       - "tests/test_performance_benchmarks.py"
       - "scripts/benchmark_report.py"
+      - "scripts/profile_scan.py"
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/perf.yml"
@@ -105,17 +107,29 @@ jobs:
       - name: Compare against base
         id: compare
         if: github.event_name == 'pull_request'
+        env:
+          PROMPTFOO_DISABLE_TELEMETRY: "1"
         run: |
           {
             echo "[Workflow run and artifacts](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
             echo
           } > "$BENCHMARK_ARTIFACT_DIR/benchmark-comment.md"
+          status=0
           if [ -f "$BENCHMARK_ARTIFACT_DIR/benchmark-base.json" ]; then
+            # Read one harness from stdin so each interpreter imports its own checkout.
+            for ref in base head; do
+              root="$GITHUB_WORKSPACE"
+              if [[ "$ref" == base ]]; then root="$BENCHMARK_BASE_WORKTREE"; fi
+              uv run --directory "$root" --python 3.11 --locked python - \
+                "$GITHUB_WORKSPACE/tests/assets" --corpus \
+                --json-out "$BENCHMARK_ARTIFACT_DIR/corpus-$ref.json" < scripts/profile_scan.py || status=$?
+            done
             uv run --locked python scripts/benchmark_report.py \
               --current "$BENCHMARK_ARTIFACT_DIR/benchmark-head.json" \
               --baseline "$BENCHMARK_ARTIFACT_DIR/benchmark-base.json" \
+              --corpus-dir "$BENCHMARK_ARTIFACT_DIR" \
               --threshold 0.15 \
-              --summary-file "$BENCHMARK_ARTIFACT_DIR/benchmark-compare.md"
+              --summary-file "$BENCHMARK_ARTIFACT_DIR/benchmark-compare.md" || status=$?
           else
             {
               echo "Base branch does not include the benchmark suite yet; showing current results only."
@@ -131,6 +145,7 @@ jobs:
             cat "$BENCHMARK_ARTIFACT_DIR/benchmark-compare.md" >> "$BENCHMARK_ARTIFACT_DIR/benchmark-comment.md"
           fi
           cat "$BENCHMARK_ARTIFACT_DIR/benchmark-comment.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
       - name: Summarize current results
         if: github.event_name != 'pull_request'
@@ -146,6 +161,7 @@ jobs:
           cat "$BENCHMARK_ARTIFACT_DIR/benchmark-summary.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run retained-memory stability guard
+        if: ${{ !cancelled() && steps.paths.outcome == 'success' }}
         env:
           PROMPTFOO_DISABLE_TELEMETRY: "1"
         run: |
