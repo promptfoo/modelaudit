@@ -105,6 +105,19 @@ def test_file_reporter_writes_structured_progress(tmp_path: Path) -> None:
     assert completion["final_phase"] == "analyzing"
 
 
+def test_file_reporter_closes_after_footer_error(tmp_path: Path) -> None:
+    reporter = FileProgressReporter(str(tmp_path / "progress.log"))
+    handle = reporter._file
+    assert handle is not None
+    with (
+        patch.object(reporter, "_write_json", side_effect=OSError("disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        reporter.close()
+    assert handle.closed
+    reporter.close()
+
+
 def test_hook_manager_dispatches_to_enabled_hooks() -> None:
     manager = ProgressHookManager()
     stats = ProgressStats(bytes_processed=3)

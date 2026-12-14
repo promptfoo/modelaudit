@@ -13,7 +13,7 @@ import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 
 import pytest
 
@@ -259,6 +259,21 @@ def _single_checkpoint_cve_check(result: ScanResult, entry: str | None = None) -
 def _assert_failed_nemo_not_cached(path: Path, cache_dir: Path) -> None:
     with _scan_without_cache_entry(path, cache_dir) as cached_aggregate:
         assert cached_aggregate.success is False
+
+
+def test_prefix_size_failure_closes_nemo_archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _create_nemo_file_from_bytes(tmp_path, b"{}")
+    scanner = NemoScanner({tar_scanner_module.TAR_SOURCE_SIZE_LIMIT_CONFIG_KEY: path.stat().st_size})
+    opened: list[BinaryIO] = []
+
+    def fail_size(_scanner: tar_scanner_module.TarScanner, _path: str, raw_file: BinaryIO) -> int:
+        opened.append(raw_file)
+        raise OSError("source size unavailable")
+
+    monkeypatch.setattr(tar_scanner_module.TarScanner, "_effective_source_size", fail_size)
+    with pytest.raises(OSError, match="source size unavailable"):
+        scanner.scan(str(path))
+    assert len(opened) == 1 and opened[0].closed
 
 
 class TestNemoScannerBasic:

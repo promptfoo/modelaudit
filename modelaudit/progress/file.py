@@ -206,8 +206,10 @@ class FileProgressReporter(ProgressReporter):
 
     def close(self) -> None:
         """Close the log file."""
-        if self._file is not None:
-            # Write footer
+        handle = self._file
+        if handle is None:
+            return
+        try:
             if self.format_type == "json":
                 footer = {
                     "type": "footer",
@@ -218,9 +220,9 @@ class FileProgressReporter(ProgressReporter):
             else:
                 timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
                 self._write_line(f"[{timestamp}] Log file closed")
-
-            self._file.close()
+        finally:
             self._file = None
+            handle.close()
 
     def __del__(self):
         """Cleanup when object is destroyed."""
