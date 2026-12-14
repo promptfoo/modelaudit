@@ -4,6 +4,7 @@ import os
 import pickle
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1475,7 +1476,7 @@ def test_can_handle_unavailable_renamed_jax_json_file_as_unknown(
     def fail_open(_path: str | bytes | os.PathLike[str] | os.PathLike[bytes], _flags: int) -> int:
         raise PermissionError("forced JAX routing open failure")
 
-    monkeypatch.setattr(detection_module.os, "open", fail_open)
+    monkeypatch.setattr(detection_module, "os", SimpleNamespace(**(vars(os) | {"open": fail_open})))
 
     assert is_jax_json_checkpoint_file(payload_path) is False
     assert JaxCheckpointScanner.can_handle(str(payload_path)) is False
@@ -2480,20 +2481,20 @@ def test_jax_json_routing_does_not_read_retargeted_symlink(
     metadata_path.write_text('{"framework":"jax"}', encoding="utf-8")
     outside_path = tmp_path / "outside.json"
     outside_path.write_text('{"framework":"jax","restore_fn":"os.system"}', encoding="utf-8")
-    original_open = detection_module.os.open
 
     def retarget_before_open(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], flags: int) -> int:
         metadata_path.unlink()
         metadata_path.symlink_to(outside_path)
-        return original_open(path, flags)
+        return os.open(path, flags)
 
     def fail_read(_descriptor: int, _size: int) -> bytes:
         raise AssertionError("routing must validate the opened identity before reading")
 
-    monkeypatch.setattr(detection_module.os, "open", retarget_before_open)
-    monkeypatch.setattr(detection_module.os, "read", fail_read)
+    routing_os = SimpleNamespace(**(vars(os) | {"open": retarget_before_open, "read": fail_read}))
+    monkeypatch.setattr(detection_module, "os", routing_os)
 
     assert is_jax_json_checkpoint_file(metadata_path) is True
+    assert metadata_path.is_symlink()
 
 
 def test_huggingface_model_index_filename_is_not_an_orbax_directory_marker(tmp_path: Path) -> None:

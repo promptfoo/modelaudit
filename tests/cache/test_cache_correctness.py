@@ -27,10 +27,11 @@ from importlib.machinery import (
 )
 from pathlib import Path
 from types import FunctionType, ModuleType, SimpleNamespace
-from typing import Any, BinaryIO, cast
+from typing import IO, Any, BinaryIO, cast
 from zipimport import zipimporter
 
 import pytest
+from modelaudit_picklescan import call_graph as picklescan_call_graph
 from modelaudit_picklescan.call_graph import (
     _cached_bounded_zipimporter_excludes_module as _picklescan_cached_bounded_zipimporter_excludes_module,
 )
@@ -164,6 +165,18 @@ def _wait_for_ancestor_identity_to_settle(cache: ScanResultsCache, file_path: Pa
     pytest.fail(f"ancestor identity did not settle for {file_path}")
 
 
+def _patch_import(
+    monkeypatch: pytest.MonkeyPatch,
+    module: str,
+    *,
+    owner: ModuleType = scan_results_cache_module,
+    **overrides: object,
+) -> None:
+    # Pytest cleanup and coverage must keep using the real standard library.
+    current = getattr(owner, module)
+    monkeypatch.setattr(owner, module, SimpleNamespace(**(vars(current) | overrides)))
+
+
 def _record_opened_descriptors(opened_descriptors: list[int]) -> Callable[[str, int], int]:
     def open_path(_path: str, _flags: int) -> int:
         descriptor = 100 + len(opened_descriptors)
@@ -173,16 +186,18 @@ def _record_opened_descriptors(opened_descriptors: list[int]) -> Callable[[str, 
     return open_path
 
 
-def _count_identity_releases(monkeypatch: pytest.MonkeyPatch, cache: ScanResultsCache) -> list[int]:
-    release_calls = [0]
+def _record_identity_releases(
+    monkeypatch: pytest.MonkeyPatch, cache: ScanResultsCache
+) -> list[AncestorIdentity | None]:
+    released: list[AncestorIdentity | None] = []
     original_release = cache.release_ancestor_identity
 
     def release_identity(identity: AncestorIdentity | None) -> None:
-        release_calls[0] += 1
+        released.append(identity)
         original_release(identity)
 
     monkeypatch.setattr(cache, "release_ancestor_identity", release_identity)
-    return release_calls
+    return released
 
 
 def test_cache_config_hash_preserves_128_bits(tmp_path: Path) -> None:
@@ -223,11 +238,30 @@ def test_posix_capture_file_identity_uses_target_filesystem_probe(
 
 
 @contextmanager
-def _windows_probe_context(monkeypatch: pytest.MonkeyPatch, path: Path) -> Iterator[pytest.MonkeyPatch]:
+def _windows_probe_context(
+    monkeypatch: pytest.MonkeyPatch,
+    cache: ScanResultsCache,
+    *,
+    temp_dir: Path | None = None,
+    only_on_device: Path | None = None,
+    probe: IO[bytes] | None = None,
+) -> Iterator[list[Path]]:
+    attempted_dirs: list[Path] = []
+
+    def create_probe(*_args: Any, dir: str | Path, **_kwargs: Any) -> IO[bytes]:
+        attempted_dirs.append(Path(dir))
+        if probe is None:
+            raise OSError("unexpected Windows cache probe")
+        return probe
+
     with monkeypatch.context() as patch:
-        patch.setattr(os, "name", "nt")
-        patch.setattr(scan_results_cache_module, "Path", type(path))
-        yield patch
+        _patch_import(patch, "os", name="nt")
+        _patch_import(patch, "tempfile", TemporaryFile=create_probe)
+        if temp_dir is not None:
+            patch.setattr(scan_results_cache_module.tempfile, "gettempdir", lambda: str(temp_dir))
+        if only_on_device is not None:
+            patch.setattr(cache, "_directory_is_on_device", lambda directory, _device: directory == only_on_device)
+        yield attempted_dirs
 
 
 def _seed_batch_cache_and_close_probes(
@@ -255,38 +289,18 @@ def _seed_batch_cache_and_close_probes(
     cache._change_clock_probes.clear()
 
 
-def _forbidden_probe(path: Path, message: str) -> tuple[list[Path], Callable[..., BinaryIO]]:
-    attempted_probe_dirs: list[Path] = []
-
-    def reject(*_args: Any, dir: str | Path, **_kwargs: Any) -> BinaryIO:
-        attempted_probe_dirs.append(type(path)(dir))
-        raise OSError(message)
-
-    return attempted_probe_dirs, reject
-
-
 def test_windows_change_clock_probe_avoids_scanned_ancestors(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     file_path = _make_cacheable_file(tmp_path)
     cache = ScanResultsCache(str(tmp_path / "cache"))
-    attempted_probe_dirs: list[str] = []
 
-    def record_probe_attempt(*_args: Any, dir: str | Path, **_kwargs: Any) -> BinaryIO:
-        attempted_probe_dirs.append(str(dir))
-        raise OSError("simulated probe creation failure")
-
-    with _windows_probe_context(monkeypatch, file_path) as patch:
-        patch.setattr(
-            cache,
-            "_directory_is_on_device",
-            lambda directory, _device: directory == file_path.parent,
-        )
-        patch.setattr(tempfile, "TemporaryFile", record_probe_attempt)
-
-        with pytest.raises(ValueError, match="No writable cache identity probe directory"):
-            cache._get_change_clock_probe(str(file_path), file_path.stat().st_dev)
+    with (
+        _windows_probe_context(monkeypatch, cache, only_on_device=file_path.parent) as attempted_probe_dirs,
+        pytest.raises(ValueError, match="No writable cache identity probe directory"),
+    ):
+        cache._get_change_clock_probe(str(file_path), file_path.stat().st_dev)
 
     assert attempted_probe_dirs == []
 
@@ -311,40 +325,25 @@ def test_windows_change_clock_probe_rejects_scanned_directory_candidates(
     file_device = file_path.stat().st_dev
 
     if unsafe_location.startswith("cache_"):
-        if unsafe_location == "cache_parent":
-            cache_directory = scanned_directory
-        elif unsafe_location == "cache_ancestor":
-            cache_directory = tmp_path
-        else:
-            cache_directory = scanned_directory / ".scan-cache"
+        cache_directory = scanned_directory if unsafe_location == "cache_parent" else scanned_directory / ".scan-cache"
         system_temp = tmp_path / "other-device-temp"
         unsafe_candidate = cache_directory
     else:
         cache_directory = tmp_path / "other-device-cache"
-        if unsafe_location == "system_temp_parent":
-            system_temp = scanned_directory
-        elif unsafe_location == "system_temp_ancestor":
-            system_temp = tmp_path
-        else:
-            system_temp = scanned_directory / ".modelaudit-temp"
+        system_temp = (
+            scanned_directory if unsafe_location == "system_temp_parent" else scanned_directory / ".modelaudit-temp"
+        )
         unsafe_candidate = system_temp
 
     cache = ScanResultsCache(str(cache_directory))
-    attempted_probe_dirs, record_probe_attempt = _forbidden_probe(
-        file_path, "an overlapping Windows probe must never be created"
-    )
 
-    with _windows_probe_context(monkeypatch, file_path) as patch:
-        patch.setattr(tempfile, "gettempdir", lambda: str(system_temp))
-        patch.setattr(
-            cache,
-            "_directory_is_on_device",
-            lambda directory, _device: directory == unsafe_candidate,
-        )
-        patch.setattr(tempfile, "TemporaryFile", record_probe_attempt)
-
-        with pytest.raises(ValueError, match="No writable cache identity probe directory"):
-            cache._get_change_clock_probe(str(file_path), file_device)
+    with (
+        _windows_probe_context(
+            monkeypatch, cache, temp_dir=system_temp, only_on_device=unsafe_candidate
+        ) as attempted_probe_dirs,
+        pytest.raises(ValueError, match="No writable cache identity probe directory"),
+    ):
+        cache._get_change_clock_probe(str(file_path), file_device)
 
     assert attempted_probe_dirs == []
     assert cache._change_clock_probes == {}
@@ -372,19 +371,15 @@ def test_windows_change_clock_probe_rejects_overlapping_existing_handle(
         unsafe_directory = scanned_directory / ".existing-probes"
         unsafe_directory.mkdir()
 
-    attempted_probe_dirs, record_probe_attempt = _forbidden_probe(
-        file_path, "an overlapping Windows probe must never be replaced"
-    )
-
     with tempfile.TemporaryFile(mode="w+b", dir=unsafe_directory) as probe:
         tracked_probe = cast(BinaryIO, probe)
         cache._change_clock_probes[file_device] = (tracked_probe, unsafe_directory)
 
-        with _windows_probe_context(monkeypatch, file_path) as patch:
-            patch.setattr(tempfile, "TemporaryFile", record_probe_attempt)
-
-            with pytest.raises(ValueError, match="No writable cache identity probe directory"):
-                cache._get_change_clock_probe(str(file_path), file_device)
+        with (
+            _windows_probe_context(monkeypatch, cache) as attempted_probe_dirs,
+            pytest.raises(ValueError, match="No writable cache identity probe directory"),
+        ):
+            cache._get_change_clock_probe(str(file_path), file_device)
 
         assert attempted_probe_dirs == []
         assert probe.closed is False
@@ -413,21 +408,14 @@ def test_windows_change_clock_probe_rejects_siblings_inside_actual_scan_root(
 
     unsafe_candidate.mkdir(parents=True, exist_ok=True)
     cache = ScanResultsCache(str(cache_directory))
-    attempted_probe_dirs, record_probe_attempt = _forbidden_probe(
-        file_path, "a probe inside the actual directory scan root must never be created"
-    )
 
-    with _windows_probe_context(monkeypatch, file_path) as patch:
-        patch.setattr(tempfile, "gettempdir", lambda: str(system_temp))
-        patch.setattr(
-            cache,
-            "_directory_is_on_device",
-            lambda directory, _device: directory == unsafe_candidate,
-        )
-        patch.setattr(tempfile, "TemporaryFile", record_probe_attempt)
-
-        with pytest.raises(ValueError, match="No writable cache identity probe directory"):
-            cache._get_change_clock_probe(str(file_path), file_device, scan_root=scan_root)
+    with (
+        _windows_probe_context(
+            monkeypatch, cache, temp_dir=system_temp, only_on_device=unsafe_candidate
+        ) as attempted_probe_dirs,
+        pytest.raises(ValueError, match="No writable cache identity probe directory"),
+    ):
+        cache._get_change_clock_probe(str(file_path), file_device, scan_root=scan_root)
 
     assert attempted_probe_dirs == []
     assert cache._change_clock_probes == {}
@@ -445,26 +433,15 @@ def test_windows_change_clock_probe_relocates_existing_handle_outside_actual_sca
     unsafe_directory.mkdir()
     file_device = file_path.stat().st_dev
     cache = ScanResultsCache(str(tmp_path / "isolated-cache"))
-    attempted_probe_dirs: list[Path] = []
 
     with (
         tempfile.TemporaryFile(mode="w+b", dir=unsafe_directory) as unsafe_probe,
         tempfile.TemporaryFile(mode="w+b", dir=cache.cache_dir) as safe_probe,
     ):
-
-        def create_relocated_probe(*_args: Any, dir: str | Path, **_kwargs: Any) -> BinaryIO:
-            attempted_probe_dirs.append(type(file_path)(dir))
-            return cast(BinaryIO, safe_probe)
-
         cache._change_clock_probes[file_device] = (cast(BinaryIO, unsafe_probe), unsafe_directory)
-        with _windows_probe_context(monkeypatch, file_path) as patch:
-            patch.setattr(tempfile, "gettempdir", lambda: str(scan_root))
-            patch.setattr(
-                cache,
-                "_directory_is_on_device",
-                lambda directory, _device: directory == cache.cache_dir,
-            )
-            patch.setattr(tempfile, "TemporaryFile", create_relocated_probe)
+        with _windows_probe_context(
+            monkeypatch, cache, temp_dir=scan_root, only_on_device=cache.cache_dir, probe=safe_probe
+        ) as attempted_probe_dirs:
             selected_probe = cache._get_change_clock_probe(
                 str(file_path),
                 file_device,
@@ -489,20 +466,11 @@ def test_windows_cache_lookup_propagates_repository_scan_root(
     unsafe_cache = scan_root / "cache"
     cache = ScanResultsCache(str(unsafe_cache))
     system_temp = tmp_path / "outside-temp"
-    attempted_probe_dirs, record_probe_attempt = _forbidden_probe(
-        file_path, "a repository-root cache probe must never be created"
-    )
 
     version_context = build_cache_version_context({REPOSITORY_SCAN_ROOT_CONFIG_KEY: str(scan_root)})
-    with _windows_probe_context(monkeypatch, file_path) as patch:
-        patch.setattr(tempfile, "gettempdir", lambda: str(system_temp))
-        patch.setattr(
-            cache,
-            "_directory_is_on_device",
-            lambda directory, _device: directory == unsafe_cache,
-        )
-        patch.setattr(tempfile, "TemporaryFile", record_probe_attempt)
-
+    with _windows_probe_context(
+        monkeypatch, cache, temp_dir=system_temp, only_on_device=unsafe_cache
+    ) as attempted_probe_dirs:
         result = cache.get_cached_result_with_identity(
             str(file_path),
             version_context=version_context,
@@ -522,23 +490,11 @@ def test_windows_change_clock_probe_preserves_temporary_directory_ancestor(
     file_path = _make_cacheable_file(scanned_directory)
     file_device = file_path.stat().st_dev
     cache = ScanResultsCache(str(scanned_directory / "cache"))
-    attempted_probe_dirs: list[Path] = []
 
     with tempfile.TemporaryFile(mode="w+b", dir=tmp_path) as probe:
-
-        def use_temporary_ancestor(*_args: Any, dir: str | Path, **_kwargs: Any) -> BinaryIO:
-            attempted_probe_dirs.append(type(file_path)(dir))
-            return cast(BinaryIO, probe)
-
-        with _windows_probe_context(monkeypatch, file_path) as patch:
-            patch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-            patch.setattr(
-                cache,
-                "_directory_is_on_device",
-                lambda directory, _device: directory == tmp_path,
-            )
-            patch.setattr(tempfile, "TemporaryFile", use_temporary_ancestor)
-
+        with _windows_probe_context(
+            monkeypatch, cache, temp_dir=tmp_path, only_on_device=tmp_path, probe=probe
+        ) as attempted_probe_dirs:
             selected_probe = cache._get_change_clock_probe(str(file_path), file_device)
 
         assert selected_probe is probe
@@ -560,23 +516,11 @@ def test_windows_change_clock_probe_uses_safe_ancestor_without_scan_root(
     off_device_temp = tmp_path / "off-device-temp"
     cache = ScanResultsCache(str(off_device_cache))
     safe_ancestor = scanned_parent.parent.resolve()
-    attempted_probe_dirs: list[Path] = []
 
     with tempfile.TemporaryFile(mode="w+b", dir=safe_ancestor) as probe:
-
-        def create_safe_ancestor_probe(*_args: Any, dir: str | Path, **_kwargs: Any) -> BinaryIO:
-            attempted_probe_dirs.append(type(file_path)(dir))
-            return cast(BinaryIO, probe)
-
-        with _windows_probe_context(monkeypatch, file_path) as patch:
-            patch.setattr(tempfile, "gettempdir", lambda: str(off_device_temp))
-            patch.setattr(
-                cache,
-                "_directory_is_on_device",
-                lambda directory, _device: directory == safe_ancestor,
-            )
-            patch.setattr(tempfile, "TemporaryFile", create_safe_ancestor_probe)
-
+        with _windows_probe_context(
+            monkeypatch, cache, temp_dir=off_device_temp, only_on_device=safe_ancestor, probe=probe
+        ) as attempted_probe_dirs:
             selected_probe = cache._get_change_clock_probe(str(file_path), file_device)
 
         assert selected_probe is probe
@@ -607,25 +551,15 @@ def test_windows_change_clock_probe_prefers_outermost_ancestor_over_scanned_tree
     off_device_cache = tmp_path / "off-device-cache"
     off_device_temp = tmp_path / "off-device-temp"
     cache = ScanResultsCache(str(off_device_cache))
-    attempted_probe_dirs: list[Path] = []
 
     with tempfile.TemporaryFile(mode="w+b", dir=volume_root) as probe:
-
-        def record_probe_directory(*_args: Any, dir: str | Path, **_kwargs: Any) -> BinaryIO:
-            attempted_probe_dirs.append(type(file_path)(dir))
-            return cast(BinaryIO, probe)
-
-        with _windows_probe_context(monkeypatch, file_path) as patch:
-            patch.setattr(tempfile, "gettempdir", lambda: str(off_device_temp))
-            # Every ancestor shares the scanned file's volume; only the off-device
-            # temp and cache directories are unreachable.
-            patch.setattr(
-                cache,
-                "_directory_is_on_device",
-                lambda directory, _device: directory not in {off_device_cache, off_device_temp},
-            )
-            patch.setattr(tempfile, "TemporaryFile", record_probe_directory)
-
+        # Every ancestor shares the scanned volume. Only the cache and temp directories are off-device.
+        monkeypatch.setattr(
+            cache,
+            "_directory_is_on_device",
+            lambda directory, _device: directory not in {off_device_cache, off_device_temp},
+        )
+        with _windows_probe_context(monkeypatch, cache, temp_dir=off_device_temp, probe=probe) as attempted_probe_dirs:
             selected_probe = cache._get_change_clock_probe(str(file_path), file_device)
 
         assert selected_probe is probe
@@ -652,23 +586,11 @@ def test_windows_change_clock_probe_uses_safe_ancestor_outside_scan_root(
     off_device_temp = tmp_path / "off-device-temp"
     cache = ScanResultsCache(str(off_device_cache))
     safe_ancestor = scan_root.parent.resolve()
-    attempted_probe_dirs: list[Path] = []
 
     with tempfile.TemporaryFile(mode="w+b", dir=safe_ancestor) as probe:
-
-        def return_safe_ancestor_probe(*_args: Any, dir: str | Path, **_kwargs: Any) -> BinaryIO:
-            attempted_probe_dirs.append(type(file_path)(dir))
-            return cast(BinaryIO, probe)
-
-        with _windows_probe_context(monkeypatch, file_path) as patch:
-            patch.setattr(tempfile, "gettempdir", lambda: str(off_device_temp))
-            patch.setattr(
-                cache,
-                "_directory_is_on_device",
-                lambda directory, _device: directory == safe_ancestor,
-            )
-            patch.setattr(tempfile, "TemporaryFile", return_safe_ancestor_probe)
-
+        with _windows_probe_context(
+            monkeypatch, cache, temp_dir=off_device_temp, only_on_device=safe_ancestor, probe=probe
+        ) as attempted_probe_dirs:
             selected_probe = cache._get_change_clock_probe(
                 str(file_path),
                 file_device,
@@ -703,20 +625,11 @@ def test_windows_probe_protects_snapshot_root_for_external_hugging_face_blob(
     unsafe_cache = scan_root / "cache"
     cache = ScanResultsCache(str(unsafe_cache))
     off_device_temp = tmp_path / "off-device-temp"
-    attempted_probe_dirs, record_probe_attempt = _forbidden_probe(
-        blob_path, "a Hugging Face snapshot-root probe must never be created"
-    )
 
     version_context = build_cache_version_context({REPOSITORY_SCAN_ROOT_CONFIG_KEY: str(scan_root)})
-    with _windows_probe_context(monkeypatch, blob_path) as patch:
-        patch.setattr(tempfile, "gettempdir", lambda: str(off_device_temp))
-        patch.setattr(
-            cache,
-            "_directory_is_on_device",
-            lambda directory, _device: directory == unsafe_cache,
-        )
-        patch.setattr(tempfile, "TemporaryFile", record_probe_attempt)
-
+    with _windows_probe_context(
+        monkeypatch, cache, temp_dir=off_device_temp, only_on_device=unsafe_cache
+    ) as attempted_probe_dirs:
         result = cache.get_cached_result_with_identity(
             str(blob_path),
             version_context=version_context,
@@ -752,25 +665,18 @@ def test_windows_change_clock_probe_rejects_aliases_into_actual_scan_root(
         cache_directory = tmp_path / "off-device-cache"
         system_temp = probe_alias
     cache = ScanResultsCache(str(cache_directory))
-    attempted_probe_dirs, record_probe_attempt = _forbidden_probe(
-        file_path, "an aliased scan-root probe must never be created"
-    )
 
-    with _windows_probe_context(monkeypatch, file_path) as patch:
-        patch.setattr(tempfile, "gettempdir", lambda: str(system_temp))
-        patch.setattr(
-            cache,
-            "_directory_is_on_device",
-            lambda directory, _device: directory == probe_alias,
+    with (
+        _windows_probe_context(
+            monkeypatch, cache, temp_dir=system_temp, only_on_device=probe_alias
+        ) as attempted_probe_dirs,
+        pytest.raises(ValueError, match="No writable cache identity probe directory"),
+    ):
+        cache._get_change_clock_probe(
+            str(file_path),
+            file_path.stat().st_dev,
+            scan_root=scan_root,
         )
-        patch.setattr(tempfile, "TemporaryFile", record_probe_attempt)
-
-        with pytest.raises(ValueError, match="No writable cache identity probe directory"):
-            cache._get_change_clock_probe(
-                str(file_path),
-                file_path.stat().st_dev,
-                scan_root=scan_root,
-            )
 
     assert attempted_probe_dirs == []
     assert cache._change_clock_probes == {}
@@ -794,25 +700,14 @@ def test_windows_change_clock_probe_relocates_reused_alias_outside_scan_root(
 
     cache = ScanResultsCache(str(tmp_path / "isolated-cache"))
     file_device = file_path.stat().st_dev
-    attempted_probe_dirs: list[Path] = []
     with (
         tempfile.TemporaryFile(mode="w+b", dir=actual_probe_directory) as unsafe_probe,
         tempfile.TemporaryFile(mode="w+b", dir=cache.cache_dir) as safe_probe,
     ):
-
-        def create_relocated_probe(*_args: Any, dir: str | Path, **_kwargs: Any) -> BinaryIO:
-            attempted_probe_dirs.append(type(file_path)(dir))
-            return cast(BinaryIO, safe_probe)
-
         cache._change_clock_probes[file_device] = (cast(BinaryIO, unsafe_probe), probe_alias)
-        with _windows_probe_context(monkeypatch, file_path) as patch:
-            patch.setattr(tempfile, "gettempdir", lambda: str(actual_probe_directory))
-            patch.setattr(
-                cache,
-                "_directory_is_on_device",
-                lambda directory, _device: directory == cache.cache_dir,
-            )
-            patch.setattr(tempfile, "TemporaryFile", create_relocated_probe)
+        with _windows_probe_context(
+            monkeypatch, cache, temp_dir=actual_probe_directory, only_on_device=cache.cache_dir, probe=safe_probe
+        ) as attempted_probe_dirs:
             selected_probe = cache._get_change_clock_probe(
                 str(file_path),
                 file_device,
@@ -838,22 +733,20 @@ def test_windows_change_clock_probe_retains_shared_unsafe_handle(
     unsafe_directory.mkdir()
     cache = ScanResultsCache(str(tmp_path / "isolated-cache"))
     file_device = file_path.stat().st_dev
-    attempted_probe_dirs, forbid_replacement = _forbidden_probe(
-        file_path, "an active shared probe must never be closed or replaced"
-    )
 
     with tempfile.TemporaryFile(mode="w+b", dir=unsafe_directory) as probe:
         tracked_probe = cast(BinaryIO, probe)
         cache._change_clock_probes[file_device] = (tracked_probe, unsafe_directory)
         cache._active_identity_captures = 2
-        with _windows_probe_context(monkeypatch, file_path) as patch:
-            patch.setattr(tempfile, "TemporaryFile", forbid_replacement)
-            with pytest.raises(ValueError, match="No writable cache identity probe directory"):
-                cache._get_change_clock_probe(
-                    str(file_path),
-                    file_device,
-                    scan_root=scan_root,
-                )
+        with (
+            _windows_probe_context(monkeypatch, cache) as attempted_probe_dirs,
+            pytest.raises(ValueError, match="No writable cache identity probe directory"),
+        ):
+            cache._get_change_clock_probe(
+                str(file_path),
+                file_device,
+                scan_root=scan_root,
+            )
 
         assert probe.closed is False
         assert attempted_probe_dirs == []
@@ -874,7 +767,6 @@ def test_windows_change_clock_probe_retains_handle_after_failed_relocation_close
     cache = ScanResultsCache(str(tmp_path / "isolated-cache"))
     file_device = file_path.stat().st_dev
     close_attempts: list[str] = []
-    attempted_probe_dirs: list[Path] = []
 
     class UnclosableProbe:
         closed = False
@@ -886,18 +778,15 @@ def test_windows_change_clock_probe_retains_handle_after_failed_relocation_close
     unsafe_probe = UnclosableProbe()
     cache._change_clock_probes[file_device] = (cast(BinaryIO, unsafe_probe), unsafe_directory)
 
-    def forbid_replacement(*_args: Any, dir: str | Path, **_kwargs: Any) -> BinaryIO:
-        attempted_probe_dirs.append(type(file_path)(dir))
-        raise OSError("an unclosed probe must never be replaced")
-
-    with _windows_probe_context(monkeypatch, file_path) as patch:
-        patch.setattr(tempfile, "TemporaryFile", forbid_replacement)
-        with pytest.raises(ValueError, match="No writable cache identity probe directory"):
-            cache._get_change_clock_probe(
-                str(file_path),
-                file_device,
-                scan_root=scan_root,
-            )
+    with (
+        _windows_probe_context(monkeypatch, cache) as attempted_probe_dirs,
+        pytest.raises(ValueError, match="No writable cache identity probe directory"),
+    ):
+        cache._get_change_clock_probe(
+            str(file_path),
+            file_device,
+            scan_root=scan_root,
+        )
 
     assert close_attempts == ["close"]
     assert unsafe_probe.closed is False
@@ -922,19 +811,10 @@ def test_windows_batch_lookup_preserves_actual_repository_scan_root(
     _seed_batch_cache_and_close_probes(cache_manager, cache, file_path, version_context)
 
     off_device_temp = tmp_path / "off-device-temp"
-    attempted_probe_dirs, record_probe_attempt = _forbidden_probe(
-        file_path, "a batch repository-root probe must never be created"
-    )
 
-    with _windows_probe_context(monkeypatch, file_path) as patch:
-        patch.setattr(tempfile, "gettempdir", lambda: str(off_device_temp))
-        patch.setattr(
-            cache,
-            "_directory_is_on_device",
-            lambda directory, _device: directory == unsafe_cache,
-        )
-        patch.setattr(tempfile, "TemporaryFile", record_probe_attempt)
-
+    with _windows_probe_context(
+        monkeypatch, cache, temp_dir=off_device_temp, only_on_device=unsafe_cache
+    ) as attempted_probe_dirs:
         results = batch_operations.batch_lookup(
             [str(file_path)],
             version_context=version_context,
@@ -955,7 +835,6 @@ def test_windows_cache_lookup_propagates_repository_root_through_legacy_override
     file_path = _make_cacheable_file(models)
     unsafe_cache = scan_root / "cache"
     off_device_temp = tmp_path / "off-device-temp"
-    attempted_probe_dirs: list[Path] = []
 
     class LegacyCaptureCache(ScanResultsCache):
         def __init__(self, cache_dir: str) -> None:
@@ -969,19 +848,9 @@ def test_windows_cache_lookup_propagates_repository_root_through_legacy_override
     cache = LegacyCaptureCache(str(unsafe_cache))
     version_context = build_cache_version_context({REPOSITORY_SCAN_ROOT_CONFIG_KEY: str(scan_root)})
 
-    def forbid_internal_probe(*_args: Any, dir: str | Path, **_kwargs: Any) -> BinaryIO:
-        attempted_probe_dirs.append(type(file_path)(dir))
-        raise OSError("a legacy override must not create a probe in the repository")
-
-    with _windows_probe_context(monkeypatch, file_path) as patch:
-        patch.setattr(tempfile, "gettempdir", lambda: str(off_device_temp))
-        patch.setattr(
-            cache,
-            "_directory_is_on_device",
-            lambda directory, _device: directory == unsafe_cache,
-        )
-        patch.setattr(tempfile, "TemporaryFile", forbid_internal_probe)
-
+    with _windows_probe_context(
+        monkeypatch, cache, temp_dir=off_device_temp, only_on_device=unsafe_cache
+    ) as attempted_probe_dirs:
         result = cache.get_cached_result_with_identity(
             str(file_path),
             version_context=version_context,
@@ -1021,19 +890,10 @@ def test_windows_batch_lookup_propagates_repository_root_through_legacy_override
     version_context = build_cache_version_context({REPOSITORY_SCAN_ROOT_CONFIG_KEY: str(scan_root)})
     _seed_batch_cache_and_close_probes(cache_manager, cache, file_path, version_context)
     cache.capture_called = False
-    attempted_probe_dirs, forbid_internal_probe = _forbidden_probe(
-        file_path, "a legacy batch override must not create a repository-root probe"
-    )
 
-    with _windows_probe_context(monkeypatch, file_path) as patch:
-        patch.setattr(tempfile, "gettempdir", lambda: str(off_device_temp))
-        patch.setattr(
-            cache,
-            "_directory_is_on_device",
-            lambda directory, _device: directory == unsafe_cache,
-        )
-        patch.setattr(tempfile, "TemporaryFile", forbid_internal_probe)
-
+    with _windows_probe_context(
+        monkeypatch, cache, temp_dir=off_device_temp, only_on_device=unsafe_cache
+    ) as attempted_probe_dirs:
         results = batch_operations.batch_lookup(
             [str(file_path)],
             version_context=version_context,
@@ -1081,23 +941,11 @@ def test_windows_change_clock_probe_preserves_isolated_same_device_fallback(
     system_temp = tmp_path / "isolated-temp"
     system_temp.mkdir()
     safe_candidate = cache.cache_dir if safe_location == "cache" else system_temp
-    attempted_probe_dirs: list[Path] = []
 
     with tempfile.TemporaryFile(mode="w+b", dir=safe_candidate) as probe:
-
-        def return_isolated_probe(*_args: Any, dir: str | Path, **_kwargs: Any) -> BinaryIO:
-            attempted_probe_dirs.append(type(file_path)(dir))
-            return cast(BinaryIO, probe)
-
-        with _windows_probe_context(monkeypatch, file_path) as patch:
-            patch.setattr(tempfile, "gettempdir", lambda: str(system_temp))
-            patch.setattr(
-                cache,
-                "_directory_is_on_device",
-                lambda directory, _device: directory == safe_candidate,
-            )
-            patch.setattr(tempfile, "TemporaryFile", return_isolated_probe)
-
+        with _windows_probe_context(
+            monkeypatch, cache, temp_dir=system_temp, only_on_device=safe_candidate, probe=probe
+        ) as attempted_probe_dirs:
             selected_probe = cache._get_change_clock_probe(str(file_path), file_device)
 
         assert selected_probe is probe
@@ -1412,8 +1260,9 @@ def test_windows_change_clock_probe_uses_existing_handle(
         return 123
 
     with tempfile.TemporaryFile(mode="w+b", dir=tmp_path) as probe:
-        monkeypatch.setattr(os, "name", "nt")
-        monkeypatch.setattr(os, "utime", lambda *_args, **_kwargs: pytest.fail("probe path was reopened"))
+        _patch_import(
+            monkeypatch, "os", name="nt", utime=lambda *_args, **_kwargs: pytest.fail("probe path was reopened")
+        )
         monkeypatch.setitem(sys.modules, "msvcrt", msvcrt)
         monkeypatch.setattr(
             cache,
@@ -1437,8 +1286,12 @@ def test_change_clock_probe_allows_coarse_filesystem_tick(
     ancestor_identity = cache._capture_ancestor_identity(str(file_path))
     newest_token = max(1, *(entry[-1] for entry in ancestor_identity))
 
-    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
-    monkeypatch.setattr(time, "sleep", lambda seconds: clock.__setitem__("now", clock["now"] + seconds))
+    _patch_import(
+        monkeypatch,
+        "time",
+        monotonic=lambda: clock["now"],
+        sleep=lambda seconds: clock.__setitem__("now", clock["now"] + seconds),
+    )
     monkeypatch.setattr(
         cache,
         "_touch_change_clock_probe",
@@ -1476,7 +1329,7 @@ def test_windows_change_clock_barrier_ignores_ancestor_churn(
     )
 
     with tempfile.TemporaryFile(mode="w+b", dir=tmp_path) as probe:
-        monkeypatch.setattr(os, "name", "nt")
+        _patch_import(monkeypatch, "os", name="nt")
         monkeypatch.setattr(cache, "_touch_change_clock_probe", lambda _probe: 2)
         assert cache._advance_change_clock(str(file_path), probe, 1, ancestor_identity) == 2
 
@@ -1502,7 +1355,7 @@ def test_windows_capture_barrier_ignores_ancestor_churn(
     )
 
     with tempfile.TemporaryFile(mode="w+b", dir=tmp_path) as probe:
-        monkeypatch.setattr(os, "name", "nt")
+        _patch_import(monkeypatch, "os", name="nt")
         monkeypatch.setattr(cache, "_path_has_symlink_component", lambda _path: False)
         monkeypatch.setattr(cache, "_get_change_clock_probe", lambda _path, _device: probe)
         monkeypatch.setattr(cache, "_get_file_change_token", lambda _path, _stat: 1)
@@ -1698,19 +1551,18 @@ def test_capture_ancestor_identity_includes_direct_parent_at_device_boundary(
 ) -> None:
     file_path = _make_cacheable_file(tmp_path)
     cache = ScanResultsCache(str(tmp_path / "cache"))
-    original_stat = os.stat
     parent_of_parent = str(file_path.parent.parent)
     file_device = file_path.stat().st_dev
 
     def stat_with_device_boundary(path: os.PathLike[str] | str, *args: Any, **kwargs: Any) -> os.stat_result:
-        result = original_stat(path, *args, **kwargs)
+        result = os.stat(path, *args, **kwargs)
         if os.fspath(path) != parent_of_parent:
             return result
         values = list(result)
         values[2] = file_device + 1
         return os.stat_result(values)
 
-    monkeypatch.setattr(os, "stat", stat_with_device_boundary)
+    _patch_import(monkeypatch, "os", stat=stat_with_device_boundary)
 
     identity = cache._capture_ancestor_identity(str(file_path))
 
@@ -1850,7 +1702,7 @@ def test_cache_identity_selects_darwin_path_monitor(
 
     file_path = _make_cacheable_file(tmp_path)
     cache = ScanResultsCache(str(tmp_path / "cache"))
-    monkeypatch.setattr(scan_results_cache_module.sys, "platform", "darwin")
+    _patch_import(monkeypatch, "sys", platform="darwin")
     monkeypatch.setattr(scan_results_cache_module, "_DarwinPathMonitor", StubDarwinPathMonitor)
 
     identity = cache.capture_file_identity(str(file_path))[-1]
@@ -1900,7 +1752,7 @@ def test_identity_capture_closes_darwin_monitor_on_retained_keyboard_interrupt(
     monkeypatch.setattr(cache, "_capture_ancestor_identity", lambda _path: ancestor_identity)
     monkeypatch.setattr(cache, "_advance_change_clock", lambda *_args: barrier_token)
     monkeypatch.setattr(cache, "_stat_matches", stat_matches)
-    monkeypatch.setattr(scan_results_cache_module.sys, "platform", "darwin")
+    _patch_import(monkeypatch, "sys", platform="darwin")
     monkeypatch.setattr(scan_results_cache_module, "_DarwinPathMonitor", StubDarwinPathMonitor)
     monkeypatch.setattr(cache.hasher, "hash_file_with_stat", interrupt_hash)
 
@@ -1939,7 +1791,7 @@ def test_cache_lookup_closes_darwin_monitor_on_retained_keyboard_interrupt(
 
     file_path = _make_cacheable_file(tmp_path)
     cache = ScanResultsCache(str(tmp_path / "cache"))
-    monkeypatch.setattr(scan_results_cache_module.sys, "platform", "darwin")
+    _patch_import(monkeypatch, "sys", platform="darwin")
     monkeypatch.setattr(scan_results_cache_module, "_DarwinPathMonitor", StubDarwinPathMonitor)
     monkeypatch.setattr(cache, "_generate_cache_key", interrupt_cache_key)
     original_hash = cache.hasher.hash_file_with_stat
@@ -2027,11 +1879,10 @@ def _assert_darwin_attribute_event(
     opened_descriptors: list[int] = []
     closed_descriptors: list[int] = []
 
-    open_path = _record_opened_descriptors(opened_descriptors)
-
     monkeypatch.setattr(scan_results_cache_module, "select", select_stub)
-    monkeypatch.setattr(scan_results_cache_module.os, "open", open_path)
-    monkeypatch.setattr(scan_results_cache_module.os, "close", closed_descriptors.append)
+    _patch_import(
+        monkeypatch, "os", open=_record_opened_descriptors(opened_descriptors), close=closed_descriptors.append
+    )
 
     monitor = scan_results_cache_module._DarwinPathMonitor(
         str(file_path),
@@ -2052,13 +1903,12 @@ def _install_portable_darwin_monitor(
     queue: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    original_open = os.open
     original_darwin_monitor = scan_results_cache_module._DarwinPathMonitor
     previous_descriptor: int | None = None
 
     def open_regular_file(path: str, _flags: int) -> int:
         nonlocal previous_descriptor
-        descriptor = original_open(file_path, os.O_RDONLY)
+        descriptor = os.open(file_path, os.O_RDONLY)
         if path != str(file_path):
             return descriptor
         # Make stale file registrations observable even when the OS recycles a descriptor.
@@ -2068,11 +1918,11 @@ def _install_portable_darwin_monitor(
 
     def create_darwin_monitor(monitored_path: str, ancestor_identity: tuple[Any, ...]) -> Any:
         with monkeypatch.context() as constructor_patch:
-            constructor_patch.setattr(scan_results_cache_module.os, "open", open_regular_file)
+            _patch_import(constructor_patch, "os", open=open_regular_file)
             return original_darwin_monitor(monitored_path, ancestor_identity)
 
     monkeypatch.setattr(scan_results_cache_module, "select", _stub_darwin_select(queue))
-    monkeypatch.setattr(scan_results_cache_module.sys, "platform", "darwin")
+    _patch_import(monkeypatch, "sys", platform="darwin")
     monkeypatch.setattr(scan_results_cache_module, "_DARWIN_STABLE_SYMLINK_ALIASES", {})
     monkeypatch.setattr(scan_results_cache_module, "_DarwinPathMonitor", create_darwin_monitor)
 
@@ -2084,7 +1934,6 @@ def test_darwin_path_monitor_rejects_file_mode_change_in_final_store_window(
     file_path = _make_cacheable_file(tmp_path)
     cache_directory = tmp_path / "cache"
     cache = ScanResultsCache(str(cache_directory))
-    original_stat = os.stat
     mode_changed = False
 
     class StatWithMode:
@@ -2096,7 +1945,7 @@ def test_darwin_path_monitor_rejects_file_mode_change_in_final_store_window(
             return getattr(self._result, name)
 
     def stat_with_mode_change(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
-        result = original_stat(path, *args, **kwargs)
+        result = os.stat(path, *args, **kwargs)
         try:
             normalized_path = os.path.abspath(os.fsdecode(path))
         except TypeError:
@@ -2129,7 +1978,7 @@ def test_darwin_path_monitor_rejects_file_mode_change_in_final_store_window(
 
     queue = FinalWindowAttributeQueue()
     _install_portable_darwin_monitor(file_path, queue, monkeypatch)
-    monkeypatch.setattr(scan_results_cache_module.os, "stat", stat_with_mode_change)
+    _patch_import(monkeypatch, "os", stat=stat_with_mode_change)
     identity = _identity_kwargs(cache, str(file_path))
     scan_result = {"success": True, "metadata": {"executable": False}}
 
@@ -2139,7 +1988,7 @@ def test_darwin_path_monitor_rejects_file_mode_change_in_final_store_window(
     assert queue.triggered is True
     assert {
         "stored": stored,
-        "actual_executable": bool(stat.S_IMODE(os.stat(file_path).st_mode) & stat.S_IXUSR),
+        "actual_executable": bool(stat.S_IMODE(scan_results_cache_module.os.stat(file_path).st_mode) & stat.S_IXUSR),
         "cached_executable": cached_result["metadata"]["executable"] if cached_result else None,
         "cache_hit": cached_result is not None,
     } == {
@@ -2231,10 +2080,7 @@ def test_darwin_path_monitor_preserves_non_attribute_file_events(
     _assert_darwin_attribute_event(tmp_path, monkeypatch, event_index=0, event_flags=64 | 8, expected_changed=True)
 
 
-def test_darwin_path_monitor_normalizes_relative_file_path(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_darwin_path_monitor_normalizes_relative_file_path(tmp_path: Path) -> None:
     file_path = _make_cacheable_file(tmp_path)
     opened_paths: list[str] = []
     closed_descriptors: list[int] = []
@@ -2243,19 +2089,20 @@ def test_darwin_path_monitor_normalizes_relative_file_path(
         opened_paths.append(path)
         return 100 + len(opened_paths)
 
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(scan_results_cache_module, "select", _stub_darwin_select(_StubDarwinQueue()))
-    monkeypatch.setattr(scan_results_cache_module.os, "open", open_path)
-    monkeypatch.setattr(scan_results_cache_module.os, "close", closed_descriptors.append)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(scan_results_cache_module, "select", _stub_darwin_select(_StubDarwinQueue()))
+        _patch_import(monkeypatch, "os", open=open_path, close=closed_descriptors.append)
 
-    monitor = scan_results_cache_module._DarwinPathMonitor(
-        file_path.name,
-        ((str(tmp_path), 0, 0, 0, 0, 0),),
-    )
+        monitor = scan_results_cache_module._DarwinPathMonitor(
+            file_path.name,
+            ((str(tmp_path), 0, 0, 0, 0, 0),),
+        )
 
-    assert opened_paths[0] == str(file_path.resolve())
-    monitor.close()
-    monitor.close()
+        assert opened_paths[0] == str(file_path.resolve())
+        monitor.close()
+        monitor.close()
+
     assert closed_descriptors == [102, 101]
 
 
@@ -2283,8 +2130,7 @@ def test_darwin_path_monitor_closes_descriptors_when_registration_fails(
             raise OSError("close failed")
 
     monkeypatch.setattr(scan_results_cache_module, "select", _stub_darwin_select(queue))
-    monkeypatch.setattr(scan_results_cache_module.os, "open", _record_opened_descriptors(opened_descriptors))
-    monkeypatch.setattr(scan_results_cache_module.os, "close", close_descriptor)
+    _patch_import(monkeypatch, "os", open=_record_opened_descriptors(opened_descriptors), close=close_descriptor)
 
     with pytest.raises(OSError, match="close failed" if interrupt else "registration failed") as error:
         scan_results_cache_module._DarwinPathMonitor(
@@ -2304,19 +2150,14 @@ def _assert_darwin_queue_closed_on_path_error(
 ) -> None:
     queue = _StubDarwinQueue()
     monkeypatch.setattr(scan_results_cache_module, "select", _stub_darwin_select(queue))
-    target = "relative.bin"
-    abspath = os.path.abspath
 
     def fail_abspath(path: str) -> str:
-        # Coverage can resolve its own source paths while the patch is active.
-        if path == target:
-            raise error(message)
-        return abspath(path)
+        assert path == "relative.bin"
+        raise error(message)
 
-    with monkeypatch.context() as path_patch:
-        path_patch.setattr(scan_results_cache_module.os.path, "abspath", fail_abspath)
-        with pytest.raises(error, match=message) as failure:
-            scan_results_cache_module._DarwinPathMonitor(target, ())
+    _patch_import(monkeypatch, "os", path=SimpleNamespace(abspath=fail_abspath))
+    with pytest.raises(error, match=message) as failure:
+        scan_results_cache_module._DarwinPathMonitor("relative.bin", ())
 
     assert failure.traceback is not None
     assert queue.closed is True
@@ -2353,8 +2194,9 @@ def test_darwin_path_monitor_closes_descriptor_when_callback_registration_fails(
     monkeypatch.setattr(stack, "callback", fail_registration)
     monkeypatch.setattr(scan_results_cache_module, "ExitStack", lambda: stack)
     monkeypatch.setattr(scan_results_cache_module, "select", _stub_darwin_select(queue))
-    monkeypatch.setattr(scan_results_cache_module.os, "open", _record_opened_descriptors(opened_descriptors))
-    monkeypatch.setattr(scan_results_cache_module.os, "close", closed_descriptors.append)
+    _patch_import(
+        monkeypatch, "os", open=_record_opened_descriptors(opened_descriptors), close=closed_descriptors.append
+    )
 
     with pytest.raises(MemoryError, match="callback registration failed"):
         scan_results_cache_module._DarwinPathMonitor(
@@ -2370,16 +2212,15 @@ def test_darwin_path_monitor_closes_descriptor_when_callback_registration_fails(
 def test_cache_path_component_rejects_windows_reparse_point(tmp_path: Path) -> None:
     file_path = tmp_path / "model.bin"
     file_path.touch()
-    original_lstat = os.lstat
 
     def lstat_with_reparse_point(path: os.PathLike[str] | str, *args: Any, **kwargs: Any) -> Any:
-        result = original_lstat(path, *args, **kwargs)
+        result = os.lstat(path, *args, **kwargs)
         if Path(path) == tmp_path:
             return SimpleNamespace(st_mode=result.st_mode, st_file_attributes=0x400)
         return result
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(os, "lstat", lstat_with_reparse_point)
+        _patch_import(patch, "os", lstat=lstat_with_reparse_point)
         assert ScanResultsCache._path_has_symlink_component(str(file_path)) is True
 
 
@@ -3128,7 +2969,7 @@ def test_unmonitored_platform_does_not_cache_higher_ancestor_swap(
     scope_cache_ancestor_identity_to_tree(cache_manager.cache, trees_root, monkeypatch)
     version_context = build_cache_version_context({"timeout": 30})
     calls = {"count": 0}
-    monkeypatch.setattr(sys, "platform", "darwin")
+    _patch_import(monkeypatch, "sys", platform="darwin")
 
     def scan(path: str) -> dict[str, Any]:
         calls["count"] += 1
@@ -4155,10 +3996,9 @@ def test_source_fingerprints_accept_windows_cross_view_stat_differences(
     source_path = tmp_path / "helper.py"
     source = b"def entrypoint():\n    return 1\n"
     source_path.write_bytes(source)
-    original_fstat = os.fstat
 
     def windows_descriptor_stat(file_descriptor: int) -> os.stat_result:
-        file_stat = original_fstat(file_descriptor)
+        file_stat = os.fstat(file_descriptor)
         return cast(
             os.stat_result,
             SimpleNamespace(
@@ -4171,15 +4011,13 @@ def test_source_fingerprints_accept_windows_cross_view_stat_differences(
             ),
         )
 
-    with monkeypatch.context() as windows:
-        windows.setattr(os, "fstat", windows_descriptor_stat)
-        windows.setattr(os, "name", "nt")
-        if fingerprint_kind == "source":
-            fingerprint = ScanResultsCache._bounded_source_fingerprint(source_path)
-            expected = hashlib.sha256(source).hexdigest()
-        else:
-            fingerprint = ScanResultsCache._bounded_read_fingerprint(source_path, 64 * 1024, True)
-            expected = hashlib.sha256(b"file\0" + source).hexdigest()
+    _patch_import(monkeypatch, "os", owner=picklescan_call_graph, name="nt", fstat=windows_descriptor_stat)
+    if fingerprint_kind == "source":
+        fingerprint = ScanResultsCache._bounded_source_fingerprint(source_path)
+        expected = hashlib.sha256(source).hexdigest()
+    else:
+        fingerprint = ScanResultsCache._bounded_read_fingerprint(source_path, 64 * 1024, True)
+        expected = hashlib.sha256(b"file\0" + source).hexdigest()
 
     assert fingerprint == expected
 
@@ -4192,10 +4030,9 @@ def test_source_fingerprints_reject_windows_cross_view_file_replacement(
 ) -> None:
     source_path = tmp_path / "helper.py"
     source_path.write_bytes(b"def entrypoint():\n    return 1\n")
-    original_fstat = os.fstat
 
     def replaced_descriptor_stat(file_descriptor: int) -> os.stat_result:
-        file_stat = original_fstat(file_descriptor)
+        file_stat = os.fstat(file_descriptor)
         return cast(
             os.stat_result,
             SimpleNamespace(
@@ -4208,14 +4045,12 @@ def test_source_fingerprints_reject_windows_cross_view_file_replacement(
             ),
         )
 
-    with monkeypatch.context() as windows:
-        windows.setattr(os, "fstat", replaced_descriptor_stat)
-        windows.setattr(os, "name", "nt")
-        with pytest.raises(ValueError, match="changed while being read"):
-            if fingerprint_kind == "source":
-                ScanResultsCache._bounded_source_fingerprint(source_path)
-            else:
-                ScanResultsCache._bounded_read_fingerprint(source_path, 64 * 1024, True)
+    _patch_import(monkeypatch, "os", owner=picklescan_call_graph, name="nt", fstat=replaced_descriptor_stat)
+    with pytest.raises(ValueError, match="changed while being read"):
+        if fingerprint_kind == "source":
+            ScanResultsCache._bounded_source_fingerprint(source_path)
+        else:
+            ScanResultsCache._bounded_read_fingerprint(source_path, 64 * 1024, True)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows ctime differs across stat views")
@@ -4227,10 +4062,9 @@ def test_source_fingerprints_reject_posix_cross_view_ctime_change(
 ) -> None:
     source_path = tmp_path / "helper.py"
     source_path.write_bytes(b"def entrypoint():\n    return 1\n")
-    original_fstat = os.fstat
 
     def changed_descriptor_stat(file_descriptor: int) -> os.stat_result:
-        file_stat = original_fstat(file_descriptor)
+        file_stat = os.fstat(file_descriptor)
         return cast(
             os.stat_result,
             SimpleNamespace(
@@ -4243,7 +4077,7 @@ def test_source_fingerprints_reject_posix_cross_view_ctime_change(
             ),
         )
 
-    monkeypatch.setattr(os, "fstat", changed_descriptor_stat)
+    _patch_import(monkeypatch, "os", owner=picklescan_call_graph, fstat=changed_descriptor_stat)
 
     with pytest.raises(ValueError, match="changed while being read"):
         if fingerprint_kind == "source":
@@ -4880,7 +4714,7 @@ def test_cached_scan_does_not_serialize_known_uncacheable_scan_result(
         return None, pre_scan_identity
 
     monkeypatch.setattr(cache_manager, "get_cached_result_with_identity", get_cached_result_with_identity)
-    release_calls = _count_identity_releases(monkeypatch, cache_manager.cache)
+    released = _record_identity_releases(monkeypatch, cache_manager.cache)
 
     class UnserializableFailedResult(ScanResult):
         def to_dict(self, *, include_private_metadata: bool = False) -> dict[str, Any]:
@@ -4897,7 +4731,7 @@ def test_cached_scan_does_not_serialize_known_uncacheable_scan_result(
     assert isinstance(result, ScanResult)
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert cache_manager.get_stats()["total_entries"] == 0
-    assert release_calls[0] == 1
+    assert len(released) == 1 and released[0] is pre_scan_identity[-1]
 
 
 def test_cached_scan_skips_persisting_scan_timed_out_messages(
@@ -4916,7 +4750,7 @@ def test_cached_scan_skips_persisting_scan_timed_out_messages(
         return None, pre_scan_identities.pop(0)
 
     monkeypatch.setattr(cache_manager, "get_cached_result_with_identity", get_cached_result_with_identity)
-    release_calls = _count_identity_releases(monkeypatch, cache_manager.cache)
+    released = _record_identity_releases(monkeypatch, cache_manager.cache)
 
     @cached_scan()
     def scan(path: str, config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -4935,7 +4769,7 @@ def test_cached_scan_skips_persisting_scan_timed_out_messages(
     assert calls["count"] == 2
     assert pre_scan_identities == []
     assert cache_manager.get_stats()["total_entries"] == 0
-    assert release_calls[0] == 2
+    assert len(released) == 2
 
 
 def test_cached_scan_persists_deterministic_validation_findings(tmp_path: Path) -> None:
@@ -5089,7 +4923,7 @@ def test_batch_store_skips_operational_failures(tmp_path: Path, monkeypatch: pyt
     cache_manager = get_cache_manager(str(cache_dir), enabled=True)
     assert cache_manager.cache is not None
     file_identity = cache_manager.cache.capture_file_identity(str(file_path))
-    release_calls = _count_identity_releases(monkeypatch, cache_manager.cache)
+    released = _record_identity_releases(monkeypatch, cache_manager.cache)
     batch_ops = BatchCacheOperations(cache_manager)
 
     stored_count = batch_ops.batch_store(
@@ -5111,7 +4945,7 @@ def test_batch_store_skips_operational_failures(tmp_path: Path, monkeypatch: pyt
 
     assert stored_count == 0
     assert cache_manager.get_stats()["total_entries"] == 0
-    assert release_calls[0] == 1
+    assert len(released) == 1 and released[0] is file_identity[-1]
 
 
 def test_batch_store_skips_results_without_scanned_identity(tmp_path: Path) -> None:
@@ -5369,7 +5203,6 @@ def test_store_result_publishes_atomically_after_final_identity_check(
     cache = ScanResultsCache(str(tmp_path / "scan-cache"))
     expected = {"checks": [], "issues": [], "metadata": {}, "scanner": "test", "success": True}
     replace_calls: list[tuple[Path, Path]] = []
-    original_replace = os.replace
 
     def checked_replace(source: str | os.PathLike[str], destination: str | os.PathLike[str]) -> None:
         source_path = Path(source)
@@ -5379,9 +5212,9 @@ def test_store_result_publishes_atomically_after_final_identity_check(
         assert not destination_path.exists()
         assert json.loads(source_path.read_text(encoding="utf-8"))["scan_result"] == expected
         replace_calls.append((source_path, destination_path))
-        original_replace(source, destination)
+        os.replace(source, destination)
 
-    monkeypatch.setattr(os, "replace", checked_replace)
+    _patch_import(monkeypatch, "os", replace=checked_replace)
 
     assert cache.store_result(str(file_path), expected, 10, **_identity_kwargs(cache, str(file_path))) is True
     assert len(replace_calls) == 1
@@ -5409,17 +5242,26 @@ def test_cache_lookup_rechecks_source_after_atomic_access_update(
     assert cache_key is not None
     cache_file_path = cache._get_cache_file_path(cache_key)
     observed_entries: list[dict[str, Any]] = []
-    original_dump = json.dump
-    release_calls = _count_identity_releases(monkeypatch, cache)
+    # Identity capture may retry if a monitored directory changes mid-lookup.
+    monitored: list[AncestorIdentity] = []
+    monitor = cache._monitor_ancestor_identity
+
+    def record_monitor(path: str, identity: AncestorIdentity) -> AncestorIdentity:
+        active = monitor(path, identity)
+        monitored.append(active)
+        return active
+
+    monkeypatch.setattr(cache, "_monitor_ancestor_identity", record_monitor)
+    released = _record_identity_releases(monkeypatch, cache)
 
     def observe_published_entry(value: Any, destination: Any, *args: Any, **kwargs: Any) -> None:
         if isinstance(value, dict) and value.get("cache_key") == cache_key:
             observed_entries.append(json.loads(cache_file_path.read_text(encoding="utf-8")))
             if rewrite_source:
                 file_path.write_bytes(b"changed")
-        original_dump(value, destination, *args, **kwargs)
+        json.dump(value, destination, *args, **kwargs)
 
-    monkeypatch.setattr(scan_results_cache_module.json, "dump", observe_published_entry)
+    _patch_import(monkeypatch, "json", dump=observe_published_entry)
 
     if lookup_kind == "path":
         result = cache.get_cached_result(str(file_path), version_context=version_context)
@@ -5427,7 +5269,8 @@ def test_cache_lookup_rechecks_source_after_atomic_access_update(
         result = cache.get_cached_result_by_key(cache_key, file_path=str(file_path), version_context=version_context)
 
     assert result == (None if rewrite_source else expected)
-    assert release_calls[0] == 1
+    assert len(released) == len(monitored) > 0
+    assert all(active is closed for active, closed in zip(monitored, released, strict=True))
     assert len(observed_entries) == 1
     assert observed_entries[0]["scan_result"] == expected
     assert json.loads(cache_file_path.read_text(encoding="utf-8"))["cache_metadata"]["access_count"] == 2
@@ -5450,15 +5293,14 @@ def test_cache_hit_preserves_published_entry_when_access_update_fails(
     cache_key = cache.generate_cache_key(str(file_path), version_context=version_context)
     assert cache_key is not None
     cache_file_path = cache._get_cache_file_path(cache_key)
-    original_dump = json.dump
 
     def interrupt_entry_update(value: Any, destination: Any, *args: Any, **kwargs: Any) -> None:
         if isinstance(value, dict) and value.get("cache_key") == cache_key:
             raise OSError("simulated interrupted cache access update")
-        original_dump(value, destination, *args, **kwargs)
+        json.dump(value, destination, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(scan_results_cache_module.json, "dump", interrupt_entry_update)
+        _patch_import(patch, "json", dump=interrupt_entry_update)
         if lookup_kind == "path":
             result = cache.get_cached_result(str(file_path), version_context=version_context)
         else:
@@ -5498,7 +5340,7 @@ def test_store_result_discards_private_entry_when_final_identity_check_fails(
         return expected_change_token + int(private_entry_observed)
 
     monkeypatch.setattr(cache, "_get_file_change_token", changed_on_final_check)
-    monkeypatch.setattr(os, "replace", lambda *_args: pytest.fail("rejected entry must not be published"))
+    _patch_import(monkeypatch, "os", replace=lambda *_args: pytest.fail("rejected entry must not be published"))
 
     stored = cache.store_result(
         str(file_path),

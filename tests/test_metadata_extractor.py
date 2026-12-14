@@ -10,6 +10,7 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -513,7 +514,8 @@ class TestModelMetadataExtractor:
             yield iter_entries()
 
         monkeypatch.setattr(metadata_extractor_module, "MAX_METADATA_DIRECTORY_FILES", 2)
-        monkeypatch.setattr(metadata_extractor_module.os, "scandir", fake_scandir)
+        extractor_os = SimpleNamespace(**(vars(os) | {"scandir": fake_scandir}))
+        monkeypatch.setattr(metadata_extractor_module, "os", extractor_os)
 
         metadata = self.extractor.extract(str(scan_dir))
 

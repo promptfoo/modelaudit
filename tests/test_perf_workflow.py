@@ -517,20 +517,65 @@ def test_python_ci_fast_linux_matrix_folds_quick_feedback_into_ordinary_prs() ->
 
 
 @pytest.mark.parametrize("job_name", ["test", "windows-tests"])
-def test_python_ci_shards_main_and_workflow_prs(job_name: str) -> None:
+def test_python_ci_shards_every_fast_suite(job_name: str) -> None:
     job = _jobs(_load_workflow("test.yml"))[job_name]
     shards = job["strategy"]["matrix"]["shard"]
-    assert "github.event_name == 'pull_request' && needs.changes.outputs.workflows != 'true'" in shards
-    assert _matrix_options(shards) == [
-        [{"count": 1, "index": 0, "name": "1/1"}],
-        [{"count": 2, "index": 0, "name": "1/2"}, {"count": 2, "index": 1, "name": "2/2"}],
-    ]
-
+    assert [shard["index"] for shard in shards] == [0, 1]
+    assert all(shard["count"] == len(shards) for shard in shards)
     run = _step_by_name(job["steps"], "Run fast tests")["run"]
     assert '-m "not slow and not integration and not performance"' in run
-    assert "--maxfail=${{ matrix.shard.count == 1 && 1 || 0 }}" in run
+    assert "-o tmp_path_retention_policy=failed" in run
+    assert (
+        "--maxfail=${{ github.event_name == 'pull_request' && needs.changes.outputs.workflows != 'true' && 1 || 0 }}"
+        in run
+    )
     assert "--modelaudit-shard-count ${{ matrix.shard.count }}" in run
     assert "--modelaudit-shard-index ${{ matrix.shard.index }}" in run
+
+
+def test_cache_changes_exercise_fresh_coverage_workers_before_fast_tests() -> None:
+    jobs = _jobs(_load_workflow("test.yml"))
+    changes = jobs["changes"]
+    assert changes["outputs"]["cache"] == "${{ steps.filter.outputs.cache }}"
+    filters = next(step["with"]["filters"] for step in changes["steps"] if step.get("id") == "filter")
+    assert "'tests/cache/**'" in filters and "'modelaudit/cache/**'" in filters
+    steps = jobs["test"]["steps"]
+    smoke = _step_by_name(steps, "Test cache monitor isolation under coverage")
+    assert steps.index(smoke) < steps.index(_step_by_name(steps, "Run fast tests"))
+    assert smoke["if"] == (
+        "matrix.python-version == '3.12' && matrix.shard.index == 0 && "
+        "(needs.changes.outputs.cache == 'true' || needs.changes.outputs.workflows == 'true')"
+    )
+    assert smoke["env"]["COVERAGE_FILE"] == "${{ runner.temp }}/.coverage"
+    assert "tests/cache/test_cache_correctness.py -k darwin_path_monitor" in smoke["run"]
+    assert "-n 2 -o tmp_path_retention_policy=failed --cov=modelaudit" in smoke["run"]
+
+
+def test_standalone_import_suite_is_required_exactly_where_split() -> None:
+    jobs = _jobs(_load_workflow("test.yml"))
+    package = jobs["picklescan-package"]
+    imports = jobs["picklescan-imports"]
+    assert imports["if"] == package["if"]
+    assert imports["defaults"] == package["defaults"]
+    assert "picklescan-imports" in jobs["ci-success"]["needs"]
+    matrix = package["strategy"]["matrix"]
+    split = {
+        (lane["os"], version)
+        for lane in matrix["include"]
+        if lane.get("split-imports")
+        for version in ([lane["python-version"]] if "python-version" in lane else matrix["python-version"])
+    }
+    extra_matrix = imports["strategy"]["matrix"]
+    lanes = {(os_name, version) for os_name in extra_matrix["os"] for version in extra_matrix["python-version"]}
+    lanes.update((lane["os"], lane["python-version"]) for lane in extra_matrix["include"])
+    assert split == lanes
+    module = "tests/test_call_graph_import_statements.py"
+    primary = _step_by_name(package["steps"], "Run standalone package tests")
+    assert primary["env"]["PYTEST_ADDOPTS"] == f"${{{{ matrix.split-imports && '--ignore={module}' || '' }}}}"
+    extra = _step_by_name(imports["steps"], "Run standalone import tests")
+    assert extra["run"].index("import modelaudit_picklescan._rust") < extra["run"].index(f"pytest -n auto {module} ")
+    evidence = _step_by_name(imports["steps"], "Preserve Windows standalone test evidence")
+    assert "github.job == 'picklescan-imports' && '-imports'" in evidence["with"]["name"]
 
 
 def test_python_ci_keeps_performance_out_of_the_xdist_slow_suite() -> None:
@@ -616,6 +661,7 @@ def test_python_ci_requires_successful_coverage_when_scheduled() -> None:
         ("EXPECT_OPTIONAL_DEPENDENCY_LANES", "EXTRAS_RESULT"),
         ("EXPECT_BUILD", "BUILD_RESULT"),
         ("EXPECT_PICKLESCAN", "PICKLESCAN_RESULT"),
+        ("EXPECT_PICKLESCAN", "PICKLESCAN_IMPORTS_RESULT"),
     ]
     for expectation, result in expected_results:
         assert f'require_success "${expectation}" "${result}"' in gate_script

@@ -153,6 +153,9 @@ def test_standalone_cpython_support_covers_release_platforms_and_preserves_abi()
     assert "${{ matrix.python-version }}" in _step_by_name(steps, "Pin Python version")["run"]
     assert job["defaults"]["run"]["working-directory"] == "packages/modelaudit-picklescan"
     assert job["defaults"]["run"]["shell"] == "bash"
+    rust = _step_by_name(steps, "Check and test the Rust scanner")
+    assert rust["if"] == f"matrix.python-version == '{matrix['python-version'][0]}'"
+    assert "cargo test" in rust["run"] and "cargo +1.85.0 check --locked" in rust["run"]
     test_run = _step_by_name(steps, "Run standalone package tests")["run"]
     assert '--junitxml="$RUNNER_TEMP/picklescan-test-results.xml"' in test_run
     evidence = _step_by_name(steps, "Preserve Windows standalone test evidence")
@@ -190,7 +193,7 @@ def test_standalone_package_lint_uses_locked_root_ruff_version() -> None:
     targets = "modelaudit/ packages/modelaudit-picklescan/src packages/modelaudit-picklescan/tests tests/"
 
     for workflow, job_name, expected in (
-        (ci, "lint", {f"uv run --locked ruff {check} {targets}" for check in checks}),
+        (ci, "lint", {f"uv run --locked --only-group lint ruff {check} {targets}" for check in checks}),
         (ci, "picklescan-package", standalone),
         (_load_release_workflow(), "build-picklescan-package", standalone),
     ):
