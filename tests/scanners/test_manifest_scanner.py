@@ -83,11 +83,11 @@ def test_manifest_scanner_reuses_manifest_text_during_scan(
 
     def counting_open(file: Any, *args: Any, **kwargs: Any) -> Any:
         nonlocal open_count
-        if file == str(test_file) and kwargs.get("encoding") == "utf-8":
+        if file == str(test_file):
             open_count += 1
         return original_open(file, *args, **kwargs)
 
-    monkeypatch.setattr(builtins, "open", counting_open)
+    monkeypatch.setattr("modelaudit.scanners.manifest_scanner.open", counting_open, raising=False)
 
     scanner = ManifestScanner(config={"blacklist_patterns": ["blocked"]})
     result = scanner.scan(str(test_file))

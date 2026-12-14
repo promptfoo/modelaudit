@@ -7,9 +7,10 @@ import re
 import stat
 import tomllib
 from dataclasses import dataclass
+from io import IncrementalNewlineDecoder
 from itertools import chain
 from pathlib import Path
-from typing import Any, Final, TextIO
+from typing import Any, BinaryIO, Final
 
 from modelaudit.config.name_blacklist import check_model_name_policies
 from modelaudit.core_results import mark_operational_scan_error, scan_result_has_operational_error
@@ -126,6 +127,7 @@ JINJA_TEMPLATE_FIELD_NAMES = frozenset({"chat_template", "template", "jinja_temp
 JINJA_TEMPLATE_INDICATORS = ("{{", "{%", "{#")
 JINJA_TEMPLATE_COLLECTION_BUDGET_REASON: Final[str] = "manifest_jinja_template_collection_budget_exceeded"
 MANIFEST_SCAN_TIMEOUT_REASON: Final[str] = "manifest_scan_timeout"
+_MAX_MANIFEST_BYTES: Final[int] = 32 * 1024 * 1024  # Accommodate the full SafeTensors index probe.
 JINJA_TEMPLATE_COLLECTION_MAX_DEPTH_CONFIG_KEY: Final[str] = "jinja_template_collection_max_depth"
 JINJA_TEMPLATE_COLLECTION_MAX_ITEMS_CONFIG_KEY: Final[str] = "jinja_template_collection_max_items"
 DEFAULT_JINJA_TEMPLATE_COLLECTION_MAX_DEPTH: Final[int] = 64
@@ -168,12 +170,18 @@ _REMOTE_CONFIG_VALUE = re.compile(r"(?:https?|s3a?|gs|az|abfss?|wasbs?|ftp)://[^
 _PARSE_FAILED: Final = object()
 _HF_DOWNLOAD_RECORD: Final = object()
 _INI_SECTION_HEADER_RE = re.compile(r"^\s*\[[A-Za-z0-9_. -]+\]\s*(?:[#;].*)?(?:\r?\n|$)")
+_INI_SUBSTITUTION = re.compile(r"%%|%\(([^)]+)\)s|%")
+_MAX_INI_ITEMS: Final = 50_000
 
 
-def _matches_hf_download_metadata(path: Path, text: str, handle: TextIO) -> bool:
+class _IniLimitExceeded(ValueError):
+    """INI parsing or interpolation exhausted the document budget."""
+
+
+def _matches_hf_download_metadata(path: Path, text: str, handle: BinaryIO) -> bool:
     """Recognize the download record format on the same regular file used for manifest checks."""
     # A protocol-0 GLOBAL can import a module even when the remaining stream is malformed.
-    if handle.newlines not in ("\n", "\r\n") or not re.fullmatch(
+    if not re.fullmatch(
         r"[0-9abdef][0-9a-f]{39}\n(?:[0-9a-f]{40}|[0-9a-f]{64})\n(?:0|[1-9][0-9]{0,15})\.[0-9]{1,16}\n",
         text,
     ):
@@ -632,6 +640,18 @@ class ManifestScanner(BaseScanner):
 
         except TimeoutError:
             raise
+        except _IniLimitExceeded:
+            if result is not None:
+                self._mark_inconclusive_scan_result(result, "manifest_ini_limit_exceeded")
+                result.add_check(
+                    name="INI Manifest Coverage",
+                    passed=False,
+                    message="INI manifest analysis exceeded its size or interpolation limit",
+                    severity=IssueSeverity.INFO,
+                    location=path,
+                    details={"analysis_incomplete": True, "reason": "manifest_ini_limit_exceeded"},
+                    rule_code="S902",
+                )
         except (OSError, UnicodeError) as e:
             logger.warning(f"Error reading file {path}: {e!s}")
             if result is not None:
@@ -932,8 +952,43 @@ class ManifestScanner(BaseScanner):
 
     def _parse_ini_file(self, content: str) -> dict[str, Any]:
         """Parse INI-style manifests into nested dictionaries."""
-        parser = configparser.ConfigParser()
+        if content.count("\n") > _MAX_INI_ITEMS:
+            raise _IniLimitExceeded
+        parser = configparser.ConfigParser(interpolation=None)
         parser.read_string(content)
+
+        # ConfigParser limits interpolation depth but not fan-out, output size or inherited defaults.
+        items_left = _MAX_INI_ITEMS
+        chars_left = _MAX_MANIFEST_BYTES // 4  # Unicode strings can use four bytes per character.
+
+        def charge(chars: int) -> None:
+            nonlocal items_left, chars_left
+            self._check_timeout()
+            items_left -= 1
+            chars_left -= chars
+            if items_left < 0 or chars_left < 0:
+                raise _IniLimitExceeded
+
+        def expand(value: str, fields: dict[str, str], depth: int = 1) -> str:
+            charge(len(value))
+            if "%" not in value:
+                return value
+            if depth > configparser.MAX_INTERPOLATION_DEPTH:
+                raise ValueError("INI interpolation depth exceeded")
+
+            def substitute(match: re.Match[str]) -> str:
+                key = match[1]
+                if key is None:
+                    if match[0] != "%%":
+                        raise ValueError("Invalid INI interpolation syntax")
+                    charge(0)
+                    return "%"
+                option = parser.optionxform(key)
+                if option not in fields:
+                    raise ValueError(f"Unknown INI interpolation variable: {key}")
+                return expand(fields[option], fields, depth + 1)
+
+            return _INI_SUBSTITUTION.sub(substitute, value)
 
         parsed: dict[str, Any] = {}
         defaults = dict(parser.defaults())
@@ -941,7 +996,9 @@ class ManifestScanner(BaseScanner):
             parsed["DEFAULT"] = defaults
 
         for section in parser.sections():
-            parsed[section] = dict(parser.items(section))
+            fields = dict(parser.items(section, raw=True))
+            charge(len(section) * len(fields) + sum(map(len, fields)))
+            parsed[section] = {key: expand(value, fields) for key, value in fields.items()}
 
         return parsed
 
@@ -1081,10 +1138,20 @@ class ManifestScanner(BaseScanner):
         if cached_content is not None:
             return cached_content
 
-        with open(path, encoding="utf-8") as f:
-            content = f.read()
+        # Enforce the byte budget on the read itself, even if the file grew after preflight.
+        limit = min(self.max_file_read_size or _MAX_MANIFEST_BYTES, _MAX_MANIFEST_BYTES)
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            if not 0 <= size <= limit:
+                raise OSError(f"Manifest exceeds the {limit}-byte read limit")
+            raw = f.read(size + 1)
+            if len(raw) != size:
+                raise OSError("Manifest size changed during read")
+            decoder = IncrementalNewlineDecoder(None, translate=True)
+            content = decoder.decode(raw.decode("utf-8"), final=True)
             if (
                 path.endswith(".metadata")
+                and decoder.newlines in ("\n", "\r\n")
                 and hasattr(self, "_hf_download_records")
                 and self.config.get("_trusted_source_provenance") is None
                 and get_archive_depth(self.config) == 0
