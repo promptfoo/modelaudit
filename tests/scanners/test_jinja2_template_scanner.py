@@ -9,13 +9,16 @@ from types import SimpleNamespace
 
 import pytest
 
+from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.config.rule_config import ModelAuditConfig, reset_config, set_config
 from modelaudit.core import determine_exit_code, scan_model_directory_or_file
 from modelaudit.detectors.suspicious_symbols import JINJA2_SSTI_PATTERNS
 from modelaudit.scanners import jinja2_template_scanner
 from modelaudit.scanners.base import Check, CheckStatus, IssueSeverity, ScanResult
 from modelaudit.scanners.jinja2_template_scanner import Jinja2TemplateScanner
+from tests.cache_lifecycle import IsolatedCacheManager
 from tests.helpers import create_mock_gguf
+from tests.helpers.cache import scope_cache_ancestor_identity_to_tree
 
 JINJA2_ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets" / "samples" / "jinja2"
 MALICIOUS_JSON_FIXTURES = tuple(sorted((JINJA2_ASSETS_DIR / "malicious").glob("*.json"))) + tuple(
@@ -59,6 +62,35 @@ def _set_sandbox_worker_unavailable(monkeypatch: pytest.MonkeyPatch, scanner: Ji
         "_test_template_safety_with_budget",
         lambda _template_content: ("worker_unavailable", "AssertionError"),
     )
+
+
+def test_sandbox_support_change_invalidates_template_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    jinja2 = pytest.importorskip("jinja2")
+    monkeypatch.setattr(jinja2, "__version__", "3.1.6", raising=False)
+    # Keep the simulated version in this interpreter even on spawn platforms.
+    monkeypatch.setattr(
+        Jinja2TemplateScanner,
+        "_test_template_safety_with_budget",
+        lambda self, source: jinja2_template_scanner._run_budgeted_sandbox_render(source, 4096),
+    )
+    path = tmp_path / "content.jinja"
+    path.write_text("x" * 1100 + "{% set k = 'items' %}{{ {}[k]() }}", encoding="utf-8")
+    cache_dir = str(tmp_path / "cache")
+    with IsolatedCacheManager(reset_cache_manager):
+        manager = get_cache_manager(cache_dir, enabled=True)
+        assert manager.cache is not None
+        scope_cache_ancestor_identity_to_tree(manager.cache, tmp_path, monkeypatch)
+        for _ in range(2):
+            clean = scan_model_directory_or_file(
+                str(path), cache_dir=cache_dir, cache_enabled=True, min_cache_file_size=0
+            )
+            assert determine_exit_code(clean) == 0
+        assert manager.get_stats()["cache_hits"] > 0
+
+        monkeypatch.setattr(jinja2, "__version__", "3.1.5")
+        result = scan_model_directory_or_file(str(path), cache_dir=cache_dir, cache_enabled=True, min_cache_file_size=0)
+        assert determine_exit_code(result) == 2
+        assert "jinja2_sandbox_version_unsupported" in result.file_metadata[str(path)]["scan_outcome_reasons"]
 
 
 def test_directory_scan_preserves_path_sensitive_yaml_routing(tmp_path: Path) -> None:
@@ -1391,6 +1423,122 @@ class TestJinja2TemplateScannerEdgeCases:
 
         assert safe is False
         assert failure is None
+
+    @pytest.mark.parametrize("version", ["3.1.5", "3.1.6rc1", "3.1.6.dev1", "unknown", None])
+    def test_unsafe_jinja_version_never_compiles_template(
+        self, monkeypatch: pytest.MonkeyPatch, version: str | None
+    ) -> None:
+        jinja2 = pytest.importorskip("jinja2")
+        monkeypatch.setattr(jinja2, "__version__", version, raising=False)
+
+        def fail_compile(*_args: object, **_kwargs: object) -> None:
+            pytest.fail("Untrusted templates must not be compiled by an unpatched sandbox")
+
+        monkeypatch.setattr(jinja2.Environment, "from_string", fail_compile)
+        template = "{{ ('{0.__class__.__name__}'|attr('format'))([]) }}"
+        status, detail = jinja2_template_scanner._run_budgeted_sandbox_render(template, 64)
+        assert status == "worker_unavailable"
+        assert detail == "jinja2_sandbox_version_unsupported"
+
+    @pytest.mark.parametrize(
+        "template",
+        [
+            "{{ ('{0.__class__.__name__}' | attr('for' ~ 'mat'))([]) }}",
+            "{{ ()['_' ~ '_class' ~ '_' ~ '_']() }}",
+            "{{ (() | attr('_' ~ '_class' ~ '_' ~ '_'))() }}",
+            "{{ (() | attr(name='_' ~ '_class' ~ '_' ~ '_'))() }}",
+            "{{ [()] | map(attribute='_' ~ '_class_' ~ '_.foo') | list }}",
+            "{{ [{'_role': ()}] | map(attribute='_role._' ~ '_class__.foo') | list }}",
+            "{{ [{'_role': 1}] | map('attr', '_role') | list }}",
+            "{{ [self] | map(attribute='_TemplateReference__context.name') | list }}",
+            "{{ [{'__class__': 1}] | map('map', attribute='__class__') | map('first') | map(attribute='foo') | list }}",
+            "{{ rows[key] | selectattr('value._' ~ '_class__') | list }}",
+            "{{ rows | sort(false, false, 'name,_' ~ '_class__') }}",
+            "{{ rows | map('attr', '_' ~ '_class__') | list }}",
+            "{{ ([1]|map('int'))['gi_' ~ 'frame'].f_lineno }}",
+            "{{ ([1]|map('int')).gi_code.co_name }}",
+            "{{ {'_role': 'user'}['_' ~ '_class__'].x }}",
+            "{{ {'_role': ()}['_role']['_' ~ '_class__'].x }}",
+        ],
+    )
+    def test_unsafe_jinja_version_retains_static_analysis(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, template: str
+    ) -> None:
+        jinja2 = pytest.importorskip("jinja2")
+        monkeypatch.setattr(jinja2, "__version__", "3.1.5")
+        scanner = Jinja2TemplateScanner()
+        path = tmp_path / "chat.jinja"
+        path.write_text(template, encoding="utf-8")
+        result = scanner.scan(str(path))
+        assert any(c.details.get("pattern_type") == "sandbox_violation" for c in _jinja_detection_checks(result))
+        assert "jinja2_sandbox_version_unsupported" in result.metadata["scan_outcome_reasons"]
+        assert any(c.name == "Template Sandbox Safety Probe" and "3.1.6" in c.message for c in result.checks)
+
+    def test_unpatched_sandbox_reports_incomplete_coverage_without_a_false_alarm(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        jinja2 = pytest.importorskip("jinja2")
+        monkeypatch.setattr(jinja2, "__version__", "3.1.5")
+        path = tmp_path / "chat.jinja"
+        path.write_text(
+            "{{ messages[0]['role'] }} {{ config['ro' ~ 'le'] }} {{ ('ok' | attr('up' ~ 'per'))() }}"
+            "{{ rows | selectattr('active') | map(attribute='person.name') | map('upper') | join('_') }}"
+            "{{ 7 % 3 }} {{ '%10s' % 'ok' }}"
+            "{{ [1, 2][0:1] }} {{ {'gi_code': 1}['gi_code'] }} {{ {'format': 'json'}.format }}"
+            "{{ [{'_role': 'user'}] | map(attribute='_role') | list }}"
+            "{{ [{'gi_frame': 'a'}] | sort(attribute='gi_frame') }}"
+            "{{ [{'_role': 'user'}] | selectattr('_role') | list }}"
+            "{{ {'_role': 'user'}['_role'] }} {{ {'_role': 'user'}['_' ~ 'role'] }} {{ {'_role': 'user'}._role }}",
+            encoding="utf-8",
+        )
+        result = Jinja2TemplateScanner().scan(str(path))
+        assert not result.success
+        assert "jinja2_sandbox_version_unsupported" in result.metadata["scan_outcome_reasons"]
+        assert not _jinja_detection_checks(result)
+        _assert_benign_sandbox_failure_clean(Jinja2TemplateScanner({"enable_sandbox_test": False}), path)
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "{{ ()['_' + '_class' + '_' + '_']() }}",
+            "{{ rows | map(attribute=key) | list }}",
+            "{{ rows | join(',', key) }}",
+            "{{ rows | unique(**options) | list }}",
+            "{{ rows | map(*args) | list }}",
+            "{{ '%1000000000s' % '' }}",
+            "{{ '%*s' % (width, '') }}",
+            "{{ pattern % value }}",
+            "{{ patterns | map('format', value) | list }}",
+            "{% for i in range(60000) %}{% for j in range(60000) %}x{% endfor %}{% endfor %}",
+            "{{ 'a\\nb' | indent(1000000000) }}",
+            "{{ 'x' | center(100000) }}",
+            "{{ ['x'] | map('center', 100000) | list }}",
+            "{{ 'x'.ljust(100000) }}",
+            "{{ ('x' | attr('rjust'))(100000) }}",
+            "{{ 'x'['zfill'](100000) }}",
+            "{{ '\\t'.expandtabs(100000) }}",
+            "{{ (('{0._' ~ '_class__.x}') | attr('format'))(1) }}",
+            "{{ ('{v._' ~ '_class__.x}').format_map({'v': 1}) }}",
+            "{% set key = '_' ~ '_class' ~ '_' ~ '_' %}{{ ()[key]() }}",
+            "{% set name = '_' ~ '_class' ~ '_' ~ '_' %}{{ (() | attr(name))() }}",
+            "{% set key = '_' ~ '_class' ~ '_' ~ '_' %}{{ ()[key].foo }}",
+            "{% set key = '_' ~ '_class' ~ '_' ~ '_' %}{{ ()[key]['name'] }}",
+            "{% set key = '_' ~ '_class' ~ '_' ~ '_' %}{% set f = ()[key] %}{{ f() }}",
+            "{% set key = '_' ~ '_class' ~ '_' ~ '_' %}{{ ()[key | default('name')]() }}",
+            "{% set key = '_' ~ '_class' ~ '_' ~ '_' %}{{ ()['' ~ (key | default('name'))]() }}",
+        ],
+    )
+    def test_unpatched_sandbox_reports_unresolved_lookups_and_formatting(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+    ) -> None:
+        jinja2 = pytest.importorskip("jinja2")
+        monkeypatch.setattr(jinja2, "__version__", "3.1.5")
+        scanner = Jinja2TemplateScanner()
+        path = tmp_path / "chat.jinja"
+        path.write_text(source, encoding="utf-8")
+        result = scanner.scan(str(path))
+        assert not result.success
+        assert "jinja2_sandbox_version_unsupported" in result.metadata["scan_outcome_reasons"]
 
     def test_disabled_sandbox_probe_skips_render_budget(self, tmp_path: Path) -> None:
         pytest.importorskip("jinja2.sandbox")

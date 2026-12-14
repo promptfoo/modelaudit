@@ -1,0 +1,1 @@
+Require Jinja2 3.1.6 or later for sandbox rendering. If an older or unrecognized version is installed and sandbox testing is enabled, ModelAudit retains static findings and reports incomplete coverage (exit 2 when there are no findings).
