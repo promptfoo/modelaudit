@@ -163,6 +163,12 @@ class _TarStreamMetrics:
                 if self.metadata_bytes > self.max_metadata_bytes:
                     self.metadata_limit_exceeded = True
                 self._sparse_extension_pending = bool(extension[504])
+                if (
+                    not self._sparse_extension_pending
+                    and not self._payload_bytes_remaining
+                    and not self.metadata_limit_exceeded
+                ):
+                    self._record_entry()
                 continue
 
             if self._payload_bytes_remaining:
@@ -221,9 +227,8 @@ class _TarStreamMetrics:
                 and bool(sparse_structs[1])
             ):
                 self._sparse_extension_pending = True
-            # Extended GNU sparse headers occupy a visible slot before the
-            # extension blocks and physical body, which still consume their budgets.
-            if self._sparse_extension_pending or not self._payload_bytes_remaining:
+            # Only fully consumed members may reach tarfile after a preflight limit.
+            if not self._sparse_extension_pending and not self._payload_bytes_remaining:
                 self._record_entry()
 
 
