@@ -4,6 +4,7 @@ import hashlib
 import logging
 import mmap
 import os
+import re
 import time
 
 logger = logging.getLogger(__name__)
@@ -59,23 +60,23 @@ class SecureFileHasher:
             OSError: If file cannot be read
             ValueError: If file is empty or invalid
         """
-        if not os.path.isfile(file_path):
-            raise ValueError(f"File does not exist: {file_path}")
-
-        # Get file stat once if not provided
-        if file_stat is None:
-            file_stat = os.stat(file_path)
-
+        file_stat = self._validated_file_stat(file_path, file_stat)
         file_size = file_stat.st_size
-
-        if file_size == 0:
-            raise ValueError(f"File is empty: {file_path}")
-
         if file_size <= self.full_hash_threshold:
             return self._secure_full_hash_with_stat(file_path, file_stat)
         else:
             logger.debug(f"Large file ({file_size / 1024**3:.1f}GB), using enhanced fingerprint for {file_path}")
             return self._secure_enhanced_fingerprint_with_stat(file_path, file_stat)
+
+    @staticmethod
+    def _validated_file_stat(file_path: str, file_stat: os.stat_result | None = None) -> os.stat_result:
+        if not os.path.isfile(file_path):
+            raise ValueError(f"File does not exist: {file_path}")
+        if file_stat is None:
+            file_stat = os.stat(file_path)
+        if file_stat.st_size == 0:
+            raise ValueError(f"File is empty: {file_path}")
+        return file_stat
 
     def _secure_full_hash_with_stat(self, file_path: str, file_stat: os.stat_result) -> str:
         """
@@ -126,10 +127,9 @@ class SecureFileHasher:
 
     def _secure_enhanced_fingerprint_with_stat(self, file_path: str, file_stat: os.stat_result) -> str:
         """
-        Compute security-conscious fingerprint for very large files with stat reuse.
+        Compute a sampled fingerprint for very large files with stat reuse.
 
-        Hashes significant portions distributed throughout the file
-        to make tampering detectable while being faster than full hash.
+        Edits between samples can leave this fingerprint unchanged.
 
         Args:
             file_path: Path to file to hash
@@ -161,7 +161,7 @@ class SecureFileHasher:
         except OSError as e:
             raise OSError(f"Failed to hash file {file_path}: {e}") from e
 
-        # Include metadata for additional security - reuse stat
+        # Include metadata to distinguish files with identical samples.
         hasher.update(str(file_size).encode())
         hasher.update(str(int(file_stat.st_mtime)).encode())
         hasher.update(str(file_stat.st_ino).encode())  # inode for uniqueness
@@ -175,17 +175,20 @@ class SecureFileHasher:
 
     def verify_hash(self, file_path: str, expected_hash: str) -> bool:
         """
-        Verify that a file matches an expected hash.
+        Verify a full-file hash even above the sampling threshold.
 
         Args:
             file_path: Path to file to verify
-            expected_hash: Expected hash string (with prefix)
+            expected_hash: Expected full hash with the 'secure:' prefix
 
         Returns:
             True if hash matches, False otherwise
         """
         try:
-            current_hash = self.hash_file(file_path)
+            if not re.fullmatch(r"secure:[0-9a-f]{64}", expected_hash):
+                return False
+            file_stat = self._validated_file_stat(file_path)
+            current_hash = self._secure_full_hash_with_stat(file_path, file_stat)
             return current_hash == expected_hash
         except Exception as e:
             logger.warning(f"Hash verification failed for {file_path}: {e}")
@@ -225,14 +228,14 @@ class HashVerificationError(Exception):
 
 def hash_file_secure(file_path: str, threshold: int | None = None) -> str:
     """
-    Convenience function to hash a file securely.
+    Compute a full hash or a sampled fingerprint according to the file size.
 
     Args:
         file_path: Path to file to hash
         threshold: Optional threshold for full vs fingerprint hashing
 
     Returns:
-        Secure hash string
+        A 'secure:' hash or 'fingerprint:' sample. Only full hashes can verify integrity.
     """
     hasher = SecureFileHasher(threshold) if threshold else SecureFileHasher()
     return hasher.hash_file(file_path)

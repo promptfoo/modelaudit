@@ -70,6 +70,29 @@ def test_fingerprint_detects_middle_change_with_same_size_and_timestamp(tmp_path
     assert hash_file_secure(str(path), threshold=2 * middle) != digest
 
 
+def test_matching_sampled_fingerprint_cannot_verify_file_integrity(tmp_path: Path) -> None:
+    path = tmp_path / "weights.bin"
+    mib = 1024**2
+    with path.open("wb") as stream:
+        stream.truncate(8 * mib)
+    before = path.stat()
+    hasher = SecureFileHasher(full_hash_threshold=mib)
+    fingerprint = hasher.hash_file(str(path))
+    assert fingerprint.startswith("fingerprint:")
+    full_hash = hash_file_secure(str(path))
+    assert hasher.verify_hash(str(path), full_hash)
+    assert not hasher.verify_hash(str(path), fingerprint.replace("fingerprint:", "secure:"))
+
+    with path.open("r+b") as stream:
+        stream.seek(3 * mib + 1)  # Between the 25% and 50% samples.
+        stream.write(b"changed")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    assert hasher.hash_file(str(path)) == fingerprint
+    assert not hasher.verify_hash(str(path), fingerprint)
+    assert not hasher.verify_hash(str(path), full_hash)
+
+
 def test_secure_hash_rejects_missing_or_empty_file(tmp_path: Path) -> None:
     path = tmp_path / "weights.bin"
     with pytest.raises(ValueError, match="File does not exist"):
