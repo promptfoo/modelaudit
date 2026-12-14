@@ -511,17 +511,8 @@ class KerasH5Scanner(BaseKerasScanner):
                 result.bytes_scanned = file_size
                 raw_keras_version: str | None = None
                 keras_version_attr = self._read_bounded_hdf5_attribute(
-                    f.attrs,
-                    "keras_version",
-                    result,
-                    max_bytes=self._MAX_HDF5_REFERENCE_TEXT_CHARS,
-                    fail_closed=False,
+                    f.attrs, "keras_version", result, fail_closed=False
                 )
-                if (
-                    keras_version_attr is self._HDF5_ATTRIBUTE_MISSING
-                    or keras_version_attr is self._HDF5_ATTRIBUTE_READ_SKIPPED
-                ):
-                    keras_version_attr = None
                 if isinstance(keras_version_attr, bytes):
                     keras_version_attr = keras_version_attr.decode("utf-8", errors="ignore")
                 if isinstance(keras_version_attr, str) and keras_version_attr.strip():
@@ -529,13 +520,7 @@ class KerasH5Scanner(BaseKerasScanner):
                     result.metadata["keras_version"] = redact_evidence_string(raw_keras_version)
                 self._current_h5_keras_version = raw_keras_version
 
-                model_config_attr = self._read_bounded_hdf5_attribute(
-                    f.attrs,
-                    "model_config",
-                    result,
-                    max_bytes=self.max_hdf5_json_attribute_bytes,
-                    fail_closed=True,
-                )
+                model_config_attr = self._read_bounded_hdf5_attribute(f.attrs, "model_config", result)
                 has_model_config = model_config_attr is not self._HDF5_ATTRIBUTE_MISSING
 
                 # CVE-2026-1669 applies to weight loading too. Inspect full
@@ -600,11 +585,7 @@ class KerasH5Scanner(BaseKerasScanner):
 
                 # Check for custom objects in the model
                 custom_objects_attr = self._read_bounded_hdf5_attribute(
-                    f.attrs,
-                    "custom_objects",
-                    result,
-                    max_bytes=self.max_hdf5_json_attribute_bytes,
-                    fail_closed=False,
+                    f.attrs, "custom_objects", result, fail_closed=False
                 )
                 if custom_objects_attr is not self._HDF5_ATTRIBUTE_MISSING:
                     custom_objects_truncated = custom_objects_attr is self._HDF5_ATTRIBUTE_READ_SKIPPED
@@ -629,13 +610,7 @@ class KerasH5Scanner(BaseKerasScanner):
                     )
 
                 # Check for custom metrics and custom loss
-                training_config_attr = self._read_bounded_hdf5_attribute(
-                    f.attrs,
-                    "training_config",
-                    result,
-                    max_bytes=self.max_hdf5_json_attribute_bytes,
-                    fail_closed=True,
-                )
+                training_config_attr = self._read_bounded_hdf5_attribute(f.attrs, "training_config", result)
                 if training_config_attr is not self._HDF5_ATTRIBUTE_MISSING:
                     if training_config_attr is self._HDF5_ATTRIBUTE_READ_SKIPPED:
                         training_config = self._JSON_ATTRIBUTE_PARSE_FAILED
@@ -1019,10 +994,12 @@ class KerasH5Scanner(BaseKerasScanner):
         attr_name: str,
         result: ScanResult,
         *,
-        max_bytes: int,
-        fail_closed: bool,
+        fail_closed: bool = True,
     ) -> Any:
-        """Read a small HDF5 attribute without materializing unbounded variable-length values."""
+        """Read Keras metadata using the same limits during scanning and extraction."""
+        max_bytes = (
+            self._MAX_HDF5_REFERENCE_TEXT_CHARS if attr_name == "keras_version" else self.max_hdf5_json_attribute_bytes
+        )
         if self._should_use_hdf5_attribute_worker(attrs):
             worker_result = self._read_hdf5_attribute_in_worker(
                 attrs,
@@ -3277,6 +3254,42 @@ class KerasH5Scanner(BaseKerasScanner):
 
         return (current, False) if isinstance(current, h5py.Group) else (None, False)
 
+    def _extract_config_metadata(self, attrs: Any, metadata: dict[str, Any]) -> None:
+        result = ScanResult(scanner_name=self.name)
+        config_json = self._read_bounded_hdf5_attribute(attrs, "model_config", result)
+        metadata["has_model_config"] = config_json is not self._HDF5_ATTRIBUTE_MISSING
+        if not metadata["has_model_config"]:
+            return
+
+        version = self._read_bounded_hdf5_attribute(attrs, "keras_version", result)
+        skipped = [
+            name
+            for name, value in (("model_config", config_json), ("keras_version", version))
+            if value is self._HDF5_ATTRIBUTE_READ_SKIPPED
+        ]
+        if skipped:
+            # Rule suppression can remove checks, but extraction is still incomplete.
+            metadata["extraction_error"] = ". ".join(check.message for check in result.checks) or (
+                f"Skipped Keras H5 attributes: {', '.join(skipped)}"
+            )
+        if isinstance(version, bytes):
+            version = version.decode("utf-8", errors="ignore")
+        metadata["keras_version"] = redact_evidence_value(
+            version if isinstance(version, str) else "unknown", max_string_chars=200
+        )
+        if not isinstance(config_json, str | bytes):
+            return
+
+        config = json.loads(config_json)
+        if isinstance(config, dict):
+            metadata["model_class"] = redact_evidence_value(config.get("class_name", "Unknown"), max_string_chars=200)
+            if isinstance(config.get("config"), dict):
+                layers = config["config"].get("layers", [])
+                metadata["layer_count"] = len(layers)
+                metadata["layer_types"] = redact_evidence_value(
+                    sorted({layer.get("class_name", "Unknown") for layer in layers}), max_string_chars=200
+                )
+
     def extract_metadata(self, file_path: str) -> dict[str, Any]:
         """Extract Keras H5 model metadata."""
         metadata = super().extract_metadata(file_path)
@@ -3294,71 +3307,15 @@ class KerasH5Scanner(BaseKerasScanner):
                 metadata.update(
                     {
                         "h5_keys": redact_evidence_value(list(h5_file.keys()), max_string_chars=200),
-                        "has_model_config": "model_config" in h5_file.attrs,
                         "has_model_weights": model_weights_link is not None,
                     }
                 )
 
-                # Try to extract model configuration
-                if "model_config" in h5_file.attrs:
-                    self.current_file_path = file_path
-                    result = ScanResult(scanner_name=self.name)
-                    config_json = self._read_bounded_hdf5_attribute(
-                        h5_file.attrs,
-                        "model_config",
-                        result,
-                        max_bytes=self.max_hdf5_json_attribute_bytes,
-                        fail_closed=True,
-                    )
-                    keras_version = self._read_bounded_hdf5_attribute(
-                        h5_file.attrs,
-                        "keras_version",
-                        result,
-                        max_bytes=self._MAX_HDF5_REFERENCE_TEXT_CHARS,
-                        fail_closed=True,
-                    )
-                    if result.checks:
-                        metadata["extraction_error"] = ". ".join(check.message for check in result.checks)
-                    if config_json is self._HDF5_ATTRIBUTE_READ_SKIPPED:
-                        return metadata
-                    if (
-                        keras_version is self._HDF5_ATTRIBUTE_MISSING
-                        or keras_version is self._HDF5_ATTRIBUTE_READ_SKIPPED
-                    ):
-                        keras_version = "unknown"
-                    with suppress(Exception):
-                        if isinstance(config_json, bytes):
-                            config_json = config_json.decode("utf-8")
-
-                        config = json.loads(config_json)
-
-                        metadata.update(
-                            {
-                                "model_class": redact_evidence_value(
-                                    config.get("class_name", "Unknown"),
-                                    max_string_chars=200,
-                                ),
-                                "keras_version": redact_evidence_value(
-                                    keras_version.decode("utf-8")
-                                    if isinstance(keras_version, bytes)
-                                    else keras_version,
-                                    max_string_chars=200,
-                                ),
-                            }
-                        )
-
-                        # Extract layer information
-                        if "config" in config:
-                            layers = config["config"].get("layers", [])
-                            metadata.update(
-                                {
-                                    "layer_count": len(layers),
-                                    "layer_types": redact_evidence_value(
-                                        list({layer.get("class_name", "Unknown") for layer in layers}),
-                                        max_string_chars=200,
-                                    ),
-                                }
-                            )
+                self.current_file_path = file_path
+                try:
+                    self._extract_config_metadata(h5_file.attrs, metadata)
+                except Exception as exc:
+                    metadata.setdefault("extraction_error", redact_untrusted_error_message(exc))
 
                 # Analyze model weights structure without resolving HDF5 external links.
                 if model_weights_link is not None:

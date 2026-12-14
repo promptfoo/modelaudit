@@ -1182,6 +1182,7 @@ def test_keras_h5_rejects_object_dtype_in_scan_and_metadata(
     with h5py.File(model_path, "w") as f:
         if attr_name == "keras_version":
             f.attrs["model_config"] = json.dumps(_single_unit_dense_config())
+        f.create_dataset("model_weights/dense/kernel", data=[1.0, 2.0])
         _add_object_dtype_attribute(f, attr_name, monkeypatch)
     if worker:
         monkeypatch.setattr(KerasH5Scanner, "_HDF5_ATTRIBUTE_WORKER_FILE_SIZE_THRESHOLD", 0)
@@ -1198,9 +1199,24 @@ def test_keras_h5_rejects_object_dtype_in_scan_and_metadata(
         and check.details.get("attribute") == attr_name
         for check in result.checks
     )
-    assert attr_name in scanner.extract_metadata(str(model_path))["extraction_error"]
+    metadata = scanner.extract_metadata(str(model_path))
+    assert attr_name in metadata["extraction_error"]
+    assert metadata["total_parameters"] == 2
     if attr_name == "model_config" and not worker:
         _assert_inconclusive_keras_h5_scan_not_cached(model_path, reason, tmp_path / "cache")
+
+
+def test_keras_h5_layout_probe_rejects_object_layer_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model_path = tmp_path / "weights.h5"
+    with h5py.File(model_path, "w") as f:
+        _add_object_dtype_attribute(f, "layer_names", monkeypatch)
+
+    result = KerasH5Scanner().scan(str(model_path))
+    assert not result.success
+    assert "keras_h5_unsafe_attribute_dtype" in result.metadata["scan_outcome_reasons"]
+    assert any(
+        check.details.get("attribute") == "layer_names" for check in _failed_checks(result, "Keras H5 Attribute Type")
+    )
 
 
 @pytest.mark.parametrize("worker", [False, True])
