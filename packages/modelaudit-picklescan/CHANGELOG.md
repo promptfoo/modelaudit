@@ -6,7 +6,28 @@ Features and fixes increment the patch version. Breaking changes increment the m
 
 ## [Unreleased]
 
-[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.2.0...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit-picklescan` from the repository root.
+[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.2.1...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit-picklescan` from the repository root.
+
+## [0.2.1](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.2.0...modelaudit-picklescan-v0.2.1) (2026-12-14)
+
+<!-- release-note-source: 496d9bff44261bff95f04f34bba9681c2f2f4a26 -->
+
+<!-- release-note-entries: 0 -->
+
+### Changes
+
+- reuse syntax and bytecode in pickle call graph analysis ([#2216](https://github.com/promptfoo/modelaudit/issues/2216)) ([7427e63](https://github.com/promptfoo/modelaudit/commit/7427e6306f7648ace484923c0e4160dd6b02a70e))
+
+<details>
+<summary>All changes</summary>
+
+### Performance Improvements
+
+- reuse syntax and bytecode in pickle call graph analysis ([#2216](https://github.com/promptfoo/modelaudit/issues/2216)) ([7427e63](https://github.com/promptfoo/modelaudit/commit/7427e6306f7648ace484923c0e4160dd6b02a70e))
+
+[Full comparison](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.2.0...modelaudit-picklescan-v0.2.1)
+
+</details>
 
 ## [0.2.0](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.1.17...modelaudit-picklescan-v0.2.0) (2026-12-12)
 
