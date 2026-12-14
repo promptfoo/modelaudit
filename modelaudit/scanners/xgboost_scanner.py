@@ -124,6 +124,10 @@ def _json_file_has_xgboost_markers(path: str, max_bytes: int, *, mxnet_overlap: 
     Normally the version must be an array with at least two items. For possible
     MXNet overlaps, accept any version but require a strong key directly in the learner.
     """
+    quote, backslash = b'"\\'
+    open_object, close_object = b"{}"
+    open_array, close_array = b"[]"
+    comma, colon = b",:"
     found_version = False
     found_learner = False
     bytes_read = 0
@@ -164,9 +168,9 @@ def _json_file_has_xgboost_markers(path: str, max_bytes: int, *, mxnet_overlap: 
 
                     if escaped:
                         escaped = False
-                    elif byte == ord("\\"):
+                    elif byte == backslash:
                         escaped = True
-                    elif byte == ord('"'):
+                    elif byte == quote:
                         in_string = False
                         if collecting_key:
                             awaiting_value_for = _decode_json_key(bytes(raw_key), key_overflow)
@@ -176,32 +180,28 @@ def _json_file_has_xgboost_markers(path: str, max_bytes: int, *, mxnet_overlap: 
                             expecting_key = False
                     continue
 
+                if byte in _JSON_WHITESPACE_BYTES:
+                    continue
                 if not stack:
-                    if byte in _JSON_WHITESPACE_BYTES:
-                        continue
-                    if byte != ord("{"):
+                    if byte != open_object:
                         return False
-                    stack.append(ord("}"))
+                    stack.append(close_object)
                     expecting_key = True
                     continue
 
                 if awaiting_colon:
-                    if byte in _JSON_WHITESPACE_BYTES:
-                        continue
                     # Strict recognition skips undecodable keys. Overlap recognition
                     # must stop if it cannot classify a key.
-                    if byte != ord(":") or (mxnet_overlap and awaiting_value_for is None):
+                    if byte != colon or (mxnet_overlap and awaiting_value_for is None):
                         return False
                     awaiting_colon = False
                     continue
 
                 if awaiting_value_for is not None:
-                    if byte in _JSON_WHITESPACE_BYTES:
-                        continue
                     if len(stack) == learner_depth:
                         if awaiting_value_for in _XGBOOST_OVERLAP_STRONG_LEARNER_KEYS:
                             found_learner = True
-                    elif awaiting_value_for == "learner" and byte == ord("{"):
+                    elif awaiting_value_for == "learner" and byte == open_object:
                         if mxnet_overlap:
                             learner_depth = len(stack) + 1
                             expecting_key = True
@@ -210,7 +210,7 @@ def _json_file_has_xgboost_markers(path: str, max_bytes: int, *, mxnet_overlap: 
                     elif awaiting_value_for == "version":
                         if mxnet_overlap:
                             found_version = True
-                        elif byte == ord("["):
+                        elif byte == open_array:
                             version_array_depth = len(stack) + 1
                             version_array_items = 0
                             version_array_expects_value = True
@@ -219,13 +219,11 @@ def _json_file_has_xgboost_markers(path: str, max_bytes: int, *, mxnet_overlap: 
                         return True
 
                 if version_array_depth is not None and len(stack) == version_array_depth:
-                    if byte in _JSON_WHITESPACE_BYTES:
-                        continue
-                    if byte == ord("]"):
+                    if byte == close_array:
                         if version_array_items >= 2:
                             found_version = True
                         version_array_depth = None
-                    elif byte == ord(","):
+                    elif byte == comma:
                         version_array_expects_value = True
                     elif version_array_expects_value:
                         version_array_items += 1
@@ -233,7 +231,7 @@ def _json_file_has_xgboost_markers(path: str, max_bytes: int, *, mxnet_overlap: 
                     if found_version and found_learner:
                         return True
 
-                if byte == ord('"'):
+                if byte == quote:
                     if expecting_key and (len(stack) == 1 or len(stack) == learner_depth):
                         collecting_key = True
                         raw_key = bytearray(b'"')
@@ -241,15 +239,15 @@ def _json_file_has_xgboost_markers(path: str, max_bytes: int, *, mxnet_overlap: 
                     escaped = False
                     continue
 
-                if byte == ord("{"):
+                if byte == open_object:
                     if len(stack) >= _JSON_ROUTING_MAX_DEPTH:
                         return False
-                    stack.append(ord("}"))
-                elif byte == ord("["):
+                    stack.append(close_object)
+                elif byte == open_array:
                     if len(stack) >= _JSON_ROUTING_MAX_DEPTH:
                         return False
-                    stack.append(ord("]"))
-                elif byte in {ord("}"), ord("]")}:
+                    stack.append(close_array)
+                elif byte in b"}]":
                     if stack[-1] != byte:
                         return False
                     if len(stack) == learner_depth:
@@ -257,7 +255,7 @@ def _json_file_has_xgboost_markers(path: str, max_bytes: int, *, mxnet_overlap: 
                     if len(stack) == 1:
                         return False
                     stack.pop()
-                elif byte == ord(",") and (len(stack) == 1 or len(stack) == learner_depth):
+                elif byte == comma and (len(stack) == 1 or len(stack) == learner_depth):
                     expecting_key = True
 
     return False

@@ -1095,6 +1095,18 @@ class TestXGBoostJSONScanning:
         path.write_bytes(b'{"verXXXXXsion":[1,0,2,3],"learner":{}}')
         assert not XGBoostScanner.can_handle(str(path))
 
+        # Whitespace around syntax is inert, but inside an escaped key it changes ownership.
+        payload = rb'{"\u0076ersion" : [ 1, 0 ], "\u006cearner" : { "gradient_booster" : {}, "hook" : "os.system()" }}'
+        path.write_bytes(payload)
+        assert XGBoostScanner.can_handle(str(path))
+        assert XGBoostScanner._is_probable_mxnet_overlap_candidate(str(path))
+        assert any("System call in JSON" in issue.message for issue in XGBoostScanner().scan(str(path)).issues)
+
+        for malformed in (payload.replace(b"earner", b"ea rner"), payload.replace(b" : ", b" = ", 1)):
+            path.write_bytes(malformed)
+            assert not XGBoostScanner.can_handle(str(path))
+            assert not XGBoostScanner._is_probable_mxnet_overlap_candidate(str(path))
+
     def test_can_handle_json_detects_malicious_xgboost_after_large_prefix(self, tmp_path: Path) -> None:
         """Routing should find malicious XGBoost JSON markers beyond the first read chunk."""
         delayed_malicious_model = {

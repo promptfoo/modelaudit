@@ -888,6 +888,17 @@ def test_detect_large_inline_scalar_stream_does_not_route_as_renamed_flax_msgpac
     _assert_magic_skip_and_full_format(ordinary_data, "unknown")
 
 
+def test_flax_padding_stops_at_the_exact_scalar_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    padding = b"\x7f\xc0\xc2\xc3\xe0\xff" * 6 + b"\x00"
+    monkeypatch.setattr(file_detection, "_FLAX_MSGPACK_PROBE_MAX_INLINE_SCALARS", len(padding))
+    checkpoint = b"\x81\xa6params\x81\xa6target\xa9os.system"
+    for tail, expected in ((checkpoint, True), (b"\x81\xa6labels\x80", False), (b" " + checkpoint, None)):
+        data = padding + tail
+        with io.BufferedReader(io.BytesIO(data), buffer_size=16) as stream:
+            assert file_detection._probe_flax_msgpack_checkpoint_stream(stream, len(data)) is expected
+            assert stream.tell() == (len(padding) + 1 if expected is None else len(data))
+
+
 @pytest.fixture
 def short_scalar_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     # Keep the full JAX and CoreML prefixes while bounding the competing MessagePack probe.
@@ -1667,20 +1678,26 @@ def test_detect_oversized_renamed_mxnet_before_structure_fails_closed(
     _assert_full_magic_and_skip_format(model_path, MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT)
 
 
-def test_detect_oversized_renamed_mxnet_partial_number_token_fails_closed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("token", "rest", "expected"),
+    [
+        ("1e", "2", MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT),
+        ("-Inf", "inity", MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT),
+        ("-Inx", "inity", "unknown"),
+    ],
+)
+def test_detect_renamed_mxnet_number_at_probe_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token: str, rest: str, expected: str
 ) -> None:
-    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 128)
-    prefix = '{"padding":' + (" " * 115) + "1e"
-    assert len(prefix.encode("utf-8")) == 128
+    prefix = '{"padding":' + token.rjust(117)
+    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", len(prefix))
     model_path = tmp_path / "partial-number.jpg"
     model_path.write_text(
-        prefix + '2,"nodes":[{"op":"Custom","name":"load"}],"arg_nodes":[0],"heads":[[0,0,0]]}',
+        prefix + rest + ',"nodes":[{"op":"Custom","name":"load"}],"arg_nodes":[0],"heads":[[0,0,0]]}',
         encoding="utf-8",
     )
 
-    _assert_full_magic_and_skip_format(model_path, MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT)
+    _assert_full_magic_and_skip_format(model_path, expected)
 
 
 def test_detect_small_renamed_mxnet_value_budget_before_structure_fails_closed(tmp_path: Path) -> None:
@@ -2698,9 +2715,15 @@ def test_detect_renamed_tf_metagraph_routes_collection_only_structure(tmp_path: 
         pytest.skip("TensorFlow protobuf stubs unavailable")
 
     collection_only_metagraph = tmp_path / "collection-only.jpg"
-    collection_only_metagraph.write_bytes(_build_tf_collection_only_metagraph_bytes())
+    payload = _build_tf_collection_only_metagraph_bytes()
+    assert payload.isascii()
+    collection_only_metagraph.write_bytes(payload)
 
     _assert_magic_skip_and_full_format(collection_only_metagraph, "tf_metagraph")
+
+    # Changing the protobuf field tags to tabs leaves only printable text and allowed whitespace.
+    collection_only_metagraph.write_bytes(payload.replace(b"\x12", b"\t"))
+    _assert_magic_skip_and_full_format(collection_only_metagraph, "unknown")
 
 
 def test_detect_renamed_tf_metagraph_function_library_stays_on_metagraph_route(tmp_path: Path) -> None:
