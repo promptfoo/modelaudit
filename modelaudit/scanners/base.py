@@ -1408,22 +1408,33 @@ class BaseScanner(ABC):
         if not os.path.isfile(path):
             return hashes
 
+        # MD5 is optional legacy report metadata.
         try:
-            # Calculate all hashes in a single pass for efficiency
-            md5_hash = hashlib.md5()
+            md5_hash = hashlib.md5(usedforsecurity=False)
+        except Exception as exc:
+            logger.warning("Failed to calculate MD5 hash for %s: %s", path, exc)
+            md5_hash = None
+
+        try:
             sha256_hash = hashlib.sha256()
             sha512_hash = hashlib.sha512()
 
             with open(path, "rb") as f:
                 # Read file in chunks to handle large files
                 for chunk in iter(lambda: f.read(DEFAULT_READ_CHUNK_SIZE), b""):
-                    md5_hash.update(chunk)
                     sha256_hash.update(chunk)
                     sha512_hash.update(chunk)
+                    if md5_hash is not None:
+                        try:
+                            md5_hash.update(chunk)
+                        except Exception as exc:
+                            logger.warning("Failed to calculate MD5 hash for %s: %s", path, exc)
+                            md5_hash = None
 
-            hashes["md5"] = md5_hash.hexdigest()
             hashes["sha256"] = sha256_hash.hexdigest()
             hashes["sha512"] = sha512_hash.hexdigest()
+            if md5_hash is not None:
+                hashes["md5"] = md5_hash.hexdigest()
 
         except Exception as e:
             logger.warning(f"Failed to calculate hashes for {path}: {e}")

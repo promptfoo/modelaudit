@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import os
 import zipfile
@@ -224,6 +225,36 @@ def test_scanner_hashes_include_the_final_partial_chunk(tmp_path: Path, monkeypa
             "323c3d99ba5c11d7c7acc6e14b8c5da0c4663475c2e5c3adef46f73bcdec043"
         ),
     }
+
+
+@pytest.mark.parametrize("failure", ["constructor", "update", "hexdigest"])
+def test_disabled_md5_preserves_strong_integrity_hashes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    monkeypatch.setattr("modelaudit.scanners.base.DEFAULT_READ_CHUNK_SIZE", 4)
+    path = tmp_path / "model.test"
+    content = b"model data"
+    path.write_bytes(content)
+    scanner = PreflightScanner()
+    result = scanner._create_result()
+
+    error = ValueError("MD5 disabled by system policy")
+    with patch.object(hashlib, "md5") as md5:
+        if failure == "constructor":
+            md5.side_effect = error
+        elif failure == "update":
+            md5.return_value.update.side_effect = [None, error]
+        else:
+            md5.return_value.hexdigest.side_effect = error
+        scanner.add_file_integrity_check(str(path), result)
+
+    md5.assert_called_once_with(usedforsecurity=False)
+    if failure == "update":
+        assert md5.return_value.update.call_count == 2
+        md5.return_value.hexdigest.assert_not_called()
+    hashes = {"md5": None, "sha256": hashlib.sha256(content).hexdigest(), "sha512": hashlib.sha512(content).hexdigest()}
+    assert result.metadata["file_hashes"] == hashes
+    assert result.checks[0].details == {**hashes, "file_size": len(content)}
 
 
 def test_issue_serialization_preserves_location_and_structured_details() -> None:
