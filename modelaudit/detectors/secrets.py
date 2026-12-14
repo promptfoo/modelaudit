@@ -21,6 +21,7 @@ logger: logging.Logger = logging.getLogger(__name__)
 BEARER_PATTERN = r"Bearer\s+[a-zA-Z0-9\-._~+/]+=*"
 UUID_V4_PATTERN = r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
 UUID_BEARER_VALUE = re.compile(rf"Bearer[ \t]+({UUID_V4_PATTERN})", re.IGNORECASE | re.ASCII)
+UUID_BEARER_AT_BOUNDARY = re.compile(UUID_BEARER_VALUE.pattern + r"""[ \t]*["']?\Z""", UUID_BEARER_VALUE.flags)
 HTTP_LINE_START = r"(?:\A|(?<=[\r\n]))[ \t]*"
 UUID_BEARER_HEADER_PREFIX = re.compile(
     rf"""(?:{HTTP_LINE_START}|(?:{HTTP_LINE_START}(?:(?:export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*)?"""
@@ -756,14 +757,17 @@ class SecretsDetector:
         return redacted
 
     @staticmethod
+    def _uuid_bearer_header_prefix(text: str, start: int) -> re.Match[str] | None:
+        return UUID_BEARER_HEADER_PREFIX.search(text, max(0, start - BASIC_AUTH_HEADER_CONTEXT_MAX_CHARS), start)
+
+    @staticmethod
     def _uuid_bearer_in_header(text: str, match: re.Match[str], *, complete_input: bool) -> str | None:
         # Use the real header field and a complete value to distinguish a
         # credential from a model ID or an ordinary mention of the word Bearer.
         value = UUID_BEARER_VALUE.fullmatch(text, match.start(), match.end())
         if value is None:
             return None
-        prefix_start = max(0, match.start() - BASIC_AUTH_HEADER_CONTEXT_MAX_CHARS)
-        header = UUID_BEARER_HEADER_PREFIX.search(text, prefix_start, match.start())
+        header = SecretsDetector._uuid_bearer_header_prefix(text, match.start())
         if header is None:
             return None
         ending = UUID_BEARER_VALUE_END.match(text, match.end())
@@ -1726,6 +1730,11 @@ class SecretsDetector:
         if len(text) > max_text_size:
             text = text[:max_text_size]
 
+        # A truncated header may be the prefix of a longer token. A path hint
+        # cannot prove that either the Bearer match or its UUID is complete.
+        partial_bearer = UUID_BEARER_AT_BOUNDARY.search(text) if exact_text and not complete_input else None
+        if partial_bearer and not self._uuid_bearer_header_prefix(text, partial_bearer.start()):
+            partial_bearer = None
         for pattern, description in self._compiled_patterns:
             group = 1 if pattern.groups else 0
             for match in pattern.finditer(text):
@@ -1757,14 +1766,21 @@ class SecretsDetector:
                     if len(secret_text) < self.min_secret_length or self._is_whitelisted(secret_text):
                         continue
 
-                    if self._is_likely_false_positive(secret_text, context):
+                    confidence_context = context
+                    if (
+                        partial_bearer
+                        and match.end() == partial_bearer.end(1)
+                        and pattern.pattern in (BEARER_PATTERN, UUID_V4_PATTERN)
+                    ):
+                        confidence_context = ""
+
+                    if self._is_likely_false_positive(secret_text, confidence_context):
                         continue
 
                     # Compare whole pattern names so an AWS Access Key ID is not treated like a raw AWS Access Key.
                     if description in BINARY_FALSE_POSITIVE_TYPES and self._is_likely_binary_context(text, position):
                         continue
 
-                    confidence_context = context
                     if exact_text and description == "Bearer Token" and pattern.pattern == BEARER_PATTERN:
                         token = self._uuid_bearer_in_header(text, match, complete_input=complete_input)
                         if token is not None:

@@ -14,6 +14,9 @@ from modelaudit.detectors.secrets import (
 )
 from modelaudit.scanners.pickle_scanner import PickleScanner
 
+_UUID_V4 = "8bf64a2c-4ac8-43e1-8a4b-8cf49df0850a"
+_UUID_V1 = "550e8400-e29b-11d4-a716-446655440000"
+
 
 def _basic_auth_token(credentials: bytes) -> str:
     return base64.b64encode(credentials).decode("ascii")
@@ -1422,7 +1425,7 @@ class TestSecretsDetector:
         ],
     )
     def test_uuid_bearer_in_explicit_header(self, header: str) -> None:
-        value = "8bf64a2c-4ac8-43e1-8a4b-8cf49df0850a"
+        value = _UUID_V4
         text = header.format(value=value)
         [finding] = SecretsDetector().scan_text(text, "README.md")
         expected = text[text.lower().index("bearer") : text.index(value) + len(value)]
@@ -1448,21 +1451,36 @@ class TestSecretsDetector:
             "curl -H 'Authorization: Bearer {value}'-suffix",
             """curl -H 'X-'"Authorization: Bearer {value}" """,
             "Authorization: Bearer <your-token>",
-            "Authorization: Bearer 550e8400-e29b-11d4-a716-446655440000",
+            f"Authorization: Bearer {_UUID_V1}",
         ],
     )
     def test_uuid_bearer_requires_complete_field_and_value(self, header: str) -> None:
-        value = "8bf64a2c-4ac8-43e1-8a4b-8cf49df0850a"
-        assert SecretsDetector().scan_text(header.format(value=value), "README.md") == []
+        assert SecretsDetector().scan_text(header.format(value=_UUID_V4), "README.md") == []
 
     @pytest.mark.parametrize("offset", [6, 18, 29])
     def test_lossy_byte_decoding_does_not_invent_uuid_bearer_header(self, offset: int) -> None:
-        text = b"Authorization: Bearer 8bf64a2c-4ac8-43e1-8a4b-8cf49df0850a"
+        text = f"Authorization: Bearer {_UUID_V4}".encode("ascii")
         binary = text[:offset] + b"\xff" + text[offset:]
         assert not any(f["secret_type"] == "Bearer Token" for f in SecretsDetector().scan_bytes(binary))
 
+    def test_partial_uuid_bearer_only_loses_context_boost_at_boundary(self) -> None:
+        detector = SecretsDetector({"require_high_confidence": False}, complete_input=False)
+        ordinary = "abcde12345" * 3
+        text = f"Bearer {ordinary}\r\nAuthorization: Bearer {_UUID_V4}"
+        first, last = detector.scan_text(text, "auth/README.md")
+        assert (first["secret_type"], first["severity"]) == ("Bearer Token", "WARNING")
+        assert (last["secret_type"], last["severity"]) == ("Bearer Token", "INFO")
+        assert last["redacted_value"] == f"Bearer {_UUID_V4}"
+        assert "auth/README.md" in last["context"]
+
+    @pytest.mark.parametrize("prefix", ["", "X-Other: "])
+    def test_unframed_bearer_retains_path_confidence_at_boundary(self, prefix: str) -> None:
+        detector = SecretsDetector(complete_input=False)
+        findings = detector.scan_text(f"{prefix}Bearer {_UUID_V4}", "auth/README.md")
+        assert {finding["secret_type"] for finding in findings} == {"Bearer Token", "UUID (potential secret)"}
+
     def test_uuid_bearer_respects_detector_settings(self) -> None:
-        value = "8bf64a2c-4ac8-43e1-8a4b-8cf49df0850a"
+        value = _UUID_V4
         header = f"Authorization: Bearer {value}"
         assert SecretsDetector({"whitelist": [f"^{value}$"]}).scan_text(header) == []
         assert SecretsDetector({"min_secret_length": len(value) + 1}).scan_text(header) == []
