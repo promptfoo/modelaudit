@@ -10,7 +10,7 @@ import io
 import pickletools
 import re
 import tokenize
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from itertools import chain, islice, pairwise
@@ -246,9 +246,6 @@ _RAW_TEXT_MODULE_ATTR_INDICATORS: tuple[tuple[bytes, bytes, str], ...] = (
     (b"posix", b"system", "posix.system"),
     (b"nt", b"system", "nt.system"),
     (b"os", b"popen", "os.popen"),
-)
-_RAW_TEXT_REGEX_INDICATORS: tuple[tuple[bytes, str, str], ...] = (
-    (rb"(?<![A-Za-z0-9_])os\s*\.\s*spawn", "os.spawn", "os.spawn"),
 )
 _RAW_TEXT_TOKEN_INDICATORS: tuple[tuple[bytes, str, str], ...] = (
     (b"commands.getoutput", "commands.getoutput", "commands.getoutput"),
@@ -543,6 +540,7 @@ _CVE_RAW_SCAN_SEEDS: tuple[bytes, ...] = (
     b"unpickl",
     b"untyped_storage",
 )
+_SYSTEM_GLOBALS = frozenset({"os.system", "posix.system", "nt.system"})
 _CVE_2026_24747_SYSTEM_RAW_SEEDS: tuple[bytes, ...] = (
     b"os.system",
     b"posix.system",
@@ -629,15 +627,18 @@ class _NullTextWriter:
         return len(value)
 
 
+@dataclass(slots=True, eq=False)
+class _SetitemEntry:
+    kind: str
+    text: str | None = None
+    call_result: _SetitemEntry | None = None
+
+
 @dataclass(frozen=True)
 class _PickleSetitemAnalysis:
-    confirmed_dangerous_target: bool
-    suspicious_entry_on_unknown_target: bool
+    rebuild: bool
+    system: bool
     parse_incomplete: bool
-
-    @property
-    def has_abuse(self) -> bool:
-        return self.confirmed_dangerous_target or (self.parse_incomplete and self.suspicious_entry_on_unknown_target)
 
 
 _BUILTIN_MODULES = frozenset({"builtins", "__builtin__", "__builtins__"})
@@ -1914,8 +1915,14 @@ def _contains_module_attr(
     module: bytes,
     attr: bytes,
     documentation_spans: tuple[tuple[int, int], ...] = (),
+    *,
+    attr_prefix: bool = False,
 ) -> bool:
-    pattern = rb"(?<![A-Za-z0-9_])" + re.escape(module) + rb"\s*\.\s*" + re.escape(attr) + rb"(?![A-Za-z0-9_])"
+    if attr not in data or module not in data:
+        return False
+    pattern = rb"(?<![A-Za-z0-9_])" + re.escape(module) + rb"\s*\.\s*" + re.escape(attr)
+    if not attr_prefix:
+        pattern += rb"(?![A-Za-z0-9_])"
     return any(
         not _is_documentation_match(data, match.start(), documentation_spans) for match in re.finditer(pattern, data)
     )
@@ -2089,74 +2096,79 @@ def _result_opcode_counts(result: ScanResult) -> dict[str, int]:
     return parsed_counts
 
 
-def _result_import_references(result: ScanResult) -> list[dict[str, Any]]:
+def _result_import_names(result: ScanResult) -> list[str]:
     references = result.metadata.get("import_references")
     if not isinstance(references, list):
         return []
-    return [dict(reference) for reference in references if isinstance(reference, dict)]
+    return [
+        name
+        for reference in references
+        if isinstance(reference, dict) and isinstance(name := reference.get("import_reference"), str)
+    ]
 
 
-def _result_has_rebuild_tensor_global(result: ScanResult) -> bool:
-    for reference in _result_import_references(result):
-        import_reference = reference.get("import_reference")
-        if isinstance(import_reference, str) and "_rebuild_tensor" in import_reference:
-            return True
-    return False
-
-
-def _analyze_pickle_setitem_entries(
-    data: bytes,
-    *,
-    global_needles: tuple[str, ...],
-    literal_needles: tuple[str, ...] = (),
-) -> _PickleSetitemAnalysis:
-    stack: list[tuple[str, str | None]] = []
-    memo: dict[int, tuple[str, str | None]] = {}
-    mark = ("mark", None)
-    confirmed_dangerous_target = False
-    suspicious_entry_on_unknown_target = False
+def _analyze_pickle_setitem_entries(data: bytes) -> _PickleSetitemAnalysis:
+    """Track rebuild and system call results together, including through memo references."""
+    stack: list[_SetitemEntry] = []
+    memo: dict[int, _SetitemEntry] = {}
+    mark = _SetitemEntry("mark")
+    unknown = _SetitemEntry("unknown")
+    inert = _SetitemEntry("object")
+    system = _SetitemEntry("result", "system")
+    rebuild = _SetitemEntry("result", "rebuild")
+    confirmed: set[str] = set()
+    on_unknown: set[str] = set()
     parse_incomplete = False
 
-    def pop() -> tuple[str, str | None]:
-        return stack.pop() if stack else ("unknown", None)
+    def pop() -> _SetitemEntry:
+        return stack.pop() if stack else unknown
 
-    def pop_to_mark() -> list[tuple[str, str | None]]:
-        values: list[tuple[str, str | None]] = []
+    def pop_to_mark() -> list[_SetitemEntry]:
+        values: list[_SetitemEntry] = []
         while stack:
             value = stack.pop()
-            if value == mark:
+            if value is mark:
                 break
             values.append(value)
         values.reverse()
         return values
 
-    def is_interesting_entry(value: tuple[str, str | None]) -> bool:
-        kind, text = value
-        if kind == "interesting_result":
-            return True
-        if kind == "global" and isinstance(text, str):
-            global_name = text.rsplit(".", 1)[-1]
-            return any(
-                text == needle or (needle == "_rebuild_tensor" and global_name.startswith(needle))
-                for needle in global_needles
-            )
-        if kind == "string" and isinstance(text, str):
-            return any(needle in text for needle in literal_needles) and not _is_primarily_documentation(
-                text.encode("utf-8", errors="ignore")
-            )
-        return False
+    def call_result(value: _SetitemEntry) -> _SetitemEntry:
+        if value.kind == "result":
+            return value
+        if value.text is None:
+            return inert
+        # Memo reads share the entry, including negative classifications. Rebinding
+        # a memo slot replaces the entry and cannot inherit an earlier match.
+        if value.call_result is None:
+            text = value.text
+            value.call_result = inert
+            if value.kind == "global":
+                if text in _SYSTEM_GLOBALS:
+                    value.call_result = system
+                elif text.rsplit(".", 1)[-1].startswith("_rebuild_tensor"):
+                    value.call_result = rebuild
+            elif "_rebuild_tensor" in text and not _is_primarily_documentation(text.encode("utf-8", errors="ignore")):
+                value.call_result = rebuild
+        return value.call_result
 
-    def is_confirmed_dangerous_target(value: tuple[str, str | None]) -> bool:
-        return value[0] == "interesting_result"
-
-    def entry_for_global(arg: object) -> tuple[str, str | None]:
+    def entry_for_global(arg: object) -> _SetitemEntry:
         parts = _global_parts(arg)
-        if parts is None:
-            return ("global", None)
-        return ("global", f"{parts[0]}.{parts[1]}")
+        return _SetitemEntry("global", ".".join(parts)) if parts else inert
 
-    def collapse_callable_result(callable_value: tuple[str, str | None]) -> tuple[str, str | None]:
-        return ("interesting_result", None) if is_interesting_entry(callable_value) else ("object", None)
+    def record_update(entries: Iterable[_SetitemEntry]) -> None:
+        target = stack[-1] if stack else unknown
+        if target.kind == "result" and target.text is not None:
+            confirmed.add(target.text)
+        elif target is unknown:
+            for entry in entries:
+                if "rebuild" in on_unknown and "system" in on_unknown:
+                    break
+                if entry.kind == "string" and "rebuild" in on_unknown:
+                    continue
+                entry_source = call_result(entry).text
+                if entry_source is not None:
+                    on_unknown.add(entry_source)
 
     try:
         for opcode, arg, _position in pickletools.genops(data):
@@ -2168,110 +2180,61 @@ def _analyze_pickle_setitem_entries(
             elif name == "STACK_GLOBAL":
                 global_name = pop()
                 module = pop()
-                if module[0] == "string" and global_name[0] == "string":
-                    stack.append(("global", f"{module[1]}.{global_name[1]}"))
+                if module.kind == "string" and global_name.kind == "string":
+                    stack.append(_SetitemEntry("global", f"{module.text}.{global_name.text}"))
                 else:
-                    stack.append(("global", None))
+                    stack.append(inert)
             elif name in _PICKLE_LITERAL_OPCODE_NAMES:
-                stack.append(("string", arg if isinstance(arg, str) else None))
-            elif name == "EMPTY_DICT":
-                stack.append(("dict", None))
-            elif name == "DICT":
+                stack.append(_SetitemEntry("string", arg if isinstance(arg, str) else None))
+            elif name in _PICKLE_INERT_DIRECT_VALUE_OPCODE_NAMES or name in {
+                "EXT1",
+                "EXT2",
+                "EXT4",
+                "NEXT_BUFFER",
+                "PERSID",
+            }:
+                stack.append(inert)
+            elif name in {"DICT", "LIST", "SET", "FROZENSET", "TUPLE"}:
                 pop_to_mark()
-                stack.append(("dict", None))
-            elif name in {"EMPTY_LIST", "LIST", "EMPTY_SET", "SET", "FROZENSET"}:
-                if name in {"LIST", "SET", "FROZENSET"}:
-                    pop_to_mark()
-                stack.append(("container", None))
-            elif name == "EMPTY_TUPLE":
-                stack.append(("tuple", None))
-            elif name == "TUPLE":
-                pop_to_mark()
-                stack.append(("tuple", None))
+                stack.append(inert)
             elif name in {"TUPLE1", "TUPLE2", "TUPLE3"}:
-                arity = int(name[-1])
-                for _ in range(min(arity, len(stack))):
+                del stack[-int(name[-1]) :]
+                stack.append(inert)
+            elif name in {"REDUCE", "NEWOBJ", "NEWOBJ_EX"}:
+                if name == "NEWOBJ_EX":
                     pop()
-                stack.append(("tuple", None))
-            elif name in {"REDUCE", "NEWOBJ"}:
                 pop()
-                stack.append(collapse_callable_result(pop()))
-            elif name == "NEWOBJ_EX":
-                pop()
-                pop()
-                stack.append(collapse_callable_result(pop()))
-            elif name == "BUILD":
-                pop()
+                stack.append(call_result(pop()))
             elif name == "INST":
                 pop_to_mark()
-                stack.append(collapse_callable_result(entry_for_global(arg)))
+                stack.append(call_result(entry_for_global(arg)))
             elif name == "OBJ":
                 values = pop_to_mark()
-                callable_value = values[0] if values else ("unknown", None)
-                stack.append(collapse_callable_result(callable_value))
-            elif name == "SETITEM":
-                value = pop()
-                key = pop()
-                target = stack[-1] if stack else ("unknown", None)
-                if is_confirmed_dangerous_target(target):
-                    confirmed_dangerous_target = True
-                if target[0] == "unknown" and (is_interesting_entry(key) or is_interesting_entry(value)):
-                    suspicious_entry_on_unknown_target = True
-            elif name == "SETITEMS":
-                values = pop_to_mark()
-                target = stack[-1] if stack else ("unknown", None)
-                if is_confirmed_dangerous_target(target):
-                    confirmed_dangerous_target = True
-                if target[0] == "unknown" and any(is_interesting_entry(value) for value in values):
-                    suspicious_entry_on_unknown_target = True
-            elif name in {"APPEND", "APPENDS", "ADDITEMS"}:
-                if name == "APPEND":
-                    pop()
-                else:
-                    pop_to_mark()
-            elif name in {"POP", "POP_MARK", "DUP"}:
-                if name == "POP":
-                    pop()
-                elif name == "POP_MARK":
-                    pop_to_mark()
-                elif stack:
-                    stack.append(stack[-1])
-            elif name in {"PUT", "BINPUT", "LONG_BINPUT"}:
-                if stack:
-                    memo_index = int(arg) if isinstance(arg, int) else None
-                    if memo_index is not None:
-                        memo[memo_index] = stack[-1]
-            elif name == "MEMOIZE":
-                if stack:
-                    memo[len(memo)] = stack[-1]
-            elif name in {"GET", "BINGET", "LONG_BINGET"}:
-                memo_index = int(arg) if isinstance(arg, int) else None
-                stack.append(memo.get(memo_index, ("unknown", None)) if memo_index is not None else ("unknown", None))
-            elif name in {
-                "NONE",
-                "NEWTRUE",
-                "NEWFALSE",
-                "INT",
-                "BININT",
-                "BININT1",
-                "BININT2",
-                "LONG",
-                "LONG1",
-                "LONG4",
-                "FLOAT",
-                "BINFLOAT",
-            }:
-                stack.append(("scalar", None))
-            elif name in {"EXT1", "EXT2", "EXT4", "NEXT_BUFFER", "PERSID"}:
-                stack.append(("object", None))
+                stack.append(call_result(values[0] if values else unknown))
+            elif name in {"SETITEM", "SETITEMS"}:
+                record_update((pop(), pop()) if name == "SETITEM" else pop_to_mark())
+            elif name in {"APPEND", "BUILD", "POP"}:
+                pop()
+            elif name in {"APPENDS", "ADDITEMS", "POP_MARK"}:
+                pop_to_mark()
+            elif name == "DUP" and stack:
+                stack.append(stack[-1])
+            elif name in _PICKLE_MEMO_WRITE_OPCODE_NAMES and stack:
+                index = len(memo) if name == "MEMOIZE" else arg
+                if isinstance(index, int):
+                    memo[index] = stack[-1]
+            elif name in _PICKLE_MEMO_READ_OPCODE_NAMES:
+                stack.append(memo.get(arg, unknown) if isinstance(arg, int) else unknown)
             elif name == "BINPERSID":
                 pop()
-                stack.append(("object", None))
+                stack.append(inert)
     except Exception:
+        # Only a failed parse can promote suspicious entries on an unresolved target.
         parse_incomplete = True
+        confirmed.update(on_unknown)
     return _PickleSetitemAnalysis(
-        confirmed_dangerous_target=confirmed_dangerous_target,
-        suspicious_entry_on_unknown_target=suspicious_entry_on_unknown_target,
+        rebuild="rebuild" in confirmed,
+        system="system" in confirmed,
         parse_incomplete=parse_incomplete,
     )
 
@@ -3109,6 +3072,11 @@ class PickleScanner(BaseScanner):
         *,
         position_offset: int = 0,
     ) -> None:
+        if not any(
+            cls._is_unstructured_legacy_pytorch_binpersid_finding(record.details)
+            for record in chain[Check | Issue](result.checks, result.issues)
+        ):
+            return
         storage_persistent_ids = _legacy_pytorch_storage_persistent_id_records(payload)
         if not storage_persistent_ids:
             return
@@ -3911,8 +3879,8 @@ class PickleScanner(BaseScanner):
         raw_scan_data = _pickle_literal_url_stripped_scan_view(data, allow_filtering=allow_url_filtering)
         lower_data = data.lower()
         present_bytes = frozenset(lower_data)
-        raw_scan_lower = raw_scan_data.lower()
-        raw_scan_present_bytes = frozenset(raw_scan_lower)
+        raw_scan_lower = lower_data if raw_scan_data is data else raw_scan_data.lower()
+        raw_scan_present_bytes = present_bytes if raw_scan_data is data else frozenset(raw_scan_lower)
 
         self._scan_raw_text_indicators(
             data,
@@ -4341,12 +4309,8 @@ class PickleScanner(BaseScanner):
         for module_token, attr_token, associated_global in _RAW_TEXT_MODULE_ATTR_INDICATORS:
             if _contains_module_attr(lower, module_token, attr_token, documentation_spans):
                 add_indicator(associated_global)
-        for regex, label, associated_global in _RAW_TEXT_REGEX_INDICATORS:
-            if any(
-                not _is_documentation_match(lower, match.start(), documentation_spans)
-                for match in re.finditer(regex, lower)
-            ):
-                add_indicator(label, associated_global)
+        if _contains_module_attr(lower, b"os", b"spawn", documentation_spans, attr_prefix=True):
+            add_indicator("os.spawn")
         for token, label, associated_global in _RAW_TEXT_TOKEN_INDICATORS:
             if _contains_non_documentation_token(lower, token, documentation_spans):
                 add_indicator(label, associated_global)
@@ -4685,12 +4649,9 @@ class PickleScanner(BaseScanner):
 
         opcode_counts = _result_opcode_counts(result)
         has_setitem_opcode = opcode_counts.get("SETITEM", 0) > 0 or opcode_counts.get("SETITEMS", 0) > 0
-        import_references = _result_import_references(result)
-        has_dangerous_system_global = any(
-            reference.get("import_reference") in {"os.system", "posix.system", "nt.system"}
-            for reference in import_references
-        )
-        has_rebuild_tensor_global = _result_has_rebuild_tensor_global(result)
+        import_names = _result_import_names(result)
+        has_dangerous_system_global = not _SYSTEM_GLOBALS.isdisjoint(import_names)
+        has_rebuild_tensor_global = any("_rebuild_tensor" in name for name in import_names)
         lower = data.lower() if lower_data is None else lower_data
         if present_bytes is None:
             present_bytes = frozenset(lower)
@@ -4708,55 +4669,13 @@ class PickleScanner(BaseScanner):
         if has_stack_global_candidate and has_escaped_string_operand:
             has_system_candidate = True
             has_rebuild_tensor_candidate = True
-        should_analyze_setitems = has_setitem_candidate and (has_rebuild_tensor_candidate or has_system_candidate)
-        if (
-            not has_raw_cve_seed
-            and not (has_setitem_opcode and has_dangerous_system_global)
-            and not should_analyze_setitems
-        ):
-            result.metadata["pickle_cve_raw_detector_skipped"] = True
-            return
-
-        no_setitem_abuse = _PickleSetitemAnalysis(
-            confirmed_dangerous_target=False,
-            suspicious_entry_on_unknown_target=False,
-            parse_incomplete=False,
-        )
-        stream_setitem_analyses: list[tuple[_PickleSetitemAnalysis, _PickleSetitemAnalysis]] = []
-        for stream in streams:
-            if not should_analyze_setitems:
-                stream_setitem_analyses.append((no_setitem_abuse, no_setitem_abuse))
-                continue
-            candidate_analysis = _analyze_pickle_setitem_entries(
-                stream.payload,
-                global_needles=("_rebuild_tensor", "os.system", "posix.system", "nt.system"),
-                literal_needles=("_rebuild_tensor",),
-            )
-            if not candidate_analysis.has_abuse:
-                stream_setitem_analyses.append((candidate_analysis, candidate_analysis))
-                continue
-            stream_setitem_analyses.append(
-                (
-                    _analyze_pickle_setitem_entries(
-                        stream.payload,
-                        global_needles=("_rebuild_tensor",),
-                        literal_needles=("_rebuild_tensor",),
-                    ),
-                    _analyze_pickle_setitem_entries(
-                        stream.payload,
-                        global_needles=("os.system", "posix.system", "nt.system"),
-                    ),
-                )
-            )
-        has_stream_setitem_evidence = any(
-            rebuild_analysis.has_abuse or dangerous_system_analysis.has_abuse
-            for rebuild_analysis, dangerous_system_analysis in stream_setitem_analyses
-        )
-        if (
-            not has_raw_cve_seed
-            and not (has_setitem_opcode and has_dangerous_system_global)
-            and not (has_stream_setitem_evidence)
-        ):
+        setitem_evidence: dict[int, _PickleSetitemAnalysis] = {}
+        if has_setitem_candidate and (has_rebuild_tensor_candidate or has_system_candidate):
+            for index, stream in enumerate(streams):
+                analysis = _analyze_pickle_setitem_entries(stream.payload)
+                if analysis.rebuild or analysis.system:
+                    setitem_evidence[index] = analysis
+        if not has_raw_cve_seed and not (has_setitem_opcode and has_dangerous_system_global) and not setitem_evidence:
             result.metadata["pickle_cve_raw_detector_skipped"] = True
             return
 
@@ -4782,7 +4701,7 @@ class PickleScanner(BaseScanner):
         ]
         attribution_context: dict[tuple[str, str], tuple[int, int, bool]] = {}
         dangerous_system_context: tuple[int, int, bool] | None = None
-        for stream_index, (stream, setitem_analyses) in enumerate(zip(streams, stream_setitem_analyses, strict=True)):
+        for stream_index, stream in enumerate(streams):
             if len(streams) == 1 and stream.offset == position_offset and stream.payload == data:
                 stream_attributions = attributions
             else:
@@ -4806,8 +4725,11 @@ class PickleScanner(BaseScanner):
                     (stream_index, stream.offset, stream.parse_incomplete),
                 )
 
-            rebuild_analysis, dangerous_system_analysis = setitem_analyses
-            if rebuild_analysis.has_abuse:
+            setitem = setitem_evidence.get(stream_index)
+            if setitem is None:
+                continue
+            setitem_context = (stream_index, stream.offset, stream.parse_incomplete or setitem.parse_incomplete)
+            if setitem.rebuild:
                 attribution = CVEAttribution(
                     cve_id="CVE-2026-24747",
                     description="PyTorch weights_only restricted unpickler SETITEM abuse pattern",
@@ -4820,16 +4742,9 @@ class PickleScanner(BaseScanner):
                 )
                 all_attributions.append(attribution)
                 rule_code = self._rule_code_for_cve_attribution(attribution.patterns_matched)
-                attribution_context.setdefault(
-                    (attribution.cve_id, rule_code),
-                    (stream_index, stream.offset, stream.parse_incomplete or rebuild_analysis.parse_incomplete),
-                )
-            if dangerous_system_analysis.has_abuse and dangerous_system_context is None:
-                dangerous_system_context = (
-                    stream_index,
-                    stream.offset,
-                    stream.parse_incomplete or dangerous_system_analysis.parse_incomplete,
-                )
+                attribution_context.setdefault((attribution.cve_id, rule_code), setitem_context)
+            if setitem.system and dangerous_system_context is None:
+                dangerous_system_context = setitem_context
 
         attributions = self._dedupe_cve_attributions(all_attributions)
         emitted_cve_rule_keys: set[tuple[str, str]] = set()
