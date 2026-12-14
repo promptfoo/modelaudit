@@ -1445,29 +1445,27 @@ class KerasH5Scanner(BaseKerasScanner):
             return False
         return isinstance(group.get(name, getlink=False), h5py.Group)
 
-    @staticmethod
-    def _decode_hdf5_names(value: Any) -> list[str]:
-        if value is None:
-            return []
+    @classmethod
+    def _decode_hdf5_names(cls, value: Any, *, truncated: bool = False) -> tuple[list[str], bool]:
+        """Apply the same name limit to local, variable-string and worker results."""
         if hasattr(value, "tolist"):
             value = value.tolist()
-        if isinstance(value, bytes):
-            return [value.decode("utf-8", errors="ignore")]
-        if isinstance(value, str):
-            return [value]
+        scalar = isinstance(value, str | bytes)
+        if scalar:
+            value = [value]
+        if not isinstance(value, list | tuple):
+            return [], truncated
 
-        try:
-            items = list(value)
-        except TypeError:
-            items = [value]
-
-        names = []
-        for item in items:
+        names: list[str] = []
+        for item in value:
             if isinstance(item, bytes):
-                names.append(item.decode("utf-8", errors="ignore"))
-            elif isinstance(item, str):
-                names.append(item)
-        return [name for name in names if name]
+                item = item.decode("utf-8", errors="ignore")
+            if not isinstance(item, str) or (not item and not scalar):
+                continue
+            if len(names) >= cls._MAX_HDF5_LINK_VISITS:
+                return names, True
+            names.append(item)
+        return names, truncated
 
     @staticmethod
     def _reject_hdf5_names(attr_name: str, unsafe_attrs: set[str] | None) -> tuple[list[str], bool]:
@@ -1530,10 +1528,7 @@ class KerasH5Scanner(BaseKerasScanner):
         if attr_size is not None and attr_size > cls._MAX_HDF5_NAME_ATTRIBUTE_BYTES:
             return [], True
 
-        names = cls._decode_hdf5_names(attr_value)
-        if len(names) > cls._MAX_HDF5_LINK_VISITS:
-            return names[: cls._MAX_HDF5_LINK_VISITS], True
-        return names, False
+        return cls._decode_hdf5_names(attr_value)
 
     @classmethod
     def _decode_hdf5_name_attribute_worker_result(
@@ -1545,11 +1540,7 @@ class KerasH5Scanner(BaseKerasScanner):
         if worker_status == "missing":
             return [], False
         if worker_status == "value":
-            names = cls._decode_hdf5_names(worker_result.get("value"))
-            truncated = bool(worker_result.get("truncated"))
-            if len(names) > cls._MAX_HDF5_LINK_VISITS:
-                return names[: cls._MAX_HDF5_LINK_VISITS], True
-            return names, truncated
+            return cls._decode_hdf5_names(worker_result.get("value"), truncated=bool(worker_result.get("truncated")))
         return [], True
 
     @classmethod
@@ -1602,10 +1593,7 @@ class KerasH5Scanner(BaseKerasScanner):
         )
         if attr_value is None:
             return [], True
-        names = cls._decode_hdf5_names(attr_value)
-        if len(names) > cls._MAX_HDF5_LINK_VISITS:
-            return names[: cls._MAX_HDF5_LINK_VISITS], True
-        return names, truncated
+        return cls._decode_hdf5_names(attr_value, truncated=truncated)
 
     @staticmethod
     def _normalize_hdf5_soft_link_path(source_name: str, target_path: str) -> str | None:
