@@ -1,0 +1,1 @@
+Recognize modern PyTorch state dicts with byte storage and four-dimensional tensors as numeric-only when the complete pickle and archive structure validate, avoiding incomplete hidden-pickle scans of ordinary tensor data.
