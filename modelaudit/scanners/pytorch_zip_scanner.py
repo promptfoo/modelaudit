@@ -8091,10 +8091,11 @@ class PyTorchZipScanner(BaseScanner):
 
                 # Certify how the loader consumes these members before separating
                 # speculative hidden-pickle coverage from checkpoint completion.
+                # This full structural proof remains valid when embedded pickle
+                # scanning is excluded; the selection skip is reported separately.
                 controls = {prefix + name for name in (*_TENSOR_LOADER_SETTINGS, "data.pkl", ".data/serialization_id")}
                 if (
                     exact_keys == existing_storage_keys
-                    and self.pickle_scanner is not None
                     and len(pickle_data) == data_pkl_entry.file_size
                     and binascii.crc32(pickle_data) == data_pkl_entry.CRC
                     and prefix.count("/") == 1

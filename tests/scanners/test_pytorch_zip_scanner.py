@@ -1985,21 +1985,25 @@ def _modern_byte_tensor_state_dict(*, stride: int = 1, suffix: bytes = b".") -> 
     )
 
 
-def test_modern_byte_tensor_state_dict_verifies_four_dimensional_storage(tmp_path: Path) -> None:
+@pytest.mark.parametrize("exclude_pickle", [False, True])
+def test_modern_byte_tensor_state_dict_verifies_four_dimensional_storage(tmp_path: Path, exclude_pickle: bool) -> None:
     path = tmp_path / "modern-byte-tensor.pt"
     metadata = _modern_byte_tensor_state_dict()
     assert uses_only_raw_tensors(metadata, {"0": 4}, lambda: False)
     _write_referenced_float_storage(path, b"\x96\xff\xff\xff", metadata=metadata)
 
-    result = PyTorchZipScanner().scan(str(path))
+    config = {"exclude_scanners": ["pickle"]} if exclude_pickle else None
+    result = PyTorchZipScanner(config=config).scan(str(path))
 
     assert any(
         check.name == "PyTorch Tensor Storage" and check.details == {"verified_members": 1} for check in result.checks
     )
     assert "hidden_pickle_coverage" not in result.metadata
+    assert any(check.name == "Scanner Selection" for check in result.checks) == exclude_pickle
 
 
-def test_modern_byte_tensor_state_dict_rejects_unverified_loader(tmp_path: Path) -> None:
+@pytest.mark.parametrize("exclude_pickle", [False, True])
+def test_modern_byte_tensor_state_dict_rejects_unverified_loader(tmp_path: Path, exclude_pickle: bool) -> None:
     path = tmp_path / "dangerous-byte-tensor.pt"
     payload = _pickle_global("os", "system") + _pickle_binunicode(b"id") + b"\x85R."
     metadata = _modern_byte_tensor_state_dict(suffix=payload)
@@ -2007,15 +2011,18 @@ def test_modern_byte_tensor_state_dict_rejects_unverified_loader(tmp_path: Path)
     assert not uses_only_raw_tensors(_modern_byte_tensor_state_dict(stride=2), {"0": 4}, lambda: False)
     _write_referenced_float_storage(path, b"\x96\xff\xff\xff", metadata=metadata)
 
-    result = PyTorchZipScanner().scan(str(path))
+    config = {"exclude_scanners": ["pickle"]} if exclude_pickle else None
+    result = PyTorchZipScanner(config=config).scan(str(path))
 
     assert not any(check.name == "PyTorch Tensor Storage" for check in result.checks)
-    assert any(
-        issue.severity == IssueSeverity.CRITICAL
-        and issue.details.get("pickle_rule_code") == "DANGEROUS_CALL"
-        and "os.system" in issue.message
-        for issue in result.issues
-    )
+    assert any(check.name == "Scanner Selection" for check in result.checks) == exclude_pickle
+    if not exclude_pickle:
+        assert any(
+            issue.severity == IssueSeverity.CRITICAL
+            and issue.details.get("pickle_rule_code") == "DANGEROUS_CALL"
+            and "os.system" in issue.message
+            for issue in result.issues
+        )
 
 
 @pytest.mark.usefixtures("unresolved_torchscript_imports")
