@@ -53,7 +53,7 @@ def _dimensions(tokens: Iterator[_Token]) -> list[int]:
     token = next(tokens)
     if token[0] == "MARK":
         token = next(tokens)
-        while token[0] in _INTEGER and len(dims) < 8:
+        while token[0] in _INTEGER:
             dims.append(_integer(token))
             token = next(tokens)
         if not dims or token[0] != "TUPLE":

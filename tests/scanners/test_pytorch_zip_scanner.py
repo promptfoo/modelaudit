@@ -1959,7 +1959,7 @@ def _tensor_checkpoint_metadata(storage: bytes, *, half: bool = False) -> bytes:
     )
 
 
-def _modern_byte_tensor_state_dict(*, stride: int = 1, suffix: bytes = b".") -> bytes:
+def _modern_byte_tensor_state_dict(*, rank: int = 4, stride: int = 1, suffix: bytes = b".") -> bytes:
     return (
         b"\x80\x02"
         + _pytorch_empty_ordered_dict_reduce_expr()
@@ -1975,9 +1975,9 @@ def _modern_byte_tensor_state_dict(*, stride: int = 1, suffix: bytes = b".") -> 
         + b"tQ"
         + _pickle_binint(0)
         + b"("
-        + b"".join(_pickle_binint(value) for value in (1, 1, 2, 2))
+        + b"".join(_pickle_binint(value) for value in (1,) * (rank - 2) + (2, 2))
         + b"t("
-        + b"".join(_pickle_binint(value) for value in (4, 4, 2, stride))
+        + b"".join(_pickle_binint(value) for value in (4,) * (rank - 2) + (2, stride))
         + b"t\x89"
         + _pytorch_empty_ordered_dict_reduce_expr()
         + b"tRu"
@@ -1986,9 +1986,12 @@ def _modern_byte_tensor_state_dict(*, stride: int = 1, suffix: bytes = b".") -> 
 
 
 @pytest.mark.parametrize("exclude_pickle", [False, True])
-def test_modern_byte_tensor_state_dict_verifies_four_dimensional_storage(tmp_path: Path, exclude_pickle: bool) -> None:
+@pytest.mark.parametrize("rank", [4, 9])
+def test_modern_byte_tensor_state_dict_verifies_marked_dimensions(
+    tmp_path: Path, exclude_pickle: bool, rank: int
+) -> None:
     path = tmp_path / "modern-byte-tensor.pt"
-    metadata = _modern_byte_tensor_state_dict()
+    metadata = _modern_byte_tensor_state_dict(rank=rank)
     assert uses_only_raw_tensors(metadata, {"0": 4}, lambda: False)
     _write_referenced_float_storage(path, b"\x96\xff\xff\xff", metadata=metadata)
 
