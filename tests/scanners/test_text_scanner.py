@@ -1334,16 +1334,22 @@ def test_text_scanner_basic_auth_finding_limit_preserves_evidence_and_fails_clos
     assert "dTI6cA==" not in serialized
 
 
-@pytest.mark.parametrize(("visible_ending", "expected"), [("", False), ("\r\n", True)])
+@pytest.mark.parametrize("parent", ["plain", "auth"])
+@pytest.mark.parametrize(("visible_ending", "expected"), [("", False), (" ", False), ("\r\n", True)])
 def test_bounded_text_scan_requires_complete_uuid_bearer_field(
-    tmp_path: Path, visible_ending: str, expected: bool
+    tmp_path: Path, parent: str, visible_ending: str, expected: bool
 ) -> None:
-    path = tmp_path / "README.md"
-    prefix = "Authorization: Bearer 8bf64a2c-4ac8-43e1-8a4b-8cf49df0850a" + visible_ending
+    path = tmp_path / parent / "README.md"
+    path.parent.mkdir()
+    value = "8bf64a2c-4ac8-43e1-8a4b-8cf49df0850a"
+    prefix = f"Authorization: Bearer {value}{visible_ending}"
     path.write_bytes((prefix + "-longer-token").encode())
     result = TextScanner(config={"text_content_scan_bytes": len(prefix), "check_network_comm": False}).scan(str(path))
     assert result.metadata["analysis_incomplete"]
-    assert any(check.details.get("secret_type") == "Bearer Token" for check in result.checks) is expected
+    secret_types = {check.details.get("secret_type") for check in result.checks}
+    assert ("Bearer Token" in secret_types) is expected
+    if not expected:
+        assert "UUID (potential secret)" not in secret_types
 
 
 @pytest.mark.integration
@@ -5480,7 +5486,7 @@ def test_text_scanner_passive_basic_auth_evidence_is_bounded(tmp_path: Path) -> 
 
     check = next(check for check in result.checks if check.details.get("passive_data_sidecar"))
     assert check.details["length"] == len(token)
-    assert check.details["redacted_value"].startswith("Basic dTp4eHh4")
+    assert check.details["redacted_value"].startswith(f"Basic {token[:8]}")
     assert len(check.details["redacted_value"]) == 180
     assert check.details["redacted_value"].endswith("...")
 
