@@ -1080,16 +1080,11 @@ class NemoScanner(BaseScanner):
         shared_budget = tar_scanner._get_or_create_shared_budget()
         initial_member_bytes = shared_budget.member_bytes_consumed
         initial_budget_exhausted = shared_budget.exhausted
-        archive_file: BinaryIO = open(path, "rb")  # noqa: SIM115 - descriptor spans preflight and analysis.
-        if tar_scanner.source_size_limit is not None:
-            archive_file = cast(
-                BinaryIO,
-                _TarSourcePrefixFile(
-                    archive_file,
-                    tar_scanner._effective_source_size(path, archive_file),
-                ),
-            )
-        try:
+        with open(path, "rb") as raw_file:
+            archive_file: BinaryIO = raw_file
+            if tar_scanner.source_size_limit is not None:
+                limit = tar_scanner._effective_source_size(path, raw_file)
+                archive_file = cast(BinaryIO, _TarSourcePrefixFile(raw_file, limit))
             initial_archive_identity = self._archive_identity(os.fstat(archive_file.fileno()))
             preflight_succeeded = tar_scanner._preflight_tar_archive(
                 path,
@@ -1097,12 +1092,12 @@ class NemoScanner(BaseScanner):
                 retain_member_budget=is_declared_nemo,
                 raw_file=archive_file,
             )
-        except BaseException:
-            archive_file.close()
-            raise
-        if not preflight_succeeded:
+            if preflight_succeeded and is_declared_nemo:
+                preflight_result.finish(success=True)
+                result.merge(preflight_result)
+
             archive_source_changed = self._archive_source_changed(path, archive_file, initial_archive_identity)
-            try:
+            if not preflight_succeeded:
                 preflight_reasons = set(preflight_result.metadata.get("scan_outcome_reasons", []))
                 mark_archive_scan_incomplete(preflight_result, "tar_analysis_incomplete")
                 preflight_result.finish(success=False)
@@ -1126,85 +1121,69 @@ class NemoScanner(BaseScanner):
                         if issue.details.get("scan_outcome_reason") not in preflight_reasons
                     ]
                     result.merge(prefix_result)
-            finally:
-                archive_source_changed = archive_source_changed or self._archive_source_changed(
-                    path,
-                    archive_file,
-                    initial_archive_identity,
-                )
-                archive_file.close()
-            if archive_source_changed:
+            else:
+                nemo_owned_entries: set[str] = set()
+                if not HAS_YAML:
+                    result.add_check(
+                        name="YAML Parser Availability",
+                        passed=False,
+                        message="PyYAML not available; cannot analyze NeMo config for Hydra _target_ injection",
+                        severity=IssueSeverity.WARNING,
+                        location=path,
+                    )
+                else:
+                    try:
+                        self._scan_nemo_archive(
+                            path,
+                            result,
+                            nemo_owned_entries,
+                            archive_file=archive_file,
+                            inspect_embedded_members=is_declared_nemo,
+                        )
+                    except tarfile.TarError as e:
+                        result.add_check(
+                            name="NeMo Archive Integrity",
+                            passed=False,
+                            message=f"Failed to open NeMo archive: {e}",
+                            severity=IssueSeverity.WARNING,
+                            location=path,
+                            details={
+                                "analysis_incomplete": True,
+                                "scan_outcome_reason": "nemo_archive_integrity_incomplete",
+                            },
+                        )
+                        result.success = False
+                if not is_declared_nemo:
+                    tar_config = dict(self.config)
+                    tar_config[TAR_SECURITY_ONLY_NESTED_MEMBER_ENTRIES_CONFIG_KEY] = nemo_owned_entries
+                    tar_config[TAR_SKIP_REACHABLE_NEMO_CONFIG_SCAN_KEY] = True
+                    # The enclosing NeMo result controls whether this artifact is
+                    # complete enough to cache; nested TAR dispatch must not persist partial results.
+                    tar_config["cache_enabled"] = False
+                    result.merge(
+                        TarScanner(config=tar_config)._scan_tar_file(
+                            path,
+                            depth=archive_depth,
+                            raw_file=archive_file,
+                        )
+                    )
+
+            archive_source_changed = archive_source_changed or self._archive_source_changed(
+                path,
+                archive_file,
+                initial_archive_identity,
+            )
+
+        if archive_source_changed:
+            if preflight_succeeded:
+                self._downgrade_identity_attributable_integrity_failure(result)
+            else:
                 for check in result.checks:
                     if check.details.get("scan_outcome_reason") in preflight_reasons:
                         check.severity = IssueSeverity.INFO
                 for issue in result.issues:
                     if issue.details.get("scan_outcome_reason") in preflight_reasons:
                         issue.severity = IssueSeverity.INFO
-                self._record_archive_identity_change(result, path)
-            result.bytes_scanned = file_size
-            self._finish_scan_result(result)
-            return result
-
-        if is_declared_nemo:
-            preflight_result.finish(success=True)
-            result.merge(preflight_result)
-
-        nemo_owned_entries: set[str] = set()
-        archive_source_changed = self._archive_source_changed(path, archive_file, initial_archive_identity)
-        try:
-            if not HAS_YAML:
-                result.add_check(
-                    name="YAML Parser Availability",
-                    passed=False,
-                    message="PyYAML not available; cannot analyze NeMo config for Hydra _target_ injection",
-                    severity=IssueSeverity.WARNING,
-                    location=path,
-                )
-            else:
-                try:
-                    self._scan_nemo_archive(
-                        path,
-                        result,
-                        nemo_owned_entries,
-                        archive_file=archive_file,
-                        inspect_embedded_members=is_declared_nemo,
-                    )
-                except tarfile.TarError as e:
-                    result.add_check(
-                        name="NeMo Archive Integrity",
-                        passed=False,
-                        message=f"Failed to open NeMo archive: {e}",
-                        severity=IssueSeverity.WARNING,
-                        location=path,
-                        details={
-                            "analysis_incomplete": True,
-                            "scan_outcome_reason": "nemo_archive_integrity_incomplete",
-                        },
-                    )
-                    result.success = False
-            if not is_declared_nemo:
-                tar_config = dict(self.config)
-                tar_config[TAR_SECURITY_ONLY_NESTED_MEMBER_ENTRIES_CONFIG_KEY] = nemo_owned_entries
-                tar_config[TAR_SKIP_REACHABLE_NEMO_CONFIG_SCAN_KEY] = True
-                # The enclosing NeMo result controls whether this artifact is
-                # complete enough to cache; nested TAR dispatch must not persist partial results.
-                tar_config["cache_enabled"] = False
-                result.merge(
-                    TarScanner(config=tar_config)._scan_tar_file(
-                        path,
-                        depth=archive_depth,
-                        raw_file=archive_file,
-                    )
-                )
-        finally:
-            archive_source_changed = archive_source_changed or self._archive_source_changed(
-                path,
-                archive_file,
-                initial_archive_identity,
-            )
-            archive_file.close()
-        if archive_source_changed:
-            self._downgrade_identity_attributable_integrity_failure(result)
             self._record_archive_identity_change(result, path)
 
         result.bytes_scanned = file_size

@@ -8,8 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-import modelaudit.core as core_module
-from modelaudit.core import scan_file, scan_model_directory_or_file, scan_model_streaming
+from modelaudit import core
 from modelaudit.core_results import determine_exit_code
 from modelaudit.models import ModelAuditResultModel
 from modelaudit.scanners import get_scanner_for_file
@@ -44,13 +43,13 @@ def _write_alias(hf_snapshot: tuple[Path, Path], name: str, payload: bytes) -> P
 
 def _scan_snapshot(snapshot: Path, streaming: bool, **config: Any) -> ModelAuditResultModel:
     if streaming:
-        return scan_model_streaming(
+        return core.scan_model_streaming(
             ((alias, False) for alias in sorted(snapshot.iterdir())),
             scan_root=str(snapshot),
             delete_after_scan=False,
             **config,
         )
-    return scan_model_directory_or_file(str(snapshot), **config)
+    return core.scan_model_directory_or_file(str(snapshot), **config)
 
 
 def _assert_email(result: ModelAuditResultModel, alias: Path, token: str) -> None:
@@ -86,7 +85,7 @@ def test_hf_compressed_alias_does_not_follow_retargeted_snapshot(
     alias = _write_alias(hf_snapshot, "tokenizer.json.gz", gzip.compress(source.read_bytes(), mtime=0))
     outside = tmp_path / "outside.json.gz"
     outside.write_bytes(gzip.compress(source.read_bytes().replace(_EMAIL.encode(), b"outside.person@example.org")))
-    resolve = core_module._resolve_directory_scan_target
+    resolve = core._resolve_directory_scan_target
 
     def retarget_after_validation(*args: Any, **kwargs: Any) -> tuple[Path | None, bool, bool]:
         resolved = resolve(*args, **kwargs)
@@ -95,7 +94,7 @@ def test_hf_compressed_alias_does_not_follow_retargeted_snapshot(
             alias.symlink_to(outside)
         return resolved
 
-    monkeypatch.setattr(core_module, "_resolve_directory_scan_target", retarget_after_validation)
+    monkeypatch.setattr(core, "_resolve_directory_scan_target", retarget_after_validation)
     _assert_email(_scan_snapshot(alias.parent, streaming, cache_enabled=False), alias, _EMAIL)
 
 
@@ -151,7 +150,7 @@ def test_nested_wrappers_preserve_codec_checks_and_scanner_selection(tmp_path: P
     wrapper = tmp_path / "weights.pkl.gz.gz.gz"
     wrapper.write_bytes(gzip.compress(gzip.compress(bz2.compress(payload))))
     for scanners in (None, ["compressed"]):
-        result = scan_model_directory_or_file(str(wrapper), scanners=scanners, cache_enabled=False)
+        result = core.scan_model_directory_or_file(str(wrapper), scanners=scanners, cache_enabled=False)
         assert result.success
         codes = {issue.rule_code for issue in result.issues}
         assert "S901" in codes
@@ -160,7 +159,7 @@ def test_nested_wrappers_preserve_codec_checks_and_scanner_selection(tmp_path: P
     archive = create_v7_tar_archive(tmp_path / "weights.tar", member_name="weights.pkl", payload=payload)
     wrapper = tmp_path / "weights.tar.gz.gz"
     wrapper.write_bytes(gzip.compress(gzip.compress(archive.read_bytes())))
-    result = scan_model_directory_or_file(str(wrapper), cache_enabled=False)
+    result = core.scan_model_directory_or_file(str(wrapper), cache_enabled=False)
     assert result.success
     assert {issue.rule_code for issue in result.issues} == {"S201"}
 
@@ -216,7 +215,7 @@ def test_tokenizer_privacy_findings_follow_artifacts_through_bundle_scan(tmp_pat
     target = str(folder) if bundle == "directory" else shutil.make_archive(str(folder), bundle, tmp_path, folder.name)
     reference = tmp_path / "ref.vocab"
     reference.write_text(_EMAIL)
-    result = scan_model_directory_or_file(target, cache_enabled=False, tokenizer_audit=reference)
+    result = core.scan_model_directory_or_file(target, cache_enabled=False, tokenizer_audit=reference)
     scores = [c.details["score"] for c in result.checks if c.name == tokenizer_audit.TOKENIZER_AUDIT_CHECK]
     assert sorted(scores) == [0.0, 0.0, 1.0, 1.0]
     assert determine_exit_code(result) == 1
@@ -238,7 +237,7 @@ def test_tokenizer_privacy_preserves_template_checks_and_scanner_selection(tmp_p
             "chat_template": "{{ ''.__class__.__mro__[1].__subclasses__() }}",
         },
     )
-    for scan in (scan_file, scan_nested_file):
+    for scan in (core.scan_file, scan_nested_file):
         result = scan(str(tokenizer), {"cache_enabled": False})
         assert result.scanner_name == "jinja2_template"
         assert any(
@@ -276,7 +275,7 @@ def test_compressed_tokenizer_keeps_its_name_across_archive_members(
     wrapped = tmp_path / f"{archive.name}.gz"
     wrapped.write_bytes(gzip.compress(archive.read_bytes(), mtime=0))
 
-    result = scan_model_directory_or_file(str(wrapped), cache_enabled=False, sandbox_render_timeout_seconds=5)
+    result = core.scan_model_directory_or_file(str(wrapped), cache_enabled=False, sandbox_render_timeout_seconds=5)
     assert result.success
     assert determine_exit_code(result) == int(malicious)
     assert sum(issue.details.get("indicator") == "email" for issue in result.issues) == int(malicious)
@@ -313,7 +312,7 @@ def test_nested_vocabulary_keeps_privacy_and_binary_checks(tmp_path: Path, name:
     wrapper = tmp_path / f"{name}.gz.gz"
     wrapper.write_bytes(gzip.compress(gzip.compress(payload, mtime=0), mtime=0))
 
-    result = scan_model_directory_or_file(str(wrapper), cache_enabled=False)
+    result = core.scan_model_directory_or_file(str(wrapper), cache_enabled=False)
     assert result.success
     assert determine_exit_code(result) == int(malicious)
     assert sum(check.name.startswith("Tokenizer Privacy") for check in result.checks) == 1
@@ -327,7 +326,7 @@ def test_nested_tokenizer_name_cannot_hide_protocol_zero_pickle(tmp_path: Path, 
     payload = b"cos\nsystem\n(S'echo fixture'\ntR0I0x1\n."
     wrapper = tmp_path / f"{name}.gz.gz"
     wrapper.write_bytes(gzip.compress(gzip.compress(payload, mtime=0), mtime=0))
-    result = scan_model_directory_or_file(str(wrapper), cache_enabled=False)
+    result = core.scan_model_directory_or_file(str(wrapper), cache_enabled=False)
     assert determine_exit_code(result) == 1
     assert any(
         issue.rule_code == "S201" and issue.details.get("associated_global") == "os.system" for issue in result.issues
@@ -347,7 +346,7 @@ def test_vocab_suffix_preserves_renamed_model_owner(tmp_path: Path, payload: byt
     artifact.write_bytes(payload)
     scanner = get_scanner_for_file(str(artifact))
     assert scanner is not None and scanner.name == owner
-    result = scan_file(str(artifact), {"cache_enabled": False})
+    result = core.scan_file(str(artifact), {"cache_enabled": False})
     assert result.scanner_name == owner
     if owner == "pickle":
         assert any(issue.details.get("associated_global") == "os.system" for issue in result.issues)
@@ -370,7 +369,7 @@ def test_archive_shares_references_only_within_one_scan(
     for first, second, score in [("hello", "world", 1.0), ("world", "hello", 0.0)]:
         member.write_text(first)
         control.write_text(second)
-        result = scanner.scan(str(bundle)) if direct else scan_file(str(bundle), config)
+        result = scanner.scan(str(bundle)) if direct else core.scan_file(str(bundle), config)
         scores = {
             c.location: c.details["score"] for c in result.checks if c.name == tokenizer_audit.TOKENIZER_AUDIT_CHECK
         }
@@ -391,8 +390,8 @@ def test_hf_snapshot_keeps_tokenizer_alias_names_for_routing(
     (blobs / ("c" * 40)).write_text(f"▁{_EMAIL}\t-1\n", encoding="utf-8")
     for alias, blob in (("tokenizer.json", "b"), ("spiece.vocab", "c")):
         (snapshot / alias).symlink_to(Path("../../blobs") / (blob * 40))
-    directory = scan_model_directory_or_file(str(snapshot), cache_enabled=False)
-    streamed = scan_model_streaming(
+    directory = core.scan_model_directory_or_file(str(snapshot), cache_enabled=False)
+    streamed = core.scan_model_streaming(
         ((alias, False) for alias in snapshot.iterdir()),
         scan_root=str(snapshot),
         delete_after_scan=False,
