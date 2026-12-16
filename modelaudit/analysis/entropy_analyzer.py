@@ -76,7 +76,7 @@ class EntropyAnalyzer:
             if total > 0:
                 for count in bins:
                     if count > 0:
-                        p = count / total
+                        p = float(count / total)
                         float_entropy -= p * math.log2(p)
 
         # Check for weight-like distributions

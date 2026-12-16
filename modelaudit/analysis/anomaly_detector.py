@@ -185,8 +185,8 @@ class AnomalyDetector:
         kurtosis = stats.kurtosis(flat_data)
 
         # Entropy (discretized)
-        hist, _ = np.histogram(flat_data, bins=50)
-        hist = hist / hist.sum()  # Normalize
+        counts, _ = np.histogram(flat_data, bins=50)
+        hist = counts / counts.sum()  # Normalize
         # Filter out zero values to avoid log of zero
         nonzero_hist = hist[hist > 0]
         entropy = -float(np.sum(nonzero_hist * np.log2(nonzero_hist))) if len(nonzero_hist) > 0 else 0.0

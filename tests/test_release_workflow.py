@@ -226,9 +226,9 @@ def test_standalone_type_check_uses_supported_mypy(workflow_name: str, job_name:
     standalone_requirement = next(requirement for requirement in requirements if requirement.name == "mypy")
 
     assert standalone_requirement.specifier == root_requirement.specifier
-    assert not standalone_requirement.specifier.contains("2.3.1")
-    assert standalone_requirement.specifier.contains("2.4.0")
-    assert not standalone_requirement.specifier.contains("2.5.0")
+    assert not standalone_requirement.specifier.contains("2.4.1")
+    assert standalone_requirement.specifier.contains("2.5.0")
+    assert not standalone_requirement.specifier.contains("2.6.0")
     assert any(requirement.name == "pytest" for requirement in requirements)
 
     for guide in (

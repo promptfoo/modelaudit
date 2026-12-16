@@ -433,8 +433,8 @@ def _get_license_info_from_metadata(metadata: Any) -> object | None:
         license_info: object | None = metadata.license_info
         return license_info
     if hasattr(metadata, "get"):
-        license_info = metadata.get("license_info")
-        return license_info
+        mapped_license_info: object | None = metadata.get("license_info")
+        return mapped_license_info
     return None
 
 
