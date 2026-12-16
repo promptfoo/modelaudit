@@ -44,6 +44,7 @@ from modelaudit.scanners.safetensors_scanner import (
 )
 from tests.cache_lifecycle import IsolatedCacheManager
 from tests.helpers.assertions import _failed_checks
+from tests.helpers.cache import scope_cache_ancestor_identity_to_tree
 
 CYRILLIC_SMALL_A = chr(0x0430)
 FULLWIDTH_PERCENT = chr(0xFF05)
@@ -333,6 +334,34 @@ def test_directory_keeps_shard_outcomes_and_hashes_independent(tmp_path: Path) -
         assert entry["shard_family_incomplete"] is True
         assert entry["file_hashes"]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     assert first["analysis"]["status"] == second["analysis"]["status"] == "partial"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows bypasses the shard cache without reliable sibling identity")
+def test_cached_directory_preserves_each_safetensors_shard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = tmp_path / "model"
+    folder.mkdir()
+    paths = [folder / f"model-{i:05d}-of-00002.safetensors" for i in (1, 2)]
+    tensor = {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}
+    write_raw_safetensors(paths[0], {"a": tensor}, bytes(1))
+    write_raw_safetensors(paths[1], {"b": tensor, "c": {**tensor, "data_offsets": [1, 2]}}, bytes(2))
+    cache_dir = str(tmp_path / "cache")
+
+    with IsolatedCacheManager(reset_cache_manager):
+        manager = get_cache_manager(cache_dir, enabled=True)
+        assert manager.cache is not None
+        scope_cache_ancestor_identity_to_tree(manager.cache, tmp_path, monkeypatch)
+        for expected_hits in (0, 1):
+            result = scan_model_directory_or_file(
+                str(folder), cache_enabled=True, cache_dir=cache_dir, min_cache_file_size=0
+            )
+            assert result.success
+            assert manager.get_stats()["cache_hits"] == expected_hits
+            metadata = result.model_dump(mode="json")["file_metadata"]
+            for count, path in enumerate(paths, start=1):
+                entry = metadata[str(path.resolve())]
+                assert entry["analysis"]["status"] == "full"
+                assert entry["tensor_count"] == count
+                assert entry["file_hashes"]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def test_safetensors_raised_limits_still_check_late_tensor(tmp_path: Path) -> None:

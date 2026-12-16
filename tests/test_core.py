@@ -2944,6 +2944,7 @@ def test_directory_scan_preserves_per_shard_sizes(
     def fake_scan_file(path: str, config: dict[str, Any] | None = None) -> ScanResult:
         result = _mock_sharded_scan_result(family_size)
         result.metadata["file_size"] = family_size
+        result.metadata["tensor_count"] = 12
         return result
 
     monkeypatch.setattr(core_module, "scan_file", fake_scan_file)
@@ -2953,6 +2954,10 @@ def test_directory_scan_preserves_per_shard_sizes(
     expected_sizes = {str(shard): shard.stat().st_size for shard in shards}
     assert {path: metadata.file_size for path, metadata in result.file_metadata.items()} == expected_sizes
     assert {asset.path: asset.size for asset in result.assets} == expected_sizes
+    # No per-shard evidence was returned, so family totals must not be attributed to each file.
+    for entry in result.file_metadata.values():
+        assert entry.get("tensor_count") is None
+        assert entry["analysis"]["status"] == "unverified"
 
 
 def test_directory_scan_rejects_shard_siblings_outside_scan_root(

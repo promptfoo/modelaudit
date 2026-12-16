@@ -3322,7 +3322,7 @@ def _add_directory_asset(
 ) -> None:
     """Attach physical file metadata even when one result covers a whole shard family."""
     shard_metadata = file_result._private_metadata.get("shard_metadata", {}) if grouped else {}
-    if shard_metadata:
+    if shard_metadata or (grouped and file_result.scanner_name == "safetensors"):
         physical = shard_metadata.get(scanned_file_path)
         if physical is None:
             # A failed worker or changed member cannot inherit a sibling's hashes or validation.
@@ -3357,7 +3357,7 @@ def _add_directory_asset(
         )
     ):
         combined_metadata["analysis"] = {**combined_metadata["analysis"], "status": "unverified"}
-    if grouped and "file_size" in combined_metadata:
+    if grouped and ("file_size" in combined_metadata or "file_size" in file_result.metadata):
         with suppress(OSError):
             combined_metadata["file_size"] = os.path.getsize(scanned_file_path)
     if path_content_hash is not None:

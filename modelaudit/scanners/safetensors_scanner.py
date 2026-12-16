@@ -565,7 +565,9 @@ class SafeTensorsScanner(BaseScanner):
         return first_matches, total_matches
 
     def _validation_limit(self, key: str, default: int, ceiling: int) -> int:
-        value = self.config.get(key, default)
+        if key not in self.config:
+            return default
+        value = self.config[key]
         if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= ceiling:
             raise ValueError(f"{key} must be an integer between 1 and {ceiling}")
         return value

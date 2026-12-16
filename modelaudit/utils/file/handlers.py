@@ -1951,7 +1951,7 @@ def scan_advanced_large_file(
             # A representative file key alone cannot describe sibling shard
             # membership, target identity, or incomplete-family state.
             version_config["advanced_shard_family"] = shard_info
-            version_config["advanced_shard_metadata_version"] = 1
+            version_config["advanced_shard_metadata_version"] = 2
             shard_family_fingerprint, shard_family_cacheable = _build_advanced_shard_family_cache_fingerprint(
                 shard_info,
                 cache_hasher,
