@@ -355,6 +355,8 @@ def add_asset_to_results(
     """Add an asset entry to the aggregate results."""
     from .models import AssetModel
 
+    if metadata is None and file_result._private_metadata.get("shard_metadata"):
+        metadata = file_metadata_for_path(file_result, file_path)
     asset_dict = asset_from_scan_result(file_path, file_result, metadata=metadata)
     asset = AssetModel(**asset_dict)
     results.assets.append(asset)
@@ -454,6 +456,42 @@ def file_analysis(result: ScanResult) -> dict[str, Any]:
     }
 
 
+def file_metadata_for_path(result: ScanResult, path: str, *, grouped: bool = False) -> dict[str, Any]:
+    """Select physical file evidence without changing the aggregate checks or verdict."""
+    shards = result._private_metadata.get("shard_metadata", {})
+    if result.scanner_name != "safetensors" or not (shards or grouped):
+        return {**result.metadata, "analysis": file_analysis(result)}
+
+    # Scanning a single named shard also expands its siblings.
+    key = path if path in shards else os.path.abspath(path)
+    physical = shards.get(key)
+    if physical is None:
+        # A missing worker result cannot inherit a sibling's hash or validation.
+        return {
+            "analysis": {"status": "unverified", "scanner": result.scanner_name, "failed_checks": []},
+            "analysis_incomplete": True,
+            "scan_outcome_reasons": ["shard_result_unavailable"],
+            "shard_family_incomplete": True,
+        }
+
+    metadata = dict(physical)
+    if metadata_has_incomplete_coverage(result.metadata) or result.metadata.get("scanner_reported_failure"):
+        metadata["shard_family_incomplete"] = True
+    # Only findings attributed to a known, different shard can safely be set aside.
+    if metadata["analysis"]["status"] == "full" and (
+        result.metadata.get("operational_error")
+        or result.metadata.get("supplemental_scanners")
+        or result.metadata.get("skipped_scanner_ids")
+        or any(
+            issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
+            and (issue.location == key or issue.location not in shards)
+            for issue in result.issues
+        )
+    ):
+        metadata["analysis"] = {**metadata["analysis"], "status": "unverified"}
+    return metadata
+
+
 def add_scan_result_to_model(
     results: ModelAuditResultModel, scan_metadata: dict[str, Any], file_result: ScanResult, file_path: str
 ) -> None:
@@ -475,7 +513,7 @@ def add_scan_result_to_model(
     append_scan_records(results, file_result, file_path)
 
     if hasattr(file_result, "metadata") and file_result.metadata:
-        metadata_dict = {**file_result.metadata, "analysis": file_analysis(file_result)}
+        metadata_dict = file_metadata_for_path(file_result, file_path)
         if "ml_context" in metadata_dict and isinstance(metadata_dict["ml_context"], dict):
             from .models import MLContextModel
 

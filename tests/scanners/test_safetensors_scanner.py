@@ -335,6 +335,36 @@ def test_directory_keeps_shard_outcomes_and_hashes_independent(tmp_path: Path) -
         assert entry["file_hashes"]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     assert first["analysis"]["status"] == second["analysis"]["status"] == "partial"
 
+    direct = scan_model_directory_or_file(
+        str(paths[2]), max_safetensors_tensors=1, max_safetensors_json_tokens=14, cache_enabled=False
+    )
+    assert not direct.success and determine_exit_code(direct) == 2
+    assert direct.failed_checks == 2
+    local = direct.model_dump(mode="json")["file_metadata"][str(paths[2])]
+    assert local["shard_family_incomplete"] is True
+    assert local["analysis"] == third["analysis"]
+    assert local["file_hashes"] == third["file_hashes"]
+    assert direct.assets[0].size == paths[2].stat().st_size
+
+
+def test_critical_sibling_preserves_valid_shard_coverage(tmp_path: Path) -> None:
+    valid = tmp_path / "model-00001-of-00002.safetensors"
+    invalid = tmp_path / "model-00002-of-00002.safetensors"
+    tensor = {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}
+    write_raw_safetensors(valid, {"a": tensor}, bytes(1))
+    write_raw_safetensors(invalid, {"b": {**tensor, "shape": [2]}}, bytes(1))
+    for target in (tmp_path, valid, invalid):
+        result = scan_model_directory_or_file(str(target), cache_enabled=False)
+        assert determine_exit_code(result) == 1
+        assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+        if target != invalid:
+            analysis = result.file_metadata[str(valid)]["analysis"]
+            assert analysis["status"] == "full" and not analysis["failed_checks"]
+        if target != valid:
+            analysis = result.file_metadata[str(invalid)]["analysis"]
+            assert analysis["status"] != "full"
+            assert any(check["name"] == "Tensor Size Consistency Check" for check in analysis["failed_checks"])
+
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows bypasses the shard cache without reliable sibling identity")
 def test_cached_directory_preserves_each_safetensors_shard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
