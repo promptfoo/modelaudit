@@ -17,8 +17,9 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, closing, contextmanager, suppress
 from contextvars import copy_context
+from copy import deepcopy
 from dataclasses import dataclass
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -1284,6 +1285,14 @@ class ParallelShardHandler:
 
                 try:
                     shard_result = future.result()
+                    if shard_result.scanner_name == "safetensors":
+                        from ...core_results import file_analysis
+
+                        # merge() combines nested dictionaries and reason lists in place.
+                        # Keep the physical evidence independent, including on cache hits.
+                        snapshot = deepcopy(shard_result.metadata)
+                        snapshot["analysis"] = file_analysis(shard_result)
+                        result._private_metadata.setdefault("shard_metadata", {})[shard] = snapshot
                     result.merge(shard_result)
                     success = success and bool(shard_result.success)
 
@@ -1408,7 +1417,7 @@ class ParallelShardHandler:
         return members
 
     def _scan_single_shard(self, shard_path: str) -> "ScanResult":
-        from ...scanner_results import CheckStatus, IssueSeverity, ScanResult
+        from ...scanner_results import Check, CheckStatus, Issue, IssueSeverity, ScanResult
 
         """Scan a single shard file."""
         scanner = (
@@ -1471,6 +1480,9 @@ class ParallelShardHandler:
             else:
                 with _pinned_shard_scan_path(scan_path, validated_target) as pinned_scan:
                     result = scanner.scan(pinned_scan.path)
+                    for record in chain[Check | Issue](result.checks, result.issues):
+                        if record.location == pinned_scan.path:
+                            record.location = shard_path
         except _ShardPinUnavailableError as error:
             result = ScanResult(scanner_name=getattr(scanner, "name", "shard_scanner"))
             _mark_inconclusive_scan_outcome(result, "shard_pin_unavailable")
@@ -1939,6 +1951,7 @@ def scan_advanced_large_file(
             # A representative file key alone cannot describe sibling shard
             # membership, target identity, or incomplete-family state.
             version_config["advanced_shard_family"] = shard_info
+            version_config["advanced_shard_metadata_version"] = 1
             shard_family_fingerprint, shard_family_cacheable = _build_advanced_shard_family_cache_fingerprint(
                 shard_info,
                 cache_hasher,

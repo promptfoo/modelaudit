@@ -1870,7 +1870,11 @@ class JaxCheckpointScanner(BaseScanner):
                 name="JSON Checkpoint Analysis Limit",
                 reason=self._JSON_ANALYSIS_SIZE_LIMIT_REASON,
                 message="JSON checkpoint analysis incomplete because the file exceeds the bounded parsing limit",
-                context={"file_size": file_size, "max_json_analysis_bytes": JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES},
+                context={
+                    "scanner": self.name,
+                    "file_size": file_size,
+                    "max_json_analysis_bytes": JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES,
+                },
             )
             try:
                 self._scan_bounded_json_prefix_patterns(path, result)

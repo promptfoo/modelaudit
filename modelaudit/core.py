@@ -3321,7 +3321,42 @@ def _add_directory_asset(
     grouped: bool,
 ) -> None:
     """Attach physical file metadata even when one result covers a whole shard family."""
-    combined_metadata = {**file_result.metadata, **license_metadata}
+    shard_metadata = file_result._private_metadata.get("shard_metadata", {}) if grouped else {}
+    if shard_metadata:
+        physical = shard_metadata.get(scanned_file_path)
+        if physical is None:
+            # A failed worker or changed member cannot inherit a sibling's hashes or validation.
+            combined_metadata = {
+                **license_metadata,
+                "analysis": {"status": "unverified", "scanner": file_result.scanner_name, "failed_checks": []},
+                "analysis_incomplete": True,
+                "scan_outcome_reasons": ["shard_result_unavailable"],
+            }
+        else:
+            combined_metadata = {**physical, **license_metadata}
+        if _metadata_has_incomplete_coverage(file_result.metadata) or file_result.metadata.get(
+            "scanner_reported_failure"
+        ):
+            combined_metadata["shard_family_incomplete"] = True
+    else:
+        combined_metadata = {
+            **file_result.metadata,
+            **license_metadata,
+            "analysis": core_results.file_analysis(file_result),
+        }
+    if (
+        grouped
+        and combined_metadata["analysis"]["status"] == "full"
+        and (
+            not shard_metadata
+            or file_result.metadata.get("operational_error")
+            or file_result.metadata.get("supplemental_scanners")
+            or file_result.metadata.get("skipped_scanner_ids")
+            or file_result.has_errors
+            or file_result.has_warnings
+        )
+    ):
+        combined_metadata["analysis"] = {**combined_metadata["analysis"], "status": "unverified"}
     if grouped and "file_size" in combined_metadata:
         with suppress(OSError):
             combined_metadata["file_size"] = os.path.getsize(scanned_file_path)

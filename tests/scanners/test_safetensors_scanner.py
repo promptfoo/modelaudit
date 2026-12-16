@@ -297,6 +297,107 @@ def test_remote_invalid_header_length_does_not_hash_sparse_stub(
     assert integrity_check.status == CheckStatus.PASSED
 
 
+def test_directory_keeps_shard_outcomes_and_hashes_independent(tmp_path: Path) -> None:
+    paths = [tmp_path / f"model-{i:05d}-of-00003.safetensors" for i in range(1, 4)]
+    tensor = {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}
+    write_raw_safetensors(paths[0], {"a": tensor, "b": {**tensor, "data_offsets": [1, 2]}}, bytes(2))
+    write_raw_safetensors(paths[1], {"c": {**tensor, "shape": [1] * 12}}, bytes(1))
+    write_raw_safetensors(paths[2], {"d": tensor}, bytes(1))
+
+    result = scan_model_directory_or_file(
+        str(tmp_path), max_safetensors_tensors=1, max_safetensors_json_tokens=14, cache_enabled=False
+    )
+    assert not result.success and not result.has_errors
+    assert result.failed_checks == 2
+    assert determine_exit_code(result) == 2
+    metadata = result.model_dump(mode="json")["file_metadata"]
+    first, second, third = [metadata[str(path.resolve())] for path in paths]
+    assert first["scan_outcome_reasons"] == ["safetensors_structure_validation_failed"]
+    assert first["tensor_count"] == 2
+    assert second["scan_outcome_reasons"] == ["safetensors_header_validation_failed"]
+    assert second.get("tensor_count") is None
+    parse = next(check for check in result.checks if check.name == "SafeTensors JSON Parse")
+    assert parse.details["analysis_incomplete"] is True
+    assert parse.details["json_tokens_observed"] == 15
+    assert parse.details["max_json_tokens"] == 14
+    assert second["analysis"]["failed_checks"] == [
+        {"name": parse.name, "location": str(paths[1].resolve()), "scanner": "safetensors"}
+    ]
+    assert parse.location == str(paths[1].resolve())
+    assert third["tensor_count"] == 1
+    assert not third.get("scan_outcome_reasons")
+    assert third["analysis"]["status"] == "full"
+    assert third["analysis"]["failed_checks"] == []
+    for path in paths:
+        entry = metadata[str(path.resolve())]
+        assert entry["shard_family_incomplete"] is True
+        assert entry["file_hashes"]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert first["analysis"]["status"] == second["analysis"]["status"] == "partial"
+
+
+def test_safetensors_raised_limits_still_check_late_tensor(tmp_path: Path) -> None:
+    path = tmp_path / "many.safetensors"
+    count = 4_097
+    header = {f"t{i}": {"dtype": "U8", "shape": [1], "data_offsets": [i, i + 1]} for i in range(count)}
+    write_raw_safetensors(path, header, bytes(count))
+    result = scan_model_directory_or_file(str(path), max_safetensors_tensors=count, cache_enabled=False)
+    assert result.success
+    assert result.file_metadata[str(path)]["analysis"]["status"] == "full"
+
+    header[f"t{count - 1}"]["data_offsets"] = [count - 1, count + 1]
+    write_raw_safetensors(path, header, bytes(count))
+    result = scan_model_directory_or_file(str(path), max_safetensors_tensors=count, cache_enabled=False)
+    assert result.file_metadata[str(path)]["analysis"]["status"] != "full"
+    assert determine_exit_code(result) == 1
+    assert any(
+        check.name == "Tensor Offset Validation" and check.severity == IssueSeverity.CRITICAL for check in result.checks
+    )
+
+
+def test_safetensors_limits_preserve_validation_and_cache_isolation(tmp_path: Path) -> None:
+    path = tmp_path / "weights.safetensors"
+    tensor = {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}
+    header = {"a": tensor, "b": {**tensor, "data_offsets": [1, 2]}}
+    write_raw_safetensors(path, header, bytes(2))
+    cache = tmp_path / "cache"
+
+    def scan(tensors: int, tokens: int) -> dict[str, Any]:
+        result = scan_model_directory_or_file(
+            str(path),
+            max_safetensors_tensors=tensors,
+            max_safetensors_json_tokens=tokens,
+            cache_enabled=True,
+            cache_dir=str(cache),
+            min_cache_file_size=0,
+        )
+        analysis: dict[str, Any] = result.model_dump(mode="json")["file_metadata"][str(path)]["analysis"]
+        return analysis
+
+    with IsolatedCacheManager(reset_cache_manager):
+        assert scan(2, 14)["status"] == "full"
+        assert scan(2, 14)["status"] == "full"
+        assert scan(1, 14)["status"] == "partial"
+        assert scan(2, 13)["status"] == "partial"
+        write_raw_safetensors(path, {"a": tensor, "b": {**tensor, "shape": [2], "data_offsets": [1, 2]}}, bytes(2))
+        unsafe = scan(2, 14)
+        assert unsafe["status"] != "full"
+        assert any(check["name"] == "Tensor Size Consistency Check" for check in unsafe["failed_checks"])
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("max_safetensors_tensors", 0),
+        ("max_safetensors_tensors", 16_385),
+        ("max_safetensors_json_tokens", True),
+        ("max_safetensors_json_tokens", 200_001),
+    ],
+)
+def test_safetensors_rejects_invalid_validation_limits(key: str, value: int) -> None:
+    with pytest.raises(ValueError, match=key):
+        SafeTensorsScanner({key: value})
+
+
 def test_tensor_cardinality_limit_bounds_result_amplification(tmp_path: Path) -> None:
     file_path = tmp_path / "many-tensors.safetensors"
     header = {f"tensor_{index}": {"dtype": "U8", "shape": [0], "data_offsets": [0, 0]} for index in range(5000)}

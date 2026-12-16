@@ -5,6 +5,15 @@ from typing import Any
 MAX_JSON_NESTING_DEPTH = 256
 
 
+class JSONTokenLimitError(ValueError):
+    """The first structural token beyond the budget, before materializing JSON."""
+
+    def __init__(self, label: str, observed: int, limit: int) -> None:
+        super().__init__(f"{label} exceeds JSON object/value limit")
+        self.observed = observed
+        self.limit = limit
+
+
 def unique_keys(pairs: list[tuple[str, Any]], error: str = "Duplicate JSON key") -> dict[str, Any]:
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -41,4 +50,4 @@ def validate_json_structural_limits(raw: bytes, max_tokens: int | None, label: s
         elif byte in {ord("}"), ord("]")}:
             depth -= 1
         if max_tokens is not None and token_count > max_tokens:
-            raise ValueError(f"{label} exceeds JSON object/value limit")
+            raise JSONTokenLimitError(label, token_count, max_tokens)

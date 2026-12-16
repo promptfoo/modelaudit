@@ -23,7 +23,9 @@ from modelaudit.models import (
     _record_has_security_severity,
 )
 from modelaudit.scanner_results import (
+    SUPPRESSED_FAILED_CHECKS_METADATA_KEY,
     Check,
+    CheckStatus,
     Issue,
     IssueSeverity,
     ScanResult,
@@ -409,6 +411,49 @@ def append_scan_records(
             results.checks.append(Check(**check_dict))
 
 
+def file_analysis(result: ScanResult) -> dict[str, Any]:
+    """Report format coverage separately from the security verdict and byte accounting."""
+    metadata = result.metadata
+    failed = [
+        {"name": check.name, "location": check.location, "scanner": check.details.get("scanner", result.scanner_name)}
+        for check in result.checks
+        if check.status == CheckStatus.FAILED
+    ]
+    if result.scanner_name in {"skipped", "scanner_selection", "size_check", "error"}:
+        status = "none"
+    elif (
+        metadata_has_incomplete_coverage(metadata)
+        or metadata.get("operational_error")
+        or metadata.get("scanner_reported_failure")
+        or records_have_incomplete_coverage(result.checks)
+        or records_have_incomplete_coverage(result.issues)
+    ):
+        status = "partial"
+    elif result.scanner_name == "unknown" and not result.checks and not result.issues:
+        status = "none"
+    elif (
+        result.scanner_name == "safetensors"
+        and result._private_metadata.get("safetensors_structure_validated") is True
+        and metadata.get("scanner_dependency_ids") == ["safetensors"]
+        and not metadata.get("skipped_scanner_ids")
+        and not metadata.get("supplemental_scanners")
+        and result.success
+        and not result.issues
+        and not result._private_metadata.get(SUPPRESSED_FAILED_CHECKS_METADATA_KEY)
+        and result.checks
+        and all(check.status == CheckStatus.PASSED for check in result.checks)
+    ):
+        status = "full"
+    else:
+        # A successful scanner may have run only preflight or a bounded subset.
+        status = "unverified"
+    return {
+        "status": status,
+        "scanner": result.scanner_name,
+        "failed_checks": failed,
+    }
+
+
 def add_scan_result_to_model(
     results: ModelAuditResultModel, scan_metadata: dict[str, Any], file_result: ScanResult, file_path: str
 ) -> None:
@@ -430,7 +475,7 @@ def add_scan_result_to_model(
     append_scan_records(results, file_result, file_path)
 
     if hasattr(file_result, "metadata") and file_result.metadata:
-        metadata_dict = file_result.metadata.copy()
+        metadata_dict = {**file_result.metadata, "analysis": file_analysis(file_result)}
         if "ml_context" in metadata_dict and isinstance(metadata_dict["ml_context"], dict):
             from .models import MLContextModel
 

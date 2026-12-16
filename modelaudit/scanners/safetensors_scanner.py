@@ -16,6 +16,7 @@ from modelaudit.detectors.network_comm import METADATA_NETWORK_CALL_PATTERN, ite
 from modelaudit.detectors.suspicious_symbols import SUSPICIOUS_METADATA_PATTERNS
 
 from ..core_results import mark_operational_scan_error
+from ..utils.helpers.json_limits import JSONTokenLimitError
 from ..utils.helpers.json_limits import validate_json_structural_limits as _validate_json_structural_token_limit
 from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, IssueSeverity, ScanResult
 
@@ -440,6 +441,13 @@ class SafeTensorsScanner(BaseScanner):
     supported_extensions: ClassVar[list[str]] = [".safetensors"]
     default_max_file_read_size: ClassVar[int] = 0
 
+    def __init__(self, config: dict[str, Any] | None = None) -> None:
+        super().__init__(config)
+        self.max_tensors = self._validation_limit("max_safetensors_tensors", _MAX_SAFETENSORS_TENSORS, 16_384)
+        self.max_json_tokens = self._validation_limit(
+            "max_safetensors_json_tokens", _MAX_SAFETENSORS_JSON_TOKENS, 200_000
+        )
+
     @staticmethod
     def _mark_inconclusive(result: ScanResult, reason: str) -> None:
         """Mark malformed safetensors framing as an explicit inconclusive scan."""
@@ -556,8 +564,13 @@ class SafeTensorsScanner(BaseScanner):
                 first_matches.append(match.group(0))
         return first_matches, total_matches
 
-    @classmethod
-    def _load_json_header(cls, header_bytes: bytes) -> tuple[Any, list[str], int, int, int]:
+    def _validation_limit(self, key: str, default: int, ceiling: int) -> int:
+        value = self.config.get(key, default)
+        if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= ceiling:
+            raise ValueError(f"{key} must be an integer between 1 and {ceiling}")
+        return value
+
+    def _load_json_header(self, header_bytes: bytes) -> tuple[Any, list[str], int, int, int]:
         """Parse a SafeTensors header while tracking duplicate object keys."""
         duplicate_keys: list[str] = []
         duplicate_key_count = 0
@@ -565,7 +578,7 @@ class SafeTensorsScanner(BaseScanner):
         duplicate_key_preview_truncated_count = 0
         _validate_json_structural_token_limit(
             header_bytes,
-            _MAX_SAFETENSORS_JSON_TOKENS,
+            self.max_json_tokens,
             "SafeTensors header",
         )
 
@@ -1192,6 +1205,14 @@ class SafeTensorsScanner(BaseScanner):
                     ) = self._load_json_header(header_bytes)
                 except (ValueError, RecursionError) as e:
                     invalid_json = isinstance(e, (UnicodeDecodeError, json.JSONDecodeError))
+                    parse_details: dict[str, Any] = {
+                        "exception": str(e),
+                        "exception_type": type(e).__name__,
+                        "analysis_incomplete": True,
+                        "scan_outcome_reason": SAFETENSORS_HEADER_INCONCLUSIVE_REASON,
+                    }
+                    if isinstance(e, JSONTokenLimitError):
+                        parse_details.update(json_tokens_observed=e.observed, max_json_tokens=e.limit)
                     result.add_check(
                         name="SafeTensors JSON Parse",
                         passed=False,
@@ -1200,7 +1221,7 @@ class SafeTensorsScanner(BaseScanner):
                         else f"JSON header validation incomplete: {e}",
                         severity=IssueSeverity.INFO,
                         location=path,
-                        details={"exception": str(e), "exception_type": type(e).__name__},
+                        details=parse_details,
                         why=(
                             "SafeTensors header contained invalid JSON."
                             if invalid_json
@@ -1265,7 +1286,7 @@ class SafeTensorsScanner(BaseScanner):
                 tensor_name_utf8_bytes = 0
                 max_tensor_name_utf8_bytes = 0
                 tensor_name_preview_truncated_count = 0
-                tensor_cardinality_exceeded = tensor_count > _MAX_SAFETENSORS_TENSORS
+                tensor_cardinality_exceeded = tensor_count > self.max_tensors
                 for name in header:
                     if name == "__metadata__":
                         continue
@@ -1309,7 +1330,7 @@ class SafeTensorsScanner(BaseScanner):
                     result=result,
                     path=path,
                     analyze_metadata_content=True,
-                    analyze_tensor_entries=tensor_count <= _MAX_SAFETENSORS_TENSORS,
+                    analyze_tensor_entries=not tensor_cardinality_exceeded,
                 )
                 if "__metadata__" in header:
                     result.metadata["custom_metadata_security_flags"] = sorted(custom_metadata_security_flags)
@@ -1323,7 +1344,8 @@ class SafeTensorsScanner(BaseScanner):
                         location=path,
                         details={
                             "tensor_count": tensor_count,
-                            "max_tensors": _MAX_SAFETENSORS_TENSORS,
+                            "max_tensors": self.max_tensors,
+                            "scan_outcome_reason": SAFETENSORS_STRUCTURE_INCONCLUSIVE_REASON,
                             "analysis_incomplete": True,
                         },
                     )
@@ -1587,6 +1609,16 @@ class SafeTensorsScanner(BaseScanner):
             return result
 
         result.finish(success=not result.has_errors and not structural_validation_failed)
+        if (
+            result.success
+            and not remote_header_only
+            and tensor_count > 0
+            and all(
+                tensor_validation_counts.get(name, {}).get("passed") == tensor_count
+                for name in ("Tensor Offset Validation", "Tensor Size Consistency Check")
+            )
+        ):
+            result._private_metadata["safetensors_structure_validated"] = True
         return result
 
     @staticmethod

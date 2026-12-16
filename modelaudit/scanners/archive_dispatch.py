@@ -1143,6 +1143,9 @@ def _make_incomplete_mxnet_symbol_routing_result(path: str, config: dict[str, An
         details={
             "format": MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT,
             "path": path,
+            "scanner": "mxnet_symbol_router",
+            "analysis_incomplete": True,
+            **detection.json_routing_details(Path(path)),
             "scan_outcome_reason": _MXNET_SYMBOL_ROUTING_INCOMPLETE_REASON,
         },
     )
