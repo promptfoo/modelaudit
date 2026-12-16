@@ -477,6 +477,14 @@ def file_metadata_for_path(result: ScanResult, path: str, *, grouped: bool = Fal
     metadata = dict(physical)
     if metadata_has_incomplete_coverage(result.metadata) or result.metadata.get("scanner_reported_failure"):
         metadata["shard_family_incomplete"] = True
+        # Only a missing-peer gap can be disproved by explicit cross-directory reconciliation.
+        if (
+            result.metadata.get("scan_outcome_reasons") == ["missing_model_shards"]
+            and not result.metadata.get("scanner_reported_failure")
+            and not result.metadata.get("operational_error")
+            and not metadata_has_incomplete_coverage(physical)
+        ):
+            metadata["scan_outcome_reasons"] = ["missing_model_shards"]
     # Only findings attributed to a known, different shard can safely be set aside.
     if metadata["analysis"]["status"] == "full" and (
         result.metadata.get("operational_error")

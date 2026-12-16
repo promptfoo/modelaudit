@@ -1831,6 +1831,7 @@ def _reconcile_cross_directory_shard_coverage(
                 metadata["scan_outcome_reason"] = remaining_reasons[0]
         else:
             metadata.pop("scan_outcome_reasons", None)
+            metadata.pop("shard_family_incomplete", None)
             if metadata.get("scan_outcome_reason") == "missing_model_shards":
                 metadata.pop("scan_outcome_reason", None)
             if metadata.get("scan_outcome") == "inconclusive":
