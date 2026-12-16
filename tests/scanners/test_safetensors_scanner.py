@@ -383,7 +383,11 @@ def test_safetensors_raised_limits_still_check_late_tensor(tmp_path: Path) -> No
     )
 
 
-def test_safetensors_limits_preserve_validation_and_cache_isolation(tmp_path: Path) -> None:
+def test_safetensors_limits_preserve_validation_and_cache_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Small standalone SafeTensors files bypass caching. Exercise the large-file path with a tiny fixture.
+    monkeypatch.setattr("modelaudit.utils.file.large_file_handler.SMALL_FILE_THRESHOLD", 1)
     path = tmp_path / "weights.safetensors"
     tensor = {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}
     header = {"a": tensor, "b": {**tensor, "data_offsets": [1, 2]}}
@@ -403,8 +407,14 @@ def test_safetensors_limits_preserve_validation_and_cache_isolation(tmp_path: Pa
         return analysis
 
     with IsolatedCacheManager(reset_cache_manager):
+        manager = get_cache_manager(str(cache), enabled=True)
+        assert manager.cache is not None
+        scope_cache_ancestor_identity_to_tree(manager.cache, tmp_path, monkeypatch)
         assert scan(2, 14)["status"] == "full"
-        assert scan(2, 14)["status"] == "full"
+        assert manager.get_stats()["cache_hits"] == 0
+        cached = scan(2, 14)
+        assert manager.get_stats()["cache_hits"] == 1
+        assert cached["status"] == "full"
         assert scan(1, 14)["status"] == "partial"
         assert scan(2, 13)["status"] == "partial"
         write_raw_safetensors(path, {"a": tensor, "b": {**tensor, "shape": [2], "data_offsets": [1, 2]}}, bytes(2))
