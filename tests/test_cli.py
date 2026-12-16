@@ -1196,6 +1196,8 @@ def test_scan_multiple_cross_directory_shards_reconciles_complete_family(
     assert result.exit_code == 0, result.output
     output = json.loads(result.stdout)
     assert output["files_scanned"] == count
+    assert len(output["file_metadata"]) == count
+    assert not any(entry.get("shard_family_incomplete") for entry in output["file_metadata"].values())
     assert output["has_errors"] is False
     assert output["success"] is True
     assert not any(
@@ -1391,6 +1393,7 @@ def test_scan_multiple_cross_directory_shards_requires_explicit_family_opt_in(tm
     assert result.exit_code == 2, result.output
     output_payload = json.loads(result.stdout)
     assert output_payload["success"] is False
+    assert all(entry.get("shard_family_incomplete") for entry in output_payload["file_metadata"].values())
     assert any(
         check.get("details", {}).get("scan_outcome_reason") == "missing_model_shards"
         for check in output_payload["checks"]

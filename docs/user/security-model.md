@@ -89,6 +89,37 @@ If files changed during analysis, rescan a stable copy including its companion
 files. If a parser is missing, check the scanner's optional dependencies in a
 trusted environment. Keep resource limits in place for untrusted models.
 
+### Per-file coverage in Python
+
+For local inputs, inspect `scan_model_directory_or_file(...).file_metadata[path]`.
+The `analysis` entry identifies the primary scanner, a status, and failed checks
+that can be matched to the report by name and location. An overlapping scanner
+or routing probe may identify itself on the failed check. Coverage and security
+findings are separate decisions.
+
+- `none` means no format analysis ran, for example on an unknown format or policy skip.
+- `partial` means a probe or scanner reported a gap. Inspect `scan_outcome_reasons`
+  and the check details. An inconclusive MXNet probe establishes no format identity.
+- `full` currently requires explicit completion of local SafeTensors structure
+  validation with all tensor offsets and sizes checked and no failed or skipped
+  checks. This describes that validation alone. It cannot establish that a model is safe.
+- `unverified` means the scanner did not provide enough evidence to certify coverage.
+
+Keep an independent inventory. Treat absent entries or absent statuses as
+unverified. Directory filters, deduplication, interruption, archive members and
+companion files can prevent a one-to-one mapping. `skip_file_types=False` disables
+the ordinary directory type filter. A completed shard can still have
+`shard_family_incomplete=true`. Require the whole family to pass before use.
+
+### SafeTensors validation budgets
+
+The Python API accepts `max_safetensors_tensors` (default 4,096, maximum 16,384)
+and `max_safetensors_json_tokens` (default 100,000, maximum 200,000) as positive
+integer keyword arguments. Increasing either budget can increase peak memory and
+CPU use. The JSON token limit applies before decoding. The reported count is the
+first value over the limit, so it may be smaller than the total. The independent
+header byte and nesting limits still apply.
+
 ## Recommended usage pattern
 
 1. Scan artifacts before loading or serving them.

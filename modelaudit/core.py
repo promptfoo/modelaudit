@@ -1831,6 +1831,7 @@ def _reconcile_cross_directory_shard_coverage(
                 metadata["scan_outcome_reason"] = remaining_reasons[0]
         else:
             metadata.pop("scan_outcome_reasons", None)
+            metadata.pop("shard_family_incomplete", None)
             if metadata.get("scan_outcome_reason") == "missing_model_shards":
                 metadata.pop("scan_outcome_reason", None)
             if metadata.get("scan_outcome") == "inconclusive":
@@ -3321,8 +3322,11 @@ def _add_directory_asset(
     grouped: bool,
 ) -> None:
     """Attach physical file metadata even when one result covers a whole shard family."""
-    combined_metadata = {**file_result.metadata, **license_metadata}
-    if grouped and "file_size" in combined_metadata:
+    combined_metadata = {
+        **core_results.file_metadata_for_path(file_result, scanned_file_path, grouped=grouped),
+        **license_metadata,
+    }
+    if grouped and ("file_size" in combined_metadata or "file_size" in file_result.metadata):
         with suppress(OSError):
             combined_metadata["file_size"] = os.path.getsize(scanned_file_path)
     if path_content_hash is not None:

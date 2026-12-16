@@ -427,6 +427,7 @@ _JSON_SIMPLE_ESCAPE_DECODED_CHARS = {
 }
 _JSON_VALUE_DELIMITERS = b",}] \t\r\n"
 _MXNET_SYMBOL_PREFIX_MAX_VALUES = 4096
+_MXNET_SYMBOL_PREFIX_MAX_DEPTH = 64
 _MXNET_SYMBOL_MAX_KEY_BYTES = 64
 _MXNET_SYMBOL_ROOT_KEYS = frozenset({"nodes", "arg_nodes", "heads"})
 _MXNET_SYMBOL_STREAM_CHUNK_BYTES = 64 * 1024
@@ -471,6 +472,7 @@ class _HFTokenizerEOFProofKey:
 class _HFTokenizerEOFProofScope:
     memo: dict[_HFTokenizerEOFProofKey, bool] = field(default_factory=dict)
     positive_digests: dict[_HFTokenizerEOFProofKey, bytes] = field(default_factory=dict)
+    routing_details: dict[str, dict[str, Any]] = field(default_factory=dict)
     stable: bool = True
 
     def validate(self) -> bool:
@@ -1898,6 +1900,12 @@ _TEKKEN_FIELDS = {
 }
 
 
+def json_routing_details(path: Path) -> dict[str, Any]:
+    """Keep bounded probe evidence with the scan that made the routing decision."""
+    scope = _HF_TOKENIZER_EOF_PROOF_SCOPE.get()
+    return scope.routing_details.setdefault(str(path), {}) if scope is not None else {}
+
+
 def _hf_tokenizer_json_eof_proves_ownership(file_path: Path) -> bool:
     """Return whether bounded streaming JSON proves exact tokenizer ownership."""
     try:
@@ -1962,6 +1970,10 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(key: _HFTokenizerEOFPro
             return (*context.path, context.pending_key)
         return (*context.path, "[]")
 
+    def reject_tekken(gate: str, keys: list[str]) -> None:
+        json_routing_details(file_path).update(tokenizer_gate=gate, tokenizer_keys=keys)
+        raise _JSONProbeInvalid
+
     def tracked_keys(path: tuple[str, ...]) -> set[str] | None:
         if path == ():
             return root_keys
@@ -2003,7 +2015,9 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(key: _HFTokenizerEOFPro
         if tekken and context.kind == "object":
             legacy_root = context.path == () and tekken_version == "v7" and context.seen_keys == {"config", "vocab"}
             if not legacy_root and context.seen_keys != _TEKKEN_FIELDS.get(context.path):
-                raise _JSONProbeInvalid
+                reject_tekken(
+                    "missing_required_keys", sorted(_TEKKEN_FIELDS[context.path] - (context.seen_keys or set()))
+                )
             if context.path == ("vocab", "[]"):
                 tekken_vocab_seen = True
         if context.path == ("model",) and model_type is not None and model_vocab_kind is not None:
@@ -2060,7 +2074,7 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(key: _HFTokenizerEOFPro
             context.mode = "colon"
             return
         if tekken and key not in _TEKKEN_FIELDS[context.path]:
-            raise _JSONProbeInvalid
+            reject_tekken("unexpected_key", [key])
         if context.seen_keys is not None:
             if key in context.seen_keys or len(context.seen_keys) >= _HF_TOKENIZER_STREAM_MAX_TRACKED_KEYS:
                 raise _JSONProbeInvalid
@@ -2081,15 +2095,15 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(key: _HFTokenizerEOFPro
             if string_path == ("vocab", "[]", "token_bytes") and not (
                 len(value) % 4 == 0 and re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", value)
             ):
-                raise _JSONProbeInvalid
+                reject_tekken("invalid_token_bytes", ["token_bytes"])
             if string_path == ("config", "version"):
                 if not re.fullmatch(r"v[0-9]+", value):
-                    raise _JSONProbeInvalid
+                    reject_tekken("invalid_version", ["version"])
                 tekken_version = value
             if string_path == ("config", "pattern") and any(
                 marker in value for marker in _JSON_PROBE_TEMPLATE_INDICATORS
             ):
-                raise _JSONProbeInvalid
+                reject_tekken("template_indicator", ["pattern"])
         if string_path == ("model", "type"):
             model_type = value if value in _HF_TOKENIZER_MODEL_TYPES else None
         if (
@@ -2116,7 +2130,7 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(key: _HFTokenizerEOFPro
             else:
                 markers = b"0123456789"
             if byte not in markers:
-                raise _JSONProbeInvalid
+                reject_tekken("unexpected_value_type", [field])
             return
         if path in {("model",)} and byte != ord("{"):
             raise _JSONProbeInvalid
@@ -2310,6 +2324,8 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(key: _HFTokenizerEOFPro
             current_stat = file_path.stat()
             current_change_token = _hf_tokenizer_file_change_token(key.path, current_stat)
     except (OSError, UnicodeDecodeError, _JSONProbeInvalid):
+        if tekken:
+            json_routing_details(file_path).setdefault("tokenizer_gate", "schema_or_read_failure")
         return False
 
     owns_tokenizer = (
@@ -2455,6 +2471,7 @@ def _detect_mxnet_symbol_prefix_route(
     sample_is_prefix: bool = True,
     fail_closed_without_hint: bool = False,
     enforce_value_budget: bool = True,
+    diagnostics: dict[str, Any] | None = None,
 ) -> str | None:
     """Return a definite or bounded-inconclusive MXNet JSON route."""
 
@@ -2477,6 +2494,17 @@ def _detect_mxnet_symbol_prefix_route(
     saw_direct_node_object = False
     saw_direct_node_contract = False
     parsed_values = 0
+
+    def note_stop(reason: str, limit: int | None = None) -> None:
+        if diagnostics is not None:
+            diagnostics.update(
+                probe_stop=reason,
+                probe_bytes=len(prefix),
+                values_visited=parsed_values,
+                mxnet_hint_seen=saw_mxnet_routing_hint(),
+            )
+            if limit is not None:
+                diagnostics["probe_limit"] = limit
 
     def saw_mxnet_routing_hint() -> bool:
         visible_graph_arrays = root_array_keys & {"nodes", "arg_nodes", "heads"}
@@ -2576,8 +2604,8 @@ def _detect_mxnet_symbol_prefix_route(
 
     def parse_array(offset: int, depth: int, *, nodes_array: bool = False) -> int:
         nonlocal saw_direct_node_object
-        if depth > 64:
-            raise BoundedJSON
+        if depth > _MXNET_SYMBOL_PREFIX_MAX_DEPTH:
+            raise BoundedJSON(depth)
         offset = skip_whitespace(offset + 1)
         if offset >= len(prefix):
             raise IncompleteJSON
@@ -2602,8 +2630,8 @@ def _detect_mxnet_symbol_prefix_route(
 
     def parse_object(offset: int, depth: int, *, root: bool = False, direct_node: bool = False) -> int:
         nonlocal saw_direct_node_contract, saw_root_nodes_key
-        if depth > 64:
-            raise BoundedJSON
+        if depth > _MXNET_SYMBOL_PREFIX_MAX_DEPTH:
+            raise BoundedJSON(depth)
         direct_node_string_keys: set[str] = set()
         offset = skip_whitespace(offset + 1)
         if offset >= len(prefix):
@@ -2643,11 +2671,16 @@ def _detect_mxnet_symbol_prefix_route(
     try:
         root_offset = skip_whitespace(0)
         if root_offset >= len(prefix):
+            note_stop("byte_limit", MXNET_SYMBOL_SIGNATURE_READ_BYTES)
             return MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT if sample_is_prefix and fail_closed_without_hint else None
         if prefix[root_offset] != ord("{"):
             return None
         parse_object(root_offset, 0, root=True)
     except IncompleteJSON:
+        note_stop(
+            "byte_limit" if sample_is_prefix else "incomplete_json",
+            MXNET_SYMBOL_SIGNATURE_READ_BYTES if sample_is_prefix else None,
+        )
         if {"nodes", "arg_nodes", "heads"} <= root_array_keys and saw_direct_node_contract:
             return "mxnet"
         if saw_mxnet_routing_hint():
@@ -2656,6 +2689,7 @@ def _detect_mxnet_symbol_prefix_route(
             return None
         return MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT if fail_closed_without_hint else None
     except ValueBudgetExceeded:
+        note_stop("value_limit", _MXNET_SYMBOL_PREFIX_MAX_VALUES)
         if {"nodes", "arg_nodes", "heads"} <= root_array_keys and saw_direct_node_contract:
             return "mxnet"
         if not sample_is_prefix and not fail_closed_without_hint:
@@ -2666,6 +2700,7 @@ def _detect_mxnet_symbol_prefix_route(
                 sample_is_prefix=False,
                 fail_closed_without_hint=False,
                 enforce_value_budget=False,
+                diagnostics=diagnostics,
             )
             if rescanned_route == "mxnet" and inspect_mxnet_symbol_root_keys(BytesIO(prefix)):
                 return MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT
@@ -2673,7 +2708,10 @@ def _detect_mxnet_symbol_prefix_route(
         return (
             MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT if saw_mxnet_routing_hint() or fail_closed_without_hint else None
         )
-    except BoundedJSON:
+    except BoundedJSON as error:
+        note_stop("depth_limit", _MXNET_SYMBOL_PREFIX_MAX_DEPTH)
+        if diagnostics is not None:
+            diagnostics["probe_depth"] = error.args[0]
         if {"nodes", "arg_nodes", "heads"} <= root_array_keys and saw_direct_node_contract:
             return "mxnet"
         if not sample_is_prefix:
@@ -2682,6 +2720,7 @@ def _detect_mxnet_symbol_prefix_route(
             MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT if saw_mxnet_routing_hint() or fail_closed_without_hint else None
         )
     except InvalidJSON:
+        note_stop("invalid_json")
         if {"nodes", "arg_nodes", "heads"} <= root_array_keys and saw_direct_node_contract:
             return "mxnet"
         if saw_mxnet_routing_hint():
@@ -2734,12 +2773,14 @@ def detect_mxnet_symbol_content_route(path: str | Path) -> str | None:
         return _detect_mxnet_symbol_prefix_route(
             prefix[:MXNET_SYMBOL_SIGNATURE_READ_BYTES],
             fail_closed_without_hint=True,
+            diagnostics=json_routing_details(file_path),
         )
 
     return _detect_mxnet_symbol_prefix_route(
         prefix,
         sample_is_prefix=False,
         fail_closed_without_hint=is_disguised_non_json,
+        diagnostics=json_routing_details(file_path),
     )
 
 

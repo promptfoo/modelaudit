@@ -2944,6 +2944,7 @@ def test_directory_scan_preserves_per_shard_sizes(
     def fake_scan_file(path: str, config: dict[str, Any] | None = None) -> ScanResult:
         result = _mock_sharded_scan_result(family_size)
         result.metadata["file_size"] = family_size
+        result.metadata["tensor_count"] = 12
         return result
 
     monkeypatch.setattr(core_module, "scan_file", fake_scan_file)
@@ -2953,6 +2954,10 @@ def test_directory_scan_preserves_per_shard_sizes(
     expected_sizes = {str(shard): shard.stat().st_size for shard in shards}
     assert {path: metadata.file_size for path, metadata in result.file_metadata.items()} == expected_sizes
     assert {asset.path: asset.size for asset in result.assets} == expected_sizes
+    # No per-shard evidence was returned, so family totals must not be attributed to each file.
+    for entry in result.file_metadata.values():
+        assert entry.get("tensor_count") is None
+        assert entry["analysis"]["status"] == "unverified"
 
 
 def test_directory_scan_rejects_shard_siblings_outside_scan_root(
@@ -10662,6 +10667,63 @@ def test_scan_file_fails_closed_for_renamed_mxnet_shadowed_nodes(tmp_path: Path)
         check.name == "MXNet Symbol JSON Analysis" and check.details.get("duplicate_root_keys") == ["nodes"]
         for check in result.checks
     )
+
+
+def test_analysis_does_not_infer_completion_from_success_or_byte_count(tmp_path: Path) -> None:
+    path = tmp_path / "weights.safetensors"
+    _write_minimal_safetensors(path)
+    excluded = scan_model_directory_or_file(str(path), exclude_scanners=["safetensors"], cache_enabled=False)
+    assert excluded.success and excluded.bytes_scanned == path.stat().st_size
+    assert excluded.file_metadata[str(path)]["analysis"]["status"] == "none"
+    archive = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.write(path, path.name)
+        bundle.writestr("opaque.unknown", bytes([18, 0, 3, 4, 255, 0, 2]))
+    wrapped = scan_model_directory_or_file(str(archive), cache_enabled=False)
+    assert wrapped.file_metadata[str(archive)]["analysis"]["status"] != "full"
+
+
+def test_unknown_format_has_no_format_analysis(tmp_path: Path) -> None:
+    path = tmp_path / "opaque.unknown"
+    path.write_bytes(bytes([18, 0, 3, 4, 255, 0, 2]))
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert result.success
+    assert result.file_metadata[str(path)]["analysis"] == {"status": "none", "scanner": "unknown", "failed_checks": []}
+
+
+@pytest.mark.parametrize(
+    ("body", "stop", "limit"),
+    [
+        ('"x"' + " " * 256, "byte_limit", 128),
+        ("[1,2,3,4,5]" + " " * 256, "value_limit", 4),
+        ("[[[[0]]]]" + " " * 256, "depth_limit", 4),
+    ],
+)
+def test_tekken_routing_retains_gate_and_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str, stop: str, limit: int
+) -> None:
+    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 128)
+    monkeypatch.setattr(file_detection, "_MXNET_SYMBOL_PREFIX_MAX_VALUES", 4)
+    monkeypatch.setattr(file_detection, "_MXNET_SYMBOL_PREFIX_MAX_DEPTH", 4)
+    path = tmp_path / "tekken.json"
+    path.write_text('{"extension_field":' + body + ',"nodes":[{"op":"Custom","name":"late"}],"heads":[[0,0,0]]}')
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
+    check = next(check for check in result.checks if check.name == "MXNet Symbol Routing")
+    assert check.details["probe_stop"] == stop
+    assert check.details["probe_limit"] == limit
+    assert check.details["probe_bytes"] == 128
+    if stop == "depth_limit":
+        assert check.details["probe_depth"] > limit
+    if stop == "value_limit":
+        assert check.details["values_visited"] == limit + 1
+    assert check.details["mxnet_hint_seen"] is False
+    assert check.details["tokenizer_gate"] == "unexpected_key"
+    assert check.details["tokenizer_keys"] == ["extension_field"]
+    analysis = result.file_metadata[str(path)]["analysis"]
+    assert analysis["status"] == "partial"
+    assert analysis["failed_checks"][0]["scanner"] == "mxnet_symbol_router"
+    assert not result.success and not result.has_errors
+    assert determine_exit_code(result) == 2
 
 
 def test_scan_file_fails_closed_for_renamed_oversized_mxnet_symbol_prefix(

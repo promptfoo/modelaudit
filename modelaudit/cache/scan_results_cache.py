@@ -45,6 +45,7 @@ _CAPTURE_REPOSITORY_SCAN_ROOT: ContextVar[Path | None] = ContextVar(
 )
 
 _CALL_GRAPH_SOURCE_FINGERPRINTS_KEY = "call_graph_source_fingerprints"
+_CACHE_PRIVATE_KEYS = (_CALL_GRAPH_SOURCE_FINGERPRINTS_KEY, "shard_metadata", "safetensors_structure_validated")
 _CALL_GRAPH_READ_FINGERPRINT_MAX_BYTES = 4 * 1024 * 1024
 _MAX_SOURCE_FINGERPRINT_CANDIDATES = 4096
 _MAX_SOURCE_MODULE_NAME_CHARS = 4096
@@ -764,18 +765,19 @@ class ScanResultsCache:
             return result
 
         cache_metadata = cache_entry.get("cache_metadata")
-        fingerprint_metadata = (
-            cache_metadata.get(_CALL_GRAPH_SOURCE_FINGERPRINTS_KEY) if isinstance(cache_metadata, dict) else None
-        )
-        if fingerprint_metadata is None:
-            fingerprint_metadata = public_fingerprint_metadata
-        if fingerprint_metadata is None:
-            return result
-        private_metadata = result.get("_private_metadata")
-        result["_private_metadata"] = {
-            **(private_metadata if isinstance(private_metadata, dict) else {}),
-            _CALL_GRAPH_SOURCE_FINGERPRINTS_KEY: fingerprint_metadata,
+        restored = {
+            key: cache_metadata[key]
+            for key in _CACHE_PRIVATE_KEYS
+            if isinstance(cache_metadata, dict) and cache_metadata.get(key) is not None
         }
+        if public_fingerprint_metadata is not None:
+            restored.setdefault(_CALL_GRAPH_SOURCE_FINGERPRINTS_KEY, public_fingerprint_metadata)
+        if restored:
+            private_metadata = result.get("_private_metadata")
+            result["_private_metadata"] = {
+                **(private_metadata if isinstance(private_metadata, dict) else {}),
+                **restored,
+            }
         return result
 
     def store_result(
@@ -871,14 +873,11 @@ class ScanResultsCache:
 
             mtime_ns = getattr(file_stat, "st_mtime_ns", int(file_stat.st_mtime * 1_000_000_000))
             private_metadata = scan_result.get("_private_metadata") if isinstance(scan_result, dict) else None
-            fingerprint_metadata = (
-                private_metadata.get(_CALL_GRAPH_SOURCE_FINGERPRINTS_KEY)
-                if isinstance(private_metadata, dict)
-                else None
-            )
-            cache_private_metadata = (
-                {_CALL_GRAPH_SOURCE_FINGERPRINTS_KEY: fingerprint_metadata} if fingerprint_metadata is not None else {}
-            )
+            cache_private_metadata = {
+                key: private_metadata[key]
+                for key in _CACHE_PRIVATE_KEYS
+                if isinstance(private_metadata, dict) and private_metadata.get(key) is not None
+            }
             persisted_scan_result = dict(scan_result)
             persisted_scan_result.pop("_private_metadata", None)
 

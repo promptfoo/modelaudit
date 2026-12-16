@@ -79,6 +79,8 @@ def _metadata_has_incomplete_coverage(metadata: Any, *, allow_bare_analysis_inco
     """Return True when metadata identifies incomplete scan coverage."""
     if _metadata_has_scan_outcome(metadata, INCONCLUSIVE_SCAN_OUTCOME):
         return True
+    if _metadata_value(metadata, "shard_family_incomplete") is True:
+        return True
     if allow_bare_analysis_incomplete and _metadata_value(metadata, "analysis_incomplete") is True:
         return True
     reason = _metadata_value(metadata, "scan_outcome_reason")
