@@ -366,6 +366,44 @@ def test_critical_sibling_preserves_valid_shard_coverage(tmp_path: Path) -> None
             assert any(check["name"] == "Tensor Size Consistency Check" for check in analysis["failed_checks"])
 
 
+@pytest.mark.parametrize("shard_count", [1, 2])
+@pytest.mark.parametrize("spelling", ["relative", "leading_dot", "embedded_dot", "parent", "absolute"])
+def test_direct_shard_path_spellings_preserve_physical_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shard_count: int, spelling: str
+) -> None:
+    folder = tmp_path / "model"
+    folder.mkdir()
+    (folder / "sub").mkdir()
+    paths = [folder / f"model-{index:05d}-of-{shard_count:05d}.safetensors" for index in range(1, shard_count + 1)]
+    for count, path in enumerate(paths, start=1):
+        header = {f"t{i}": {"dtype": "U8", "shape": [1], "data_offsets": [i, i + 1]} for i in range(count)}
+        write_raw_safetensors(path, header, bytes(count))
+    monkeypatch.chdir(tmp_path)
+
+    for count, path in enumerate(paths, start=1):
+        target = {
+            "relative": f"model/{path.name}",
+            "leading_dot": f"./model/{path.name}",
+            "embedded_dot": f"model/./{path.name}",
+            "parent": f"model/sub/../{path.name}",
+            "absolute": str(path),
+        }[spelling]
+        result = scan_model_directory_or_file(target, cache_enabled=False)
+
+        assert result.success and determine_exit_code(result) == 0
+        assert set(result.file_metadata) == {target}
+        metadata = result.model_dump(mode="json")["file_metadata"][target]
+        assert metadata["analysis"] == {"status": "full", "scanner": "safetensors", "failed_checks": []}
+        assert not metadata.get("shard_family_incomplete")
+        assert metadata["tensor_count"] == count
+        assert metadata["file_size"] == path.stat().st_size
+        assert metadata["file_hashes"]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert len(result.assets) == 1
+        assert result.assets[0].path == target
+        assert result.assets[0].size == path.stat().st_size
+        assert result.assets[0].tensors == [f"t{i}" for i in range(count)]
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Windows bypasses the shard cache without reliable sibling identity")
 def test_cached_directory_preserves_each_safetensors_shard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     folder = tmp_path / "model"

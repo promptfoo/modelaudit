@@ -463,7 +463,10 @@ def file_metadata_for_path(result: ScanResult, path: str, *, grouped: bool = Fal
         return {**result.metadata, "analysis": file_analysis(result)}
 
     # Scanning a single named shard also expands its siblings.
-    key = path if path in shards else os.path.abspath(path)
+    # Match discovery's lexical Path spelling without resolving symlinks or "..".
+    key = path if path in shards else str(Path(path))
+    if key not in shards:
+        key = os.path.abspath(path)
     physical = shards.get(key)
     if physical is None:
         # A missing worker result cannot inherit a sibling's hash or validation.
