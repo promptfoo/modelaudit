@@ -3421,6 +3421,31 @@ def test_expanded_trusted_storage_probe_preserves_short_frame_probe(tmp_path: Pa
     ]
 
 
+@pytest.mark.parametrize("tail", [b"\0", b"cos\nsystem\n(S'inert'\ntR."])
+def test_trusted_storage_probe_charges_nonzero_tail_after_whole_nul_chunk(tmp_path: Path, tail: bytes) -> None:
+    prefix = b"N.".ljust(package_api._PICKLE_DISCOVERY_PADDING_PROBE_BYTES, b"\0")
+    remaining = bytes(package_api._PICKLE_DISCOVERY_NUL_PADDING_VERIFY_CHUNK_BYTES) + tail
+    archive_path = tmp_path / "padded.pt"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("archive/data/0", prefix + remaining)
+
+    probe_budget = [package_api._PICKLE_DISCOVERY_SHORT_PROBE_BYTES + len(prefix) + len(remaining)]
+    verify_budget = [len(remaining)]
+    with zipfile.ZipFile(archive_path) as archive:
+        discovered = package_api._trusted_storage_zip_entry_looks_like_pickle(
+            archive,
+            archive.getinfo("archive/data/0"),
+            probe_budget,
+            float("inf"),
+            nul_padding_verify_bytes_remaining=verify_budget,
+            max_probe_bytes=package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES,
+        )
+
+    assert discovered == (tail != b"\0")
+    assert verify_budget == [0]
+    assert probe_budget == ([0] if discovered else [len(remaining)])
+
+
 def test_expanded_trusted_storage_probe_fails_closed_for_unread_headerless_padding(tmp_path: Path) -> None:
     storage = b"C\x01x." + (b" " * (package_api._PICKLE_DISCOVERY_PADDING_PROBE_BYTES + 1))
     archive_path = tmp_path / "headerless-padding-storage.pt"

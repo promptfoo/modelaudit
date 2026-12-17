@@ -1216,8 +1216,6 @@ def _trusted_storage_zip_entry_looks_like_pickle(
     defer_expanded_probe: list[bool] | None = None,
     defer_padding_probe: list[bool] | None = None,
 ) -> bool:
-    if nul_padding_verify_bytes_remaining is None:
-        nul_padding_verify_bytes_remaining = [_PICKLE_DISCOVERY_NUL_PADDING_VERIFY_BUDGET_BYTES]
     size = entry.file_size
     expanded = max_probe_bytes > _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
     prefix = _read_zip_entry_probe(archive, entry, _PICKLE_DISCOVERY_SHORT_PROBE_BYTES, probe_bytes_remaining, deadline)
@@ -1341,102 +1339,86 @@ def _trusted_storage_zip_entry_looks_like_pickle(
     if not partial or len(sample) < _PICKLE_DISCOVERY_LONG_PROBE_BYTES:
         return False
 
-    def nul_padding_requires_scan(padded_sample: bytes) -> bool:
-        if not _trivial_complete_pickle_prefix_has_only_nul_padding(padded_sample):
-            raise ValueError("trusted PyTorch storage padding probe limit reached")
-        if size > len(padded_sample):
-            padded_sample = _verified_nul_padding_storage_probe_sample(
-                archive,
-                entry,
-                padded_sample,
-                len(padded_sample),
-                probe_bytes_remaining,
-                nul_padding_verify_bytes_remaining,
-                deadline,
-            )
-        if frame_first and _frame_first_trusted_storage_probe_should_scan(padded_sample):
-            return True
-        if not frame_first and _proto0_or_1_trusted_storage_probe_should_scan(
-            padded_sample,
-            sample_is_prefix=False,
-        ):
-            return True
-        if _trivial_complete_pickle_prefix_has_only_padding(padded_sample):
-            return False
-        raise ValueError("trusted PyTorch storage padding probe limit reached")
-
-    if _trivial_complete_pickle_prefix_has_only_padding(sample):
+    # Widen a padded prefix before verifying the remaining NUL padding.
+    # Other incomplete probes must fail closed if they still need more data.
+    padded = _trivial_complete_pickle_prefix_has_only_padding(sample)
+    if padded:
         if defer_padding_probe is not None:
             defer_padding_probe[0] = True
             return False
-        padding_probe_bytes = min(size, _PICKLE_DISCOVERY_PADDING_PROBE_BYTES)
-        if padding_probe_bytes > len(sample):
-            sample = _read_zip_entry_probe(archive, entry, padding_probe_bytes, probe_bytes_remaining, deadline)
-            if frame_first and _frame_first_trusted_storage_probe_should_scan(sample):
-                return True
-            if not frame_first and _proto0_or_1_trusted_storage_probe_should_scan(
-                sample,
-                sample_is_prefix=size > len(sample),
-            ):
+        padding_bytes = min(size, _PICKLE_DISCOVERY_PADDING_PROBE_BYTES)
+        if padding_bytes > len(sample):
+            sample = _read_zip_entry_probe(archive, entry, padding_bytes, probe_bytes_remaining, deadline)
+            if frame_first:
+                if _frame_first_trusted_storage_probe_should_scan(sample):
+                    return True
+            elif _proto0_or_1_trusted_storage_probe_should_scan(sample, sample_is_prefix=size > len(sample)):
                 return True
             if size <= len(sample):
                 return False
-            if _trivial_complete_pickle_prefix_has_only_padding(sample):
-                return nul_padding_requires_scan(sample)
-    if len(sample) >= _PICKLE_DISCOVERY_LONG_PROBE_BYTES and _proto0_or_1_trusted_storage_probe_needs_expanded_sample(
-        sample, entry_size=size
-    ):
-        if _trivial_complete_pickle_prefix_has_only_padding(sample):
-            return nul_padding_requires_scan(sample)
-        raise ValueError("trusted PyTorch storage prefix exceeds pickle discovery probe")
-    return False
+            padded = _trivial_complete_pickle_prefix_has_only_padding(sample)
+
+    if not padded:
+        if len(sample) < _PICKLE_DISCOVERY_LONG_PROBE_BYTES:
+            return False
+        if _proto0_or_1_trusted_storage_probe_needs_expanded_sample(sample, entry_size=size):
+            raise ValueError("trusted PyTorch storage prefix exceeds pickle discovery probe")
+        return False
+    return _nul_padding_requires_scan(
+        archive, entry, sample, probe_bytes_remaining, nul_padding_verify_bytes_remaining, deadline, frame_first
+    )
 
 
-def _verified_nul_padding_storage_probe_sample(
+def _nul_padding_requires_scan(
     archive: zipfile.ZipFile,
     entry: zipfile.ZipInfo,
     sample: bytes,
-    verified_prefix_bytes: int,
     probe_bytes_remaining: list[int],
-    nul_padding_verify_bytes_remaining: list[int],
+    nul_padding_verify_bytes_remaining: list[int] | None,
     deadline: float,
-) -> bytes:
-    remaining_bytes = max(entry.file_size - verified_prefix_bytes, 0)
+    frame_first: bool,
+) -> bool:
+    """Verify skipped padding in bounded reads. Retain the tail only on the first nonzero byte."""
+    if not _trivial_complete_pickle_prefix_has_only_nul_padding(sample):
+        raise ValueError("trusted PyTorch storage padding probe limit reached")
+    if nul_padding_verify_bytes_remaining is None:
+        nul_padding_verify_bytes_remaining = [_PICKLE_DISCOVERY_NUL_PADDING_VERIFY_BUDGET_BYTES]
+    remaining_bytes = entry.file_size - len(sample)
     if remaining_bytes > nul_padding_verify_bytes_remaining[0]:
         raise _PytorchZipNulPaddingVerificationBudgetExceeded(
             "trusted PyTorch storage NUL padding verification budget exceeded"
         )
-    if remaining_bytes == 0:
-        return sample
-
     nul_padding_verify_bytes_remaining[0] -= remaining_bytes
-    retained_chunks: list[bytes] = []
-    verified_nul_tail_bytes = 0
+    retained: list[bytes] = []
     with archive.open(entry, "r") as member:
-        member.seek(verified_prefix_bytes)
-        bytes_left = remaining_bytes
-        while bytes_left > 0:
+        member.seek(len(sample))
+        left = remaining_bytes
+        while left > 0:
             _check_pytorch_zip_deadline(deadline)
-            chunk = member.read(min(_PICKLE_DISCOVERY_NUL_PADDING_VERIFY_CHUNK_BYTES, bytes_left))
+            chunk = member.read(min(_PICKLE_DISCOVERY_NUL_PADDING_VERIFY_CHUNK_BYTES, left))
             _check_pytorch_zip_deadline(deadline)
             if not chunk:
                 raise ValueError("trusted PyTorch storage padding probe limit reached")
-            if retained_chunks:
-                retained_chunks.append(chunk)
-            elif chunk.rstrip(b"\x00"):
+            if not retained and chunk.rstrip(b"\x00"):
                 if remaining_bytes > probe_bytes_remaining[0]:
                     raise _PickleDiscoveryProbeBudgetExceeded
                 probe_bytes_remaining[0] -= remaining_bytes
-                if verified_nul_tail_bytes:
-                    retained_chunks.append(b"\x00" * verified_nul_tail_bytes)
-                    verified_nul_tail_bytes = 0
-                retained_chunks.append(chunk)
-            else:
-                verified_nul_tail_bytes += len(chunk)
-            bytes_left -= len(chunk)
-    if retained_chunks:
-        return sample + b"".join(retained_chunks)
-    return sample
+                retained = [sample, bytes(remaining_bytes - left)]
+            if retained:
+                retained.append(chunk)
+            left -= len(chunk)
+
+    if retained:
+        sample = b"".join(retained)
+        retained.clear()
+    if frame_first:
+        if _frame_first_trusted_storage_probe_should_scan(sample):
+            return True
+    elif _proto0_or_1_trusted_storage_probe_should_scan(sample, sample_is_prefix=False):
+        return True
+    if _trivial_complete_pickle_prefix_has_only_padding(sample):
+        return False
+    raise ValueError("trusted PyTorch storage padding probe limit reached")
 
 
 def _binary_pickle_probe_should_scan(sample: bytes, *, sample_is_prefix: bool) -> bool:
