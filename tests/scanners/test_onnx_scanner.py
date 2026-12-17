@@ -1008,6 +1008,34 @@ def test_onnx_scanner_repeated_custom_domain_nodes_emit_one_domain_check(tmp_pat
     assert len([issue for issue in result.issues if issue.rule_code == "S1111"]) == 1
 
 
+def test_onnx_mixed_operator_groups_preserve_python_findings_at_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(onnx_scanner_module, "_ONNX_RESULT_MAX_DISTINCT_GROUPS", 2)
+    path = create_onnx_model_with_explicit_custom_operator_identities(
+        tmp_path,
+        [
+            ("", "custom_op", "fast", "first"),
+            ("com.vendor", "Kernel", "", "second"),
+            ("other.vendor", "PythonOp", "", "beyond_limit"),
+            ("", "custom_op", "fast", "repeat"),
+        ],
+    )
+
+    result = OnnxScanner(config={"onnx_raw_detector_max_bytes": 1}).scan(str(path))
+
+    domain, explicit = _failed_checks(result, "Custom Operator Domain Check")
+    assert domain.details["domain"] == "com.vendor"
+    assert explicit.details["operator_identity"] == {"domain": "", "op_type": "custom_op", "overload": "fast"}
+    assert explicit.details["occurrence_count"] == 2
+    assert result.metadata["custom_domains"] == ["com.vendor"]
+    assert _failed_checks(result, "ONNX Result Reporting Coverage")[0].details["omitted_count"] == 1
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    python_check = _failed_checks(result, "Python Operator Detection")[0]
+    assert python_check.severity == IssueSeverity.CRITICAL
+    assert python_check.details["op_type"] == "PythonOp"
+
+
 def test_onnx_scanner_custom_domain_aggregate_reports_distinct_operator_identities(tmp_path: Path) -> None:
     custom_nodes = [
         ("com.vendor", "KernelA", "fast", "kernel_a_fast"),
