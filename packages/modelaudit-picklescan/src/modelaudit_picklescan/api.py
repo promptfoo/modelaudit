@@ -6,6 +6,7 @@ import ast
 import base64
 import binascii
 import codecs
+import functools
 import hashlib
 import io
 import os
@@ -115,6 +116,9 @@ _PROTO0_1_PREFIX_TRUNCATION_ERROR_PREFIXES = (
 )
 _PICKLE_FRAME_OPCODE_BYTES = 9
 _PICKLE_INCOMPLETE_FRAME_MIN_PAYLOAD_OPCODES = 4
+_PICKLE_NUMBER_OPCODES = frozenset(
+    {"BININT", "BININT1", "BININT2", "INT", "LONG", "LONG1", "LONG4", "FLOAT", "BINFLOAT"}
+)
 _PROTO0_1_TRIVIAL_LEADING_OPCODES = frozenset(
     {
         "MARK",
@@ -124,15 +128,7 @@ _PROTO0_1_TRIVIAL_LEADING_OPCODES = frozenset(
         "EMPTY_LIST",
         "EMPTY_DICT",
         "LIST",
-        "INT",
-        "BININT",
-        "BININT1",
-        "BININT2",
-        "LONG",
-        "LONG1",
-        "LONG4",
-        "FLOAT",
-        "BINFLOAT",
+        *_PICKLE_NUMBER_OPCODES,
         "NONE",
         "NEWTRUE",
         "NEWFALSE",
@@ -1207,35 +1203,24 @@ def _trusted_storage_zip_entry_looks_like_pickle(
 ) -> bool:
     if nul_padding_verify_bytes_remaining is None:
         nul_padding_verify_bytes_remaining = [_PICKLE_DISCOVERY_NUL_PADDING_VERIFY_BUDGET_BYTES]
-    prefix = _read_zip_entry_probe(
-        archive,
-        entry,
-        _PICKLE_DISCOVERY_SHORT_PROBE_BYTES,
-        probe_bytes_remaining,
-        deadline,
-    )
+    size = entry.file_size
+    expanded = max_probe_bytes > _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
+    prefix = _read_zip_entry_probe(archive, entry, _PICKLE_DISCOVERY_SHORT_PROBE_BYTES, probe_bytes_remaining, deadline)
     if not prefix:
         return False
-    is_frame_first_candidate = prefix.startswith(_PICKLE_FRAME_OPCODE)
-    is_binary_pickle_candidate = prefix.startswith(_PICKLE_BINARY_PROTOCOL_PREFIXES)
-    is_headerless_binary_pickle_candidate = (
-        not is_binary_pickle_candidate
-        and not is_frame_first_candidate
+    frame_first = prefix.startswith(_PICKLE_FRAME_OPCODE)
+    binary = prefix.startswith(_PICKLE_BINARY_PROTOCOL_PREFIXES)
+    headerless = (
+        not binary
+        and not frame_first
         and prefix[0] in _HEADERLESS_BINARY_PICKLE_START_BYTES
-        and _headerless_binary_byte_literal_has_possible_size(prefix, entry_size=entry.file_size)
+        and _headerless_binary_byte_literal_has_possible_size(prefix, entry_size=size)
     )
-    if (
-        not is_binary_pickle_candidate
-        and not is_headerless_binary_pickle_candidate
-        and not is_frame_first_candidate
-        and prefix[0] not in _PROTO0_1_START_BYTES
-    ):
+    if not binary and not headerless and not frame_first and prefix[0] not in _PROTO0_1_START_BYTES:
         return False
-    if max_probe_bytes > _TRUSTED_STORAGE_PICKLE_PROBE_BYTES:
+    if expanded:
         if _has_complete_pickle_stream_without_frame_stop_overrun(prefix) and not (
-            is_headerless_binary_pickle_candidate
-            and entry.file_size > len(prefix)
-            and _complete_headerless_byte_literal_prefix_has_only_padding(prefix)
+            headerless and size > len(prefix) and _complete_headerless_byte_literal_prefix_has_only_padding(prefix)
         ):
             return True
         try:
@@ -1244,14 +1229,14 @@ def _trusted_storage_zip_entry_looks_like_pickle(
         except ValueError as error:
             message = str(error).lower()
             if "opcode" in message and "unknown" in message:
-                sample_is_prefix = entry.file_size > len(prefix)
-                if is_binary_pickle_candidate:
+                sample_is_prefix = size > len(prefix)
+                if binary:
                     return _binary_pickle_probe_should_scan(
                         prefix, sample_is_prefix=sample_is_prefix
                     ) or _looks_like_binary_pickle_prefix(prefix, sample_is_prefix=sample_is_prefix)
-                if is_headerless_binary_pickle_candidate:
+                if headerless:
                     return _raw_nested_binary_candidate_should_scan(prefix, candidate_is_prefix=sample_is_prefix)
-                if not is_frame_first_candidate:
+                if not frame_first:
                     return _proto0_or_1_trusted_storage_probe_should_scan(
                         prefix, sample_is_prefix=sample_is_prefix
                     ) or _looks_like_proto0_or_1_pickle(prefix, sample_is_prefix=sample_is_prefix)
@@ -1261,115 +1246,90 @@ def _trusted_storage_zip_entry_looks_like_pickle(
             pass
 
     sample = prefix
-    if entry.file_size > len(prefix):
+    if size > len(prefix):
         probe_bytes = max_probe_bytes
         if (
-            max_probe_bytes > _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
-            and entry.file_size > max_probe_bytes
+            expanded
+            and size > max_probe_bytes
             and (
                 _trivial_complete_pickle_prefix_has_only_padding(prefix)
                 or _complete_headerless_byte_literal_prefix_has_only_padding(prefix)
             )
             and defer_padding_probe is None
         ):
-            padding_probe_bytes = min(entry.file_size, _PICKLE_DISCOVERY_PADDING_PROBE_BYTES)
+            padding_probe_bytes = min(size, _PICKLE_DISCOVERY_PADDING_PROBE_BYTES)
             if padding_probe_bytes <= probe_bytes_remaining[0]:
                 probe_bytes = padding_probe_bytes
-        sample = _read_zip_entry_probe(
-            archive,
-            entry,
-            probe_bytes,
-            probe_bytes_remaining,
-            deadline,
-        )
+        sample = _read_zip_entry_probe(archive, entry, probe_bytes, probe_bytes_remaining, deadline)
     # Widening a probe can flip sample_is_prefix. Recheck the short view in
     # this frame so the recursive text proof has the same stack budget as before.
-    expanded = max_probe_bytes > _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
     short_sample = sample[:_TRUSTED_STORAGE_PICKLE_PROBE_BYTES]
-    if is_binary_pickle_candidate:
+    partial = size > len(sample)
+    short_partial = size > len(short_sample)
+    if binary:
         return (
-            _binary_pickle_probe_should_scan(sample, sample_is_prefix=entry.file_size > len(sample))
-            or (
-                expanded
-                and _binary_pickle_probe_should_scan(short_sample, sample_is_prefix=entry.file_size > len(short_sample))
-            )
-            or (expanded and _looks_like_binary_pickle_prefix(sample, sample_is_prefix=entry.file_size > len(sample)))
+            _binary_pickle_probe_should_scan(sample, sample_is_prefix=partial)
+            or (expanded and _binary_pickle_probe_should_scan(short_sample, sample_is_prefix=short_partial))
+            or (expanded and _looks_like_binary_pickle_prefix(sample, sample_is_prefix=partial))
         )
-    if is_headerless_binary_pickle_candidate:
-        should_scan = (
-            _raw_nested_binary_candidate_should_scan(
-                sample,
-                candidate_is_prefix=entry.file_size > len(sample),
-            )
-            or _raw_nested_binary_candidate_should_scan(
-                short_sample,
-                candidate_is_prefix=entry.file_size > len(short_sample),
-            )
+    if headerless:
+        if (
+            _raw_nested_binary_candidate_should_scan(sample, candidate_is_prefix=partial)
+            or _raw_nested_binary_candidate_should_scan(short_sample, candidate_is_prefix=short_partial)
             or _headerless_extension_candidate_should_scan_trusted_storage_sample(sample)
             or _headerless_extension_candidate_should_scan_trusted_storage_sample(short_sample)
-        )
-        if should_scan:
+        ):
             return True
-        if (
-            max_probe_bytes == _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
-            and defer_padding_probe is not None
-            and entry.file_size > len(sample)
-            and _complete_headerless_byte_literal_prefix_has_only_padding(sample)
-        ):
-            defer_padding_probe[0] = True
-        if (
-            expanded
-            and entry.file_size > len(sample)
-            and _complete_headerless_byte_literal_prefix_has_only_padding(sample)
-        ):
-            raise ValueError("trusted PyTorch storage padding probe limit reached")
+        can_defer = max_probe_bytes == _TRUSTED_STORAGE_PICKLE_PROBE_BYTES and defer_padding_probe is not None
+        if (expanded or can_defer) and partial and _complete_headerless_byte_literal_prefix_has_only_padding(sample):
+            if expanded:
+                raise ValueError("trusted PyTorch storage padding probe limit reached")
+            if defer_padding_probe is not None:
+                defer_padding_probe[0] = True
         return False
     # A full window of NONE/STOP pairs has no operands to inspect. Defer directly
     # when the expanded probe can cover the entire member, including its unread tail.
     if (
         defer_expanded_probe is not None
         and max_probe_bytes == len(sample) == _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
-        and len(sample) < entry.file_size <= _PICKLE_DISCOVERY_LONG_PROBE_BYTES
+        and len(sample) < size <= _PICKLE_DISCOVERY_LONG_PROBE_BYTES
         and can_expand_all
         and sample.count(b"N.") * 2 == len(sample)
     ):
         defer_expanded_probe[0] = True
         return False
-    if is_frame_first_candidate:
+    if frame_first:
         if _frame_first_trusted_storage_probe_should_scan(sample) or (
             expanded and _frame_first_trusted_storage_probe_should_scan(short_sample)
         ):
             return True
-    elif _proto0_or_1_trusted_storage_probe_should_scan(sample, sample_is_prefix=entry.file_size > len(sample)):
+    elif (
+        _proto0_or_1_trusted_storage_probe_should_scan(sample, sample_is_prefix=partial)
+        or (expanded and _proto0_or_1_trusted_storage_probe_should_scan(short_sample, sample_is_prefix=short_partial))
+        or (
+            expanded
+            and _has_security_relevant_pickle_opcode(sample)
+            and _looks_like_proto0_or_1_pickle(sample, sample_is_prefix=partial)
+        )
+    ):
         return True
     if (
         defer_expanded_probe is not None
         and max_probe_bytes == _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
-        and entry.file_size > len(sample)
-        and _proto0_or_1_trusted_storage_probe_needs_expanded_sample(sample, entry_size=entry.file_size)
+        and size > len(sample)
+        and _proto0_or_1_trusted_storage_probe_needs_expanded_sample(sample, entry_size=size)
     ):
         if _trivial_complete_pickle_prefix_has_only_padding(sample) and defer_padding_probe is not None:
             defer_padding_probe[0] = True
         else:
             defer_expanded_probe[0] = True
-    if (
-        not is_frame_first_candidate
-        and expanded
-        and _proto0_or_1_trusted_storage_probe_should_scan(
-            short_sample, sample_is_prefix=entry.file_size > len(short_sample)
-        )
-    ):
-        return True
-    if (
-        not is_frame_first_candidate
-        and expanded
-        and _has_security_relevant_pickle_opcode(sample)
-        and _looks_like_proto0_or_1_pickle(sample, sample_is_prefix=entry.file_size > len(sample))
-    ):
-        return True
+    if not partial or len(sample) < _PICKLE_DISCOVERY_LONG_PROBE_BYTES:
+        return False
 
     def nul_padding_requires_scan(padded_sample: bytes) -> bool:
-        if entry.file_size > len(padded_sample):
+        if not _trivial_complete_pickle_prefix_has_only_nul_padding(padded_sample):
+            raise ValueError("trusted PyTorch storage padding probe limit reached")
+        if size > len(padded_sample):
             padded_sample = _verified_nul_padding_storage_probe_sample(
                 archive,
                 entry,
@@ -1379,9 +1339,9 @@ def _trusted_storage_zip_entry_looks_like_pickle(
                 nul_padding_verify_bytes_remaining,
                 deadline,
             )
-        if is_frame_first_candidate and _frame_first_trusted_storage_probe_should_scan(padded_sample):
+        if frame_first and _frame_first_trusted_storage_probe_should_scan(padded_sample):
             return True
-        if not is_frame_first_candidate and _proto0_or_1_trusted_storage_probe_should_scan(
+        if not frame_first and _proto0_or_1_trusted_storage_probe_should_scan(
             padded_sample,
             sample_is_prefix=False,
         ):
@@ -1390,45 +1350,29 @@ def _trusted_storage_zip_entry_looks_like_pickle(
             return False
         raise ValueError("trusted PyTorch storage padding probe limit reached")
 
-    if (
-        entry.file_size > len(sample)
-        and len(sample) >= _PICKLE_DISCOVERY_LONG_PROBE_BYTES
-        and _trivial_complete_pickle_prefix_has_only_padding(sample)
-    ):
+    if _trivial_complete_pickle_prefix_has_only_padding(sample):
         if defer_padding_probe is not None:
             defer_padding_probe[0] = True
             return False
-        padding_probe_bytes = min(entry.file_size, _PICKLE_DISCOVERY_PADDING_PROBE_BYTES)
+        padding_probe_bytes = min(size, _PICKLE_DISCOVERY_PADDING_PROBE_BYTES)
         if padding_probe_bytes > len(sample):
-            sample = _read_zip_entry_probe(
-                archive,
-                entry,
-                padding_probe_bytes,
-                probe_bytes_remaining,
-                deadline,
-            )
-            if is_frame_first_candidate and _frame_first_trusted_storage_probe_should_scan(sample):
+            sample = _read_zip_entry_probe(archive, entry, padding_probe_bytes, probe_bytes_remaining, deadline)
+            if frame_first and _frame_first_trusted_storage_probe_should_scan(sample):
                 return True
-            if not is_frame_first_candidate and _proto0_or_1_trusted_storage_probe_should_scan(
+            if not frame_first and _proto0_or_1_trusted_storage_probe_should_scan(
                 sample,
-                sample_is_prefix=entry.file_size > len(sample),
+                sample_is_prefix=size > len(sample),
             ):
                 return True
-            if _trivial_complete_pickle_prefix_has_only_padding(sample):
-                if entry.file_size > len(sample):
-                    if _trivial_complete_pickle_prefix_has_only_nul_padding(sample):
-                        return nul_padding_requires_scan(sample)
-                    raise ValueError("trusted PyTorch storage padding probe limit reached")
+            if size <= len(sample):
                 return False
-    if (
-        entry.file_size > len(sample)
-        and len(sample) >= _PICKLE_DISCOVERY_LONG_PROBE_BYTES
-        and _proto0_or_1_trusted_storage_probe_needs_expanded_sample(sample, entry_size=entry.file_size)
+            if _trivial_complete_pickle_prefix_has_only_padding(sample):
+                return nul_padding_requires_scan(sample)
+    if len(sample) >= _PICKLE_DISCOVERY_LONG_PROBE_BYTES and _proto0_or_1_trusted_storage_probe_needs_expanded_sample(
+        sample, entry_size=size
     ):
         if _trivial_complete_pickle_prefix_has_only_padding(sample):
-            if _trivial_complete_pickle_prefix_has_only_nul_padding(sample):
-                return nul_padding_requires_scan(sample)
-            raise ValueError("trusted PyTorch storage padding probe limit reached")
+            return nul_padding_requires_scan(sample)
         raise ValueError("trusted PyTorch storage prefix exceeds pickle discovery probe")
     return False
 
@@ -1615,43 +1559,6 @@ def _has_security_relevant_opcode_in_incomplete_frame(sample: bytes) -> bool:
     return False
 
 
-def _has_security_relevant_pickle_opcode(sample: bytes) -> bool:
-    stream = io.BytesIO(sample)
-    offset = 0
-    sample_length = len(sample)
-    while offset < sample_length:
-        if (
-            offset + 1 < sample_length
-            and sample[offset : offset + 1] == b"#"
-            and sample[offset + 1] in _PROTO0_1_START_BYTES
-        ):
-            offset += 1
-        trivial_offset = _repeated_trivial_stream_offset(sample, offset)
-        if trivial_offset != offset:
-            if (
-                trivial_offset < sample_length
-                and sample[trivial_offset] in _BINARY_SECURITY_OPCODE_REQUIRING_EXISTING_STACK_BYTES
-            ):
-                return False
-            offset = trivial_offset
-            continue
-        stream.seek(offset)
-        try:
-            for opcode, _arg, pos in pickletools.genops(stream):
-                if opcode.name in _PICKLE_SECURITY_RELEVANT_OPCODES:
-                    return True
-                if opcode.name == "STOP" and pos is not None:
-                    offset = pos + 1
-                    while offset < sample_length and sample[offset] in _PROTO0_1_IGNORABLE_TRAILING_BYTES:
-                        offset += 1
-                    break
-            else:
-                return False
-        except Exception:
-            return False
-    return False
-
-
 def _trailing_pickle_probe_should_scan(
     trailing: bytes,
     *,
@@ -1678,9 +1585,9 @@ def _trailing_pickle_probe_should_scan(
         )
     ):
         return True
-    if _trailing_candidate_has_raw_nested_security_pickle(
+    if _literal_value_has_raw_nested_security_pickle(
         candidate,
-        sample_is_prefix=sample_is_prefix,
+        trailing_sample_is_prefix=sample_is_prefix,
         nested_literal_depth=nested_literal_depth,
     ):
         return True
@@ -2242,7 +2149,13 @@ def _literal_value_has_raw_nested_security_pickle(
     *,
     fail_closed_on_candidate_budget: bool = True,
     nested_literal_depth: int = 0,
+    trailing_sample_is_prefix: bool | None = None,
 ) -> bool:
+    """Scan a literal or a trailing sample without expanding either parse budget.
+
+    Only standalone literals need EXT context recovery. A trailing sample
+    inherits truncation from the outer member probe, even at its final byte.
+    """
     if nested_literal_depth > _MAX_NESTED_LITERAL_SCAN_DEPTH:
         return True
     candidate_count = 0
@@ -2256,31 +2169,17 @@ def _literal_value_has_raw_nested_security_pickle(
                 return _encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(value[offset:])
             return _raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(value[offset:])
         candidate_start = offset
-        recovered_extension_context = False
-        if marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES:
-            extension_window_start = max(0, offset - _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES + 1)
-            recover_extension_context = (
-                value.rfind(
-                    bytes([_PICKLE_MARK_OPCODE_BYTE]),
-                    extension_window_start,
-                    offset,
-                )
-                >= extension_window_start
-            )
-        else:
-            recover_extension_context = False
-        if recover_extension_context:
-            recovered_start, exhausted_budget = _raw_nested_extension_candidate_start(
-                value,
-                offset,
-                extension_parse_budget_remaining,
+        extension = trailing_sample_is_prefix is None and marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES
+        window_start = max(0, offset - _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES + 1)
+        recovered_extension_context = extension and value.rfind(b"(", window_start, offset) >= 0
+        if recovered_extension_context:
+            candidate_start, exhausted_budget = _raw_nested_extension_candidate_start(
+                value, offset, extension_parse_budget_remaining
             )
             if exhausted_budget:
                 return True
-            candidate_start = recovered_start
-            recovered_extension_context = True
         candidate = value[candidate_start : candidate_start + _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
-        candidate_is_prefix = candidate_start + len(candidate) < len(value)
+        candidate_is_prefix = candidate_start + len(candidate) < len(value) or bool(trailing_sample_is_prefix)
         if recovered_extension_context and _candidate_truncates_extension_operand(
             candidate_start=candidate_start,
             candidate=candidate,
@@ -2289,9 +2188,7 @@ def _literal_value_has_raw_nested_security_pickle(
         ):
             return True
         if marker == 0x80 and _looks_like_binary_pickle_prefix(candidate, sample_is_prefix=candidate_is_prefix):
-            if _has_security_relevant_pickle_opcode(candidate):
-                return True
-            if candidate_is_prefix:
+            if _has_security_relevant_pickle_opcode(candidate) or candidate_is_prefix:
                 return True
             continue
         if marker in _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES and _raw_nested_binary_candidate_should_scan(
@@ -2300,7 +2197,7 @@ def _literal_value_has_raw_nested_security_pickle(
             nested_literal_depth=nested_literal_depth + 1,
         ):
             return True
-        if marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES:
+        if extension:
             if recovered_extension_context:
                 if _has_executable_extension_opcode_before_stop(
                     candidate,
@@ -2317,45 +2214,6 @@ def _literal_value_has_raw_nested_security_pickle(
                 fail_closed_on_unknown_after_extension=fail_closed_on_candidate_budget,
             ):
                 return True
-        if (
-            marker in _PROTO0_1_START_BYTES
-            and _has_security_relevant_pickle_opcode(candidate)
-            and (
-                _has_complete_pickle_stream_without_frame_stop_overrun(candidate)
-                or _looks_like_proto0_or_1_pickle(candidate, sample_is_prefix=candidate_is_prefix)
-            )
-        ):
-            return True
-    return False
-
-
-def _trailing_candidate_has_raw_nested_security_pickle(
-    value: bytes,
-    *,
-    sample_is_prefix: bool,
-    nested_literal_depth: int = 0,
-) -> bool:
-    if nested_literal_depth > _MAX_NESTED_LITERAL_SCAN_DEPTH:
-        return True
-    parse_attempt_count = 0
-    for offset, marker in enumerate(value):
-        if marker not in _RAW_NESTED_SECURITY_PICKLE_START_BYTES:
-            continue
-        candidate = value[offset : offset + _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
-        candidate_is_prefix = offset + len(candidate) < len(value) or sample_is_prefix
-        parse_attempt_count += 1
-        if parse_attempt_count > _MAX_RAW_NESTED_PICKLE_CANDIDATES:
-            return _raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(value[offset:])
-        if marker == 0x80 and _looks_like_binary_pickle_prefix(candidate, sample_is_prefix=candidate_is_prefix):
-            if _has_security_relevant_pickle_opcode(candidate) or candidate_is_prefix:
-                return True
-            continue
-        if marker in _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES and _raw_nested_binary_candidate_should_scan(
-            candidate,
-            candidate_is_prefix=candidate_is_prefix,
-            nested_literal_depth=nested_literal_depth + 1,
-        ):
-            return True
         if (
             marker in _PROTO0_1_START_BYTES
             and _has_security_relevant_pickle_opcode(candidate)
@@ -2858,7 +2716,11 @@ def _contains_pickle_frame_opcode(sample: bytes) -> bool:
         return False
 
 
-def _has_complete_pickle_stream_without_frame_stop_overrun(sample: bytes) -> bool:
+def _probe_pickle_streams(sample: bytes, *, require_complete: bool) -> bool:
+    """Walk concatenated pickle streams. An opcode alone suffices for the
+    security probe, even in a malformed stream. The completeness probe needs
+    STOP and frame bounds before accepting the first nontrivial stream.
+    """
     stream = io.BytesIO(sample)
     offset = 0
     skipped_trivial_prefix = False
@@ -2887,24 +2749,27 @@ def _has_complete_pickle_stream_without_frame_stop_overrun(sample: bytes) -> boo
         try:
             for opcode, arg, pos in pickletools.genops(stream):
                 opcode_count += 1
+                if not require_complete and opcode.name in _PICKLE_SECURITY_RELEVANT_OPCODES:
+                    return True
                 if pos is None:
+                    continue
+                if opcode.name == "STOP":
+                    if require_complete:
+                        if opcode_count < 2 or active_frame_end > sample_length:
+                            return False
+                        if has_non_trivial_opcode:
+                            return has_security_relevant_opcode or not skipped_trivial_prefix
+                    offset = pos + 1
+                    while offset < sample_length and sample[offset] in _PROTO0_1_IGNORABLE_TRAILING_BYTES:
+                        offset += 1
+                    skipped_trivial_prefix = True
+                    break
+                if not require_complete:
                     continue
                 if opcode.name == "FRAME":
                     if not isinstance(arg, int):
                         return False
                     active_frame_end = max(active_frame_end, pos + _PICKLE_FRAME_OPCODE_BYTES + arg)
-                elif opcode.name == "STOP":
-                    if opcode_count < 2 or active_frame_end > sample_length:
-                        return False
-                    if has_non_trivial_opcode:
-                        return has_security_relevant_opcode or not skipped_trivial_prefix
-                    offset = pos + 1
-                    while offset < sample_length and sample[offset] in _PROTO0_1_IGNORABLE_TRAILING_BYTES:
-                        offset += 1
-                    if offset >= sample_length:
-                        return False
-                    skipped_trivial_prefix = True
-                    break
                 elif opcode.name not in _PROTO0_1_TRIVIAL_LEADING_OPCODES:
                     has_non_trivial_opcode = True
                     if opcode.name in _PICKLE_SECURITY_RELEVANT_OPCODES:
@@ -2914,6 +2779,11 @@ def _has_complete_pickle_stream_without_frame_stop_overrun(sample: bytes) -> boo
         except Exception:
             return False
     return False
+
+
+# Bind the decision without an extra Python frame at the recursion limit.
+_has_security_relevant_pickle_opcode = functools.partial(_probe_pickle_streams, require_complete=False)
+_has_complete_pickle_stream_without_frame_stop_overrun = functools.partial(_probe_pickle_streams, require_complete=True)
 
 
 def _repeated_trivial_stream_offset(sample: bytes, offset: int) -> int:
@@ -5888,45 +5758,30 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                         if isinstance(stack_module, str) and isinstance(stack_name, str)
                         else _ABSTRACT_UNKNOWN
                     )
-                elif opcode_name in {
-                    "BINUNICODE",
-                    "SHORT_BINUNICODE",
-                    "BINUNICODE8",
-                    "UNICODE",
-                    "STRING",
-                    "BINSTRING",
-                    "SHORT_BINSTRING",
-                }:
+                elif opcode_name in _PROTO0_1_LITERAL_OPCODES:
                     stack.append(str(arg))
-                elif opcode_name in {"BINBYTES", "SHORT_BINBYTES", "BINBYTES8", "BYTEARRAY8"}:
+                elif opcode_name in _PICKLE_BINARY_BYTE_LITERAL_OPCODES:
                     stack.append(_AbstractValue.BYTES)
-                elif opcode_name in {
-                    "BININT",
-                    "BININT1",
-                    "BININT2",
-                    "LONG",
-                    "LONG1",
-                    "LONG4",
-                    "INT",
-                    "FLOAT",
-                    "BINFLOAT",
-                }:
+                elif opcode_name in _PICKLE_NUMBER_OPCODES:
                     stack.append(arg)
                 elif opcode_name == "NONE":
                     stack.append(None)
-                elif opcode_name == "NEWTRUE":
-                    stack.append(True)
-                elif opcode_name == "NEWFALSE":
-                    stack.append(False)
+                elif opcode_name in {"NEWTRUE", "NEWFALSE"}:
+                    stack.append(opcode_name == "NEWTRUE")
                 elif opcode_name == "EMPTY_TUPLE":
                     stack.append(())
                 elif opcode_name == "EMPTY_LIST":
                     stack.append([])
                 elif opcode_name == "EMPTY_DICT":
                     stack.append({})
-                elif opcode_name == "TUPLE":
+                elif opcode_name in {"LIST", "DICT", "TUPLE"}:
                     items = pop_marked_items()
-                    stack.append(tuple(items) if items is not None else _ABSTRACT_UNKNOWN)
+                    if items is None:
+                        stack.append(_ABSTRACT_UNKNOWN)
+                    elif opcode_name == "DICT":
+                        stack.append(_abstract_dict_from_items(items))
+                    else:
+                        stack.append(tuple(items) if opcode_name == "TUPLE" else items)
                 elif opcode_name in {"TUPLE1", "TUPLE2", "TUPLE3"}:
                     tuple_size = int(opcode_name[-1])
                     if len(stack) < tuple_size:
@@ -5935,24 +5790,12 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                     items = stack[-tuple_size:]
                     del stack[-tuple_size:]
                     stack.append(tuple(items))
-                elif opcode_name == "LIST":
-                    items = pop_marked_items()
-                    stack.append(items if items is not None else _ABSTRACT_UNKNOWN)
-                elif opcode_name == "APPEND":
-                    value = pop_value()
-                    if stack and isinstance(stack[-1], list):
-                        stack[-1].append(value)
-                    else:
-                        stack.append(_ABSTRACT_UNKNOWN)
-                elif opcode_name == "APPENDS":
-                    items = pop_marked_items()
+                elif opcode_name in {"APPEND", "APPENDS"}:
+                    items = [pop_value()] if opcode_name == "APPEND" else pop_marked_items()
                     if items is not None and stack and isinstance(stack[-1], list):
                         stack[-1].extend(items)
                     else:
                         stack.append(_ABSTRACT_UNKNOWN)
-                elif opcode_name == "DICT":
-                    items = pop_marked_items()
-                    stack.append(_abstract_dict_from_items(items) if items is not None else _ABSTRACT_UNKNOWN)
                 elif opcode_name == "SETITEM":
                     value = pop_value()
                     key = pop_value()
@@ -5966,13 +5809,10 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                         stack[-1].update(_abstract_dict_from_items(items))
                     else:
                         stack.append(_ABSTRACT_UNKNOWN)
-                elif opcode_name in {"BINPUT", "LONG_BINPUT", "PUT"}:
-                    key = memo_key(arg)
+                elif opcode_name in {"BINPUT", "LONG_BINPUT", "PUT", "MEMOIZE"}:
+                    key = len(memo) if opcode_name == "MEMOIZE" else memo_key(arg)
                     if key is not None and stack:
                         memo[key] = stack[-1]
-                elif opcode_name == "MEMOIZE":
-                    if stack:
-                        memo[len(memo)] = stack[-1]
                 elif opcode_name in {"BINGET", "LONG_BINGET", "GET"}:
                     key = memo_key(arg)
                     stack.append(memo.get(key, _ABSTRACT_UNKNOWN) if key is not None else _ABSTRACT_UNKNOWN)

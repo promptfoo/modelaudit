@@ -5949,7 +5949,8 @@ def test_trailing_candidate_raw_scan_bounds_invalid_marker_attempts(monkeypatch:
     )
 
     assert (
-        package_api._trailing_candidate_has_raw_nested_security_pickle(b"c" * 100_000, sample_is_prefix=False) is False
+        package_api._literal_value_has_raw_nested_security_pickle(b"c" * 100_000, trailing_sample_is_prefix=False)
+        is False
     )
     assert counted_has_security_relevant_pickle_opcode.call_count <= package_api._MAX_RAW_NESTED_PICKLE_CANDIDATES
 
@@ -5961,13 +5962,29 @@ def test_trailing_candidate_raw_scan_fails_closed_after_candidate_budget() -> No
         + b"cos\nremove\n(S'/tmp/test'\ntR."
     )
 
-    assert package_api._trailing_candidate_has_raw_nested_security_pickle(value, sample_is_prefix=False) is True
+    assert package_api._literal_value_has_raw_nested_security_pickle(value, trailing_sample_is_prefix=False) is True
+
+
+def test_trailing_probe_does_not_recover_literal_extension_context() -> None:
+    sample = b"\x82\x01\xff"
+    assert package_api._literal_value_has_raw_nested_security_pickle(sample)
+    assert not package_api._literal_value_has_raw_nested_security_pickle(sample, trailing_sample_is_prefix=True)
+    assert not package_api._literal_value_has_raw_nested_security_pickle(sample, trailing_sample_is_prefix=False)
+
+
+@pytest.mark.parametrize("sample", [b"cos\nsystem\n", b"\x95" + (40).to_bytes(8, "little") + b"cos\nsystem\n."])
+def test_storage_probe_preserves_security_opcode_before_completion(sample: bytes) -> None:
+    assert package_api._has_security_relevant_pickle_opcode(sample)
+    assert not package_api._has_complete_pickle_stream_without_frame_stop_overrun(sample)
 
 
 def test_trailing_candidate_raw_scan_preserves_outer_prefix_state() -> None:
-    assert package_api._trailing_candidate_has_raw_nested_security_pickle(b"!\x80\x04N", sample_is_prefix=True) is True
     assert (
-        package_api._trailing_candidate_has_raw_nested_security_pickle(b"!\x80\x04N", sample_is_prefix=False) is False
+        package_api._literal_value_has_raw_nested_security_pickle(b"!\x80\x04N", trailing_sample_is_prefix=True) is True
+    )
+    assert (
+        package_api._literal_value_has_raw_nested_security_pickle(b"!\x80\x04N", trailing_sample_is_prefix=False)
+        is False
     )
 
 
