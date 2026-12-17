@@ -2022,25 +2022,25 @@ def _suppressed_onnx_format_integrity_failure(result: ScanResult) -> bool:
     )
 
 
-def _mark_onnx_schema_incomplete(
+def _add_coverage_gap(
     result: ScanResult,
     path: str,
     *,
+    name: str,
     message: str,
     details: dict[str, Any],
+    reason: str = ONNX_STRUCTURE_INCONCLUSIVE_REASON,
 ) -> None:
-    _mark_inconclusive_scan_result(result, ONNX_SCHEMA_INCONCLUSIVE_REASON)
+    """Pair an incomplete-coverage check with its fail-closed scan outcome."""
+    _mark_inconclusive_scan_result(result, reason)
     result.add_check(
-        name="ONNX Schema Validation",
+        name=name,
         passed=False,
         message=message,
         severity=IssueSeverity.INFO,
         location=path,
         rule_code="S902",
-        details={
-            "schema_validation_reason": ONNX_SCHEMA_INCONCLUSIVE_REASON,
-            **details,
-        },
+        details={"scan_outcome_reason": reason, **details},
     )
 
 
@@ -2054,16 +2054,13 @@ def _mark_onnx_result_reporting_incomplete(
     """Fail closed when bounded result aggregation omits attacker-controlled groups."""
     if omitted_count <= 0:
         return
-    _mark_inconclusive_scan_result(result, ONNX_RESULT_REPORTING_INCONCLUSIVE_REASON)
-    result.add_check(
+    _add_coverage_gap(
+        result,
+        path,
+        reason=ONNX_RESULT_REPORTING_INCONCLUSIVE_REASON,
         name="ONNX Result Reporting Coverage",
-        passed=False,
         message=f"ONNX {section} results exceeded the bounded reporting budget; analysis incomplete",
-        severity=IssueSeverity.INFO,
-        location=path,
-        rule_code="S902",
         details={
-            "scan_outcome_reason": ONNX_RESULT_REPORTING_INCONCLUSIVE_REASON,
             "section": section,
             "omitted_count": omitted_count,
             "max_distinct_groups": _ONNX_RESULT_MAX_DISTINCT_GROUPS,
@@ -2121,9 +2118,7 @@ class OnnxScanner(BaseScanner):
             severity=IssueSeverity.INFO,
             location=path,
             details={
-                "md5": None,
-                "sha256": None,
-                "sha512": None,
+                **hashes,
                 "file_size": file_size,
                 "hash_calculation_skipped": True,
                 "max_hash_bytes": max_hash_bytes,
@@ -2133,52 +2128,98 @@ class OnnxScanner(BaseScanner):
         result.metadata["file_hashes"] = hashes
         result.metadata["file_size"] = file_size
 
-    def _mark_structure_parse_coverage_gaps(
-        self,
-        result: ScanResult,
-        path: str,
-        *,
-        state: _OnnxStructureParseState,
-    ) -> None:
-        if not state.coverage_gaps:
-            return
-        _mark_inconclusive_scan_result(result, ONNX_STRUCTURE_INCONCLUSIVE_REASON)
+    def _validate_schema(self, model: Any, path: str, result: ScanResult, *, file_backed: bool, checker: Any) -> None:
+        """Only invoke the ONNX checker on a complete in-memory model without external data."""
+        check_model = getattr(checker, "check_model", None)
+        details: dict[str, Any] = {
+            "schema_validation_reason": ONNX_SCHEMA_INCONCLUSIVE_REASON,
+            "checker_available": callable(check_model),
+        }
+        if not callable(check_model):
+            message = "ONNX schema checker is unavailable; analysis incomplete"
+        elif file_backed:
+            message = "ONNX schema validation unavailable for bounded file-backed structure; analysis incomplete"
+            details.update(
+                file_backed_structure=True,
+                parse_mode="file_backed_structure",
+                external_data_present=_model_has_external_data(model, self.check_interrupted),
+                reason="file_backed_structure_not_full_model_proto",
+            )
+        elif _model_has_external_data(model, self.check_interrupted):
+            message = "ONNX schema validation skipped for external-data model; analysis incomplete"
+            details["external_data_present"] = True
+        else:
+            try:
+                self.check_interrupted()
+                check_model(model)
+                self.check_interrupted()
+            except Exception as e:
+                error = redact_untrusted_error_message(e)
+                message = f"ONNX schema validation failed; analysis incomplete: {error}"
+                details.update(exception=error, exception_type=type(e).__name__)
+            else:
+                result.add_check(
+                    name="ONNX Schema Validation", passed=True, message="ONNX schema validation passed", location=path
+                )
+                return
+
+        _mark_inconclusive_scan_result(result, ONNX_SCHEMA_INCONCLUSIVE_REASON)
         result.add_check(
-            name="ONNX Structure Parse Coverage",
+            name="ONNX Schema Validation",
             passed=False,
-            message="ONNX structural parser skipped or encountered protobuf fields outside complete coverage",
+            message=message,
             severity=IssueSeverity.INFO,
             location=path,
             rule_code="S902",
-            details={
-                "scan_outcome_reason": ONNX_STRUCTURE_INCONCLUSIVE_REASON,
-                **state.metadata(),
-            },
+            details=details,
         )
 
-    def _mark_in_memory_unknown_fields(
-        self,
-        result: ScanResult,
-        path: str,
-        *,
-        unknown_field_bytes_discarded: int,
-    ) -> None:
-        _mark_inconclusive_scan_result(result, ONNX_STRUCTURE_INCONCLUSIVE_REASON)
+    def _report_parse_failure(self, result: ScanResult, path: str, error: Exception) -> None:
+        details: dict[str, Any] = {"exception": str(error), "exception_type": type(error).__name__}
+        reason = error.reason if isinstance(error, _OnnxStructureParseError) else ""
+        if reason:
+            details["coverage_gap"] = reason
+
+        if self._is_tentative_protobuf_route():
+            result.scanner_name = "unknown"
+            result.metadata["tentative_protobuf_candidate_unanalyzed"] = "onnx_parse_failed"
+            _add_coverage_gap(
+                result,
+                path,
+                reason=ONNX_TENTATIVE_CANDIDATE_PARSE_INCOMPLETE_REASON,
+                name="ONNX Candidate Analysis",
+                message=f"ONNX tentative candidate parsing failed; analysis incomplete: {error}",
+                details={**details, "analysis_incomplete": True},
+            )
+            return
+
+        exhausted = reason.endswith(("_limit_exceeded", "_budget_exceeded"))
+        if exhausted or reason in {
+            "source_changed_before_parse",
+            "source_changed_during_parse",
+            "source_identity_unavailable",
+        }:
+            _add_coverage_gap(
+                result,
+                path,
+                name="ONNX Structure Parse Coverage",
+                message=f"ONNX structural parsing stopped before completion; analysis incomplete: {error}",
+                details={
+                    **details,
+                    "analysis_incomplete": True,
+                    "safety_budget_exhausted": exhausted,
+                    "source_changed": reason.startswith("source_changed_"),
+                },
+            )
+            return
+
         result.add_check(
-            name="ONNX Structure Parse Coverage",
+            name="ONNX Model Parsing",
             passed=False,
-            message="ONNX protobuf contains fields outside the installed schema; analysis incomplete",
-            severity=IssueSeverity.INFO,
+            message=f"Error parsing ONNX model: {error}",
+            severity=IssueSeverity.CRITICAL,
             location=path,
-            rule_code="S902",
-            details={
-                "scan_outcome_reason": ONNX_STRUCTURE_INCONCLUSIVE_REASON,
-                "parse_mode": "in_memory_model_proto",
-                "coverage_gaps": {"unknown_protobuf_fields": 1},
-                "unknown_field_count": 1,
-                "unknown_field_bytes_discarded": unknown_field_bytes_discarded,
-                "unknown_field_detection": "discard_unknown_fields_byte_size",
-            },
+            details=details,
         )
 
     def scan(self, path: str) -> ScanResult:
@@ -2189,17 +2230,13 @@ class OnnxScanner(BaseScanner):
         try:
             source_stat = os.stat(path)
         except OSError as e:
-            _mark_inconclusive_scan_result(result, ONNX_STRUCTURE_INCONCLUSIVE_REASON)
-            result.add_check(
+            _add_coverage_gap(
+                result,
+                path,
                 name="ONNX File Stability",
-                passed=False,
                 message=f"Unable to stat ONNX source before scanning; analysis incomplete: {e}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                rule_code="S902",
                 details={
                     "analysis_incomplete": True,
-                    "scan_outcome_reason": ONNX_STRUCTURE_INCONCLUSIVE_REASON,
                     "coverage_gap": "source_identity_unavailable",
                     "exception": str(e),
                     "exception_type": type(e).__name__,
@@ -2225,19 +2262,13 @@ class OnnxScanner(BaseScanner):
                 result.bytes_scanned = file_size
                 result.scanner_name = "unknown"
                 result.metadata["tentative_protobuf_candidate_unanalyzed"] = "onnx_dependency_unavailable"
-                _mark_inconclusive_scan_result(result, ONNX_TENTATIVE_CANDIDATE_UNAVAILABLE_REASON)
-                result.add_check(
+                _add_coverage_gap(
+                    result,
+                    path,
+                    reason=ONNX_TENTATIVE_CANDIDATE_UNAVAILABLE_REASON,
                     name="ONNX Candidate Analysis",
-                    passed=False,
                     message="ONNX analysis dependency is unavailable for an ambiguous protobuf model candidate",
-                    severity=IssueSeverity.INFO,
-                    location=path,
-                    details={
-                        "required_package": "onnx",
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": ONNX_TENTATIVE_CANDIDATE_UNAVAILABLE_REASON,
-                    },
-                    rule_code="S902",
+                    details={"required_package": "onnx", "analysis_incomplete": True},
                 )
                 _finish_scan_result(result)
                 return result
@@ -2312,8 +2343,7 @@ class OnnxScanner(BaseScanner):
 
             # Check for interrupts before starting the potentially long-running load.
             self.check_interrupted()
-            file_backed_parse_state: _OnnxStructureParseState | None = None
-            in_memory_unknown_field_bytes_discarded = 0
+            discarded_unknown_bytes = 0
             model: Any
             if model_data is None:
                 model, file_backed_parse_state = _load_onnx_structure_file_backed(
@@ -2326,188 +2356,58 @@ class OnnxScanner(BaseScanner):
             else:
                 model = onnx.load_model_from_string(model_data)
                 result.metadata["onnx_structure_parse"] = {"parse_mode": "in_memory_model_proto"}
-                in_memory_unknown_field_bytes_discarded = _discard_onnx_unknown_field_bytes(model)
+                discarded_unknown_bytes = _discard_onnx_unknown_field_bytes(model)
             # Check for interrupts after loading completes.
             self.check_interrupted()
             result.bytes_scanned = file_size
-        except KeyboardInterrupt:
-            # Re-raise keyboard interrupt for graceful shutdown
-            raise
-        except Exception as e:  # pragma: no cover - unexpected parse errors
+        except Exception as e:
             result.bytes_scanned = file_size
-            parse_error_details = {"exception": str(e), "exception_type": type(e).__name__}
-            if isinstance(e, _OnnxStructureParseError):
-                parse_error_details["coverage_gap"] = e.reason
-            if self._is_tentative_protobuf_route():
-                result.scanner_name = "unknown"
-                result.metadata["tentative_protobuf_candidate_unanalyzed"] = "onnx_parse_failed"
-                _mark_inconclusive_scan_result(result, ONNX_TENTATIVE_CANDIDATE_PARSE_INCOMPLETE_REASON)
-                result.add_check(
-                    name="ONNX Candidate Analysis",
-                    passed=False,
-                    message=f"ONNX tentative candidate parsing failed; analysis incomplete: {e}",
-                    severity=IssueSeverity.INFO,
-                    location=path,
-                    details={
-                        **parse_error_details,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": ONNX_TENTATIVE_CANDIDATE_PARSE_INCOMPLETE_REASON,
-                    },
-                    rule_code="S902",
-                )
-                _finish_scan_result(result)
-                return result
-            parse_error_reason = e.reason if isinstance(e, _OnnxStructureParseError) else None
-            # Return whether a parser failure is an implementation resource bound.
-            safety_budget_exhausted = parse_error_reason is not None and parse_error_reason.endswith(
-                ("_limit_exceeded", "_budget_exceeded")
-            )
-            source_identity_incomplete = parse_error_reason in {
-                "source_changed_before_parse",
-                "source_changed_during_parse",
-                "source_identity_unavailable",
-            }
-            if safety_budget_exhausted or source_identity_incomplete:
-                _mark_inconclusive_scan_result(result, ONNX_STRUCTURE_INCONCLUSIVE_REASON)
-                result.add_check(
-                    name="ONNX Structure Parse Coverage",
-                    passed=False,
-                    message=f"ONNX structural parsing stopped before completion; analysis incomplete: {e}",
-                    severity=IssueSeverity.INFO,
-                    location=path,
-                    rule_code="S902",
-                    details={
-                        **parse_error_details,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": ONNX_STRUCTURE_INCONCLUSIVE_REASON,
-                        "safety_budget_exhausted": safety_budget_exhausted,
-                        "source_changed": (parse_error_reason or "").startswith("source_changed_"),
-                    },
-                )
-                _finish_scan_result(result)
-                return result
-            result.add_check(
-                name="ONNX Model Parsing",
-                passed=False,
-                message=f"Error parsing ONNX model: {e}",
-                severity=IssueSeverity.CRITICAL,
-                location=path,
-                details=parse_error_details,
-            )
+            self._report_parse_failure(result, path, e)
             result.finish(success=False)
             return result
 
         has_graph = _onnx_has_singular_field(model, "graph")
-        if model.ir_version <= 0 or not has_graph:
-            if self._is_tentative_protobuf_route() and not has_graph:
-                result.scanner_name = "unknown"
-                result.metadata["tentative_protobuf_candidate_rejected"] = True
-                result.finish(success=True)
-                return result
-            if file_backed_parse_state is not None:
-                self._mark_structure_parse_coverage_gaps(result, path, state=file_backed_parse_state)
-            elif in_memory_unknown_field_bytes_discarded:
-                result.metadata["onnx_structure_parse"] = {
-                    "parse_mode": "in_memory_model_proto",
+        if not has_graph and self._is_tentative_protobuf_route():
+            result.scanner_name = "unknown"
+            result.metadata["tentative_protobuf_candidate_rejected"] = True
+            result.finish(success=True)
+            return result
+
+        parse_metadata = result.metadata["onnx_structure_parse"]
+        if discarded_unknown_bytes:
+            parse_metadata.update(
+                {
                     "coverage_gaps": {"unknown_protobuf_fields": 1},
                     "unknown_field_count": 1,
-                    "unknown_field_bytes_discarded": in_memory_unknown_field_bytes_discarded,
+                    "unknown_field_bytes_discarded": discarded_unknown_bytes,
                     "unknown_field_detection": "discard_unknown_fields_byte_size",
                 }
-                self._mark_in_memory_unknown_fields(
-                    result,
-                    path,
-                    unknown_field_bytes_discarded=in_memory_unknown_field_bytes_discarded,
-                )
-            _mark_inconclusive_scan_result(result, ONNX_STRUCTURE_INCONCLUSIVE_REASON)
-            result.add_check(
-                name="ONNX Structure Validation",
-                passed=False,
-                message="Parsed ONNX payload is missing required model structure; analysis incomplete",
-                severity=IssueSeverity.INFO,
-                location=path,
-                rule_code="S902",
-                details={
-                    "scan_outcome_reason": ONNX_STRUCTURE_INCONCLUSIVE_REASON,
-                    "ir_version": model.ir_version,
-                    "has_graph": has_graph,
-                },
             )
-        elif file_backed_parse_state is not None:
-            self._mark_structure_parse_coverage_gaps(result, path, state=file_backed_parse_state)
-        elif in_memory_unknown_field_bytes_discarded:
-            result.metadata["onnx_structure_parse"] = {
-                "parse_mode": "in_memory_model_proto",
-                "coverage_gaps": {"unknown_protobuf_fields": 1},
-                "unknown_field_count": 1,
-                "unknown_field_bytes_discarded": in_memory_unknown_field_bytes_discarded,
-                "unknown_field_detection": "discard_unknown_fields_byte_size",
-            }
-            self._mark_in_memory_unknown_fields(
+        if parse_metadata.get("coverage_gaps"):
+            _add_coverage_gap(
                 result,
                 path,
-                unknown_field_bytes_discarded=in_memory_unknown_field_bytes_discarded,
+                name="ONNX Structure Parse Coverage",
+                message=(
+                    "ONNX protobuf contains fields outside the installed schema; analysis incomplete"
+                    if discarded_unknown_bytes
+                    else "ONNX structural parser skipped or encountered protobuf fields outside complete coverage"
+                ),
+                details=parse_metadata,
             )
 
-        if model.ir_version > 0 and has_graph:
-            checker = getattr(onnx, "checker", None)
-            check_model = getattr(checker, "check_model", None)
-            if not callable(check_model):
-                _mark_onnx_schema_incomplete(
-                    result,
-                    path,
-                    message="ONNX schema checker is unavailable; analysis incomplete",
-                    details={"checker_available": False},
-                )
-            elif model_data is None:
-                _mark_onnx_schema_incomplete(
-                    result,
-                    path,
-                    message="ONNX schema validation unavailable for bounded file-backed structure; analysis incomplete",
-                    details={
-                        "checker_available": True,
-                        "file_backed_structure": True,
-                        "parse_mode": "file_backed_structure",
-                        "external_data_present": _model_has_external_data(model, self.check_interrupted),
-                        "reason": "file_backed_structure_not_full_model_proto",
-                    },
-                )
-            elif _model_has_external_data(model, self.check_interrupted):
-                _mark_onnx_schema_incomplete(
-                    result,
-                    path,
-                    message="ONNX schema validation skipped for external-data model; analysis incomplete",
-                    details={
-                        "checker_available": True,
-                        "external_data_present": True,
-                    },
-                )
-            else:
-                try:
-                    self.check_interrupted()
-                    check_model(model)
-                    self.check_interrupted()
-                except KeyboardInterrupt:
-                    raise
-                except Exception as e:
-                    redacted_error = redact_untrusted_error_message(e)
-                    _mark_onnx_schema_incomplete(
-                        result,
-                        path,
-                        message=f"ONNX schema validation failed; analysis incomplete: {redacted_error}",
-                        details={
-                            "checker_available": True,
-                            "exception": redacted_error,
-                            "exception_type": type(e).__name__,
-                        },
-                    )
-                else:
-                    result.add_check(
-                        name="ONNX Schema Validation",
-                        passed=True,
-                        message="ONNX schema validation passed",
-                        location=path,
-                    )
+        if model.ir_version <= 0 or not has_graph:
+            _add_coverage_gap(
+                result,
+                path,
+                name="ONNX Structure Validation",
+                message="Parsed ONNX payload is missing required model structure; analysis incomplete",
+                details={"ir_version": model.ir_version, "has_graph": has_graph},
+            )
+        else:
+            self._validate_schema(
+                model, path, result, file_backed=model_data is None, checker=getattr(onnx, "checker", None)
+            )
 
         result.metadata.update(
             {
@@ -2791,16 +2691,13 @@ class OnnxScanner(BaseScanner):
         message: str,
         details: dict[str, Any] | None = None,
     ) -> None:
-        _mark_inconclusive_scan_result(result, ONNX_RAW_DETECTION_INCONCLUSIVE_REASON)
-        result.add_check(
+        _add_coverage_gap(
+            result,
+            path,
+            reason=ONNX_RAW_DETECTION_INCONCLUSIVE_REASON,
             name="Raw Detector Analysis Coverage",
-            passed=False,
             message=message,
-            severity=IssueSeverity.INFO,
-            location=path,
-            rule_code="S902",
             details={
-                "scan_outcome_reason": ONNX_RAW_DETECTION_INCONCLUSIVE_REASON,
                 "coverage_gap": reason,
                 "detector": detector,
                 **(details or {}),
