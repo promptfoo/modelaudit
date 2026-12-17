@@ -342,12 +342,14 @@ class _AbstractCallResult:
 
 @dataclass(frozen=True)
 class _PytorchStorageReferenceParse:
-    referenced_keys: set[str]
-    storage_refs_by_key: dict[str, _PytorchStorageRef]
-    storage_global_positions: set[int]
-    canonical_tensor_rebuild_invocations: set[tuple[int, int]]
-    parse_complete: bool
-    all_persistent_ids_are_pytorch_storage: bool
+    """An incomplete parse supplies no trust evidence. Keep each result's collections independent."""
+
+    referenced_keys: set[str] = field(default_factory=set)
+    storage_refs_by_key: dict[str, _PytorchStorageRef] = field(default_factory=dict)
+    storage_global_positions: set[int] = field(default_factory=set)
+    canonical_tensor_rebuild_invocations: set[tuple[int, int]] = field(default_factory=set)
+    parse_complete: bool = False
+    all_persistent_ids_are_pytorch_storage: bool = False
     discarded_tracked_storage_references: bool = False
     used_streaming_batch_compaction: bool = False
     accepted_oversized_state_batch: bool = False
@@ -3254,11 +3256,11 @@ def _merge_pytorch_storage_reference_parses(
     storage_global_positions: set[int] = set()
     for parsed in parses:
         if not parsed.parse_complete:
-            return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+            return _PytorchStorageReferenceParse()
         for key, storage_ref in parsed.storage_refs_by_key.items():
             existing_storage_ref = storage_refs_by_key.get(key)
             if existing_storage_ref is not None and existing_storage_ref != storage_ref:
-                return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                return _PytorchStorageReferenceParse()
             storage_refs_by_key[key] = storage_ref
         referenced_keys.update(parsed.referenced_keys)
         storage_global_positions.update(parsed.storage_global_positions)
@@ -3285,7 +3287,7 @@ def _pytorch_storage_keys_from_pickle_bytes(
 ) -> _PytorchStorageReferenceParse:
     pickle_streams = _complete_pickle_stream_payloads(pickle_data)
     if pickle_streams is None:
-        return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+        return _PytorchStorageReferenceParse()
     if len(pickle_streams) > 1:
         return _merge_pytorch_storage_reference_parses(
             tuple(
@@ -3385,31 +3387,27 @@ def _parse_single_pytorch_storage_stream(
     accepted_oversized_state_batch = False
     provenance_nodes_inspected = 0
 
-    def invalidate_tensor_rebuild_proof() -> None:
-        nonlocal tensor_rebuild_proof_valid
+    def invalidate_tensor_rebuild_proof(*, discarded: bool = False) -> None:
+        nonlocal tensor_rebuild_proof_valid, discarded_tracked_storage_references
         tensor_rebuild_proof_valid = False
+        discarded_tracked_storage_references |= discarded
 
     def clear_stack_after_malformed_provenance(*discarded_values: object) -> None:
-        nonlocal canonical_batch_target, trusted_canonical_batch_seen, discarded_tracked_storage_references
+        nonlocal canonical_batch_target, trusted_canonical_batch_seen
 
-        if (
+        discarded = (
             any(value_contains_tracked_provenance(value) for value in discarded_values)
             or any(value_contains_tracked_provenance(value) for value in stack if value is not marker)
             or any(value_contains_tracked_provenance(value) for _key, value in canonical_batch_entries)
-        ):
-            discarded_tracked_storage_references = True
-        invalidate_tensor_rebuild_proof()
+        )
+        invalidate_tensor_rebuild_proof(discarded=discarded)
         stack.clear()
         canonical_batch_entries.clear()
         canonical_batch_target = None
         trusted_canonical_batch_seen = False
 
     def poison_stack_top() -> None:
-        nonlocal discarded_tracked_storage_references
-
-        if value_contains_tracked_provenance(stack[-1]):
-            discarded_tracked_storage_references = True
-        invalidate_tensor_rebuild_proof()
+        invalidate_tensor_rebuild_proof(discarded=value_contains_tracked_provenance(stack[-1]))
         stack[-1] = None
 
     def mutate_tracked_ordered_dict(value: _PytorchOrderedDictState) -> None:
@@ -3486,8 +3484,6 @@ def _parse_single_pytorch_storage_stream(
         )
 
     def apply_setitems_to_target(items: tuple[tuple[Any, Any], ...]) -> None:
-        nonlocal discarded_tracked_storage_references
-
         # Tuple keys may share nested tuples exponentially. Hashing them in
         # Python would bypass the retry's opcode, provenance, and time limits.
         if large_pid_provenance_remaining is not None and any(type(key) is not str for key, _value in items):
@@ -3515,8 +3511,7 @@ def _parse_single_pytorch_storage_stream(
             )
         )
         if canonical_storage_context and (items_contain_untrusted_storage or prior_state_contains_untrusted_storage):
-            discarded_tracked_storage_references = True
-            invalidate_tensor_rebuild_proof()
+            invalidate_tensor_rebuild_proof(discarded=True)
         if isinstance(stack[-1], _PytorchStorageRef):
             poison_stack_top()
         elif isinstance(stack[-1], _PytorchOrderedDictState):
@@ -3524,8 +3519,7 @@ def _parse_single_pytorch_storage_stream(
             target.contains_untrusted_storage = target.contains_untrusted_storage or items_contain_untrusted_storage
             for key, value in items:
                 if key in target.keys_with_tracked_provenance:
-                    discarded_tracked_storage_references = True
-                    invalidate_tensor_rebuild_proof()
+                    invalidate_tensor_rebuild_proof(discarded=True)
                 if value_contains_tracked_provenance(value):
                     target.keys_with_tracked_provenance.add(key)
                 else:
@@ -3536,15 +3530,14 @@ def _parse_single_pytorch_storage_stream(
                 stack[-1].contains_untrusted_storage |= items_contain_untrusted_storage
             for key, value in items:
                 if key in stack[-1] and value_contains_tracked_provenance(stack[-1][key]):
-                    discarded_tracked_storage_references = True
-                    invalidate_tensor_rebuild_proof()
+                    invalidate_tensor_rebuild_proof(discarded=True)
                 stack[-1][key] = value
         else:
             if any(
                 value_contains_tracked_provenance(key) or value_contains_tracked_provenance(value)
                 for key, value in items
             ):
-                discarded_tracked_storage_references = True
+                invalidate_tensor_rebuild_proof(discarded=True)
             poison_stack_top()
 
     def pop_marked_tuple(*, max_width: int = _PYTORCH_STORAGE_TRUST_MAX_TUPLE_WIDTH) -> tuple[Any, ...] | None:
@@ -3564,9 +3557,8 @@ def _parse_single_pytorch_storage_stream(
 
         if len(canonical_batch_entries) >= _PYTORCH_STORAGE_TRUST_MAX_STACK_DEPTH:
             return False
-        for marker_index in range(len(stack)):
-            item = stack[marker_index]
-            if item is not marker or marker_index == 0:
+        for marker_index, item in enumerate(stack):
+            if item is not marker or not marker_index:
                 continue
             target = stack[marker_index - 1]
             if not isinstance(target, dict | _PytorchOrderedDictState):
@@ -3622,9 +3614,7 @@ def _parse_single_pytorch_storage_stream(
         return key if key >= 0 else None
 
     def parse_binary_storage_id(pid: Any) -> _PytorchStorageRef | str | None:
-        if not isinstance(pid, tuple) or len(pid) < 4:
-            return None
-        if pid[0] != "storage":
+        if not isinstance(pid, tuple) or len(pid) < 4 or pid[0] != "storage":
             return None
         storage_type = pid[1]
         if not (
@@ -3633,22 +3623,15 @@ def _parse_single_pytorch_storage_stream(
         ):
             return None
         storage_key = _coerce_pickle_string_arg(pid[2])
-        if storage_key is None or storage_key == "":
-            return None
         location = _coerce_pickle_string_arg(pid[3])
-        if location is None:
+        if not storage_key or location is None:
             return None
         # PyTorch's v1 JIT writer appends a literal NONE for view metadata.
         has_view_field = legacy_module and not version_two_module
         if len(pid) != (6 if has_view_field else 5) or (has_view_field and pid[5] is not literal_none):
             return storage_key
         storage_size = pid[4]
-        if (
-            not isinstance(storage_size, int)
-            or isinstance(storage_size, bool)
-            or storage_size < 0
-            or storage_size > _PYTORCH_STORAGE_TRUST_MAX_TENSOR_INDEX
-        ):
+        if type(storage_size) is not int or not 0 <= storage_size <= _PYTORCH_STORAGE_TRUST_MAX_TENSOR_INDEX:
             return storage_key
         storage_global_positions.add(storage_type.position)
         return _PytorchStorageRef(
@@ -3666,10 +3649,8 @@ def _parse_single_pytorch_storage_stream(
             and len(args) == 6
             and isinstance(args[0], _PytorchStorageRef)
             and _pytorch_storage_ref_has_zip_size_proof(args[0])
-            and isinstance(args[1], int)
-            and not isinstance(args[1], bool)
-            and args[1] >= 0
-            and args[1] <= _PYTORCH_STORAGE_TRUST_MAX_TENSOR_INDEX
+            and type(args[1]) is int
+            and 0 <= args[1] <= _PYTORCH_STORAGE_TRUST_MAX_TENSOR_INDEX
             and _abstract_nonnegative_int_tuple(args[2])
             and _abstract_nonnegative_int_tuple(args[3])
             and len(args[2]) == len(args[3])
@@ -3679,35 +3660,23 @@ def _parse_single_pytorch_storage_stream(
         )
 
     def reduce_result(function: Any, args: Any, reduce_position: int) -> Any:
-        nonlocal discarded_tracked_storage_references
-
-        if isinstance(function, _PickleGlobalRef) and (function.module, function.name) == (
-            "collections",
-            "OrderedDict",
-        ):
+        target = (function.module, function.name) if isinstance(function, _PickleGlobalRef) else None
+        if target == ("collections", "OrderedDict"):
             if legacy_module and args != ():
                 raise ValueError("Unexpected TorchScript hook constructor arguments")
             if args != () and value_contains_tracked_provenance(args):
-                discarded_tracked_storage_references = True
-                invalidate_tensor_rebuild_proof()
+                invalidate_tensor_rebuild_proof(discarded=True)
             return _PytorchOrderedDictState() if args == () else None
-        if isinstance(function, _PickleGlobalRef) and (function.module, function.name) == (
-            "torch._utils",
-            "_rebuild_tensor_v2",
-        ):
+        if target == ("torch._utils", "_rebuild_tensor_v2"):
             if rebuild_tensor_v2_args_are_canonical(args):
                 canonical_tensor_rebuild_invocations.add((function.position, reduce_position))
                 return canonical_tensor
-            else:
-                if value_contains_tracked_provenance(args):
-                    discarded_tracked_storage_references = True
-                invalidate_tensor_rebuild_proof()
+            invalidate_tensor_rebuild_proof(discarded=value_contains_tracked_provenance(args))
             return None
         if legacy_module:
             raise ValueError("Unrecognized TorchScript reducer")
         if value_contains_tracked_provenance(function) or value_contains_tracked_provenance(args):
-            discarded_tracked_storage_references = True
-            invalidate_tensor_rebuild_proof()
+            invalidate_tensor_rebuild_proof(discarded=True)
         return None
 
     try:
@@ -3716,10 +3685,10 @@ def _parse_single_pytorch_storage_stream(
                 _check_pytorch_zip_deadline(deadline)
             if opcode_budget_remaining is not None:
                 if opcode_budget_remaining[0] <= 0:
-                    return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                    return _PytorchStorageReferenceParse()
                 opcode_budget_remaining[0] -= 1
             if opcode_count > max_opcodes:
-                return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                return _PytorchStorageReferenceParse()
             position = position_offset + (_pos if type(_pos) is int else 0)
             opcode_name = opcode.name
             if opcode_name in {"PROTO", "FRAME"}:
@@ -3733,25 +3702,29 @@ def _parse_single_pytorch_storage_stream(
                 )
             ):
                 # Reusing or replacing the root class memo would make its first GLOBAL ambiguous.
-                return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                return _PytorchStorageReferenceParse()
             if opcode_name == "STOP":
                 if legacy_module and (len(stack) != 1 or stack[0] is not legacy_built):
-                    return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                    return _PytorchStorageReferenceParse()
                 if canonical_batch_entries or (pending_uncanonical_metadata_batch and not trusted_canonical_batch_seen):
-                    return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                    return _PytorchStorageReferenceParse()
                 if (
                     stack
                     and isinstance(stack[-1], (tuple, list, dict, _PytorchOrderedDictState))
                     and canonical_tensor_rebuild_invocations
                     and (value_contains_tracked_provenance(stack[-1], storage_only=True))
                 ):
-                    discarded_tracked_storage_references = True
-                    invalidate_tensor_rebuild_proof()
+                    invalidate_tensor_rebuild_proof(discarded=True)
                 if any(value_contains_tracked_provenance(value) for value in stack[:-1] if value is not marker):
-                    discarded_tracked_storage_references = True
-                    invalidate_tensor_rebuild_proof()
+                    invalidate_tensor_rebuild_proof(discarded=True)
                 if not isinstance(_pos, int) or _pos + 1 != len(pickle_data):
-                    return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                    return _PytorchStorageReferenceParse()
+                continue
+            # These fixed-arity operations all discard the malformed stack on underflow.
+            if (opcode_name in {"STACK_GLOBAL", "APPEND", "REDUCE", "BUILD"} and len(stack) < 2) or (
+                opcode_name == "SETITEM" and len(stack) < 3
+            ):
+                clear_stack_after_malformed_provenance()
                 continue
             if opcode_name == "MARK":
                 stack.append(marker)
@@ -3771,7 +3744,7 @@ def _parse_single_pytorch_storage_stream(
                 }:
                     # PyTorch formats the original key into the member name.
                     # A bytes key b'0' does not address the text key's data/0.
-                    return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                    return _PytorchStorageReferenceParse()
                 stack.append(_coerce_pickle_string_arg(arg))
             elif opcode_name == "GLOBAL":
                 global_name = _coerce_pickle_string_arg(arg)
@@ -3780,17 +3753,13 @@ def _parse_single_pytorch_storage_stream(
                 else:
                     parts = global_name.split()
                     if large_pid_provenance_remaining is not None and global_name != " ".join(parts):
-                        return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                        return _PytorchStorageReferenceParse()
                     stack.append(_PickleGlobalRef(parts[0], parts[1], position) if len(parts) == 2 else None)
             elif opcode_name == "STACK_GLOBAL":
-                if len(stack) < 2:
-                    clear_stack_after_malformed_provenance()
-                    continue
                 name_value = stack.pop()
                 module_value = stack.pop()
                 if value_contains_tracked_provenance(name_value) or value_contains_tracked_provenance(module_value):
-                    discarded_tracked_storage_references = True
-                    invalidate_tensor_rebuild_proof()
+                    invalidate_tensor_rebuild_proof(discarded=True)
                 name = _coerce_pickle_string_arg(name_value)
                 module = _coerce_pickle_string_arg(module_value)
                 stack.append(
@@ -3813,23 +3782,18 @@ def _parse_single_pytorch_storage_stream(
                 if len(stack) < tuple_size:
                     clear_stack_after_malformed_provenance()
                     continue
-                tuple_items = stack[-tuple_size:]
-                del stack[-tuple_size:]
-                stack.append(tuple(tuple_items))
+                stack[-tuple_size:] = [tuple(stack[-tuple_size:])]
             elif opcode_name == "DICT":
                 dict_items = pop_marked_tuple()
                 if dict_items is None or len(dict_items) % 2 != 0:
                     clear_stack_after_malformed_provenance(*(dict_items or ()))
                 else:
                     built_dict = _PytorchDictionaryState()
-                    for index in range(0, len(dict_items), 2):
-                        key = dict_items[index]
-                        value = dict_items[index + 1]
+                    for key, value in zip(dict_items[::2], dict_items[1::2], strict=True):
                         if large_pid_provenance_remaining is not None and type(key) is not str:
                             raise ValueError("PyTorch tensor batch contains a non-text dictionary key")
                         if key in built_dict and value_contains_tracked_provenance(built_dict[key]):
-                            discarded_tracked_storage_references = True
-                            invalidate_tensor_rebuild_proof()
+                            invalidate_tensor_rebuild_proof(discarded=True)
                         if value_contains_tracked_provenance(key, storage_only=True) or (
                             value is not canonical_tensor
                             and value_contains_tracked_provenance(value, storage_only=True)
@@ -3841,10 +3805,8 @@ def _parse_single_pytorch_storage_stream(
                 stack.append(arg)
             elif opcode_name == "NONE":
                 stack.append(literal_none if legacy_module else None)
-            elif opcode_name == "NEWTRUE":
-                stack.append(True)
-            elif opcode_name == "NEWFALSE":
-                stack.append(False)
+            elif opcode_name in {"NEWTRUE", "NEWFALSE"}:
+                stack.append(opcode_name == "NEWTRUE")
             elif opcode_name in {"BINPUT", "LONG_BINPUT", "PUT", "MEMOIZE"}:
                 key = len(memo) if opcode_name == "MEMOIZE" else memo_key(arg)
                 if key is not None and stack and key not in memo:
@@ -3859,35 +3821,28 @@ def _parse_single_pytorch_storage_stream(
                 else:
                     stack.append(memo[key])
             elif opcode_name == "POP":
-                if stack:
-                    popped_value = stack.pop()
-                    if value_contains_tracked_provenance(popped_value):
-                        discarded_tracked_storage_references = True
-                        invalidate_tensor_rebuild_proof()
-                else:
+                if not stack:
                     invalidate_tensor_rebuild_proof()
+                elif value_contains_tracked_provenance(stack.pop()):
+                    invalidate_tensor_rebuild_proof(discarded=True)
             elif opcode_name == "POP_MARK":
                 popped_values = pop_marked_tuple()
                 if popped_values is None:
                     clear_stack_after_malformed_provenance()
                 elif any(value_contains_tracked_provenance(value) for value in popped_values):
-                    discarded_tracked_storage_references = True
-                    invalidate_tensor_rebuild_proof()
+                    invalidate_tensor_rebuild_proof(discarded=True)
             elif opcode_name == "DUP":
                 if stack:
                     stack.append(stack[-1])
                 else:
                     invalidate_tensor_rebuild_proof()
             elif opcode_name == "APPEND":
-                if len(stack) < 2:
-                    clear_stack_after_malformed_provenance()
-                    continue
                 value = stack.pop()
                 if isinstance(stack[-1], list):
                     stack[-1].append(value)
                 else:
                     if value_contains_tracked_provenance(value):
-                        discarded_tracked_storage_references = True
+                        invalidate_tensor_rebuild_proof(discarded=True)
                     poison_stack_top()
             elif opcode_name == "APPENDS":
                 appended_items = pop_marked_tuple(
@@ -3904,55 +3859,45 @@ def _parse_single_pytorch_storage_stream(
                     stack[-1].extend(appended_items)
                 else:
                     if any(value_contains_tracked_provenance(value) for value in appended_items):
-                        discarded_tracked_storage_references = True
+                        invalidate_tensor_rebuild_proof(discarded=True)
                     poison_stack_top()
-            elif opcode_name == "SETITEM":
-                if len(stack) < 3:
-                    clear_stack_after_malformed_provenance()
-                    continue
-                value = stack.pop()
-                key = stack.pop()
-                setitem_has_canonical_tensor = setitems_entry_contains_canonical_tensor(value)
-                apply_setitems_to_target(((key, value),))
-                if setitem_has_canonical_tensor:
-                    trusted_canonical_batch_seen = True
-                    pending_uncanonical_metadata_batch = False
-            elif opcode_name == "SETITEMS":
-                setitem_items = pop_marked_tuple(max_width=_PYTORCH_STORAGE_TRUST_MAX_STACK_DEPTH)
-                if setitem_items is None or not stack:
-                    clear_stack_after_malformed_provenance(*(setitem_items or ()))
-                    continue
-                if len(setitem_items) % 2 != 0:
-                    if setitem_items[0] is not canonical_batch_placeholder or stack[-1] is not canonical_batch_target:
-                        clear_stack_after_malformed_provenance(*setitem_items)
-                        continue
-                    remaining_items = setitem_items[1:]
-                    if (
-                        len(canonical_batch_entries) + len(remaining_items) // 2
-                        > _PYTORCH_STORAGE_TRUST_MAX_STACK_DEPTH
-                    ):
-                        return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
-                    setitem_pairs = tuple(canonical_batch_entries) + tuple(
-                        (remaining_items[index], remaining_items[index + 1])
-                        for index in range(0, len(remaining_items), 2)
-                    )
-                    canonical_batch_entries.clear()
-                    canonical_batch_target = None
+            elif opcode_name in {"SETITEM", "SETITEMS"}:
+                setitem_pairs: tuple[tuple[Any, Any], ...]
+                if opcode_name == "SETITEM":
+                    value = stack.pop()
+                    setitem_pairs = ((stack.pop(), value),)
+                    batch_has_canonical_tensor = setitems_entry_contains_canonical_tensor(value)
                 else:
-                    setitem_pairs = tuple(
-                        (setitem_items[index], setitem_items[index + 1]) for index in range(0, len(setitem_items), 2)
+                    items = pop_marked_tuple(max_width=_PYTORCH_STORAGE_TRUST_MAX_STACK_DEPTH)
+                    if items is None or not stack:
+                        clear_stack_after_malformed_provenance(*(items or ()))
+                        continue
+                    # Only a compacted batch has a leading placeholder. A nested
+                    # even-width batch must leave the outer entries untouched.
+                    compacted = len(items) % 2 == 1
+                    if compacted:
+                        if items[0] is not canonical_batch_placeholder or stack[-1] is not canonical_batch_target:
+                            clear_stack_after_malformed_provenance(*items)
+                            continue
+                        items = items[1:]
+                        if len(canonical_batch_entries) + len(items) // 2 > _PYTORCH_STORAGE_TRUST_MAX_STACK_DEPTH:
+                            return _PytorchStorageReferenceParse()
+                    setitem_pairs = tuple(zip(items[::2], items[1::2], strict=True))
+                    if compacted:
+                        setitem_pairs = tuple(canonical_batch_entries) + setitem_pairs
+                        canonical_batch_entries.clear()
+                        canonical_batch_target = None
+                    batch_has_canonical_tensor = any(
+                        setitems_entry_contains_canonical_tensor(value) for _key, value in setitem_pairs
                     )
-                batch_has_canonical_tensor = any(
-                    setitems_entry_contains_canonical_tensor(value) for _key, value in setitem_pairs
-                )
-                if len(setitem_pairs) * 2 > _PYTORCH_STORAGE_TRUST_MAX_TUPLE_WIDTH:
-                    accepted_oversized_state_batch = True
-                    if not tensor_rebuild_proof_valid or not all(
-                        setitems_entry_is_safe(key, value) for key, value in setitem_pairs
-                    ):
-                        return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
-                    if not batch_has_canonical_tensor and not trusted_canonical_batch_seen:
-                        pending_uncanonical_metadata_batch = True
+                    if len(setitem_pairs) * 2 > _PYTORCH_STORAGE_TRUST_MAX_TUPLE_WIDTH:
+                        accepted_oversized_state_batch = True
+                        if not tensor_rebuild_proof_valid or not all(
+                            setitems_entry_is_safe(key, value) for key, value in setitem_pairs
+                        ):
+                            return _PytorchStorageReferenceParse()
+                        if not batch_has_canonical_tensor and not trusted_canonical_batch_seen:
+                            pending_uncanonical_metadata_batch = True
                 apply_setitems_to_target(setitem_pairs)
                 if batch_has_canonical_tensor:
                     trusted_canonical_batch_seen = True
@@ -3982,9 +3927,6 @@ def _parse_single_pytorch_storage_stream(
                     storage_ref = None
                 stack.append(storage_ref)
             elif opcode_name == "REDUCE":
-                if len(stack) < 2:
-                    clear_stack_after_malformed_provenance()
-                    continue
                 args = stack.pop()
                 function = stack.pop()
                 stack.append(reduce_result(function, args, position))
@@ -3995,12 +3937,9 @@ def _parse_single_pytorch_storage_stream(
                     or not isinstance(stack[0], _PickleGlobalRef)
                     or (stack[0].module, stack[0].name) != ("__torch__", "Module")
                 ):
-                    return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                    return _PytorchStorageReferenceParse()
                 stack[:] = [legacy_instance]
             elif opcode_name == "BUILD":
-                if len(stack) < 2:
-                    clear_stack_after_malformed_provenance()
-                    continue
                 state = stack.pop()
                 obj = stack.pop()
                 if legacy_module:
@@ -4014,32 +3953,29 @@ def _parse_single_pytorch_storage_stream(
                         or (declared_parameters is not None and state.keys() != declared_parameters)
                         or not all(type(k) is str and v is canonical_tensor for k, v in state.items())
                     ):
-                        return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                        return _PytorchStorageReferenceParse()
                     stack.append(legacy_built)
                 elif isinstance(obj, _PytorchStorageRef):
-                    discarded_tracked_storage_references = True
-                    invalidate_tensor_rebuild_proof()
+                    invalidate_tensor_rebuild_proof(discarded=True)
                     stack.append(None)
                 elif isinstance(obj, _PytorchOrderedDictState):
                     if state is not None:
                         if value_contains_tracked_provenance(state, storage_only=True):
-                            discarded_tracked_storage_references = True
-                            invalidate_tensor_rebuild_proof()
+                            invalidate_tensor_rebuild_proof(discarded=True)
                         mutate_tracked_ordered_dict(obj)
                     stack.append(obj)
                 else:
                     if value_contains_tracked_provenance(obj) or value_contains_tracked_provenance(state):
-                        discarded_tracked_storage_references = True
-                        invalidate_tensor_rebuild_proof()
+                        invalidate_tensor_rebuild_proof(discarded=True)
                     stack.append(obj if state is None else None)
             else:
                 clear_stack_after_malformed_provenance()
             if not within_limits():
-                return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                return _PytorchStorageReferenceParse()
     except _PytorchZipDeadlineExceeded:
         raise
     except Exception:
-        return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+        return _PytorchStorageReferenceParse()
     return _PytorchStorageReferenceParse(
         referenced_keys=referenced_keys,
         storage_refs_by_key=storage_refs_by_key,
@@ -4552,7 +4488,7 @@ def _with_canonical_pytorch_storage_persistent_id_metadata(
     try:
         storage_reference_parse = _pytorch_storage_keys_from_pickle_bytes(payload, position_offset=position_offset)
     except Exception:
-        storage_reference_parse = _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+        storage_reference_parse = _PytorchStorageReferenceParse()
     trusted_storage_keys = storage_reference_parse.referenced_keys
     proven_canonical_storage_ids = (
         storage_reference_parse.parse_complete

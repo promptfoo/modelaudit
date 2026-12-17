@@ -2984,6 +2984,22 @@ def test_pytorch_storage_trust_records_canonical_tensor_inserted_with_setitem() 
     assert package_api._trusted_pytorch_data_pkl_from_storage_member_sizes(payload, {"0": 24}) is not None
 
 
+@pytest.mark.parametrize("opcode", [b"\x93", b"a", b"R", b"b", b"s"])
+def test_storage_underflow_cannot_be_repaired_by_later_tensor(opcode: bytes) -> None:
+    # STACK_GLOBAL, APPEND, REDUCE, BUILD and SETITEM each need more than one operand.
+    hidden = _pytorch_storage_binpersid_expr(key="hidden")
+    canonical = _pytorch_rebuild_tensor_v2_payload(key="0").removeprefix(b"\x80\x04")
+    payload = b"\x80\x04" + hidden + opcode + canonical
+
+    parsed = package_api._pytorch_storage_keys_from_pickle_bytes(payload)
+
+    assert parsed.parse_complete
+    assert parsed.discarded_tracked_storage_references
+    assert parsed.referenced_keys == {"hidden", "0"}
+    assert not parsed.canonical_tensor_rebuild_invocations
+    assert package_api._trusted_pytorch_data_pkl_from_storage_member_sizes(payload, {"hidden": 24, "0": 24}) is None
+
+
 @pytest.mark.parametrize(
     "malformed_opcode",
     [b"l", b"t", b"d", b"e", b"1", b"odd-setitems"],
