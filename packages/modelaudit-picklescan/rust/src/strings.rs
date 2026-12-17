@@ -19,10 +19,9 @@ pub(crate) const BASE64_ALIGNMENT_AMBIGUITY_SENTINEL: &str = "__base64_alignment
 pub(crate) const MAX_BASE64_TOTAL_SCAN_CHARS: usize = 8 * MAX_BASE64_TEXT_TOKEN_CHARS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BoundedParseStep {
-    Consumed,
+enum CallParseEnd {
     NoMatch,
-    LimitReached,
+    OutOfInput,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1170,113 +1169,77 @@ fn suffix_starts_with_url_call_expression(value: &str) -> bool {
 }
 
 fn suffix_starts_with_call_expression(value: &str, allow_plain_call_spacing: bool) -> bool {
-    macro_rules! consume {
-        ($step:expr) => {
-            match $step {
-                BoundedParseStep::Consumed => {}
-                BoundedParseStep::NoMatch => return false,
-                BoundedParseStep::LimitReached => return true,
-            }
-        };
+    // Bound every operation, including identifier, comment and subscript scans.
+    // A possible call cut short by the cap is still treated as code.
+    let end = value
+        .char_indices()
+        .nth(MAX_SUFFIX_CALL_LOOKAHEAD_CHARS)
+        .map_or(value.len(), |(index, _)| index);
+    match parse_call(&value[..end], allow_plain_call_spacing) {
+        Ok(matched) => matched,
+        Err(CallParseEnd::NoMatch) => false,
+        Err(CallParseEnd::OutOfInput) => end < value.len(),
     }
+}
 
-    let mut chars = value
-        .chars()
-        .take(MAX_SUFFIX_CALL_LOOKAHEAD_CHARS + 1)
-        .collect::<Vec<_>>();
-    let truncated = chars.len() > MAX_SUFFIX_CALL_LOOKAHEAD_CHARS;
-    chars.truncate(MAX_SUFFIX_CALL_LOOKAHEAD_CHARS);
-    let mut cursor = 0usize;
-    // Python identifiers are unbounded, so exhausting this cap is treated as
-    // code-like instead of scanning attacker-controlled suffixes without limit.
-    consume!(consume_python_identifier(&chars, &mut cursor, truncated));
-    let first_identifier = &chars[..cursor];
-    if starts_expression_statement(first_identifier) {
-        consume!(skip_call_expression_spacing(&chars, &mut cursor, truncated));
-        if first_identifier.iter().copied().eq("yield".chars())
-            && chars
-                .get(cursor..cursor + 4)
-                .is_some_and(|candidate| candidate.iter().copied().eq("from".chars()))
-            && chars
-                .get(cursor + 4)
-                .is_none_or(|ch| !is_suffix_identifier_continue(*ch))
+fn parse_call(mut rest: &str, allow_plain_call_spacing: bool) -> Result<bool, CallParseEnd> {
+    let first = take_identifier(&mut rest)?;
+    if matches!(first, "await" | "return" | "raise" | "yield" | "assert") {
+        rest = skip_call_expression_spacing(rest)?;
+        if first == "yield"
+            && rest
+                .strip_prefix("from")
+                .is_some_and(|tail| !tail.starts_with(is_suffix_identifier_continue))
         {
-            cursor += 4;
-            consume!(skip_call_expression_spacing(&chars, &mut cursor, truncated));
+            rest = skip_call_expression_spacing(&rest[4..])?;
         }
-        if chars.get(cursor) != Some(&'(') {
-            consume!(consume_python_identifier(&chars, &mut cursor, truncated));
+        if !rest.starts_with('(') {
+            take_identifier(&mut rest)?;
         }
     }
     loop {
-        let spacing_start = cursor;
-        consume!(skip_call_expression_spacing(&chars, &mut cursor, truncated));
-        match chars.get(cursor) {
-            Some('(') => {
-                return allow_plain_call_spacing
-                    || cursor == spacing_start
-                    || chars[spacing_start..cursor].contains(&'\\');
+        let before = rest;
+        rest = skip_call_expression_spacing(rest)?;
+        match rest.as_bytes()[0] {
+            b'(' => {
+                let spacing = &before[..before.len() - rest.len()];
+                return Ok(allow_plain_call_spacing
+                    || spacing.is_empty()
+                    || spacing.contains('\\'));
             }
-            Some('.') => {
-                cursor += 1;
-                consume!(skip_call_expression_spacing(&chars, &mut cursor, truncated));
-                consume!(consume_python_identifier(&chars, &mut cursor, truncated));
+            b'.' => {
+                rest = skip_call_expression_spacing(&rest[1..])?;
+                take_identifier(&mut rest)?;
             }
-            Some('[') => {
-                consume!(consume_balanced_expression(&chars, &mut cursor, truncated));
-            }
-            None if truncated => return true,
-            _ => return false,
-        }
-    }
-}
-fn starts_expression_statement(identifier: &[char]) -> bool {
-    ["await", "return", "raise", "yield", "assert"]
-        .iter()
-        .any(|keyword| identifier.iter().copied().eq(keyword.chars()))
-}
-
-fn skip_call_expression_spacing(
-    chars: &[char],
-    cursor: &mut usize,
-    truncated: bool,
-) -> BoundedParseStep {
-    loop {
-        match chars.get(*cursor..) {
-            Some([ch, ..]) if ch.is_whitespace() && !matches!(ch, '\n' | '\r') => *cursor += 1,
-            Some(['\\', '\r', '\n', ..]) => *cursor += 3,
-            Some(['\\', '\n' | '\r', ..]) => *cursor += 2,
-            Some(['\\']) if truncated => return BoundedParseStep::LimitReached,
-            Some(['\\', ..]) => return BoundedParseStep::NoMatch,
-            Some([]) if truncated => return BoundedParseStep::LimitReached,
-            None if truncated => return BoundedParseStep::LimitReached,
-            _ => return BoundedParseStep::Consumed,
+            b'[' => rest = after_subscript(rest)?,
+            _ => return Ok(false),
         }
     }
 }
 
-fn consume_python_identifier(
-    chars: &[char],
-    cursor: &mut usize,
-    truncated: bool,
-) -> BoundedParseStep {
-    match chars.get(*cursor).copied() {
-        Some(first) if first == '_' || first.is_alphabetic() => *cursor += 1,
-        Some(_) => return BoundedParseStep::NoMatch,
-        None if truncated => return BoundedParseStep::LimitReached,
-        None => return BoundedParseStep::NoMatch,
-    };
-    while chars
-        .get(*cursor)
-        .is_some_and(|ch| is_suffix_identifier_continue(*ch))
-    {
-        *cursor += 1;
+fn skip_call_expression_spacing(mut value: &str) -> Result<&str, CallParseEnd> {
+    loop {
+        value =
+            value.trim_start_matches(|ch: char| ch.is_whitespace() && !matches!(ch, '\n' | '\r'));
+        match value.as_bytes() {
+            [] | [b'\\'] => return Err(CallParseEnd::OutOfInput),
+            [b'\\', b'\r', b'\n', ..] => value = &value[3..],
+            [b'\\', b'\n' | b'\r', ..] => value = &value[2..],
+            [b'\\', ..] => return Err(CallParseEnd::NoMatch),
+            _ => return Ok(value),
+        }
     }
-    if *cursor == chars.len() && truncated {
-        BoundedParseStep::LimitReached
-    } else {
-        BoundedParseStep::Consumed
+}
+
+fn take_identifier<'a>(value: &mut &'a str) -> Result<&'a str, CallParseEnd> {
+    let first = value.chars().next().ok_or(CallParseEnd::OutOfInput)?;
+    if first != '_' && !first.is_alphabetic() {
+        return Err(CallParseEnd::NoMatch);
     }
+    let rest = value.trim_start_matches(is_suffix_identifier_continue);
+    let identifier = &value[..value.len() - rest.len()];
+    *value = rest;
+    Ok(identifier)
 }
 
 fn is_suffix_identifier_continue(ch: char) -> bool {
@@ -1291,64 +1254,38 @@ fn is_suffix_identifier_continue(ch: char) -> bool {
         )
 }
 
-fn consume_balanced_expression(
-    chars: &[char],
-    cursor: &mut usize,
-    truncated: bool,
-) -> BoundedParseStep {
-    if chars.get(*cursor) != Some(&'[') {
-        return BoundedParseStep::NoMatch;
-    }
-
-    let mut delimiters = Vec::with_capacity(4);
-    let mut quote = None;
-    let mut escaped = false;
-    while let Some(ch) = chars.get(*cursor).copied() {
-        *cursor += 1;
-        if let Some(active_quote) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == active_quote {
-                quote = None;
-            }
-            continue;
-        }
-
+fn after_subscript(value: &str) -> Result<&str, CallParseEnd> {
+    let mut closing = Vec::with_capacity(4);
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
         match ch {
-            '\'' | '"' => quote = Some(ch),
+            '\'' | '"' => loop {
+                match chars.next().ok_or(CallParseEnd::OutOfInput)? {
+                    '\\' => {
+                        chars.next();
+                    }
+                    end if end == ch => break,
+                    _ => {}
+                }
+            },
             '#' => {
-                while chars
-                    .get(*cursor)
-                    .is_some_and(|next| !matches!(next, '\n' | '\r'))
-                {
-                    *cursor += 1;
-                }
+                chars.find(|next| matches!(next, '\n' | '\r'));
             }
-            '[' | '(' | '{' => delimiters.push(ch),
+            '[' => closing.push(']'),
+            '(' => closing.push(')'),
+            '{' => closing.push('}'),
             ']' | ')' | '}' => {
-                let expected = match ch {
-                    ']' => '[',
-                    ')' => '(',
-                    _ => '{',
-                };
-                if delimiters.pop() != Some(expected) {
-                    return BoundedParseStep::NoMatch;
+                if closing.pop() != Some(ch) {
+                    return Err(CallParseEnd::NoMatch);
                 }
-                if delimiters.is_empty() {
-                    return BoundedParseStep::Consumed;
+                if closing.is_empty() {
+                    return Ok(chars.as_str());
                 }
             }
             _ => {}
         }
     }
-
-    if truncated {
-        BoundedParseStep::LimitReached
-    } else {
-        BoundedParseStep::NoMatch
-    }
+    Err(CallParseEnd::OutOfInput)
 }
 
 fn find_os_call(lower: &str, attr: &str, prefix: bool) -> bool {
@@ -2318,15 +2255,24 @@ mod tests {
     }
 
     #[test]
+    fn suffix_calls_distinguish_unfinished_and_mismatched_subscripts() {
+        assert!(suffix_starts_with_url_call_expression(
+            "yield from m['\\']'][#]\n0].f (x)"
+        ));
+        let unfinished = format!("m[{}", "界".repeat(MAX_SUFFIX_CALL_LOOKAHEAD_CHARS));
+        let mismatched = unfinished.replacen('[', "[}", 1);
+        assert!(suffix_starts_with_url_call_expression(&unfinished));
+        assert!(!suffix_starts_with_url_call_expression(&mismatched));
+    }
+
+    #[test]
     fn url_suffix_call_proof_honors_lookahead_boundaries() {
-        let chars = format!("eval{}", " ".repeat(MAX_SUFFIX_CALL_LOOKAHEAD_CHARS - 4))
-            .chars()
-            .collect::<Vec<_>>();
-        let mut cursor = 4;
-        assert_eq!(
-            skip_call_expression_spacing(&chars, &mut cursor, true),
-            BoundedParseStep::LimitReached
-        );
+        let spaced = format!("eval{}", " ".repeat(MAX_SUFFIX_CALL_LOOKAHEAD_CHARS - 4));
+        assert!(!suffix_starts_with_call_expression(&spaced, true));
+        assert!(suffix_starts_with_call_expression(
+            &format!("{spaced}x"),
+            true
+        ));
 
         let padded_call = format!(
             "https://example.invalid/a;{}eval(x)",
