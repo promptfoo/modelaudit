@@ -1108,6 +1108,23 @@ def test_sbom_scores_accumulate_and_cap_independently_by_source(legacy: bool) ->
     assert _component_property_values(json.loads(text)["components"], "risk_score") == {a: "10", b: "3"}
 
 
+def test_legacy_sbom_exports_indexed_license_and_ml_context_values() -> None:
+    class WrappedFields(dict[str, Any]):
+        def __getitem__(self, key: str) -> Any:
+            return super().__getitem__(key)["value"]
+
+    path = "s3://models/model.onnx"
+    metadata = {
+        "license_info": [WrappedFields(spdx_id={"value": "MIT"}), WrappedFields(name={"value": "Apache-2.0"})],
+        "ml_context": WrappedFields(framework={"value": "torch"}, model_type={"value": "LLM"}, confidence={"value": 0}),
+    }
+    components = json.loads(generate_sbom([path], {"file_metadata": {path: metadata}}))["components"]
+    assert components[0]["licenses"] == [{"expression": "MIT OR Apache-2.0"}]
+    assert _component_property_values(components, "ml:framework") == {path: "torch"}
+    assert _component_property_values(components, "ml:model_type") == {path: "LLM"}
+    assert _component_property_values(components, "ml:confidence_score") == {path: "0"}
+
+
 def test_legacy_sbom_scores_mapping_issues() -> None:
     a, b = "s3://example/a.pkl", "s3://example/b.pkl"
     issues = [
@@ -1323,3 +1340,18 @@ def test_legacy_sbom_uses_explicitly_serialized_metadata_even_when_false() -> No
     components = json.loads(generate_sbom([path], report))["components"]
     assert _component_property_values(components, "size") == {path: "37"}
     assert components[0]["licenses"] == [{"expression": "MIT"}]
+
+
+def test_typed_sbom_false_metadata_only_contributes_identity_and_digest() -> None:
+    class Missing(FileMetadataModel):
+        def __bool__(self) -> bool:
+            return False
+
+    path = "s3://example/model.xyz"
+    result = _scan_result()
+    result.file_metadata[path] = Missing(is_model=True, license="MIT", file_size=78)
+    (component,) = json.loads(generate_sbom_pydantic([path], result))["components"]
+    props = {prop["name"]: prop["value"] for prop in component["properties"]}
+    assert props == {"size": "78", "risk_score": "0"}
+    assert component["type"] == "file"
+    assert "licenses" not in component

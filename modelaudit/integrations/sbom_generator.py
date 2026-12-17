@@ -510,12 +510,15 @@ def _license_expression(metadata: FileMetadataModel | dict[str, Any]) -> License
     legacy = _field(metadata, "license")
     identifiers = [str(legacy)] if legacy else []
     detected = _field(metadata, "license_info")
+    typed = isinstance(metadata, FileMetadataModel)
     for item in () if detected is None else detected:
-        if not isinstance(metadata, FileMetadataModel) and not isinstance(item, dict):
+        if not typed and not isinstance(item, dict):
             continue
-        identifier = _field(item, "spdx_id") or _field(item, "name")
-        if identifier:
-            identifiers.append(str(identifier))
+        for key in ("spdx_id", "name"):
+            if identifier := _field(item, key):
+                # Legacy dict subclasses can present a different value on indexed access.
+                identifiers.append(str(identifier if typed else item[key]))
+                break
     return LicenseExpression(" OR ".join(dict.fromkeys(identifiers))) if identifiers else None
 
 
@@ -530,10 +533,12 @@ def _append_metadata_properties(props: list[Property], metadata: FileMetadataMod
     if context and (typed or isinstance(context, dict)):
         for key in ("framework", "model_type"):
             if value := _field(context, key):
-                props.append(Property(name=f"ml:{key}", value=str(value)))
+                props.append(Property(name=f"ml:{key}", value=str(value if typed else context[key])))
         confidence = _field(context, "confidence")
         if confidence is not None:
-            props.append(Property(name="ml:confidence_score", value=str(confidence)))
+            props.append(
+                Property(name="ml:confidence_score", value=str(confidence if typed else context["confidence"]))
+            )
 
     notices = _field(metadata, "copyright_notices")
     if notices:
@@ -575,6 +580,10 @@ def _component_for_file(
 ) -> Component:
     size, sha256 = digest
     props = [Property(name="size", value=str(size)), Property(name="risk_score", value=str(score))]
+
+    # False typed metadata contributes its digest and source identity only.
+    if isinstance(metadata, FileMetadataModel) and not metadata:
+        metadata = None
 
     # Legacy input defaults to an empty dict and marks even missing metadata as scanned.
     if metadata is not None:
@@ -630,7 +639,11 @@ def _generate_sbom(
             metadata = file_meta.get(path)
             if not typed:
                 # A false metadata record means absent, except when explicitly serialized.
-                metadata = metadata.model_dump() if hasattr(metadata, "model_dump") else metadata or {}
+                metadata = (
+                    metadata.model_dump()
+                    if metadata is not None and hasattr(metadata, "model_dump")
+                    else metadata or {}
+                )
                 if not isinstance(metadata, dict):
                     metadata = {}
 
