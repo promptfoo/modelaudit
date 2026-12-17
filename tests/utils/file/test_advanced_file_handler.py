@@ -1247,6 +1247,25 @@ class TestMemoryMappedHandler:
         assert stability_check.details["opened_file_size"] == 32
         assert stability_check.details["final_file_size"] == 8
 
+    def test_window_smaller_than_overlap_advances_beyond_first_mib(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        window = 512 * 1024
+        monkeypatch.setattr(handlers, "MMAP_MAX_WINDOW", window)
+        path = tmp_path / "windows.bin"
+        path.write_bytes(b"a" * (3 * window) + b"os.system")
+        percentages: list[float] = []
+
+        def require_progress(_message: str, percentage: float) -> None:
+            if percentages and percentage <= percentages[-1]:
+                raise RuntimeError("window stopped advancing")
+            percentages.append(percentage)
+
+        result = MemoryMappedHandler(str(path), PatternMemoryMappedScanner()).scan_with_mmap(require_progress)
+        assert percentages[-1] == 100.0
+        assert result.bytes_scanned == path.stat().st_size
+        assert [issue.details["pattern"] for issue in result.issues] == ["os.system"]
+
     def test_mmap_progress_counts_unique_coverage(
         self,
         tmp_path: Path,
