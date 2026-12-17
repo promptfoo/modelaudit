@@ -4965,19 +4965,13 @@ def _path_importer_resolution_context(search_path: Iterable[str]) -> tuple[str, 
         finder = dict.__getitem__(path_importer_cache, cache_key)
         absolute_cache_key = str(Path(cache_key).absolute())
         if finder is None:
-            path_importers.append(f"{absolute_cache_key}=cached-none")
-            continue
-        if type(finder) is FileFinder:
-            file_finder_identity = _file_finder_resolution_identity(finder, cache_key)
-            identity = file_finder_identity or _import_hook_identity(finder)
-            path_importers.append(f"{absolute_cache_key}={identity}")
-            continue
-        if type(finder) is zipimporter:
-            zipimporter_identity = _zipimporter_resolution_identity(finder, cache_key)
-            identity = zipimporter_identity or _import_hook_identity(finder)
-            path_importers.append(f"{absolute_cache_key}={identity}")
-            continue
-        path_importers.append(f"{absolute_cache_key}={_import_hook_identity(finder)}")
+            identity = "cached-none"
+        else:
+            resolve = (
+                _file_finder_resolution_identity if type(finder) is FileFinder else _zipimporter_resolution_identity
+            )
+            identity = resolve(finder, cache_key) or _import_hook_identity(finder)
+        path_importers.append(f"{absolute_cache_key}={identity}")
     return tuple(path_importers)
 
 
@@ -5164,6 +5158,8 @@ def _path_importer_context_allows_trusted_cache_population(
     before: tuple[str, ...],
     after: tuple[str, ...],
 ) -> bool:
+    if before == after:
+        return True
     before_index = 0
     for identity in after:
         if before_index < len(before) and identity == before[before_index]:
@@ -5198,7 +5194,7 @@ def _current_trusted_path_importer_context(
     if _search_path_has_untrusted_importer(search_path):
         return None
     current = _path_importer_resolution_context(search_path)
-    if current == expected or _path_importer_context_allows_trusted_cache_population(expected, current):
+    if _path_importer_context_allows_trusted_cache_population(expected, current):
         return current
     return None
 
@@ -5262,37 +5258,21 @@ def _shared_source_snapshot_staleness_reason(snapshot: _SharedSourceSnapshot) ->
     for module_name, expected_source in snapshot.loaded_module_sources.items():
         if _loaded_module_source_path(module_name) != expected_source:
             return "loaded_module_source_path_changed"
-    for module_name, (
-        expected_search_path,
-        expected_resolution_context,
-    ) in snapshot.loaded_package_resolution_contexts.items():
-        is_loaded, current_search_path = _loaded_package_search_path(module_name)
-        if not is_loaded or current_search_path is None or tuple(current_search_path) != expected_search_path:
-            return "loaded_package_search_path_changed"
-        current_resolution_context = _current_trusted_path_importer_context(
-            current_search_path,
-            expected_resolution_context,
-        )
-        if current_resolution_context is None:
-            return "loaded_package_resolution_context_changed"
-        snapshot.loaded_package_resolution_contexts[module_name] = (expected_search_path, current_resolution_context)
-    for module_name, (
-        expected_search_path,
-        expected_resolution_context,
-    ) in snapshot.namespace_package_resolution_contexts.items():
-        is_loaded, _loaded_search_path = _loaded_package_search_path(module_name)
-        if is_loaded:
-            return "namespace_package_became_loaded"
-        current_resolution_context = _current_trusted_path_importer_context(
-            expected_search_path,
-            expected_resolution_context,
-        )
-        if current_resolution_context is None:
-            return "namespace_package_resolution_context_changed"
-        snapshot.namespace_package_resolution_contexts[module_name] = (
-            expected_search_path,
-            current_resolution_context,
-        )
+    for kind, contexts in (
+        ("loaded", snapshot.loaded_package_resolution_contexts),
+        ("namespace", snapshot.namespace_package_resolution_contexts),
+    ):
+        for module_name, (expected_path, importers) in contexts.items():
+            is_loaded, loaded_path = _loaded_package_search_path(module_name)
+            if kind == "loaded":
+                if not is_loaded or loaded_path is None or tuple(loaded_path) != expected_path:
+                    return "loaded_package_search_path_changed"
+            elif is_loaded:
+                return "namespace_package_became_loaded"
+            current = _current_trusted_path_importer_context(expected_path, importers)
+            if current is None:
+                return f"{kind}_package_resolution_context_changed"
+            contexts[module_name] = (expected_path, current)
     for module_name, expected_module_state in snapshot.loaded_interpreter_modules.items():
         if not _loaded_interpreter_states_match(
             _current_loaded_interpreter_module_state(module_name), expected_module_state
@@ -5466,19 +5446,18 @@ def _track_resolution_candidate_paths(candidates: Iterable[Path]) -> bool:
     return True
 
 
-def _package_context_change(
-    previous: _PackageResolutionContext | None, current: _PackageResolutionContext
+def _update_package_context(
+    contexts: dict[str, _PackageResolutionContext], name: str, current: _PackageResolutionContext
 ) -> str | None:
-    if previous is None:
-        return None
-    previous_path, previous_importers = previous
-    path, importers = current
-    if previous_path != path:
-        return "search_path_changed"
-    if previous_importers != importers and not _path_importer_context_allows_trusted_cache_population(
-        previous_importers, importers
-    ):
-        return "resolution_context_changed"
+    """Record the package lookup only if it agrees with prior lookups in this report."""
+    if name in contexts:
+        previous_path, previous_importers = contexts[name]
+        path, importers = current
+        if previous_path != path:
+            return "search_path_changed"
+        if not _path_importer_context_allows_trusted_cache_population(previous_importers, importers):
+            return "resolution_context_changed"
+    contexts[name] = current
     return None
 
 
@@ -5509,16 +5488,16 @@ def _track_resolution_source_candidates(parts: tuple[str, ...]) -> None:
                 if _search_path_has_untrusted_importer(loaded_search_path):
                     _mark_shared_source_snapshot_unreusable()
                     return
-                loaded_resolution_context = _path_importer_resolution_context(loaded_search_path)
+                importers = _path_importer_resolution_context(loaded_search_path)
                 with snapshot.lock:
-                    loaded_context = tuple(loaded_search_path), loaded_resolution_context
-                    reason = _package_context_change(
-                        snapshot.loaded_package_resolution_contexts.get(qualified_name), loaded_context
+                    reason = _update_package_context(
+                        snapshot.loaded_package_resolution_contexts,
+                        qualified_name,
+                        (tuple(loaded_search_path), importers),
                     )
                     if reason is not None:
                         _mark_shared_source_snapshot_unstable(snapshot, f"loaded_package_{reason}")
                         return
-                    snapshot.loaded_package_resolution_contexts[qualified_name] = loaded_context
                 search_path = loaded_search_path
                 continue
 
@@ -5554,16 +5533,14 @@ def _track_resolution_source_candidates(parts: tuple[str, ...]) -> None:
             ):
                 _mark_shared_source_snapshot_unreusable()
                 return
-            namespace_resolution_context = _path_importer_resolution_context(namespace_search_path)
+            importers = _path_importer_resolution_context(namespace_search_path)
             with snapshot.lock:
-                namespace_context = namespace_search_path, namespace_resolution_context
-                reason = _package_context_change(
-                    snapshot.namespace_package_resolution_contexts.get(qualified_name), namespace_context
+                reason = _update_package_context(
+                    snapshot.namespace_package_resolution_contexts, qualified_name, (namespace_search_path, importers)
                 )
                 if reason is not None:
                     _mark_shared_source_snapshot_unstable(snapshot, f"namespace_package_{reason}")
                     return
-                snapshot.namespace_package_resolution_contexts[qualified_name] = namespace_context
 
         resolution_candidates: set[Path] = set()
         for entry in considered_entries:
@@ -8840,73 +8817,52 @@ def _contains_current_loop_break(nodes: Iterable[ast.stmt]) -> bool:
 
 
 _TerminalAssignment = ast.Assign | ast.AnnAssign
-_TerminalAssignmentGroup = tuple[str, tuple[_TerminalAssignment | None, ...]]
+_TerminalBranches = tuple[dict[str, _TerminalAssignment], ...]
+_Binding = tuple[ast.AST, str]
 
 
-def _can_complete_normally(branch_body: Iterable[ast.stmt]) -> bool:
-    statements = tuple(branch_body)
-    return not statements or not isinstance(statements[-1], ast.Raise | ast.Return)
+def _continuing_branches(bodies: tuple[Iterable[ast.stmt], ...]) -> tuple[tuple[ast.stmt, ...], ...]:
+    """Retain terminating paths too when they bind a name written on a continuing path."""
+    branches = tuple(tuple(body) for body in bodies)
+    continuing = tuple(body for body in branches if not body or not isinstance(body[-1], ast.Raise | ast.Return))
+    if not continuing or len(continuing) == len(branches):
+        return continuing
+    continuing_names: set[str] = set()
+    terminating_names: set[str] = set()
+    for body in branches:
+        names = terminating_names if body and isinstance(body[-1], ast.Raise | ast.Return) else continuing_names
+        for statement in _definition_scope_statements(body):
+            names.update(_assignment_alias_target_names(statement))
+    return branches if continuing_names & terminating_names else continuing
 
 
-def _assignment_alias_targets(branch_body: Iterable[ast.stmt]) -> set[str]:
-    targets: set[str] = set()
-    for statement in _definition_scope_statements(branch_body):
-        targets.update(_assignment_alias_target_names(statement))
-    return targets
+def _terminal_assignments(body: Iterable[ast.stmt]) -> dict[str, _TerminalAssignment]:
+    """Last write per name in the straight-line suffix of this branch."""
+    assignments: dict[str, _TerminalAssignment] = {}
+    for statement in reversed(tuple(body)):
+        if isinstance(statement, ast.Expr | ast.Pass):
+            continue
+        if not isinstance(statement, ast.Assign | ast.AnnAssign) or statement.value is None:
+            break
+        for name in _assignment_alias_target_names(statement):
+            assignments.setdefault(name, statement)
+    return assignments
 
 
-def _terminal_assignment_groups(
-    branch_bodies: tuple[tuple[ast.stmt, ...], ...],
-) -> tuple[_TerminalAssignmentGroup, ...]:
-    terminal_assignments: list[dict[str, _TerminalAssignment]] = []
-    for branch_body in branch_bodies:
-        suffix_assignments: dict[str, _TerminalAssignment] = {}
-        for statement in reversed(branch_body):
-            if isinstance(statement, ast.Expr | ast.Pass):
-                continue
-            if not isinstance(statement, ast.Assign | ast.AnnAssign) or statement.value is None:
-                break
-            for target_name in _assignment_alias_target_names(statement):
-                suffix_assignments.setdefault(target_name, statement)
-        terminal_assignments.append(suffix_assignments)
-    if not terminal_assignments:
-        return ()
-    terminal_targets = set().union(*(set(assignments) for assignments in terminal_assignments))
-    return tuple(
-        (target_name, tuple(assignments.get(target_name) for assignments in terminal_assignments))
-        for target_name in sorted(terminal_targets)
-    )
-
-
-def _conditionally_rebound_assignment_nodes(
-    nodes: Iterable[ast.AST],
-) -> tuple[dict[str, set[int]], tuple[tuple[_TerminalAssignmentGroup, ...], ...]]:
-    """Return alternate-path assignment nodes grouped by ambiguously rebound name."""
-    node_list = tuple(nodes)
-    ambiguous_assignment_nodes: dict[str, set[int]] = {}
-    terminal_assignment_group_sets: list[tuple[_TerminalAssignmentGroup, ...]] = []
-    for node in node_list:
+def _conditional_assignments(nodes: Iterable[ast.AST]) -> tuple[set[_Binding], list[_TerminalBranches]]:
+    """Collect conditional writes and keep each branch's terminal writes sparse."""
+    ambiguous: set[_Binding] = set()
+    groups: list[_TerminalBranches] = []
+    for node in nodes:
         alternate_bodies: tuple[Iterable[ast.stmt], ...]
         branch_bodies: tuple[Iterable[ast.stmt], ...]
-        terminating_bodies: tuple[Iterable[ast.stmt], ...]
         deterministic_terminal_bodies: tuple[Iterable[ast.stmt], ...] | None = None
         if isinstance(node, ast.If) or (isinstance(node, ast.Try) and node.handlers):
             if isinstance(node, ast.If):
                 alternate_bodies = _definition_scope_child_bodies(node)
             else:
                 alternate_bodies = ((*node.body, *node.orelse), *(handler.body for handler in node.handlers))
-            terminating_bodies = tuple(
-                branch_body for branch_body in alternate_bodies if not _can_complete_normally(branch_body)
-            )
-            branch_bodies = tuple(
-                branch_body for branch_body in alternate_bodies if _can_complete_normally(branch_body)
-            )
-            continuing_targets = set().union(*(_assignment_alias_targets(branch_body) for branch_body in branch_bodies))
-            terminating_targets = set().union(
-                *(_assignment_alias_targets(branch_body) for branch_body in terminating_bodies)
-            )
-            if continuing_targets & terminating_targets:
-                branch_bodies = alternate_bodies
+            branch_bodies = _continuing_branches(alternate_bodies)
             if len(branch_bodies) < 2:
                 continue
             deterministic_terminal_bodies = branch_bodies
@@ -8924,183 +8880,117 @@ def _conditionally_rebound_assignment_nodes(
         else:
             continue
 
-        branch_statement_bodies = tuple(tuple(branch_body) for branch_body in branch_bodies)
-        for branch_body in branch_statement_bodies:
-            for statement in _definition_scope_statements(branch_body):
-                for target_name in _assignment_alias_target_names(statement):
-                    ambiguous_assignment_nodes.setdefault(target_name, set()).add(id(statement))
-
+        for body in branch_bodies:
+            for statement in _definition_scope_statements(body):
+                ambiguous.update((statement, name) for name in _assignment_alias_target_names(statement))
         if deterministic_terminal_bodies is not None:
-            groups = _terminal_assignment_groups(
-                tuple(tuple(branch_body) for branch_body in deterministic_terminal_bodies)
-            )
-            if groups:
-                terminal_assignment_group_sets.append(groups)
-    return ambiguous_assignment_nodes, tuple(terminal_assignment_group_sets)
+            branches = tuple(_terminal_assignments(body) for body in deterministic_terminal_bodies)
+            if any(branches):
+                groups.append(branches)
+    return ambiguous, groups
 
 
-def _resolved_terminal_assignment_nodes(
+def _resolve_terminal_assignments(
     nodes: tuple[ast.AST, ...],
-    terminal_assignment_group_sets: tuple[tuple[_TerminalAssignmentGroup, ...], ...],
-    ambiguous_assignment_nodes: dict[str, set[int]],
+    groups: list[_TerminalBranches],
+    ambiguous: set[_Binding],
     module_name: str,
     aliases: dict[str, str],
     local_defs: set[str],
     local_class_targets: set[str],
     *,
     class_name: str | None,
-) -> dict[str, set[int]]:
-    deterministic_node_ids: dict[str, set[int]] = {}
+) -> None:
+    """Remove writes proven to agree across all paths, including missing branches."""
+    if not groups:
+        return
+    # An ambiguous name stays active only until its next write. Link each read
+    # or write to its predecessor instead of copying the whole active set.
+    terminals = {statement for group in groups for branch in group for statement in branch.values()}
+    order = {node: index for index, node in enumerate(nodes)}
+    previous: dict[_Binding, ast.AST] = {}
+    last: dict[str, ast.AST] = {}
+    reads: dict[ast.AST, set[str]] = {}
+    for node in nodes:
+        targets = _assignment_alias_target_names(node)
+        if isinstance(node, ast.Assign | ast.AnnAssign) and node in terminals:
+            reads[node] = _assignment_value_read_names(node)
+            for name in targets | reads[node]:
+                if name in last:
+                    previous[node, name] = last[name]
+        for name in targets:
+            last[name] = node
 
-    def incoming_alias_value(
-        target_name: str,
-        statements: tuple[_TerminalAssignment | None, ...],
-        effective_ambiguous_node_ids: dict[str, set[int]],
-    ) -> tuple[bool, str | None]:
-        statement_ids = {id(statement) for statement in statements if statement is not None}
-        first_index = min(index for index, node in enumerate(nodes) if id(node) in statement_ids)
-        found_prior_assignment = False
-        incoming_value: str | None = None
-        for node in nodes[:first_index]:
-            if target_name not in _assignment_alias_target_names(node):
-                continue
-            if id(node) in effective_ambiguous_node_ids.get(target_name, set()):
-                continue
-            found_prior_assignment = True
-            incoming_value = _assignment_alias_value(
-                node,
-                module_name,
-                aliases,
-                local_defs,
-                local_class_targets,
-                class_name=class_name,
-            )
-        return found_prior_assignment, incoming_value
+    def was_ambiguous(node: ast.AST, name: str) -> bool:
+        prior = previous.get((node, name))
+        return prior is not None and (prior, name) in ambiguous
+
+    def incoming_value(node: ast.AST) -> str | None:
+        return _assignment_alias_value(
+            node, module_name, aliases, local_defs, local_class_targets, class_name=class_name
+        )
 
     while True:
-        effective_ambiguous_node_ids = {
-            target_name: node_ids - deterministic_node_ids.get(target_name, set())
-            for target_name, node_ids in ambiguous_assignment_nodes.items()
-            if node_ids - deterministic_node_ids.get(target_name, set())
-        }
-        active_ambiguous_targets: set[str] = set()
-        ambiguous_before_statement: dict[int, set[str]] = {}
-        for node in nodes:
-            target_names = _assignment_alias_target_names(node)
-            if not target_names:
-                continue
-            ambiguous_before_statement[id(node)] = set(active_ambiguous_targets)
-            for target_name in target_names:
-                if id(node) in effective_ambiguous_node_ids.get(target_name, set()):
-                    active_ambiguous_targets.add(target_name)
-                else:
-                    active_ambiguous_targets.discard(target_name)
-
-        changed = False
-        for terminal_assignment_groups in terminal_assignment_group_sets:
-            branch_count = len(terminal_assignment_groups[0][1])
-            resolved_by_branch: list[dict[str, str]] = []
-            for branch_index in range(branch_count):
-                branch_statements: dict[int, _TerminalAssignment] = {}
-                for _, statements in terminal_assignment_groups:
-                    statement = statements[branch_index]
-                    if statement is not None:
-                        branch_statements[id(statement)] = statement
-                branch_aliases = dict(aliases)
-                branch_local_targets: set[str] = set()
-                branch_resolved: dict[str, str] = {}
-                for statement in sorted(
-                    branch_statements.values(),
-                    key=lambda statement: (statement.lineno, statement.col_offset),
-                ):
-                    blocked_dependencies = (
-                        _assignment_value_read_names(statement)
-                        & ambiguous_before_statement.get(id(statement), set()) - branch_local_targets
-                    )
-                    if blocked_dependencies:
+        resolved: set[_Binding] = set()
+        for branches in groups:
+            by_name: dict[str, dict[_TerminalAssignment, str | None]] = {}
+            for branch in branches:
+                scoped = aliases.copy()
+                local: dict[str, str] = {}
+                for statement in sorted(set(branch.values()), key=lambda stmt: (stmt.lineno, stmt.col_offset)):
+                    if any(was_ambiguous(statement, name) for name in reads[statement] - local.keys()):
                         continue
-                    resolved = _assignment_alias_value(
-                        statement,
-                        module_name,
-                        branch_aliases,
-                        local_defs,
-                        local_class_targets,
-                        class_name=class_name,
+                    value = _assignment_alias_value(
+                        statement, module_name, scoped, local_defs, local_class_targets, class_name=class_name
                     )
-                    if resolved is None:
-                        continue
-                    for target_name in _assignment_alias_target_names(statement):
-                        branch_aliases[target_name] = resolved
-                        branch_local_targets.add(target_name)
-                        branch_resolved[target_name] = resolved
-                resolved_by_branch.append(branch_resolved)
+                    if value is not None:
+                        for name in _assignment_alias_target_names(statement):
+                            scoped[name] = local[name] = value
+                for name, statement in branch.items():
+                    by_name.setdefault(name, {})[statement] = local.get(name)
 
-            for target_name, statements in terminal_assignment_groups:
-                present_values = tuple(
-                    resolved_by_branch[index].get(target_name)
-                    for index, statement in enumerate(statements)
-                    if statement is not None
-                )
-                if None in present_values:
+            for name in sorted(by_name):
+                writes = by_name[name]
+                values = set(writes.values())
+                if None in values:
                     continue
-                resolved_values = list(present_values)
-                if any(statement is None for statement in statements):
-                    present_statements = tuple(statement for statement in statements if statement is not None)
-                    if any(
-                        target_name in ambiguous_before_statement.get(id(statement), set())
-                        for statement in present_statements
-                    ):
+                if len(writes) < len(branches):
+                    # A path with no terminal write keeps the earlier value, if bound.
+                    if any(was_ambiguous(statement, name) for statement in writes):
                         continue
-                    found_incoming, incoming_value = incoming_alias_value(
-                        target_name,
-                        statements,
-                        effective_ambiguous_node_ids,
-                    )
-                    if found_incoming:
-                        if incoming_value is None:
-                            continue
-                        resolved_values.append(incoming_value)
-                if resolved_values and len(set(resolved_values)) == 1:
-                    node_ids = deterministic_node_ids.setdefault(target_name, set())
-                    prior_count = len(node_ids)
-                    node_ids.update(id(statement) for statement in statements if statement is not None)
-                    changed = changed or len(node_ids) != prior_count
-        if not changed:
-            break
-    return deterministic_node_ids
+                    prior = previous.get((min(writes, key=order.__getitem__), name))
+                    if prior is not None:
+                        values.add(incoming_value(prior))
+                if len(values) == 1:
+                    resolved.update((stmt, name) for stmt in writes)
+        if resolved.isdisjoint(ambiguous):
+            return
+        ambiguous.difference_update(resolved)
 
 
-def _propagated_ambiguous_assignment_nodes(
+def _check_ambiguous_aliases(
     nodes: tuple[ast.AST, ...],
-    ambiguous_assignment_nodes: dict[str, set[int]],
-    deterministic_node_ids: dict[str, set[int]],
+    ambiguous: set[_Binding],
+    last_changed: dict[str, ast.AST],
+    last_resolved: dict[str, ast.AST],
     *,
     propagate_reads: bool,
-) -> tuple[dict[str, set[int]], dict[str, set[int]]]:
-    effective_ambiguous_node_ids = {
-        target_name: node_ids - deterministic_node_ids.get(target_name, set())
-        for target_name, node_ids in ambiguous_assignment_nodes.items()
-        if node_ids - deterministic_node_ids.get(target_name, set())
-    }
-    propagated_assignment_nodes: dict[str, set[int]] = {}
-    if not propagate_reads:
-        return effective_ambiguous_node_ids, propagated_assignment_nodes
-    active_ambiguous_targets: set[str] = set()
+) -> None:
+    active: set[str] = set()
     for node in nodes:
-        target_names = _assignment_alias_target_names(node)
-        if not target_names:
+        targets = _assignment_alias_target_names(node)
+        if not targets:
             continue
-        reads_ambiguous_target = bool(_assignment_alias_read_names(node) & active_ambiguous_targets)
-        for target_name in target_names:
-            conditional_node_ids = effective_ambiguous_node_ids.get(target_name, set())
-            if id(node) in conditional_node_ids or reads_ambiguous_target:
-                if reads_ambiguous_target:
-                    effective_ambiguous_node_ids.setdefault(target_name, set()).add(id(node))
-                    propagated_assignment_nodes.setdefault(target_name, set()).add(id(node))
-                active_ambiguous_targets.add(target_name)
+        reads_ambiguous = propagate_reads and bool(_assignment_alias_read_names(node) & active)
+        for name in targets:
+            if (node, name) in ambiguous or reads_ambiguous:
+                if node is last_changed.get(name) or (reads_ambiguous and node is last_resolved.get(name)):
+                    raise _CallGraphAnalysisLimitError(
+                        "assignment alias analysis encountered ambiguous conditional rebinding"
+                    )
+                active.add(name)
             else:
-                active_ambiguous_targets.discard(target_name)
-    return effective_ambiguous_node_ids, propagated_assignment_nodes
+                active.discard(name)
 
 
 def _collect_assignment_aliases(
@@ -9115,21 +9005,19 @@ def _collect_assignment_aliases(
     node_list = tuple(nodes)
     assignment_aliases: dict[str, str] = {}
     source_path = _resolve_module_source(module_name)
-    conditionally_rebound_node_ids, terminal_assignment_group_sets = _conditionally_rebound_assignment_nodes(node_list)
-    seen_states: set[tuple[tuple[str, str], ...]] = {()}
+    ambiguous, groups = _conditional_assignments(node_list)
+    state: tuple[tuple[str, str], ...] = ()
+    seen_states = {state}
     passes = 0
 
-    changed = True
-    while changed and len(assignment_aliases) < _MAX_ASSIGNMENT_ALIASES:
+    while len(assignment_aliases) < _MAX_ASSIGNMENT_ALIASES:
         if passes >= _MAX_ASSIGNMENT_ALIAS_PASSES:
             raise _CallGraphAnalysisLimitError(
                 f"assignment alias analysis exceeded {_MAX_ASSIGNMENT_ALIAS_PASSES} propagation passes"
             )
         passes += 1
-        state = tuple(sorted(assignment_aliases.items()))
-        changed = False
-        last_changed_node_ids: dict[str, int] = {}
-        last_resolved_node_ids: dict[str, int] = {}
+        last_changed: dict[str, ast.AST] = {}
+        last_resolved: dict[str, ast.AST] = {}
         scoped_aliases = {**aliases, **assignment_aliases}
         for node in node_list:
             resolved = _assignment_alias_value(
@@ -9143,50 +9031,38 @@ def _collect_assignment_aliases(
             if resolved is None:
                 continue
             for target_name in _assignment_alias_target_names(node):
-                last_resolved_node_ids[target_name] = id(node)
+                last_resolved[target_name] = node
                 if assignment_aliases.get(target_name) == resolved:
                     continue
                 assignment_aliases[target_name] = resolved
-                changed = True
-                last_changed_node_ids[target_name] = id(node)
+                last_changed[target_name] = node
                 if len(assignment_aliases) >= _MAX_ASSIGNMENT_ALIASES:
                     break
         next_state = tuple(sorted(assignment_aliases.items()))
         if next_state == state:
-            deterministic_node_ids = _resolved_terminal_assignment_nodes(
+            # Matching pass boundaries can hide conflicting writes within the pass.
+            _resolve_terminal_assignments(
                 node_list,
-                terminal_assignment_group_sets,
-                conditionally_rebound_node_ids,
+                groups,
+                ambiguous,
                 module_name,
-                {**aliases, **assignment_aliases},
+                scoped_aliases,
                 local_defs,
                 local_class_targets,
                 class_name=class_name,
             )
-            effective_conditionally_rebound_node_ids, propagated_rebound_node_ids = (
-                _propagated_ambiguous_assignment_nodes(
-                    node_list,
-                    conditionally_rebound_node_ids,
-                    deterministic_node_ids,
-                    propagate_reads=source_path is None or not _is_stdlib_source_path(str(source_path)),
-                )
+            _check_ambiguous_aliases(
+                node_list,
+                ambiguous,
+                last_changed,
+                last_resolved,
+                propagate_reads=source_path is None or not _is_stdlib_source_path(str(source_path)),
             )
-            changed_conditionally = any(
-                node_id in effective_conditionally_rebound_node_ids.get(target_name, set())
-                for target_name, node_id in last_changed_node_ids.items()
-            )
-            resolved_from_conditional_read = any(
-                node_id in propagated_rebound_node_ids.get(target_name, set())
-                for target_name, node_id in last_resolved_node_ids.items()
-            )
-            if changed_conditionally or resolved_from_conditional_read:
-                raise _CallGraphAnalysisLimitError(
-                    "assignment alias analysis encountered ambiguous conditional rebinding"
-                )
             break
         if next_state in seen_states:
             raise _CallGraphAnalysisLimitError("assignment alias analysis entered a propagation cycle")
         seen_states.add(next_state)
+        state = next_state
     return assignment_aliases
 
 

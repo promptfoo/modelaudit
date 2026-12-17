@@ -3295,6 +3295,39 @@ def test_shared_cache_tracks_unloaded_regular_package_importer_context(
     assert calls == []
 
 
+@pytest.mark.parametrize("loaded", [True, False])
+def test_parent_importer_change_invalidates_active_report_without_running_finder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loaded: bool
+) -> None:
+    parent = "snapshot_parent"
+    directory = tmp_path / parent
+    directory.mkdir()
+    (directory / "child.py").write_text("value = 1\n", encoding="utf-8")
+    entry = str(directory)
+    if loaded:
+        package = ModuleType(parent)
+        package.__path__ = [entry]
+        monkeypatch.setitem(sys.modules, parent, package)
+
+    calls: list[str] = []
+    cache: dict[Any, Any] = {entry: FileFinder(entry, *_standard_file_finder_loader_details())}
+    with (
+        _standard_import_runtime(
+            monkeypatch, module=f"{parent}.child", importer_cache=cache, search_path=[str(tmp_path)]
+        ),
+        call_graph.shared_source_sensitive_caches(),
+    ):
+        generation = call_graph._begin_shared_source_report()
+        call_graph._track_shared_source_candidates((parent, "child"))
+        cache[entry] = _FailIfExecutedFinder(calls)
+        with pytest.raises(call_graph._CallGraphAnalysisLimitError) as error:
+            call_graph._ensure_shared_source_snapshot_stable(generation)
+
+    kind = "loaded" if loaded else "namespace"
+    assert error.value.stability_reason == f"{kind}_package_resolution_context_changed"
+    assert calls == []
+
+
 def test_loaded_package_cached_untrusted_importer_is_not_unresolved_trusted(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
