@@ -518,12 +518,8 @@ def collect_suppressed_preferred_scanners(checks: Iterable[Any]) -> list[dict[st
 
 def _matching_path_extensions(path: PurePath, extensions: Collection[str]) -> frozenset[str]:
     """Match compound suffixes after a source has normalized its path."""
-    suffixes = [suffix.lower() for suffix in path.suffixes]
-    normalized_extensions = frozenset(str(extension).lower() for extension in extensions)
+    suffixes = "".join(map(str.lower, path.suffixes))
+    normalized = {str(extension).lower() for extension in extensions}
     if not suffixes:
-        return frozenset({""}) if "" in normalized_extensions else frozenset()
-    return frozenset(
-        candidate
-        for index in range(1, len(suffixes) + 1)
-        if (candidate := "".join(suffixes[-index:])) in normalized_extensions
-    )
+        return frozenset(normalized & {""})
+    return frozenset(ext for ext in normalized if ext.startswith(".") and suffixes.endswith(ext))

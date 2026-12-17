@@ -898,6 +898,13 @@ def test_filter_scannable_files_handles_signed_cloud_urls() -> None:
     assert filter_scannable_files(files) == files
 
 
+def test_filter_scannable_files_compound_suffix_boundaries() -> None:
+    paths = ["x.TAR.gz", "x.notar.gz", ".tar.gz", "x", "x.pkl", "x.a.b.tar.gz", "x.txt"]
+    files = [{"path": "s3://bucket/" + name} for name in paths]
+
+    assert filter_scannable_files(files, {".tar.gz", "", "pkl", ".TXT"}) == [files[0], files[3], files[5]]
+
+
 def test_filter_scannable_files_handles_native_query_text_before_extension() -> None:
     files = [{"path": "s3://bucket/model?variant.pkl"}]
 
