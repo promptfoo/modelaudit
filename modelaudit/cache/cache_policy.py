@@ -2,11 +2,9 @@
 
 from typing import Any
 
-from modelaudit.models import _details_are_clean_runtime_version_skip
+from modelaudit.models import _metadata_has_incomplete_coverage, _record_is_clean_runtime_version_skip
 from modelaudit.scanner_results import (
     ACTIONABLE_FAILED_CHECKS_METADATA_KEY,
-    INCONCLUSIVE_SCAN_OUTCOME,
-    SCAN_OUTCOME_REASONS_METADATA_KEY,
     SCANNER_DEPENDENCY_IDS_METADATA_KEY,
     SUPPRESSED_FAILED_CHECKS_METADATA_KEY,
 )
@@ -86,54 +84,30 @@ def should_cache_scan_result(scan_result: dict[str, Any]) -> bool:
     return True
 
 
-def _record_is_clean_runtime_version_skip(record: dict[str, Any]) -> bool:
-    details = record.get("details")
-    if not isinstance(details, dict):
-        return False
-    status = record.get("status")
-    return _details_are_clean_runtime_version_skip(details, status)
-
-
 def _metadata_disqualifies_cache(metadata: Any) -> bool:
-    if not isinstance(metadata, dict):
-        return False
-    if (
-        bool(metadata.get("operational_error"))
-        # A verified import depends on the local PyTorch wheel and must be rechecked.
-        or metadata.get("legacy_tensor_rebuild_verified") is True
-        or metadata.get("hidden_pickle_coverage") == "inconclusive"
-        or metadata.get("relaxed_crc") is True
-        or metadata.get("scan_outcome") == INCONCLUSIVE_SCAN_OUTCOME
-        or _has_incomplete_coverage_reasons(metadata)
-    ):
-        return True
-
-    findings = metadata.get("findings")
-    if isinstance(findings, dict):
-        return _metadata_disqualifies_cache(findings)
-    if isinstance(findings, (list, tuple, set, frozenset)):
-        return any(_metadata_disqualifies_cache(finding) for finding in findings)
-
-    details = metadata.get("details")
-    if isinstance(details, dict):
-        return _metadata_disqualifies_cache(details)
-
-    return False
-
-
-def _has_incomplete_coverage_reasons(metadata: dict[str, Any]) -> bool:
-    reason = metadata.get("scan_outcome_reason")
-    if isinstance(reason, str) and reason:
-        return True
-    if metadata.get("analysis_incomplete") is True:
-        return True
-
-    reasons = metadata.get(SCAN_OUTCOME_REASONS_METADATA_KEY)
-    if isinstance(reasons, str):
-        return bool(reasons)
-    if isinstance(reasons, (list, tuple, set, frozenset)):
-        return any(bool(item) for item in reasons)
-
+    """Check all result details, even when a finding also has children."""
+    pending = [metadata]
+    seen: set[int] = set()
+    while pending:
+        item = pending.pop()
+        if not isinstance(item, dict) or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if (
+            _metadata_has_incomplete_coverage(item)
+            or item.get("operational_error")
+            # A verified import depends on the local PyTorch wheel and must be rechecked.
+            or item.get("legacy_tensor_rebuild_verified") is True
+            or item.get("hidden_pickle_coverage") == "inconclusive"
+            or item.get("relaxed_crc") is True
+        ):
+            return True
+        pending.append(item.get("details"))
+        findings = item.get("findings")
+        if isinstance(findings, (list, tuple, set, frozenset)):
+            pending.extend(findings)
+        else:
+            pending.append(findings)
     return False
 
 

@@ -5627,3 +5627,15 @@ def test_darwin_read_attribute_queue_tracks_new_descriptor_after_capture_retry(
     assert injected_changes == 1
     assert len(monitor_descriptors) >= 2
     assert monitor_descriptors[0] != monitor_descriptors[1]
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"shard_family_incomplete": True},
+        {"findings": [{"findings": [], "details": {"analysis_incomplete": True}}]},
+    ],
+)
+def test_cached_scan_rechecks_incomplete_members(tmp_path: Path, details: dict[str, Any]) -> None:
+    record = {"status": "skipped", "details": details, "message": "Incomplete probe"}
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "checks": [record]}, cacheable=False)

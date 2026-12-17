@@ -84,8 +84,8 @@ def _metadata_has_incomplete_coverage(metadata: Any, *, allow_bare_analysis_inco
     if allow_bare_analysis_incomplete and _metadata_value(metadata, "analysis_incomplete") is True:
         return True
     reason = _metadata_value(metadata, "scan_outcome_reason")
-    if isinstance(reason, str):
-        return bool(reason)
+    if isinstance(reason, str) and reason:
+        return True
 
     reasons = _metadata_value(metadata, "scan_outcome_reasons")
     if isinstance(reasons, str):
