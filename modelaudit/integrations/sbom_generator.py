@@ -461,14 +461,14 @@ def _trusted_metadata_fallback_paths(assets: Iterable[Any] | None) -> set[str]:
 def _risk_scorer(issues: Iterable[Any], *, typed: bool) -> Callable[[str], int]:
     """Index plain strings. Wrapped locations can redefine equality or be unhashable."""
     weights = ((IssueSeverity.CRITICAL, 5), (IssueSeverity.WARNING, 2), (IssueSeverity.INFO, 1))
-    by_path: dict[str, list[Any]] = {}
+    by_path: dict[str | None, list[Any]] = {}
     wrapped: list[tuple[Any, list[Any]]] = []
     for record in issues:
         issue = finding_identity(record)
         path = issue.location if typed else issue.get("location")
-        if type(path) is str:
+        if path is None or type(path) is str:
             by_path.setdefault(path, []).append(issue)
-        elif path is not None:
+        else:
             wrapped.append((path, [issue]))
 
     def score_for(identity: str) -> int:

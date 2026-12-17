@@ -1211,3 +1211,16 @@ def test_legacy_sbom_skips_unrelated_severity_comparisons() -> None:
     issues = [UserDict({"location": "other", "severity": UnrelatedSeverity()})]
     components = json.loads(generate_sbom([path], {"issues": issues}))["components"]
     assert _component_property_values(components, "risk_score") == {path: "0"}
+
+
+def test_legacy_sbom_source_can_match_an_issue_without_a_location() -> None:
+    class DefaultSource(str):
+        def __ne__(self, other: object) -> bool:
+            return other is not None and super().__ne__(other)
+
+    path = "s3://example/model.pkl"
+    metadata = {"source_identity": {"producer": "stream", "path": DefaultSource(path)}}
+    issues = [UserDict({"severity": "critical"}), {"location": None, "severity": "info"}]
+    report = {"file_metadata": {path: metadata}, "issues": issues}
+    components = json.loads(generate_sbom([path], report))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "6"}
