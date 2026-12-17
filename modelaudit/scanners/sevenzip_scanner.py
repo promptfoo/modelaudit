@@ -104,38 +104,31 @@ class _HeaderProbeFactory:
 
 
 class _BudgetedExtractionFile:
-    def __init__(
-        self,
-        path: Path,
-        file_name: str,
-        *,
-        budget: "_RecursiveScanBudget",
-        max_file_size: int,
-        max_total_size: int,
-    ) -> None:
+    def __init__(self, path: Path, file_name: str, factory: "_BudgetedExtractionFactory") -> None:
         self._file = path.open("wb")
         self._file_name = file_name
-        self._budget = budget
-        self._max_file_size = max_file_size
-        self._max_total_size = max_total_size
+        self._factory = factory
         self._written = 0
 
     def write(self, data: bytes | bytearray) -> int:
-        chunk_size = len(data)
-        projected_file_size = self._written + chunk_size
-        projected_total_size = self._budget.cumulative_extract_bytes + chunk_size
-        if projected_file_size > self._max_file_size or projected_total_size > self._max_total_size:
+        factory = self._factory
+        file_size = self._written + len(data)
+        total_size = factory.budget.cumulative_extract_bytes + len(data)
+        if file_size > factory.max_file_size or total_size > factory.max_total_size:
             raise _ExtractionBudgetExceeded(
-                self._file_name,
-                cumulative_bytes=projected_total_size,
-                file_bytes=projected_file_size,
-                file_limit=self._max_file_size,
+                self._file_name, cumulative_bytes=total_size, file_bytes=file_size, file_limit=factory.max_file_size
             )
 
-        self._file.write(data)
-        self._written = projected_file_size
-        self._budget.cumulative_extract_bytes += chunk_size
-        return chunk_size
+        written = self._file.write(data)
+        self._written += written
+        factory.budget.cumulative_extract_bytes += written
+        return written
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        # py7zr rewinds completed members. Never seek ahead or reset byte accounting.
+        if offset != 0 or whence != 0:
+            raise io.UnsupportedOperation("7z extraction supports rewind only")
+        return self._file.seek(0)
 
     def flush(self) -> None:
         self._file.flush()
@@ -154,9 +147,9 @@ class _BudgetedExtractionFactory:
         max_total_size: int,
     ) -> None:
         self._target_dir = target_dir.resolve()
-        self._budget = budget
-        self._max_file_size = max_file_size
-        self._max_total_size = max_total_size
+        self.budget = budget
+        self.max_file_size = max_file_size
+        self.max_total_size = max_total_size
         self.products: dict[str, _BudgetedExtractionFile] = {}
         self.paths: dict[str, Path] = {}
 
@@ -168,13 +161,7 @@ class _BudgetedExtractionFactory:
             raise ValueError(f"Refusing to extract 7z member outside target directory: {filename}") from exc
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        writer = _BudgetedExtractionFile(
-            target_path,
-            filename,
-            budget=self._budget,
-            max_file_size=self._max_file_size,
-            max_total_size=self._max_total_size,
-        )
+        writer = _BudgetedExtractionFile(target_path, filename, self)
         self.products[filename] = writer
         self.paths[filename] = target_path
         return writer
@@ -186,6 +173,7 @@ class _BudgetedExtractionFactory:
         for writer in self.products.values():
             with suppress(Exception):
                 writer.close()
+        self.products.clear()
 
 
 @dataclass
@@ -291,44 +279,24 @@ class SevenZipScanner(BaseScanner):
 
     def __init__(self, config: dict[str, Any] | None = None):
         super().__init__(config)
-        self.max_depth = self._normalize_positive_int_config(
-            self.config.get("max_7z_depth"),
-            5,
-        )
-        self.max_entries = self._normalize_positive_int_config(
-            self.config.get("max_7z_entries"),
-            10000,
-        )
-        self.max_extract_size = self._normalize_positive_int_config(
-            self.config.get("max_7z_extract_size"),
-            1024 * 1024 * 1024,
-        )
-        self.max_extensionless_probes = self._normalize_positive_int_config(
-            self.config.get("max_7z_extensionless_probes"),
-            self._MAX_EXTENSIONLESS_PROBES,
-        )
-        self.max_total_extract_size = self._normalize_positive_int_config(
-            self.config.get("max_7z_total_extract_size"),
-            self._MAX_TOTAL_EXTRACT_SIZE,
-        )
-        self.max_cumulative_entries = self._normalize_positive_int_config(
-            self.config.get("max_7z_cumulative_entries"),
-            self._MAX_CUMULATIVE_ENTRIES,
-        )
-        self._archive_member_info_cache: dict[int, tuple[Any, dict[str, list[Any]]]] = {}
+
+        def limit(name: str, default: int) -> int:
+            return self._normalize_positive_int_config(self.config.get(f"max_7z_{name}"), default)
+
+        self.max_depth = limit("depth", 5)
+        self.max_entries = limit("entries", 10000)
+        self.max_extract_size = limit("extract_size", 1024**3)
+        self.max_extensionless_probes = limit("extensionless_probes", self._MAX_EXTENSIONLESS_PROBES)
+        self.max_total_extract_size = limit("total_extract_size", self._MAX_TOTAL_EXTRACT_SIZE)
+        self.max_cumulative_entries = limit("cumulative_entries", self._MAX_CUMULATIVE_ENTRIES)
+        self._member_index: tuple[Any, dict[str, Any]] | None = None
         self._reported_member_metadata_gaps: set[tuple[str, str]] = set()
         self._reported_preextraction_links: set[tuple[str, str]] = set()
 
     @classmethod
     def can_handle(cls, path: str) -> bool:
         """Check if this scanner can handle the given path"""
-        if not HAS_PY7ZR:
-            return False
-
-        if not os.path.isfile(path):
-            return False
-
-        return cls._has_7z_magic(path)
+        return HAS_PY7ZR and os.path.isfile(path) and cls._has_7z_magic(path)
 
     @classmethod
     def _supported_nested_core_extensions(cls) -> tuple[str, ...]:
@@ -380,6 +348,7 @@ class SevenZipScanner(BaseScanner):
 
     def _bounded_archive_file_names(self, archive: Any) -> tuple[list[str], int, bool]:
         """Return archive member names without building a second unbounded name table when possible."""
+        self._member_index = None
         member_source = self._archive_member_name_source(archive)
         if member_source is None:
             if type(archive).__module__.startswith("py7zr"):
@@ -395,17 +364,23 @@ class SevenZipScanner(BaseScanner):
             if observed_entry_count > self.max_entries:
                 return [], observed_entry_count, True
 
+        # Index metadata in this bounded pass. Re-enumerating archive.files can
+        # otherwise consume a second, unbounded or already exhausted iterator.
         file_names: list[str] = []
+        index: dict[str, Any] = {}
         for member_info in member_source:
-            file_names.append(self._archive_member_name(member_info))
+            name = self._archive_member_name(member_info)
+            file_names.append(name)
             if len(file_names) > self.max_entries:
                 return file_names, len(file_names), True
+            if not isinstance(member_info, str):
+                index[name] = None if name in index else member_info
+        self._member_index = (archive, index)
         return file_names, len(file_names), False
 
     @tokenizer_audit_scope()
     def scan(self, path: str) -> ScanResult:
         """Scan a 7-Zip archive file"""
-        self._archive_member_info_cache.clear()
         self._reported_member_metadata_gaps.clear()
         self._reported_preextraction_links.clear()
 
@@ -474,6 +449,9 @@ class SevenZipScanner(BaseScanner):
             result.finish(success=False)
             return result
 
+        finally:
+            self._member_index = None
+
         result.metadata["file_size"] = file_size
         result.metadata["archive_type"] = "7z"
         result.finish(success=scan_result.success and not result.has_errors)
@@ -497,80 +475,54 @@ class SevenZipScanner(BaseScanner):
             result.finish(success=False)
             return result
 
-        if depth >= self.max_depth:
-            result.add_check(
-                name="7z Depth Bomb Protection",
-                passed=False,
-                message=f"Maximum 7z nesting depth ({self.max_depth}) exceeded",
-                severity=IssueSeverity.WARNING,
-                location=path,
-                details={"depth": depth, "max_depth": self.max_depth},
-            )
+        too_deep = depth >= self.max_depth
+        result.add_check(
+            name="7z Depth Bomb Protection",
+            passed=not too_deep,
+            message=(
+                f"Maximum 7z nesting depth ({self.max_depth}) exceeded"
+                if too_deep
+                else "7z nesting depth is within safe limits"
+            ),
+            severity=IssueSeverity.WARNING if too_deep else None,
+            location=path,
+            details={"depth": depth, "max_depth": self.max_depth},
+        )
+        if too_deep:
             mark_archive_scan_incomplete(result, "sevenzip_analysis_incomplete")
             result.finish(success=False)
             return result
 
-        result.add_check(
-            name="7z Depth Bomb Protection",
-            passed=True,
-            message="7z nesting depth is within safe limits",
-            location=path,
-            details={"depth": depth, "max_depth": self.max_depth},
-        )
-
         with py7zr.SevenZipFile(path, mode="r") as archive:
             file_names, observed_entry_count, entry_limit_exceeded = self._bounded_archive_file_names(archive)
 
-            # Check per-archive entry limit
-            if entry_limit_exceeded:
+            if not entry_limit_exceeded:
+                budget.cumulative_entries += len(file_names)
+            if entry_limit_exceeded or budget.cumulative_entries > self.max_cumulative_entries:
                 budget.limit_exceeded = True
+                if entry_limit_exceeded:
+                    limit = self.max_entries
+                    message = f"7z archive contains at least {observed_entry_count} files, exceeding limit of {limit}"
+                    details = {"file_count": observed_entry_count, "limit": limit, "potential_threat": "zip_bomb"}
+                else:
+                    limit = self.max_cumulative_entries
+                    count = budget.cumulative_entries
+                    message = f"Cumulative entry count ({count}) across nested archives exceeds limit of {limit}"
+                    details = {"cumulative_entries": count, "limit": limit, "potential_threat": "nested_zip_bomb"}
                 result.add_check(
-                    name="Archive Entry Limit",
+                    name="Archive Entry Limit" if entry_limit_exceeded else "Cumulative Entry Limit",
                     passed=False,
-                    message=(
-                        f"7z archive contains at least {observed_entry_count} files, "
-                        f"exceeding limit of {self.max_entries}"
-                    ),
+                    message=message,
                     severity=IssueSeverity.CRITICAL,
                     location=path,
-                    details={
-                        "file_count": observed_entry_count,
-                        "limit": self.max_entries,
-                        "potential_threat": "zip_bomb",
-                    },
+                    details=details,
                 )
-                result.metadata["total_files"] = observed_entry_count
-                result.metadata["scannable_files"] = 0
-                result.metadata["unsafe_entries"] = 0
-                result.metadata["file_size"] = os.path.getsize(path)
-                mark_archive_scan_incomplete(result, "sevenzip_analysis_incomplete")
-                result.finish(success=False)
-                return result
-
-            # Check cumulative entry count across nesting depths
-            budget.cumulative_entries += len(file_names)
-            cumulative_entries = budget.cumulative_entries
-            if cumulative_entries > self.max_cumulative_entries:
-                budget.limit_exceeded = True
-                result.add_check(
-                    name="Cumulative Entry Limit",
-                    passed=False,
-                    message=(
-                        f"Cumulative entry count ({cumulative_entries}) across nested "
-                        f"archives exceeds limit of {self.max_cumulative_entries}"
-                    ),
-                    severity=IssueSeverity.CRITICAL,
-                    location=path,
-                    details={
-                        "cumulative_entries": cumulative_entries,
-                        "limit": self.max_cumulative_entries,
-                        "potential_threat": "nested_zip_bomb",
-                    },
+                result.metadata.update(
+                    total_files=observed_entry_count,
+                    scannable_files=0,
+                    unsafe_entries=0,
+                    file_size=os.path.getsize(path),
                 )
-                result.metadata["total_files"] = len(file_names)
-                result.metadata["scannable_files"] = 0
-                result.metadata["unsafe_entries"] = 0
-                result.metadata["file_size"] = os.path.getsize(path)
                 mark_archive_scan_incomplete(result, "sevenzip_analysis_incomplete")
                 result.finish(success=False)
                 return result
@@ -585,11 +537,11 @@ class SevenZipScanner(BaseScanner):
             named_security_files = self._identify_named_member_security_files(safe_file_names)
             # Nested model targets still need generic executable-content inspection.
             member_security_files = [
-                file_name
-                for file_name in dict.fromkeys([*scannable_files, *named_security_files])
-                if not self._is_explicit_executable_model_member(file_name)
+                name
+                for name in dict.fromkeys([*scannable_files, *named_security_files])
+                if not self._is_explicit_executable_model_member(name)
             ]
-            nested_archive_files, probed_executable_files, nested_probe_formats, probes_complete = (
+            probed_executable_files, nested_probe_formats, probes_complete = (
                 self._identify_probed_nested_and_security_files(
                     archive,
                     safe_file_names,
@@ -598,7 +550,7 @@ class SevenZipScanner(BaseScanner):
                     skip_probes=frozenset(scannable_files).difference(named_security_files),
                 )
             )
-            nested_scan_targets = list(dict.fromkeys([*scannable_files, *nested_archive_files]))
+            nested_scan_targets = list(dict.fromkeys([*scannable_files, *nested_probe_formats]))
             extraction_targets = list(dict.fromkeys([*nested_scan_targets, *member_security_files]))
             if not probes_complete:
                 scan_complete = False
@@ -634,9 +586,10 @@ class SevenZipScanner(BaseScanner):
             result.metadata["unsafe_entries"] = len(file_names) - len(safe_file_names)
             result.metadata["file_size"] = os.path.getsize(path)
 
-        if not scan_complete or budget.should_stop():
+        complete = scan_complete and not budget.should_stop()
+        if not complete:
             mark_archive_scan_incomplete(result, "sevenzip_analysis_incomplete")
-        result.finish(success=scan_complete and not budget.should_stop() and not result.has_errors)
+        result.finish(success=complete and not result.has_errors)
         return result
 
     def _identify_scannable_files(self, file_names: list[str]) -> list[str]:
@@ -677,37 +630,21 @@ class SevenZipScanner(BaseScanner):
         result: ScanResult,
         *,
         skip_probes: frozenset[str],
-    ) -> tuple[list[str], list[str], dict[str, str], bool]:
+    ) -> tuple[list[str], dict[str, str], bool]:
         """Probe unsupported members for nested formats and hidden executables."""
-        nested_archives: list[str] = []
         executable_members: list[str] = []
         incomplete_executable_members: list[str] = []
         nested_probe_formats: dict[str, str] = {}
         probes_complete = True
-        probe_candidates: list[tuple[int, int, str]] = []
-        for index, file_name in enumerate(file_names):
+        probe_candidates = []
+        for file_name in file_names:
             if file_name in skip_probes:
                 continue
-
-            member_info = self._get_archive_member_info(archive, file_name)
-            symlink_state = self._preflight_member_symlink_state(member_info)
-            if symlink_state == "unknown":
+            state = self._check_member_metadata(archive, result, archive_path, file_name)
+            if state == "unsafe":
                 probes_complete = False
-                self._add_member_metadata_incomplete_check(result, archive_path, file_name)
-                continue
-            if symlink_state == "symlink":
-                probes_complete = False
-                self._add_preextraction_symlink_check(result, archive_path, file_name, member_info)
-                continue
-
-            if getattr(member_info, "is_directory", False) is True:
-                continue
-
-            priority = self._nested_probe_priority(file_name)
-            if priority <= 0:
-                continue
-
-            probe_candidates.append((priority, index, file_name))
+            elif state == "regular":
+                probe_candidates.append(file_name)
 
         if len(probe_candidates) > self.max_extensionless_probes:
             probes_complete = False
@@ -727,43 +664,29 @@ class SevenZipScanner(BaseScanner):
                 },
             )
 
-        probe_candidates.sort(key=lambda item: (-item[0], item[1]))
-        probe_targets = [file_name for _, _, file_name in probe_candidates[: self.max_extensionless_probes]]
+        # Stable sort preserves archive order among equally ranked candidates.
+        probe_candidates.sort(key=self._nested_probe_priority, reverse=True)
+        probe_targets = probe_candidates[: self.max_extensionless_probes]
         if not probe_targets:
-            return nested_archives, executable_members, nested_probe_formats, probes_complete
+            return executable_members, nested_probe_formats, probes_complete
 
         try:
-            probe_results = self._probe_extensionless_members(archive, probe_targets)
-            for file_name in probe_targets:
-                probe_result = probe_results.get(file_name)
-                if probe_result is None:
-                    continue
-                if probe_result.detected_format is not None:
-                    nested_archives.append(file_name)
-                    nested_probe_formats[file_name] = probe_result.detected_format
-                if probe_result.executable_content:
-                    executable_members.append(file_name)
-                    self._add_probed_executable_member_check(result, archive_path, file_name)
-                if probe_result.executable_probe_incomplete:
-                    incomplete_executable_members.append(file_name)
-                    probes_complete = False
-            self._add_incomplete_executable_probe_checks(result, archive_path, incomplete_executable_members)
-            return nested_archives, executable_members, nested_probe_formats, probes_complete
+            probes = self._probe_extensionless_members(archive, probe_targets)
         except Exception:
-            # Fall back to per-member probing if the fast path fails against a
-            # particular archive layout or py7zr behavior.
-            pass
+            # Retry individually to keep inspecting readable members after a bad one.
+            probes = None
 
         for file_name in probe_targets:
             try:
-                probe_result = self._member_probe_result(archive, file_name)
-                if probe_result.detected_format is not None:
-                    nested_archives.append(file_name)
-                    nested_probe_formats[file_name] = probe_result.detected_format
-                if probe_result.executable_content:
+                probe = self._member_probe_result(archive, file_name) if probes is None else probes.get(file_name)
+                if probe is None:
+                    continue
+                if probe.detected_format is not None:
+                    nested_probe_formats[file_name] = probe.detected_format
+                if probe.executable_content:
                     executable_members.append(file_name)
                     self._add_probed_executable_member_check(result, archive_path, file_name)
-                if probe_result.executable_probe_incomplete:
+                if probe.executable_probe_incomplete:
                     incomplete_executable_members.append(file_name)
                     probes_complete = False
             except Exception as e:
@@ -782,7 +705,7 @@ class SevenZipScanner(BaseScanner):
                 )
 
         self._add_incomplete_executable_probe_checks(result, archive_path, incomplete_executable_members)
-        return nested_archives, executable_members, nested_probe_formats, probes_complete
+        return executable_members, nested_probe_formats, probes_complete
 
     @staticmethod
     def _add_incomplete_executable_probe_checks(
@@ -877,56 +800,35 @@ class SevenZipScanner(BaseScanner):
         probe.seek(0)
         return probe.read(limit)
 
-    def _get_archive_member_infos(self, archive: Any, file_name: str) -> list[Any]:
-        """Return every metadata record for a member across py7zr API variants."""
-        archive_key = id(archive)
-        cached_archive = self._archive_member_info_cache.get(archive_key)
-        member_index = cached_archive[1] if cached_archive is not None and cached_archive[0] is archive else None
-        if member_index is None:
-            member_index = {}
-            metadata_records: list[Any] = []
-
-            files = getattr(archive, "files", None)
-            if files is not None:
-                try:
-                    metadata_records = list(files)
-                except Exception:
-                    metadata_records = []
-
-            if not metadata_records:
-                list_members = getattr(archive, "list", None)
-                if callable(list_members):
-                    try:
-                        metadata_records = list(list_members())
-                    except Exception:
-                        metadata_records = []
-
-            for member_info in metadata_records:
-                member_name = getattr(member_info, "filename", None)
-                if isinstance(member_name, str):
-                    member_index.setdefault(member_name, []).append(member_info)
-            self._archive_member_info_cache[archive_key] = (archive, member_index)
-
-        member_infos = member_index.get(file_name)
-        if member_infos is not None:
-            return member_infos
-
-        # Older or mocked py7zr variants may expose only per-name lookup.
-        member_info = None
-        getinfo = getattr(archive, "getinfo", None)
-        if callable(getinfo):
-            with suppress(Exception):
-                member_info = getinfo(file_name)
-        member_infos = [] if member_info is None else [member_info]
-        member_index[file_name] = member_infos
-        return member_infos
-
     def _get_archive_member_info(self, archive: Any, file_name: str) -> Any | None:
-        """Return unambiguous metadata for a member without extracting it."""
-        member_infos = self._get_archive_member_infos(archive, file_name)
-        if len(member_infos) == 1:
-            return member_infos[0]
-        return None
+        """Index only the active archive. A duplicate name has no trusted metadata."""
+        cached = self._member_index
+        if cached is None or cached[0] is not archive:
+            # Standalone lookups and archives exposing only the legacy list API.
+            if self._archive_member_name_source(archive) is not None:
+                self._bounded_archive_file_names(archive)
+            else:
+                index: dict[str, Any] = {}
+                records: list[Any] = []
+                with suppress(Exception):
+                    records = list(archive.list())
+                for record in records:
+                    name = getattr(record, "filename", None)
+                    if isinstance(name, str):
+                        index[name] = None if name in index else record
+                self._member_index = (archive, index)
+            cached = self._member_index
+        if cached is None or cached[0] is not archive:
+            return None
+        index = cached[1]
+        # Older py7zr variants may expose only per-name lookup.
+        if file_name not in index:
+            index[file_name] = None
+            getinfo = getattr(archive, "getinfo", None)
+            if callable(getinfo):
+                with suppress(Exception):
+                    index[file_name] = getinfo(file_name)
+        return index[file_name]
 
     @staticmethod
     def _preflight_member_symlink_state(member_info: Any | None) -> str:
@@ -942,6 +844,18 @@ class SevenZipScanner(BaseScanner):
                 return "symlink"
             return "regular"
         return "unknown"
+
+    def _check_member_metadata(self, archive: Any, result: ScanResult, archive_path: str, name: str) -> str:
+        """Only probe or extract unambiguous, non-link files."""
+        member = self._get_archive_member_info(archive, name)
+        state = self._preflight_member_symlink_state(member)
+        if state == "regular":
+            return "directory" if getattr(member, "is_directory", False) is True else "regular"
+        if state == "symlink":
+            self._add_preextraction_symlink_check(result, archive_path, name, member)
+        else:
+            self._add_member_metadata_incomplete_check(result, archive_path, name)
+        return "unsafe"
 
     def _add_member_metadata_incomplete_check(self, result: ScanResult, archive_path: str, file_name: str) -> None:
         finding_key = (archive_path, file_name)
@@ -1028,7 +942,6 @@ class SevenZipScanner(BaseScanner):
 
     def _check_path_traversal(self, file_names: list[str], archive_path: str, result: ScanResult) -> list[str]:
         """Check for path traversal vulnerabilities and return only safe entries."""
-        safe_entries: list[str] = []
         canonical_entries: dict[str, str] = {}
         ambiguous_entries: set[str] = set()
         temp_base = os.path.join(tempfile.gettempdir(), "modelaudit_7z")
@@ -1053,9 +966,7 @@ class SevenZipScanner(BaseScanner):
             canonical_entry = os.path.normcase(os.path.normpath(sanitized_path))
             if canonical_entry in canonical_entries:
                 first_entry = canonical_entries[canonical_entry]
-                if canonical_entry not in ambiguous_entries:
-                    ambiguous_entries.add(canonical_entry)
-                    safe_entries.remove(first_entry)
+                ambiguous_entries.add(canonical_entry)
                 result.add_check(
                     name="7z Duplicate Entry Protection",
                     passed=False,
@@ -1075,9 +986,8 @@ class SevenZipScanner(BaseScanner):
                 continue
 
             canonical_entries[canonical_entry] = file_name
-            safe_entries.append(file_name)
 
-        return safe_entries
+        return [name for key, name in canonical_entries.items() if key not in ambiguous_entries]
 
     def _extract_and_scan_files(
         self,
@@ -1097,39 +1007,25 @@ class SevenZipScanner(BaseScanner):
         if nested_scan_files is None:
             nested_scan_files = frozenset(scannable_files)
         extractable_files: list[str] = []
-        member_sizes: dict[str, int | None] = {}
+        use_budgeted_factory = False
         known_extract_bytes = 0
         for file_name in scannable_files:
-            member_info = self._get_archive_member_info(archive, file_name)
-            symlink_state = self._preflight_member_symlink_state(member_info)
-            if symlink_state == "unknown":
+            state = self._check_member_metadata(archive, result, archive_path, file_name)
+            if state == "unsafe":
                 scan_complete = False
-                self._add_member_metadata_incomplete_check(result, archive_path, file_name)
-                continue
-            if symlink_state == "symlink":
-                scan_complete = False
-                self._add_preextraction_symlink_check(result, archive_path, file_name, member_info)
-                continue
-
-            if getattr(member_info, "is_directory", False) is True:
+            if state != "regular":
                 continue
 
             member_size = self._get_archive_member_size(archive, file_name)
             if member_size is not None and member_size > self.max_extract_size:
                 scan_complete = False
-                result.add_check(
-                    name="Extracted File Size",
-                    passed=False,
-                    message=f"Extracted file {file_name} is too large ({member_size} bytes)",
-                    severity=IssueSeverity.WARNING,
-                    location=f"{archive_path}:{file_name}",
-                    details={"extracted_size": member_size, "size_limit": self.max_extract_size},
-                )
+                self._add_oversized_member_check(result, archive_path, file_name, member_size)
                 continue
 
             extractable_files.append(file_name)
-            member_sizes[file_name] = member_size
-            if member_size is not None:
+            if member_size is None:
+                use_budgeted_factory = True
+            else:
                 known_extract_bytes += member_size
 
         if not extractable_files or budget.should_stop():
@@ -1144,8 +1040,6 @@ class SevenZipScanner(BaseScanner):
                 cumulative_bytes=projected_cumulative_bytes,
             )
             return False
-
-        use_budgeted_factory = any(member_sizes[file_name] is None for file_name in extractable_files)
 
         with tempfile.TemporaryDirectory(prefix="modelaudit_7z_") as tmp_dir:
             extraction_factory: _BudgetedExtractionFactory | None = None
@@ -1188,69 +1082,7 @@ class SevenZipScanner(BaseScanner):
                             )
                             continue
 
-                        if os.path.isfile(extracted_path):
-                            # Check extracted file size
-                            extracted_size = os.path.getsize(extracted_path)
-                            if extracted_size > self.max_extract_size:
-                                scan_complete = False
-                                result.add_check(
-                                    name="Extracted File Size",
-                                    passed=False,
-                                    message=f"Extracted file {file_name} is too large ({extracted_size} bytes)",
-                                    severity=IssueSeverity.WARNING,
-                                    location=f"{archive_path}:{file_name}",
-                                    details={"extracted_size": extracted_size, "size_limit": self.max_extract_size},
-                                )
-                                continue
-
-                            # Check cumulative extraction size
-                            if extraction_factory is None:
-                                budget.cumulative_extract_bytes += extracted_size
-                                cumulative_extract_bytes = budget.cumulative_extract_bytes
-                                if cumulative_extract_bytes > self.max_total_extract_size:
-                                    budget.limit_exceeded = True
-                                    scan_complete = False
-                                    self._add_cumulative_extraction_size_check(
-                                        result,
-                                        archive_path,
-                                        cumulative_bytes=cumulative_extract_bytes,
-                                    )
-                                    return False
-
-                            if file_name in member_security_files and file_name not in prechecked_executable_files:
-                                scan_archive_member_for_known_risks(
-                                    archive_kind="7z",
-                                    archive_path=archive_path,
-                                    member_name=file_name,
-                                    tmp_path=extracted_path,
-                                    total_size=extracted_size,
-                                    result=result,
-                                    max_python_analysis_bytes=self._MAX_PYTHON_MEMBER_ANALYSIS_BYTES,
-                                    python_analysis_incomplete_reason="sevenzip_python_member_analysis_incomplete",
-                                    executable_analysis_incomplete_reason="sevenzip_executable_member_analysis_incomplete",
-                                    analyze_python_source=file_name not in nested_scan_files,
-                                )
-                                if member_scan_incomplete(result):
-                                    scan_complete = False
-
-                            if file_name not in nested_scan_files:
-                                continue
-
-                            # Get appropriate scanner for the extracted file
-                            nested_scan_success = self._scan_extracted_file(
-                                extracted_path,
-                                file_name,
-                                archive_path,
-                                result,
-                                depth,
-                                budget=budget,
-                                probed_format=(nested_probe_formats or {}).get(file_name),
-                            )
-                            if not nested_scan_success:
-                                scan_complete = False
-                            if budget.should_stop():
-                                return False
-                        else:
+                        if not os.path.isfile(extracted_path):
                             # File was not extracted - log as warning
                             scan_complete = False
                             result.add_check(
@@ -1261,7 +1093,55 @@ class SevenZipScanner(BaseScanner):
                                 location=f"{archive_path}:{file_name}",
                                 details={"error": "file_not_found_after_extraction"},
                             )
+                            continue
 
+                        # Check extracted file size
+                        extracted_size = os.path.getsize(extracted_path)
+                        if extracted_size > self.max_extract_size:
+                            scan_complete = False
+                            self._add_oversized_member_check(result, archive_path, file_name, extracted_size)
+                            continue
+
+                        # The budgeted factory has already accounted for every byte.
+                        if extraction_factory is None:
+                            budget.cumulative_extract_bytes += extracted_size
+                            if budget.cumulative_extract_bytes > self.max_total_extract_size:
+                                budget.limit_exceeded = True
+                                self._add_cumulative_extraction_size_check(
+                                    result, archive_path, cumulative_bytes=budget.cumulative_extract_bytes
+                                )
+                                return False
+
+                        if file_name in member_security_files and file_name not in prechecked_executable_files:
+                            scan_archive_member_for_known_risks(
+                                archive_kind="7z",
+                                archive_path=archive_path,
+                                member_name=file_name,
+                                tmp_path=extracted_path,
+                                total_size=extracted_size,
+                                result=result,
+                                max_python_analysis_bytes=self._MAX_PYTHON_MEMBER_ANALYSIS_BYTES,
+                                python_analysis_incomplete_reason="sevenzip_python_member_analysis_incomplete",
+                                executable_analysis_incomplete_reason="sevenzip_executable_member_analysis_incomplete",
+                                analyze_python_source=file_name not in nested_scan_files,
+                            )
+                            if member_scan_incomplete(result):
+                                scan_complete = False
+
+                        if file_name not in nested_scan_files:
+                            continue
+                        if not self._scan_extracted_file(
+                            extracted_path,
+                            file_name,
+                            archive_path,
+                            result,
+                            depth,
+                            budget=budget,
+                            probed_format=(nested_probe_formats or {}).get(file_name),
+                        ):
+                            scan_complete = False
+                        if budget.should_stop():
+                            return False
                     except Exception as e:
                         scan_complete = False
                         result.add_check(
@@ -1277,14 +1157,7 @@ class SevenZipScanner(BaseScanner):
                 budget.limit_exceeded = True
                 scan_complete = False
                 if e.file_bytes > e.file_limit:
-                    result.add_check(
-                        name="Extracted File Size",
-                        passed=False,
-                        message=f"Extracted file {e.file_name} is too large ({e.file_bytes} bytes)",
-                        severity=IssueSeverity.WARNING,
-                        location=f"{archive_path}:{e.file_name}",
-                        details={"extracted_size": e.file_bytes, "size_limit": e.file_limit},
-                    )
+                    self._add_oversized_member_check(result, archive_path, e.file_name, e.file_bytes)
                 else:
                     self._add_cumulative_extraction_size_check(
                         result,
@@ -1307,6 +1180,16 @@ class SevenZipScanner(BaseScanner):
                     extraction_factory.close()
 
         return scan_complete and not budget.should_stop()
+
+    def _add_oversized_member_check(self, result: ScanResult, archive_path: str, name: str, size: int) -> None:
+        result.add_check(
+            name="Extracted File Size",
+            passed=False,
+            message=f"Extracted file {name} is too large ({size} bytes)",
+            severity=IssueSeverity.WARNING,
+            location=f"{archive_path}:{name}",
+            details={"extracted_size": size, "size_limit": self.max_extract_size},
+        )
 
     def _add_cumulative_extraction_size_check(
         self,

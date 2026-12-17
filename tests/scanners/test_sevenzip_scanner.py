@@ -979,6 +979,23 @@ class TestSevenZipScannerHardening:
         assert scanner._get_archive_member_info(archive, "second.pkl") is not None
         assert archive.files.iterations == 1
 
+    def test_bounded_index_rejects_ambiguous_metadata_and_does_not_reiterate(self, scanner: SevenZipScanner) -> None:
+        archive = MagicMock()
+        first = MagicMock(filename="safe.pkl", is_symlink=False)
+        archive.files = iter([first, MagicMock(filename="dup.pkl"), MagicMock(filename="dup.pkl", is_symlink=True)])
+        archive.getinfo.return_value = first
+
+        assert scanner._bounded_archive_file_names(archive) == (["safe.pkl", "dup.pkl", "dup.pkl"], 3, False)
+        assert scanner._get_archive_member_info(archive, "safe.pkl") is first
+        assert scanner._get_archive_member_info(archive, "dup.pkl") is None
+        archive.getinfo.assert_not_called()
+
+    def test_exclude_all_aliases_and_keep_unique_entry_order(self, scanner: SevenZipScanner) -> None:
+        result = ScanResult(scanner_name="sevenzip")
+        members = ["b.pkl", "x.pkl", "a.pkl", "sub/../x.pkl", "c.pkl", "x.pkl", "b.pkl"]
+        assert scanner._check_path_traversal(members, "archive.7z", result) == ["a.pkl", "c.pkl"]
+        assert [check.details["first_entry"] for check in result.checks] == ["x.pkl", "x.pkl", "b.pkl"]
+
     def test_junction_metadata_is_treated_as_symlink(self, scanner: SevenZipScanner) -> None:
         """Windows junctions are reparse-point links and must be blocked before extraction."""
         member_info = MagicMock(is_symlink=False, is_junction=True)
@@ -1812,6 +1829,22 @@ class TestSevenZipScannerHardening:
         assert cumulative_checks[0].details["cumulative_bytes"] == 120
         mock_archive.extract.assert_not_called()
         mock_scan_extracted_file.assert_not_called()
+
+    @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
+    def test_unknown_size_writer_accepts_rewind_and_checks_payload(self, tmp_path: Path) -> None:
+        archive = tmp_path / "unknown.7z"
+        payload = pickle.dumps(SystemCommandPayload("echo unknown_member"), protocol=2)
+        archive.write_bytes(_sevenzip_bytes({"nested/model.pkl": payload}))
+
+        with patch.object(SevenZipScanner, "_get_archive_member_size", return_value=None):
+            result = SevenZipScanner({"max_7z_extract_size": len(payload)}).scan(str(archive))
+            _assert_system_finding(result, "nested/model.pkl")
+            capped = SevenZipScanner({"max_7z_extract_size": len(payload) - 1}).scan(str(archive))
+
+        assert capped.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+        assert any(
+            check.name == "Extracted File Size" and check.status == CheckStatus.FAILED for check in capped.checks
+        )
 
     def test_unknown_cumulative_extraction_size_limit_uses_budgeted_factory(
         self,
