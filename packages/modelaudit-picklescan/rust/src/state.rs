@@ -1,5 +1,5 @@
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{IntoPyDict, PyDict, PyList};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
@@ -32,9 +32,8 @@ use crate::policy::{
 };
 use crate::post_budget::post_budget_global_matches;
 use crate::report::{
-    detail_bool, detail_dict_to_py, detail_string, detail_usize, notice_to_detail_value,
-    scan_error_to_detail_value, text_field, Detail, DetailValue, Finding, FindingDedupeKey, Notice,
-    NoticeDedupeKey, ScanError,
+    detail_bool, detail_string, detail_usize, notice_to_detail_value, scan_error_to_detail_value,
+    text_field, Detail, DetailValue, Finding, FindingDedupeKey, Notice, NoticeDedupeKey, ScanError,
 };
 use crate::stack::{
     collapse_tuple_values, is_known_pytorch_storage_global, operand_preview,
@@ -6653,8 +6652,7 @@ impl<'a> ScanState<'a> {
         let raw_scan_complete = self.status.is_complete()
             && self
                 .bytes_total
-                .map(|bytes_total| self.bytes_scanned >= bytes_total)
-                .unwrap_or(true);
+                .is_none_or(|bytes_total| self.bytes_scanned >= bytes_total);
         let coverage = PyDict::new(py);
         coverage.set_item("bytes_scanned", self.bytes_scanned)?;
         coverage.set_item("bytes_total", self.bytes_total)?;
@@ -6665,16 +6663,13 @@ impl<'a> ScanState<'a> {
 
         let metadata = PyDict::new(py);
         metadata.set_item("opcode_count", self.opcode_count)?;
-        let opcode_counts = (&self.opcode_counts).into_pyobject(py)?;
-        metadata.set_item("opcode_counts", opcode_counts)?;
-        let nested_opcode_counts = (&self.nested_opcode_counts).into_pyobject(py)?;
-        metadata.set_item("nested_opcode_counts", nested_opcode_counts)?;
-        let follow_on_opcode_counts = (&self.follow_on_opcode_counts).into_pyobject(py)?;
-        metadata.set_item("follow_on_opcode_counts", follow_on_opcode_counts)?;
+        metadata.set_item("opcode_counts", &self.opcode_counts)?;
+        metadata.set_item("nested_opcode_counts", &self.nested_opcode_counts)?;
+        metadata.set_item("follow_on_opcode_counts", &self.follow_on_opcode_counts)?;
         metadata.set_item("globals_count", self.global_count)?;
         let import_references = PyList::empty(py);
         for reference in &self.import_references {
-            import_references.append(detail_dict_to_py(py, reference)?)?;
+            import_references.append(reference.into_py_dict(py)?)?;
         }
         metadata.set_item("import_references", import_references)?;
         metadata.set_item(
@@ -6686,7 +6681,7 @@ impl<'a> ScanState<'a> {
         // snapshot that a later opaque or recovered segment invalidated.
         let template_execution_complete = self.template_execution_is_complete();
         for invocation in &self.callable_invocations {
-            let details = detail_dict_to_py(py, invocation)?;
+            let details = invocation.into_py_dict(py)?;
             details.set_item("template_execution_complete", template_execution_complete)?;
             callable_invocations.append(details)?;
         }

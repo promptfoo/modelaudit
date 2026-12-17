@@ -2,19 +2,49 @@ const MAX_DOTTED_GLOBAL_BYTES: usize = 4096;
 const MAX_DOTTED_GLOBAL_SEGMENTS: usize = 64;
 
 pub(crate) fn global_severity(module: &str, name: &str) -> Option<&'static str> {
-    let direct = direct_global_severity(module, name);
-    if direct == Some("critical") {
-        return direct;
+    let mut severity = direct_global_severity(module, name);
+    if severity == Some("critical") {
+        return severity;
     }
-    let tail = dotted_global_tail_severity(name);
-    if tail == Some("critical") {
-        return tail;
+
+    // Only complete segments are eligible for dotted tail lookup. Truncation
+    // requires a warning, but a dangerous reference in the prefix takes priority.
+    let mut tail = bounded_dotted_name(name);
+    if tail.len() < name.len() {
+        severity = Some("warning");
     }
-    direct.or(tail)
+    while let Some((_, rest)) = tail.split_once('.') {
+        for (split, _) in tail.match_indices('.') {
+            if let Some(level) = direct_global_severity(&tail[..split], &tail[split + 1..]) {
+                if level == "critical" {
+                    return Some(level);
+                }
+                severity = Some(level);
+            }
+        }
+        tail = rest;
+    }
+    severity
+}
+
+fn bounded_dotted_name(name: &str) -> &str {
+    let end = name
+        .match_indices('.')
+        .map(|(index, _)| index)
+        .chain(std::iter::once(name.len()))
+        .take(MAX_DOTTED_GLOBAL_SEGMENTS)
+        .take_while(|&index| index <= MAX_DOTTED_GLOBAL_BYTES)
+        .last()
+        .unwrap_or(0);
+    &name[..end]
 }
 
 pub(crate) fn callable_severity(module: &str, name: &str) -> Option<&'static str> {
-    global_severity(module, name).or_else(|| pathlib_callable_severity(module, name))
+    global_severity(module, name).or_else(|| {
+        wrapper_targets(name)
+            .any(|target| pathlib_concrete_path_alias_is_dangerous(module, target))
+            .then_some("critical")
+    })
 }
 
 pub(crate) fn global_import_requires_review(module: &str, name: &str) -> bool {
@@ -31,68 +61,32 @@ fn legacy_pickle_compat_reference_is_allowlisted(module: &str, name: &str) -> bo
         || (module == "exceptions" && LEGACY_BUILTIN_EXCEPTION_NAMES.contains(&name))
 }
 
-fn pathlib_callable_severity(module: &str, name: &str) -> Option<&'static str> {
-    let mut candidate = name;
-    loop {
-        if pathlib_concrete_path_alias_is_dangerous(module, candidate) {
-            return Some("critical");
-        }
-        let stripped = strip_wrapper_global_suffix(candidate)?;
-        candidate = stripped;
-    }
+fn wrapper_targets(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(name), |candidate| {
+        [".__call__", ".__get__", ".__self__"]
+            .into_iter()
+            .find_map(|suffix| candidate.strip_suffix(suffix))
+    })
 }
 
 fn direct_global_severity(module: &str, name: &str) -> Option<&'static str> {
-    direct_global_severity_without_wrapper_alias(module, name)
-        .or_else(|| wrapper_global_alias_severity(module, name))
-        .or_else(|| dangerous_global_prefix_severity(module, name))
-        .or_else(|| dotted_global_policy_budget_exceeded(name).then_some("warning"))
-}
-
-fn wrapper_global_alias_severity(module: &str, name: &str) -> Option<&'static str> {
-    let mut candidate = name;
-    while let Some(stripped) = strip_wrapper_global_suffix(candidate) {
-        candidate = stripped;
-        if let Some(severity) = direct_global_severity_without_wrapper_alias(module, candidate) {
-            return Some(severity);
-        }
-    }
-    None
-}
-
-fn strip_wrapper_global_suffix(name: &str) -> Option<&str> {
-    for suffix in [".__call__", ".__get__", ".__self__"] {
-        if let Some(stripped) = name.strip_suffix(suffix) {
-            return Some(stripped);
-        }
-    }
-    None
-}
-
-fn dangerous_global_prefix_severity(module: &str, name: &str) -> Option<&'static str> {
-    for (segments_seen, (split, _)) in name.match_indices('.').enumerate() {
-        if segments_seen >= MAX_DOTTED_GLOBAL_SEGMENTS || split > MAX_DOTTED_GLOBAL_BYTES {
-            break;
-        }
-        let tail = &name[split + 1..];
-        if is_inert_global_metadata_tail(tail) {
-            continue;
-        }
-        let candidate = &name[..split];
-        if let Some(severity) = direct_global_severity_without_wrapper_alias(module, candidate)
-            .or_else(|| wrapper_global_alias_severity(module, candidate))
-        {
-            return Some(severity);
-        }
-    }
-    None
+    let prefixes = name
+        .match_indices('.')
+        .take(MAX_DOTTED_GLOBAL_SEGMENTS)
+        .take_while(|&(split, _)| split <= MAX_DOTTED_GLOBAL_BYTES)
+        .filter(|&(split, _)| !is_inert_global_metadata_tail(&name[split + 1..]))
+        .map(|(split, _)| &name[..split]);
+    std::iter::once(name)
+        .chain(prefixes)
+        .flat_map(wrapper_targets)
+        .find_map(|target| exact_global_severity(module, target))
 }
 
 fn is_inert_global_metadata_tail(tail: &str) -> bool {
     matches!(tail, "__doc__" | "__name__" | "__module__" | "__qualname__")
 }
 
-fn direct_global_severity_without_wrapper_alias(module: &str, name: &str) -> Option<&'static str> {
+fn exact_global_severity(module: &str, name: &str) -> Option<&'static str> {
     if (module == "os" && name == "path") || module == "os.path" {
         return None;
     }
@@ -139,53 +133,6 @@ fn direct_global_severity_without_wrapper_alias(module: &str, name: &str) -> Opt
     }
 
     None
-}
-
-fn dotted_global_tail_severity(name: &str) -> Option<&'static str> {
-    if !name.contains('.') {
-        return None;
-    }
-
-    let parts = bounded_leading_dotted_parts(name);
-    let mut warning = None;
-    for start in 0..parts.len().saturating_sub(1) {
-        for split in start + 1..parts.len() {
-            let candidate_module = parts[start..split].join(".");
-            let candidate_name = parts[split..].join(".");
-            if let Some(severity) = direct_global_severity(&candidate_module, &candidate_name) {
-                if severity == "critical" {
-                    return Some(severity);
-                }
-                warning = Some(severity);
-            }
-        }
-    }
-    warning.or_else(|| dotted_global_policy_budget_exceeded(name).then_some("warning"))
-}
-
-fn dotted_global_policy_budget_exceeded(name: &str) -> bool {
-    name.len() > MAX_DOTTED_GLOBAL_BYTES
-        || name.split('.').take(MAX_DOTTED_GLOBAL_SEGMENTS + 1).count() > MAX_DOTTED_GLOBAL_SEGMENTS
-}
-
-fn bounded_leading_dotted_parts(name: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut bytes: usize = 0;
-    for part in name.split('.') {
-        let separator_bytes = usize::from(!parts.is_empty());
-        let Some(next_bytes) = bytes
-            .checked_add(separator_bytes)
-            .and_then(|total| total.checked_add(part.len()))
-        else {
-            break;
-        };
-        if parts.len() >= MAX_DOTTED_GLOBAL_SEGMENTS || next_bytes > MAX_DOTTED_GLOBAL_BYTES {
-            break;
-        }
-        parts.push(part);
-        bytes = next_bytes;
-    }
-    parts
 }
 
 fn dangerous_global_is_listed(module: &str, name: &str) -> bool {
@@ -1151,7 +1098,7 @@ mod tests {
             Some("critical")
         );
         let long_dotted_tail = format!("pkg.os.system.{long_dotted_name}");
-        let bounded_tail = bounded_leading_dotted_parts(&long_dotted_tail);
+        let bounded_tail: Vec<_> = bounded_dotted_name(&long_dotted_tail).split('.').collect();
         assert_eq!(&bounded_tail[..3], &["pkg", "os", "system"]);
         assert_eq!(
             direct_global_severity("os", &bounded_tail[2..].join(".")),
@@ -1166,6 +1113,25 @@ mod tests {
             Some("critical")
         );
         assert_eq!(global_severity("safe", "wrapper.custom.loader"), None);
+    }
+
+    #[test]
+    fn dotted_byte_limit_keeps_complete_segments_and_respects_unicode_boundaries() {
+        let prefix = format!(
+            "{}.os.system",
+            "é".repeat((MAX_DOTTED_GLOBAL_BYTES - 10) / 2)
+        );
+        assert_eq!(prefix.len(), MAX_DOTTED_GLOBAL_BYTES);
+        let name = format!("{prefix}.more");
+        assert_eq!(bounded_dotted_name(&name), prefix);
+        assert_eq!(global_severity("safe", &name), Some("critical"));
+
+        let oversized = format!("{}.é.os.system", "x".repeat(MAX_DOTTED_GLOBAL_BYTES - 2));
+        assert_eq!(
+            bounded_dotted_name(&oversized),
+            "x".repeat(MAX_DOTTED_GLOBAL_BYTES - 2)
+        );
+        assert_eq!(global_severity("safe", &oversized), Some("warning"));
     }
 
     #[test]
