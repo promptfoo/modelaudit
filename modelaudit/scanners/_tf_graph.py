@@ -1,7 +1,7 @@
-"""Bounded collection checks shared by standalone and embedded MetaGraphDef messages."""
+"""Graph traversal and bounded checks shared by standalone and embedded MetaGraphDef messages."""
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from ._evidence_redaction import REDACTED_EVIDENCE_VALUE
@@ -24,6 +24,30 @@ COMMAND_RE = re.compile(
     r"\bpython\s+-c\b|/bin/(?:sh|bash))"
 )
 NETWORK_RE = re.compile(r"(?i)(?:https?://|wss?://|ftp://|tcp://|udp://|\bsocket\b|\b(?:\d{1,3}\.){3}\d{1,3}\b)")
+
+
+def iter_nodes(graph: Any) -> Iterator[tuple[Any, str | None]]:
+    """Yield top-level nodes first. An empty function name is distinct from no function."""
+    for node in graph.node:
+        yield node, None
+    for function in graph.library.function:
+        name = function.signature.name
+        for node in function.node_def:
+            yield node, name
+
+
+def report_parse_limit(result: ScanResult, path: str, label: str, limit: int) -> None:
+    result.metadata["operational_error"] = True
+    result.metadata["operational_error_reason"] = f"{label.lower()}_parse_budget_exceeded"
+    result.add_check(
+        name=f"{label} Parse Budget",
+        passed=False,
+        message=f"{label} exceeds bounded parse budget",
+        severity=IssueSeverity.INFO,
+        location=path,
+        details={"max_parse_bytes": limit},
+    )
+    result.finish(success=False)
 
 
 def scan_collections(

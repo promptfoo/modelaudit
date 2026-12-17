@@ -24,9 +24,10 @@ from modelaudit.scanners.tf_metagraph_scanner import (
     _MAX_PARSE_BYTES,
     DISCOVERY_ASSUMPTIONS,
     TensorFlowMetaGraphScanner,
-    _attr_strings_with_lowered_values,
     _attribute_context_name,
     _AttrString,
+    _extract_attr_strings,
+    _has_decode_hint,
     _redact_metagraph_evidence,
 )
 from modelaudit.utils.helpers import cache_decorator
@@ -147,7 +148,7 @@ def _assert_metagraph_read_failure_metadata(metadata: Any) -> None:
     assert metadata["operational_error_reason"] == "metagraph_read_failed"
 
 
-def test_tf_metagraph_attr_lowering_reuses_shared_values() -> None:
+def test_tf_metagraph_decode_hint_lowers_each_value_once() -> None:
     class CountingStr(str):
         lower_calls = 0
 
@@ -157,10 +158,36 @@ def test_tf_metagraph_attr_lowering_reuses_shared_values() -> None:
 
     attr_value = CountingStr("BASE64 payload")
 
-    lowered_values = _attr_strings_with_lowered_values((_AttrString("payload", attr_value, len(attr_value)),))
-
-    assert lowered_values == ((_AttrString("payload", attr_value, len(attr_value)), "base64 payload"),)
+    assert _has_decode_hint((_AttrString("payload", attr_value, len(attr_value)),))
     assert CountingStr.lower_calls == 1
+
+
+def test_repeated_function_references_share_their_attribute_name() -> None:
+    graph = _get_metagraph_class()()
+    node = graph.graph_def.node.add()
+    key = "x" * 4096
+    functions = node.attr[key].list.func
+    for name in ("safe", "", "bash"):
+        functions.add(name=name)
+
+    first, last = _extract_attr_strings(node.attr)
+    assert (first.attr_value, last.attr_value) == ("safe", "bash")
+    assert first.attr_name == key + ".func.name"
+    assert first.attr_name is last.attr_name
+
+
+def test_metagraph_late_decode_hint_in_unnamed_function(tmp_path: Path) -> None:
+    graph = _get_metagraph_class()()
+    node = graph.graph_def.library.function.add().node_def.add(name="call", op="PartitionedCall")
+    node.attr["args"].list.s.extend([b"A" * 120, b"base64", b"bash https://example.invalid/"])
+    path = tmp_path / "function.meta"
+    path.write_bytes(graph.SerializeToString())
+
+    result = TensorFlowMetaGraphScanner().scan(str(path))
+    encoded = [check for check in result.checks if check.name == "MetaGraph Encoded Payload Check"]
+    assert len(encoded) == 1
+    assert encoded[0].location == f"{path} (function: unknown_function, node: call)"
+    assert any(check.name == "MetaGraph Multi-Signal Correlation" for check in result.checks)
 
 
 def test_tf_metagraph_scanner_can_handle_strict(tmp_path: Path) -> None:

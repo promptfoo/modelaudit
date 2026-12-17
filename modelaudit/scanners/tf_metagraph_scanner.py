@@ -23,7 +23,7 @@ from ._evidence_redaction import (
     is_sensitive_evidence_key,
     redact_evidence_string,
 )
-from ._tf_collections import COMMAND_RE, NETWORK_RE, scan_collections
+from ._tf_graph import COMMAND_RE, NETWORK_RE, iter_nodes, report_parse_limit, scan_collections
 from .base import BaseScanner, IssueSeverity, ScanResult
 
 # Discovery assumptions for `.meta` support:
@@ -298,44 +298,30 @@ def _collect_structure(metagraph: Any) -> _MetaGraphStructure:
     )
 
 
-def _iter_nodes(metagraph: Any) -> Iterable[_NodeContext]:
-    for node in metagraph.graph_def.node:
-        yield _NodeContext(node_name=node.name, op=node.op, location_suffix=f"node: {node.name}", attrs=node.attr)
-
-    for function in metagraph.graph_def.library.function:
-        function_name = function.signature.name or "unknown_function"
-        for node in function.node_def:
-            yield _NodeContext(
-                node_name=node.name,
-                op=node.op,
-                location_suffix=f"function: {function_name}, node: {node.name}",
-                attrs=node.attr,
-            )
-
-
-def _extract_attr_strings(attrs: Any) -> list[_AttrString]:
-    strings: list[_AttrString] = []
-
-    def append(name: str, raw: bytes) -> None:
-        value = raw[:_MAX_ATTR_VALUE_BYTES].decode("utf-8", errors="ignore").strip()
-        if value or len(raw) > _MAX_ATTR_VALUE_BYTES:
-            strings.append(_AttrString(name, value, len(raw)))
-
+def _raw_attr_strings(attrs: Any) -> Iterable[tuple[str, bytes]]:
     for name, attr in attrs.items():
         if attr.s:
-            append(name, attr.s)
+            yield name, attr.s
         if attr.func.name:
-            append(f"{name}{_FUNCTION_ATTRIBUTE_SUFFIX}", attr.func.name.encode("utf-8"))
+            yield f"{name}{_FUNCTION_ATTRIBUTE_SUFFIX}", attr.func.name.encode("utf-8")
         for item in attr.list.s:
-            append(name, item)
-        for function in attr.list.func:
-            if function.name:
-                append(f"{name}{_FUNCTION_ATTRIBUTE_SUFFIX}", function.name.encode("utf-8"))
-    return strings
+            yield name, item
+        if attr.list.func:
+            function_key = f"{name}{_FUNCTION_ATTRIBUTE_SUFFIX}"
+            for function in attr.list.func:
+                if function.name:
+                    yield function_key, function.name.encode("utf-8")
 
 
-def _attr_strings_with_lowered_values(attr_strings: Iterable[_AttrString]) -> tuple[tuple[_AttrString, str], ...]:
-    return tuple((attr_string, attr_string.attr_value.lower()) for attr_string in attr_strings)
+def _extract_attr_strings(attrs: Any) -> Iterable[_AttrString]:
+    for name, raw in _raw_attr_strings(attrs):
+        value = raw[:_MAX_ATTR_VALUE_BYTES].decode("utf-8", errors="ignore").strip()
+        if value or len(raw) > _MAX_ATTR_VALUE_BYTES:
+            yield _AttrString(name, value, len(raw))
+
+
+def _has_decode_hint(attributes: Iterable[_AttrString]) -> bool:
+    return any(_DECODE_HINT_RE.search(attribute.attr_value.lower()) for attribute in attributes)
 
 
 def _check_attribute(
@@ -503,17 +489,7 @@ class TensorFlowMetaGraphScanner(BaseScanner):
         result.metadata["scan_truncated"] = truncated
 
         if truncated:
-            result.metadata["operational_error"] = True
-            result.metadata["operational_error_reason"] = "metagraph_parse_budget_exceeded"
-            result.add_check(
-                name="MetaGraph Parse Budget",
-                passed=False,
-                message="MetaGraph exceeds bounded parse budget",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={"max_parse_bytes": _MAX_PARSE_BYTES},
-            )
-            result.finish(success=False)
+            report_parse_limit(result, path, "MetaGraph", _MAX_PARSE_BYTES)
             return result
 
         try:
@@ -560,9 +536,13 @@ class TensorFlowMetaGraphScanner(BaseScanner):
             "encoded_payload": [],
         }
 
-        for ctx in _iter_nodes(metagraph):
-            if ctx.op in _BENIGN_CHECKPOINT_IO_OPS:
+        for node, function in iter_nodes(metagraph.graph_def):
+            if node.op in _BENIGN_CHECKPOINT_IO_OPS:
                 continue
+            location = f"node: {node.name}"
+            if function is not None:
+                location = f"function: {function or 'unknown_function'}, {location}"
+            ctx = _NodeContext(node.name, node.op, location, node.attr)
 
             if ctx.op in _DANGEROUS_TF_OPS or ctx.op in SUSPICIOUS_OPS:
                 suffix, evidence_node_name = ctx.evidence
@@ -580,9 +560,9 @@ class TensorFlowMetaGraphScanner(BaseScanner):
             if ctx.op not in _EXECUTABLE_CONTEXT_OPS:
                 continue
 
-            attributes = _attr_strings_with_lowered_values(_extract_attr_strings(ctx.attrs))
-            has_decode_hint = any(_DECODE_HINT_RE.search(lowered) for _, lowered in attributes)
-            for attribute, _ in attributes:
+            # A decode hint may follow a payload. Rescan without retaining all decoded values.
+            has_decode_hint = _has_decode_hint(_extract_attr_strings(ctx.attrs))
+            for attribute in _extract_attr_strings(ctx.attrs):
                 _check_attribute(ctx, attribute, has_decode_hint, path, result, examples)
 
         scan_collections(

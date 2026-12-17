@@ -148,7 +148,7 @@ def test_savedmodel_graph_iteration_warning_redacts_exception(
     monkeypatch.setattr(scanner, "_iter_saved_model_node_contexts", fail_iteration)
 
     with caplog.at_level(logging.WARNING, logger=tf_savedmodel_module.__name__):
-        assert scanner._scan_tf_operations(object()) == []
+        assert list(scanner._dangerous_operations(object())) == []
 
     assert "Failed to iterate TensorFlow graph: <redacted>" in caplog.text
     assert raw_secret not in caplog.text
