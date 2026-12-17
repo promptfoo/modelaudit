@@ -6,6 +6,7 @@ import struct
 import zipfile
 from pathlib import Path
 from typing import Any, TypedDict
+from unittest.mock import patch
 
 import pytest
 
@@ -1870,6 +1871,38 @@ def test_llamafile_detects_torch7_header_cut_by_embedded_gguf_marker(tmp_path: P
     result = LlamafileScanner(config={"torch7_max_scan_bytes": 4096}).scan(str(binary))
 
     assert result.metadata["embedded_torch7_offset"] == binary.read_bytes().index(torch7_payload)
+    assert any(
+        check.severity == IssueSeverity.WARNING
+        for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
+    )
+
+
+def test_llamafile_failed_structural_read_preserves_later_torch7_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    header = b"4\n1\n3\nV 1\n13\nnn.Sequential\n"
+    first = header + b"require('torch')\n" + bytes(256)
+    later = header + b'os["execute"]("id")\n'
+    blob = _build_llamafile_blob(embedded_payload=first + later)
+    binary = tmp_path / "transient.llamafile"
+    binary.write_bytes(blob)
+    read_prefix = LlamafileScanner._torch7_candidate_prefix
+    failed = False
+
+    def fail_first_read(path: Path, offset: int) -> bytes:
+        nonlocal failed
+        if offset == blob.index(first) and not failed:
+            failed = True
+            with patch.object(Path, "open", side_effect=[OSError("transient"), io.BytesIO(first)]):
+                return read_prefix(path, offset)
+        return read_prefix(path, offset)
+
+    monkeypatch.setattr(LlamafileScanner, "_torch7_candidate_prefix", staticmethod(fail_first_read))
+    scanner = LlamafileScanner(config={"llamafile_torch7_max_candidate_scans": 1, "torch7_max_scan_bytes": 128})
+    result = scanner.scan(str(binary))
+
+    assert failed
+    assert result.metadata["embedded_torch7_offset"] == blob.index(later)
     assert any(
         check.severity == IssueSeverity.WARNING
         for check in _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
