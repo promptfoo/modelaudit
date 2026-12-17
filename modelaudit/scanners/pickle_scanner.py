@@ -2563,102 +2563,76 @@ class PickleScanner(BaseScanner):
         *,
         segment_start: int,
     ) -> None:
-        first_pickle_end_pos = result.metadata.get("first_pickle_end_pos")
-        control_coverage_value = result.metadata.get("pickle_coverage")
-        segment_coverage_value = segment_result.metadata.get("pickle_coverage")
-        control_coverage = dict(control_coverage_value) if isinstance(control_coverage_value, dict) else None
-        segment_coverage = dict(segment_coverage_value) if isinstance(segment_coverage_value, dict) else None
-        control_globals_count = result.metadata.get("globals_count")
-        segment_globals_count = segment_result.metadata.get("globals_count")
-        segment_pickle_end_pos = segment_result.metadata.get("last_pickle_end_pos")
-        if not isinstance(segment_pickle_end_pos, int):
-            segment_pickle_end_pos = segment_result.metadata.get("first_pickle_end_pos")
-        control_status = result.metadata.get("pickle_report_status")
-        segment_status = segment_result.metadata.get("pickle_report_status")
-        if segment_status == "complete" and isinstance(segment_coverage, dict):
-            segment_bytes_scanned = segment_coverage.get("bytes_scanned")
-            if isinstance(segment_bytes_scanned, int) and segment_bytes_scanned >= 0:
-                segment_pickle_end_pos = segment_start + segment_bytes_scanned
-        incomplete_flags = {
-            key: result.metadata.get(key) is True or segment_result.metadata.get(key) is True
-            for key in (
-                "analysis_incomplete",
-                "import_references_truncated",
-                "callable_invocations_truncated",
-                "non_allowlisted_global_imports_truncated",
-            )
-        }
-        combined_lists: dict[str, list[Any]] = {}
+        # ScanResult.merge overlays dictionaries in place. Compute cumulative
+        # values first, then restore them over the ordinary merged metadata.
+        control, suffix = result.metadata, segment_result.metadata
+        combined: dict[str, Any] = {}
         for key in ("import_references", "callable_invocations", "protocols"):
-            control_values = result.metadata.get(key)
-            segment_values = segment_result.metadata.get(key)
-            combined_lists[key] = [
-                *(control_values if isinstance(control_values, list) else []),
-                *(segment_values if isinstance(segment_values, list) else []),
+            combined[key] = [
+                item for values in (control.get(key), suffix.get(key)) if isinstance(values, list) for item in values
             ]
-        combined_lists["protocols"] = list(dict.fromkeys(combined_lists["protocols"]))
-        combined_opcode_count_maps: dict[str, dict[str, int]] = {}
-        for count_key in ("opcode_counts", "nested_opcode_counts", "follow_on_opcode_counts"):
-            combined_counts: dict[str, int] = {}
-            for metadata in (result.metadata, segment_result.metadata):
-                opcode_counts = metadata.get(count_key)
-                if not isinstance(opcode_counts, dict):
-                    continue
-                for opcode, count in opcode_counts.items():
-                    if isinstance(opcode, str) and isinstance(count, int):
-                        combined_counts[opcode] = combined_counts.get(opcode, 0) + count
-            combined_opcode_count_maps[count_key] = combined_counts
-        combined_opcode_counts = combined_opcode_count_maps["opcode_counts"]
-        control_verdict = result.metadata.get("pickle_verdict")
-        segment_verdict = segment_result.metadata.get("pickle_verdict")
+        combined["protocols"] = list(dict.fromkeys(combined["protocols"]))
+        for key in ("opcode_counts", "nested_opcode_counts", "follow_on_opcode_counts"):
+            counts: dict[str, int] = {}
+            for source in (control.get(key), suffix.get(key)):
+                if isinstance(source, dict):
+                    for opcode, count in source.items():
+                        if isinstance(opcode, str) and isinstance(count, int):
+                            counts[opcode] = counts.get(opcode, 0) + count
+            combined[key] = counts
+        combined["opcode_count"] = sum(combined["opcode_counts"].values())
+        combined["globals_count"] = sum(
+            value for value in (control.get("globals_count"), suffix.get("globals_count")) if isinstance(value, int)
+        )
+        for key in (
+            "analysis_incomplete",
+            "import_references_truncated",
+            "callable_invocations_truncated",
+            "non_allowlisted_global_imports_truncated",
+        ):
+            combined[key] = control.get(key) is True or suffix.get(key) is True
+
+        first = control.get("first_pickle_end_pos")
+        if isinstance(first, int):
+            combined["first_pickle_end_pos"] = first
+        last = suffix.get("last_pickle_end_pos")
+        if not isinstance(last, int):
+            last = suffix.get("first_pickle_end_pos")
+        before, after = control.get("pickle_coverage"), suffix.get("pickle_coverage")
+        if isinstance(after, dict):
+            scanned = after.get("bytes_scanned")
+            if suffix.get("pickle_report_status") == "complete" and isinstance(scanned, int) and scanned >= 0:
+                last = segment_start + scanned
+        if isinstance(last, int):
+            combined["last_pickle_end_pos"] = combined["legacy_pytorch_suffix_pickle_end_pos"] = last
+        if isinstance(before, dict) and isinstance(after, dict):
+            coverage = {
+                key: sum(v for v in (before.get(key), after.get(key)) if isinstance(v, int))
+                for key in ("bytes_scanned", "bytes_total")
+            }
+            coverage["opcode_count"] = combined["opcode_count"]
+            for key in ("raw_scan_complete", "opcode_scan_complete"):
+                coverage[key] = before.get(key) is True and after.get(key) is True
+            combined["pickle_coverage"] = coverage
+            combined["legacy_pytorch_suffix_pickle_coverage"] = dict(after)
+
+        statuses = [
+            status
+            for status in (control.get("pickle_report_status"), suffix.get("pickle_report_status"))
+            if isinstance(status, str)
+        ]
+        if statuses:
+            status_rank = {"complete": 0, "inconclusive": 1, "error": 2}
+            combined["pickle_report_status"] = max(statuses, key=lambda value: status_rank.get(value, 2))
+        control_verdict, suffix_verdict = control.get("pickle_verdict"), suffix.get("pickle_verdict")
+        if isinstance(control_verdict, str) and isinstance(suffix_verdict, str):
+            verdict_rank = {"clean": 0, "suspicious": 1, "unknown": 2, "malicious": 3}
+            combined["pickle_verdict"] = max(
+                control_verdict, suffix_verdict, key=lambda value: verdict_rank.get(value, 3)
+            )
 
         result.merge(segment_result)
-        result.metadata.update(combined_lists)
-        result.metadata.update(combined_opcode_count_maps)
-        result.metadata["opcode_count"] = sum(combined_opcode_counts.values())
-        result.metadata["globals_count"] = sum(
-            value
-            for value in (
-                control_globals_count,
-                segment_globals_count,
-            )
-            if isinstance(value, int)
-        )
-        result.metadata.update(incomplete_flags)
-        if isinstance(first_pickle_end_pos, int):
-            result.metadata["first_pickle_end_pos"] = first_pickle_end_pos
-        if isinstance(segment_pickle_end_pos, int):
-            result.metadata["last_pickle_end_pos"] = segment_pickle_end_pos
-            result.metadata["legacy_pytorch_suffix_pickle_end_pos"] = segment_pickle_end_pos
-        if isinstance(control_coverage, dict) and isinstance(segment_coverage, dict):
-            result.metadata["pickle_coverage"] = {
-                "bytes_scanned": sum(
-                    value
-                    for value in (control_coverage.get("bytes_scanned"), segment_coverage.get("bytes_scanned"))
-                    if isinstance(value, int)
-                ),
-                "bytes_total": sum(
-                    value
-                    for value in (control_coverage.get("bytes_total"), segment_coverage.get("bytes_total"))
-                    if isinstance(value, int)
-                ),
-                "opcode_count": sum(combined_opcode_counts.values()),
-                "raw_scan_complete": control_coverage.get("raw_scan_complete") is True
-                and segment_coverage.get("raw_scan_complete") is True,
-                "opcode_scan_complete": control_coverage.get("opcode_scan_complete") is True
-                and segment_coverage.get("opcode_scan_complete") is True,
-            }
-            result.metadata["legacy_pytorch_suffix_pickle_coverage"] = segment_coverage
-        status_rank = {"complete": 0, "inconclusive": 1, "error": 2}
-        statuses = [status for status in (control_status, segment_status) if isinstance(status, str)]
-        if statuses:
-            result.metadata["pickle_report_status"] = max(statuses, key=lambda value: status_rank.get(value, 2))
-        verdict_rank = {"clean": 0, "suspicious": 1, "unknown": 2, "malicious": 3}
-        if isinstance(control_verdict, str) and isinstance(segment_verdict, str):
-            result.metadata["pickle_verdict"] = max(
-                (control_verdict, segment_verdict),
-                key=lambda value: verdict_rank.get(value, 3),
-            )
+        result.metadata.update(combined)
 
     def _legacy_pytorch_layout_for_scan(
         self,
@@ -2692,6 +2666,19 @@ class PickleScanner(BaseScanner):
             and result.metadata.get("non_allowlisted_global_imports_truncated") is not True
         )
 
+    @staticmethod
+    def _record_legacy_storage_layout(result: ScanResult, layout: _LegacyPyTorchStreamLayout, offset: int) -> None:
+        """Record control-stream evidence even if storage validation was incomplete."""
+        result.metadata["legacy_pytorch_pickle_stream_count"] = len(layout.boundaries)
+        result.metadata["legacy_pytorch_pickle_stream_boundaries"] = [
+            {"start": offset + start, "end": offset + end} for start, end in layout.boundaries
+        ]
+        result.metadata["legacy_pytorch_storage_key_count"] = layout.storage_key_count
+        result.metadata["legacy_pytorch_storage_start"] = offset + layout.pickle_end
+        PickleScanner._annotate_legacy_pytorch_storage_persistent_id_details(
+            result, layout.storage_persistent_ids, position_offset=offset
+        )
+
     def _record_validated_legacy_pytorch_layout(
         self,
         result: ScanResult,
@@ -2704,23 +2691,12 @@ class PickleScanner(BaseScanner):
         position_offset: int = 0,
     ) -> None:
         assert layout.storage_end is not None
-        boundaries = [
-            {"start": position_offset + start, "end": position_offset + end} for start, end in layout.boundaries
-        ]
         result.metadata["legacy_pytorch_container"] = True
-        result.metadata["legacy_pytorch_pickle_stream_count"] = len(boundaries)
-        result.metadata["legacy_pytorch_pickle_stream_boundaries"] = boundaries
-        result.metadata["legacy_pytorch_storage_key_count"] = layout.storage_key_count
-        result.metadata["legacy_pytorch_storage_start"] = position_offset + layout.pickle_end
+        self._record_legacy_storage_layout(result, layout, position_offset)
         result.metadata["legacy_pytorch_storage_end"] = position_offset + layout.storage_end
         result.metadata["last_pickle_end_pos"] = position_offset + layout.pickle_end
         if layout.storage_key_count > 0:
             result.metadata["legacy_pytorch_storage_payload_skipped"] = True
-        PickleScanner._annotate_legacy_pytorch_storage_persistent_id_details(
-            result,
-            layout.storage_persistent_ids,
-            position_offset=position_offset,
-        )
 
         self._resolve_legacy_tensor_rebuild(result, layout, control, file_size, position_offset)
         self._downgrade_legacy_pytorch_storage_persistent_ids(result, layout, position_offset=position_offset)
@@ -2790,20 +2766,6 @@ class PickleScanner(BaseScanner):
         result.metadata["legacy_tensor_rebuild_verified"] = True
 
     @staticmethod
-    def _is_legacy_pytorch_storage_persistent_id_record(
-        details: dict[str, Any],
-        trusted_storage_keys: set[str],
-    ) -> bool:
-        if not PickleScanner._is_legacy_pytorch_binpersid_finding(details):
-            return False
-        storage_key = details.get("pytorch_storage_key")
-        return (
-            details.get("pytorch_storage_persistent_id") is True
-            and isinstance(storage_key, str)
-            and storage_key in trusted_storage_keys
-        )
-
-    @staticmethod
     def _is_legacy_pytorch_binpersid_finding(details: dict[str, Any]) -> bool:
         return details.get("pickle_rule_code") == "PERSISTENT_ID" and details.get("opcode") == "BINPERSID"
 
@@ -2816,55 +2778,32 @@ class PickleScanner(BaseScanner):
         )
 
     @staticmethod
-    def _trusted_legacy_pytorch_storage_import_positions(
-        layout: _LegacyPyTorchStreamLayout,
-        *,
-        position_offset: int = 0,
-    ) -> dict[str, set[int]]:
-        storage_records = layout.storage_records or ()
-        trusted_import_positions: dict[str, set[int]] = {}
-        for record in storage_records:
-            if record.storage_type_position is None:
-                continue
-            reference = f"{record.storage_type_module}.{record.storage_type_name}"
-            trusted_import_positions.setdefault(reference, set()).add(position_offset + record.storage_type_position)
-        return trusted_import_positions
-
-    @staticmethod
     def _trusted_legacy_pytorch_storage_import_references(
         result: ScanResult,
         trusted_import_positions: Mapping[str, set[int]],
     ) -> set[str]:
-        if result.metadata.get("import_references_truncated") is True:
-            return set()
-        if not trusted_import_positions:
+        """A graph reference needs at least one observation and no unverified occurrence."""
+        references = result.metadata.get("import_references")
+        if (
+            result.metadata.get("import_references_truncated") is True
+            or not trusted_import_positions
+            or not isinstance(references, list)
+        ):
             return set()
 
-        import_references = result.metadata.get("import_references")
-        if not isinstance(import_references, list):
-            return set()
-
-        observed_import_positions: dict[str, set[int]] = {}
-        observed_imports_without_position: set[str] = set()
-        for raw_reference in import_references:
-            if not isinstance(raw_reference, dict):
+        seen: set[str] = set()
+        rejected: set[str] = set()
+        for entry in references:
+            if not isinstance(entry, dict):
                 continue
-            import_reference = raw_reference.get("import_reference")
-            if not isinstance(import_reference, str) or import_reference not in trusted_import_positions:
+            name = entry.get("import_reference")
+            if not isinstance(name, str) or name not in trusted_import_positions:
                 continue
-            position = raw_reference.get("position")
-            if type(position) is int:
-                observed_import_positions.setdefault(import_reference, set()).add(position)
-            else:
-                observed_imports_without_position.add(import_reference)
-
-        return {
-            import_reference
-            for import_reference, trusted_positions in trusted_import_positions.items()
-            if import_reference not in observed_imports_without_position
-            and (observed_positions := observed_import_positions.get(import_reference, set()))
-            and observed_positions <= trusted_positions
-        }
+            seen.add(name)
+            position = entry.get("position")
+            if type(position) is not int or position not in trusted_import_positions[name]:
+                rejected.add(name)
+        return seen - rejected
 
     @staticmethod
     def _annotate_legacy_pytorch_storage_persistent_id_record(
@@ -2900,21 +2839,12 @@ class PickleScanner(BaseScanner):
         if not records_by_position:
             return
 
-        def annotate_record(finding_record: Check | Issue) -> None:
-            if not cls._is_unstructured_legacy_pytorch_binpersid_finding(finding_record.details):
-                return
-            position = cls._pickle_location_position(finding_record.location)
-            if position is None:
-                return
-            storage_record = records_by_position.get(position)
-            if storage_record is None:
-                return
-            cls._annotate_legacy_pytorch_storage_persistent_id_record(finding_record.details, storage_record)
-
-        for check in result.checks:
-            annotate_record(check)
-        for issue in result.issues:
-            annotate_record(issue)
+        for finding in chain[Check | Issue](result.checks, result.issues):
+            if not cls._is_unstructured_legacy_pytorch_binpersid_finding(finding.details):
+                continue
+            position = cls._pickle_location_position(finding.location)
+            if position is not None and (record := records_by_position.get(position)) is not None:
+                cls._annotate_legacy_pytorch_storage_persistent_id_record(finding.details, record)
 
     @classmethod
     def _annotate_legacy_pytorch_storage_persistent_id_details_from_payload(
@@ -2929,13 +2859,8 @@ class PickleScanner(BaseScanner):
             for record in chain[Check | Issue](result.checks, result.issues)
         ):
             return
-        storage_persistent_ids = _legacy_pytorch_storage_persistent_id_records(payload)
-        if not storage_persistent_ids:
-            return
         cls._annotate_legacy_pytorch_storage_persistent_id_details(
-            result,
-            storage_persistent_ids,
-            position_offset=position_offset,
+            result, _legacy_pytorch_storage_persistent_id_records(payload), position_offset=position_offset
         )
 
     @classmethod
@@ -2948,55 +2873,35 @@ class PickleScanner(BaseScanner):
     ) -> None:
         """Treat canonical storage BINPERSID records as informational in validated legacy PyTorch streams."""
         trusted_storage_keys = set(layout.storage_keys)
-        trusted_storage_records = layout.storage_records or ()
-        trusted_structured_keys = {
-            check.details["pytorch_storage_key"]
-            for check in result.checks
-            if cls._is_legacy_pytorch_storage_persistent_id_record(check.details, trusted_storage_keys)
-        }
-        unstructured_checks = [
-            check for check in result.checks if cls._is_unstructured_legacy_pytorch_binpersid_finding(check.details)
-        ]
-        unstructured_issues = [
-            issue for issue in result.issues if cls._is_unstructured_legacy_pytorch_binpersid_finding(issue.details)
-        ]
-        remaining_records = tuple(
-            record for record in trusted_storage_records if record.key not in trusted_structured_keys
-        )
-        if len(unstructured_checks) == len(remaining_records) and len(unstructured_issues) == len(remaining_records):
-            for check, record in zip(unstructured_checks, remaining_records, strict=True):
+
+        def trusted_id(finding: Check | Issue) -> bool:
+            details = finding.details
+            key = details.get("pytorch_storage_key")
+            return (
+                cls._is_legacy_pytorch_binpersid_finding(details)
+                and details.get("pytorch_storage_persistent_id") is True
+                and isinstance(key, str)
+                and key in trusted_storage_keys
+            )
+
+        structured = {check.details["pytorch_storage_key"] for check in result.checks if trusted_id(check)}
+        remaining = [record for record in layout.storage_records or () if record.key not in structured]
+        # Only use positional pairing when both diagnostics lists agree with the layout.
+        checks = [c for c in result.checks if cls._is_unstructured_legacy_pytorch_binpersid_finding(c.details)]
+        issues = [i for i in result.issues if cls._is_unstructured_legacy_pytorch_binpersid_finding(i.details)]
+        if len(checks) == len(issues) == len(remaining):
+            for check, issue, record in zip(checks, issues, remaining, strict=True):
                 cls._annotate_legacy_pytorch_storage_persistent_id_record(check.details, record)
-            for issue, record in zip(unstructured_issues, remaining_records, strict=True):
                 cls._annotate_legacy_pytorch_storage_persistent_id_record(issue.details, record)
 
-        downgraded_count = 0
-        downgraded_private_entries: list[dict[str, str]] = []
-        for check in result.checks:
-            if not cls._is_legacy_pytorch_storage_persistent_id_record(check.details, trusted_storage_keys):
-                continue
-            if check.rule_code is not None:
-                downgraded_private_entries.append({"name": check.name, "rule_code": check.rule_code})
-            check.status = CheckStatus.PASSED
-            check.severity = IssueSeverity.INFO
-            check.message = "PyTorch storage persistent ID found in validated legacy PyTorch stream"
-            check.details["trusted_legacy_pytorch_context"] = True
-            downgraded_count += 1
-
-        result.issues = [
-            issue
-            for issue in result.issues
-            if not cls._is_legacy_pytorch_storage_persistent_id_record(issue.details, trusted_storage_keys)
-        ]
-        trusted_storage_import_positions = cls._trusted_legacy_pytorch_storage_import_positions(
-            layout,
-            position_offset=position_offset,
-        )
-        if result.metadata.get("import_references_truncated") is True:
-            trusted_storage_import_positions = {}
-        trusted_storage_import_references = cls._trusted_legacy_pytorch_storage_import_references(
-            result,
-            trusted_storage_import_positions,
-        )
+        # Truncation invalidates both individual and aggregate import attribution.
+        trusted_positions: dict[str, set[int]] = {}
+        if result.metadata.get("import_references_truncated") is not True:
+            for storage in layout.storage_records or ():
+                if storage.storage_type_position is not None:
+                    reference = f"{storage.storage_type_module}.{storage.storage_type_name}"
+                    trusted_positions.setdefault(reference, set()).add(position_offset + storage.storage_type_position)
+        trusted_references = cls._trusted_legacy_pytorch_storage_import_references(result, trusted_positions)
 
         def is_trusted_storage_import_finding(record: Check | Issue) -> bool:
             details = record.details
@@ -3014,9 +2919,9 @@ class PickleScanner(BaseScanner):
                 or not isinstance(import_reference, str)
             ):
                 return False
-            if rule == "DANGEROUS_CALL_GRAPH" and import_reference in trusted_storage_import_references:
+            if rule == "DANGEROUS_CALL_GRAPH" and import_reference in trusted_references:
                 return True
-            positions = trusted_storage_import_positions.get(import_reference)
+            positions = trusted_positions.get(import_reference)
             if not positions:
                 return False
             detail_position = details.get("position")
@@ -3024,22 +2929,35 @@ class PickleScanner(BaseScanner):
                 return True
             return PickleScanner._pickle_location_position(record.location) in positions
 
-        downgraded_import_count = 0
+        downgraded_count = downgraded_import_count = 0
+        downgraded_private_entries: list[dict[str, str]] = []
         for check in result.checks:
-            if not is_trusted_storage_import_finding(check):
+            is_id = trusted_id(check)
+            if is_id:
+                description = "persistent ID"
+                downgraded_count += 1
+            elif is_trusted_storage_import_finding(check):
+                description = "global import"
+                downgraded_import_count += 1
+            else:
                 continue
             if check.rule_code is not None:
                 downgraded_private_entries.append({"name": check.name, "rule_code": check.rule_code})
             check.status = CheckStatus.PASSED
             check.severity = IssueSeverity.INFO
-            check.message = "PyTorch storage global import found in validated legacy PyTorch stream"
+            check.message = f"PyTorch storage {description} found in validated legacy PyTorch stream"
             check.details["trusted_legacy_pytorch_context"] = True
-            check.details["pytorch_storage_import_reference"] = True
-            downgraded_import_count += 1
+            if not is_id:
+                check.details["pytorch_storage_import_reference"] = True
 
+        # Import issues can only be removed when at least one import check was resolved.
+        result.issues = [
+            issue
+            for issue in result.issues
+            if not trusted_id(issue) and not (downgraded_import_count and is_trusted_storage_import_finding(issue))
+        ]
         if downgraded_import_count:
             result.metadata["legacy_pytorch_trusted_storage_import_count"] = downgraded_import_count
-            result.issues = [issue for issue in result.issues if not is_trusted_storage_import_finding(issue)]
 
         if downgraded_count:
             result.metadata["legacy_pytorch_trusted_storage_persistent_id_count"] = downgraded_count
@@ -3055,36 +2973,38 @@ class PickleScanner(BaseScanner):
                 result.metadata["pickle_verdict"] = "clean"
 
     @staticmethod
-    def _mark_legacy_pytorch_storage_layout_incomplete(
+    def _mark_legacy_pytorch_layout_incomplete(
         result: ScanResult,
-        layout: _LegacyPyTorchStreamLayout,
         source: str,
+        layout: _LegacyPyTorchStreamLayout | None = None,
         *,
         position_offset: int = 0,
     ) -> None:
-        reason = "legacy_pytorch_storage_layout_incomplete"
+        if layout is None:
+            reason = "legacy_pytorch_control_layout_incomplete"
+            name = "Legacy PyTorch Control Layout"
+            message = "Legacy PyTorch control streams could not be validated completely"
+            bounds = {"control_start": position_offset}
+        else:
+            reason = "legacy_pytorch_storage_layout_incomplete"
+            name = "Legacy PyTorch Storage Layout"
+            message = "Legacy PyTorch storage records could not be validated completely"
+            bounds = {
+                "storage_key_count": layout.storage_key_count,
+                "storage_start": position_offset + layout.pickle_end,
+            }
         mark_inconclusive_scan_result(result, reason)
         result.metadata["legacy_pytorch_control_streams"] = True
-        result.metadata["legacy_pytorch_pickle_stream_count"] = len(layout.boundaries)
-        result.metadata["legacy_pytorch_pickle_stream_boundaries"] = [
-            {"start": position_offset + start, "end": position_offset + end} for start, end in layout.boundaries
-        ]
-        result.metadata["legacy_pytorch_storage_key_count"] = layout.storage_key_count
-        result.metadata["legacy_pytorch_storage_start"] = position_offset + layout.pickle_end
-        PickleScanner._annotate_legacy_pytorch_storage_persistent_id_details(
-            result,
-            layout.storage_persistent_ids,
-            position_offset=position_offset,
-        )
+        if layout is not None:
+            PickleScanner._record_legacy_storage_layout(result, layout, position_offset)
         result.add_check(
-            name="Legacy PyTorch Storage Layout",
+            name=name,
             passed=False,
-            message="Legacy PyTorch storage records could not be validated completely",
+            message=message,
             severity=IssueSeverity.WARNING,
             location=source,
             details={
-                "storage_key_count": layout.storage_key_count,
-                "storage_start": position_offset + layout.pickle_end,
+                **bounds,
                 "control_scan_limit_bytes": _PYTORCH_LEGACY_MAX_CONTROL_BYTES,
                 "max_control_opcodes": _PYTORCH_LEGACY_MAX_CONTROL_OPCODES,
                 "max_storage_keys": _PYTORCH_LEGACY_MAX_STORAGE_KEYS,
@@ -3123,34 +3043,6 @@ class PickleScanner(BaseScanner):
                 "max_file_read_size": self.max_file_read_size,
                 "tensor_storage_materialized": False,
                 "operational_error": True,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": reason,
-            },
-            rule_code="S902",
-        )
-        result.finish(success=False)
-
-    @staticmethod
-    def _mark_legacy_pytorch_control_layout_incomplete(
-        result: ScanResult,
-        source: str,
-        *,
-        position_offset: int = 0,
-    ) -> None:
-        reason = "legacy_pytorch_control_layout_incomplete"
-        mark_inconclusive_scan_result(result, reason)
-        result.metadata["legacy_pytorch_control_streams"] = True
-        result.add_check(
-            name="Legacy PyTorch Control Layout",
-            passed=False,
-            message="Legacy PyTorch control streams could not be validated completely",
-            severity=IssueSeverity.WARNING,
-            location=source,
-            details={
-                "control_start": position_offset,
-                "control_scan_limit_bytes": _PYTORCH_LEGACY_MAX_CONTROL_BYTES,
-                "max_control_opcodes": _PYTORCH_LEGACY_MAX_CONTROL_OPCODES,
-                "max_storage_keys": _PYTORCH_LEGACY_MAX_STORAGE_KEYS,
                 "analysis_incomplete": True,
                 "scan_outcome_reason": reason,
             },
@@ -4747,10 +4639,10 @@ class PickleScanner(BaseScanner):
                         return self._io_failure(result, source, error, "stream_raw_read_failed")
                     suffix_position_offset = start_position + legacy_layout.storage_end
                 else:
-                    self._mark_legacy_pytorch_storage_layout_incomplete(
+                    self._mark_legacy_pytorch_layout_incomplete(
                         result,
-                        legacy_layout,
                         source,
+                        legacy_layout,
                         position_offset=start_position,
                     )
                     allow_binary_tail_scan = False
@@ -4760,7 +4652,7 @@ class PickleScanner(BaseScanner):
                     source=source,
                     position_offset=start_position,
                 )
-                self._mark_legacy_pytorch_control_layout_incomplete(
+                self._mark_legacy_pytorch_layout_incomplete(
                     result,
                     source,
                     position_offset=start_position,
@@ -4856,7 +4748,7 @@ class PickleScanner(BaseScanner):
                         position_offset=legacy_layout.storage_end,
                     )
                 else:
-                    self._mark_legacy_pytorch_storage_layout_incomplete(result, legacy_layout, source)
+                    self._mark_legacy_pytorch_layout_incomplete(result, source, legacy_layout)
                     allow_binary_tail_scan = False
             else:
                 rust_stream_size = len(payload) if stream_read.truncated else standalone_size
@@ -4870,7 +4762,7 @@ class PickleScanner(BaseScanner):
                 if _matches_legacy_pytorch_preamble(payload):
                     if deferred_size_check is not None and not (stream_read.truncated or stream_read.short_read):
                         return deferred_size_check
-                    self._mark_legacy_pytorch_control_layout_incomplete(result, source)
+                    self._mark_legacy_pytorch_layout_incomplete(result, source)
                     allow_binary_tail_scan = False
                 elif deferred_size_check is not None:
                     return deferred_size_check
@@ -5054,13 +4946,13 @@ class PickleScanner(BaseScanner):
                         raw_limit=suffix_raw_limit,
                     )
                 else:
-                    self._mark_legacy_pytorch_storage_layout_incomplete(scan_result, legacy_layout, path)
+                    self._mark_legacy_pytorch_layout_incomplete(scan_result, path, legacy_layout)
             else:
                 with open(path, "rb") as handle:
                     scan_result = self._scan_standalone_stream(handle, file_size, source=path)
                 self._annotate_legacy_pytorch_storage_persistent_id_details_from_payload(scan_result, control_probe)
                 if legacy_framing_matched:
-                    self._mark_legacy_pytorch_control_layout_incomplete(scan_result, path)
+                    self._mark_legacy_pytorch_layout_incomplete(scan_result, path)
                     legacy_control_incomplete = True
                 detector_data = raw_data
             result.merge(scan_result)

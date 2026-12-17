@@ -3861,6 +3861,21 @@ def test_legacy_pytorch_storage_pid_downgrades_wrapped_parser_layout_storage_imp
     assert any(check.details.get("pytorch_storage_import_reference") is True for check in result.checks)
 
 
+@pytest.mark.parametrize("position", [None, False, 8, "0"])
+def test_legacy_pytorch_import_requires_every_occurrence_to_be_trusted(position: object) -> None:
+    result = ScanResult("pickle")
+    result.metadata["import_references"] = [
+        {"import_reference": "torch.ByteStorage", "position": pos} for pos in (0, position, 0)
+    ]
+    _add_byte_storage_global_call_graph_finding(result, location="legacy.pt")
+    layout = _legacy_byte_storage_layout(("0",), storage_type_position=0)
+
+    PickleScanner._downgrade_legacy_pytorch_storage_persistent_ids(result, layout)
+
+    assert result.issues[0].rule_code == "DANGEROUS_CALL_GRAPH"
+    assert result.checks[0].status == CheckStatus.FAILED
+
+
 def test_legacy_pytorch_storage_pid_downgrades_duplicate_same_position_storage_import_call_graph() -> None:
     result = ScanResult("pickle")
     result.metadata.update(
