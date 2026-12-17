@@ -528,6 +528,25 @@ class TestCreateResults:
 class TestCreateArtifacts:
     """Tests for _create_artifacts function."""
 
+    def test_artifact_lookup_materializes_coverage_before_reporting_success(self) -> None:
+        class LazyMetadata(dict[str, FileMetadataModel]):
+            def __getitem__(self, key: str) -> FileMetadataModel:
+                self[key] = FileMetadataModel(scan_outcome="inconclusive", file_hashes=FileHashesModel(sha256="a" * 64))
+                return super().__getitem__(key)
+
+        path = "model.pkl"
+        result = create_initial_audit_result()
+        result.files_scanned = 1
+        result.assets = [AssetModel(path=path, type="pickle")]
+        result.file_metadata = LazyMetadata({path: FileMetadataModel()})
+
+        (run,) = json.loads(format_sarif_output(result, [path]))["runs"]
+        (invocation,) = run["invocations"]
+        assert invocation["executionSuccessful"] is False
+        assert invocation["exitCode"] == 2
+        assert invocation["properties"]["incompleteCoverage"] is True
+        assert run["artifacts"][0]["hashes"] == {"sha-256": "a" * 64}
+
     def test_artifact_reports_full_hashes_with_the_correct_algorithms(self) -> None:
         result = create_initial_audit_result()
         path = "model 1.onnx"

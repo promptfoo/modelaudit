@@ -563,13 +563,14 @@ def get_cloud_object_size(fs: Any, url: str, strict: bool = False) -> int | None
             raise ValueError(f"Unable to read cloud object info for {url}: {display_error}") from exc
         return None
 
-    errors: list[str] = []
+    # A provider error may be expensive or unsafe to format. Wait until every fallback failed.
+    errors: list[tuple[str, Exception]] = []
     if info.get("type") != "directory" and "size" in info:
         try:
             return _parse_size_value(info["size"])
         except (TypeError, ValueError) as exc:
             if strict:
-                errors.append(f"invalid size from info(): {exc}")
+                errors.append(("invalid size from info()", exc))
 
     measured_sizes: dict[str, int] = {}
     problem = f"Unable to determine cloud object size for {url}: "
@@ -609,13 +610,13 @@ def get_cloud_object_size(fs: Any, url: str, strict: bool = False) -> int | None
         raise
     except Exception as exc:
         if strict:
-            errors.append(f"walk() failed: {exc!s}")
+            errors.append(("walk() failed", exc))
         measured_sizes.clear()
 
     # Fall back to recursive ls if walk is unavailable or failed mid-listing.
     visited: set[str] = set()
     ls_observed = False
-    listing_error: str | None = None
+    listing_error: tuple[str, Exception] | None = None
 
     def collect(path: str) -> None:
         nonlocal listing_error, ls_observed
@@ -631,7 +632,7 @@ def get_cloud_object_size(fs: Any, url: str, strict: bool = False) -> int | None
             ls_observed = True
         except Exception as exc:
             if strict and listing_error is None:
-                listing_error = f"recursive listing failed for {_bound_cloud_metadata_error_display(path)}: {exc!s}"
+                listing_error = (f"recursive listing failed for {_bound_cloud_metadata_error_display(path)}", exc)
             return
         for entry in entries:
             if not isinstance(entry, dict):
@@ -665,7 +666,9 @@ def get_cloud_object_size(fs: Any, url: str, strict: bool = False) -> int | None
     if strict:
         if listing_error:
             errors.append(listing_error)
-        message = "; ".join(errors) or "cloud provider did not return file sizes"
+        message = "; ".join(f"{source}: {error!s}" for source, error in errors)
+        if not message:
+            message = "cloud provider did not return file sizes"
         raise ValueError(problem + _bound_cloud_metadata_error_display(message))
     return None
 

@@ -646,12 +646,17 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
         ):
             self.success = False
 
-        self.issues.extend(convert_issues_to_models(incoming_issues))
-        self.checks.extend(convert_checks_to_models(incoming_checks))
-        self.assets.extend(convert_assets_to_models(results_dict.get("assets", [])))
+        # A legacy getter or serializer can finish populating the next batch or
+        # replace an aggregate list. Resolve each batch before selecting its destination.
+        issues = convert_issues_to_models(results_dict.get("issues", []))
+        self.issues.extend(issues)
+        checks = convert_checks_to_models(results_dict.get("checks", []))
+        self.checks.extend(checks)
+        assets = convert_assets_to_models(results_dict.get("assets", []))
+        self.assets.extend(assets)
 
         for path, metadata in results_dict.get("file_metadata", {}).items():
-            self.file_metadata[path] = FileMetadataModel(**metadata) if isinstance(metadata, dict) else metadata
+            self.file_metadata[path] = _file_metadata_from_report(metadata) if isinstance(metadata, dict) else metadata
 
         for key in ("scanners", "scanner_names"):
             names = results_dict.get(key)
@@ -703,16 +708,50 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
             if self.scanner_selection is None and isinstance(scanner_selection, dict):
                 self.scanner_selection = scanner_selection
 
+            metadata_dict = metadata.copy()
+            if "ml_context" in metadata_dict and isinstance(metadata_dict["ml_context"], dict):
+                metadata_dict["ml_context"] = MLContextModel(**metadata_dict["ml_context"])
             metadata_path = (
                 getattr(scan_result, "file_path", None)
-                or metadata.get("file_path")
-                or metadata.get("source_path")
+                or metadata_dict.get("file_path")
+                or metadata_dict.get("source_path")
                 or f"<{scan_result.scanner_name or 'unknown'}:{self.files_scanned}>"
             )
-            self.file_metadata[str(metadata_path)] = FileMetadataModel(**metadata)
+            self.file_metadata[str(metadata_path)] = FileMetadataModel(**metadata_dict)
 
-        self.issues.extend(_copy_finding(issue, Issue) for issue in scan_result.issues)
-        self.checks.extend(_copy_finding(check, Check) for check in scan_result.checks)
+        # Plugin iterators can refresh the destination lists. Resolve fields in producer
+        # order so lazy evidence is populated before reading the severity of a check.
+        for issue in scan_result.issues:
+            self.issues.append(
+                Issue(
+                    message=issue.message,
+                    severity=issue.severity,
+                    location=issue.location,
+                    details=issue.details,
+                    timestamp=issue.timestamp,
+                    why=issue.why,
+                    type=getattr(issue, "type", None),
+                    rule_code=getattr(issue, "rule_code", None),
+                    **({"finding_identity": issue.finding_identity} if hasattr(issue, "finding_identity") else {}),
+                )
+            )
+
+        for check in scan_result.checks:
+            self.checks.append(
+                Check(
+                    name=check.name,
+                    status=check.status.value,
+                    message=check.message,
+                    location=check.location,
+                    details=check.details,
+                    timestamp=check.timestamp,
+                    severity=check.severity if check.severity else None,
+                    why=check.why,
+                    rule_code=getattr(check, "rule_code", None),
+                    **({"finding_identity": check.finding_identity} if hasattr(check, "finding_identity") else {}),
+                )
+            )
+
         self._add_scanner_name(scan_result.scanner_name)
 
     def finalize_statistics(self) -> None:
@@ -753,6 +792,15 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
         self.issues = deduplicated_issues
 
 
+def _file_metadata_from_report(metadata: dict[str, Any]) -> FileMetadataModel:
+    """Resolve lazy context before validating the saved metadata snapshot."""
+    context = metadata.get("ml_context")
+    if context and isinstance(context, dict):
+        metadata = metadata.copy()
+        metadata["ml_context"] = MLContextModel(**context)
+    return FileMetadataModel(**metadata)
+
+
 def create_audit_result_model(aggregated_results: dict[str, Any]) -> ModelAuditResultModel:
     """Create a ModelAuditResultModel from aggregated scan results.
 
@@ -777,7 +825,7 @@ def create_audit_result_model(aggregated_results: dict[str, Any]) -> ModelAuditR
 
     assets = [AssetModel(**asset) for asset in aggregated_results.get("assets", []) if isinstance(asset, dict)]
     file_metadata = {
-        path: FileMetadataModel(**metadata)
+        path: _file_metadata_from_report(metadata)
         for path, metadata in aggregated_results.get("file_metadata", {}).items()
         if isinstance(metadata, dict)
     }
@@ -803,14 +851,6 @@ def create_audit_result_model(aggregated_results: dict[str, Any]) -> ModelAuditR
 
 
 _FindingModel = TypeVar("_FindingModel", Issue, Check)
-
-
-def _copy_finding(record: _FindingModel, model: type[_FindingModel]) -> _FindingModel:
-    """Validate a fresh finding without serializing details or propagating unrelated extras."""
-    fields = {key: getattr(record, key, None) for key in model.model_fields}
-    if hasattr(record, "finding_identity"):
-        fields["finding_identity"] = record.finding_identity
-    return model(**fields)
 
 
 def _convert_finding_models(records: list[Any], model_type: Callable[[], type[_FindingModel]]) -> list[_FindingModel]:

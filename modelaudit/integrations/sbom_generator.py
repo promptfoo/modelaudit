@@ -666,8 +666,8 @@ def _generate_sbom(
                 digest = (0, "")
             else:
                 digest = _local_digest(path, *local, new_stream=missing_stream)
-            # CLI classification overrides only apply to explicit inputs, not discovered children.
-            identity_path = classification_paths.get(path) if path == source and classification_paths else None
+            # _component_files yields the original object for explicit inputs and new paths for children.
+            identity_path = classification_paths.get(path) if path is source and classification_paths else None
             if identity_path is None:
                 identity_path = _source_identity_path(path, metadata)
             # A legacy wrapper may yield a typed record for digest and producer identity only.
@@ -680,7 +680,7 @@ def _generate_sbom(
                 score_for(identity_path),
                 identity_path,
                 refs,
-                reported_path=reported_paths.get(path) if path == source and reported_paths else None,
+                reported_path=reported_paths.get(path) if path is source and reported_paths else None,
             )
             bom.components.add(component)
     outputter = make_outputter(bom, OutputFormat.JSON, SchemaVersion.V1_6)

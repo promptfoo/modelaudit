@@ -1414,3 +1414,21 @@ def test_sbom_retains_stream_evidence_for_opaque_parent(legacy: bool) -> None:
     assert _component_property_values(components, "risk_score") == {path: "5"}
     assert _component_property_values(components, "size") == {path: "15"}
     assert components[0]["hashes"] == [{"alg": "SHA-256", "content": "a" * 64}]
+
+
+def test_sbom_explicit_overrides_do_not_require_source_equality() -> None:
+    class Label(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            return type(other) is str and super().__eq__(other)
+
+    source = Label("s3://example/staged.pkl")
+    path = "s3://example/original.pkl"
+    report = _scan_result(issues=[Issue(message="test", location=path, severity=IssueSeverity.CRITICAL)])
+    output = generate_sbom_pydantic(
+        [source], report, _classification_paths={source: path}, _reported_paths={source: path}
+    )
+    (component,) = json.loads(output)["components"]
+    assert component["name"] == "original.pkl"
+    assert next(p["value"] for p in component["properties"] if p["name"] == "risk_score") == "5"

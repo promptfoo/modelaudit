@@ -3256,6 +3256,20 @@ class TestCloudObjectSize:
         assert len(error) < 1200
         assert url in error
 
+    def test_cloud_size_fallback_does_not_render_recovered_errors(self) -> None:
+        class UnprintableError(ValueError):
+            def __str__(self) -> str:
+                raise RuntimeError("provider diagnostics unavailable")
+
+        fs = MagicMock()
+        size = MagicMock()
+        size.__int__.side_effect = UnprintableError()
+        fs.info.return_value = {"type": "file", "size": size}
+        fs.walk.side_effect = UnprintableError()
+        fs.ls.return_value = [{"name": "s3://bucket/file.pkl", "size": 4}]
+
+        assert get_cloud_object_size(fs, "s3://bucket/file.pkl", strict=True) == 4
+
     def test_get_cloud_object_size_strict_bounds_walk_and_listing_diagnostics(self) -> None:
         """Combined traversal failures must retain bounded provider diagnostics."""
         fs = MagicMock()

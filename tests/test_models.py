@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -184,6 +185,87 @@ class TestModelAuditResultModel:
         assert result.has_errors and determine_exit_code(result) == 2
         (issue,) = result.issues
         assert (issue.location, issue.message) == ("a.pkl", "read failed")
+
+    def test_aggregate_keeps_findings_materialized_when_resolving_success(self) -> None:
+        class DeferredReport(dict[str, Any]):
+            def get(self, key: str, default: Any = None) -> Any:
+                if key == "success":
+                    issue = {"message": "unsafe call", "severity": "critical", "location": "model.pkl"}
+                    self["issues"] = [issue]
+                    self["checks"] = [{"name": "call", "status": "failed", **issue}]
+                return super().get(key, default)
+
+        result = create_initial_audit_result()
+        result.aggregate_scan_result(DeferredReport(files_scanned=1))
+        result.finalize_statistics()
+
+        assert determine_exit_code(result) == 1
+        assert result.issues[0].severity is IssueSeverity.CRITICAL
+        assert result.failed_checks == 1
+
+    def test_aggregate_uses_current_lists_after_legacy_serialization(self) -> None:
+        result = create_initial_audit_result()
+        report: dict[str, Any] = {"files_scanned": 1}
+
+        class LegacyCheck:
+            def to_dict(self) -> dict[str, str]:
+                result.checks = result.checks.copy()
+                return {"name": "call", "status": "failed", "message": "unsafe call", "severity": "critical"}
+
+        class LegacyIssue:
+            def to_dict(self) -> dict[str, str]:
+                result.issues = result.issues.copy()
+                report["checks"] = [LegacyCheck()]
+                return {"message": "unsafe call", "severity": "critical"}
+
+        report["issues"] = [LegacyIssue()]
+        result.aggregate_scan_result(report)
+        result.finalize_statistics()
+
+        assert determine_exit_code(result) == 1
+        assert result.issues[0].severity is IssueSeverity.CRITICAL
+        assert result.failed_checks == 1
+
+    @pytest.mark.parametrize("source", ["direct", "saved", "child"])
+    def test_metadata_snapshot_retains_incomplete_coverage(self, source: str) -> None:
+        class Metadata(dict[str, Any]):
+            def copy(self) -> dict[str, Any]:
+                return {**self, "scan_outcome": "inconclusive", "file_path": "a.pkl"}
+
+        metadata = Metadata(ml_context={"framework": "torch"})
+        result = create_initial_audit_result()
+        if source == "direct":
+            scan = ScanResult(scanner_name="plugin")
+            scan.metadata = metadata
+            result.aggregate_scan_result_direct(scan)
+        else:
+            report = {"files_scanned": 1, "file_metadata": {"a.pkl": metadata}}
+            if source == "saved":
+                result = create_audit_result_model(report)
+            else:
+                result.aggregate_scan_result(report)
+
+        assert determine_exit_code(result) == 2
+        assert result.file_metadata["a.pkl"].get("scan_outcome") == "inconclusive"
+
+    def test_direct_check_reads_severity_after_resolving_timestamp(self) -> None:
+        class DeferredCheck(Check):
+            def __getattribute__(self, name: str) -> Any:
+                if name == "timestamp":
+                    self.severity = IssueSeverity.CRITICAL
+                return super().__getattribute__(name)
+
+        scan = ScanResult(scanner_name="plugin")
+        scan.checks = [
+            DeferredCheck(name="call", message="unsafe", status=CheckStatus.FAILED, severity=IssueSeverity.INFO)
+        ]
+        result = create_initial_audit_result()
+        result.aggregate_scan_result_direct(scan)
+        result.finalize_statistics()
+
+        assert determine_exit_code(result) == 1
+        assert result.failed_checks == 1
+        assert result.checks[0].severity is IssueSeverity.CRITICAL
 
     def test_aggregate_scanner_names(self) -> None:
         """Test scanner names are tracked."""
@@ -465,6 +547,26 @@ class TestModelAuditResultModel:
         result = create_initial_audit_result()
         assert result["bytes_scanned"] == 0
         assert result.get("nonexistent", "default") == "default"
+
+    def test_direct_aggregation_keeps_findings_when_plugin_refreshes_lists(self) -> None:
+        result = create_initial_audit_result()
+
+        class PluginFindings(list[Any]):
+            def __iter__(self) -> Iterator[Any]:
+                result.issues = result.issues.copy()
+                result.checks = result.checks.copy()
+                return super().__iter__()
+
+        scan = ScanResult(scanner_name="plugin")
+        scan.add_check(name="call", passed=False, message="unsafe call", severity=IssueSeverity.CRITICAL)
+        scan.issues = PluginFindings(scan.issues)
+        scan.checks = PluginFindings(scan.checks)
+        result.aggregate_scan_result_direct(scan)
+        result.finalize_statistics()
+
+        assert determine_exit_code(result) == 1
+        assert result.issues[0].severity is IssueSeverity.CRITICAL
+        assert result.failed_checks == 1
 
     def test_aggregate_scan_result_direct_preserves_rule_code(self):
         """Direct scan-result aggregation should preserve issue/check rule codes."""

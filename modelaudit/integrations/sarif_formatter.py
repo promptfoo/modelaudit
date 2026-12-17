@@ -400,8 +400,9 @@ def _create_artifacts(
         if getattr(asset, "size", None):
             artifact["length"] = asset.size
 
-        metadata = audit_result.file_metadata.get(asset.path)
-        if metadata is not None:
+        # Lazy producers may finish collecting coverage and hashes on indexed access.
+        if asset.path in audit_result.file_metadata:
+            metadata = audit_result.file_metadata[asset.path]
             hashes = getattr(metadata, "file_hashes", None)
             if hashes:
                 values = {"sha-256": hashes.sha256, "sha-1": hashes.sha1, "md5": hashes.md5}
