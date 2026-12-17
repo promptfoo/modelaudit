@@ -1135,3 +1135,23 @@ def test_legacy_sbom_scores_string_wrappers_without_hashing_them() -> None:
     ]
     components = json.loads(generate_sbom([path], {"issues": issues}))["components"]
     assert _component_property_values(components, "risk_score") == {path: "8"}
+
+
+@pytest.mark.parametrize("oversized", [False, True])
+def test_sbom_uses_text_of_unhashable_producer_path(oversized: bool) -> None:
+    class ProducerPath(str):
+        def __eq__(self, other: object) -> bool:
+            return super().__eq__(other)
+
+    source = "s3://example/" + ("x" * (256 * 1024) if oversized else "model") + ".pkl"
+    path = "s3://example/original.pkl"
+    if oversized:
+        # Oversized source ordering also looks up the producer's score.
+        result = _scan_result(issues=[Issue(message="test", location=path, severity=IssueSeverity.CRITICAL)])
+        output = generate_sbom_pydantic([source], result, _classification_paths={source: ProducerPath(path)})
+    else:
+        metadata = {"source_identity": {"producer": "stream", "path": ProducerPath(path)}}
+        issues = [MappingProxyType({"location": path, "severity": "critical"})]
+        output = generate_sbom([source], {"issues": issues, "file_metadata": {source: metadata}})
+    (component,) = json.loads(output)["components"]
+    assert next(p["value"] for p in component["properties"] if p["name"] == "risk_score") == "5"

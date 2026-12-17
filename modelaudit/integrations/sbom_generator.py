@@ -592,12 +592,17 @@ def _generate_sbom(
 
     scores = _risk_scores(issues, typed=typed)
 
-    def identity(path: str) -> str:
-        if classification_paths and path in classification_paths:
-            return classification_paths[path]
-        return _source_identity_path(path, file_meta.get(path))
+    def score_for(identity: str) -> int:
+        # Producer paths can wrap strings just like issue locations.
+        key = _score_key(identity)
+        return scores.get(key, 0) if key is not None else 0
 
-    ordered_paths = _source_order(paths, lambda path: scores.get(identity(path), 0), file_meta.get)
+    def source_score(path: str) -> int:
+        if classification_paths and path in classification_paths:
+            return score_for(classification_paths[path])
+        return score_for(_source_identity_path(path, file_meta.get(path)))
+
+    ordered_paths = _source_order(paths, source_score, file_meta.get)
     refs = _BomRefState(reserved={path for path in ordered_paths if serialize_source_identifier(path) == path})
     for source in ordered_paths:
         for path, digest in _component_files(source, trusted_metadata_paths):
@@ -616,7 +621,7 @@ def _generate_sbom(
                 path,
                 metadata,
                 _recorded_digest(metadata) if digest is None else digest,
-                scores.get(identity_path, 0),
+                score_for(identity_path),
                 identity_path,
                 refs,
                 reported_path=reported_paths.get(path) if path == source and reported_paths else None,
