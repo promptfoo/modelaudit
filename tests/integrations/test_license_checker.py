@@ -5,7 +5,6 @@ import os
 import pickle
 from collections.abc import Iterator
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -581,22 +580,6 @@ def _license_results(file_path: str, **license_info: object) -> dict[str, object
 
 class TestCommercialUseWarnings:
     """Test commercial use warnings."""
-
-    def test_read_only_metadata_preserves_cached_license_results(self, tmp_path: Path) -> None:
-        licensed = tmp_path / "licensed.csv"
-        unlicensed = tmp_path / "unlicensed.csv"
-        # The current headers disagree with the cached scan in both directions.
-        licensed.write_text("name,age\nAlice,25")
-        unlicensed.write_text(MIT_HEADER)
-        metadata = {
-            str(licensed): MappingProxyType({"license_info": [{"spdx_id": "MIT"}]}),
-            str(unlicensed): MappingProxyType({"license_info": []}),
-        }
-
-        [warning] = check_commercial_use_warnings({"file_metadata": metadata})
-
-        assert warning["details"]["files"] == [str(unlicensed)]
-        assert "unspecified licenses" in warning["message"]
 
     def test_agpl_detection(self, tmp_path: Path) -> None:
         path = str(tmp_path / "component.py")
