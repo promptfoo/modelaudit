@@ -1194,6 +1194,28 @@ class TestMemoryMappedHandler:
             check.name == "Suspicious Pattern Detection" and check.status.value == "failed" for check in result.checks
         )
 
+    @pytest.mark.skipif(os.name == "nt", reason="Windows can prevent replacement of an open file")
+    @pytest.mark.parametrize(("suffix", "expected"), [(b"os.system", True), (b"os.systen", False)])
+    def test_mmap_replacement_retains_findings_from_open_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: bytes, expected: bool
+    ) -> None:
+        model = tmp_path / "weights.bin"
+        model.write_bytes(b"a" * 16 + suffix)
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"b" * model.stat().st_size)
+        monkeypatch.setattr(handlers, "MMAP_MAX_WINDOW", 16)
+        handler = MemoryMappedHandler(str(model), PatternMemoryMappedScanner())
+
+        def replace_during_scan(_message: str, percentage: float) -> None:
+            if percentage < 100:
+                replacement.replace(model)
+
+        result = handler.scan_with_mmap(replace_during_scan)
+
+        assert not result.success
+        assert "memory_mapped_source_changed" in result.metadata["scan_outcome_reasons"]
+        assert any(issue.details.get("pattern") == "os.system" for issue in result.issues) is expected
+
     def test_mmap_file_growth_during_scan_is_inconclusive(
         self,
         tmp_path: Path,

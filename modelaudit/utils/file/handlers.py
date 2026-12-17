@@ -1000,6 +1000,8 @@ class MemoryMappedHandler:
                     if len(data) != expected:
                         short_read = True
                         break
+                    # Release up to 500 MiB before allocating the next window.
+                    del data
                     position = bytes_scanned - overlap
 
                 result.bytes_scanned = bytes_scanned
