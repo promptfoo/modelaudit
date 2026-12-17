@@ -10752,6 +10752,22 @@ def test_tekken_routing_retains_gate_and_bound(
     assert determine_exit_code(result) == 2
 
 
+def test_tekken_routing_serializes_unpaired_surrogates_in_unexpected_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 128)
+    path = tmp_path / "tekken.json"
+    path.write_text(json.dumps({"雪\ud800-\udfff🚀": "x" * 256}), encoding="utf-8")
+
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
+
+    report = json.loads(result.model_dump_json())
+    check = next(check for check in report["checks"] if check["name"] == "MXNet Symbol Routing")
+    assert check["details"]["tokenizer_gate"] == "unexpected_key"
+    assert check["details"]["tokenizer_keys"] == [r"雪\ud800-\udfff🚀"]
+    assert not result.success and determine_exit_code(result) == 2
+
+
 def test_scan_file_fails_closed_for_renamed_oversized_mxnet_symbol_prefix(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

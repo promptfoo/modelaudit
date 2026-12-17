@@ -179,6 +179,7 @@ def pytest_runtest_setup(item):
             "test_weak_hash_detection.py",  # Weak hash detection tests
             "test_cloud_url_detection.py",  # Cloud storage URL detection tests
             "test_license_checker.py",  # License metadata and nearby-license caching tests
+            "test_license_metadata.py",  # Cached license results in read-only mappings
             "test_license_integration.py",  # End-to-end license metadata integration tests
             "tests/utils/sources/test_cloud_storage.py",  # Cloud storage source tests
             "tests/utils/sources/test_dvc_integration.py",  # DVC fail-closed resolution tests

@@ -63,6 +63,21 @@ def _pad_tar_payload(payload: bytes) -> bytes:
     return payload + (b"\0" * ((-len(payload)) % tarfile.BLOCKSIZE))
 
 
+def _gnu_sparse_member(extension_blocks: int, payload: bytes = b"", *, declared_size: int | None = None) -> bytes:
+    """Build old GNU sparse framing, including its nonstandard extension headers."""
+    size = len(payload) if declared_size is None else declared_size
+    info = tarfile.TarInfo("sparse.dat")
+    info.type = tarfile.GNUTYPE_SPARSE
+    info.size = size
+    header = bytearray(info.tobuf(format=tarfile.GNU_FORMAT))
+    header[482] = 1
+    header[483:495] = f"{size:011o}\0".encode("ascii")
+    header[148:156] = b"        "
+    header[148:156] = f"{sum(header):06o}\0 ".encode()
+    extension = bytes(504) + b"\1" + bytes(7)
+    return bytes(header) + extension * (extension_blocks - 1) + bytes(512) + payload
+
+
 class TestOciLayerScanner:
     """Comprehensive tests for OCI Layer Scanner."""
 
@@ -1339,6 +1354,105 @@ class TestOciLayerScanner:
         assert 0 < ratio["decompressed_size"] < 128 * 1024
         assert ratio["actual_ratio"] == ratio["decompressed_size"] / ratio["compressed_size"]
         assert entries["entries"] == 2 and entries["hidden_entries"] == 1
+
+    @pytest.mark.parametrize("limit", ["metadata", "metadata-final-block", "size", "ratio", "extension", "payload"])
+    def test_incomplete_sparse_member_never_reaches_tar_parser(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+    ) -> None:
+        config: dict[str, Any] = {"compressed_max_decompression_ratio": 100000}
+        raw_tar = _gnu_sparse_member(20)
+        reason = "oci_layer_tar_metadata_limit_exceeded"
+        if limit == "metadata-final-block":
+            raw_tar = _gnu_sparse_member(2)
+        elif limit == "size":
+            config["compressed_max_decompressed_bytes"] = 1024
+            reason = "oci_layer_decompressed_size_exceeded"
+        elif limit == "ratio":
+            config = {}
+            raw_tar = _gnu_sparse_member(4096)
+            reason = "oci_layer_decompression_ratio_exceeded"
+        elif limit == "extension":
+            raw_tar = _gnu_sparse_member(2)[:700]
+            reason = "oci_layer_tar_structure_incomplete"
+        elif limit == "payload":
+            raw_tar = _gnu_sparse_member(1, bytes(512), declared_size=1024)
+            reason = "oci_layer_tar_structure_incomplete"
+        else:
+            raw_tar += bytes(1024)
+        layer = tmp_path / "sparse.tar.gz"
+        # The ratio fixture must not depend on Python's default compression level.
+        layer.write_bytes(gzip.compress(raw_tar, compresslevel=9))
+        manifest = tmp_path / "sparse.manifest"
+        manifest.write_text(json.dumps({"layers": [layer.name]}))
+        scanner = OciLayerScanner(config)
+        if limit.startswith("metadata"):
+            monkeypatch.setattr(scanner, "_MAX_TAR_METADATA_BYTES", 512)
+
+        with patch("modelaudit.scanners.oci_layer_scanner.tarfile.open", wraps=tarfile.open) as tar_open:
+            result = scanner.scan(str(manifest))
+
+        tar_open.assert_not_called()
+        assert not result.success
+        assert reason in result.metadata["scan_outcome_reasons"]
+        check = next(check for check in result.checks if check.details.get("scan_outcome_reason") == reason)
+        assert check.details["analysis_incomplete"]
+        assert "preflight" in check.message.lower() or "exceeded limit" in check.message.lower()
+        if limit == "size":
+            _assert_inconclusive_aggregate_not_cached(
+                manifest,
+                reason,
+                tmp_path / "cache",
+                compressed_max_decompressed_bytes=1024,
+                compressed_max_decompression_ratio=100000,
+            )
+
+    @pytest.mark.parametrize("payload", [b"", bytes(512)])
+    def test_complete_sparse_member_preserves_following_payload_detection(self, tmp_path: Path, payload: bytes) -> None:
+        evil = b"cos\nsystem\n(S'echo bounded-sparse-test'\ntR."
+        evil_header = tarfile.TarInfo("payload.pkl")
+        evil_header.size = len(evil)
+        sparse = _gnu_sparse_member(2, payload)
+        layer = tmp_path / "sparse.tar.gz"
+        manifest = tmp_path / "sparse.manifest"
+        manifest.write_text(json.dumps({"layers": [layer.name]}))
+        scanner = OciLayerScanner()
+        layer.write_bytes(gzip.compress(sparse + bytes(1024)))
+
+        benign = scanner.scan(str(manifest))
+        assert benign.success
+        assert not benign.metadata.get("analysis_incomplete")
+        assert not any(issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in benign.issues)
+
+        layer.write_bytes(gzip.compress(sparse + _tar_block(evil_header) + _pad_tar_payload(evil) + bytes(1024)))
+        malicious = scanner.scan(str(manifest))
+        assert any(issue.severity == IssueSeverity.CRITICAL for issue in malicious.issues)
+        assert not malicious.metadata.get("analysis_incomplete")
+
+    def test_sparse_limit_preserves_completed_malicious_prefix(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        evil = b"cos\nsystem\n(S'echo bounded-sparse-test'\ntR."
+        evil_header = tarfile.TarInfo("early.pkl")
+        evil_header.size = len(evil)
+        raw_tar = _tar_block(evil_header) + _pad_tar_payload(evil) + _gnu_sparse_member(20) + bytes(1024)
+        layer = tmp_path / "sparse.tar.gz"
+        layer.write_bytes(gzip.compress(raw_tar))
+        manifest = tmp_path / "sparse.manifest"
+        manifest.write_text(json.dumps({"layers": [layer.name]}))
+        scanner = OciLayerScanner({"compressed_max_decompression_ratio": 100000})
+        monkeypatch.setattr(scanner, "_MAX_TAR_METADATA_BYTES", 512)
+        with patch.object(
+            tarfile.TarInfo, "_proc_sparse", side_effect=AssertionError("incomplete sparse member parsed")
+        ) as sparse_parser:
+            result = scanner.scan(str(manifest))
+
+        sparse_parser.assert_not_called()
+        assert not result.success
+        assert "oci_layer_tar_metadata_limit_exceeded" in result.metadata["scan_outcome_reasons"]
+        assert any(
+            issue.severity == IssueSeverity.CRITICAL and "early.pkl" in (issue.location or "")
+            for issue in result.issues
+        )
 
     def test_scan_layer_counts_hidden_pax_headers_against_entry_budget(self, tmp_path: Path) -> None:
         """PAX headers consumed internally by tarfile must still count toward raw entry limits."""
