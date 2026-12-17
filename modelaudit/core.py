@@ -163,7 +163,7 @@ from modelaudit.utils.helpers.types import (
     FilePath,
     ProgressCallback,
 )
-from modelaudit.utils.lfs import check_lfs_pointer, get_lfs_issue_details, get_lfs_remediation_steps
+from modelaudit.utils.lfs import check_lfs_pointer, get_lfs_issue_details, get_lfs_remediation_steps, is_lfs_pointer
 from modelaudit.utils.repository_context import (
     REPOSITORY_CURRENT_FILE_CONFIG_KEY,
     REPOSITORY_FILE_INVENTORY_CONFIG_KEY,
@@ -5682,7 +5682,7 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
         if lfs_info:
             message = (
                 f"Git LFS pointer detected - file is {details['actual_size_bytes']} bytes "
-                f"but should be {lfs_info.format_expected_size()}"
+                f"but should be {details['expected_size_human']}"
             )
         else:
             message = "Git LFS pointer detected - this is a text pointer, not the actual model file"
@@ -7034,26 +7034,19 @@ def scan_model_streaming(
                 if scan_repository_inventory_context.files:
                     scan_config[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] = scan_repository_inventory_context
 
-                openvino_sidecar_owner = _openvino_weights_companion_owner(scan_path)
-                if (
-                    openvino_sidecar_owner is not None
-                    and scanner_selection.allows("openvino")
-                    and not scanning_deferred_openvino_sidecars
-                ):
-                    is_lfs_sidecar, _lfs_info = check_lfs_pointer(str(scan_path))
-                    if not is_lfs_sidecar:
-                        preserve_source_after_scan = True
-                        deferred_openvino_sidecars.setdefault(Path(os.path.abspath(scan_path)), source_path)
-                        sidecar_snapshot = _snapshot_file_identity(scan_path)
-                        if sidecar_snapshot is not None:
-                            preserved_openvino_companion_snapshots[Path(os.path.abspath(scan_path))] = sidecar_snapshot
-                        continue
+                openvino_sidecar = _openvino_weights_companion_owner(
+                    scan_path
+                ) is not None and scanner_selection.allows("openvino")
+                if openvino_sidecar and not scanning_deferred_openvino_sidecars and not is_lfs_pointer(scan_path):
+                    preserve_source_after_scan = True
+                    sidecar_path = Path(os.path.abspath(scan_path))
+                    deferred_openvino_sidecars.setdefault(sidecar_path, source_path)
+                    sidecar_snapshot = _snapshot_file_identity(scan_path)
+                    if sidecar_snapshot is not None:
+                        preserved_openvino_companion_snapshots[sidecar_path] = sidecar_snapshot
+                    continue
 
-                scan_unconsumed_openvino_sidecar = (
-                    openvino_sidecar_owner is not None
-                    and scanner_selection.allows("openvino")
-                    and scanning_deferred_openvino_sidecars
-                )
+                scan_unconsumed_openvino_sidecar = openvino_sidecar and scanning_deferred_openvino_sidecars
                 if (
                     skip_file_types
                     and not scan_unconsumed_openvino_sidecar
