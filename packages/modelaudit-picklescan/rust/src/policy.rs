@@ -47,10 +47,6 @@ pub(crate) fn callable_severity(module: &str, name: &str) -> Option<&'static str
     })
 }
 
-pub(crate) fn global_import_requires_review(module: &str, name: &str) -> bool {
-    !global_import_is_allowlisted(module, name) && global_severity(module, name).is_none()
-}
-
 pub(crate) fn global_import_is_allowlisted(module: &str, name: &str) -> bool {
     IMPORT_ONLY_GLOBAL_ALLOWLIST_MODULES.contains(&module)
         || legacy_pickle_compat_reference_is_allowlisted(module, name)
@@ -70,66 +66,59 @@ fn wrapper_targets(name: &str) -> impl Iterator<Item = &str> {
 }
 
 fn direct_global_severity(module: &str, name: &str) -> Option<&'static str> {
+    // Component and module rules cover every shorter prefix and wrapper target too.
+    if module == "os.path" || (module == "os" && name == "path") {
+        return None;
+    }
+    if name.split('.').any(|part| match part {
+        "__getattribute__" | "__subclasses__" => true,
+        "__builtins__" | "__dict__" | "__globals__" => module != "glob",
+        _ => false,
+    }) {
+        return Some("critical");
+    }
+    if module == "glob" {
+        return Some("warning");
+    }
+    // Container mutations are checked against their target in the interpreter.
+    if matches!(module, "operator" | "_operator")
+        && matches!(name, "delitem" | "iadd" | "imul" | "ior" | "setitem")
+    {
+        return None;
+    }
+    if DANGEROUS_WILDCARD_MODULES.contains(&module)
+        || module
+            .split_once('.')
+            .is_some_and(|(base, _)| DANGEROUS_WILDCARD_MODULES.contains(&base))
+    {
+        return Some("critical");
+    }
+
+    // Stripping a wrapper from a prefix only yields an earlier prefix. Its
+    // remaining tail begins with a wrapper, so the metadata filter kept it.
     let prefixes = name
         .match_indices('.')
         .take(MAX_DOTTED_GLOBAL_SEGMENTS)
         .take_while(|&(split, _)| split <= MAX_DOTTED_GLOBAL_BYTES)
-        .filter(|&(split, _)| !is_inert_global_metadata_tail(&name[split + 1..]))
+        .filter(|&(split, _)| {
+            !matches!(
+                &name[split + 1..],
+                "__doc__" | "__name__" | "__module__" | "__qualname__"
+            )
+        })
         .map(|(split, _)| &name[..split]);
-    std::iter::once(name)
+    let builtin = BUILTIN_MODULES.contains(&module);
+    wrapper_targets(name)
         .chain(prefixes)
-        .flat_map(wrapper_targets)
-        .find_map(|target| exact_global_severity(module, target))
-}
-
-fn is_inert_global_metadata_tail(tail: &str) -> bool {
-    matches!(tail, "__doc__" | "__name__" | "__module__" | "__qualname__")
-}
-
-fn exact_global_severity(module: &str, name: &str) -> Option<&'static str> {
-    if (module == "os" && name == "path") || module == "os.path" {
-        return None;
-    }
-
-    if name_contains_component(name, &["__getattribute__", "__subclasses__"]) {
-        return Some("critical");
-    }
-
-    if matches!(
-        (module, name),
-        ("functools", "partial" | "partialmethod")
-            | ("glob", _)
+        .find_map(|target| match (module, target) {
+            ("functools", "partial" | "partialmethod")
             | ("linecache", "getline")
-            | ("tempfile", "mktemp")
-    ) {
-        return Some("warning");
-    }
-
-    if namespace_global_is_dangerous(name) {
-        return Some("critical");
-    }
-
-    if BUILTIN_MODULES.contains(&module) {
-        return BUILTIN_DANGEROUS_NAMES
-            .contains(&name)
-            .then_some("critical");
-    }
-
-    if operator_container_mutator_is_target_aware(module, name) {
-        return None;
-    }
-
-    (dangerous_global_is_listed(module, name)
-        || DANGEROUS_WILDCARD_MODULES.contains(&module)
-        || module
-            .split_once('.')
-            .is_some_and(|(base, _)| DANGEROUS_WILDCARD_MODULES.contains(&base)))
-    .then_some("critical")
-}
-
-fn operator_container_mutator_is_target_aware(module: &str, name: &str) -> bool {
-    matches!(module, "operator" | "_operator")
-        && matches!(name, "delitem" | "iadd" | "imul" | "ior" | "setitem")
+            | ("tempfile", "mktemp") => Some("warning"),
+            _ if builtin => BUILTIN_DANGEROUS_NAMES
+                .contains(&target)
+                .then_some("critical"),
+            _ => dangerous_global_is_listed(module, target).then_some("critical"),
+        })
 }
 
 fn pathlib_concrete_path_alias_is_dangerous(module: &str, name: &str) -> bool {
@@ -141,15 +130,6 @@ fn pathlib_concrete_path_alias_is_dangerous(module: &str, name: &str) -> bool {
     };
     PATHLIB_CONCRETE_PATH_CLASSES.contains(&class_name)
         && PATHLIB_FILESYSTEM_ACCESS_METHODS.contains(&method_name)
-}
-
-fn namespace_global_is_dangerous(name: &str) -> bool {
-    name_contains_component(name, &["__builtins__", "__dict__", "__globals__"])
-}
-
-fn name_contains_component(name: &str, blocked_components: &[&str]) -> bool {
-    name.split('.')
-        .any(|component| blocked_components.contains(&component))
 }
 
 const BUILTIN_MODULES: &[&str] = &["builtins", "__builtin__", "__builtins__"];
@@ -1010,31 +990,35 @@ mod tests {
             "_tkinter",
             "random",
         ] {
-            assert!(!global_import_requires_review(module, "KnownSafe"));
-        }
-        for (module, name, requires_review) in [
-            ("_xxsubinterpreters", "run_string", false),
-            ("dotenv.main", "set_key", false),
-            ("_xxsubinterpreters", "create", true),
-            ("_xxsubinterpreters", "Gadget", true),
-            ("dotenv.main", "Gadget", true),
-            ("modelaudit_custom_payload", "Gadget", true),
-            ("numpy.evil", "Gadget", true),
-            ("torch.evil", "Gadget", true),
-            ("vendor.package", "Gadget", true),
-            ("copy_reg", "_reconstructor", false),
-            ("copy_reg", "Gadget", true),
-            ("exceptions", "ValueError", false),
-            ("exceptions", "Gadget", true),
-        ] {
-            assert_eq!(
-                global_import_requires_review(module, name),
-                requires_review,
-                "{module}.{name}"
-            );
+            assert!(global_import_is_allowlisted(module, "KnownSafe"));
         }
         assert_eq!(global_severity("commands", "getoutput"), Some("critical"));
         assert_eq!(global_severity("urllib2", "urlopen"), Some("critical"));
+    }
+
+    #[test]
+    fn dotted_global_policy_retains_module_and_wrapper_precedence() {
+        for (module, name, expected) in [
+            ("os.path", "__getattribute__", None),
+            ("os", "path", None),
+            ("glob", "__dict__", Some("warning")),
+            ("glob", "__subclasses__", Some("critical")),
+            ("_operator", "setitem", None),
+            ("_operator", "setitem.__call__", Some("critical")),
+            ("builtins", "eval.__doc__", None),
+            (
+                "builtins",
+                "eval.__get__.__self__.__doc__",
+                Some("critical"),
+            ),
+            (
+                "functools",
+                "partial.__get__.__self__.__doc__",
+                Some("warning"),
+            ),
+        ] {
+            assert_eq!(global_severity(module, name), expected, "{module}.{name}");
+        }
     }
 
     #[test]
