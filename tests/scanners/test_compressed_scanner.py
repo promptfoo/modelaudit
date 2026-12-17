@@ -3,8 +3,10 @@ import gzip
 import io
 import json
 import lzma
+import os
 import pickle
 import tarfile
+import tempfile
 import zlib
 from collections.abc import Callable
 from functools import partial
@@ -21,6 +23,7 @@ from modelaudit.scanners.compressed_scanner import (
     ALLOW_ZERO_PADDING_TRAILING_CONFIG_KEY,
     COMPRESSED_PREFIX_OWNERSHIP_CONFIG_KEY,
     COMPRESSED_SOURCE_SIZE_LIMIT_CONFIG_KEY,
+    PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY,
     CompressedScanner,
     _BoundedCompressedSource,
     _CompressedPaddingLimitExceeded,
@@ -1485,3 +1488,44 @@ def test_compressed_scanner_missing_lz4_is_exit2_and_not_cached(
             assert metadata["scan_outcome_reasons"] == ["compressed_optional_dependency_unavailable"]
             assert any("optional dependency" in issue.message.lower() for issue in aggregate.issues)
         assert get_cache_manager(str(tmp_path / "cache"), enabled=True).get_stats()["total_entries"] == 0
+
+
+@pytest.mark.parametrize("limited", [False, True])
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_discard_all_outputs_after_failed_tokenizer_routing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt: bool,
+    limited: bool,
+) -> None:
+    """A failed second rename must discard the aggregate and all members, even renamed ones."""
+    path = tmp_path / "tokenizer.gz"
+    data = gzip.compress(b"plain data") + gzip.compress(b"more data")
+    path.write_bytes(data[:-1] if limited else data)
+    scanner = CompressedScanner({PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY: limited})
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    replace = os.replace
+    calls = 0
+
+    def fail_second(source: str, destination: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            if interrupt:
+                raise KeyboardInterrupt
+            raise OSError("simulated rename failure")
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", fail_second)
+    if interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            scanner.scan(str(path))
+    else:
+        result = scanner.scan(str(path))
+        assert not result.success
+        if limited:
+            assert result.metadata["scan_outcome"] == "inconclusive"
+    assert calls == 2
+    assert not list(scratch.iterdir())
