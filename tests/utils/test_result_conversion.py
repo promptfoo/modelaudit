@@ -136,3 +136,21 @@ def test_cache_preserves_legacy_details_and_distinct_missing_severities() -> Non
     assert issue.severity == IssueSeverity.INFO
     assert check.severity is None
     assert check.status == CheckStatus.FAILED
+
+
+def test_cache_restores_findings_with_unhashable_text_labels() -> None:
+    class Label(str):
+        def __eq__(self, other: object) -> bool:
+            return super().__eq__(other)
+
+        def __str__(self) -> str:
+            return self
+
+        def lower(self) -> str:
+            return Label(super().lower())
+
+    record = {"severity": Label("CRITICAL"), "status": Label("FAILED"), "rule_code": "S201"}
+    result = scan_result_from_dict({"issues": [record], "checks": [record]})
+    assert result.issues[0].severity is IssueSeverity.CRITICAL
+    assert result.checks[0].status is CheckStatus.FAILED
+    assert result.checks[0].severity is IssueSeverity.CRITICAL

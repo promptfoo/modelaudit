@@ -10,6 +10,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _label_key(value: object) -> str:
+    """Preserve legacy lowercasing, then use plain text even for an unhashable str subclass."""
+    return str.__str__(str(value).lower())
+
+
 def scan_result_from_dict(result_dict: dict[str, Any]) -> "ScanResult":
     """Rebuild current and legacy scan records, preserving explicit null end times."""
     from ...scanner_results import Check, CheckStatus, Issue, IssueSeverity, ScanResult, _deep_mutable_copy
@@ -41,7 +46,7 @@ def scan_result_from_dict(result_dict: dict[str, Any]) -> "ScanResult":
         if check and not severity:
             severity = None
         elif not isinstance(severity, IssueSeverity):
-            severity = severities.get(str(severity).lower(), IssueSeverity.INFO)
+            severity = severities.get(_label_key(severity), IssueSeverity.INFO)
         return {
             "message": record.get("message", ""),
             "severity": severity,
@@ -63,7 +68,7 @@ def scan_result_from_dict(result_dict: dict[str, Any]) -> "ScanResult":
             status = check.get("status")
             if not isinstance(status, CheckStatus):
                 # Missing, legacy "ok"/"success" and unknown values default to passed.
-                status = statuses.get(str(status).lower(), CheckStatus.PASSED)
+                status = statuses.get(_label_key(status), CheckStatus.PASSED)
             result.checks.append(Check(name=check.get("name", ""), status=status, **fields(check, check=True)))
         except Exception as exc:
             logger.debug("Could not reconstruct check from cache (name=%s): %s", check.get("name", ""), exc)
