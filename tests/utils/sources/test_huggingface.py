@@ -1707,11 +1707,16 @@ class TestModelDownload:
         assert result == {"value": 7}
         mock_model_info.assert_called_once_with("test/model", timeout=7, revision="refs/pr/1")
 
-    @pytest.mark.parametrize("revision", [None, "", "main", "g" * 40])
+    @pytest.mark.parametrize(
+        "revision",
+        [None, "", "main", "g" * 40, "+" + "f" * 39, "0x" + "a" * 38, "a_" + "1" * 62, "\uff19" * 40, "a" * 39 + " "],
+    )
+    @patch("modelaudit.utils.sources.huggingface._list_huggingface_repo_files_paginated")
     @patch("huggingface_hub.HfApi.repo_info")
     def test_list_repo_files_rejects_non_commit_revision(
         self,
         mock_repo_info: MagicMock,
+        list_tree: MagicMock,
         revision: str | None,
     ) -> None:
         """Selective filtering must not trust a mutable or malformed repository revision."""
@@ -1725,6 +1730,7 @@ class TestModelDownload:
         assert repo_files is None
         assert pinned_revision is None
         assert error == "repository listing did not include an immutable commit SHA"
+        list_tree.assert_not_called()
 
     @patch(
         "modelaudit.utils.sources.huggingface._list_repo_files_with_timeout",
