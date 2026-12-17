@@ -297,6 +297,14 @@ _GGUF_SCALARS = {
 }
 
 
+def _read_gguf_header(stream: BinaryIO) -> tuple[int, int, int]:
+    """Read the version and counts after the GGUF magic."""
+    (version,) = struct.unpack("<I", stream.read(4))
+    (tensors,) = struct.unpack("<Q", stream.read(8))
+    (keys,) = struct.unpack("<Q", stream.read(8))
+    return version, tensors, keys
+
+
 class _GgufSectionReader:
     """Charge a GGUF section's byte limit before every read or skip."""
 
@@ -387,51 +395,46 @@ class GgufScanner(BaseScanner):
 
     def __init__(self, config: dict[str, Any] | None = None):
         super().__init__(config)
-        self.max_uncompressed = self.config.get(
-            "max_uncompressed",
-            100 * 1024 * 1024 * 1024,
-        )  # 100GB for large GGUF models
-        self.max_metadata_keys = self._normalize_positive_int_config(
-            self.config.get("gguf_max_metadata_keys"),
-            self.DEFAULT_MAX_METADATA_KEYS,
+        self.max_uncompressed = self.config.get("max_uncompressed", 100 * 1024**3)
+
+        def limit(key: str, default: int) -> int:
+            return self._normalize_positive_int_config(self.config.get(key), default)
+
+        self.max_metadata_keys = limit("gguf_max_metadata_keys", self.DEFAULT_MAX_METADATA_KEYS)
+        self.max_metadata_bytes = limit("gguf_max_metadata_bytes", self.DEFAULT_MAX_METADATA_BYTES)
+        self.max_metadata_array_items = limit("gguf_max_metadata_array_items", self.DEFAULT_MAX_METADATA_ARRAY_ITEMS)
+        self.max_total_metadata_array_items = limit(
+            "gguf_max_total_metadata_array_items", self.DEFAULT_MAX_TOTAL_METADATA_ARRAY_ITEMS
         )
-        self.max_metadata_bytes = self._normalize_positive_int_config(
-            self.config.get("gguf_max_metadata_bytes"),
-            self.DEFAULT_MAX_METADATA_BYTES,
-        )
-        self.max_metadata_array_items = self._normalize_positive_int_config(
-            self.config.get("gguf_max_metadata_array_items"),
-            self.DEFAULT_MAX_METADATA_ARRAY_ITEMS,
-        )
-        self.max_total_metadata_array_items = self._normalize_positive_int_config(
-            self.config.get("gguf_max_total_metadata_array_items"),
-            self.DEFAULT_MAX_TOTAL_METADATA_ARRAY_ITEMS,
-        )
-        self.max_metadata_array_depth = self._normalize_positive_int_config(
-            self.config.get("gguf_max_metadata_array_depth"),
-            self.DEFAULT_MAX_METADATA_ARRAY_DEPTH,
-        )
-        self.max_tensors = self._normalize_positive_int_config(
-            self.config.get("gguf_max_tensors"),
-            self.DEFAULT_MAX_TENSORS,
-        )
-        self.max_tensor_info_bytes = self._normalize_positive_int_config(
-            self.config.get("gguf_max_tensor_info_bytes"),
-            self.DEFAULT_MAX_TENSOR_INFO_BYTES,
-        )
-        self.max_reported_tensors = self._normalize_positive_int_config(
-            self.config.get("gguf_max_reported_tensors"),
-            self.DEFAULT_MAX_REPORTED_TENSORS,
-        )
-        self.max_reported_tokenizer_metadata_array_items = self._normalize_positive_int_config(
-            self.config.get("gguf_max_reported_tokenizer_metadata_array_items"),
-            self.DEFAULT_MAX_REPORTED_TOKENIZER_METADATA_ARRAY_ITEMS,
+        self.max_metadata_array_depth = limit("gguf_max_metadata_array_depth", self.DEFAULT_MAX_METADATA_ARRAY_DEPTH)
+        self.max_tensors = limit("gguf_max_tensors", self.DEFAULT_MAX_TENSORS)
+        self.max_tensor_info_bytes = limit("gguf_max_tensor_info_bytes", self.DEFAULT_MAX_TENSOR_INFO_BYTES)
+        self.max_reported_tensors = limit("gguf_max_reported_tensors", self.DEFAULT_MAX_REPORTED_TENSORS)
+        self.max_reported_tokenizer_metadata_array_items = limit(
+            "gguf_max_reported_tokenizer_metadata_array_items", self.DEFAULT_MAX_REPORTED_TOKENIZER_METADATA_ARRAY_ITEMS
         )
 
-    @staticmethod
-    def _mark_inconclusive(result: ScanResult, reason: str) -> None:
-        """Mark malformed GGUF/GGML framing as an explicit inconclusive scan."""
-        BaseScanner._mark_inconclusive_metadata_first(result, reason, INCONCLUSIVE_SCAN_OUTCOME)
+    def _report_inconclusive(
+        self,
+        result: ScanResult,
+        reason: str,
+        *,
+        name: str,
+        message: str,
+        details: dict[str, Any],
+        rule_code: str | None = None,
+    ) -> None:
+        """Record incomplete coverage even when the user suppresses the diagnostic."""
+        self._mark_inconclusive_metadata_first(result, reason, INCONCLUSIVE_SCAN_OUTCOME)
+        result.add_check(
+            name=name,
+            passed=False,
+            message=message,
+            severity=IssueSeverity.INFO,
+            location=self.current_file_path,
+            details=details,
+            rule_code=rule_code,
+        )
 
     @staticmethod
     def _has_security_findings(result: ScanResult) -> bool:
@@ -483,16 +486,14 @@ class GgufScanner(BaseScanner):
                 elif magic in GGML_VARIANT_MAGICS:
                     self._scan_ggml(f, file_size, magic, result)
                 else:
-                    result.add_check(
+                    self._report_inconclusive(
+                        result,
+                        GGUF_INVALID_HEADER_REASON,
                         name="File Format Recognition",
-                        passed=False,
                         message="Invalid GGUF/GGML file header. Scan stopped before reading model metadata or tensors.",
-                        severity=IssueSeverity.INFO,
-                        location=path,
                         details={"magic_bytes": magic.hex(), "scan_outcome_reason": GGUF_INVALID_HEADER_REASON},
                         rule_code="S903",
                     )
-                    self._mark_inconclusive(result, GGUF_INVALID_HEADER_REASON)
                     result.finish(success=False)
                     return result
                 # Nested scanners reopen the path, so coverage requires every view to match this source.
@@ -505,29 +506,25 @@ class GgufScanner(BaseScanner):
                 except OSError:
                     source_changed = True
                 if source_changed:
-                    result.add_check(
+                    self._report_inconclusive(
+                        result,
+                        GGUF_SOURCE_CHANGED_REASON,
                         name="GGUF/GGML Source Stability",
-                        passed=False,
                         message="File changed during GGUF/GGML analysis; coverage is incomplete",
-                        severity=IssueSeverity.INFO,
-                        location=path,
                         details={
                             "analysis_incomplete": True,
                             "scan_outcome_reason": GGUF_SOURCE_CHANGED_REASON,
                         },
                     )
-                    self._mark_inconclusive(result, GGUF_SOURCE_CHANGED_REASON)
         except Exception as e:
-            result.add_check(
+            self._report_inconclusive(
+                result,
+                GGUF_PARSE_INCONCLUSIVE_REASON,
                 name="GGUF/GGML File Scan",
-                passed=False,
                 message=f"Error scanning GGUF/GGML file: {e!s}",
-                severity=IssueSeverity.INFO,
-                location=path,
                 details={"exception": str(e), "exception_type": type(e).__name__},
                 rule_code="S1005",  # Invalid signature/corrupted file
             )
-            self._mark_inconclusive(result, GGUF_PARSE_INCONCLUSIVE_REASON)
             result.finish(success=False)
             return result
 
@@ -539,31 +536,18 @@ class GgufScanner(BaseScanner):
         is_zip_polyglot = self._scan_zip_polyglot(result)
 
         if file_size < 24:
-            result.add_check(
+            self._report_inconclusive(
+                result,
+                GGUF_PARSE_INCONCLUSIVE_REASON,
                 name="GGUF File Size Validation",
-                passed=False,
                 message="File too small to contain GGUF metadata",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
                 details={"file_size": file_size, "min_required": 24},
                 rule_code="S902",
             )
-            self._mark_inconclusive(result, GGUF_PARSE_INCONCLUSIVE_REASON)
             return
 
-        # Read header
-        version = struct.unpack("<I", f.read(4))[0]
-        n_tensors = struct.unpack("<Q", f.read(8))[0]
-        n_kv = struct.unpack("<Q", f.read(8))[0]
-
-        result.metadata.update(
-            {
-                "format": "gguf",
-                "version": version,
-                "n_tensors": n_tensors,
-                "n_kv": n_kv,
-            },
-        )
+        version, n_tensors, n_kv = _read_gguf_header(f)
+        result.metadata.update(format="gguf", version=version, n_tensors=n_tensors, n_kv=n_kv)
 
         metadata_key_limit_exceeded = n_kv > self.max_metadata_keys
         if metadata_key_limit_exceeded:
@@ -692,20 +676,19 @@ class GgufScanner(BaseScanner):
         # Only check bounds if there are tensors (empty models don't have tensor data)
         tensor_data_section_out_of_bounds = n_tensors > 0 and tensor_data_start > file_size
         if tensor_data_section_out_of_bounds:
-            result.add_check(
+            self._report_inconclusive(
+                result,
+                GGUF_STRUCTURE_INCONCLUSIVE_REASON,
                 name="Tensor Data Section Bounds",
-                passed=False,
                 message="Tensor data start exceeds file size",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
                 details={"tensor_data_start": tensor_data_start, "file_size": file_size},
             )
-            self._mark_inconclusive(result, GGUF_STRUCTURE_INCONCLUSIVE_REASON)
 
         # Validate tensor sizes and offsets in a second streaming pass so large
         # GGUFs do not require retaining every tensor record in memory.
         f.seek(tensor_info_start)
         tensors = _GgufSectionReader(f, self.max_tensor_info_bytes, "Tensor information", _GgufTensorLimitExceeded)
+        logical_end = metadata_end if n_tensors == 0 else file_size
         previous_tensor: _GgufTensorInfo | None = None
         control_vector_candidate = True
         control_vector_width: int | None = None
@@ -739,7 +722,7 @@ class GgufScanner(BaseScanner):
                 previous_tensor = tensor
 
             if previous_tensor is not None:
-                self._validate_tensor_info(
+                logical_end = self._validate_tensor_info(
                     previous_tensor,
                     next_offset=None,
                     tensor_data_start=tensor_data_start,
@@ -756,26 +739,6 @@ class GgufScanner(BaseScanner):
 
         if tensor_data_section_out_of_bounds:
             return
-
-        logical_end = metadata_end
-        if previous_tensor is not None:
-            logical_end = file_size
-            type_info = _GGML_TYPE_INFO.get(previous_tensor.tensor_type)
-            if type_info is not None and all(0 < dimension <= 2**31 for dimension in previous_tensor.dims):
-                block_size, type_size = type_info
-                tensor_abs_start = tensor_data_start + previous_tensor.offset
-                available_bytes = max(0, file_size - tensor_abs_start)
-                max_elements = (available_bytes // type_size) * block_size
-                element_count = 1
-                for dimension in previous_tensor.dims:
-                    if element_count > max_elements // dimension:
-                        break
-                    element_count *= dimension
-                else:
-                    tensor_size = ((element_count + block_size - 1) // block_size) * type_size
-                    logical_end = tensor_abs_start + tensor_size
-        elif n_tensors > 0:
-            logical_end = file_size
 
         self._validate_trailing_content(
             f,
@@ -900,11 +863,11 @@ class GgufScanner(BaseScanner):
     ) -> None:
         """Inspect unexplained bytes without letting file-controlled alignment hide content."""
         trailing_size = file_size - logical_end
-        if trailing_size <= 0 and not is_zip_polyglot:
+        if trailing_size <= 0:
             return
 
         padding_limit = min(tensor_data_alignment, self.MAX_TRAILING_PADDING_BYTES)
-        if 0 < trailing_size <= padding_limit and not is_zip_polyglot:
+        if trailing_size <= padding_limit and not is_zip_polyglot:
             position = f.tell()
             f.seek(logical_end)
             padding = f.read(trailing_size)
@@ -927,16 +890,15 @@ class GgufScanner(BaseScanner):
         if is_zip_polyglot:
             details["embedded_format"] = "zip"
 
-        if trailing_size > 0:
-            result.add_check(
-                name="GGUF Trailing Content Validation",
-                passed=False,
-                message=f"GGUF file contains {trailing_size} unexplained bytes after its declared content",
-                severity=IssueSeverity.WARNING,
-                location=self.current_file_path,
-                details=details,
-                rule_code="S902",
-            )
+        result.add_check(
+            name="GGUF Trailing Content Validation",
+            passed=False,
+            message=f"GGUF file contains {trailing_size} unexplained bytes after its declared content",
+            severity=IssueSeverity.WARNING,
+            location=self.current_file_path,
+            details=details,
+            rule_code="S902",
+        )
 
     @staticmethod
     def _tensor_metadata_summary(tensor: _GgufTensorInfo) -> dict[str, Any]:
@@ -1021,52 +983,49 @@ class GgufScanner(BaseScanner):
         file_size: int,
         tensor_data_alignment: int,
         result: ScanResult,
-    ) -> None:
+    ) -> int:
+        """Return the validated end, falling back to EOF when the boundary is unknown."""
         try:
             nelements = 1
             for dimension in tensor.dims:
                 if dimension <= 0 or dimension > 2**31:
-                    result.add_check(
+                    self._report_inconclusive(
+                        result,
+                        GGUF_STRUCTURE_INCONCLUSIVE_REASON,
                         name="Tensor Dimension Value Validation",
-                        passed=False,
                         message=f"Tensor {tensor.name} has invalid dimension: {dimension}",
-                        severity=IssueSeverity.INFO,
-                        location=self.current_file_path,
                         details={"tensor_name": tensor.name, "invalid_dimension": dimension},
                         rule_code="S902",
                     )
-                    self._mark_inconclusive(result, GGUF_STRUCTURE_INCONCLUSIVE_REASON)
-                    return
+                    return file_size
                 nelements *= dimension
 
             info = _GGML_TYPE_INFO.get(tensor.tensor_type)
             if info is None:
-                result.add_check(
+                self._report_inconclusive(
+                    result,
+                    GGUF_STRUCTURE_INCONCLUSIVE_REASON,
                     name="Tensor Type Validation",
-                    passed=False,
                     message=f"Tensor {tensor.name} uses unknown GGML type {tensor.tensor_type}",
-                    severity=IssueSeverity.INFO,
-                    location=self.current_file_path,
                     details={"tensor_name": tensor.name, "tensor_type": tensor.tensor_type},
                     rule_code="S902",
                 )
-                self._mark_inconclusive(result, GGUF_STRUCTURE_INCONCLUSIVE_REASON)
-                return
+                return file_size
 
             blck, ts = info
-            estimated_size = ((nelements + blck - 1) // blck) * ts
+            expected = ((nelements + blck - 1) // blck) * ts
 
-            if estimated_size > self.max_uncompressed:
+            if expected > self.max_uncompressed:
                 result.add_check(
                     name="Tensor Size Limit Check",
                     passed=False,
-                    message=f"Tensor {tensor.name} estimated size ({estimated_size}) exceeds limit",
+                    message=f"Tensor {tensor.name} estimated size ({expected}) exceeds limit",
                     rule_code="S902",
                     severity=IssueSeverity.CRITICAL,
                     location=self.current_file_path,
                     details={
                         "tensor_name": tensor.name,
-                        "estimated_size": estimated_size,
+                        "estimated_size": expected,
                         "limit": self.max_uncompressed,
                     },
                 )
@@ -1110,7 +1069,6 @@ class GgufScanner(BaseScanner):
                     rule_code="S804",
                 )
 
-            expected = ((nelements + blck - 1) // blck) * ts
             tensor_abs_start = tensor_data_start + tensor.offset
             tensor_abs_end = tensor_abs_start + expected
             offset_overflows_uint64 = tensor.offset > _UINT64_MAX - tensor_data_start
@@ -1141,7 +1099,7 @@ class GgufScanner(BaseScanner):
                     },
                     rule_code="S902",
                 )
-                return
+                return file_size
 
             if next_offset is not None:
                 if next_offset < tensor.offset:
@@ -1153,7 +1111,7 @@ class GgufScanner(BaseScanner):
                         location=self.current_file_path,
                         details={"current_offset": tensor.offset, "next_offset": next_offset},
                     )
-                    return
+                    return file_size
                 actual = next_offset - tensor.offset
             else:
                 actual = file_size - tensor_abs_start
@@ -1173,17 +1131,17 @@ class GgufScanner(BaseScanner):
                     },
                     rule_code="S902",
                 )
+            return tensor_abs_end
         except (OverflowError, ValueError) as e:
-            result.add_check(
+            self._report_inconclusive(
+                result,
+                GGUF_STRUCTURE_INCONCLUSIVE_REASON,
                 name="Tensor Validation Error",
-                passed=False,
                 message=f"Error validating tensor {tensor.name}: {e}",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
                 details={"tensor_name": tensor.name, "error": str(e)},
                 rule_code="S804",
             )
-            self._mark_inconclusive(result, GGUF_STRUCTURE_INCONCLUSIVE_REASON)
+            return file_size
 
     def _scan_ggml(
         self,
@@ -1199,32 +1157,28 @@ class GgufScanner(BaseScanner):
         result.bytes_scanned = max(result.bytes_scanned, file_size)
 
         if file_size < 32:
-            result.add_check(
+            self._report_inconclusive(
+                result,
+                GGUF_PARSE_INCONCLUSIVE_REASON,
                 name="GGML File Size Validation",
-                passed=False,
                 message="File too small to be valid GGML",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
                 details={"file_size": file_size, "min_required": 32},
                 rule_code="S1005",  # Invalid signature/corrupted file
             )
-            self._mark_inconclusive(result, GGUF_PARSE_INCONCLUSIVE_REASON)
             return
 
         # Basic heuristic validation
         try:
             version_bytes = f.read(4)
             if len(version_bytes) < 4:
-                result.add_check(
+                self._report_inconclusive(
+                    result,
+                    GGUF_PARSE_INCONCLUSIVE_REASON,
                     name="GGML Header Integrity Check",
-                    passed=False,
                     message="Truncated GGML header",
-                    severity=IssueSeverity.INFO,
-                    location=self.current_file_path,
                     details={"header_bytes_read": len(version_bytes), "expected": 4},
                     rule_code="S902",
                 )
-                self._mark_inconclusive(result, GGUF_PARSE_INCONCLUSIVE_REASON)
                 return
 
             version = struct.unpack("<I", version_bytes)[0]
@@ -2515,43 +2469,36 @@ class GgufScanner(BaseScanner):
         if not duplicate_keys:
             return
 
-        self._mark_inconclusive(result, GGUF_DUPLICATE_METADATA_INCONCLUSIVE_REASON)
-        result.add_check(
+        self._report_inconclusive(
+            result,
+            GGUF_DUPLICATE_METADATA_INCONCLUSIVE_REASON,
             name="GGUF Duplicate Metadata Keys",
-            passed=False,
             message="Duplicate metadata keys have ambiguous consumer interpretation",
-            severity=IssueSeverity.INFO,
-            location=self.current_file_path,
             details={
                 "duplicate_keys": sorted(duplicate_keys),
                 "occurrences": duplicate_keys,
                 "analysis_incomplete": True,
                 "scan_outcome_reason": GGUF_DUPLICATE_METADATA_INCONCLUSIVE_REASON,
             },
-            rule_code=None,
         )
 
     def _report_parse_error(self, result: ScanResult, section: str, error: Exception) -> None:
         """Record an incomplete parse independently of actionable security findings."""
-        result.add_check(
+        self._report_inconclusive(
+            result,
+            GGUF_PARSE_INCONCLUSIVE_REASON,
             name=f"GGUF {section} Parsing",
-            passed=False,
             message=f"GGUF {section.lower()} parse error: {error}",
-            severity=IssueSeverity.INFO,
-            location=self.current_file_path,
             details={"error": str(error), "error_type": type(error).__name__},
             rule_code="S902",
         )
-        self._mark_inconclusive(result, GGUF_PARSE_INCONCLUSIVE_REASON)
 
     def _report_metadata_limit(self, result: ScanResult, message: str, **details: Any) -> None:
-        self._mark_inconclusive(result, GGUF_METADATA_LIMIT_INCONCLUSIVE_REASON)
-        result.add_check(
+        self._report_inconclusive(
+            result,
+            GGUF_METADATA_LIMIT_INCONCLUSIVE_REASON,
             name="GGUF Metadata Resource Limits",
-            passed=False,
             message=message,
-            severity=IssueSeverity.INFO,
-            location=self.current_file_path,
             details={
                 "max_metadata_keys": self.max_metadata_keys,
                 "max_metadata_bytes": self.max_metadata_bytes,
@@ -2562,17 +2509,14 @@ class GgufScanner(BaseScanner):
                 "scan_outcome_reason": GGUF_METADATA_LIMIT_INCONCLUSIVE_REASON,
                 **details,
             },
-            rule_code=None,
         )
 
     def _report_tensor_limit(self, result: ScanResult, declared_tensors: int, *, message: str | None = None) -> None:
-        self._mark_inconclusive(result, GGUF_TENSOR_LIMIT_INCONCLUSIVE_REASON)
-        result.add_check(
+        self._report_inconclusive(
+            result,
+            GGUF_TENSOR_LIMIT_INCONCLUSIVE_REASON,
             name="GGUF Tensor Resource Limits",
-            passed=False,
             message=message or f"File declares {declared_tensors} tensors, exceeding limit {self.max_tensors}",
-            severity=IssueSeverity.INFO,
-            location=self.current_file_path,
             details={
                 "declared_tensors": declared_tensors,
                 "max_tensors": self.max_tensors,
@@ -2580,7 +2524,6 @@ class GgufScanner(BaseScanner):
                 "analysis_incomplete": True,
                 "scan_outcome_reason": GGUF_TENSOR_LIMIT_INCONCLUSIVE_REASON,
             },
-            rule_code=None,
         )
 
     def _scan_embedded_chat_templates(self, templates: dict[str, str], result: ScanResult) -> None:
@@ -2608,17 +2551,8 @@ class GgufScanner(BaseScanner):
                     metadata["error"] = "Invalid GGUF magic bytes"
                     return metadata
 
-                version = struct.unpack("<I", f.read(4))[0]
-                tensor_count = struct.unpack("<Q", f.read(8))[0]
-                metadata_count = struct.unpack("<Q", f.read(8))[0]
-
-                metadata.update(
-                    {
-                        "gguf_version": version,
-                        "tensor_count": tensor_count,
-                        "metadata_count": metadata_count,
-                    }
-                )
+                version, tensor_count, metadata_count = _read_gguf_header(f)
+                metadata.update(gguf_version=version, tensor_count=tensor_count, metadata_count=metadata_count)
 
                 # Read metadata fields
                 gguf_metadata = {}
@@ -2639,11 +2573,7 @@ class GgufScanner(BaseScanner):
 
                 self._truncate_reported_metadata(gguf_metadata, metadata)
 
-                # Extract key model information
-                model_info = {}
-
-                # Common GGUF metadata keys
-                key_fields = [
+                key_fields = (
                     "general.name",
                     "general.architecture",
                     "general.quantization_version",
@@ -2653,12 +2583,8 @@ class GgufScanner(BaseScanner):
                     "tokenizer.ggml.model",
                     "tokenizer.ggml.tokens",
                     "tokenizer.chat_template",
-                ]
-
-                for field in key_fields:
-                    if field in gguf_metadata:
-                        model_info[field.replace(".", "_")] = gguf_metadata[field]
-
+                )
+                model_info = {key.replace(".", "_"): gguf_metadata[key] for key in key_fields if key in gguf_metadata}
                 if model_info:
                     metadata["model_info"] = model_info
 
@@ -2673,12 +2599,9 @@ class GgufScanner(BaseScanner):
                     }
                 )
 
-                # Security relevant info
-                if "tokenizer.chat_template" in gguf_metadata:
-                    template = gguf_metadata["tokenizer.chat_template"]
-                    if isinstance(template, str) and len(template) > 1000:
-                        metadata["large_chat_template"] = True
-                        metadata["chat_template_size"] = len(template)
+                template = gguf_metadata.get("tokenizer.chat_template")
+                if isinstance(template, str) and len(template) > 1000:
+                    metadata.update(large_chat_template=True, chat_template_size=len(template))
 
         except Exception as e:
             metadata["extraction_error"] = str(e)

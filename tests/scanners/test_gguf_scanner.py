@@ -1115,6 +1115,27 @@ def test_gguf_validates_tensors_omitted_from_report(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize("tail", [b"\0", b"!"])
+def test_gguf_tail_starts_after_unreported_quantized_tensor(tmp_path: Path, tail: bytes) -> None:
+    path = tmp_path / "quantized.gguf"
+    # The report omits the final Q4_0 block (32 elements in 18 bytes).
+    records = [(b"first", 0, (8,), 0), (b"last", 2, (32,), 32)]
+    _write_gguf_with_tensor_records(path, records, data_size=32 + 18)
+    with path.open("ab") as stream:
+        stream.write(tail)
+
+    result = GgufScanner(config={"gguf_max_reported_tensors": 1}).scan(str(path))
+
+    assert result.metadata["tensor_metadata_truncated"]
+    if tail == b"\0":
+        _assert_no_warning_or_critical_issues(result)
+    else:
+        (check,) = _failed_checks(result, "GGUF Trailing Content Validation")
+        assert check.severity == IssueSeverity.WARNING
+        assert check.details["logical_end"] == path.stat().st_size - 1
+        assert check.details["trailing_bytes"] == 1
+
+
 def test_gguf_streaming_tensor_parse_preserves_excessive_dimension_finding(tmp_path: Path) -> None:
     path = tmp_path / "excessive-dimensions-missing-data.gguf"
     with path.open("wb") as f:
