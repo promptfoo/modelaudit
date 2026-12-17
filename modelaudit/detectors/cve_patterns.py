@@ -1,26 +1,4 @@
-"""
-CVE Pattern Attribution System for ModelAudit
-
-This module provides CVE-specific attribution and analysis for detected security patterns.
-It integrates with the main scanning system to provide detailed CVE information when
-specific vulnerability patterns are detected.
-
-Key Features:
-- CVE attribution for detected patterns
-- Severity and risk scoring
-- Remediation guidance
-- CVSS scoring integration
-- Integration with existing scanners
-
-Usage:
-    from modelaudit.detectors.cve_patterns import get_cve_attribution, analyze_cve_risk
-
-    # Get CVE information for detected patterns
-    cve_info = get_cve_attribution(detected_patterns)
-
-    # Calculate CVE-specific risk score
-    risk_score = analyze_cve_risk(patterns, context)
-"""
+"""Attribute suspicious content to CVEs and record evidence and risk scores."""
 
 from __future__ import annotations
 
@@ -91,43 +69,26 @@ def analyze_cve_patterns(content: str, binary_content: bytes = b"") -> list[CVEA
     return attributions
 
 
-def _analyze_cve_patterns_basic(content: str, binary_content: bytes = b"") -> list[CVEAttribution]:
-    """
-    Basic CVE analysis fallback (original implementation).
-    """
-    # This function is kept for compatibility but uses the multiline versions
-    return analyze_cve_patterns(content, binary_content)
+# Backwards-compatible name for the original single-line checker.
+_analyze_cve_patterns_basic = analyze_cve_patterns
 
 
 _DOCUMENTATION_LINE_PREFIXES = ("#", '"""', "'''", "warning:", "note:")
 
 
-def _is_documentation_line(line: str) -> bool:
-    return line.startswith(_DOCUMENTATION_LINE_PREFIXES)
-
-
-def _is_primarily_documentation(content: str) -> bool:
-    """Check if content is primarily documentation/comments rather than executable code.
-
-    Documentation-heavy content is common in model metadata. Use the majority
-    rule so one unrelated executable line does not make those docs suspicious.
-    """
-    lines = [line.strip() for line in content.splitlines() if line.strip()]
-    if not lines:
-        return False
-    doc_line_count = sum(1 for line in lines if _is_documentation_line(line))
-    return doc_line_count > len(lines) / 2
-
-
 def _content_for_cve_analysis(content: str) -> str:
-    """Strip documentation lines before CVE matching in documentation-heavy text."""
-    if not _is_primarily_documentation(content):
-        return content
-
-    executable_lines = [
-        line for line in content.splitlines() if line.strip() and not _is_documentation_line(line.strip())
-    ]
-    return "\n".join(executable_lines)
+    """Ignore documentation only when it accounts for most non-empty lines."""
+    executable_lines = []
+    documentation_count = 0
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(_DOCUMENTATION_LINE_PREFIXES):
+            documentation_count += 1
+        elif stripped:
+            executable_lines.append(line)
+    if documentation_count > len(executable_lines):
+        return "\n".join(executable_lines)
+    return content
 
 
 def _binary_matches(data: bytes, *indicators: bytes) -> list[str]:
@@ -261,121 +222,42 @@ def _create_cve_attribution(cve_id: str, matches: list[str]) -> CVEAttribution:
 
 
 def get_cve_attribution(patterns: list[str], binary_patterns: list[bytes] | None = None) -> list[CVEAttribution]:
-    """
-    Get CVE attribution for a list of detected patterns.
-
-    Args:
-        patterns: List of detected string patterns
-        binary_patterns: List of detected binary patterns
-
-    Returns:
-        List of CVE attributions
-    """
-    if binary_patterns is None:
-        binary_patterns = []
-
-    # Combine patterns for analysis
-    content = " ".join(patterns)
-    binary_content = b" ".join(binary_patterns)
-
-    return analyze_cve_patterns(content, binary_content)
+    """Match the combined text and binary evidence."""
+    return analyze_cve_patterns(" ".join(patterns), b" ".join(binary_patterns or []))
 
 
 def calculate_cve_risk_score(attributions: list[CVEAttribution]) -> float:
-    """
-    Calculate overall risk score based on CVE attributions.
-
-    Args:
-        attributions: List of CVE attributions
-
-    Returns:
-        Risk score from 0.0 to 1.0
-    """
-    if not attributions:
-        return 0.0
-
-    # Use highest CVSS score, weighted by confidence
-    max_risk = 0.0
-    for attribution in attributions:
-        # Normalize CVSS (0-10) to risk score (0-1)
-        normalized_cvss = attribution.cvss / 10.0
-        weighted_risk = normalized_cvss * attribution.confidence
-        max_risk = max(max_risk, weighted_risk)
-
-    return min(1.0, max_risk)
+    """Highest confidence-weighted CVSS score, normalized to [0, 1]."""
+    risk = 0.0
+    for attr in attributions:
+        risk = max(risk, attr.cvss / 10.0 * attr.confidence)
+    return min(1.0, risk)
 
 
 def get_cve_remediation_guidance(cve_id: str) -> str:
-    """
-    Get specific remediation guidance for a CVE.
-
-    Args:
-        cve_id: CVE identifier (e.g., 'CVE-2020-13092')
-
-    Returns:
-        Detailed remediation guidance
-    """
-    if cve_id in CVE_COMBINED_PATTERNS:
-        return str(CVE_COMBINED_PATTERNS[cve_id]["remediation"])
-
-    return "No specific remediation guidance available"
+    """Return the registered remediation or a fallback for unknown CVEs."""
+    info = get_cve_info(cve_id)
+    return str(info["remediation"]) if info is not None else "No specific remediation guidance available"
 
 
 def is_cve_pattern_match(pattern: str, cve_id: str) -> bool:
-    """
-    Check if a pattern matches a specific CVE.
-
-    Args:
-        pattern: Pattern to check
-        cve_id: CVE identifier
-
-    Returns:
-        True if pattern matches the CVE
-    """
-    if cve_id not in CVE_COMBINED_PATTERNS:
-        return False
-
-    cve_info = CVE_COMBINED_PATTERNS[cve_id]
-    if "patterns" not in cve_info:
-        return False
-
-    cve_patterns = cve_info["patterns"]
-    if not isinstance(cve_patterns, list):
-        return False
-
-    return any(re.search(cve_pattern, pattern, re.IGNORECASE) for cve_pattern in cve_patterns)
+    """Check one string against the registered regexes for a CVE."""
+    patterns = CVE_COMBINED_PATTERNS.get(cve_id, {}).get("patterns")
+    return isinstance(patterns, list) and any(re.search(regex, pattern, re.IGNORECASE) for regex in patterns)
 
 
 def get_all_cve_ids() -> list[str]:
     """Get all supported CVE identifiers."""
-    return list(CVE_COMBINED_PATTERNS.keys())
+    return list(CVE_COMBINED_PATTERNS)
 
 
 def get_cve_info(cve_id: str) -> dict[str, Any] | None:
-    """
-    Get complete information for a specific CVE.
-
-    Args:
-        cve_id: CVE identifier
-
-    Returns:
-        CVE information dictionary or None if not found
-    """
+    """Look up a CVE by ID, returning None for unknown IDs."""
     return CVE_COMBINED_PATTERNS.get(cve_id)
 
 
-# Utility functions for scanner integration
-
-
 def enhance_scan_result_with_cve(scan_result: Any, detected_patterns: list[str], binary_content: bytes = b"") -> None:
-    """
-    Enhance a scan result with CVE attribution information.
-
-    Args:
-        scan_result: ScanResult object to enhance
-        detected_patterns: List of detected pattern strings
-        binary_content: Binary content that was scanned
-    """
+    """Attach CVE evidence, scores, and the primary CVE to a scan result."""
     _record_cve_attributions(scan_result, analyze_cve_patterns(" ".join(detected_patterns), binary_content))
 
 
@@ -389,15 +271,7 @@ def _record_cve_attributions(scan_result: Any, attributions: list[CVEAttribution
 
 
 def format_cve_report(attributions: list[CVEAttribution]) -> str:
-    """
-    Format CVE attributions into a human-readable report.
-
-    Args:
-        attributions: List of CVE attributions
-
-    Returns:
-        Formatted report string
-    """
+    """Format a human-readable report, preserving the order of attributions."""
     if not attributions:
         return "No CVE-specific patterns detected."
 
