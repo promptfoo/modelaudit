@@ -40,17 +40,6 @@ from .picklescan_adapter import pickle_report_to_scan_result, scan_options_from_
 from .pytorch_zip_support.tensor_usage import is_legacy_tensor_state_dict
 
 _NESTED_PICKLE_HEADER_SEARCH_LIMIT_BYTES = 64 * 1024
-# Keep the existing failure codes and evidence for consumers of scan results.
-_PICKLE_IO_FAILURES = {
-    "stream_position_failed": ("Pickle Stream Position", "Error positioning pickle stream"),
-    "stream_rewind_failed": ("Pickle Stream Position", "Error rewinding pickle stream after native scan"),
-    "pickle_file_open_failed": ("Pickle File Read", "Unable to read pickle file for analysis"),
-    "stream_raw_read_failed": (
-        "Pickle Stream Supplemental Analysis",
-        "Unable to read pickle stream for supplemental analysis",
-    ),
-    "stream_read_failed": ("Pickle Stream Read", "Unable to read pickle stream for analysis"),
-}
 _ROOT_RAW_SCAN_LIMIT_BYTES = 8 * 1024 * 1024
 _JAX_PICKLE_CONTEXT_INDICATORS = (
     b"jax",
@@ -2069,6 +2058,17 @@ def _looks_like_portable_executable(data: bytes) -> bool:
     return pe_offset > 0 and pe_offset + 4 <= len(data) and data[pe_offset : pe_offset + 4] == b"PE\x00\x00"
 
 
+def _pickle_io_error_details(reason: str, message: str, exception_type: str) -> dict[str, Any]:
+    return {
+        "category": reason,
+        "exception": message,
+        "exception_type": exception_type,
+        "operational_error": True,
+        "analysis_incomplete": True,
+        "scan_outcome_reason": reason,
+    }
+
+
 def _stream_is_seekable(file_obj: BinaryIO) -> bool:
     try:
         return bool(file_obj.seekable())
@@ -2840,8 +2840,9 @@ class PickleScanner(BaseScanner):
             and result.metadata.get("non_allowlisted_global_imports_truncated") is not True
         )
 
-    def _scan_legacy_pytorch_control(
+    def _record_validated_legacy_pytorch_layout(
         self,
+        result: ScanResult,
         layout: _LegacyPyTorchStreamLayout,
         source: str,
         *,
@@ -2849,39 +2850,26 @@ class PickleScanner(BaseScanner):
         file_size: int | None,
         size_limit_deferred: bool,
         position_offset: int = 0,
-        stream_read: _RootStreamPayloadRead | None = None,
-    ) -> tuple[ScanResult, int | None]:
-        """Scan control pickles and return a local suffix offset only for validated storage."""
-        result = self._scan_standalone_bytes(
-            control[: layout.pickle_end], source=source, position_offset=position_offset
-        )
-        storage_end = layout.storage_end if self._legacy_pytorch_control_coverage_complete(result) else None
-        if storage_end is not None and stream_read is not None and stream_read.short_read:
-            self._add_stream_short_read_check(stream_read, result, source, file_size)
-            return result, None
-
+    ) -> None:
+        assert layout.storage_end is not None
         boundaries = [
             {"start": position_offset + start, "end": position_offset + end} for start, end in layout.boundaries
         ]
+        result.metadata["legacy_pytorch_container"] = True
         result.metadata["legacy_pytorch_pickle_stream_count"] = len(boundaries)
         result.metadata["legacy_pytorch_pickle_stream_boundaries"] = boundaries
         result.metadata["legacy_pytorch_storage_key_count"] = layout.storage_key_count
         result.metadata["legacy_pytorch_storage_start"] = position_offset + layout.pickle_end
+        result.metadata["legacy_pytorch_storage_end"] = position_offset + layout.storage_end
+        result.metadata["last_pickle_end_pos"] = position_offset + layout.pickle_end
+        if layout.storage_key_count > 0:
+            result.metadata["legacy_pytorch_storage_payload_skipped"] = True
         PickleScanner._annotate_legacy_pytorch_storage_persistent_id_details(
             result,
             layout.storage_persistent_ids,
             position_offset=position_offset,
         )
 
-        if storage_end is None:
-            self._mark_legacy_pytorch_storage_layout_incomplete(result, layout, source, position_offset=position_offset)
-            return result, None
-
-        result.metadata["legacy_pytorch_container"] = True
-        result.metadata["legacy_pytorch_storage_end"] = position_offset + storage_end
-        result.metadata["last_pickle_end_pos"] = position_offset + layout.pickle_end
-        if layout.storage_key_count > 0:
-            result.metadata["legacy_pytorch_storage_payload_skipped"] = True
         self._resolve_legacy_tensor_rebuild(result, layout, control, file_size, position_offset)
         self._downgrade_legacy_pytorch_storage_persistent_ids(result, layout, position_offset=position_offset)
         self._add_legacy_pytorch_bounded_analysis_check(result, source, file_size=file_size)
@@ -2889,7 +2877,6 @@ class PickleScanner(BaseScanner):
             self._mark_legacy_pytorch_storage_payload_incomplete(
                 result, layout, source, file_size=file_size, position_offset=position_offset
             )
-        return result, storage_end
 
     def _resolve_legacy_tensor_rebuild(
         self,
@@ -3226,6 +3213,17 @@ class PickleScanner(BaseScanner):
         reason = "legacy_pytorch_storage_layout_incomplete"
         mark_inconclusive_scan_result(result, reason)
         result.metadata["legacy_pytorch_control_streams"] = True
+        result.metadata["legacy_pytorch_pickle_stream_count"] = len(layout.boundaries)
+        result.metadata["legacy_pytorch_pickle_stream_boundaries"] = [
+            {"start": position_offset + start, "end": position_offset + end} for start, end in layout.boundaries
+        ]
+        result.metadata["legacy_pytorch_storage_key_count"] = layout.storage_key_count
+        result.metadata["legacy_pytorch_storage_start"] = position_offset + layout.pickle_end
+        PickleScanner._annotate_legacy_pytorch_storage_persistent_id_details(
+            result,
+            layout.storage_persistent_ids,
+            position_offset=position_offset,
+        )
         result.add_check(
             name="Legacy PyTorch Storage Layout",
             passed=False,
@@ -3329,6 +3327,38 @@ class PickleScanner(BaseScanner):
             suffix_result,
             segment_start=position_offset + pickle_offset,
         )
+
+    def _scan_legacy_pytorch_file_suffix(
+        self,
+        result: ScanResult,
+        path: str,
+        file_size: int,
+        storage_end: int,
+        *,
+        raw_limit: int,
+    ) -> bytes:
+        suffix_size = max(file_size - storage_end, 0)
+        if suffix_size == 0:
+            return b""
+        probe_size = min(suffix_size, max(raw_limit, _BINARY_TAIL_SCAN_BYTES))
+        with open(path, "rb") as handle:
+            handle.seek(storage_end)
+            probe = self._read_stream_bytes(handle, probe_size)
+        pickle_offset = _legacy_pytorch_suffix_pickle_offset(probe)
+        if pickle_offset is not None:
+            with open(path, "rb") as handle:
+                handle.seek(storage_end + pickle_offset)
+                suffix_result = self._scan_standalone_stream(
+                    handle,
+                    suffix_size - pickle_offset,
+                    source=path,
+                )
+            self._merge_standalone_pickle_segment(
+                result,
+                suffix_result,
+                segment_start=storage_end + pickle_offset,
+            )
+        return probe[:raw_limit]
 
     def _scan_legacy_pytorch_seekable_suffix(
         self,
@@ -3439,23 +3469,62 @@ class PickleScanner(BaseScanner):
         result.metadata["operational_error_reason"] = reason
         mark_inconclusive_scan_result(result, reason)
 
-    def _record_io_failure(self, result: ScanResult, source: str, error: Exception, reason: str) -> ScanResult:
-        name, message = _PICKLE_IO_FAILURES[reason]
+    def _stream_position_error_result(self, source: str, error: Exception) -> ScanResult:
+        result = self._create_result()
+        reason = "stream_position_failed"
         self._mark_operational_incomplete(result, reason)
         result.add_check(
-            name=name,
+            name="Pickle Stream Position",
             passed=False,
-            message=f"{message}: {error!s}",
+            message=f"Error positioning pickle stream: {error!s}",
             severity=IssueSeverity.INFO,
             location=source,
-            details={
-                "category": reason,
-                "exception": str(error),
-                "exception_type": type(error).__name__,
-                "operational_error": True,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": reason,
-            },
+            details=_pickle_io_error_details(reason, str(error), type(error).__name__),
+            rule_code="S902",
+        )
+        result.finish(success=False)
+        return result
+
+    def _record_file_read_failure(self, result: ScanResult, path: str, error: OSError) -> None:
+        # Retain the existing reason identifier because consumers may already key on it.
+        reason = "pickle_file_open_failed"
+        self._mark_operational_incomplete(result, reason)
+        result.add_check(
+            name="Pickle File Read",
+            passed=False,
+            message=f"Unable to read pickle file for analysis: {error!s}",
+            severity=IssueSeverity.INFO,
+            location=path,
+            details=_pickle_io_error_details(reason, str(error), type(error).__name__),
+            rule_code="S902",
+        )
+        result.finish(success=False)
+
+    def _record_stream_coverage_failure(self, result: ScanResult, source: str, error: Exception) -> None:
+        reason = "stream_raw_read_failed"
+        self._mark_operational_incomplete(result, reason)
+        result.add_check(
+            name="Pickle Stream Supplemental Analysis",
+            passed=False,
+            message=f"Unable to read pickle stream for supplemental analysis: {error!s}",
+            severity=IssueSeverity.INFO,
+            location=source,
+            details=_pickle_io_error_details(reason, str(error), type(error).__name__),
+            rule_code="S902",
+        )
+        result.finish(success=False)
+
+    def _stream_read_error_result(self, source: str, error: Exception) -> ScanResult:
+        result = self._create_result()
+        reason = "stream_read_failed"
+        self._mark_operational_incomplete(result, reason)
+        result.add_check(
+            name="Pickle Stream Read",
+            passed=False,
+            message=f"Unable to read pickle stream for analysis: {error!s}",
+            severity=IssueSeverity.INFO,
+            location=source,
+            details=_pickle_io_error_details(reason, str(error), type(error).__name__),
             rule_code="S902",
         )
         result.finish(success=False)
@@ -3526,6 +3595,25 @@ class PickleScanner(BaseScanner):
             expensive_data.lower(),
             _EXPENSIVE_RAW_SCAN_SEEDS,
         )
+
+    def _read_root_raw_scan_window(self, path: str, file_size: int) -> bytes:
+        parsed_limit = self._root_raw_scan_limit()
+        if parsed_limit <= 0:
+            return b""
+        read_size = min(file_size, parsed_limit)
+        chunks: list[bytes] = []
+        remaining = read_size
+        with open(path, "rb") as handle:
+            while remaining > 0:
+                self.check_interrupted()
+                if self._check_timeout(allow_partial=True):
+                    break
+                chunk = handle.read(min(_RAW_READ_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+        return b"".join(chunks)
 
     def _read_root_raw_scan_window_from_stream(self, file_obj: BinaryIO, file_size: int | None) -> bytes:
         parsed_limit = self._root_raw_scan_limit()
@@ -3771,12 +3859,13 @@ class PickleScanner(BaseScanner):
         source: str,
         *,
         position_offset: int = 0,
+        skip_expensive_detectors: bool = False,
+        scan_binary_tail: bool = True,
     ) -> None:
         """Run non-pickle-specific ModelAudit detectors over a bounded raw window."""
         if not data:
             return
 
-        skip_expensive_detectors = self._should_skip_expensive_raw_detectors(result, data)
         coverage = result.metadata.get("pickle_coverage")
         allow_url_filtering = (
             position_offset == 0
@@ -3815,6 +3904,8 @@ class PickleScanner(BaseScanner):
             present_bytes=present_bytes,
             position_offset=position_offset,
         )
+        if scan_binary_tail:
+            self._scan_binary_tail_if_needed(data, result, source)
         if skip_expensive_detectors:
             result.metadata["pickle_expensive_raw_detectors_skipped"] = True
             result.metadata["pickle_expensive_raw_detector_skip_reason"] = "rust_complete_clean_no_expensive_raw_seeds"
@@ -3890,9 +3981,7 @@ class PickleScanner(BaseScanner):
         if tail_start is None or tail_start >= file_size:
             return
 
-        with open(path, "rb") as handle:
-            handle.seek(tail_start)
-            tail = self._read_stream_bytes(handle, min(_BINARY_TAIL_SCAN_BYTES, file_size - tail_start))
+        tail = self._read_file_binary_tail_window(path, tail_start, file_size)
         self._scan_binary_tail_window(tail, result, path, tail_start)
         self._mark_binary_tail_window_incomplete_if_needed(
             result,
@@ -3955,7 +4044,7 @@ class PickleScanner(BaseScanner):
         if stream_error is not None or rewind_error is not None:
             coverage_error = stream_error if stream_error is not None else rewind_error
             assert coverage_error is not None
-            self._record_io_failure(result, source, coverage_error, "stream_raw_read_failed")
+            self._record_stream_coverage_failure(result, source, coverage_error)
             return
         self._scan_binary_tail_window(b"".join(chunks), result, source, absolute_tail_start)
         total_tail_bytes = None if file_size is None else max(file_size - local_tail_start, 0)
@@ -3994,6 +4083,22 @@ class PickleScanner(BaseScanner):
             if isinstance(bytes_scanned, int) and bytes_scanned > 0:
                 return max(bytes_scanned - _BINARY_TAIL_SIGNATURE_BACKTRACK_BYTES, 0)
         return None
+
+    def _read_file_binary_tail_window(self, path: str, tail_start: int, file_size: int) -> bytes:
+        remaining = min(_BINARY_TAIL_SCAN_BYTES, max(file_size - tail_start, 0))
+        chunks: list[bytes] = []
+        with open(path, "rb") as handle:
+            handle.seek(tail_start)
+            while remaining > 0:
+                self.check_interrupted()
+                if self._check_timeout(allow_partial=True):
+                    break
+                chunk = handle.read(min(_RAW_READ_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+        return b"".join(chunks)
 
     def _mark_binary_tail_window_incomplete_if_needed(
         self,
@@ -4791,7 +4896,7 @@ class PickleScanner(BaseScanner):
         stream_is_seekable = _stream_is_seekable(file_obj)
         start_position: int | None = None
         legacy_layout: _LegacyPyTorchStreamLayout | None = None
-        storage_end: int | None = None
+        legacy_storage_valid = False
         suffix_raw_data = b""
         suffix_position_offset = 0
         allow_binary_tail_scan = True
@@ -4799,7 +4904,7 @@ class PickleScanner(BaseScanner):
             try:
                 start_position = file_obj.tell()
             except (AttributeError, OSError, ValueError) as error:
-                return self._record_io_failure(self._create_result(), source, error, "stream_position_failed")
+                return self._stream_position_error_result(source, error)
 
             control_probe_size = self._legacy_pytorch_control_probe_size(standalone_size)
             if deferred_size_check is None:
@@ -4818,13 +4923,25 @@ class PickleScanner(BaseScanner):
                 try:
                     file_obj.seek(start_position)
                 except (AttributeError, OSError, ValueError) as error:
-                    return self._record_io_failure(result, source, error, "stream_rewind_failed")
+                    reason = "stream_rewind_failed"
+                    self._mark_operational_incomplete(result, reason)
+                    result.add_check(
+                        name="Pickle Stream Position",
+                        passed=False,
+                        message=f"Error rewinding pickle stream after native scan: {error!s}",
+                        severity=IssueSeverity.INFO,
+                        location=source,
+                        details=_pickle_io_error_details(reason, str(error), type(error).__name__),
+                        rule_code="S902",
+                    )
+                    result.finish(success=False)
+                    return result
                 try:
                     raw_data = self._read_root_raw_scan_window_from_stream(file_obj, standalone_size)
                 except (AttributeError, OSError, ValueError) as error:
-                    return self._record_io_failure(result, source, error, "stream_raw_read_failed")
+                    self._record_stream_coverage_failure(result, source, error)
+                    return result
             else:
-                result = deferred_size_check
                 try:
                     file_obj.seek(start_position)
                     preamble_probe = self._read_stream_bytes(
@@ -4832,7 +4949,8 @@ class PickleScanner(BaseScanner):
                         self._legacy_pytorch_preamble_probe_size(standalone_size),
                     )
                 except (AttributeError, OSError, ValueError) as error:
-                    return self._record_io_failure(result, source, error, "stream_raw_read_failed")
+                    self._record_stream_coverage_failure(deferred_size_check, source, error)
+                    return deferred_size_check
                 if not _matches_legacy_pytorch_preamble(preamble_probe):
                     with suppress(AttributeError, OSError, ValueError):
                         file_obj.seek(start_position)
@@ -4846,7 +4964,12 @@ class PickleScanner(BaseScanner):
                     file_obj.seek(start_position)
                     control_probe = self._read_stream_bytes(file_obj, control_probe_size)
                 except (AttributeError, OSError, ValueError) as error:
-                    return self._record_io_failure(result, source, error, "stream_raw_read_failed")
+                    self._record_stream_coverage_failure(
+                        result if deferred_size_check is None else deferred_size_check,
+                        source,
+                        error,
+                    )
+                    return result if deferred_size_check is None else deferred_size_check
 
             def read_at(local_offset: int, size: int) -> bytes:
                 file_obj.seek(start_position + local_offset)
@@ -4866,19 +4989,33 @@ class PickleScanner(BaseScanner):
             try:
                 file_obj.seek(start_position)
             except (AttributeError, OSError, ValueError) as error:
-                return self._record_io_failure(result, source, error, "stream_raw_read_failed")
-            if legacy_layout is not None:
-                result, storage_end = self._scan_legacy_pytorch_control(
-                    legacy_layout,
+                self._record_stream_coverage_failure(
+                    result if deferred_size_check is None else deferred_size_check,
                     source,
-                    control=control_probe,
-                    file_size=standalone_size,
-                    size_limit_deferred=deferred_size_check is not None,
+                    error,
+                )
+                return result if deferred_size_check is None else deferred_size_check
+            if legacy_layout is not None:
+                result = self._scan_standalone_bytes(
+                    control_probe[: legacy_layout.pickle_end],
+                    source=source,
                     position_offset=start_position,
                 )
+                legacy_storage_valid = (
+                    legacy_layout.storage_end is not None and self._legacy_pytorch_control_coverage_complete(result)
+                )
                 raw_data = raw_data[: legacy_layout.pickle_end]
-                allow_binary_tail_scan = storage_end is not None
-                if storage_end is not None:
+                if legacy_storage_valid:
+                    assert legacy_layout.storage_end is not None
+                    self._record_validated_legacy_pytorch_layout(
+                        result,
+                        legacy_layout,
+                        source,
+                        control=control_probe,
+                        file_size=standalone_size,
+                        size_limit_deferred=deferred_size_check is not None,
+                        position_offset=start_position,
+                    )
                     suffix_raw_limit = max(self._root_raw_scan_limit() - len(raw_data), 0)
                     try:
                         suffix_raw_data = self._scan_legacy_pytorch_seekable_suffix(
@@ -4886,13 +5023,22 @@ class PickleScanner(BaseScanner):
                             file_obj,
                             start_position,
                             standalone_size,
-                            storage_end,
+                            legacy_layout.storage_end,
                             source,
                             raw_limit=suffix_raw_limit,
                         )
                     except (AttributeError, OSError, ValueError) as error:
-                        return self._record_io_failure(result, source, error, "stream_raw_read_failed")
-                    suffix_position_offset = start_position + storage_end
+                        self._record_stream_coverage_failure(result, source, error)
+                        return result
+                    suffix_position_offset = start_position + legacy_layout.storage_end
+                else:
+                    self._mark_legacy_pytorch_storage_layout_incomplete(
+                        result,
+                        legacy_layout,
+                        source,
+                        position_offset=start_position,
+                    )
+                    allow_binary_tail_scan = False
             elif _matches_legacy_pytorch_preamble(control_probe):
                 result = self._scan_standalone_bytes(
                     control_probe,
@@ -4929,22 +5075,30 @@ class PickleScanner(BaseScanner):
                     )
                     if not _matches_legacy_pytorch_preamble(initial_payload):
                         return deferred_size_check
-                    initial_layout = self._legacy_pytorch_layout_for_scan(initial_payload, total_size=standalone_size)
-                    for needs_more, probe_size in (
-                        (
-                            _legacy_pytorch_incomplete_sys_info_needs_more_bytes,
-                            self._legacy_pytorch_initial_layout_probe_size,
-                        ),
-                        (_legacy_pytorch_object_probe_needs_more_bytes, self._legacy_pytorch_control_probe_size),
-                    ):
-                        if initial_layout is not None:
-                            break
-                        if needs_more(initial_payload):
-                            remaining = probe_size(standalone_size) - len(initial_payload)
-                            initial_payload += self._read_stream_bytes(file_obj, max(remaining, 0))
-                            initial_layout = self._legacy_pytorch_layout_for_scan(
-                                initial_payload, total_size=standalone_size
-                            )
+                    initial_layout = self._legacy_pytorch_layout_for_scan(
+                        initial_payload,
+                        total_size=standalone_size,
+                    )
+                    if initial_layout is None and _legacy_pytorch_incomplete_sys_info_needs_more_bytes(initial_payload):
+                        layout_probe_target = self._legacy_pytorch_initial_layout_probe_size(standalone_size)
+                        initial_payload += self._read_stream_bytes(
+                            file_obj,
+                            max(layout_probe_target - len(initial_payload), 0),
+                        )
+                        initial_layout = self._legacy_pytorch_layout_for_scan(
+                            initial_payload,
+                            total_size=standalone_size,
+                        )
+                    if initial_layout is None and _legacy_pytorch_object_probe_needs_more_bytes(initial_payload):
+                        probe_target = self._legacy_pytorch_control_probe_size(standalone_size)
+                        initial_payload += self._read_stream_bytes(
+                            file_obj,
+                            max(probe_target - len(initial_payload), 0),
+                        )
+                        initial_layout = self._legacy_pytorch_layout_for_scan(
+                            initial_payload,
+                            total_size=standalone_size,
+                        )
                     if initial_layout is None:
                         return deferred_size_check
                 stream_read = self._read_stream_payload_for_root(
@@ -4954,29 +5108,41 @@ class PickleScanner(BaseScanner):
                     initial_payload=initial_payload,
                 )
             except (AttributeError, OSError, ValueError) as error:
-                return self._record_io_failure(self._create_result(), source, error, "stream_read_failed")
+                return self._stream_read_error_result(source, error)
             payload = stream_read.payload
             legacy_layout = self._legacy_pytorch_layout_for_scan(
                 payload,
                 total_size=standalone_size,
             )
             if legacy_layout is not None:
-                result, storage_end = self._scan_legacy_pytorch_control(
-                    legacy_layout,
-                    source,
-                    control=payload,
-                    file_size=standalone_size,
-                    size_limit_deferred=deferred_size_check is not None,
-                    stream_read=stream_read,
+                result = self._scan_standalone_bytes(payload[: legacy_layout.pickle_end], source=source)
+                legacy_storage_valid = (
+                    legacy_layout.storage_end is not None and self._legacy_pytorch_control_coverage_complete(result)
                 )
-                allow_binary_tail_scan = storage_end is not None
-                if storage_end is not None:
+                if legacy_storage_valid and stream_read.short_read:
+                    self._add_stream_short_read_check(stream_read, result, source, standalone_size)
+                    legacy_storage_valid = False
+                    allow_binary_tail_scan = False
+                elif legacy_storage_valid:
+                    assert legacy_layout.storage_end is not None
+                    self._record_validated_legacy_pytorch_layout(
+                        result,
+                        legacy_layout,
+                        source,
+                        control=payload,
+                        file_size=standalone_size,
+                        size_limit_deferred=deferred_size_check is not None,
+                    )
+                    suffix = payload[legacy_layout.storage_end :]
                     self._scan_legacy_pytorch_suffix_bytes(
                         result,
-                        payload[storage_end:],
+                        suffix,
                         source,
-                        position_offset=storage_end,
+                        position_offset=legacy_layout.storage_end,
                     )
+                else:
+                    self._mark_legacy_pytorch_storage_layout_incomplete(result, legacy_layout, source)
+                    allow_binary_tail_scan = False
             else:
                 rust_stream_size = len(payload) if stream_read.truncated else standalone_size
                 result = self._scan_standalone_stream(
@@ -5000,14 +5166,22 @@ class PickleScanner(BaseScanner):
                 source,
                 hash_complete=not stream_read.truncated and not stream_read.short_read,
             )
-            storage_only_omitted = stream_read.truncated and storage_end is not None and storage_end == standalone_size
+            storage_only_omitted = (
+                legacy_layout is not None
+                and legacy_storage_valid
+                and legacy_layout.storage_end is not None
+                and stream_read.truncated
+                and not stream_read.short_read
+                and standalone_size is not None
+                and legacy_layout.storage_end == standalone_size
+            )
             if stream_read.short_read and not result.metadata.get("pickle_stream_short_read"):
                 self._add_stream_short_read_check(stream_read, result, source, standalone_size)
             elif storage_only_omitted:
-                assert legacy_layout is not None and storage_end is not None
+                assert legacy_layout is not None and legacy_layout.storage_end is not None
                 result.metadata["legacy_pytorch_storage_scan_bounded"] = True
                 result.metadata["legacy_pytorch_storage_bytes_buffered"] = max(
-                    min(len(payload), storage_end) - legacy_layout.pickle_end,
+                    min(len(payload), legacy_layout.storage_end) - legacy_layout.pickle_end,
                     0,
                 )
                 self._mark_legacy_pytorch_storage_payload_incomplete(
@@ -5021,18 +5195,32 @@ class PickleScanner(BaseScanner):
             raw_limit = self._root_raw_scan_limit()
             if legacy_layout is not None:
                 raw_data = payload[: min(legacy_layout.pickle_end, raw_limit)]
-                if storage_end is not None:
+                if legacy_storage_valid and legacy_layout.storage_end is not None:
                     suffix_raw_limit = max(raw_limit - len(raw_data), 0)
-                    suffix_raw_data = payload[storage_end : storage_end + suffix_raw_limit]
-                    suffix_position_offset = storage_end
+                    suffix_raw_data = payload[legacy_layout.storage_end : legacy_layout.storage_end + suffix_raw_limit]
+                    suffix_position_offset = legacy_layout.storage_end
             else:
                 raw_data = self._raw_window_from_payload(payload, raw_limit)
             binary_tail_payload = payload
             raw_position_offset = 0
         base_success = result.success
-        self._run_root_raw_detectors(raw_data, result, source, position_offset=raw_position_offset)
+        self._run_root_raw_detectors(
+            raw_data,
+            result,
+            source,
+            position_offset=raw_position_offset,
+            skip_expensive_detectors=self._should_skip_expensive_raw_detectors(result, raw_data),
+            scan_binary_tail=False,
+        )
         if suffix_raw_data:
-            self._run_root_raw_detectors(suffix_raw_data, result, source, position_offset=suffix_position_offset)
+            self._run_root_raw_detectors(
+                suffix_raw_data,
+                result,
+                source,
+                position_offset=suffix_position_offset,
+                skip_expensive_detectors=self._should_skip_expensive_raw_detectors(result, suffix_raw_data),
+                scan_binary_tail=False,
+            )
         if allow_binary_tail_scan and stream_is_seekable and start_position is not None:
             self._scan_seekable_stream_binary_tail_if_needed(file_obj, start_position, standalone_size, result, source)
         elif allow_binary_tail_scan and binary_tail_payload is not None:
@@ -5081,7 +5269,7 @@ class PickleScanner(BaseScanner):
             result = self._create_result()
         result.metadata["file_size"] = file_size
         legacy_layout: _LegacyPyTorchStreamLayout | None = None
-        storage_end: int | None = None
+        legacy_storage_valid = False
         legacy_control_incomplete = False
         suffix_raw_data = b""
 
@@ -5097,8 +5285,7 @@ class PickleScanner(BaseScanner):
                         return deferred_size_check
                     layout_handle.seek(0)
                 else:
-                    with open(path, "rb") as raw_handle:
-                        raw_data = self._read_stream_bytes(raw_handle, min(file_size, self._root_raw_scan_limit()))
+                    raw_data = self._read_root_raw_scan_window(path, file_size)
                 control_probe = self._read_stream_bytes(
                     layout_handle,
                     self._legacy_pytorch_control_probe_size(file_size),
@@ -5126,25 +5313,32 @@ class PickleScanner(BaseScanner):
             else:
                 self.add_file_integrity_check(path, result)
             if legacy_layout is not None:
-                scan_result, storage_end = self._scan_legacy_pytorch_control(
-                    legacy_layout,
-                    path,
-                    control=control_probe,
-                    file_size=file_size,
-                    size_limit_deferred=deferred_size_check is not None,
+                scan_result = self._scan_standalone_bytes(control_probe[: legacy_layout.pickle_end], source=path)
+                legacy_storage_valid = (
+                    legacy_layout.storage_end is not None
+                    and self._legacy_pytorch_control_coverage_complete(scan_result)
                 )
                 detector_data = raw_data[: legacy_layout.pickle_end]
-                if storage_end is not None and storage_end < file_size:
-                    with open(path, "rb") as handle:
-                        suffix_raw_data = self._scan_legacy_pytorch_seekable_suffix(
-                            scan_result,
-                            handle,
-                            0,
-                            file_size,
-                            storage_end,
-                            path,
-                            raw_limit=max(self._root_raw_scan_limit() - len(detector_data), 0),
-                        )
+                if legacy_storage_valid:
+                    assert legacy_layout.storage_end is not None
+                    self._record_validated_legacy_pytorch_layout(
+                        scan_result,
+                        legacy_layout,
+                        path,
+                        control=control_probe,
+                        file_size=file_size,
+                        size_limit_deferred=deferred_size_check is not None,
+                    )
+                    suffix_raw_limit = max(self._root_raw_scan_limit() - len(detector_data), 0)
+                    suffix_raw_data = self._scan_legacy_pytorch_file_suffix(
+                        scan_result,
+                        path,
+                        file_size,
+                        legacy_layout.storage_end,
+                        raw_limit=suffix_raw_limit,
+                    )
+                else:
+                    self._mark_legacy_pytorch_storage_layout_incomplete(scan_result, legacy_layout, path)
             else:
                 with open(path, "rb") as handle:
                     scan_result = self._scan_standalone_stream(handle, file_size, source=path)
@@ -5154,20 +5348,35 @@ class PickleScanner(BaseScanner):
                     legacy_control_incomplete = True
                 detector_data = raw_data
             result.merge(scan_result)
-            self._run_root_raw_detectors(detector_data, result, path)
-            if suffix_raw_data and storage_end is not None:
-                self._run_root_raw_detectors(suffix_raw_data, result, path, position_offset=storage_end)
-            if (legacy_layout is None and not legacy_control_incomplete) or storage_end is not None:
+            self._run_root_raw_detectors(
+                detector_data,
+                result,
+                path,
+                skip_expensive_detectors=self._should_skip_expensive_raw_detectors(result, detector_data),
+                scan_binary_tail=False,
+            )
+            if suffix_raw_data and legacy_layout is not None and legacy_layout.storage_end is not None:
+                self._run_root_raw_detectors(
+                    suffix_raw_data,
+                    result,
+                    path,
+                    position_offset=legacy_layout.storage_end,
+                    skip_expensive_detectors=self._should_skip_expensive_raw_detectors(result, suffix_raw_data),
+                    scan_binary_tail=False,
+                )
+            if (legacy_layout is None and not legacy_control_incomplete) or legacy_storage_valid:
                 self._scan_file_binary_tail_if_needed(path, file_size, result)
         except OSError as error:
-            return self._record_io_failure(result, path, error, "pickle_file_open_failed")
+            self._record_file_read_failure(result, path, error)
+            return result
 
         self._add_root_legacy_metadata_detectors(result, path)
         if legacy_layout is None and not legacy_control_incomplete:
             try:
                 self._scan_jax_checkpoint_patterns_if_needed(path, file_size, raw_data, result)
             except OSError as error:
-                return self._record_io_failure(result, path, error, "pickle_file_open_failed")
+                self._record_file_read_failure(result, path, error)
+                return result
         self._apply_legitimate_joblib_like_pickle_cleanup(result, path)
         self._finish_after_wrapper_analysis(result, base_success=scan_result.success)
         return result
