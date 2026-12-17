@@ -627,7 +627,7 @@ class ScanResultsCache:
                     logger.debug("Bypassing scan-result cache lookup for symlinked path %s", file_path)
                     return None
 
-            return self._lookup_entry(cache_key, source, include_private_metadata)
+            return self._lookup_entry(cache_key, source, include_private_metadata, precomputed_key=True)
         except Exception as e:
             logger.debug(f"Cache lookup failed for key {cache_key[:8]}...: {e}")
             self._record_lookup("cache_misses")
@@ -641,6 +641,8 @@ class ScanResultsCache:
         cache_key: str,
         source: tuple[str, ScannedFileIdentity] | None,
         include_private_metadata: bool,
+        *,
+        precomputed_key: bool = False,
     ) -> dict[str, Any] | None:
         """Use the same validation and accounting for both lookup paths."""
         path = self._get_cache_file_path(cache_key)
@@ -649,7 +651,9 @@ class ScanResultsCache:
             return None
         with open(path, encoding="utf-8") as f:
             entry = json.load(f)
-        if _is_sampled_hash(entry.get("file_info", {}).get("hash")):
+        # Only a supplied key skips the sample check in _generate_cache_key.
+        # Ordinary lookups let identity validation reject and remove malformed entries.
+        if precomputed_key and _is_sampled_hash(entry.get("file_info", {}).get("hash")):
             valid = False
         elif source is None:
             valid = self._call_graph_source_fingerprints_are_valid(entry)

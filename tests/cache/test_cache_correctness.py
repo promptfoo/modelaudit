@@ -4886,6 +4886,20 @@ def test_batch_lookup_returns_cached_entries(tmp_path: Path) -> None:
     assert cached_results[str(file_path)] == expected
 
 
+@pytest.mark.parametrize("malformed", ["null", '{"file_info":null}'])
+def test_path_lookup_discards_malformed_cached_identity(tmp_path: Path, malformed: str) -> None:
+    source = str(_make_cacheable_file(tmp_path))
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    key = cache.generate_cache_key(source)
+    assert key is not None
+    entry = cache._get_cache_file_path(key)
+    entry.parent.mkdir(parents=True)
+    entry.write_text(malformed, encoding="utf-8")
+
+    assert cache.get_cached_result(source) is None
+    assert not entry.exists()
+
+
 def test_cache_stats_and_cleanup_without_metadata_file(tmp_path: Path) -> None:
     cache = ScanResultsCache(str(tmp_path / "cache"))
     cache.metadata_file.unlink()
