@@ -5832,14 +5832,12 @@ impl<'a> ScanState<'a> {
             .min(self.payload.len());
         self.scan_post_budget_structural_opcodes(tail_start, tail_end);
         let tail = &self.payload[tail_start..tail_end];
-        self.bytes_scanned = self
-            .bytes_scanned
-            .max(tail_start.saturating_add(tail.len()));
+        self.bytes_scanned = self.bytes_scanned.max(tail_end);
 
         for global_match in post_budget_global_matches(
-            tail,
-            self.position_offset.saturating_add(tail_start),
-            self.payload,
+            &self.payload[..tail_end],
+            tail_start,
+            self.position_offset,
             &self.stack,
             &self.memo,
         ) {

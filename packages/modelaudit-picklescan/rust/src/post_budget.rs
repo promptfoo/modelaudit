@@ -23,15 +23,15 @@ impl PostBudgetGlobalMatch {
 
 #[derive(Default)]
 struct PostBudgetMatches {
-    tail_offset: usize,
+    position_offset: usize,
     slots: HashMap<(usize, Box<str>, Box<str>), usize>,
     matches: Vec<PostBudgetGlobalMatch>,
 }
 
 impl PostBudgetMatches {
     // References inherited from the main scan already carry absolute positions.
-    fn absolute_position(&self, tail_index: usize) -> usize {
-        self.tail_offset.saturating_add(tail_index)
+    fn absolute_position(&self, index: usize) -> usize {
+        self.position_offset.saturating_add(index)
     }
 
     fn get_or_insert(
@@ -57,40 +57,40 @@ impl PostBudgetMatches {
 }
 
 pub(crate) fn post_budget_global_matches(
-    tail: &[u8],
-    tail_offset: usize,
     payload: &[u8],
+    tail_start: usize,
+    position_offset: usize,
     initial_stack: &[StackValue],
     initial_memo: &HashMap<i64, StackValue>,
 ) -> Vec<PostBudgetGlobalMatch> {
     let mut sink = PostBudgetMatches {
-        tail_offset,
+        position_offset,
         ..Default::default()
     };
-    record_post_budget_opcode_stream(tail, payload, initial_stack, initial_memo, &mut sink);
+    record_post_budget_opcode_stream(payload, tail_start, initial_stack, initial_memo, &mut sink);
 
     // Raw GLOBAL and INST candidates on one line share their name and
     // both delimiters. Advance only when a marker needs another line.
-    let mut ends = tail
-        .iter()
-        .enumerate()
+    let bytes = payload.iter().enumerate().skip(tail_start);
+    let mut ends = bytes
+        .clone()
         .filter_map(|(i, &b)| (b == b'\n').then_some(i))
         .peekable();
     let mut mid = 0;
     let mut module_line = "";
     let mut name = "";
-    for (index, &byte) in tail.iter().enumerate() {
+    for (index, &byte) in bytes {
         match byte {
             b'c' | b'i' => {
                 let start = index + 1;
                 if index >= mid {
-                    mid = ends.find(|&pos| pos > index).unwrap_or(tail.len());
+                    mid = ends.find(|&pos| pos > index).unwrap_or(payload.len());
                     name = ends
                         .peek()
-                        .and_then(|&end| std::str::from_utf8(&tail[mid + 1..end]).ok())
+                        .and_then(|&end| std::str::from_utf8(&payload[mid + 1..end]).ok())
                         .unwrap_or("");
                     // A marker after invalid bytes may still begin a valid reference.
-                    module_line = tail[start..mid]
+                    module_line = payload[start..mid]
                         .utf8_chunks()
                         .last()
                         .filter(|chunk| chunk.invalid().is_empty())
@@ -109,54 +109,43 @@ pub(crate) fn post_budget_global_matches(
                 // Don't change a structured match's proximity on a raw duplicate.
                 if inserted {
                     found.reduce_proximate =
-                        has_reduce_class_byte_nearby(tail, mid + name.len() + 2);
+                        has_reduce_class_byte_nearby(payload, mid + name.len() + 2);
                 }
             }
-            0x82..=0x84 => record_post_budget_extension_ref(tail, index, &mut sink),
+            0x82..=0x84 => record_post_budget_extension_ref(payload, index, &mut sink),
             _ => {}
         }
     }
     sink.matches
 }
 
-fn post_budget_owned_stack_value(value: &StackValue, payload: &[u8]) -> StackValue {
+// Both passes use the same bounded payload, so inherited text spans need
+// no materialization. Convert a memo value only when a GET reads it.
+fn inherited_stack_value(value: &StackValue) -> StackValue {
     match value {
-        StackValue::TextSpan { start, end, .. } if start <= end && *end <= payload.len() => {
-            StackValue::Text {
-                value: String::from_utf8_lossy(&payload[*start..*end]).to_string(),
-                memo_read: false,
-            }
-        }
-        StackValue::Global(reference) | StackValue::Constructed { reference, .. } => {
-            StackValue::Global(reference.clone())
-        }
-        StackValue::Text { .. } | StackValue::Mark => value.clone(),
+        StackValue::Constructed { reference, .. } => StackValue::Global(reference.clone()),
+        StackValue::TextSpan { .. }
+        | StackValue::Text { .. }
+        | StackValue::Global(_)
+        | StackValue::Mark => value.clone(),
         _ => StackValue::Other,
     }
 }
 
 fn record_post_budget_opcode_stream(
-    tail: &[u8],
     payload: &[u8],
+    mut index: usize,
     initial_stack: &[StackValue],
     initial_memo: &HashMap<i64, StackValue>,
     sink: &mut PostBudgetMatches,
 ) {
-    let mut stack: Vec<_> = initial_stack
-        .iter()
-        .map(|value| post_budget_owned_stack_value(value, payload))
-        .collect();
-    let initial_memo: HashMap<_, _> = initial_memo
-        .iter()
-        .map(|(index, value)| (*index, post_budget_owned_stack_value(value, payload)))
-        .collect();
+    let mut stack: Vec<_> = initial_stack.iter().map(inherited_stack_value).collect();
     let mut memo_overlay: HashMap<i64, StackValue> = HashMap::new();
     let initial_memo_len = i64::try_from(initial_memo.len()).unwrap_or(i64::MAX);
     let mut memo_len = initial_memo_len;
-    let mut index = 0;
 
-    while index < tail.len() {
-        let parsed = match parse_opcode(tail, index, tail.len()) {
+    while index < payload.len() {
+        let parsed = match parse_opcode(payload, index, payload.len()) {
             Ok(parsed) => parsed,
             Err(error) if error.report_index.is_none() => {
                 stack.clear();
@@ -170,11 +159,11 @@ fn record_post_budget_opcode_stream(
 
         handle_post_budget_opcode(
             &parsed,
-            tail,
+            payload,
             &mut stack,
             &mut memo_overlay,
             &mut memo_len,
-            &initial_memo,
+            initial_memo,
             sink,
         );
 
@@ -187,7 +176,7 @@ fn record_post_budget_opcode_stream(
 
 fn handle_post_budget_opcode(
     opcode: &ParsedOpcode,
-    tail: &[u8],
+    payload: &[u8],
     stack: &mut Vec<StackValue>,
     memo_overlay: &mut HashMap<i64, StackValue>,
     memo_len: &mut i64,
@@ -196,7 +185,7 @@ fn handle_post_budget_opcode(
 ) {
     match opcode.name {
         name if STACK_GLOBAL_STRING_OPCODES.contains(&name) => {
-            stack.push(stack_value_from_text_arg(&opcode.arg, tail));
+            stack.push(stack_value_from_text_arg(&opcode.arg, payload));
         }
         // Only text operands and callable references need their values in this pass.
         "NONE" | "NEWTRUE" | "NEWFALSE" | "BININT" | "BININT1" | "BININT2" | "LONG" | "LONG1"
@@ -247,7 +236,7 @@ fn handle_post_budget_opcode(
                 let value = memo_overlay
                     .get(&index)
                     .cloned()
-                    .or_else(|| initial_memo.get(&index).cloned())
+                    .or_else(|| initial_memo.get(&index).map(inherited_stack_value))
                     .unwrap_or(StackValue::Other);
                 stack.push(value);
             }
@@ -265,7 +254,12 @@ fn handle_post_budget_opcode(
                 "STACK_GLOBAL" => {
                     let name = stack.pop();
                     let module = stack.pop();
-                    GlobalRef::from_stack_operands(module.as_ref(), name.as_ref(), tail, position)
+                    GlobalRef::from_stack_operands(
+                        module.as_ref(),
+                        name.as_ref(),
+                        payload,
+                        position,
+                    )
                 }
                 _ => GlobalRef::extension(opcode.arg.as_i64().unwrap_or_default(), position),
             };
@@ -273,7 +267,7 @@ fn handle_post_budget_opcode(
                 &reference,
                 opcode.name == "INST",
                 opcode.next,
-                tail,
+                payload,
                 sink,
             );
             stack.push(StackValue::Global(reference));
@@ -289,7 +283,7 @@ fn handle_post_budget_opcode(
                     .and_then(|start| stack.drain(start..).next())
             };
             if let Some(StackValue::Global(reference)) = callable {
-                record_post_budget_global_ref(&reference, true, opcode.next, tail, sink);
+                record_post_budget_global_ref(&reference, true, opcode.next, payload, sink);
                 if !reference.malformed {
                     stack.push(StackValue::Global(reference));
                     return;
@@ -305,7 +299,7 @@ fn record_post_budget_global_ref(
     reference: &GlobalRef,
     force_reduce_proximate: bool,
     proximity_start: usize,
-    tail: &[u8],
+    payload: &[u8],
     sink: &mut PostBudgetMatches,
 ) {
     if reference.malformed && reference.module != "copyreg.extension" {
@@ -324,7 +318,7 @@ fn record_post_budget_global_ref(
         severity,
     );
     found.reduce_proximate |=
-        force_reduce_proximate || has_reduce_class_byte_nearby(tail, proximity_start);
+        force_reduce_proximate || has_reduce_class_byte_nearby(payload, proximity_start);
 }
 
 fn discard_value_operand_preserving_mark(stack: &mut Vec<StackValue>) {
@@ -356,12 +350,12 @@ fn collapse_top_n(stack: &mut Vec<StackValue>, count: usize) {
     stack.push(StackValue::Other);
 }
 
-fn record_post_budget_extension_ref(tail: &[u8], index: usize, sink: &mut PostBudgetMatches) {
+fn record_post_budget_extension_ref(payload: &[u8], index: usize, sink: &mut PostBudgetMatches) {
     let Ok(ParsedOpcode {
         arg: ArgValue::Int(extension_code),
         next,
         ..
-    }) = parse_opcode(tail, index, tail.len())
+    }) = parse_opcode(payload, index, payload.len())
     else {
         return;
     };
@@ -371,7 +365,7 @@ fn record_post_budget_extension_ref(tail: &[u8], index: usize, sink: &mut PostBu
         sink.absolute_position(index),
         "warning",
     );
-    found.reduce_proximate |= has_reduce_class_byte_nearby(tail, next);
+    found.reduce_proximate |= has_reduce_class_byte_nearby(payload, next);
 }
 
 fn post_budget_global_severity(module: &str, name: &str) -> Option<&'static str> {
@@ -381,11 +375,11 @@ fn post_budget_global_severity(module: &str, name: &str) -> Option<&'static str>
     global_severity(module, name)
 }
 
-fn has_reduce_class_byte_nearby(tail: &[u8], start: usize) -> bool {
+fn has_reduce_class_byte_nearby(payload: &[u8], start: usize) -> bool {
     let end = start
         .saturating_add(POST_BUDGET_REDUCE_PROXIMITY_BYTES)
-        .min(tail.len());
-    tail[start..end]
+        .min(payload.len());
+    payload[start..end]
         .iter()
         .any(|byte| POST_BUDGET_REDUCE_BYTES.contains(byte))
 }
@@ -397,7 +391,7 @@ mod tests {
     #[test]
     fn raw_lines_preserve_offsets_and_interleaved_extensions_after_stop() {
         let tail = b".\xffcos\nsystem\n\x82\x0ai__main__\nf\nc\nignored\ncos\nsystem";
-        let matches = post_budget_global_matches(tail, 100, tail, &[], &HashMap::new());
+        let matches = post_budget_global_matches(tail, 0, 100, &[], &HashMap::new());
         let observed: Vec<_> = matches
             .iter()
             .map(|m| (m.position, m.module.as_str(), m.name.as_str()))
@@ -417,9 +411,26 @@ mod tests {
         let mut tail = b".\n".to_vec();
         tail.extend_from_slice(&[b'c'; 16384]);
         tail.extend_from_slice(b"\x83\x01\x00R");
-        let matches = post_budget_global_matches(&tail, 0, &tail, &[], &HashMap::new());
+        let matches = post_budget_global_matches(&tail, 0, 0, &[], &HashMap::new());
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].position, 16386);
         assert!(matches[0].reduce_proximate);
+    }
+
+    #[test]
+    fn raw_sweep_and_structured_pass_share_bounded_positions() {
+        let payload = b"cos\nsystem\nfoo\x8c\x06system\x93.cbuiltins\neval\n";
+        let start = 14;
+        let inherited = StackValue::TextSpan {
+            start: 1,
+            end: 3,
+            memo_read: false,
+        };
+        let bounded = &payload[..payload.len() - 1];
+        let matches =
+            post_budget_global_matches(bounded, start, 160, &[inherited], &HashMap::new());
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].position, 160 + start + 8);
+        assert_eq!(matches[0].pattern(), "os\nsystem");
     }
 }
