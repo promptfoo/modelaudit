@@ -110,33 +110,21 @@ fn exact_global_severity(module: &str, name: &str) -> Option<&'static str> {
     }
 
     if BUILTIN_MODULES.contains(&module) {
-        return if BUILTIN_DANGEROUS_NAMES.binary_search(&name).is_ok() {
-            Some("critical")
-        } else {
-            None
-        };
+        return BUILTIN_DANGEROUS_NAMES
+            .contains(&name)
+            .then_some("critical");
     }
 
     if operator_container_mutator_is_target_aware(module, name) {
         return None;
     }
 
-    if dangerous_global_is_listed(module, name) {
-        return Some("critical");
-    }
-
-    let top_level_module = module.split('.').next().unwrap_or(module);
-    if DANGEROUS_WILDCARD_MODULES.contains(&module)
-        || DANGEROUS_WILDCARD_MODULES.contains(&top_level_module)
-    {
-        return Some("critical");
-    }
-
-    None
-}
-
-fn dangerous_global_is_listed(module: &str, name: &str) -> bool {
-    DANGEROUS_GLOBALS.binary_search(&(module, name)).is_ok()
+    (dangerous_global_is_listed(module, name)
+        || DANGEROUS_WILDCARD_MODULES.contains(&module)
+        || module
+            .split_once('.')
+            .is_some_and(|(base, _)| DANGEROUS_WILDCARD_MODULES.contains(&base)))
+    .then_some("critical")
 }
 
 fn operator_container_mutator_is_target_aware(module: &str, name: &str) -> bool {
@@ -389,254 +377,233 @@ const DANGEROUS_WILDCARD_MODULES: &[&str] = &[
     "xmlrpc.server",
     "zipimport",
 ];
-const DANGEROUS_GLOBALS: &[(&str, &str)] = &[
-    ("_aix_support", "_read_cmd_output"),
-    ("_functools", "partial"),
-    ("_functools", "reduce"),
-    ("_io", "FileIO"),
-    ("_io", "FileIO.write"),
-    ("_io", "TextIOWrapper.write"),
-    ("_io", "open"),
-    ("_operator", "attrgetter"),
-    ("_operator", "itemgetter"),
-    ("_operator", "methodcaller"),
-    ("_osx_support", "_read_output"),
-    ("_posixsubprocess", "fork_exec"),
-    ("_pyrepl.pager", "pipe_pager"),
-    ("_tkinter", "TkappType.call"),
-    ("_tkinter", "TkappType.eval"),
-    ("_xxsubinterpreters", "run_string"),
-    ("aifc", "open"),
-    ("argparse", "FileType"),
-    ("atexit", "register"),
-    ("base64", "b64decode"),
-    ("base64", "b64encode"),
-    ("base64", "decode"),
-    ("bz2", "open"),
-    ("codecs", "StreamReaderWriter.write"),
-    ("codecs", "decode"),
-    ("codecs", "encode"),
-    ("codecs", "open"),
-    ("collections", "eval"),
-    ("concurrent.futures", "ProcessPoolExecutor.map"),
-    ("concurrent.futures", "ProcessPoolExecutor.shutdown"),
-    ("concurrent.futures", "ProcessPoolExecutor.submit"),
-    ("concurrent.futures", "ThreadPoolExecutor.map"),
-    ("concurrent.futures", "ThreadPoolExecutor.shutdown"),
-    ("concurrent.futures", "ThreadPoolExecutor.submit"),
-    ("configparser", "ConfigParser.read"),
-    ("configparser", "RawConfigParser.read"),
-    ("contextlib", "ExitStack.__exit__"),
-    ("contextlib", "ExitStack.callback"),
-    ("contextlib", "ExitStack.close"),
-    ("contextlib", "ExitStack.enter_context"),
-    ("contextvars", "Context.run"),
-    ("copyreg", "add_extension"),
-    ("copyreg", "pickle"),
-    ("copyreg", "remove_extension"),
-    ("csv", "DictWriter.writerow"),
-    ("csv", "DictWriter.writerows"),
-    ("dataclasses", "_create_fn"),
-    ("dbm", "open"),
-    ("decimal", "setcontext"),
-    ("dill", "load"),
-    ("dill", "load_module"),
-    ("dill", "load_module_asdict"),
-    ("dill", "load_session"),
-    ("dill", "loads"),
-    ("dotenv", "set_key"),
-    ("dotenv.cli", "set_key"),
-    ("dotenv.main", "set_key"),
-    ("faulthandler", "_fatal_error_c_thread"),
-    ("faulthandler", "_read_null"),
-    ("faulthandler", "_sigabrt"),
-    ("faulthandler", "_sigfpe"),
-    ("faulthandler", "_sigsegv"),
-    ("faulthandler", "_stack_overflow"),
-    ("faulthandler", "disable"),
-    ("functools", "cache"),
-    ("functools", "cached_property.__get__"),
-    ("functools", "cmp_to_key"),
-    ("functools", "lru_cache"),
-    ("functools", "reduce"),
-    ("functools", "singledispatch"),
-    ("gc", "disable"),
-    ("gc", "get_objects"),
-    ("gc", "get_referents"),
-    ("gc", "get_referrers"),
-    ("gzip", "open"),
-    ("inspect", "currentframe"),
-    ("inspect", "getmembers"),
-    ("io", "FileIO"),
-    ("io", "FileIO.write"),
-    ("io", "TextIOWrapper.write"),
-    ("io", "open"),
-    ("itertools", "accumulate"),
-    ("itertools", "dropwhile"),
-    ("itertools", "filterfalse"),
-    ("itertools", "groupby"),
-    ("itertools", "starmap"),
-    ("itertools", "takewhile"),
-    ("joblib", "_pickle_load"),
-    ("joblib", "load"),
-    ("logging", "FileHandler"),
-    ("logging", "FileHandler.emit"),
-    ("logging", "Filterer.filter"),
-    ("logging", "Handler.handle"),
-    ("logging", "Logger._log"),
-    ("logging", "Logger.addHandler"),
-    ("logging", "Logger.callHandlers"),
-    ("logging", "Logger.critical"),
-    ("logging", "Logger.debug"),
-    ("logging", "Logger.error"),
-    ("logging", "Logger.exception"),
-    ("logging", "Logger.handle"),
-    ("logging", "Logger.info"),
-    ("logging", "Logger.log"),
-    ("logging", "Logger.warn"),
-    ("logging", "Logger.warning"),
-    ("logging", "StreamHandler"),
-    ("logging", "StreamHandler.emit"),
-    ("logging", "captureWarnings"),
-    ("logging", "critical"),
-    ("logging", "debug"),
-    ("logging", "disable"),
-    ("logging", "error"),
-    ("logging", "exception"),
-    ("logging", "info"),
-    ("logging", "log"),
-    ("logging", "warn"),
-    ("logging", "warning"),
-    ("logging.config", "dictConfig"),
-    ("logging.config", "fileConfig"),
-    ("logging.config", "listen"),
-    ("logging.handlers", "RotatingFileHandler"),
-    ("logging.handlers", "TimedRotatingFileHandler"),
-    ("logging.handlers", "WatchedFileHandler"),
-    ("lzma", "open"),
-    ("mailbox", "Babyl.add"),
-    ("mailbox", "MMDF.add"),
-    ("mailbox", "Maildir"),
-    ("mailbox", "_singlefileMailbox.add"),
-    ("mailbox", "mbox.add"),
-    ("mailcap", "findmatch"),
-    ("numpy", "load"),
-    ("numpy", "savetxt"),
-    ("numpy.f2py.crackfortran", "getlincoef"),
-    ("numpy.lib._npyio_impl", "savetxt"),
-    ("numpy.testing._private.utils", "runstring"),
-    ("operator", "attrgetter"),
-    ("operator", "call"),
-    ("operator", "itemgetter"),
-    ("operator", "methodcaller"),
-    ("pip", "main"),
-    ("pip._internal", "main"),
-    ("pip._internal.cli.main", "main"),
-    ("pip._vendor.distlib.scripts", "ScriptMaker"),
-    ("pipes", "Template.copy"),
-    ("pipes", "Template.open"),
-    ("pipes", "Template.open_r"),
-    ("pipes", "Template.open_w"),
-    ("pkgutil", "get_importer"),
-    ("pkgutil", "resolve_name"),
-    ("pkgutil", "walk_packages"),
-    ("resource", "setrlimit"),
-    ("sched", "scheduler.enter"),
-    ("sched", "scheduler.enterabs"),
-    ("sched", "scheduler.run"),
-    ("setuptools._distutils.spawn", "spawn"),
-    ("site", "addpackage"),
-    ("site", "addsitedir"),
-    ("site", "main"),
-    ("string", "Formatter.get_field"),
-    ("sunau", "open"),
-    ("tarfile", "open"),
-    ("tempfile", "NamedTemporaryFile"),
-    ("tempfile", "TemporaryDirectory"),
-    ("tempfile", "mkdtemp"),
-    ("tempfile", "mkstemp"),
-    ("test.support.script_helper", "assert_python_ok"),
-    ("torch", "compile"),
-    ("torch", "load"),
-    ("torch._dynamo.guards.GuardBuilder", "get"),
-    ("torch._inductor.codecache", "compile_file"),
-    (
-        "torch.fx.experimental.symbolic_shapes.ShapeEnv",
-        "evaluate_guards_expression",
-    ),
-    ("torch.hub", "download_url_to_file"),
-    ("torch.hub", "load"),
-    ("torch.hub", "load_state_dict_from_url"),
-    ("torch.serialization", "load"),
-    ("torch.storage", "_load_from_bytes"),
-    ("torch.utils._config_module.ConfigModule", "load_config"),
-    ("torch.utils.bottleneck.__main__", "run_autograd_prof"),
-    ("torch.utils.bottleneck.__main__", "run_cprofile"),
-    ("torch.utils.collect_env", "run"),
-    ("torch.utils.data.datapipes.utils.decoder", "basichandlers"),
-    ("types", "ClassMethodDescriptorType.__get__"),
-    ("types", "CodeType"),
-    ("types", "DynamicClassAttribute.__get__"),
-    ("types", "FrameType.f_builtins.__get__"),
-    ("types", "FrameType.f_globals.__get__"),
-    ("types", "FrameType.f_locals.__get__"),
-    ("types", "FunctionType"),
-    ("types", "GetSetDescriptorType.__get__"),
-    ("types", "LazyImportType.resolve"),
-    ("types", "MemberDescriptorType.__get__"),
-    ("types", "MethodDescriptorType.__get__"),
-    ("types", "MethodType"),
-    ("types", "WrapperDescriptorType.__get__"),
-    ("typing", "_eval_type"),
-    ("typing", "get_type_hints"),
-    ("unittest", "TestLoader.discover"),
-    ("unittest", "TestLoader.loadTestsFromName"),
-    ("unittest", "TestLoader.loadTestsFromNames"),
-    ("unittest", "defaultTestLoader.discover"),
-    ("unittest", "defaultTestLoader.loadTestsFromName"),
-    ("unittest", "defaultTestLoader.loadTestsFromNames"),
-    ("unittest.loader", "TestLoader.discover"),
-    ("unittest.loader", "TestLoader.loadTestsFromName"),
-    ("unittest.loader", "TestLoader.loadTestsFromNames"),
-    ("unittest.loader", "defaultTestLoader.discover"),
-    ("unittest.loader", "defaultTestLoader.loadTestsFromName"),
-    ("unittest.loader", "defaultTestLoader.loadTestsFromNames"),
-    ("unittest.mock", "MagicMock"),
-    ("unittest.mock", "Mock"),
-    ("unittest.mock", "_get_target"),
-    ("unittest.mock", "_patch.__enter__"),
-    ("unittest.mock", "_patch.start"),
-    ("unittest.mock", "patch"),
-    ("unittest.mock", "patch.dict"),
-    ("unittest.mock", "patch.multiple"),
-    ("uuid", "_arp_getnode"),
-    ("uuid", "_get_command_stdout"),
-    ("uuid", "_ifconfig_getnode"),
-    ("uuid", "_ip_getnode"),
-    ("uuid", "_lanscan_getnode"),
-    ("uuid", "_netstat_getnode"),
-    ("uuid", "_popen"),
-    ("uuid", "getnode"),
-    ("warnings", "filterwarnings"),
-    ("warnings", "resetwarnings"),
-    ("warnings", "simplefilter"),
-    ("wave", "open"),
-    ("weakref", "finalize"),
-    ("yaml", "CLoader"),
-    ("yaml", "CUnsafeLoader"),
-    ("yaml", "Loader"),
-    ("yaml", "UnsafeLoader"),
-    ("yaml", "load"),
-    ("yaml", "load_all"),
-    ("yaml", "unsafe_load"),
-    ("yaml", "unsafe_load_all"),
-    ("yaml.cyaml", "CLoader"),
-    ("yaml.cyaml", "CUnsafeLoader"),
-    ("yaml.loader", "Loader"),
-    ("yaml.loader", "UnsafeLoader"),
-    ("zipfile", "PyZipFile"),
-    ("zipfile", "ZipFile"),
-];
+
+fn dangerous_global_is_listed(module: &str, name: &str) -> bool {
+    match module {
+        "_aix_support" => name == "_read_cmd_output",
+        "_functools" => matches!(name, "partial" | "reduce"),
+        "_io" | "io" => matches!(
+            name,
+            "FileIO" | "FileIO.write" | "TextIOWrapper.write" | "open"
+        ),
+        "_operator" => matches!(name, "attrgetter" | "itemgetter" | "methodcaller"),
+        "_osx_support" => name == "_read_output",
+        "_posixsubprocess" => name == "fork_exec",
+        "_pyrepl.pager" => name == "pipe_pager",
+        "_tkinter" => matches!(name, "TkappType.call" | "TkappType.eval"),
+        "_xxsubinterpreters" => name == "run_string",
+        "aifc" | "bz2" | "dbm" | "gzip" | "lzma" | "sunau" | "tarfile" | "wave" => name == "open",
+        "argparse" => name == "FileType",
+        "atexit" => name == "register",
+        "base64" => matches!(name, "b64decode" | "b64encode" | "decode"),
+        "codecs" => matches!(
+            name,
+            "StreamReaderWriter.write" | "decode" | "encode" | "open"
+        ),
+        "collections" => name == "eval",
+        "concurrent.futures" => matches!(
+            name,
+            "ProcessPoolExecutor.map"
+                | "ProcessPoolExecutor.shutdown"
+                | "ProcessPoolExecutor.submit"
+                | "ThreadPoolExecutor.map"
+                | "ThreadPoolExecutor.shutdown"
+                | "ThreadPoolExecutor.submit"
+        ),
+        "configparser" => matches!(name, "ConfigParser.read" | "RawConfigParser.read"),
+        "contextlib" => matches!(
+            name,
+            "ExitStack.__exit__"
+                | "ExitStack.callback"
+                | "ExitStack.close"
+                | "ExitStack.enter_context"
+        ),
+        "contextvars" => name == "Context.run",
+        "copyreg" => matches!(name, "add_extension" | "pickle" | "remove_extension"),
+        "csv" => matches!(name, "DictWriter.writerow" | "DictWriter.writerows"),
+        "dataclasses" => name == "_create_fn",
+        "decimal" => name == "setcontext",
+        "dill" => matches!(
+            name,
+            "load" | "load_module" | "load_module_asdict" | "load_session" | "loads"
+        ),
+        "dotenv" | "dotenv.cli" | "dotenv.main" => name == "set_key",
+        "faulthandler" => matches!(
+            name,
+            "_fatal_error_c_thread"
+                | "_read_null"
+                | "_sigabrt"
+                | "_sigfpe"
+                | "_sigsegv"
+                | "_stack_overflow"
+                | "disable"
+        ),
+        "functools" => matches!(
+            name,
+            "cache"
+                | "cached_property.__get__"
+                | "cmp_to_key"
+                | "lru_cache"
+                | "reduce"
+                | "singledispatch"
+        ),
+        "gc" => matches!(
+            name,
+            "disable" | "get_objects" | "get_referents" | "get_referrers"
+        ),
+        "inspect" => matches!(name, "currentframe" | "getmembers"),
+        "itertools" => matches!(
+            name,
+            "accumulate" | "dropwhile" | "filterfalse" | "groupby" | "starmap" | "takewhile"
+        ),
+        "joblib" => matches!(name, "_pickle_load" | "load"),
+        "logging" => matches!(
+            name,
+            "FileHandler"
+                | "FileHandler.emit"
+                | "Filterer.filter"
+                | "Handler.handle"
+                | "Logger._log"
+                | "Logger.addHandler"
+                | "Logger.callHandlers"
+                | "Logger.critical"
+                | "Logger.debug"
+                | "Logger.error"
+                | "Logger.exception"
+                | "Logger.handle"
+                | "Logger.info"
+                | "Logger.log"
+                | "Logger.warn"
+                | "Logger.warning"
+                | "StreamHandler"
+                | "StreamHandler.emit"
+                | "captureWarnings"
+                | "critical"
+                | "debug"
+                | "disable"
+                | "error"
+                | "exception"
+                | "info"
+                | "log"
+                | "warn"
+                | "warning"
+        ),
+        "logging.config" => matches!(name, "dictConfig" | "fileConfig" | "listen"),
+        "logging.handlers" => matches!(
+            name,
+            "RotatingFileHandler" | "TimedRotatingFileHandler" | "WatchedFileHandler"
+        ),
+        "mailbox" => matches!(
+            name,
+            "Babyl.add" | "MMDF.add" | "Maildir" | "_singlefileMailbox.add" | "mbox.add"
+        ),
+        "mailcap" => name == "findmatch",
+        "numpy" => matches!(name, "load" | "savetxt"),
+        "numpy.f2py.crackfortran" => name == "getlincoef",
+        "numpy.lib._npyio_impl" => name == "savetxt",
+        "numpy.testing._private.utils" => name == "runstring",
+        "operator" => matches!(name, "attrgetter" | "call" | "itemgetter" | "methodcaller"),
+        "pip" | "pip._internal" | "pip._internal.cli.main" => name == "main",
+        "pip._vendor.distlib.scripts" => name == "ScriptMaker",
+        "pipes" => matches!(
+            name,
+            "Template.copy" | "Template.open" | "Template.open_r" | "Template.open_w"
+        ),
+        "pkgutil" => matches!(name, "get_importer" | "resolve_name" | "walk_packages"),
+        "resource" => name == "setrlimit",
+        "sched" => matches!(
+            name,
+            "scheduler.enter" | "scheduler.enterabs" | "scheduler.run"
+        ),
+        "setuptools._distutils.spawn" => name == "spawn",
+        "site" => matches!(name, "addpackage" | "addsitedir" | "main"),
+        "string" => name == "Formatter.get_field",
+        "tempfile" => matches!(
+            name,
+            "NamedTemporaryFile" | "TemporaryDirectory" | "mkdtemp" | "mkstemp"
+        ),
+        "test.support.script_helper" => name == "assert_python_ok",
+        "torch" => matches!(name, "compile" | "load"),
+        "torch._dynamo.guards.GuardBuilder" => name == "get",
+        "torch._inductor.codecache" => name == "compile_file",
+        "torch.fx.experimental.symbolic_shapes.ShapeEnv" => name == "evaluate_guards_expression",
+        "torch.hub" => matches!(
+            name,
+            "download_url_to_file" | "load" | "load_state_dict_from_url"
+        ),
+        "torch.serialization" => name == "load",
+        "torch.storage" => name == "_load_from_bytes",
+        "torch.utils._config_module.ConfigModule" => name == "load_config",
+        "torch.utils.bottleneck.__main__" => matches!(name, "run_autograd_prof" | "run_cprofile"),
+        "torch.utils.collect_env" => name == "run",
+        "torch.utils.data.datapipes.utils.decoder" => name == "basichandlers",
+        "types" => matches!(
+            name,
+            "ClassMethodDescriptorType.__get__"
+                | "CodeType"
+                | "DynamicClassAttribute.__get__"
+                | "FrameType.f_builtins.__get__"
+                | "FrameType.f_globals.__get__"
+                | "FrameType.f_locals.__get__"
+                | "FunctionType"
+                | "GetSetDescriptorType.__get__"
+                | "LazyImportType.resolve"
+                | "MemberDescriptorType.__get__"
+                | "MethodDescriptorType.__get__"
+                | "MethodType"
+                | "WrapperDescriptorType.__get__"
+        ),
+        "typing" => matches!(name, "_eval_type" | "get_type_hints"),
+        "unittest" | "unittest.loader" => matches!(
+            name,
+            "TestLoader.discover"
+                | "TestLoader.loadTestsFromName"
+                | "TestLoader.loadTestsFromNames"
+                | "defaultTestLoader.discover"
+                | "defaultTestLoader.loadTestsFromName"
+                | "defaultTestLoader.loadTestsFromNames"
+        ),
+        "unittest.mock" => matches!(
+            name,
+            "MagicMock"
+                | "Mock"
+                | "_get_target"
+                | "_patch.__enter__"
+                | "_patch.start"
+                | "patch"
+                | "patch.dict"
+                | "patch.multiple"
+        ),
+        "uuid" => matches!(
+            name,
+            "_arp_getnode"
+                | "_get_command_stdout"
+                | "_ifconfig_getnode"
+                | "_ip_getnode"
+                | "_lanscan_getnode"
+                | "_netstat_getnode"
+                | "_popen"
+                | "getnode"
+        ),
+        "warnings" => matches!(name, "filterwarnings" | "resetwarnings" | "simplefilter"),
+        "weakref" => name == "finalize",
+        "yaml" => matches!(
+            name,
+            "CLoader"
+                | "CUnsafeLoader"
+                | "Loader"
+                | "UnsafeLoader"
+                | "load"
+                | "load_all"
+                | "unsafe_load"
+                | "unsafe_load_all"
+        ),
+        "yaml.cyaml" => matches!(name, "CLoader" | "CUnsafeLoader"),
+        "yaml.loader" => matches!(name, "Loader" | "UnsafeLoader"),
+        "zipfile" => matches!(name, "PyZipFile" | "ZipFile"),
+        _ => false,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -654,24 +621,29 @@ mod tests {
     }
 
     #[test]
-    fn dangerous_global_table_is_sorted_for_binary_search() {
-        for pair in DANGEROUS_GLOBALS.windows(2) {
-            assert!(pair[0] < pair[1], "DANGEROUS_GLOBALS must stay sorted");
+    fn dangerous_global_aliases_preserve_exact_module_and_name_boundaries() {
+        for module in ["io", "_io"] {
+            assert!(dangerous_global_is_listed(module, "FileIO.write"));
+            assert!(!dangerous_global_is_listed(module, "FileIO.read"));
+        }
+        assert!(dangerous_global_is_listed("operator", "call"));
+        assert!(!dangerous_global_is_listed("_operator", "call"));
+        assert!(dangerous_global_is_listed("yaml.loader", "UnsafeLoader"));
+        assert!(!dangerous_global_is_listed("yaml.cyaml", "UnsafeLoader"));
+    }
+
+    #[test]
+    fn builtin_aliases_share_the_same_rules() {
+        for module in BUILTIN_MODULES {
+            for name in BUILTIN_DANGEROUS_NAMES {
+                assert_eq!(global_severity(module, name), Some("critical"));
+            }
+            assert_eq!(global_severity(module, "list"), None);
         }
     }
 
     #[test]
-    fn builtin_dangerous_names_are_sorted_for_binary_search() {
-        for pair in BUILTIN_DANGEROUS_NAMES.windows(2) {
-            assert!(
-                pair[0] < pair[1],
-                "BUILTIN_DANGEROUS_NAMES must stay sorted"
-            );
-        }
-    }
-
-    #[test]
-    fn dangerous_global_lookup_uses_sorted_table() {
+    fn dangerous_globals_are_recognized_directly_and_in_dotted_names() {
         assert_critical_globals(&[
             ("joblib", "load"),
             ("mailcap", "findmatch"),
