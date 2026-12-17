@@ -233,7 +233,7 @@ def pytest_runtest_setup(item):
             "test_executorch_scanner.py",  # ExecuTorch scanner tests
             "test_debug_command.py",  # scanner diagnostics
             "test_telemetry.py",  # local scans without usage analytics
-            "test_auth_config.py",  # auth config path and secret-storage hardening tests
+            "test_auth_config.py",  # retired commands and delegated configuration trust
             "test_utils.py",  # archive path sanitization regression coverage
             "test_exit_codes.py",  # exit-code precedence regression tests
             "test_models.py",  # aggregate result model and exit-code propagation tests

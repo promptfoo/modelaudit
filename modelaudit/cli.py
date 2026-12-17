@@ -24,14 +24,6 @@ from yaspin import yaspin
 from yaspin.spinners import Spinners
 
 from . import __version__
-from .auth.client import auth_client
-from .auth.config import (
-    cloud_config,
-    config,
-    get_user_email,
-    is_delegated_from_promptfoo,
-    set_user_email,
-)
 from .cache.trusted_config_store import TrustedConfigStore
 from .config import ModelAuditConfig, set_config
 from .config.local_config import find_local_config_for_paths
@@ -1829,7 +1821,7 @@ def can_use_trusted_local_config(output_format: str) -> bool:
         and sys.stdin.isatty()
         and sys.stdout.isatty()
         and not detect_ci_environment()
-        and not is_delegated_from_promptfoo()
+        and not os.environ.get("PROMPTFOO_DELEGATED")
     )
 
 
@@ -2306,7 +2298,7 @@ def _show_scan_runtime_defaults(
 
     if runtime.show_styled_output and not quiet:
         delegation_note = ""
-        if is_delegated_from_promptfoo():
+        if os.environ.get("PROMPTFOO_DELEGATED"):
             delegation_note = style_text(" (via promptfoo)", dim=True)
 
         header = [
@@ -3508,6 +3500,9 @@ class DefaultCommandGroup(click.Group):
             raise click.UsageError(
                 "The debug command was removed. Use 'modelaudit doctor --show-failed' for scanner diagnostics.", ctx
             )
+        # Never interpret credentials passed to retired commands as implicit scan targets.
+        if args and args[0] in {"auth", "delegate-info"}:
+            ctx.fail("Account commands were removed. Use 'modelaudit scan PATH' to scan a local path.")
         if args and self.get_command(ctx, args[0]) is None:
             option = args[0].partition("=")[0]
             if not any(option in param.opts or option in param.secondary_opts for param in self.get_params(ctx)):
@@ -3551,102 +3546,6 @@ class DefaultCommandGroup(click.Group):
 @click.version_option(__version__)
 def cli() -> None:
     """Static scanner for ML models"""
-
-
-@cli.group()
-def auth() -> None:
-    """Manage authentication"""
-
-
-@auth.command()
-@click.option("-o", "--org", "org_id", help="The organization id to login to.")
-@click.option(
-    "-h",
-    "--host",
-    help=(
-        "The API URL of the Promptfoo instance. Custom domains must also be configured through "
-        "MODELAUDIT_API_ALLOWED_HOSTS (a comma-separated hostname or URL list), MODELAUDIT_API_HOST, or API_HOST."
-    ),
-)
-@click.option("-k", "--api-key", help="Login using an API key.")
-def login(org_id: str | None, host: str | None, api_key: str | None) -> None:
-    """Login"""
-    try:
-        token = None
-        api_host = host or config.get_api_host()
-
-        if api_key:
-            token = api_key
-            result = auth_client.validate_and_set_api_token(token, api_host)
-            user = result["user"]
-
-            # Store token in global config and handle email sync
-            existing_email = get_user_email()
-            if existing_email and existing_email != user.email:
-                click.echo(
-                    style_text(f"Updating local email configuration from {existing_email} to {user.email}", fg="yellow")
-                )
-            set_user_email(user.email)
-            click.echo(style_text("Successfully logged in", fg="green"))
-            return
-        else:
-            click.echo(
-                f"Please login or sign up at {style_text('https://promptfoo.app', fg='green')} to get an API key."
-            )
-            click.echo(
-                f"After logging in, you can get your api token at "
-                f"{style_text('https://promptfoo.app/welcome', fg='green')}"
-            )
-
-        return
-
-    except Exception as error:
-        error_message = str(error)
-        click.echo(f"Authentication failed: {error_message}", err=True)
-        sys.exit(1)
-
-
-@auth.command()
-def logout() -> None:
-    """Logout"""
-    email = get_user_email()
-    api_key = cloud_config.get_api_key()
-
-    if not email and not api_key:
-        click.echo(style_text("You're already logged out - no active session to terminate", fg="yellow"))
-        return
-
-    cloud_config.delete()
-    # Always unset email on logout
-    set_user_email("")
-    click.echo(style_text("Successfully logged out", fg="green"))
-    return
-
-
-@auth.command()
-def whoami() -> None:
-    """Show current user information"""
-    try:
-        email = get_user_email()
-        api_key = cloud_config.get_api_key()
-
-        if not email or not api_key:
-            click.echo(f"Not logged in. Run {style_text('modelaudit auth login', bold=True)} to login.")
-            return
-
-        user_info = auth_client.get_user_info()
-        user = user_info.get("user", {})
-        organization = user_info.get("organization", {})
-
-        click.echo(style_text("Currently logged in as:", fg="green", bold=True))
-        click.echo(f"User: {style_text(user.get('email', 'Unknown'), fg='cyan')}")
-        click.echo(f"Organization: {style_text(organization.get('name', 'Unknown'), fg='cyan')}")
-        click.echo(f"App URL: {style_text(cloud_config.get_app_url(), fg='cyan')}")
-
-    except Exception as error:
-        error_message = str(error)
-        click.echo(f"Failed to get user info: {error_message}", err=True)
-        sys.exit(1)
 
 
 @cli.group()
@@ -3773,21 +3672,6 @@ def stats(cache_dir: str | None) -> None:
         error_msg = f"Failed to get cache stats: {e}"
         click.echo(style_text(error_msg, fg="red"), err=True)
         sys.exit(1)
-
-
-@cli.command("delegate-info", hidden=True)
-def delegate_info() -> None:
-    """Internal command to show delegation status"""
-
-    from .auth.config import config
-
-    is_delegated = config.is_delegated()
-    auth_source = config.get_auth_source()
-    api_key_available = config.is_authenticated()
-
-    info = {"delegated": is_delegated, "auth_source": auth_source, "api_key_available": api_key_available}
-
-    click.echo(json.dumps(info, indent=2))
 
 
 @cli.command("scan")
@@ -4266,29 +4150,11 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
         value_str = style_text(_escape_terminal_text(value), fg=color, bold=True)
         output_lines.append(f"{label_str} {value_str}")
 
-    # Add authentication status (inspired by semgrep's approach)
     from .scanners import _registry
 
-    available_scanners = _registry.get_available_scanners()
-    total_scanners = len(_registry.get_scanner_classes())  # Total possible scanners
-    authenticated = bool(config.is_authenticated())
-
-    auth_color = "green" if authenticated else "yellow"
-    auth_label = style_text("  Promptfoo Cloud:", fg="bright_black")
-    auth_value = style_text("Logged in" if authenticated else "Not logged in", fg=auth_color, bold=True)
-    output_lines.append(f"{auth_label} {auth_value}")
-    scanner_label = style_text("  Enhanced Scanners:" if authenticated else "  Basic Scanners:", fg="bright_black")
-    scanner_value = style_text(f"{len(available_scanners)}/{total_scanners}", fg=auth_color, bold=True)
-    output_lines.append(f"{scanner_label} {scanner_value}")
-
-    # Encourage login when unauthenticated users have limited scanner availability.
-    if not authenticated and len(available_scanners) < total_scanners:
-        output_lines.append("")
-        tip_icon = "💡"
-        tip_text = "Login for enhanced scanning with cloud models and fewer false positives"
-        login_cmd = style_text("modelaudit auth login", fg="cyan", bold=True)
-        output_lines.append(f"  {tip_icon} {tip_text}")
-        output_lines.append(f"     Run {login_cmd} to get started")
+    available = len(_registry.get_available_scanners())
+    total = len(_registry.get_scanner_classes())
+    output_lines.append(f"  Available scanners: {available}/{total}")
 
     # Add model information if available
     if "file_metadata" in results:
@@ -4539,15 +4405,6 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
         output_lines.append(f"  {style_text(guidance, fg='yellow')}")
 
     output_lines.append("═" * 80)
-
-    # Add encouragement message for unauthenticated users after successful scans
-    # (similar to promptfoo's approach)
-    if not config.is_authenticated() and not visible_issues:
-        output_lines.append("")
-        encouragement_msg = "» Want enhanced scanning with cloud models and team sharing?"
-        signup_link = style_text("https://promptfoo.app", fg="green", bold=True)
-        encouragement_line = f"  {encouragement_msg} Sign up at {signup_link}"
-        output_lines.append(encouragement_line)
 
     return "\n".join(output_lines)
 
