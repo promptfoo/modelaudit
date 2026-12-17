@@ -593,21 +593,6 @@ class CompressedScanner(BaseScanner):
             and not any(issue.severity == IssueSeverity.CRITICAL for issue in member_result.issues)
         )
 
-    @staticmethod
-    def _set_compressed_provenance(
-        result: ScanResult,
-        *,
-        first_issue: int,
-        first_check: int,
-        provenance: str,
-    ) -> None:
-        for issue in result.issues[first_issue:]:
-            issue.location = provenance
-            issue.details["compressed_wrapper"] = provenance
-        for check in result.checks[first_check:]:
-            check.location = provenance
-            check.details["compressed_wrapper"] = provenance
-
     def _scan_decompressed_payload_security(
         self,
         *,
@@ -621,64 +606,39 @@ class CompressedScanner(BaseScanner):
         sniff_python_source: bool,
         result: ScanResult,
     ) -> None:
-        first_issue = len(result.issues)
-        first_check = len(result.checks)
-        scan_archive_member_for_known_risks(
-            archive_kind="compressed",
-            archive_path=path,
-            member_name=security_name,
-            tmp_path=temp_path,
-            total_size=decompressed_bytes,
-            result=result,
-            max_python_analysis_bytes=self.MAX_PYTHON_PAYLOAD_ANALYSIS_BYTES,
-            python_analysis_incomplete_reason=self._PYTHON_PAYLOAD_INCONCLUSIVE_REASON,
-            executable_analysis_incomplete_reason=self._EXECUTABLE_PAYLOAD_INCONCLUSIVE_REASON,
-            analyze_executable_content=not inner_owns_executable_content,
-            sniff_python_source=sniff_python_source,
-        )
-        self._set_compressed_provenance(
-            result,
-            first_issue=first_issue,
-            first_check=first_check,
-            provenance=provenance,
-        )
-
-        scan_outcome_reasons = result.metadata.get("scan_outcome_reasons")
-        aggregate_python_incomplete = (
-            isinstance(scan_outcome_reasons, list) and self._PYTHON_PAYLOAD_INCONCLUSIVE_REASON in scan_outcome_reasons
-        )
-        aggregate_executable_detected = any(
-            check.name == "Executable Archive Member Detection" for check in result.checks[first_check:]
-        )
-        if len(member_temp_paths) <= 1 or (aggregate_executable_detected and not aggregate_python_incomplete):
-            return
-
-        for member_index, member_temp_path in enumerate(member_temp_paths, start=1):
-            member_provenance = f"{provenance}#member-{member_index}"
-            member_first_issue = len(result.issues)
-            member_first_check = len(result.checks)
+        # Inspect the complete payload first. Only retry Python analysis per
+        # member when the aggregate could not be analyzed within its budget.
+        analyze_python = True
+        for index, current in enumerate(chain((temp_path,), member_temp_paths)):
+            aggregate = index == 0
+            first_issue, first_check = len(result.issues), len(result.checks)
             scan_archive_member_for_known_risks(
                 archive_kind="compressed",
                 archive_path=path,
                 member_name=security_name,
-                tmp_path=member_temp_path,
-                total_size=self.get_file_size(member_temp_path),
+                tmp_path=current,
+                total_size=decompressed_bytes if aggregate else self.get_file_size(current),
                 result=result,
                 max_python_analysis_bytes=self.MAX_PYTHON_PAYLOAD_ANALYSIS_BYTES,
                 python_analysis_incomplete_reason=self._PYTHON_PAYLOAD_INCONCLUSIVE_REASON,
                 executable_analysis_incomplete_reason=self._EXECUTABLE_PAYLOAD_INCONCLUSIVE_REASON,
-                analyze_python_source=aggregate_python_incomplete,
+                analyze_python_source=analyze_python,
+                analyze_executable_content=not (aggregate and inner_owns_executable_content),
                 sniff_python_source=sniff_python_source,
             )
-            self._set_compressed_provenance(
-                result,
-                first_issue=member_first_issue,
-                first_check=member_first_check,
-                provenance=member_provenance,
-            )
-            if not aggregate_python_incomplete and any(
-                check.name == "Executable Archive Member Detection" for check in result.checks[member_first_check:]
-            ):
+            location = provenance if aggregate else f"{provenance}#member-{index}"
+            checks = result.checks[first_check:]
+            findings: Iterator[Issue | Check] = chain(result.issues[first_issue:], checks)
+            for finding in findings:
+                finding.location = location
+                finding.details["compressed_wrapper"] = location
+
+            if aggregate:
+                if len(member_temp_paths) <= 1:
+                    return
+                reasons = result.metadata.get("scan_outcome_reasons")
+                analyze_python = isinstance(reasons, list) and self._PYTHON_PAYLOAD_INCONCLUSIVE_REASON in reasons
+            if not analyze_python and any(check.name == "Executable Archive Member Detection" for check in checks):
                 return
 
     @classmethod
@@ -809,27 +769,33 @@ class CompressedScanner(BaseScanner):
                 )
                 result.merge_member_result(member_result, member_identity)
 
-    def _record_decompression_limit_failure(
+    def _record_decode_failure(
         self,
         result: ScanResult,
         path: str,
         codec: str,
-        exc: _DecompressionLimitExceeded,
+        exc: _DecompressionLimitExceeded | _CorruptStreamError | _MissingOptionalDependencyError,
     ) -> None:
-        """Record the precise fail-closed reason after retaining reachable findings."""
+        """Keep decoding failures distinct while marking partial results inconclusive."""
         severity = IssueSeverity.INFO
-        if isinstance(exc, _CompressedPaddingLimitExceeded):
-            reason = self._PADDING_LIMIT_INCONCLUSIVE_REASON
-            check_name = "Compressed Wrapper Padding Limit"
-            details = {"codec": codec, "max_zero_padding_bytes": self.max_zero_padding_bytes}
+        details: dict[str, Any] = {"codec": codec}
+        if isinstance(exc, _MissingOptionalDependencyError):
+            name, reason = "Optional Dependency", self._OPTIONAL_DEPENDENCY_INCONCLUSIVE_REASON
+            details["missing_dependency"] = "lz4"
+        elif isinstance(exc, _CorruptStreamError):
+            name, reason = "Stream Decode", self._STREAM_DECODE_INCONCLUSIVE_REASON
+            if not self.config.get(COMPRESSED_PREFIX_OWNERSHIP_CONFIG_KEY):
+                severity = IssueSeverity.WARNING
+        elif isinstance(exc, _CompressedPaddingLimitExceeded):
+            name, reason = "Padding Limit", self._PADDING_LIMIT_INCONCLUSIVE_REASON
+            details["max_zero_padding_bytes"] = self.max_zero_padding_bytes
         else:
-            check_name = "Compressed Wrapper Decompression Limits"
-            details = {
-                "codec": codec,
-                "max_decompressed_bytes": self.max_decompressed_bytes,
-                "max_decompression_ratio": self.max_decompression_ratio,
-                "max_compressed_members": self.max_members,
-            }
+            name = "Decompression Limits"
+            details.update(
+                max_decompressed_bytes=self.max_decompressed_bytes,
+                max_decompression_ratio=self.max_decompression_ratio,
+                max_compressed_members=self.max_members,
+            )
             if isinstance(exc, _CompressedMemberLimitExceeded):
                 reason = self._MEMBER_LIMIT_INCONCLUSIVE_REASON
             else:
@@ -837,40 +803,12 @@ class CompressedScanner(BaseScanner):
                 severity = IssueSeverity.WARNING
         mark_inconclusive_scan_result(result, reason)
         result.add_check(
-            name=check_name,
+            name=f"Compressed Wrapper {name}",
             passed=False,
             message=f"{exc}; analysis incomplete",
             severity=severity,
             location=path,
-            details={
-                **details,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": reason,
-            },
-        )
-
-    def _record_stream_decode_failure(
-        self,
-        result: ScanResult,
-        path: str,
-        codec: str,
-        exc: _CorruptStreamError,
-    ) -> None:
-        """Record a wrapper decode failure after retaining reachable findings."""
-        mark_inconclusive_scan_result(result, self._STREAM_DECODE_INCONCLUSIVE_REASON)
-        result.add_check(
-            name="Compressed Wrapper Stream Decode",
-            passed=False,
-            message=f"{exc}; analysis incomplete",
-            severity=(
-                IssueSeverity.INFO if self.config.get(COMPRESSED_PREFIX_OWNERSHIP_CONFIG_KEY) else IssueSeverity.WARNING
-            ),
-            location=path,
-            details={
-                "codec": codec,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": self._STREAM_DECODE_INCONCLUSIVE_REASON,
-            },
+            details={**details, "analysis_incomplete": True, "scan_outcome_reason": reason},
         )
 
     @tokenizer_audit_scope()
@@ -1019,20 +957,7 @@ class CompressedScanner(BaseScanner):
                     )
                 failure = payload.failure
         except _MissingOptionalDependencyError as exc:
-            mark_inconclusive_scan_result(result, self._OPTIONAL_DEPENDENCY_INCONCLUSIVE_REASON)
-            result.add_check(
-                name="Compressed Wrapper Optional Dependency",
-                passed=False,
-                message=f"{exc}; analysis incomplete",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "codec": expected_codec,
-                    "missing_dependency": "lz4",
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": self._OPTIONAL_DEPENDENCY_INCONCLUSIVE_REASON,
-                },
-            )
+            self._record_decode_failure(result, path, expected_codec, exc)
             result.finish(success=False)
             return result
         except (_DecompressionLimitExceeded, _CorruptStreamError) as exc:
@@ -1049,10 +974,9 @@ class CompressedScanner(BaseScanner):
             result.finish(success=False)
             return result
 
-        if isinstance(failure, _DecompressionLimitExceeded):
-            self._record_decompression_limit_failure(result, path, expected_codec, failure)
-        elif isinstance(failure, _CorruptStreamError) and not source_size_limited:
-            self._record_stream_decode_failure(result, path, expected_codec, failure)
+        # A prefix deliberately cut at the read budget can look corrupt.
+        if failure is not None and not (source_size_limited and isinstance(failure, _CorruptStreamError)):
+            self._record_decode_failure(result, path, expected_codec, failure)
         result.bytes_scanned += scan_source_size
         if source_size_limited:
             self._record_source_size_limit_failure(result, path, source_size)
