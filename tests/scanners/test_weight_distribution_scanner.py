@@ -2449,3 +2449,24 @@ def test_weight_extensions_rejected_before_decoding(
     scanner = WeightDistributionScanner()
     assert scanner._extract_pytorch_weights(str(path)) == {}
     assert scanner.extraction_unsafe
+
+
+def test_weight_frame_split_preserves_anomaly_without_claiming_complete(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import pickletools
+
+    _install_fake_torch(monkeypatch)
+    matrix = [[1_000_000.0, 0.0]] * 5 + [[0.0, 0.0]] * 45
+    data = pickle.dumps({"head.weight": matrix}, protocol=4)
+    assert data[2:3] == pickle.FRAME
+    start = next(pos for op, _, pos in pickletools.genops(data) if op.name == "BINFLOAT" and pos is not None)
+    # End the frame halfway through a floating-point value.
+    payload = data[:3] + (start + 5 - 11).to_bytes(8, "little") + data[11:]
+    path = tmp_path / "misaligned.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("data.pkl", payload)
+    result = WeightDistributionScanner().scan(str(path))
+    assert not result.success
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert any(c.rule_code == "S801" and c.details.get("affected_neurons") == [0] for c in result.checks)
