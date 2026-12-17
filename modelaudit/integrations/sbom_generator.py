@@ -459,41 +459,47 @@ def _trusted_metadata_fallback_paths(assets: Iterable[Any] | None) -> set[str]:
 
 
 def _risk_scorer(issues: Iterable[Any], *, typed: bool) -> Callable[[str], int]:
-    """Index plain strings. Wrapped locations can redefine equality or be unhashable."""
+    """Index typed results once. Legacy mappings can supply locations as each file is visited."""
     weights = ((IssueSeverity.CRITICAL, 5), (IssueSeverity.WARNING, 2), (IssueSeverity.INFO, 1))
-    by_path: dict[str | None, list[Any]] = {}
-    wrapped: list[tuple[Any, list[Any]]] = []
+    by_path: dict[str | None, list[Issue]] = {}
+    wrapped: list[tuple[Any, list[Issue]]] = []
     pending = iter(issues)
 
-    def score_for(identity: str) -> int:
-        # Build the index once, when the first component needs it. Enumerating
-        # sources can finalize issue locations or yield no components at all.
+    def matching_severities(identity: str) -> Iterable[Any]:
+        if not typed:
+            for record in issues:
+                issue = finding_identity(record)
+                if issue.get("location") != identity:
+                    continue
+                yield issue.get("severity")
+            return
+
+        # First component only. A path generator can finalize locations during enumeration.
         for record in pending:
             issue = finding_identity(record)
-            path = issue.location if typed else issue.get("location")
-            # Producer identity changes location but never severity. Don't retain a second copy of the evidence.
-            if type(record) is dict or type(record) is Issue:
+            path = issue.location
+            # Producer identities change the location, never the severity. Release copied evidence.
+            if type(record) is Issue:
                 issue = record
-            elif type(issue) is dict:
-                # A mapping subclass can override get(). Keep the copied dict's value.
-                issue = {"severity": issue.get("severity")}
             if path is None or type(path) is str:
                 by_path.setdefault(path, []).append(issue)
             else:
                 wrapped.append((path, [issue]))
-        score = 0
+
+        # String subclasses may override equality or be unhashable.
         groups = [(identity, by_path.get(identity, []))] if type(identity) is str else by_path.items()
         for location, records in chain(groups, wrapped):
-            # Legacy mappings skip on !=, which subclasses can define separately from ==.
-            matches = location == identity if typed else not (location != identity)  # noqa: SIM202
-            if not matches:
-                continue
-            for issue in records:
-                severity = issue.severity if typed else issue.get("severity")
-                for level, points in weights:
-                    if severity == (level if typed else level.value):
-                        score += points
-                        break
+            if location == identity:
+                for issue in records:
+                    yield issue.severity
+
+    def score_for(identity: str) -> int:
+        score = 0
+        for severity in matching_severities(identity):
+            for level, points in weights:
+                if severity == (level if typed else level.value):
+                    score += points
+                    break
         return min(10, score)
 
     return score_for
@@ -589,7 +595,7 @@ def _component_for_file(
         properties=props,
     )
 
-    if metadata and (license_expression := _license_expression(metadata)) is not None:
+    if metadata is not None and (license_expression := _license_expression(metadata)) is not None:
         component.licenses.add(license_expression)
 
     return component

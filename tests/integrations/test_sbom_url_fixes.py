@@ -1290,3 +1290,36 @@ def test_legacy_sbom_treats_false_metadata_as_absent() -> None:
     components = json.loads(generate_sbom([path], report))["components"]
     assert _component_property_values(components, "risk_score") == {path: "5"}
     assert _component_property_values(components, "size") == {path: "0"}
+
+
+def test_legacy_sbom_reads_locations_after_each_metadata_lookup() -> None:
+    a, b = "s3://example/a.pkl", "s3://example/b.pkl"
+    warning = {"location": "staged", "severity": "warning"}
+
+    class DeferredMetadata:
+        def model_dump(self) -> dict[str, Any]:
+            warning["location"] = b
+            return {}
+
+    report = {
+        "file_metadata": {b: DeferredMetadata()},
+        "issues": [{"location": a, "severity": "critical"}, MappingProxyType(warning)],
+    }
+    components = json.loads(generate_sbom([a, b], report))["components"]
+    assert _component_property_values(components, "risk_score") == {a: "5", b: "2"}
+
+
+def test_legacy_sbom_uses_explicitly_serialized_metadata_even_when_false() -> None:
+    class SerializedMetadata(dict[str, Any]):
+        def __bool__(self) -> bool:
+            return False
+
+    class Metadata:
+        def model_dump(self) -> dict[str, Any]:
+            return SerializedMetadata(license="MIT", file_size=37)
+
+    path = "s3://example/model.pkl"
+    report = {"file_metadata": {path: Metadata()}}
+    components = json.loads(generate_sbom([path], report))["components"]
+    assert _component_property_values(components, "size") == {path: "37"}
+    assert components[0]["licenses"] == [{"expression": "MIT"}]
