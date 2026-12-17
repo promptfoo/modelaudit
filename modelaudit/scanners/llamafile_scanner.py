@@ -4335,9 +4335,12 @@ class LlamafileScanner(BaseScanner):
             if next_offset is None:
                 marker_candidate_probe_limited = True
                 break
-            prefix = self._torch7_candidate_prefix(path, next_offset)
-            structurally_credible = find_structural_torch7_offset(prefix) == 0
-            has_binary_payload = self._torch7_prefix_has_binary_payload_bytes(prefix)
+            # Keep independent reads: retrying a failed structural probe can consume
+            # the candidate budget before a later alert is reached.
+            structurally_credible = find_structural_torch7_offset(self._torch7_candidate_prefix(path, next_offset)) == 0
+            has_binary_payload = self._torch7_prefix_has_binary_payload_bytes(
+                self._torch7_candidate_prefix(path, next_offset)
+            )
             actionable_signal_rank = self._embedded_torch7_candidate_actionable_signal_rank(
                 path, next_offset, scanner.max_scan_bytes
             )
@@ -4420,15 +4423,12 @@ class LlamafileScanner(BaseScanner):
 
     @staticmethod
     def _torch7_candidate_prefix(path: Path, offset: int) -> bytes:
-        # Share the two probes' read, keeping a second attempt for transient I/O errors.
-        for _ in range(2):
-            try:
-                with path.open("rb") as handle:
-                    handle.seek(offset)
-                    return handle.read(TORCH7_SIGNATURE_WINDOW_BYTES)
-            except OSError:
-                continue
-        return b""
+        try:
+            with path.open("rb") as handle:
+                handle.seek(offset)
+                return handle.read(TORCH7_SIGNATURE_WINDOW_BYTES)
+        except OSError:
+            return b""
 
     @staticmethod
     def _torch7_prefix_has_binary_payload_bytes(prefix: bytes) -> bool:
