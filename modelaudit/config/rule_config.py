@@ -137,11 +137,12 @@ class ModelAuditConfig:
             return True
         if not file_path or not self.ignore:
             return False
-        name = Path(file_path).name
-        return any(
-            (rule_code in rules or "ALL" in rules) and (fnmatch(file_path, pattern) or fnmatch(name, pattern))
-            for pattern, rules in self.ignore.items()
-        )
+        for pattern, rules in self.ignore.items():
+            if (rule_code in rules or "ALL" in rules) and (
+                fnmatch(file_path, pattern) or fnmatch(Path(file_path).name, pattern)
+            ):
+                return True
+        return False
 
     def get_severity(self, rule_code: str, default: Severity) -> Severity:
         """Get the configured severity for a rule."""
