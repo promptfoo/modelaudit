@@ -16,6 +16,7 @@ import tempfile
 import time
 import zipfile
 from _collections import OrderedDict as _CANONICAL_COLLECTIONS_ORDERED_DICT
+from collections import Counter
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -5001,79 +5002,36 @@ def _without_proven_safe_getattr_reconstruction_findings(
     report: PickleReport,
     safe_getattr_reconstruction_keys: frozenset[tuple[int, int]],
 ) -> PickleReport:
-    fallback_global_positions = _safe_getattr_global_position_fallbacks(
-        report.findings,
-        safe_getattr_reconstruction_keys,
-    )
-    findings = tuple(
-        finding
-        for finding in report.findings
-        if not _dangerous_getattr_call_is_proven_safe(
-            finding,
-            safe_getattr_reconstruction_keys,
-            fallback_global_positions,
-        )
-    )
-    if len(findings) == len(report.findings):
-        return report
-    return replace(
-        report,
-        verdict=_verdict_for_findings(report.status, findings),
-        findings=findings,
-    )
-
-
-def _safe_getattr_global_position_fallbacks(
-    findings: tuple[Finding, ...],
-    safe_getattr_reconstruction_keys: frozenset[tuple[int, int]],
-) -> frozenset[int]:
-    safe_counts: dict[int, int] = {}
-    missing_opcode_counts: dict[int, int] = {}
-    for global_position, _opcode_position in safe_getattr_reconstruction_keys:
-        safe_counts[global_position] = safe_counts.get(global_position, 0) + 1
-    for finding in findings:
-        if _optional_int(finding.details.get("opcode_position")) is not None:
+    """Drop exact matches and unambiguous legacy matches, preserving finding order."""
+    proof_counts = Counter(position for position, _ in safe_getattr_reconstruction_keys)
+    legacy: dict[int, int | None] = {}
+    remove: set[int] = set()
+    for index, finding in enumerate(report.findings):
+        details = finding.details
+        opcode = _optional_int(details.get("opcode_position"))
+        if (
+            finding.rule_code != "DANGEROUS_CALL"
+            or str(details.get("opcode", "")) != "REDUCE"
+            or str(details.get("module", "")) not in {"builtins", "__builtin__", "__builtins__"}
+            or str(details.get("name", "")) != "getattr"
+        ):
             continue
-        missing_opcode_global_position = _dangerous_getattr_call_global_position(finding)
-        if missing_opcode_global_position is not None:
-            missing_opcode_counts[missing_opcode_global_position] = (
-                missing_opcode_counts.get(missing_opcode_global_position, 0) + 1
-            )
-    return frozenset(
-        global_position
-        for global_position, count in missing_opcode_counts.items()
-        if count == 1 and safe_counts.get(global_position) == 1
-    )
+        position = _optional_int(details.get("global_position"))
+        if position is None:
+            continue
+        if opcode is not None:
+            if (position, opcode) in safe_getattr_reconstruction_keys:
+                remove.add(index)
+        elif proof_counts[position] == 1:
+            # Older records lack an opcode position. A second candidate makes
+            # the match ambiguous, so keep all such findings at this position.
+            legacy[position] = None if position in legacy else index
 
-
-def _dangerous_getattr_call_is_proven_safe(
-    finding: Finding,
-    safe_getattr_reconstruction_keys: frozenset[tuple[int, int]],
-    fallback_global_positions: frozenset[int],
-) -> bool:
-    key = _dangerous_getattr_call_key(finding)
-    if key is not None:
-        return key in safe_getattr_reconstruction_keys
-    global_position = _dangerous_getattr_call_global_position(finding)
-    return global_position is not None and global_position in fallback_global_positions
-
-
-def _dangerous_getattr_call_global_position(finding: Finding) -> int | None:
-    if finding.rule_code != "DANGEROUS_CALL" or str(finding.details.get("opcode", "")) != "REDUCE":
-        return None
-    module = str(finding.details.get("module", ""))
-    name = str(finding.details.get("name", ""))
-    if module not in {"builtins", "__builtin__", "__builtins__"} or name != "getattr":
-        return None
-    return _optional_int(finding.details.get("global_position"))
-
-
-def _dangerous_getattr_call_key(finding: Finding) -> tuple[int, int] | None:
-    global_position = _dangerous_getattr_call_global_position(finding)
-    opcode_position = _optional_int(finding.details.get("opcode_position"))
-    if global_position is None or opcode_position is None:
-        return None
-    return (global_position, opcode_position)
+    remove.update(index for index in legacy.values() if index is not None)
+    if not remove:
+        return report
+    findings = tuple(finding for index, finding in enumerate(report.findings) if index not in remove)
+    return replace(report, findings=findings, verdict=_verdict_for_findings(report.status, findings))
 
 
 def _verdict_for_findings(status: ScanStatus, findings: tuple[Finding, ...]) -> SafetyVerdict:
@@ -5935,6 +5893,20 @@ def _with_unanalyzed_call_graph_notices(
     report: PickleReport,
     references: tuple[UnanalyzedCallGraphReference, ...],
 ) -> PickleReport:
+    # Only direct critical calls cover references that could not be inspected.
+    covered_names: set[tuple[str, str]] = set()
+    covered_imports: set[str] = set()
+    for finding in report.findings:
+        if finding.severity != Severity.CRITICAL or finding.rule_code != "DANGEROUS_CALL":
+            continue
+        module = finding.details.get("module")
+        name = finding.details.get("name")
+        if isinstance(module, str) and isinstance(name, str):
+            covered_names.add((module, name))
+        imported = finding.details.get("import_reference")
+        if isinstance(imported, str):
+            covered_imports.add(imported)
+
     notices = tuple(
         Notice(
             message="Python call-graph analysis could not inspect invoked callable source",
@@ -5952,26 +5924,9 @@ def _with_unanalyzed_call_graph_notices(
             },
         )
         for reference in references
-        if not _direct_critical_call_finding_covers_unanalyzed_reference(report, reference)
+        if (reference.module, reference.name) not in covered_names and reference.import_reference not in covered_imports
     )
     return _with_incomplete_call_graph(report, notices=notices) if notices else report
-
-
-def _direct_critical_call_finding_covers_unanalyzed_reference(
-    report: PickleReport,
-    reference: UnanalyzedCallGraphReference,
-) -> bool:
-    for finding in report.findings:
-        if finding.severity != Severity.CRITICAL or finding.rule_code != "DANGEROUS_CALL":
-            continue
-        module = finding.details.get("module")
-        name = finding.details.get("name")
-        if module == reference.module and name == reference.name:
-            return True
-        import_reference = finding.details.get("import_reference")
-        if import_reference == reference.import_reference:
-            return True
-    return False
 
 
 def _finding_from_native_dict(raw_finding: Mapping[str, Any]) -> Finding:
