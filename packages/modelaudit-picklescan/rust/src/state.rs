@@ -163,78 +163,6 @@ const REGEX_FLAG_IGNORECASE: isize = 2;
 const REGEX_FLAG_MULTILINE: isize = 8;
 const REGEX_FLAG_DOTALL: isize = 16;
 
-const EXACT_ARITY_STDLIB_EAGER_ITERABLE_CONSUMERS: &[(&str, &str, usize, usize)] = &[
-    ("array", "array", 2, 1),
-    ("collections", "Counter", 1, 0),
-    ("collections", "OrderedDict", 1, 0),
-    ("collections", "UserDict", 1, 0),
-    ("collections", "UserList", 1, 0),
-    ("heapq", "nlargest", 2, 1),
-    ("heapq", "nlargest", 3, 1),
-    ("heapq", "nsmallest", 2, 1),
-    ("heapq", "nsmallest", 3, 1),
-    ("math", "fsum", 1, 0),
-    ("math", "prod", 1, 0),
-    ("statistics", "fmean", 1, 0),
-    ("statistics", "fmean", 2, 0),
-    ("statistics", "fmean", 2, 1),
-    ("statistics", "geometric_mean", 1, 0),
-    ("statistics", "harmonic_mean", 1, 0),
-    ("statistics", "harmonic_mean", 2, 0),
-    ("statistics", "harmonic_mean", 2, 1),
-    ("statistics", "mean", 1, 0),
-    ("statistics", "median", 1, 0),
-    ("statistics", "median_grouped", 1, 0),
-    ("statistics", "median_grouped", 2, 0),
-    ("statistics", "median_high", 1, 0),
-    ("statistics", "median_low", 1, 0),
-    ("statistics", "mode", 1, 0),
-    ("statistics", "multimode", 1, 0),
-    ("statistics", "quantiles", 1, 0),
-    ("statistics", "pstdev", 1, 0),
-    ("statistics", "pstdev", 2, 0),
-    ("statistics", "pvariance", 1, 0),
-    ("statistics", "pvariance", 2, 0),
-    ("statistics", "stdev", 1, 0),
-    ("statistics", "stdev", 2, 0),
-    ("statistics", "variance", 1, 0),
-    ("statistics", "variance", 2, 0),
-    ("weakref", "WeakKeyDictionary", 1, 0),
-    ("weakref", "WeakSet", 1, 0),
-    ("weakref", "WeakValueDictionary", 1, 0),
-];
-
-const EXACT_ARITY_ITERABLE_DESCRIPTOR_CONSUMERS: &[(&str, &str, usize, usize)] = &[
-    ("array", "array.extend", 2, 1),
-    ("builtins", "bytearray.__init__", 2, 1),
-    ("builtins", "bytearray.extend", 2, 1),
-    ("builtins", "dict.__init__", 2, 1),
-    ("builtins", "dict.fromkeys", 1, 0),
-    ("builtins", "dict.fromkeys", 2, 0),
-    ("builtins", "dict.update", 2, 1),
-    ("builtins", "list.__init__", 2, 1),
-    ("builtins", "list.extend", 2, 1),
-    ("builtins", "set.__init__", 2, 1),
-    ("collections", "ChainMap.update", 2, 1),
-    ("collections", "Counter.__init__", 2, 1),
-    ("collections", "Counter.subtract", 2, 1),
-    ("collections", "Counter.update", 2, 1),
-    ("collections", "defaultdict.__init__", 3, 2),
-    ("collections", "defaultdict.update", 2, 1),
-    ("collections", "deque.__init__", 2, 1),
-    ("collections", "deque.extend", 2, 1),
-    ("collections", "deque.extendleft", 2, 1),
-    ("collections", "OrderedDict.__init__", 2, 1),
-    ("collections", "OrderedDict.update", 2, 1),
-    ("collections", "UserDict.__init__", 2, 1),
-    ("collections", "UserDict.update", 2, 1),
-    ("collections", "UserList.__init__", 2, 1),
-    ("collections", "UserList.extend", 2, 1),
-    ("weakref", "WeakKeyDictionary.update", 2, 1),
-    ("weakref", "WeakSet.update", 2, 1),
-    ("weakref", "WeakValueDictionary.update", 2, 1),
-];
-
 enum LimitError {
     OpcodeBudgetExceeded,
     Timeout,
@@ -3568,136 +3496,55 @@ impl<'a> ScanState<'a> {
         })
     }
 
+    // Match the callable and its positional shape together. Some consumers require
+    // an iterator itself, while others also propagate callbacks from itertools.tee.
     fn consumed_iterator_callable<'b>(
         module: &str,
         name: &str,
         arguments: &'b [StackValue],
     ) -> Option<&'b GlobalRef> {
-        Self::eager_call_iterator_consumed_callable(module, name, arguments)
-            .or_else(|| {
-                Self::itertools_eager_call_iterator_consumed_callable(module, name, arguments)
-            })
-            .or_else(|| Self::stdlib_eager_call_iterator_consumed_callable(module, name, arguments))
-            .or_else(|| Self::builtin_iterable_consumed_callable(module, name, arguments))
-            .or_else(|| Self::method_descriptor_iterable_consumed_callable(module, name, arguments))
-            .or_else(|| Self::operator_sequence_search_consumed_callable(module, name, arguments))
-            .or_else(|| Self::operator_protocol_consumed_callable(module, name, arguments))
-            .or_else(|| {
-                if !Self::is_next_call_iterator_consumer(module, name)
-                    || !(1..=2).contains(&arguments.len())
-                {
-                    return None;
-                }
-                let StackValue::CallIterator { callable } = arguments.first()? else {
-                    return None;
-                };
-                Some(callable)
-            })
-    }
-
-    fn eager_call_iterator_consumed_callable<'b>(
-        module: &str,
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        if Self::is_single_arg_eager_call_iterator_consumer(module, name) {
-            let [StackValue::CallIterator { callable }] = arguments else {
-                return None;
-            };
-            return Some(callable);
-        }
-        if !Self::is_deque_call_iterator_consumer(module, name)
-            || !(1..=2).contains(&arguments.len())
-        {
-            return None;
-        }
-        match arguments.first() {
-            Some(StackValue::CallIterator { callable }) => Some(callable),
-            _ => None,
-        }
-    }
-
-    fn is_single_arg_eager_call_iterator_consumer(module: &str, name: &str) -> bool {
-        matches!(
-            (module, name),
+        let module = match module {
+            "__builtin__" | "__builtins__" => "builtins",
+            "_operator" => "operator",
+            other => other,
+        };
+        let input = match (module, name, arguments) {
             (
-                "builtins" | "__builtin__" | "__builtins__",
-                "dict" | "frozenset" | "list" | "set" | "tuple"
+                "builtins",
+                "all" | "any" | "bytearray" | "bytes" | "dict" | "frozenset" | "list" | "max"
+                | "min" | "set" | "sorted" | "tuple",
+                [value],
             )
-        )
-    }
-
-    fn is_deque_call_iterator_consumer(module: &str, name: &str) -> bool {
-        matches!((module, name), ("collections", "deque"))
-    }
-
-    fn itertools_eager_call_iterator_consumed_callable<'b>(
-        module: &str,
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        if module != "itertools" {
-            return None;
-        }
-        match name {
-            "product" if !arguments.is_empty() => {
-                arguments.iter().find_map(Self::call_iterator_callable_ref)
+            | ("builtins", "sum" | "next", [value] | [value, _])
+            | ("collections", "deque", [value] | [value, _]) => {
+                return Self::direct_iterator_callable(value)
             }
-            "permutations" if (1..=2).contains(&arguments.len()) => {
-                arguments.first().and_then(Self::call_iterator_callable_ref)
-            }
-            "combinations" | "combinations_with_replacement" if arguments.len() == 2 => {
-                arguments.first().and_then(Self::call_iterator_callable_ref)
-            }
-            _ => None,
-        }
-    }
-
-    fn stdlib_eager_call_iterator_consumed_callable<'b>(
-        module: &str,
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        Self::exact_arity_consumed_callable(
-            EXACT_ARITY_STDLIB_EAGER_ITERABLE_CONSUMERS,
-            module,
-            name,
-            arguments,
-        )
-    }
-
-    fn builtin_iterable_consumed_callable<'b>(
-        module: &str,
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        if !matches!(module, "builtins" | "__builtin__" | "__builtins__") {
-            return None;
-        }
-        if Self::builtin_iterable_consumer_arity_matches(name, arguments.len()) {
-            if let Some(StackValue::CallIterator { callable }) = arguments.first() {
-                return Some(callable);
-            }
-        }
-        Self::builtin_join_consumed_callable(name, arguments)
-    }
-
-    fn method_descriptor_iterable_consumed_callable<'b>(
-        module: &str,
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        if let Some(callable) = Self::exact_arity_consumed_callable(
-            EXACT_ARITY_ITERABLE_DESCRIPTOR_CONSUMERS,
-            module,
-            name,
-            arguments,
-        ) {
-            return Some(callable);
-        }
-        match (module, name) {
             (
-                "builtins" | "__builtin__" | "__builtins__",
+                "builtins",
+                "str.join",
+                [StackValue::Text { .. } | StackValue::TextSpan { .. }, value],
+            ) => {
+                return Self::direct_iterator_callable(value);
+            }
+            ("builtins", "bytes.join", [separator, value])
+                if matches!(separator, StackValue::Bytes { .. })
+                    || Self::is_constructed_builtin(separator, "bytes") =>
+            {
+                return Self::direct_iterator_callable(value);
+            }
+            ("builtins", "bytearray.join", [separator, value])
+                if Self::is_constructed_builtin(separator, "bytearray") =>
+            {
+                return Self::direct_iterator_callable(value);
+            }
+
+            // Check eligible inputs in order, recording only the first callback.
+            ("itertools", "product", _)
+            | ("statistics", "fmean" | "harmonic_mean", [_] | [_, _]) => {
+                return arguments.iter().find_map(Self::call_iterator_callable_ref);
+            }
+            (
+                "builtins",
                 "frozenset.difference"
                 | "frozenset.intersection"
                 | "frozenset.isdisjoint"
@@ -3712,199 +3559,131 @@ impl<'a> ScanState<'a> {
                 | "set.symmetric_difference_update"
                 | "set.union"
                 | "set.update",
-            ) if arguments.len() >= 2 => arguments
-                .iter()
-                .skip(1)
-                .find_map(Self::call_iterator_callable_ref),
-            _ => None,
-        }
-    }
-
-    fn exact_arity_consumed_callable<'b>(
-        consumers: &[(&str, &str, usize, usize)],
-        module: &str,
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        consumers
-            .iter()
-            .filter(|(consumer_module, consumer_name, arity, _)| {
-                Self::consumer_module_matches(module, consumer_module)
-                    && *consumer_name == name
-                    && *arity == arguments.len()
-            })
-            .find_map(|(_, _, _, consumed_arg_index)| {
-                arguments
-                    .get(*consumed_arg_index)
-                    .and_then(Self::call_iterator_callable_ref)
-            })
-    }
-
-    fn consumer_module_matches(module: &str, expected: &str) -> bool {
-        if expected == "builtins" {
-            matches!(module, "builtins" | "__builtin__" | "__builtins__")
-        } else {
-            module == expected
-        }
-    }
-
-    fn operator_sequence_search_consumed_callable<'b>(
-        module: &str,
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        if !matches!(module, "operator" | "_operator")
-            || !matches!(name, "contains" | "countOf" | "indexOf")
-            || arguments.len() != 2
-        {
-            return None;
-        }
-        arguments.first().and_then(Self::call_iterator_callable_ref)
-    }
-
-    fn operator_protocol_consumed_callable<'b>(
-        module: &str,
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        if !matches!(module, "operator" | "_operator") {
-            return None;
-        }
-        match name {
-            "iadd" if arguments.len() == 2 => {
-                if !Self::is_operator_sequence_add_receiver(arguments.first()) {
-                    return None;
-                }
-                arguments.get(1).and_then(Self::call_iterator_callable_ref)
+                [_, inputs @ ..],
+            ) => {
+                return inputs.iter().find_map(Self::call_iterator_callable_ref);
             }
-            "iconcat" if arguments.len() == 2 => {
-                if !Self::is_operator_sequence_concat_receiver(arguments.first()) {
-                    return None;
-                }
-                arguments.get(1).and_then(Self::call_iterator_callable_ref)
-            }
-            "ior" if arguments.len() == 2 => {
-                if !Self::is_operator_mapping_update_receiver(arguments.first()) {
-                    return None;
-                }
-                arguments.get(1).and_then(Self::call_iterator_callable_ref)
-            }
-            "setitem" if arguments.len() == 3 => {
-                if !Self::is_operator_slice_assignment_receiver(arguments.first())
-                    || !Self::is_constructed_builtin_instance(arguments.get(1), "slice")
-                {
-                    return None;
-                }
-                arguments.get(2).and_then(Self::call_iterator_callable_ref)
-            }
-            _ => None,
-        }
-    }
 
-    fn builtin_iterable_consumer_arity_matches(name: &str, argument_count: usize) -> bool {
-        match name {
-            "all" | "any" | "max" | "min" | "sorted" => argument_count == 1,
-            "bytearray" | "bytes" => argument_count == 1,
-            "sum" => (1..=2).contains(&argument_count),
-            _ => false,
-        }
-    }
+            ("operator", "contains" | "countOf" | "indexOf", [value, _])
+            | ("itertools", "permutations", [value] | [value, _])
+            | ("itertools", "combinations" | "combinations_with_replacement", [value, _])
+            | ("collections", "Counter" | "OrderedDict" | "UserDict" | "UserList", [value])
+            | ("math", "fsum" | "prod", [value])
+            | (
+                "statistics",
+                "geometric_mean" | "mean" | "median" | "median_high" | "median_low" | "mode"
+                | "multimode" | "quantiles",
+                [value],
+            )
+            | (
+                "statistics",
+                "median_grouped" | "pstdev" | "pvariance" | "stdev" | "variance",
+                [value] | [value, _],
+            )
+            | ("weakref", "WeakKeyDictionary" | "WeakSet" | "WeakValueDictionary", [value])
+            | ("builtins", "dict.fromkeys", [value] | [value, _]) => value,
 
-    fn builtin_join_consumed_callable<'b>(
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        if arguments.len() != 2 {
-            return None;
-        }
-        let receiver = arguments.first();
-        let receiver_matches = match name {
-            "str.join" => matches!(
-                receiver,
-                Some(StackValue::Text { .. } | StackValue::TextSpan { .. })
-            ),
-            "bytes.join" => Self::is_bytes_like_argument(receiver),
-            "bytearray.join" => Self::is_constructed_builtin_instance(receiver, "bytearray"),
-            _ => false,
+            ("array", "array" | "array.extend", [_, value])
+            | ("heapq", "nlargest" | "nsmallest", [_, value] | [_, value, _])
+            | (
+                "builtins",
+                "bytearray.__init__" | "bytearray.extend" | "dict.__init__" | "dict.update"
+                | "list.__init__" | "list.extend" | "set.__init__",
+                [_, value],
+            )
+            | (
+                "collections",
+                "ChainMap.update"
+                | "Counter.__init__"
+                | "Counter.subtract"
+                | "Counter.update"
+                | "defaultdict.update"
+                | "deque.__init__"
+                | "deque.extend"
+                | "deque.extendleft"
+                | "OrderedDict.__init__"
+                | "OrderedDict.update"
+                | "UserDict.__init__"
+                | "UserDict.update"
+                | "UserList.__init__"
+                | "UserList.extend",
+                [_, value],
+            )
+            | (
+                "weakref",
+                "WeakKeyDictionary.update" | "WeakSet.update" | "WeakValueDictionary.update",
+                [_, value],
+            )
+            | ("collections", "defaultdict.__init__", [_, _, value]) => value,
+
+            ("operator", "iadd" | "iconcat" | "ior", [receiver, value])
+                if Self::operator_consumes_iterator(name, receiver) =>
+            {
+                value
+            }
+            ("operator", "setitem", [receiver, index, value])
+                if Self::operator_consumes_iterator(name, receiver)
+                    && Self::is_constructed_builtin(index, "slice") =>
+            {
+                value
+            }
+            _ => return None,
         };
-        if !receiver_matches {
-            return None;
-        }
-        match arguments.get(1) {
-            Some(StackValue::CallIterator { callable }) => Some(callable),
+        Self::call_iterator_callable_ref(input)
+    }
+
+    fn direct_iterator_callable(value: &StackValue) -> Option<&GlobalRef> {
+        match value {
+            StackValue::CallIterator { callable } => Some(callable),
             _ => None,
         }
     }
 
-    fn is_bytes_like_argument(value: Option<&StackValue>) -> bool {
-        matches!(value, Some(StackValue::Bytes { .. }))
-            || Self::is_constructed_builtin_instance(value, "bytes")
+    fn is_constructed_builtin(value: &StackValue, name: &str) -> bool {
+        matches!(value, StackValue::Constructed { reference, .. }
+            if !reference.malformed && reference.name == name &&
+            matches!(reference.module.as_str(), "builtins" | "__builtin__" | "__builtins__"))
     }
 
-    fn is_constructed_builtin_instance(value: Option<&StackValue>, name: &str) -> bool {
-        match value {
-            Some(StackValue::Constructed { reference, .. }) if !reference.malformed => {
+    fn operator_consumes_iterator(name: &str, receiver: &StackValue) -> bool {
+        // The same operator dispatches differently for sequences and mappings.
+        let collection = match receiver {
+            StackValue::Constructed { reference, .. }
+            | StackValue::MappingWrapper { reference, .. }
+                if !reference.malformed && reference.module == "collections" =>
+            {
+                Some(reference.name.as_str())
+            }
+            _ => None,
+        };
+        match name {
+            "iadd" | "iconcat" | "setitem" => {
                 matches!(
-                    reference.module.as_str(),
-                    "builtins" | "__builtin__" | "__builtins__"
-                ) && reference.name == name
+                    receiver,
+                    StackValue::Primitive {
+                        type_name: "list",
+                        ..
+                    }
+                ) || Self::is_constructed_builtin(receiver, "list")
+                    || (name != "setitem" && collection == Some("deque"))
+                    || (name != "iconcat" && collection == Some("UserList"))
+                    || (name == "setitem" && Self::is_constructed_builtin(receiver, "bytearray"))
+            }
+            "ior" => {
+                matches!(
+                    receiver,
+                    StackValue::Primitive {
+                        type_name: "dict",
+                        ..
+                    } | StackValue::TrackedDict { .. }
+                ) || Self::is_constructed_builtin(receiver, "dict")
+                    || matches!(
+                        collection,
+                        Some("ChainMap" | "defaultdict" | "OrderedDict" | "UserDict")
+                    )
             }
             _ => false,
         }
-    }
-
-    fn is_builtin_container_argument(value: Option<&StackValue>, name: &str) -> bool {
-        matches!(
-            value,
-            Some(StackValue::Primitive { type_name, .. }) if *type_name == name
-        ) || (name == "dict" && matches!(value, Some(StackValue::TrackedDict { .. })))
-            || Self::is_constructed_builtin_instance(value, name)
-    }
-
-    fn is_constructed_stdlib_instance(
-        value: Option<&StackValue>,
-        module: &str,
-        name: &str,
-    ) -> bool {
-        match value {
-            Some(
-                StackValue::Constructed { reference, .. }
-                | StackValue::MappingWrapper { reference, .. },
-            ) if !reference.malformed => reference.module == module && reference.name == name,
-            _ => false,
-        }
-    }
-
-    fn is_operator_sequence_add_receiver(value: Option<&StackValue>) -> bool {
-        Self::is_builtin_container_argument(value, "list")
-            || Self::is_constructed_stdlib_instance(value, "collections", "deque")
-            || Self::is_constructed_stdlib_instance(value, "collections", "UserList")
-    }
-
-    fn is_operator_sequence_concat_receiver(value: Option<&StackValue>) -> bool {
-        Self::is_builtin_container_argument(value, "list")
-            || Self::is_constructed_stdlib_instance(value, "collections", "deque")
-    }
-
-    fn is_operator_slice_assignment_receiver(value: Option<&StackValue>) -> bool {
-        Self::is_builtin_container_argument(value, "list")
-            || Self::is_constructed_builtin_instance(value, "bytearray")
-            || Self::is_constructed_stdlib_instance(value, "collections", "UserList")
-    }
-
-    fn is_operator_mapping_update_receiver(value: Option<&StackValue>) -> bool {
-        Self::is_builtin_container_argument(value, "dict")
-            || Self::is_constructed_stdlib_instance(value, "collections", "ChainMap")
-            || Self::is_constructed_stdlib_instance(value, "collections", "defaultdict")
-            || Self::is_constructed_stdlib_instance(value, "collections", "OrderedDict")
-            || Self::is_constructed_stdlib_instance(value, "collections", "UserDict")
-    }
-
-    fn is_next_call_iterator_consumer(module: &str, name: &str) -> bool {
-        matches!(
-            (module, name),
-            ("builtins" | "__builtin__" | "__builtins__", "next")
-        )
     }
 
     fn is_defaultdict_factory_lookup(module: &str, name: &str) -> bool {
@@ -4097,13 +3876,21 @@ impl<'a> ScanState<'a> {
             ("builtins", "iter", [callback, _]) | ("tokenize", "generate_tokens", [callback]) => {
                 Self::callable_reference_from_value(Some(callback))
             }
-            ("builtins", _, _) => {
-                Self::builtins_lazy_call_iterator_wrapper_callable(name, arguments)
+            ("builtins", "iter", [input])
+            | ("builtins", "enumerate", [input] | [input, _])
+            | ("itertools", "cycle" | "pairwise", [input])
+            | ("itertools", "batched", [input, _] | [input, _, _])
+            | ("itertools", "islice", [input, _] | [input, _, _] | [input, _, _, _]) => {
+                Self::call_iterator_callable(input)
             }
-            ("itertools", _, _) => {
-                Self::itertools_lazy_call_iterator_wrapper_callable(name, arguments)
+            ("builtins", "zip", _)
+            | ("itertools", "chain" | "zip_longest", _)
+            | ("itertools", "compress", [_, _])
+            | ("heapq", "merge", _) => arguments.iter().find_map(Self::call_iterator_callable),
+            ("itertools", "chain.from_iterable", [StackValue::Tuple(items)]) => {
+                items.iter().find_map(Self::call_iterator_callable)
             }
-            ("heapq", "merge", [_, ..]) => arguments.iter().find_map(Self::call_iterator_callable),
+            ("itertools", "chain.from_iterable", [input]) => Self::call_iterator_callable(input),
             _ => None,
         };
         if let Some(callable) = iterator_callable {
@@ -4213,53 +4000,6 @@ impl<'a> ScanState<'a> {
         })
     }
 
-    fn builtins_lazy_call_iterator_wrapper_callable(
-        name: &str,
-        arguments: &[StackValue],
-    ) -> Option<GlobalRef> {
-        match name {
-            "iter" if arguments.len() == 1 => {
-                arguments.first().and_then(Self::call_iterator_callable)
-            }
-            "enumerate" if (1..=2).contains(&arguments.len()) => {
-                arguments.first().and_then(Self::call_iterator_callable)
-            }
-            "zip" => arguments.iter().find_map(Self::call_iterator_callable),
-            _ => None,
-        }
-    }
-
-    fn itertools_lazy_call_iterator_wrapper_callable(
-        name: &str,
-        arguments: &[StackValue],
-    ) -> Option<GlobalRef> {
-        match name {
-            "batched" if (2..=3).contains(&arguments.len()) => {
-                arguments.first().and_then(Self::call_iterator_callable)
-            }
-            "chain" => arguments.iter().find_map(Self::call_iterator_callable),
-            "compress" if arguments.len() == 2 => {
-                arguments.iter().find_map(Self::call_iterator_callable)
-            }
-            "cycle" if arguments.len() == 1 => {
-                arguments.first().and_then(Self::call_iterator_callable)
-            }
-            "islice" if (2..=4).contains(&arguments.len()) => {
-                arguments.first().and_then(Self::call_iterator_callable)
-            }
-            "pairwise" if arguments.len() == 1 => {
-                arguments.first().and_then(Self::call_iterator_callable)
-            }
-            "zip_longest" if !arguments.is_empty() => {
-                arguments.iter().find_map(Self::call_iterator_callable)
-            }
-            "chain.from_iterable" if arguments.len() == 1 => arguments
-                .first()
-                .and_then(Self::call_iterator_callable_or_tuple_item),
-            _ => None,
-        }
-    }
-
     fn call_iterator_callable(value: &StackValue) -> Option<GlobalRef> {
         Self::call_iterator_callable_ref(value).cloned()
     }
@@ -4270,13 +4010,6 @@ impl<'a> ScanState<'a> {
             | StackValue::CallIteratorTuple { callable, .. } => Some(callable),
             _ => None,
         }
-    }
-
-    fn call_iterator_callable_or_tuple_item(value: &StackValue) -> Option<GlobalRef> {
-        Self::call_iterator_callable(value).or_else(|| match value {
-            StackValue::Tuple(items) => items.iter().find_map(Self::call_iterator_callable),
-            _ => None,
-        })
     }
 
     fn tee_item_count(arguments: &[StackValue]) -> Option<usize> {
@@ -6853,6 +6586,31 @@ mod tests {
     };
     use crate::report::{detail_string, detail_usize};
     use std::time::Duration;
+
+    #[test]
+    fn iterator_callback_selection_respects_input_shape_and_argument_order() {
+        let first = StackValue::CallIterator {
+            callable: GlobalRef::new("builtins".into(), "help".into(), 4),
+        };
+        let second = StackValue::CallIteratorTuple {
+            callable: GlobalRef::new("os".into(), "system".into(), 10),
+            item_count: Some(2),
+        };
+        let position = |module: &str, name: &str, inputs: &[StackValue]| {
+            ScanState::consumed_iterator_callable(module, name, inputs).map(|r| r.position)
+        };
+
+        // A tee tuple is not itself an iterator for next. When several arguments
+        // may supply a callback, keep the first eligible one and skip receivers.
+        let inputs = [first, second];
+        assert_eq!(position("__builtin__", "next", &inputs), Some(4));
+        assert_eq!(position("__builtin__", "next", &inputs[1..]), None);
+        assert_eq!(position("statistics", "fmean", &inputs), Some(4));
+        assert_eq!(position("builtins", "set.union", &inputs), Some(10));
+        assert_eq!(position("builtins", "str.join", &inputs), None);
+        assert_eq!(position("other", "list", &inputs[..1]), None);
+        assert_eq!(position("builtins", "list", &inputs), None);
+    }
 
     #[test]
     fn regex_callbacks_only_rule_out_definite_mismatches() {
