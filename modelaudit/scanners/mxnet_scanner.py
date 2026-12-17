@@ -199,7 +199,7 @@ class MXNetScanner(BaseScanner):
         prefix = "MXNet Symbol" if symbol else "MXNet Params"
         reason = "mxnet_symbol" if symbol else "mxnet_params"
         try:
-            data, truncated = self._read_bounded_bytes(Path(path), limit)
+            data, truncated = self._read_bounded_bytes(path, limit)
         except OSError as exc:
             context = " during overlap analysis" if kind == "overlap" else ""
             self._incomplete(
@@ -401,7 +401,8 @@ class MXNetScanner(BaseScanner):
                 size_bytes=len(raw_bytes),
                 minimum_expected_bytes=MIN_PARAMS_SIZE_BYTES,
             )
-        self.scan_params_content_security(path, raw_bytes, result)
+        self._scan_params_signatures(path, raw_bytes, result)
+        self._scan_params_text_payloads(path, raw_bytes, result)
         return True
 
     def scan_parsed_symbol_security(self, path: str, payload: dict[str, Any], result: ScanResult) -> None:
@@ -628,7 +629,7 @@ class MXNetScanner(BaseScanner):
                 )
 
     @staticmethod
-    def _read_bounded_bytes(path: Path, max_bytes: int) -> tuple[bytes, bool]:
+    def _read_bounded_bytes(path: str, max_bytes: int) -> tuple[bytes, bool]:
         with open(path, "rb") as handle:
             data = handle.read(max_bytes + 1)
         if len(data) > max_bytes:
