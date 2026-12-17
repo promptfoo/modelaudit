@@ -17,7 +17,7 @@ def test_console_progress_never_contacts_external_hosts(tmp_path: Path, monkeypa
     model = tmp_path / "model.pkl"
     model.write_bytes(b"\x80\x02N.")
     with patch("socket.getaddrinfo") as resolve, patch("socket.socket.connect") as connect:
-        result = CliRunner().invoke(cli, ["scan", "--no-cache", "--progress", str(model)])
+        result = CliRunner().invoke(cli, ["scan", "--no-cache", "--progress", "--format", "text", str(model)])
 
     assert result.exit_code == 0, result.output
     assert "model.pkl" in result.stdout and "100.0%" in result.stdout
