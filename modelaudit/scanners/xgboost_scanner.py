@@ -30,11 +30,10 @@ from typing import Any, ClassVar, cast
 from ..scanner_selection import add_scanner_selection_skip_check, policy_from_config
 from ..utils.file.detection import (
     _classify_initial_pickle_security_signal,
-    has_jax_json_checkpoint_structure,
-    huggingface_tokenizer_json_has_jax_route_evidence,
     is_huggingface_tokenizer_json_file,
     is_sentencepiece_model_proto_file,
 )
+from ._json_overlap import scan_json_overlaps
 from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, IssueSeverity, ScanResult
 
 # Precompiled regex patterns for performance
@@ -557,7 +556,7 @@ class XGBoostScanner(BaseScanner):
             )
 
             self.scan_parsed_json_security(path, model_data, result)
-            self._scan_filename_owned_json_overlap(path, result, model_data)
+            scan_json_overlaps(path, result, self.config, model_data, from_xgboost=True)
             self._record_duplicate_mxnet_root_keys(duplicate_mxnet_root_keys, result, path)
             self._record_mxnet_symbol_overlap(
                 model_data,
@@ -578,7 +577,7 @@ class XGBoostScanner(BaseScanner):
                 why="Malformed JSON may indicate file corruption or crafted exploit",
             )
             self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["json_parse_failed"])
-            self._scan_filename_owned_json_overlap(path, result)
+            scan_json_overlaps(path, result, self.config, from_xgboost=True)
         except OSError as e:
             self._record_read_failure(path, result, e)
         except Exception as e:
@@ -591,7 +590,7 @@ class XGBoostScanner(BaseScanner):
                 details={"exception": str(e)},
             )
             self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["json_analysis_failed"])
-            self._scan_filename_owned_json_overlap(path, result)
+            scan_json_overlaps(path, result, self.config, from_xgboost=True)
 
     def _compose_content_routed_mxnet_params_security(self, path: str, result: ScanResult) -> bool:
         """Preserve raw params checks before JSON decoding can fail or shadow content."""
@@ -619,83 +618,6 @@ class XGBoostScanner(BaseScanner):
         """Apply XGBoost JSON-specific security checks to an already parsed overlap."""
         self._validate_xgboost_json_schema(data, result, path)
         self._check_json_for_malicious_content(data, result, path)
-
-    def _merge_filename_owned_result(self, result: ScanResult, owner_result: ScanResult) -> None:
-        """Merge an owner scan without dropping existing incomplete-coverage reasons."""
-        existing_reasons = list(result.metadata.get("scan_outcome_reasons", []))
-        result.merge(owner_result)
-        for reason in existing_reasons:
-            self._mark_inconclusive_scan_result(result, reason)
-
-    def _scan_filename_owned_json_overlap(
-        self,
-        path: str,
-        result: ScanResult,
-        parsed_payload: object | None = None,
-    ) -> None:
-        """Preserve additional JSON analyses for XGBoost-shaped content."""
-        from .jax_checkpoint_scanner import (
-            JAX_SKIP_JINJA_JSON_OVERLAP_CONFIG_KEY,
-            JAX_SKIP_XGBOOST_JSON_OVERLAP_CONFIG_KEY,
-            JaxCheckpointScanner,
-        )
-        from .jinja2_template_scanner import JINJA_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY, Jinja2TemplateScanner
-        from .manifest_scanner import ManifestScanner
-
-        scanner_selection = policy_from_config(self.config)
-        jax_overlap_handled = False
-        has_jax_overlap = parsed_payload is not None and has_jax_json_checkpoint_structure(parsed_payload)
-        if parsed_payload is None:
-            has_jax_overlap = huggingface_tokenizer_json_has_jax_route_evidence(path)
-        if self.config.get(XGBOOST_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY) is not True and has_jax_overlap:
-            jax_overlap_handled = True
-            if scanner_selection.allows("jax_checkpoint"):
-                jax_config = dict(self.config)
-                jax_config[JAX_SKIP_JINJA_JSON_OVERLAP_CONFIG_KEY] = True
-                jax_config[JAX_SKIP_XGBOOST_JSON_OVERLAP_CONFIG_KEY] = True
-                self._merge_filename_owned_result(result, JaxCheckpointScanner(config=jax_config).scan(path))
-            elif scanner_selection.active:
-                add_scanner_selection_skip_check(
-                    result,
-                    path,
-                    "jax_checkpoint",
-                    scanner_selection,
-                    context="overlapping JAX JSON analysis",
-                )
-        manifest_covered_templates = False
-        if ManifestScanner.can_handle(path):
-            if scanner_selection.allows("manifest"):
-                manifest_result = ManifestScanner(config=self.config).scan(path)
-                self._merge_filename_owned_result(result, manifest_result)
-                manifest_covered_templates = manifest_result.metadata.get("analysis_incomplete") is not True
-            elif scanner_selection.active:
-                add_scanner_selection_skip_check(
-                    result,
-                    path,
-                    "manifest",
-                    scanner_selection,
-                    context="overlapping manifest JSON analysis",
-                )
-        if (
-            self.config.get(XGBOOST_SKIP_JINJA_JSON_OVERLAP_CONFIG_KEY) is not True
-            and not manifest_covered_templates
-            and Jinja2TemplateScanner.can_handle(path)
-        ):
-            if scanner_selection.allows("jinja2_template"):
-                jinja_config = dict(self.config)
-                if jax_overlap_handled:
-                    jinja_config[JINJA_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY] = True
-                else:
-                    jinja_config[JAX_SKIP_XGBOOST_JSON_OVERLAP_CONFIG_KEY] = True
-                self._merge_filename_owned_result(result, Jinja2TemplateScanner(config=jinja_config).scan(path))
-            elif scanner_selection.active:
-                add_scanner_selection_skip_check(
-                    result,
-                    path,
-                    "jinja2_template",
-                    scanner_selection,
-                    context="overlapping Jinja JSON analysis",
-                )
 
     def _record_duplicate_mxnet_root_keys(self, duplicate_keys: set[str], result: ScanResult, path: str) -> None:
         """Fail closed when JSON key shadowing can discard MXNet graph content."""
