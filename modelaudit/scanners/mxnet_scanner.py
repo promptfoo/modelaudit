@@ -5,9 +5,10 @@ from __future__ import annotations
 import base64
 import json
 import re
+from collections.abc import Iterator
 from io import BytesIO
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from modelaudit.detectors.suspicious_symbols import EXECUTABLE_SIGNATURES
 from modelaudit.scanner_selection import add_scanner_selection_skip_check, policy_from_config
@@ -170,82 +171,82 @@ class MXNetScanner(BaseScanner):
         self.current_file_path = path
         self.add_file_integrity_check(path, result)
 
-        suffix = Path(path).suffix.lower()
-        analysis_complete = True
-
-        if suffix == ".params":
-            symbol_route = detect_mxnet_symbol_content_route(path)
-            if symbol_route in {"mxnet", MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT}:
-                analysis_complete = self._scan_symbol_graph(path, result)
-            else:
-                analysis_complete = self._scan_params_blob(path, result)
+        if Path(path).suffix.lower() == ".params" and detect_mxnet_symbol_content_route(path) not in {
+            "mxnet",
+            MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT,
+        }:
+            analysis_complete = self._scan_params_blob(path, result)
         else:
             analysis_complete = self._scan_symbol_graph(path, result)
 
-        self._finish_mxnet_result(result, analysis_complete=analysis_complete)
+        # Incomplete coverage alone fails closed. Keep any recovered warnings actionable.
+        complete = analysis_complete and result.metadata.get("scan_outcome") != INCONCLUSIVE_SCAN_OUTCOME
+        result.finish(success=not result.has_errors and (complete or result.has_warnings))
         return result
 
-    def _mark_inconclusive_scan_result(self, result: ScanResult, reason: str) -> None:
-        """Mark MXNet analysis as incomplete for aggregate exit-code handling."""
+    @staticmethod
+    def _incomplete(path: str, result: ScanResult, reason: str, name: str, message: str, **details: Any) -> None:
+        """Keep failed checks and aggregate exit-code handling in sync."""
+        result.add_check(name, False, message, IssueSeverity.INFO, path, details=details)
         BaseScanner._mark_inconclusive_reason_first(result, reason, INCONCLUSIVE_SCAN_OUTCOME)
 
-    def _finish_mxnet_result(self, result: ScanResult, *, analysis_complete: bool) -> None:
-        """Fail closed for incomplete MXNet scans unless security findings were recovered."""
-        # Return True when the result includes WARNING/CRITICAL findings.
-        has_security_findings = any(
-            issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in result.issues
-        )
-        if result.metadata.get("scan_outcome") == INCONCLUSIVE_SCAN_OUTCOME and not has_security_findings:
-            result.finish(success=False)
-            return
+    def _read_artifact(
+        self, path: str, result: ScanResult, kind: Literal["symbol", "params", "overlap"]
+    ) -> bytes | None:
+        symbol = kind == "symbol"
+        limit = MAX_SYMBOL_READ_BYTES if symbol else MAX_PARAMS_READ_BYTES
+        label = "Symbol graph" if symbol else "Params blob"
+        prefix = "MXNet Symbol" if symbol else "MXNet Params"
+        reason = "mxnet_symbol" if symbol else "mxnet_params"
+        try:
+            data, truncated = self._read_bounded_bytes(Path(path), limit)
+        except OSError as exc:
+            context = " during overlap analysis" if kind == "overlap" else ""
+            self._incomplete(
+                path,
+                result,
+                f"{reason}_read_failed",
+                f"{prefix} Read",
+                f"Failed to read MXNet {label.lower()}{context}: {exc!s}",
+                exception=str(exc),
+                exception_type=type(exc).__name__,
+                analysis_incomplete=True,
+                scan_outcome_reason=f"{reason}_read_failed",
+            )
+            return None
 
-        result.finish(success=(not result.has_errors) and (analysis_complete or has_security_findings))
+        # An overlapping format owns the size checks and byte accounting.
+        if kind == "overlap":
+            return data
+        result.bytes_scanned += len(data)
+        if truncated:
+            self._incomplete(
+                path,
+                result,
+                f"{reason}_truncated",
+                f"{prefix} Size Guard",
+                f"{label} exceeded bounded read size ({limit} bytes); scanned prefix only",
+                max_bytes=limit,
+            )
+        if not data:
+            self._incomplete(
+                path,
+                result,
+                f"{reason}_empty",
+                "MXNet Symbol Parse" if symbol else "MXNet Params Corruption Check",
+                f"MXNet {label.lower()} is empty",
+            )
+        return data
 
     def _scan_symbol_graph(self, path: str, result: ScanResult) -> bool:
-        path_obj = Path(path)
-        try:
-            raw_bytes, truncated = self._read_bounded_bytes(path_obj, MAX_SYMBOL_READ_BYTES)
-        except OSError as exc:
-            result.add_check(
-                name="MXNet Symbol Read",
-                passed=False,
-                message=f"Failed to read MXNet symbol graph: {exc!s}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "exception": str(exc),
-                    "exception_type": type(exc).__name__,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "mxnet_symbol_read_failed",
-                },
-            )
-            self._mark_inconclusive_scan_result(result, "mxnet_symbol_read_failed")
+        raw_bytes = self._read_artifact(path, result, "symbol")
+        if raw_bytes is None:
             return False
-
-        result.bytes_scanned += len(raw_bytes)
-        if truncated:
-            result.add_check(
-                name="MXNet Symbol Size Guard",
-                passed=False,
-                message=f"Symbol graph exceeded bounded read size ({MAX_SYMBOL_READ_BYTES} bytes); scanned prefix only",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={"max_bytes": MAX_SYMBOL_READ_BYTES},
-            )
-            self._mark_inconclusive_scan_result(result, "mxnet_symbol_truncated")
-
         if not raw_bytes:
-            result.add_check(
-                name="MXNet Symbol Parse",
-                passed=False,
-                message="MXNet symbol graph is empty",
-                severity=IssueSeverity.INFO,
-                location=path,
-            )
-            self._mark_inconclusive_scan_result(result, "mxnet_symbol_empty")
             scan_json_overlaps(path, result, self.config, from_xgboost=False)
             return False
 
+        path_obj = Path(path)
         if path_obj.suffix.lower() == ".params":
             self.scan_params_content_security(path, raw_bytes, result)
 
@@ -255,27 +256,26 @@ class MXNetScanner(BaseScanner):
         try:
             payload = json.loads(raw_bytes.decode("utf-8-sig"))
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError, TypeError) as exc:
-            result.add_check(
-                name="MXNet Symbol Parse",
-                passed=False,
-                message=f"Invalid MXNet symbol JSON: {exc!s}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={"exception": str(exc), "exception_type": type(exc).__name__},
+            self._incomplete(
+                path,
+                result,
+                "mxnet_symbol_parse_failed",
+                "MXNet Symbol Parse",
+                f"Invalid MXNet symbol JSON: {exc!s}",
+                exception=str(exc),
+                exception_type=type(exc).__name__,
             )
-            self._mark_inconclusive_scan_result(result, "mxnet_symbol_parse_failed")
             scan_json_overlaps(path, result, self.config, from_xgboost=False)
             return False
 
         if not has_mxnet_symbol_graph_structure(payload):
-            result.add_check(
-                name="MXNet Symbol Structure",
-                passed=False,
-                message="Symbol file does not match expected MXNet graph contract",
-                severity=IssueSeverity.INFO,
-                location=path,
+            self._incomplete(
+                path,
+                result,
+                "mxnet_symbol_invalid_structure",
+                "MXNet Symbol Structure",
+                "Symbol file does not match expected MXNet graph contract",
             )
-            self._mark_inconclusive_scan_result(result, "mxnet_symbol_invalid_structure")
             scan_json_overlaps(path, result, self.config, from_xgboost=False)
             return False
 
@@ -297,9 +297,7 @@ class MXNetScanner(BaseScanner):
                 details={"expected_pattern": f"{path_obj.stem[:-7]}-<epoch>.params"},
             )
 
-        self._scan_graph_references(path, payload, result)
-        self._scan_operator_names_for_cve_2022_24294(path, payload, result)
-        self._scan_graph_metadata_payloads(path, payload, result)
+        self.scan_parsed_symbol_security(path, payload, result)
         self._scan_xgboost_overlap(path, payload, result)
         scan_json_overlaps(path, result, self.config, payload, from_xgboost=False)
         return True
@@ -313,25 +311,16 @@ class MXNetScanner(BaseScanner):
         """Fail closed when JSON decoding could hide MXNet graph root content."""
         if duplicate_keys:
             reason = "mxnet_symbol_duplicate_root_keys"
-            result.add_check(
-                name="MXNet Symbol JSON Analysis",
-                passed=False,
-                message="Symbol graph contains duplicate root graph keys; shadowed content cannot be safely analyzed",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": reason,
-                    "duplicate_root_keys": sorted(duplicate_keys),
-                },
+            self._incomplete(
+                path,
+                result,
+                reason,
+                "MXNet Symbol JSON Analysis",
+                "Symbol graph contains duplicate root graph keys; shadowed content cannot be safely analyzed",
+                analysis_incomplete=True,
+                scan_outcome_reason=reason,
+                duplicate_root_keys=sorted(duplicate_keys),
             )
-            self._mark_inconclusive_scan_result(result, reason)
-
-    def scan_parsed_symbol_security(self, path: str, payload: dict[str, Any], result: ScanResult) -> None:
-        """Apply MXNet symbol-specific security checks to an already parsed overlap."""
-        self._scan_graph_references(path, payload, result)
-        self._scan_operator_names_for_cve_2022_24294(path, payload, result)
-        self._scan_graph_metadata_payloads(path, payload, result)
 
     def scan_params_content_security(self, path: str, raw_bytes: bytes, result: ScanResult) -> None:
         """Apply bounded byte-level params checks on a content-routed overlap."""
@@ -340,29 +329,10 @@ class MXNetScanner(BaseScanner):
 
     def scan_params_file_security(self, path: str, result: ScanResult) -> None:
         """Read and apply bounded params checks when another scanner owns routing."""
-        if Path(path).suffix.lower() != ".params":
-            return
-
-        try:
-            raw_bytes, _ = self._read_bounded_bytes(Path(path), MAX_PARAMS_READ_BYTES)
-        except OSError as exc:
-            result.add_check(
-                name="MXNet Params Read",
-                passed=False,
-                message=f"Failed to read MXNet params blob during overlap analysis: {exc!s}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "exception": str(exc),
-                    "exception_type": type(exc).__name__,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "mxnet_params_read_failed",
-                },
-            )
-            self._mark_inconclusive_scan_result(result, "mxnet_params_read_failed")
-            return
-
-        self.scan_params_content_security(path, raw_bytes, result)
+        if Path(path).suffix.lower() == ".params":
+            data = self._read_artifact(path, result, "overlap")
+            if data is not None:
+                self.scan_params_content_security(path, data, result)
 
     def _scan_xgboost_overlap(self, path: str, payload: dict[str, Any], result: ScanResult) -> None:
         """Run XGBoost checks when a filename-owned symbol is also XGBoost JSON."""
@@ -418,74 +388,47 @@ class MXNetScanner(BaseScanner):
                 details={"expected_file": str(symbol_path)},
             )
 
-        try:
-            raw_bytes, truncated = self._read_bounded_bytes(path_obj, MAX_PARAMS_READ_BYTES)
-        except OSError as exc:
-            result.add_check(
-                name="MXNet Params Read",
-                passed=False,
-                message=f"Failed to read MXNet params blob: {exc!s}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "exception": str(exc),
-                    "exception_type": type(exc).__name__,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "mxnet_params_read_failed",
-                },
-            )
-            self._mark_inconclusive_scan_result(result, "mxnet_params_read_failed")
-            return False
-
-        result.bytes_scanned += len(raw_bytes)
-
-        if truncated:
-            result.add_check(
-                name="MXNet Params Size Guard",
-                passed=False,
-                message=f"Params blob exceeded bounded read size ({MAX_PARAMS_READ_BYTES} bytes); scanned prefix only",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={"max_bytes": MAX_PARAMS_READ_BYTES},
-            )
-            self._mark_inconclusive_scan_result(result, "mxnet_params_truncated")
-
+        raw_bytes = self._read_artifact(path, result, "params")
         if not raw_bytes:
-            result.add_check(
-                name="MXNet Params Corruption Check",
-                passed=False,
-                message="MXNet params blob is empty",
-                severity=IssueSeverity.INFO,
-                location=path,
-            )
-            self._mark_inconclusive_scan_result(result, "mxnet_params_empty")
             return False
-
         if len(raw_bytes) < MIN_PARAMS_SIZE_BYTES:
-            result.add_check(
-                name="MXNet Params Corruption Check",
-                passed=False,
-                message="MXNet params blob appears truncated (unexpectedly small payload)",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={"size_bytes": len(raw_bytes), "minimum_expected_bytes": MIN_PARAMS_SIZE_BYTES},
+            self._incomplete(
+                path,
+                result,
+                "mxnet_params_truncated",
+                "MXNet Params Corruption Check",
+                "MXNet params blob appears truncated (unexpectedly small payload)",
+                size_bytes=len(raw_bytes),
+                minimum_expected_bytes=MIN_PARAMS_SIZE_BYTES,
             )
-            self._mark_inconclusive_scan_result(result, "mxnet_params_truncated")
-
-        self._scan_params_signatures(path, raw_bytes, result)
-        self._scan_params_text_payloads(path, raw_bytes, result)
+        self.scan_params_content_security(path, raw_bytes, result)
         return True
 
-    def _scan_graph_references(self, path: str, payload: dict[str, Any], result: ScanResult) -> None:
+    def scan_parsed_symbol_security(self, path: str, payload: dict[str, Any], result: ScanResult) -> None:
+        """Check references and operators before metadata on both owned and overlapping graphs."""
         nodes = payload.get("nodes")
         if not isinstance(nodes, list):
-            return
-
+            nodes = []
+        count = 0
+        findings: list[dict[str, Any]] = []
         for index, raw_node in enumerate(nodes):
             if not isinstance(raw_node, dict):
                 continue
             node_name = str(raw_node.get("name", f"node_{index}"))
             op_name = str(raw_node.get("op", "")).strip()
+            if self._is_cve_2022_24294_operator_name(op_name):
+                count += 1
+                if count <= 10:
+                    findings.append(
+                        {
+                            "node_name": node_name,
+                            "op_name_preview": op_name[:160],
+                            "op_name_length": len(op_name),
+                            "metacharacter_count": sum(
+                                1 for char in op_name if char in MXNET_CVE_2022_24294_META_CHARS
+                            ),
+                        }
+                    )
             attrs = raw_node.get("attrs")
             if not isinstance(attrs, dict):
                 continue
@@ -526,44 +469,20 @@ class MXNetScanner(BaseScanner):
                     },
                 )
 
-    def _scan_operator_names_for_cve_2022_24294(
-        self,
-        path: str,
-        payload: dict[str, Any],
-        result: ScanResult,
+        if findings:
+            self._report_pathological_operators(path, result, count, findings)
+        self._scan_graph_metadata_payloads(path, payload, result)
+
+    @staticmethod
+    def _report_pathological_operators(
+        path: str, result: ScanResult, count: int, findings: list[dict[str, Any]]
     ) -> None:
-        """Detect pathological MXNet operator names associated with CVE-2022-24294."""
-        nodes = payload.get("nodes")
-        if not isinstance(nodes, list):
-            return
-
-        findings: list[dict[str, Any]] = []
-        for index, raw_node in enumerate(nodes):
-            if not isinstance(raw_node, dict):
-                continue
-
-            op_name = str(raw_node.get("op", "")).strip()
-            if not self._is_cve_2022_24294_operator_name(op_name):
-                continue
-
-            findings.append(
-                {
-                    "node_name": str(raw_node.get("name", f"node_{index}")),
-                    "op_name_preview": op_name[:160],
-                    "op_name_length": len(op_name),
-                    "metacharacter_count": sum(1 for char in op_name if char in MXNET_CVE_2022_24294_META_CHARS),
-                }
-            )
-
-        if not findings:
-            return
-
         result.add_check(
             name="CVE-2022-24294: MXNet Operator Name ReDoS",
             passed=False,
             message=(
                 "Detected MXNet operator name shape associated with CVE-2022-24294 "
-                f"({len(findings)} node{'s' if len(findings) != 1 else ''} affected)"
+                f"({count} node{'s' if count != 1 else ''} affected)"
             ),
             severity=IssueSeverity.WARNING,
             location=path,
@@ -578,8 +497,8 @@ class MXNetScanner(BaseScanner):
                 "remediation": (
                     "Upgrade MXNet to >= 1.9.1 and reject model graphs containing pathological operator names."
                 ),
-                "findings": findings[:10],
-                "finding_count": len(findings),
+                "findings": findings,
+                "finding_count": count,
             },
             why=(
                 "The operator name is not merely long; it combines extreme length with a dense, regex-active "
@@ -599,60 +518,67 @@ class MXNetScanner(BaseScanner):
 
         # Require repeated regex-active bracket/quantifier runs so long namespace-like
         # custom operator names do not become noisy findings.
-        repeated_angle_runs = len(re.findall(r"(?:<[^<>]{0,64}){16,}", op_name))
-        repeated_group_runs = len(re.findall(r"(?:\([^()]{0,64}){16,}", op_name))
-        repeated_quantifier_runs = len(re.findall(r"[+*?]{16,}", op_name))
-        return (repeated_angle_runs + repeated_group_runs + repeated_quantifier_runs) > 0
+        return any(
+            re.search(pattern, op_name)
+            for pattern in (r"(?:<[^<>]{0,64}){16,}", r"(?:\([^()]{0,64}){16,}", r"[+*?]{16,}")
+        )
 
     def _scan_graph_metadata_payloads(self, path: str, payload: dict[str, Any], result: ScanResult) -> None:
         seen_payloads: set[str] = set()
-        for context, text_value in self._collect_metadata_text(payload):
-            normalized = text_value.strip()
-            if not normalized:
-                continue
-
-            if SUSPICIOUS_DECODED_PAYLOAD_RE.search(normalized):
-                if normalized in seen_payloads:
+        # Keep one iterator per level. Build the full path only for a new finding.
+        stack = [("", self._metadata_fields(payload), 0)]
+        ancestors: set[int] = set()
+        while stack:
+            for part, item in stack[-1][1]:
+                if isinstance(item, dict | list | tuple):
+                    if id(item) in ancestors:
+                        raise RecursionError("Cycle in MXNet metadata")
+                    ancestors.add(id(item))
+                    stack.append((part, self._children(item), id(item)))
+                    break
+                if not isinstance(item, str):
                     continue
-                seen_payloads.add(normalized)
-                result.add_check(
-                    name="MXNet Metadata Payload Check",
-                    passed=False,
-                    message="Suspicious executable pattern found in MXNet metadata field",
-                    severity=IssueSeverity.WARNING,
-                    location=f"{path} ({context})",
-                    details={"context": context},
-                )
-                continue
+                text = item.strip()
+                encoded = not SUSPICIOUS_DECODED_PAYLOAD_RE.search(text)
+                if encoded:
+                    decoded = self._decode_base64_blob(text)
+                    if not decoded or not SUSPICIOUS_DECODED_PAYLOAD_RE.search(decoded):
+                        continue
+                    text = decoded
+                if text not in seen_payloads:
+                    seen_payloads.add(text)
+                    context = "".join(prefix for prefix, _, _ in stack) + part
+                    self._report_metadata_payload(path, result, context, text, encoded)
+            else:
+                ancestors.discard(stack.pop()[2])
 
-            if not self._looks_base64_blob(normalized):
-                continue
+    @staticmethod
+    def _children(value: Any) -> Iterator[tuple[str, Any]]:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                yield f".{key}", child
+        else:
+            for index, child in enumerate(value):
+                yield f"[{index}]", child
 
-            decoded = self._decode_base64_blob(normalized)
-            if not decoded:
-                continue
-
-            if not SUSPICIOUS_DECODED_PAYLOAD_RE.search(decoded):
-                continue
-
-            if decoded in seen_payloads:
-                continue
-            seen_payloads.add(decoded)
-
-            result.add_check(
-                name="MXNet Encoded Metadata Payload Check",
-                passed=False,
-                message="Base64-encoded metadata decodes to suspicious executable content",
-                severity=IssueSeverity.WARNING,
-                location=f"{path} ({context})",
-                details={"context": context, "decoded_preview": decoded[:200]},
-            )
+    @staticmethod
+    def _report_metadata_payload(path: str, result: ScanResult, context: str, text: str, encoded: bool) -> None:
+        result.add_check(
+            name="MXNet Encoded Metadata Payload Check" if encoded else "MXNet Metadata Payload Check",
+            passed=False,
+            message="Base64-encoded metadata decodes to suspicious executable content"
+            if encoded
+            else "Suspicious executable pattern found in MXNet metadata field",
+            severity=IssueSeverity.WARNING,
+            location=f"{path} ({context})",
+            details={"context": context, "decoded_preview": text[:200]} if encoded else {"context": context},
+        )
 
     def _scan_params_signatures(self, path: str, raw_bytes: bytes, result: ScanResult) -> None:
         reported: set[tuple[str, int]] = set()
         for signature, description in EXECUTABLE_SIGNATURES.items():
-            position = raw_bytes.find(signature)
-            if position == -1 or position > MAX_PREVIEW_SIGNATURE_OFFSET:
+            position = raw_bytes.find(signature, 0, MAX_PREVIEW_SIGNATURE_OFFSET + len(signature))
+            if position == -1:
                 continue
 
             marker = (description, position)
@@ -682,11 +608,10 @@ class MXNetScanner(BaseScanner):
             for token in SUSPICIOUS_TEXT_TOKENS:
                 if token in seen_tokens:
                     continue
-                if token not in text_lower:
+                relative_offset = text_lower.find(token)
+                if relative_offset == -1:
                     continue
-
                 seen_tokens.add(token)
-                relative_offset = text_lower.index(token)
                 absolute_offset = match.start() + relative_offset
 
                 result.add_check(
@@ -744,12 +669,7 @@ class MXNetScanner(BaseScanner):
         if is_library_key and (has_library_suffix or "/" in normalized or "\\" in normalized):
             return "library"
 
-        if (
-            PATH_TRAVERSAL_RE.search(normalized)
-            or ABSOLUTE_PATH_RE.match(normalized)
-            or normalized.startswith("$")
-            or normalized.startswith("${")
-        ):
+        if PATH_TRAVERSAL_RE.search(normalized) or ABSOLUTE_PATH_RE.match(normalized) or normalized.startswith("$"):
             return "path"
 
         return None
@@ -773,60 +693,28 @@ class MXNetScanner(BaseScanner):
         candidates.sort(key=lambda item: item[0], reverse=True)
         return [path for _epoch, path in candidates]
 
-    def _collect_metadata_text(self, payload: dict[str, Any]) -> list[tuple[str, str]]:
-        results: list[tuple[str, str]] = []
+    @staticmethod
+    def _metadata_fields(payload: dict[str, Any]) -> Iterator[tuple[str, Any]]:
+        def fields(owner: dict[str, Any], label: str) -> Iterator[tuple[str, Any]]:
+            attrs = owner.get("attrs")
+            if isinstance(attrs, dict):
+                for key, value in attrs.items():
+                    if isinstance(key, str) and key.lower() in METADATA_ATTR_KEYS:
+                        yield f"{label}.attrs.{key}", value
 
-        graph_attrs = payload.get("attrs")
-        if isinstance(graph_attrs, dict):
-            for raw_key, raw_value in graph_attrs.items():
-                if isinstance(raw_key, str) and raw_key.lower() in METADATA_ATTR_KEYS:
-                    results.extend(self._flatten_text_values(raw_value, f"graph.attrs.{raw_key}"))
-
+        yield from fields(payload, "graph")
         nodes = payload.get("nodes")
         if isinstance(nodes, list):
-            for index, raw_node in enumerate(nodes):
-                if not isinstance(raw_node, dict):
-                    continue
-                node_name = str(raw_node.get("name", f"node_{index}"))
-                attrs = raw_node.get("attrs")
-                if not isinstance(attrs, dict):
-                    continue
-                for raw_key, raw_value in attrs.items():
-                    if isinstance(raw_key, str) and raw_key.lower() in METADATA_ATTR_KEYS:
-                        results.extend(self._flatten_text_values(raw_value, f"node:{node_name}.attrs.{raw_key}"))
-
-        return results
-
-    def _flatten_text_values(self, value: Any, context: str) -> list[tuple[str, str]]:
-        if isinstance(value, str):
-            return [(context, value)]
-
-        if isinstance(value, list | tuple):
-            flattened: list[tuple[str, str]] = []
-            for index, item in enumerate(value):
-                flattened.extend(self._flatten_text_values(item, f"{context}[{index}]"))
-            return flattened
-
-        if isinstance(value, dict):
-            flattened_dict: list[tuple[str, str]] = []
-            for key, item in value.items():
-                flattened_dict.extend(self._flatten_text_values(item, f"{context}.{key}"))
-            return flattened_dict
-
-        return []
-
-    @staticmethod
-    def _looks_base64_blob(text: str) -> bool:
-        normalized = re.sub(r"\s+", "", text)
-        if len(normalized) < 24 or len(normalized) > 8192:
-            return False
-        if len(normalized) % 4 != 0:
-            return False
-        return bool(BASE64_BLOB_RE.fullmatch(normalized))
+            for index, node in enumerate(nodes):
+                if isinstance(node, dict):
+                    name = str(node.get("name", f"node_{index}"))
+                    yield from fields(node, f"node:{name}")
 
     @staticmethod
     def _decode_base64_blob(text: str) -> str | None:
         normalized = re.sub(r"\s+", "", text)
+        if not 24 <= len(normalized) <= 8192 or len(normalized) % 4 or not BASE64_BLOB_RE.fullmatch(normalized):
+            return None
         try:
             decoded = base64.b64decode(normalized, validate=True)
         except (ValueError, TypeError):
