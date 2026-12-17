@@ -63,6 +63,7 @@ class KerasH5Scanner(BaseKerasScanner):
     """Scanner for Keras H5 model files"""
 
     name = "keras_h5"
+    _is_h5 = True
     description = "Scans Keras H5 model files for suspicious layer configurations"
     supported_extensions: ClassVar[list[str]] = [".h5", ".hdf5", ".keras"]
     # HDF5 inspection is file-backed through h5py and uses bounded metadata/link

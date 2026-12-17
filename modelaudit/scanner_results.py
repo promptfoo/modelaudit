@@ -6,7 +6,6 @@ import time
 from collections.abc import Mapping
 from copy import deepcopy
 from enum import Enum
-from itertools import chain
 from typing import Any, Final
 
 from pydantic import BaseModel, ConfigDict, Field, field_serializer
@@ -186,16 +185,16 @@ def _merge_call_graph_source_fingerprints_metadata(
             )
         return {key: _deep_mutable_copy(value) for key, value in incoming.items()}
 
-    # Copy the owned snapshot once. Its nested mapping fields are now mutable dictionaries.
-    merged: dict[str, Any] = _deep_mutable_copy(existing)
     if _is_source_independent_call_graph_fingerprint_metadata(incoming):
-        return merged
+        return {key: _deep_mutable_copy(value) for key, value in existing.items()}
 
+    # Some mappings expose multiple entries per key. Preserve the binding selected by get().
+    merged = {k: _deep_mutable_copy(v) for k, v in existing.items() if k not in _CALL_GRAPH_FINGERPRINT_MAPPING_KEYS}
     reusable = existing.get("reusable") is True and incoming.get("reusable") is True
     for field in _CALL_GRAPH_FINGERPRINT_MAPPING_KEYS:
-        if not isinstance(existing.get(field), Mapping):
-            merged[field] = {}
-        bindings = merged[field]
+        original = existing.get(field)
+        bindings = _deep_mutable_copy(original) if isinstance(original, Mapping) else {}
+        merged[field] = bindings
         additions = incoming.get(field)
         if isinstance(additions, Mapping):
             for key, value in additions.items():
@@ -209,7 +208,7 @@ def _merge_call_graph_source_fingerprints_metadata(
     else:
         merged["reusable"] = reusable
         merged["search_context"] = existing.get("search_context")
-        merged.setdefault("resolution_context", None)
+        merged["resolution_context"] = _deep_mutable_copy(existing.get("resolution_context"))
     return merged
 
 
@@ -800,12 +799,10 @@ class ScanResult:
             SCANNER_DEPENDENCY_IDS_METADATA_KEY,
             "skipped_scanner_ids",
         }
-        # Legacy results kept these snapshots in the public metadata. Merge them
-        # before private ones so conflicting records retain the first binding.
-        legacy: list[tuple[str, Any]] = []
         for key, value in other.metadata.items():
             if key == CALL_GRAPH_SOURCE_FINGERPRINTS_METADATA_KEY and isinstance(value, Mapping):
-                legacy.append((key, value))
+                # Snapshot legacy records before a later field can mutate shared data.
+                self._merge_private_field(key, value)
                 continue
             if key in list_union_metadata_keys and isinstance(self.metadata.get(key), list) and isinstance(value, list):
                 existing_values = self.metadata[key]
@@ -844,19 +841,21 @@ class ScanResult:
                 self.metadata[key].update(value)
             else:
                 self.metadata[key] = value
-        for key, value in chain(legacy, other._private_metadata.items()):
-            if key in _MEMBER_FILE_HASH_PRIVATE_METADATA_KEYS:
-                continue
-            previous = self._private_metadata.get(key)
-            if (
-                key == CALL_GRAPH_SOURCE_FINGERPRINTS_METADATA_KEY
-                and isinstance(previous, Mapping)
-                and isinstance(value, Mapping)
-            ):
-                self._private_metadata[key] = _merge_call_graph_source_fingerprints_metadata(previous, value)
-            else:
-                self._private_metadata[key] = _deep_mutable_copy(value)
+        for key, value in other._private_metadata.items():
+            if key not in _MEMBER_FILE_HASH_PRIVATE_METADATA_KEYS:
+                self._merge_private_field(key, value)
         self.reconcile_raw_detector_checks()
+
+    def _merge_private_field(self, key: str, value: Any) -> None:
+        previous = self._private_metadata.get(key)
+        if (
+            key == CALL_GRAPH_SOURCE_FINGERPRINTS_METADATA_KEY
+            and isinstance(previous, Mapping)
+            and isinstance(value, Mapping)
+        ):
+            self._private_metadata[key] = _merge_call_graph_source_fingerprints_metadata(previous, value)
+        else:
+            self._private_metadata[key] = _deep_mutable_copy(value)
 
     def trust_merged_child_failures(self) -> None:
         """Allow a parent scanner to explicitly accept child failures it has reclassified as benign."""

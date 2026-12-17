@@ -1,6 +1,7 @@
 """Batch cache operations for optimized multi-file scanning."""
 
 import logging
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from typing import Any
@@ -29,9 +30,9 @@ class BatchCacheOperations:
         if not self.cache_manager.enabled or cache is None:
             return dict.fromkeys(file_paths)
 
-        def lookup(path: str) -> tuple[str, dict[str, Any] | None]:
+        def lookup(item: tuple[str, str | None]) -> tuple[str, dict[str, Any] | None]:
+            path, key = item
             try:
-                key = cache.generate_cache_key(path, version_context=version_context)
                 if key:
                     result = cache.get_cached_result_by_key(key, file_path=path, version_context=version_context)
                     return path, self.cache_manager._check_dependencies(path, result)
@@ -39,9 +40,19 @@ class BatchCacheOperations:
                 logger.debug("Batch cache lookup failed for %s: %s", path, error)
             return path, None
 
-        # A hit rewrites its access time. Do not race another lookup of the same entry.
+        def keyed_paths() -> Iterator[tuple[str, str | None]]:
+            # A hit rewrites its access time. Do not race a second lookup of that entry.
+            for path in dict.fromkeys(file_paths):
+                try:
+                    key = cache.generate_cache_key(path, version_context=version_context)
+                except Exception as error:
+                    logger.debug("Batch cache key failed for %s: %s", path, error)
+                    key = None
+                yield path, key
+
+        # Resolve caller-local settings on the submitting thread.
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            return dict(executor.map(lookup, dict.fromkeys(file_paths)))
+            return dict(executor.map(lookup, keyed_paths()))
 
     def batch_store(
         self,
@@ -52,12 +63,11 @@ class BatchCacheOperations:
     ) -> int:
         """Count persisted results and release all supplied identity monitors."""
         cache = self.cache_manager.cache
-        identities = expected_file_identities or {}
+        identities = {} if expected_file_identities is None else expected_file_identities
 
-        def store(item: tuple[str, dict[str, Any], int | None]) -> bool:
+        def store(item: tuple[str, dict[str, Any], int | None], identity: ScannedFileIdentity | None) -> bool:
             path, result, duration = item
             try:
-                identity = identities.get(path)
                 if identity is None or not should_cache_scan_result(result):
                     return False
                 file_stat, file_hash, change_token, ancestors = identity
@@ -79,7 +89,9 @@ class BatchCacheOperations:
             if not self.cache_manager.enabled or cache is None:
                 return 0
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                return sum(executor.map(store, scan_results))
+                # Bind each identity on the calling thread before dispatching the write.
+                writes = [executor.submit(store, item, identities.get(item[0])) for item in scan_results]
+                return sum(write.result() for write in writes)
         finally:
             release = (
                 cache.release_ancestor_identity if cache is not None else ScanResultsCache.release_ancestor_identity

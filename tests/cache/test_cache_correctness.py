@@ -4870,6 +4870,15 @@ def test_batch_lookup_deduplicates_paths_and_isolates_errors(tmp_path: Path, mon
     assert manager.cache is not None
     good = str(_make_cacheable_file(tmp_path, name="good.bin"))
     bad = str(_make_cacheable_file(tmp_path, name="bad.bin"))
+    no_key = str(_make_cacheable_file(tmp_path, name="no_key.bin"))
+    generate = manager.cache.generate_cache_key
+
+    def key(path: str, **kwargs: Any) -> str | None:
+        if path == no_key:
+            raise OSError("unavailable key")
+        return generate(path, **kwargs)
+
+    monkeypatch.setattr(manager.cache, "generate_cache_key", key)
     calls: list[str] = []
 
     def lookup(key: str, *, file_path: str, **kwargs: Any) -> dict[str, bool]:
@@ -4879,9 +4888,37 @@ def test_batch_lookup_deduplicates_paths_and_isolates_errors(tmp_path: Path, mon
         return {"success": True}
 
     monkeypatch.setattr(manager.cache, "get_cached_result_by_key", lookup)
-    result = BatchCacheOperations(manager).batch_lookup([bad, good, good])
-    assert result == {bad: None, good: {"success": True}}
+    result = BatchCacheOperations(manager).batch_lookup([bad, no_key, good, good])
+    assert result == {bad: None, no_key: None, good: {"success": True}}
     assert sorted(calls) == sorted([bad, good])
+
+
+def test_batch_lookup_uses_caller_config(tmp_path: Path) -> None:
+    caller = threading.current_thread()
+
+    class Config(dict[str, bool]):
+        def items(self) -> Any:
+            return {"check_secrets": threading.current_thread() is caller}.items()
+
+    path = str(_make_cacheable_file(tmp_path))
+    manager = CacheManager(str(tmp_path / "cache"))
+    assert manager.cache is not None
+    for enabled in (False, True):
+        identity = _identity_kwargs(manager.cache, path)
+        try:
+            assert manager.store_result(
+                path,
+                {"success": True, "checked": enabled},
+                version_context={"scan_config": {"check_secrets": enabled}},
+                **identity,
+            )
+        finally:
+            manager.cache.release_ancestor_identity(identity["expected_ancestor_identity"])
+
+    context = {"scan_config": Config(check_secrets=False)}
+    expected = {"success": True, "checked": True}
+    assert manager.get_cached_result(path, version_context=context) == expected
+    assert BatchCacheOperations(manager).batch_lookup([path], version_context=context) == {path: expected}
 
 
 def test_batch_lookup_returns_cached_entries(tmp_path: Path) -> None:
@@ -5090,22 +5127,58 @@ def test_batch_store_skips_results_without_scanned_identity(tmp_path: Path) -> N
     assert cache_manager.get_stats()["total_entries"] == 0
 
 
-def test_batch_store_persists_bound_result(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ["plain", "false", "no-truth"])
+def test_batch_store_persists_bound_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    class Identities(dict[str, scan_results_cache_module.ScannedFileIdentity]):
+        def __bool__(self) -> bool:
+            if mode == "no-truth":
+                raise AssertionError("Unexpected truth test")
+            return mode != "false"
+
     file_path = _make_cacheable_file(tmp_path)
     cache_manager = get_cache_manager(str(tmp_path / "cache"), enabled=True)
     assert cache_manager.cache is not None
     file_identity = cache_manager.cache.capture_file_identity(str(file_path))
+    identities = {str(file_path): file_identity}
+    released = _record_identity_releases(monkeypatch, cache_manager.cache)
     batch_ops = BatchCacheOperations(cache_manager)
     expected = {"checks": [], "issues": [], "metadata": {}, "scanner": "test", "success": True}
 
     assert (
         batch_ops.batch_store(
             [(str(file_path), expected, 10)],
-            expected_file_identities={str(file_path): file_identity},
+            expected_file_identities=identities if mode == "plain" else Identities(identities),
         )
         == 1
     )
+    assert any(identity is file_identity[-1] for identity in released)
     assert cache_manager.get_stats()["total_entries"] == 1
+
+
+def test_batch_store_binds_identity_before_scheduling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _make_cacheable_file(tmp_path)
+    manager = CacheManager(str(tmp_path / "cache"))
+    assert manager.cache is not None
+    cache = manager.cache
+    original = cache.capture_file_identity(str(path))
+    identities = {str(path): original}
+    submit = ThreadPoolExecutor.submit
+
+    def replace_before_dispatch(pool: ThreadPoolExecutor, *args: Any, **kwargs: Any) -> Future[Any]:
+        # A new scan can replace both file and binding before the worker gets CPU.
+        path.write_bytes(b"changed" * 512)
+        identities[str(path)] = cache.capture_file_identity(str(path))
+        return submit(pool, *args, **kwargs)
+
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", replace_before_dispatch)
+    try:
+        stored = BatchCacheOperations(manager).batch_store(
+            [(str(path), {"verdict": "clean"}, 10)], expected_file_identities=identities
+        )
+        assert manager.get_cached_result(str(path)) is None
+        assert stored == 0
+    finally:
+        cache.release_ancestor_identity(original[-1])
 
 
 def test_batch_store_rejects_replaced_file_identity(tmp_path: Path) -> None:

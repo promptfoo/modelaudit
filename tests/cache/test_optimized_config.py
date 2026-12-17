@@ -13,9 +13,9 @@ from modelaudit.cache.scan_results_cache import ScanResultsCache
 from modelaudit.utils.helpers.cache_decorator import cached_scan
 
 
-@pytest.mark.parametrize("legacy_version", ["2.1", "2.2"])
+@pytest.mark.parametrize("legacy_version", ["2.1", "2.2", "2.3"])
 def test_cache_schema_invalidates_legacy_scan_policies(tmp_path: Path, legacy_version: str) -> None:
-    """Do not reuse pre-whitelist severities or retired native loader results."""
+    """Invalidate old severities, retired native loader results and late-bound batch writes."""
     cache = ScanResultsCache(str(tmp_path / "cache"))
     path = tmp_path / "model.bst"
     path.write_bytes(b"binf" + bytes(4092))

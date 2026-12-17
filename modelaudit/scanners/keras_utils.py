@@ -761,6 +761,8 @@ class LayerCounts:
 class BaseKerasScanner(BaseScanner):
     """Security checks on serialized Keras configuration in H5 and ZIP containers."""
 
+    # Subclasses may register a different scanner name without changing the file format.
+    _is_h5: ClassVar[bool] = False
     _MODEL_CONTAINER_CLASSES: ClassVar[frozenset[str]] = frozenset({"Model", "Functional", "Sequential"})
     _CONFIG_SYMBOL_FIELDS: ClassVar[tuple[str, ...]] = ("config", "registered_name", "function_name")
 
@@ -818,10 +820,11 @@ class BaseKerasScanner(BaseScanner):
         **details: Any,
     ) -> None:
         """Report malformed input without losing the first incomplete-scan reason."""
-        self._mark_inconclusive_scan_result(result, f"{self.name}_{reason}")
+        prefix = "keras_h5" if self._is_h5 else "keras_zip"
+        self._mark_inconclusive_scan_result(result, f"{prefix}_{reason}")
         if location is None:
             location = self.current_file_path
-            if self.name == "keras_zip":
+            if not self._is_h5:
                 location += "/config.json"
         details.update(actual_type=type(value).__name__, expected_type=expected.__name__)
         if index is not None:
@@ -852,7 +855,6 @@ class BaseKerasScanner(BaseScanner):
     def _model_layers(self, model_config: dict[str, Any], result: ScanResult, model_class: str | None) -> list[Any]:
         """ZIP accepts a single layer, while H5 containers require a layers list."""
         config = model_config.get("config")
-        h5 = self.name == "keras_h5"
         if isinstance(config, dict):
             if "layers" in config:
                 layers = config["layers"]
@@ -860,25 +862,25 @@ class BaseKerasScanner(BaseScanner):
                     return layers
                 self._invalid_config_type(result, "model_layers_invalid_type", "layers", layers, list)
                 return []
-            if not h5 and "layer" in config:
+            if not self._is_h5 and "layer" in config:
                 layer = config["layer"]
                 if isinstance(layer, dict):
                     return [layer]
                 self._invalid_config_type(
                     result, "model_layer_invalid_type", "layer", layer, dict, check="Single Layer Type Validation"
                 )
-        elif "config" in model_config and not (h5 and config is None):
+        elif "config" in model_config and not (self._is_h5 and config is None):
             self._invalid_config_type(
                 result,
                 "model_config_structure_invalid",
-                "model config.config" if h5 else "model config",
+                "model config.config" if self._is_h5 else "model config",
                 config,
                 dict,
                 check="Model Config Structure Validation",
             )
             return []
 
-        if h5 and model_class in self._MODEL_CONTAINER_CLASSES:
+        if self._is_h5 and model_class in self._MODEL_CONTAINER_CLASSES:
             self._mark_inconclusive_scan_result(result, "keras_h5_model_layers_missing")
             result.add_check(
                 name="Layers Presence Validation",
@@ -889,7 +891,7 @@ class BaseKerasScanner(BaseScanner):
                 location=self.current_file_path,
                 details={"model_class": result.metadata["model_class"], "expected_key": "config.layers"},
             )
-        elif h5 and config is None:
+        elif self._is_h5 and config is None:
             result.add_check(
                 name="Model Config Structure Validation",
                 passed=True,
@@ -907,12 +909,11 @@ class BaseKerasScanner(BaseScanner):
 
     def _report_lambda_injection(self, result: ScanResult, layer_name: str, vulnerable: bool | None) -> None:
         """Report CVE-2024-3660 using the format-specific version assessment."""
-        h5 = self.name == "keras_h5"
         version = result.metadata.get("keras_version")
         location = f"{self.current_file_path} (layer: {layer_name})"
         details = {"layer_name": layer_name, "layer_class": "Lambda", "keras_version": version}
         if vulnerable is False:
-            if not h5:
+            if not self._is_h5:
                 result.add_check(
                     name="Lambda Version Risk Check",
                     passed=True,
@@ -936,7 +937,7 @@ class BaseKerasScanner(BaseScanner):
             }
         )
         if vulnerable is None:
-            details["affected_versions"] = "Keras < 2.13" if h5 else "Keras < 2.13.0"
+            details["affected_versions"] = "Keras < 2.13" if self._is_h5 else "Keras < 2.13.0"
         details["remediation"] = "Remove Lambda layers or upgrade Keras to >= 2.13"
         if vulnerable:
             result.add_check(
@@ -952,9 +953,11 @@ class BaseKerasScanner(BaseScanner):
                 why=get_cve_2024_3660_explanation("lambda_code_injection"),
             )
         else:
-            context = " in H5 model" if h5 else ""
+            context = " in H5 model" if self._is_h5 else ""
             result.add_check(
-                name="Lambda Layer Code Injection Risk (Version Unknown)" if h5 else "Lambda Risk (Version Unknown)",
+                name="Lambda Layer Code Injection Risk (Version Unknown)"
+                if self._is_h5
+                else "Lambda Risk (Version Unknown)",
                 passed=False,
                 message=(
                     f"Lambda layer '{layer_name}' detected{context} but {self._format_keras_version_context(version)}; "
@@ -1049,16 +1052,15 @@ class BaseKerasScanner(BaseScanner):
     def _report_config_module_reference(
         self, module: str, object_class: str, key: str, result: ScanResult, layer_name: str, severity: IssueSeverity
     ) -> None:
-        h5 = self.name == "keras_h5"
-        module = redact_evidence_string(module.partition(".")[0] if h5 else module)
-        if h5:
+        module = redact_evidence_string(module.partition(".")[0] if self._is_h5 else module)
+        if self._is_h5:
             layer_name = redact_evidence_string(layer_name)
-        separator = "-" if h5 else "—"
+        separator = "-" if self._is_h5 else "—"
         if severity == IssueSeverity.CRITICAL:
             name = "Dangerous Module in Config"
             module_type = "dangerous"
             risk = "arbitrary code execution via safe_mode bypass"
-            context = "Keras H5 metadata" if h5 else ".keras config"
+            context = "Keras H5 metadata" if self._is_h5 else ".keras config"
             description = (
                 f"Arbitrary dangerous module references in {context} can bypass safe_mode "
                 "and execute attacker-controlled code during model loading."
@@ -1069,7 +1071,7 @@ class BaseKerasScanner(BaseScanner):
             name = "Untrusted Module in Config"
             module_type = "non-allowlisted"
             risk = "potential safe_mode bypass"
-            context = "Keras H5 metadata" if h5 else ".keras config content"
+            context = "Keras H5 metadata" if self._is_h5 else ".keras config content"
             description = (
                 "Non-allowlisted callable module references may indicate safe_mode bypass "
                 f"paths in untrusted {context}."

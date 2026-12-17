@@ -275,3 +275,30 @@ def test_conflict_between_legacy_and_private_source_snapshots() -> None:
     merged = parent._private_metadata[FINGERPRINTS]
     assert merged["reusable"] is False
     assert merged["read_fingerprints"] == {"file.py": _read("first"), "extra.py": _read("third")}
+
+
+def test_legacy_source_snapshot_precedes_updates_to_shared_metadata() -> None:
+    parent = ScanResult(scanner_name="pytorch_zip")
+    child = ScanResult(scanner_name="pickle")
+    snapshot = {"reusable": False}
+    parent.metadata["context"] = snapshot
+    child.metadata[FINGERPRINTS] = snapshot
+    child.metadata["context"] = {"reusable": True}
+
+    parent.merge_member_result(child, "data.pkl")
+
+    assert parent.metadata["context"]["reusable"] is True
+    assert FINGERPRINTS not in parent.metadata
+    assert parent._private_metadata[FINGERPRINTS]["reusable"] is False
+
+
+def test_source_binding_uses_first_value_from_multi_value_mapping() -> None:
+    class Snapshot(dict[str, Any]):
+        def items(self) -> Any:
+            yield from super().items()
+            yield "fingerprints", {"file.py": "new"}
+
+    first = Snapshot(_source_snapshot(fingerprints={"file.py": "original"}))
+    merged = _merge_snapshots(first, _source_snapshot(fingerprints={"file.py": "new"}))
+    assert merged["fingerprints"] == {"file.py": "original"}
+    assert merged["reusable"] is False
