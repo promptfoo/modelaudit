@@ -891,3 +891,14 @@ def test_code_matches_follow_the_overlap_boundary(tmp_path: Path) -> None:
         ("S902", chunk_size - 6),
         ("S902", chunk_size),
     ]
+
+
+@pytest.mark.parametrize("window_size", [60, 62, 63, 64, 66, 68])
+@pytest.mark.parametrize("signature", [b"PE\0\0", b"PE\0X"])
+def test_pe_pointer_and_target_cross_window(tmp_path: Path, window_size: int, signature: bytes) -> None:
+    data = b"MZ" + bytes(58) + struct.pack("<I", 64) + signature
+    path = tmp_path / "weights.bin"
+    path.write_bytes(b"prefix" + data)
+    window = BinaryWindow(data[:window_size], path.stat().st_size, offset=6, path=str(path))
+    assert window.has_pe(0) is (signature == b"PE\0\0")
+    assert not window.has_pe(0, max_pointer=63)

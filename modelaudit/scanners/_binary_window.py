@@ -42,11 +42,18 @@ class BinaryWindow(NamedTuple):
 
     def has_pe(self, index: int, *, max_pointer: int | None = None) -> bool:
         """Validate the DOS e_lfanew pointer relative to the MZ signature."""
-        pointer = self.read(index + 0x3C, 4)
-        if len(pointer) != 4:
+        # MZ pairs can be very dense. Decode the pointer in place unless it
+        # crosses the end of the window, and reject impossible targets early.
+        if index >= 0 and index + 0x40 <= len(self.data):
+            (offset,) = struct.unpack_from("<I", self.data, index + 0x3C)
+        else:
+            pointer = self.read(index + 0x3C, 4)
+            if len(pointer) != 4:
+                return False
+            offset = int.from_bytes(pointer, "little")
+        if not 0x40 <= offset <= self.file_size - self.offset - index - 4:
             return False
-        offset = int.from_bytes(pointer, "little")
-        if offset < 0x40 or (max_pointer is not None and offset > max_pointer):
+        if max_pointer is not None and offset > max_pointer:
             return False
         return self.read(index + offset, 4) == b"PE\x00\x00"
 
