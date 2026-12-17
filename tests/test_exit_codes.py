@@ -685,6 +685,23 @@ def test_failed_informational_coverage_check_counts_as_failure() -> None:
     assert "Scan coverage incomplete" in result.summary()
 
 
+@pytest.mark.parametrize("marker", [1, "true", True])
+def test_consolidation_retains_legacy_coverage_evidence(marker: int | str) -> None:
+    checks = [
+        Check(
+            name="Archive scan",
+            message=f"Member {index}",
+            location=f"model.zip:{index}",
+            status=CheckStatus.PASSED,
+            details={"analysis_incomplete": marker} if index else {},
+        )
+        for index in range(2)
+    ]
+    result = _create_result_model(checks=checks)
+    consolidate_checks(result)
+    assert result.checks == checks
+
+
 def test_mixed_check_summary_preserves_security_evidence_in_either_order() -> None:
     passive = Check(
         name="Network",

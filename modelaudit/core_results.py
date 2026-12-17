@@ -594,7 +594,10 @@ def consolidate_checks(results: ModelAuditResultModel) -> None:
     consolidated_checks: list[dict[str, Any]] = []
 
     for (check_name, primary_asset), group_checks in check_groups.items():
-        if len(group_checks) == 1 or any(record_details_have_incomplete_coverage(c) for c in group_checks):
+        if len(group_checks) == 1 or any(
+            (c.get("details") or {}).get("analysis_incomplete") or record_details_have_incomplete_coverage(c)
+            for c in group_checks
+        ):
             # Coverage notices carry member-specific evidence even when the check passed.
             consolidated_checks.extend(group_checks)
             continue
