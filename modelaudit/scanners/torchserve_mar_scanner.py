@@ -17,7 +17,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import PurePosixPath
-from typing import Any, ClassVar, Generic, NamedTuple, Protocol, TypeVar
+from typing import Any, ClassVar, Generic, Literal, NamedTuple, Protocol, TypeVar
 from urllib.parse import urlparse, urlunparse
 
 from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, mark_inconclusive_scan_result
@@ -142,6 +142,7 @@ _DynamicLambdaAliases = dict[str, _DynamicAstAlternatives[ast.Lambda]]
 _DynamicLiteralIterableAliases = dict[str, _DynamicAstAlternatives[ast.List]]
 _DynamicFunctionAliases = dict[str, _DynamicAstAlternatives[ast.FunctionDef]]
 _Binding = TypeVar("_Binding")
+_ExitGoal = Literal["block", "scope", "loop_else", "without_exception"]
 
 
 class _DynamicAliasState(NamedTuple):
@@ -1465,37 +1466,33 @@ class TorchServeMarScanner(BaseScanner):
                 return f"{left}{right}"
         return None
 
-    @staticmethod
-    def _static_truthiness(node: ast.AST) -> bool | None:
+    def _static_truthiness(self, node: ast.AST, state: _DynamicAliasState | None = None) -> bool | None:
+        """Resolve literal conditions, optionally using names in the current scope."""
+        if state is not None:
+            if isinstance(node, ast.Name):
+                return state.truthiness.get(node.id)
+            if isinstance(node, ast.Call) and self._dynamic_import_module_names(node, state):
+                return True
         if isinstance(node, ast.Constant):
             return bool(node.value)
         if isinstance(node, ast.List | ast.Tuple | ast.Set | ast.Dict):
-            return TorchServeMarScanner._static_iterable_truthiness(node)
+            return self._static_iterable_truthiness(node)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            operand_truthiness = TorchServeMarScanner._static_truthiness(node.operand)
-            return None if operand_truthiness is None else not operand_truthiness
+            value = self._static_truthiness(node.operand, state)
+            return None if value is None else not value
         if isinstance(node, ast.BoolOp):
-            value_truthiness = [TorchServeMarScanner._static_truthiness(value) for value in node.values]
-            if isinstance(node.op, ast.And):
-                if False in value_truthiness:
-                    return False
-                if all(value is True for value in value_truthiness):
-                    return True
-            elif isinstance(node.op, ast.Or):
-                if True in value_truthiness:
-                    return True
-                if all(value is False for value in value_truthiness):
-                    return False
+            values = [self._static_truthiness(value, state) for value in node.values]
+            decisive = isinstance(node.op, ast.Or)
+            if decisive in values:
+                return decisive
+            return None if None in values else not decisive
         if isinstance(node, ast.IfExp):
-            test_truthiness = TorchServeMarScanner._static_truthiness(node.test)
-            if test_truthiness is True:
-                return TorchServeMarScanner._static_truthiness(node.body)
-            if test_truthiness is False:
-                return TorchServeMarScanner._static_truthiness(node.orelse)
-            body_truthiness = TorchServeMarScanner._static_truthiness(node.body)
-            orelse_truthiness = TorchServeMarScanner._static_truthiness(node.orelse)
-            if body_truthiness == orelse_truthiness:
-                return body_truthiness
+            test = self._static_truthiness(node.test, state)
+            if test is not None:
+                return self._static_truthiness(node.body if test else node.orelse, state)
+            body = self._static_truthiness(node.body, state)
+            if body == self._static_truthiness(node.orelse, state):
+                return body
         return None
 
     @staticmethod
@@ -2204,40 +2201,6 @@ class TorchServeMarScanner(BaseScanner):
                 seed(state.iterables, source_state.iterables)
                 seed(state.functions, source_state.functions)
 
-            def _resolved_static_truthiness(self, node: ast.AST) -> bool | None:
-                if isinstance(node, ast.Name):
-                    return self.state.truthiness.get(node.id)
-                if isinstance(node, ast.Call) and scanner._dynamic_import_module_names(node, self.state):
-                    return True
-                if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-                    operand_truthiness = self._resolved_static_truthiness(node.operand)
-                    return None if operand_truthiness is None else not operand_truthiness
-                if isinstance(node, ast.BoolOp):
-                    value_truthiness = [self._resolved_static_truthiness(value) for value in node.values]
-                    if isinstance(node.op, ast.And):
-                        if False in value_truthiness:
-                            return False
-                        if all(value is True for value in value_truthiness):
-                            return True
-                    elif isinstance(node.op, ast.Or):
-                        if True in value_truthiness:
-                            return True
-                        if all(value is False for value in value_truthiness):
-                            return False
-                    return None
-                if isinstance(node, ast.IfExp):
-                    test_truthiness = self._resolved_static_truthiness(node.test)
-                    if test_truthiness is True:
-                        return self._resolved_static_truthiness(node.body)
-                    if test_truthiness is False:
-                        return self._resolved_static_truthiness(node.orelse)
-                    body_truthiness = self._resolved_static_truthiness(node.body)
-                    orelse_truthiness = self._resolved_static_truthiness(node.orelse)
-                    if body_truthiness == orelse_truthiness:
-                        return body_truthiness
-                    return None
-                return scanner._static_truthiness(node)
-
             def _invalidate_name(self, name: str) -> None:
                 self.state.clear_binding(name)
                 self.state.shadowed.add(name)
@@ -2275,7 +2238,7 @@ class TorchServeMarScanner(BaseScanner):
 
             def _record_name_assignment(self, name: str, value: ast.AST) -> None:
                 if isinstance(value, ast.IfExp):
-                    truthiness = self._resolved_static_truthiness(value.test)
+                    truthiness = scanner._static_truthiness(value.test, self.state)
                     if truthiness is True:
                         self._record_name_assignment(name, value.body)
                         return
@@ -2291,23 +2254,16 @@ class TorchServeMarScanner(BaseScanner):
                     return
                 if isinstance(value, ast.BoolOp):
                     possible_values: list[ast.expr] = []
+                    decisive = isinstance(value.op, ast.Or)
                     for index, possible_value in enumerate(value.values):
                         if index == len(value.values) - 1:
                             possible_values.append(possible_value)
                             break
-                        truthiness = self._resolved_static_truthiness(possible_value)
-                        if isinstance(value.op, ast.And):
-                            if truthiness is False:
-                                possible_values.append(possible_value)
-                                break
-                            if truthiness is None:
-                                possible_values.append(possible_value)
-                        elif isinstance(value.op, ast.Or):
-                            if truthiness is True:
-                                possible_values.append(possible_value)
-                                break
-                            if truthiness is None:
-                                possible_values.append(possible_value)
+                        truthiness = scanner._static_truthiness(possible_value, self.state)
+                        if truthiness is None or truthiness is decisive:
+                            possible_values.append(possible_value)
+                        if truthiness is decisive:
+                            break
 
                     initial_state = self._snapshot_state()
                     possible_states = []
@@ -2344,7 +2300,7 @@ class TorchServeMarScanner(BaseScanner):
                 )
                 assignable_alias_names = helper_names | eager_consumer_names
                 import_helper_names = helper_names & _DYNAMIC_IMPORT_HELPERS
-                static_truthiness = self._resolved_static_truthiness(value)
+                static_truthiness = scanner._static_truthiness(value, self.state)
                 if static_truthiness is None and module_names:
                     static_truthiness = True
 
@@ -2709,14 +2665,10 @@ class TorchServeMarScanner(BaseScanner):
                         if isinstance(return_node.value, ast.Name):
                             self.names.add(return_node.value.id)
 
-                    def visit_FunctionDef(self, function: ast.FunctionDef) -> None:
+                    def visit_FunctionDef(self, node: ast.AST) -> None:
                         return
 
-                    def visit_AsyncFunctionDef(self, function: ast.AsyncFunctionDef) -> None:
-                        return
-
-                    def visit_ClassDef(self, class_node: ast.ClassDef) -> None:
-                        return
+                    visit_AsyncFunctionDef = visit_ClassDef = visit_FunctionDef
 
                 return_visitor = ReturnNameVisitor()
                 for statement in node.body:
@@ -2800,11 +2752,10 @@ class TorchServeMarScanner(BaseScanner):
                 self.function_binding_state_stack.pop()
                 self.scopes.pop()
 
-            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
                 self._visit_function_definition(node)
 
-            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-                self._visit_function_definition(node)
+            visit_AsyncFunctionDef = visit_FunctionDef
 
             def visit_Lambda(self, node: ast.Lambda) -> None:
                 for default in [*node.args.defaults, *node.args.kw_defaults]:
@@ -3212,27 +3163,23 @@ class TorchServeMarScanner(BaseScanner):
 
             def visit_BoolOp(self, node: ast.BoolOp) -> None:
                 possible_exit_states = []
+                decisive = isinstance(node.op, ast.Or)
                 for index, value in enumerate(node.values):
                     self.visit(value)
-                    value_state = self._snapshot_state()
                     if index == len(node.values) - 1:
-                        possible_exit_states.append(value_state)
+                        possible_exit_states.append(self._snapshot_state())
                         break
-                    truthiness = self._resolved_static_truthiness(value)
-                    if isinstance(node.op, ast.And) and truthiness is False:
-                        possible_exit_states.append(value_state)
+                    truthiness = scanner._static_truthiness(value, self.state)
+                    if truthiness is None or truthiness is decisive:
+                        possible_exit_states.append(self._snapshot_state())
+                    if truthiness is decisive:
                         break
-                    if isinstance(node.op, ast.Or) and truthiness is True:
-                        possible_exit_states.append(value_state)
-                        break
-                    if truthiness is None:
-                        possible_exit_states.append(value_state)
 
                 self._restore_state(self._merge_state_list(possible_exit_states))
 
             def visit_IfExp(self, node: ast.IfExp) -> None:
                 self.visit(node.test)
-                truthiness = self._resolved_static_truthiness(node.test)
+                truthiness = scanner._static_truthiness(node.test, self.state)
                 if truthiness is True:
                     self.visit(node.body)
                     return
@@ -3246,17 +3193,39 @@ class TorchServeMarScanner(BaseScanner):
                 self.visit(node.orelse)
                 self._restore_state(self._merge_states(body_state, self._snapshot_state()))
 
-            def _statement_definitely_terminates(self, statement: ast.stmt) -> bool:
+            def _statement_definitely_terminates(self, statement: ast.stmt, goal: _ExitGoal = "block") -> bool:
+                if isinstance(statement, ast.If):
+                    if goal == "without_exception" and not self._expression_definitely_does_not_raise(statement.test):
+                        return False
+                    test = scanner._static_truthiness(statement.test, self.state)
+                    if test is not None:
+                        return self._statements_definitely_terminate(statement.body if test else statement.orelse, goal)
+                    return (
+                        bool(statement.orelse)
+                        and self._statements_definitely_terminate(statement.body, goal)
+                        and self._statements_definitely_terminate(statement.orelse, goal)
+                    )
+
+                # Loop control ends the current block, but only a break bypasses
+                # the loop's else clause, and neither leaves the enclosing scope.
+                if goal == "scope":
+                    return isinstance(statement, ast.Return | ast.Raise)
+                if goal == "loop_else":
+                    return isinstance(statement, ast.Break | ast.Return | ast.Raise)
+                if goal == "without_exception":
+                    if isinstance(statement, ast.Return):
+                        return statement.value is None or self._expression_definitely_does_not_raise(statement.value)
+                    return isinstance(statement, ast.Break | ast.Continue)
                 if isinstance(statement, ast.Return | ast.Raise | ast.Break | ast.Continue):
                     return True
                 if isinstance(statement, ast.For | ast.AsyncFor):
                     return scanner._static_iterable_truthiness(
                         statement.iter
-                    ) is True and self._statements_definitely_exit_scope(statement.body)
+                    ) is True and self._statements_definitely_terminate(statement.body, "scope")
                 if isinstance(statement, ast.While):
-                    return self._resolved_static_truthiness(statement.test) is True and not self._loop_body_may_break(
-                        statement.body
-                    )
+                    return scanner._static_truthiness(
+                        statement.test, self.state
+                    ) is True and not self._loop_body_may_break(statement.body)
                 if isinstance(statement, ast.Try):
                     if self._statements_definitely_terminate(statement.finalbody):
                         return True
@@ -3270,60 +3239,16 @@ class TorchServeMarScanner(BaseScanner):
                     return normal_path_terminates and all(
                         self._statements_definitely_terminate(handler.body) for handler in statement.handlers
                     )
-                if not isinstance(statement, ast.If):
+                return False
+
+            def _statements_definitely_terminate(self, statements: list[ast.stmt], goal: _ExitGoal = "block") -> bool:
+                if goal == "without_exception":
+                    # Only pass can precede a guaranteed non-raising exit.
+                    for statement in statements:
+                        if not isinstance(statement, ast.Pass):
+                            return self._statement_definitely_terminates(statement, goal)
                     return False
-
-                truthiness = self._resolved_static_truthiness(statement.test)
-                if truthiness is True:
-                    return self._statements_definitely_terminate(statement.body)
-                if truthiness is False:
-                    return self._statements_definitely_terminate(statement.orelse)
-                return (
-                    bool(statement.orelse)
-                    and self._statements_definitely_terminate(statement.body)
-                    and self._statements_definitely_terminate(statement.orelse)
-                )
-
-            def _statements_definitely_terminate(self, statements: list[ast.stmt]) -> bool:
-                return any(self._statement_definitely_terminates(statement) for statement in statements)
-
-            def _statement_definitely_exits_scope(self, statement: ast.stmt) -> bool:
-                if isinstance(statement, ast.Return | ast.Raise):
-                    return True
-                if not isinstance(statement, ast.If):
-                    return False
-                truthiness = self._resolved_static_truthiness(statement.test)
-                if truthiness is True:
-                    return self._statements_definitely_exit_scope(statement.body)
-                if truthiness is False:
-                    return self._statements_definitely_exit_scope(statement.orelse)
-                return (
-                    bool(statement.orelse)
-                    and self._statements_definitely_exit_scope(statement.body)
-                    and self._statements_definitely_exit_scope(statement.orelse)
-                )
-
-            def _statements_definitely_exit_scope(self, statements: list[ast.stmt]) -> bool:
-                return any(self._statement_definitely_exits_scope(statement) for statement in statements)
-
-            def _statement_definitely_prevents_loop_else(self, statement: ast.stmt) -> bool:
-                if isinstance(statement, ast.Break | ast.Return | ast.Raise):
-                    return True
-                if not isinstance(statement, ast.If):
-                    return False
-                truthiness = self._resolved_static_truthiness(statement.test)
-                if truthiness is True:
-                    return self._statements_definitely_prevent_loop_else(statement.body)
-                if truthiness is False:
-                    return self._statements_definitely_prevent_loop_else(statement.orelse)
-                return (
-                    bool(statement.orelse)
-                    and self._statements_definitely_prevent_loop_else(statement.body)
-                    and self._statements_definitely_prevent_loop_else(statement.orelse)
-                )
-
-            def _statements_definitely_prevent_loop_else(self, statements: list[ast.stmt]) -> bool:
-                return any(self._statement_definitely_prevents_loop_else(statement) for statement in statements)
+                return any(self._statement_definitely_terminates(statement, goal) for statement in statements)
 
             @staticmethod
             def _expression_definitely_does_not_raise(node: ast.AST) -> bool:
@@ -3347,33 +3272,6 @@ class TorchServeMarScanner(BaseScanner):
                         DynamicImportExecutionVisitor._expression_definitely_does_not_raise(value)
                         for value in node.values
                     )
-                return False
-
-            def _statement_definitely_exits_without_exception(self, statement: ast.stmt) -> bool:
-                if isinstance(statement, ast.Return):
-                    return statement.value is None or self._expression_definitely_does_not_raise(statement.value)
-                if isinstance(statement, ast.Break | ast.Continue):
-                    return True
-                if not isinstance(statement, ast.If) or not self._expression_definitely_does_not_raise(statement.test):
-                    return False
-
-                truthiness = self._resolved_static_truthiness(statement.test)
-                if truthiness is True:
-                    return self._statements_definitely_exit_without_exception(statement.body)
-                if truthiness is False:
-                    return self._statements_definitely_exit_without_exception(statement.orelse)
-                return (
-                    bool(statement.orelse)
-                    and self._statements_definitely_exit_without_exception(statement.body)
-                    and self._statements_definitely_exit_without_exception(statement.orelse)
-                )
-
-            def _statements_definitely_exit_without_exception(self, statements: list[ast.stmt]) -> bool:
-                for statement in statements:
-                    if self._statement_definitely_exits_without_exception(statement):
-                        return True
-                    if not isinstance(statement, ast.Pass):
-                        return False
                 return False
 
             def _statements_definitely_do_not_raise(self, statements: list[ast.stmt]) -> bool:
@@ -3459,14 +3357,10 @@ class TorchServeMarScanner(BaseScanner):
                             alias.name != "*" and (alias.asname or alias.name) in target_names for alias in node.names
                         )
 
-                    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
                         self.rebound |= node.name in target_names
 
-                    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-                        self.rebound |= node.name in target_names
-
-                    def visit_ClassDef(self, node: ast.ClassDef) -> None:
-                        self.rebound |= node.name in target_names
+                    visit_AsyncFunctionDef = visit_ClassDef = visit_FunctionDef
 
                     def visit_Lambda(self, node: ast.Lambda) -> None:
                         return
@@ -3487,7 +3381,7 @@ class TorchServeMarScanner(BaseScanner):
                         self.found = True
 
                     def visit_If(self, node: ast.If) -> None:
-                        truthiness = visitor._resolved_static_truthiness(node.test)
+                        truthiness = scanner._static_truthiness(node.test, visitor.state)
                         if truthiness is True:
                             for statement in node.body:
                                 self.visit(statement)
@@ -3505,26 +3399,13 @@ class TorchServeMarScanner(BaseScanner):
                             return
                         self.generic_visit(node)
 
-                    def visit_For(self, node: ast.For) -> None:
+                    # A break in a nested scope or loop never exits this loop.
+                    def _skip_nested(self, node: ast.AST) -> None:
                         return
 
-                    def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
-                        return
-
-                    def visit_While(self, node: ast.While) -> None:
-                        return
-
-                    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-                        return
-
-                    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-                        return
-
-                    def visit_ClassDef(self, node: ast.ClassDef) -> None:
-                        return
-
-                    def visit_Lambda(self, node: ast.Lambda) -> None:
-                        return
+                    visit_For = visit_AsyncFor = visit_While = _skip_nested
+                    visit_FunctionDef = visit_AsyncFunctionDef = _skip_nested
+                    visit_ClassDef = visit_Lambda = _skip_nested
 
                 break_visitor = BreakVisitor()
                 for statement in body:
@@ -3638,7 +3519,7 @@ class TorchServeMarScanner(BaseScanner):
                 model_first_iteration = bool(
                     literal_elements
                     and literal_elements[0] is not None
-                    and self._statements_definitely_prevent_loop_else(node.body)
+                    and self._statements_definitely_terminate(node.body, "loop_else")
                 )
                 if model_first_iteration and literal_elements is not None:
                     first_element = literal_elements[0]
@@ -3662,7 +3543,7 @@ class TorchServeMarScanner(BaseScanner):
                         self._record_target_assignment(node.target, last_element)
                 if not (
                     scanner._static_iterable_truthiness(node.iter) is True
-                    and self._statements_definitely_prevent_loop_else(node.body)
+                    and self._statements_definitely_terminate(node.body, "loop_else")
                 ):
                     self._visit_statement_block(node.orelse)
                     if break_states:
@@ -3672,11 +3553,10 @@ class TorchServeMarScanner(BaseScanner):
                 elif break_states:
                     self._restore_state(self._merge_state_list(break_states))
 
-            def visit_For(self, node: ast.For) -> None:
+            def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
                 self._visit_for(node)
 
-            def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
-                self._visit_for(node)
+            visit_AsyncFor = visit_For
 
             def _visit_comprehension(
                 self,
@@ -3710,7 +3590,7 @@ class TorchServeMarScanner(BaseScanner):
                     first_element = literal_elements[0]
                     assert first_element is not None
                     self._record_target_assignment(generators[0].target, first_element)
-                    result_truthiness = self._resolved_static_truthiness(result_nodes[0])
+                    result_truthiness = scanner._static_truthiness(result_nodes[0], self.state)
                     if (
                         result_truthiness is None
                         and isinstance(generators[0].target, ast.Name)
@@ -3720,7 +3600,7 @@ class TorchServeMarScanner(BaseScanner):
                         and not result_nodes[0].keywords
                         and scanner._resolve_call_name(result_nodes[0].func) == generators[0].target.id
                     ):
-                        result_truthiness = self._resolved_static_truthiness(first_element.body)
+                        result_truthiness = scanner._static_truthiness(first_element.body, self.state)
                     self._restore_state(initial_state)
                     model_first_item = result_truthiness is short_circuit_on
                 for generator_index, generator in enumerate(generators):
@@ -3737,18 +3617,17 @@ class TorchServeMarScanner(BaseScanner):
                         self._record_target_from_iterable(generator.target, generator.iter)
                     for condition in generator.ifs:
                         self.visit(condition)
-                        if self._resolved_static_truthiness(condition) is False:
+                        if scanner._static_truthiness(condition, self.state) is False:
                             self.scopes.pop()
                             return
                 for result_node in result_nodes:
                     self.visit(result_node)
                 self.scopes.pop()
 
-            def visit_ListComp(self, node: ast.ListComp) -> None:
+            def visit_ListComp(self, node: ast.ListComp | ast.SetComp) -> None:
                 self._visit_comprehension(node.generators, [node.elt])
 
-            def visit_SetComp(self, node: ast.SetComp) -> None:
-                self._visit_comprehension(node.generators, [node.elt])
+            visit_SetComp = visit_ListComp
 
             def _visit_eager_generator_expression(
                 self,
@@ -3788,7 +3667,7 @@ class TorchServeMarScanner(BaseScanner):
 
             def visit_If(self, node: ast.If) -> None:
                 self.visit(node.test)
-                truthiness = self._resolved_static_truthiness(node.test)
+                truthiness = scanner._static_truthiness(node.test, self.state)
                 if truthiness is True:
                     self._visit_statement_block(node.body)
                     return
@@ -3822,7 +3701,7 @@ class TorchServeMarScanner(BaseScanner):
 
             def visit_While(self, node: ast.While) -> None:
                 self.visit(node.test)
-                truthiness = self._resolved_static_truthiness(node.test)
+                truthiness = scanner._static_truthiness(node.test, self.state)
                 if truthiness is False:
                     self._visit_statement_block(node.orelse)
                     return
@@ -3847,7 +3726,7 @@ class TorchServeMarScanner(BaseScanner):
             def _visit_try(self, node: _DynamicTryNode, *, sequential_handlers: bool) -> None:
                 break_state_start = len(self.loop_break_state_stack[-1]) if self.loop_break_state_stack else None
                 initial_state = self._snapshot_state()
-                body_exits_without_exception = self._statements_definitely_exit_without_exception(node.body)
+                body_exits_without_exception = self._statements_definitely_terminate(node.body, "without_exception")
                 body_cannot_raise = self._statements_definitely_do_not_raise(node.body)
                 exception_states = self._visit_try_body(node.body)
                 body_state = self._snapshot_state()
@@ -3932,7 +3811,7 @@ class TorchServeMarScanner(BaseScanner):
                     if case.guard is not None:
                         self.visit(case.guard)
                         guard_state = self._snapshot_state()
-                        guard_truthiness = self._resolved_static_truthiness(case.guard)
+                        guard_truthiness = scanner._static_truthiness(case.guard, self.state)
                     else:
                         guard_state = self._snapshot_state()
 
@@ -3986,11 +3865,10 @@ class TorchServeMarScanner(BaseScanner):
                             self._record_target_assignment(item.optional_vars, bound_value)
                 self._visit_statement_block(node.body)
 
-            def visit_With(self, node: ast.With) -> None:
+            def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
                 self._visit_with(node)
 
-            def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
-                self._visit_with(node)
+            visit_AsyncWith = visit_With
 
             @staticmethod
             def _eager_generator_argument_indexes(
