@@ -1,0 +1,1 @@
+SBOM generation scores each component after reading its metadata, so lazy providers can finish assigning producer locations. Both the typed API and the legacy mapping API keep their severity comparison rules. Legacy issues can be dictionaries, `ChainMap`, `UserDict` or `MappingProxyType` records.

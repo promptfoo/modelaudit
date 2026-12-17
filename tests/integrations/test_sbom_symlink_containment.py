@@ -453,6 +453,66 @@ def test_sbom_omits_partial_sha256_prefix_for_remote_identifier() -> None:
     assert _property_value(component, "size") == "2048"
 
 
+@pytest.mark.parametrize("source", ["directory", "file", "streamed"])
+def test_sbom_hashes_local_bytes_after_metadata_lookup(tmp_path: Path, source: str) -> None:
+    local = tmp_path / "model.bin"
+    if source != "streamed":
+        local.write_bytes(b"old")
+
+    class LazyMetadata:
+        def model_dump(self) -> dict[str, Any]:
+            local.write_bytes(b"resolved")
+            return {"file_size": 123, "file_hashes": {"sha256": "a" * 64}}
+
+    assets = [{"path": str(local), "is_streamed": source == "streamed"}]
+    results = {"assets": assets, "file_metadata": {str(local): LazyMetadata()}}
+    paths = [str(tmp_path if source == "directory" else local)]
+    component = _component_named(json.loads(generate_sbom(paths, results)), local.name)
+
+    assert _sha256_values(component) == [hashlib.sha256(b"resolved").hexdigest()]
+    assert _property_value(component, "size") == "8"
+
+
+def test_sbom_does_not_follow_a_link_replacing_a_missing_stream(tmp_path: Path) -> None:
+    local = tmp_path / "model.bin"
+    target = tmp_path / "other.bin"
+    target.write_bytes(b"different bytes")
+
+    class LazyMetadata:
+        def model_dump(self) -> dict[str, Any]:
+            try:
+                local.symlink_to(target.name)
+            except OSError:
+                pytest.skip("symlinks unavailable")
+            return {"file_hashes": {"sha256": "a" * 64}}
+
+    assets = [{"path": str(local), "is_streamed": True}]
+    results = {"assets": assets, "file_metadata": {str(local): LazyMetadata()}}
+    component = _component_named(json.loads(generate_sbom([str(local)], results)), local.name)
+    assert _sha256_values(component) == []
+    assert _property_value(component, "size") == str(local.lstat().st_size)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_sbom_checks_streaming_status_after_resolving_asset_path(tmp_path: Path, streamed: bool) -> None:
+    missing = tmp_path / "asset.bin"
+
+    class LazyAsset:
+        is_streamed = not streamed
+
+        @property
+        def path(self) -> str:
+            self.is_streamed = streamed
+            return str(missing)
+
+    metadata = {"file_size": 123, "file_hashes": {"sha256": "a" * 64}}
+    results = {"assets": [LazyAsset()], "file_metadata": {str(missing): metadata}}
+    component = _component_named(json.loads(generate_sbom([str(missing)], results)), missing.name)
+
+    assert _sha256_values(component) == (["a" * 64] if streamed else [])
+    assert _property_value(component, "size") == ("123" if streamed else "0")
+
+
 def test_sbom_preserves_recorded_hash_for_trusted_streamed_asset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

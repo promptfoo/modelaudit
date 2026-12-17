@@ -1159,30 +1159,24 @@ def test_legacy_sbom_skips_lazy_issues_when_no_components_exist(tmp_path: Path) 
     assert not json.loads(generate_sbom([str(tmp_path)], report)).get("components")
 
 
-def test_sbom_risk_index_releases_producer_evidence_copies(monkeypatch: pytest.MonkeyPatch) -> None:
-    import gc
-    import weakref
+def test_typed_sbom_scores_each_component_after_resolving_its_metadata() -> None:
+    first, second = "s3://example/a.bin", "s3://example/b.bin"
+    report = _scan_result(
+        issues=[
+            Issue(message="first", severity=IssueSeverity.CRITICAL, location=first),
+            Issue(message="second", severity=IssueSeverity.WARNING, location="staged"),
+        ]
+    )
 
-    from modelaudit.finding_identity import finding_identity, preserve_finding_identity
-    from modelaudit.integrations import sbom_generator
+    class LazyMetadata(FileMetadataModel):
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "source_identity":
+                report.issues[1].location = second
+            return super().get(key, default)
 
-    path = "s3://example/model.pkl"
-    issue = Issue(message="test", location="display", severity=IssueSeverity.CRITICAL)
-    preserve_finding_identity(issue, "stream", location=path)
-    copies: list[weakref.ReferenceType[Issue]] = []
-
-    def track_identity(record: Issue) -> Issue:
-        identity: Issue = finding_identity(record)
-        if identity is not record:
-            copies.append(weakref.ref(identity))
-        return identity
-
-    monkeypatch.setattr(sbom_generator, "finding_identity", track_identity)
-    score = sbom_generator._risk_scorer([issue], typed=True)
-    assert score(path) == 5
-    assert score("display") == 0
-    gc.collect()
-    assert all(ref() is None for ref in copies)
+    report.file_metadata[second] = LazyMetadata()
+    components = json.loads(generate_sbom_pydantic([first, second], report))["components"]
+    assert _component_property_values(components, "risk_score") == {first: "5", second: "2"}
 
 
 def test_legacy_sbom_scores_string_wrappers_without_hashing_them() -> None:

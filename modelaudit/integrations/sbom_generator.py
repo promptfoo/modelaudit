@@ -5,7 +5,6 @@ import stat
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from importlib.metadata import version as _pkg_version
-from itertools import chain
 from typing import Any
 
 from cyclonedx.model import HashType, Property
@@ -322,8 +321,19 @@ def _open_file_beneath_root(root_fd: int, relative_path: str, scan_root: str) ->
     return None
 
 
-def _local_digest(path: str, root: str, root_fd: int | None, relative: str) -> tuple[int, str]:
+def _local_digest(
+    path: str, root: str, root_fd: int | None, relative: str, *, new_stream: bool = False
+) -> tuple[int, str]:
     """Hash a contained regular file. Never substitute metadata for a failed local read."""
+    if new_stream:
+        # A missing asset can reappear during metadata lookup. Never follow a replacement link.
+        try:
+            appeared = os.lstat(path)
+        except OSError:
+            return 0, ""
+        if not stat.S_ISREG(appeared.st_mode):
+            return appeared.st_size, ""
+
     if root_fd is not None:
         fd = _open_file_beneath_root(root_fd, relative, root)
         if fd is None:
@@ -344,7 +354,7 @@ def _local_digest(path: str, root: str, root_fd: int | None, relative: str) -> t
 
     try:
         opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode):
+        if not stat.S_ISREG(opened.st_mode) or (new_stream and not os.path.samestat(appeared, opened)):
             return 0, ""
         if root_fd is None:
             current_path = os.path.realpath(path)
@@ -380,9 +390,9 @@ def _recorded_digest(metadata: FileMetadataModel | dict[str, Any] | None) -> tup
     return 0, ""
 
 
-def _component_files(path: str, streamed: set[str]) -> Iterable[tuple[str, tuple[int, str] | None]]:
-    """Yield paths and digests. Only remote or missing streamed assets can use recorded metadata."""
-    if _is_non_filesystem_identifier(path) or (path in streamed and not os.path.lexists(path)):
+def _component_files(path: str) -> Iterable[tuple[str, tuple[str, int | None, str] | None]]:
+    """Keep the local root open through metadata lookup and hashing. Remote identifiers have no root."""
+    if _is_non_filesystem_identifier(path):
         yield path, None
         return
 
@@ -392,13 +402,13 @@ def _component_files(path: str, streamed: set[str]) -> Iterable[tuple[str, tuple
     root_fd = _open_scan_root_fd(root, readable=directory)
     try:
         if not directory:
-            yield path, _local_digest(path, root, root_fd, os.path.relpath(path, parent))
+            yield path, (root, root_fd, os.path.relpath(path, parent))
             return
         for file_path, relative in _iter_scan_root_files(path, root_fd):
             name = os.path.basename(file_path)
             if name.endswith((".metadata", ".lock")) or name in {".gitignore", ".gitattributes", "main", "HEAD"}:
                 continue
-            yield file_path, _local_digest(file_path, root, root_fd, relative)
+            yield file_path, (root, root_fd, relative)
     finally:
         if root_fd is not None:
             os.close(root_fd)
@@ -450,59 +460,42 @@ def _source_order(
 
 def _trusted_metadata_fallback_paths(assets: Iterable[Any] | None) -> set[str]:
     """Collect ephemeral streamed assets whose scan-time metadata is authoritative."""
-    return {
-        path
-        for asset in (() if assets is None else assets)
-        if (_field(asset, "is_streamed") is True or _field(asset, "type") == "streaming")
-        and isinstance(path := _field(asset, "path"), str)
-    }
+    streamed: set[str] = set()
+    for asset in () if assets is None else assets:
+        # Lazy assets may finalize their streaming status when resolving the path.
+        path = _field(asset, "path")
+        kind = _field(asset, "type")
+        if (_field(asset, "is_streamed") is True or kind == "streaming") and isinstance(path, str):
+            streamed.add(path)
+    return streamed
 
 
-def _risk_scorer(issues: Iterable[Any], *, typed: bool) -> Callable[[str], int]:
-    """Index typed results once. Legacy mappings can supply locations as each file is visited."""
-    weights = ((IssueSeverity.CRITICAL, 5), (IssueSeverity.WARNING, 2), (IssueSeverity.INFO, 1))
-    by_path: dict[str | None, list[Issue]] = {}
-    wrapped: list[tuple[Any, list[Issue]]] = []
-    pending = iter(issues)
-
-    def matching_severities(identity: str) -> Iterable[Any]:
-        if not typed:
-            for record in issues:
-                issue = finding_identity(record)
-                if issue.get("location") != identity:
-                    continue
-                yield issue.get("severity")
-            return
-
-        # First component only. A path generator can finalize locations during enumeration.
-        for record in pending:
-            issue = finding_identity(record)
-            path = issue.location
-            # Producer identities change the location, never the severity. Release copied evidence.
-            if type(record) is Issue:
-                issue = record
-            if path is None or type(path) is str:
-                by_path.setdefault(path, []).append(issue)
-            else:
-                wrapped.append((path, [issue]))
-
-        # String subclasses may override equality or be unhashable.
-        groups = [(identity, by_path.get(identity, []))] if type(identity) is str else by_path.items()
-        for location, records in chain(groups, wrapped):
-            if location == identity:
-                for issue in records:
-                    yield issue.severity
-
-    def score_for(identity: str) -> int:
-        score = 0
-        for severity in matching_severities(identity):
-            for level, points in weights:
-                if severity == (level if typed else level.value):
-                    score += points
-                    break
-        return min(10, score)
-
-    return score_for
+def _calculate_risk_score(path: str, issues: Iterable[Issue | dict[str, Any]], *, typed: bool) -> int:
+    """Score producer locations using the original severity representation."""
+    critical, warning, info = (
+        (IssueSeverity.CRITICAL, IssueSeverity.WARNING, IssueSeverity.INFO)
+        if typed
+        else ("critical", "warning", "info")
+    )
+    score = 0
+    for record in issues:
+        issue = finding_identity(record)
+        if typed:
+            matches = issue.location == path
+            if not matches:
+                continue
+            severity = issue.severity
+        else:
+            if issue.get("location") != path:
+                continue
+            severity = issue.get("severity")
+        if severity == critical:
+            score += 5
+        elif severity == warning:
+            score += 2
+        elif severity == info:
+            score += 1
+    return min(score, 10)
 
 
 def _license_expression(metadata: FileMetadataModel | dict[str, Any]) -> LicenseExpression | None:
@@ -626,17 +619,21 @@ def _generate_sbom(
     file_meta = results.file_metadata or {} if typed else results.get("file_metadata", {})
     trusted_metadata_paths = _trusted_metadata_fallback_paths(results.assets if typed else results.get("assets", []))
 
-    score_for = _risk_scorer(issues, typed=typed)
+    def score_for(identity: str) -> int:
+        # Looking up this component's metadata can finish populating issue locations.
+        return _calculate_risk_score(identity, issues, typed=typed)
 
     def source_score(path: str) -> int:
-        if classification_paths and path in classification_paths:
-            return score_for(classification_paths[path])
-        return score_for(_source_identity_path(path, file_meta.get(path)))
+        identity = _source_identity_path(path, file_meta.get(path))
+        return score_for(classification_paths.get(path, identity) if classification_paths else identity)
 
     ordered_paths = _source_order(paths, source_score, file_meta.get)
     refs = _BomRefState(reserved={path for path in ordered_paths if serialize_source_identifier(path) == path})
     for source in ordered_paths:
-        for path, digest in _component_files(source, trusted_metadata_paths):
+        for path, local in _component_files(source):
+            missing_stream = (
+                local is not None and path == source and path in trusted_metadata_paths and not os.path.lexists(path)
+            )
             metadata = file_meta.get(path)
             if not typed:
                 # A false metadata record means absent, except when explicitly serialized.
@@ -648,12 +645,15 @@ def _generate_sbom(
                 if not isinstance(metadata, dict):
                     metadata = {}
 
-            if digest is None:
+            # A lazy metadata provider can materialize the file. Recheck before using recorded evidence.
+            if local is None or (missing_stream and not os.path.lexists(path)):
                 digest = _recorded_digest(metadata)
+            else:
+                digest = _local_digest(path, *local, new_stream=missing_stream)
             # CLI classification overrides only apply to explicit inputs, not discovered children.
-            identity_path = _source_identity_path(path, metadata)
-            if path == source and classification_paths:
-                identity_path = classification_paths.get(path, identity_path)
+            identity_path = classification_paths.get(path) if path == source and classification_paths else None
+            if identity_path is None:
+                identity_path = _source_identity_path(path, metadata)
             component = _component_for_file(
                 path,
                 metadata,
