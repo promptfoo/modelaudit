@@ -53,7 +53,7 @@ _ENCODED_URI_SCHEME_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _SENSITIVE_PATH_KEY_PATTERN = re.compile(
-    r"^(?:"
+    r"(?:^|_)(?:"
     r"api_?key|x_?api_?key|(?:aws_?)?access_?key(?:_?id)?|(?:aws_?)?secret_?access_?key|"
     r"aws_?session_?token|"
     r"access_?token|auth|auth_?token|authorization|proxy_?authorization|bearer|"
@@ -611,15 +611,20 @@ def _redact_path_parameter_tokens(segment: str) -> str | None:
     return None
 
 
+_KEY_WORD_BOUNDARY = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])|(?<=[a-z0-9])(?=[A-Z])")
+_KEY_DELIMITERS = re.compile(r"[.\s_\[\]-]+")
+
+
+def _normalized_path_key(decoded: str) -> str:
+    """Join key parts once so suffix checks can search at underscore boundaries."""
+    return _KEY_DELIMITERS.sub("_", _KEY_WORD_BOUNDARY.sub("_", decoded)).strip("_")
+
+
 def _is_sensitive_path_key(key: str) -> bool:
     decoded = _decode_path_token(key).strip()
-    if decoded == _PATH_TOKEN_DECODE_LIMIT_SENTINEL:
-        return True
-    normalized = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", decoded)
-    normalized = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", normalized).replace("-", "_")
-    parts = [part for part in re.split(r"[.\s_\[\]]+", normalized) if part]
-    return any(
-        _SENSITIVE_PATH_KEY_PATTERN.fullmatch("_".join(parts[index:])) is not None for index in range(len(parts))
+    return (
+        decoded == _PATH_TOKEN_DECODE_LIMIT_SENTINEL
+        or _SENSITIVE_PATH_KEY_PATTERN.search(_normalized_path_key(decoded)) is not None
     )
 
 
@@ -635,15 +640,7 @@ def _is_endpoint_location_key(key: str) -> bool:
 
 
 def _is_authorization_path_key(key: str) -> bool:
-    decoded = _decode_path_token(key).strip()
-    if decoded == _PATH_TOKEN_DECODE_LIMIT_SENTINEL:
-        return False
-    normalized = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", decoded)
-    normalized = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", normalized).replace("-", "_")
-    parts = [part.lower() for part in re.split(r"[.\s_\[\]]+", normalized) if part]
-    return any(
-        "_".join(parts[index:]) in {"auth", "authorization", "proxy_authorization"} for index in range(len(parts))
-    )
+    return _normalized_path_key(_decode_path_token(key)).rpartition("_")[2].lower() in {"auth", "authorization"}
 
 
 def _authorization_assignment_scheme(segment: str) -> str | None:
@@ -1723,11 +1720,12 @@ def _query_prefix_awaits_sensitive_value(prefix: str) -> bool:
             continue
 
         decoded_field = _decode_path_token(field, query=True)
-        if decoded_field == _PATH_TOKEN_DECODE_LIMIT_SENTINEL:
-            awaiting_value = True
-            continue
+        # The matcher already considers every key suffix. Rechecking each suffix here
+        # would repeatedly normalize overlapping substrings of attacker-controlled text.
         parts = [part for part in re.split(r"[=/,:\s]+", decoded_field) if part]
-        awaiting_value = any(_is_sensitive_path_key("_".join(parts[index:])) for index in range(len(parts)))
+        awaiting_value = bool(parts) and (
+            parts[-1] == _PATH_TOKEN_DECODE_LIMIT_SENTINEL or _is_sensitive_path_key("_".join(parts))
+        )
     return awaiting_value
 
 

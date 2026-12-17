@@ -8910,3 +8910,29 @@ def _assert_high_risk_requests(data: bytes, context: str = "README.md") -> None:
     high_risk = [finding for finding in findings if finding["severity"] in {"HIGH", "CRITICAL"}]
     assert any(finding["type"] == "network_library" and finding["library"] == "requests" for finding in high_risk)
     assert any(finding["type"] == "network_function" and finding["function"] == "requests.get" for finding in high_risk)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "sensitive"),
+    [
+        ("tokenCache", False),
+        ("destination", False),
+        ("awsSecretAccessKey", True),
+        ("proxy%255FAuthorization", True),
+    ],
+)
+def test_long_query_fields_classify_each_key_once(
+    monkeypatch: pytest.MonkeyPatch, suffix: str, sensitive: bool
+) -> None:
+    classify = network_comm._is_sensitive_path_key
+    calls = 0
+
+    def counted(key: str) -> bool:
+        nonlocal calls
+        calls += 1
+        return classify(key)
+
+    monkeypatch.setattr(network_comm, "_is_sensitive_path_key", counted)
+    prefix = "q/" * 128 + suffix
+    assert network_comm._query_prefix_awaits_sensitive_value(prefix) is sensitive
+    assert calls == 1
