@@ -108,6 +108,26 @@ def test_scan_stream_nonseekable_declared_boundary_fails_closed_without_probe() 
     assert any(notice.code == "known_stream_truncated" for notice in report.notices)
 
 
+@pytest.mark.parametrize("known_size", [True, False])
+def test_overlong_read_preserves_findings_without_a_boundary_probe(known_size: bool) -> None:
+    payload = pickle.dumps(SystemCommandPayload("noop", lambda: os.system), protocol=4)
+
+    class OverlongStream(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            if self.tell():
+                pytest.fail("Unexpected boundary read")
+            return super().read()
+
+    options = ScanOptions(max_unbounded_stream_read_bytes=len(payload))
+    report = PickleScanner(options).scan_stream(
+        OverlongStream(payload + b"x"), size=len(payload) if known_size else None
+    )
+    assert report.status == ScanStatus.INCONCLUSIVE
+    assert report.verdict == SafetyVerdict.MALICIOUS
+    assert not report.coverage.opcode_scan_complete
+    assert any(finding.rule_code == "DANGEROUS_CALL" for finding in report.findings)
+
+
 def test_scan_stream_probe_error_preserves_malicious_declared_payload() -> None:
     payload = pickle.dumps(SystemCommandPayload("echo pwned", lambda: os.system), protocol=4)
 

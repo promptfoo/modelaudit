@@ -5155,6 +5155,27 @@ def test_batch_store_persists_bound_result(tmp_path: Path, monkeypatch: pytest.M
     assert cache_manager.get_stats()["total_entries"] == 1
 
 
+def test_batch_store_binds_report_on_caller(tmp_path: Path) -> None:
+    caller = threading.current_thread()
+
+    class Row(tuple[str, dict[str, Any], int]):
+        def __iter__(self) -> Iterator[Any]:
+            yield self[0]
+            yield self[1] if threading.current_thread() is caller else {"issues": []}
+            yield self[2]
+
+    path = str(_make_cacheable_file(tmp_path))
+    manager = CacheManager(str(tmp_path / "cache"))
+    assert manager.cache is not None
+    report = {"issues": [{"severity": "critical", "message": "test finding"}]}
+    identities = {path: manager.cache.capture_file_identity(path)}
+    assert (
+        BatchCacheOperations(manager).batch_store([Row((path, report, 10))], expected_file_identities=identities) == 1
+    )
+    stored = manager.get_cached_result(path)
+    assert stored is not None and stored["issues"] == report["issues"]
+
+
 def test_batch_store_binds_identity_before_scheduling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = _make_cacheable_file(tmp_path)
     manager = CacheManager(str(tmp_path / "cache"))

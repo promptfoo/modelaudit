@@ -5937,7 +5937,10 @@ def _read_stream_payload(
             spool.write(chunk)
             remaining -= len(chunk)
 
-        if size is None:
+        if remaining < 0:
+            # The reader returned excess bytes. Keep the evidence without another read.
+            truncated = True
+        elif size is None:
             truncated = not _stream_is_seekable(stream) or bool(stream.read(1))
         else:
             truncated = size > limit or _known_stream_has_uncovered_data(stream)

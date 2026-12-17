@@ -302,3 +302,36 @@ def test_source_binding_uses_first_value_from_multi_value_mapping() -> None:
     merged = _merge_snapshots(first, _source_snapshot(fingerprints={"file.py": "new"}))
     assert merged["fingerprints"] == {"file.py": "original"}
     assert merged["reusable"] is False
+
+
+@pytest.mark.parametrize("field", ["search_context", "resolution_context"])
+def test_merged_source_context_is_the_value_that_was_compared(field: str) -> None:
+    class Snapshot(dict[str, Any]):
+        reads = 0
+
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == field:
+                self.reads += 1
+                if self.reads > 1:
+                    return ["changed"] if key == "search_context" else {"meta_path": ["changed"]}
+            return super().get(key, default)
+
+    first = Snapshot(_source_snapshot())
+    merged = _merge_snapshots(first, _source_snapshot())
+    assert merged["reusable"] is True
+    assert merged[field] == first[field]
+
+
+def test_legacy_source_can_disable_reuse_while_resolving_a_binding() -> None:
+    class Snapshot(dict[str, Any]):
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "fingerprints":
+                self["reusable"] = False
+            return super().get(key, default)
+
+    parent = ScanResult(scanner_name="pytorch_zip")
+    parent._private_metadata[FINGERPRINTS] = _source_snapshot()
+    child = ScanResult(scanner_name="pickle")
+    child.metadata[FINGERPRINTS] = Snapshot(_source_snapshot())
+    parent.merge(child)
+    assert parent._private_metadata[FINGERPRINTS]["reusable"] is False

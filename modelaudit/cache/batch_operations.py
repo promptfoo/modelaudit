@@ -65,8 +65,9 @@ class BatchCacheOperations:
         cache = self.cache_manager.cache
         identities = {} if expected_file_identities is None else expected_file_identities
 
-        def store(item: tuple[str, dict[str, Any], int | None], identity: ScannedFileIdentity | None) -> bool:
-            path, result, duration = item
+        def store(
+            path: str, result: dict[str, Any], duration: int | None, identity: ScannedFileIdentity | None
+        ) -> bool:
             try:
                 if identity is None or not should_cache_scan_result(result):
                     return False
@@ -89,8 +90,11 @@ class BatchCacheOperations:
             if not self.cache_manager.enabled or cache is None:
                 return 0
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                # Bind each identity on the calling thread before dispatching the write.
-                writes = [executor.submit(store, item, identities.get(item[0])) for item in scan_results]
+                # Bind each result and identity together on the calling thread.
+                writes = [
+                    executor.submit(store, path, result, duration, identities.get(path))
+                    for path, result, duration in scan_results
+                ]
                 return sum(write.result() for write in writes)
         finally:
             release = (

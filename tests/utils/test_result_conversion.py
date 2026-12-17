@@ -176,3 +176,22 @@ def test_cache_keeps_text_wrapped_by_a_legacy_label() -> None:
     result = scan_result_from_dict({"issues": [record], "checks": [record]})
     assert result.issues[0].severity is IssueSeverity.CRITICAL
     assert result.checks[0].status is CheckStatus.FAILED
+
+
+def test_lazy_record_labels_are_resolved_before_reading_severity_and_status() -> None:
+    from typing import Any
+
+    class LazyRecord(dict[str, str]):
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "message":
+                self["severity"] = "critical"
+            if key == "name":
+                self["status"] = "failed"
+            return super().get(key, default)
+
+    result = scan_result_from_dict(
+        {"issues": [LazyRecord(message="unsafe")], "checks": [LazyRecord(name="unsafe", message="unsafe")]}
+    )
+    assert result.has_errors
+    assert result.checks[0].status is CheckStatus.FAILED
+    assert result.checks[0].severity is IssueSeverity.CRITICAL

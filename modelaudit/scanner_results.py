@@ -171,44 +171,60 @@ _CALL_GRAPH_FINGERPRINT_MAPPING_KEYS = (
 )
 
 
+def _merge_call_graph_fingerprint_mapping(
+    existing: Mapping[str, Any],
+    incoming: Mapping[str, Any],
+    key: str,
+) -> tuple[dict[str, Any], bool]:
+    existing_value = existing.get(key)
+    incoming_value = incoming.get(key)
+    merged = _deep_mutable_copy(existing_value) if isinstance(existing_value, Mapping) else {}
+    conflict = False
+    if isinstance(incoming_value, Mapping):
+        for item_key, value in incoming_value.items():
+            if item_key in merged and merged[item_key] != value:
+                conflict = True
+            else:
+                merged[item_key] = _deep_mutable_copy(value)
+    return merged, conflict
+
+
 def _merge_call_graph_source_fingerprints_metadata(
     existing: Mapping[str, Any], incoming: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """Keep the first snapshot and disable cache reuse if any later source disagrees."""
-    if _is_source_independent_call_graph_fingerprint_metadata(existing):
-        if _is_source_independent_call_graph_fingerprint_metadata(incoming):
-            return _source_independent_call_graph_fingerprint_metadata(
-                critical_references=(
-                    incoming.get("critical_references_covered") is True
-                    or existing.get("critical_references_covered") is True
-                )
+    incoming_is_source_independent = _is_source_independent_call_graph_fingerprint_metadata(incoming)
+    existing_is_source_independent = _is_source_independent_call_graph_fingerprint_metadata(existing)
+    if incoming_is_source_independent and existing_is_source_independent:
+        return _source_independent_call_graph_fingerprint_metadata(
+            critical_references=(
+                incoming.get("critical_references_covered") is True
+                or existing.get("critical_references_covered") is True
             )
+        )
+    if incoming_is_source_independent:
+        return {key: _deep_mutable_copy(value) for key, value in existing.items()}
+    if existing_is_source_independent:
         return {key: _deep_mutable_copy(value) for key, value in incoming.items()}
 
-    if _is_source_independent_call_graph_fingerprint_metadata(incoming):
-        return {key: _deep_mutable_copy(value) for key, value in existing.items()}
+    merged: dict[str, Any] = _deep_mutable_copy(existing)
+    mapping_conflict = False
+    for key in _CALL_GRAPH_FINGERPRINT_MAPPING_KEYS:
+        merged[key], conflict = _merge_call_graph_fingerprint_mapping(existing, incoming, key)
+        mapping_conflict = mapping_conflict or conflict
 
-    # Some mappings expose multiple entries per key. Preserve the binding selected by get().
-    merged = {k: _deep_mutable_copy(v) for k, v in existing.items() if k not in _CALL_GRAPH_FINGERPRINT_MAPPING_KEYS}
-    reusable = existing.get("reusable") is True and incoming.get("reusable") is True
-    for field in _CALL_GRAPH_FINGERPRINT_MAPPING_KEYS:
-        original = existing.get(field)
-        bindings = _deep_mutable_copy(original) if isinstance(original, Mapping) else {}
-        merged[field] = bindings
-        additions = incoming.get(field)
-        if isinstance(additions, Mapping):
-            for key, value in additions.items():
-                if key in bindings and bindings[key] != value:
-                    reusable = False
-                else:
-                    bindings[key] = _deep_mutable_copy(value)
-
-    if any(existing.get(key) != incoming.get(key) for key in ("search_context", "resolution_context")):
+    existing_search_context = existing.get("search_context")
+    incoming_search_context = incoming.get("search_context")
+    existing_resolution_context = existing.get("resolution_context")
+    incoming_resolution_context = incoming.get("resolution_context")
+    if existing_search_context != incoming_search_context or existing_resolution_context != incoming_resolution_context:
         merged["reusable"] = False
     else:
-        merged["reusable"] = reusable
-        merged["search_context"] = existing.get("search_context")
-        merged["resolution_context"] = _deep_mutable_copy(existing.get("resolution_context"))
+        merged["reusable"] = (
+            existing.get("reusable") is True and incoming.get("reusable") is True and not mapping_conflict
+        )
+        merged["search_context"] = existing_search_context
+        merged["resolution_context"] = _deep_mutable_copy(existing_resolution_context)
+
     return merged
 
 

@@ -53,24 +53,27 @@ def scan_result_from_dict(result_dict: dict[str, Any]) -> ScanResult:
 
     for check in result_dict.get("checks", []):
         try:
-            status = check.get("status")
+            name = check.get("name", "")
+            status = check.get("status", "passed")
             if not isinstance(status, CheckStatus):
                 # Missing, legacy "ok"/"success" and unknown values default to passed.
                 status = _STATUSES.get(_label_key(status, _STATUSES), CheckStatus.PASSED)
-            result.checks.append(Check(name=check.get("name", ""), status=status, **_fields(check, check=True)))
+            result.checks.append(Check(name=name, status=status, **_fields(check, check=True)))
         except Exception as exc:
             logger.debug("Could not reconstruct check from cache (name=%s): %s", check.get("name", ""), exc)
     return result
 
 
 def _fields(record: dict[str, Any], *, check: bool) -> dict[str, Any]:
+    # A lazy mapping can resolve the severity while reading the message.
+    message = record.get("message", "")
     severity = record.get("severity")
     if check and not severity:
         severity = None
     elif not isinstance(severity, IssueSeverity):
         severity = _SEVERITIES.get(_label_key(severity, _SEVERITIES), IssueSeverity.INFO)
     return {
-        "message": record.get("message", ""),
+        "message": message,
         "severity": severity,
         "location": record.get("location"),
         "details": _coerce_details(record.get("details", {})),
