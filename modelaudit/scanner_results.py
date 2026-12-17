@@ -6,6 +6,7 @@ import time
 from collections.abc import Mapping
 from copy import deepcopy
 from enum import Enum
+from itertools import chain
 from typing import Any, Final
 
 from pydantic import BaseModel, ConfigDict, Field, field_serializer
@@ -171,60 +172,44 @@ _CALL_GRAPH_FINGERPRINT_MAPPING_KEYS = (
 )
 
 
-def _merge_call_graph_fingerprint_mapping(
-    existing: Mapping[str, Any],
-    incoming: Mapping[str, Any],
-    key: str,
-) -> tuple[dict[str, Any], bool]:
-    existing_value = existing.get(key)
-    incoming_value = incoming.get(key)
-    merged = _deep_mutable_copy(existing_value) if isinstance(existing_value, Mapping) else {}
-    conflict = False
-    if isinstance(incoming_value, Mapping):
-        for item_key, value in incoming_value.items():
-            if item_key in merged and merged[item_key] != value:
-                conflict = True
-            else:
-                merged[item_key] = _deep_mutable_copy(value)
-    return merged, conflict
-
-
 def _merge_call_graph_source_fingerprints_metadata(
     existing: Mapping[str, Any], incoming: Mapping[str, Any]
 ) -> dict[str, Any]:
-    incoming_is_source_independent = _is_source_independent_call_graph_fingerprint_metadata(incoming)
-    existing_is_source_independent = _is_source_independent_call_graph_fingerprint_metadata(existing)
-    if incoming_is_source_independent and existing_is_source_independent:
-        return _source_independent_call_graph_fingerprint_metadata(
-            critical_references=(
-                incoming.get("critical_references_covered") is True
-                or existing.get("critical_references_covered") is True
+    """Keep the first snapshot and disable cache reuse if any later source disagrees."""
+    if _is_source_independent_call_graph_fingerprint_metadata(existing):
+        if _is_source_independent_call_graph_fingerprint_metadata(incoming):
+            return _source_independent_call_graph_fingerprint_metadata(
+                critical_references=(
+                    incoming.get("critical_references_covered") is True
+                    or existing.get("critical_references_covered") is True
+                )
             )
-        )
-    if incoming_is_source_independent:
-        return {key: _deep_mutable_copy(value) for key, value in existing.items()}
-    if existing_is_source_independent:
         return {key: _deep_mutable_copy(value) for key, value in incoming.items()}
 
+    # Copy the owned snapshot once. Its nested mapping fields are now mutable dictionaries.
     merged: dict[str, Any] = _deep_mutable_copy(existing)
-    mapping_conflict = False
-    for key in _CALL_GRAPH_FINGERPRINT_MAPPING_KEYS:
-        merged[key], conflict = _merge_call_graph_fingerprint_mapping(existing, incoming, key)
-        mapping_conflict = mapping_conflict or conflict
+    if _is_source_independent_call_graph_fingerprint_metadata(incoming):
+        return merged
 
-    existing_search_context = existing.get("search_context")
-    incoming_search_context = incoming.get("search_context")
-    existing_resolution_context = existing.get("resolution_context")
-    incoming_resolution_context = incoming.get("resolution_context")
-    if existing_search_context != incoming_search_context or existing_resolution_context != incoming_resolution_context:
+    reusable = existing.get("reusable") is True and incoming.get("reusable") is True
+    for field in _CALL_GRAPH_FINGERPRINT_MAPPING_KEYS:
+        if not isinstance(existing.get(field), Mapping):
+            merged[field] = {}
+        bindings = merged[field]
+        additions = incoming.get(field)
+        if isinstance(additions, Mapping):
+            for key, value in additions.items():
+                if key in bindings and bindings[key] != value:
+                    reusable = False
+                else:
+                    bindings[key] = _deep_mutable_copy(value)
+
+    if any(existing.get(key) != incoming.get(key) for key in ("search_context", "resolution_context")):
         merged["reusable"] = False
     else:
-        merged["reusable"] = (
-            existing.get("reusable") is True and incoming.get("reusable") is True and not mapping_conflict
-        )
-        merged["search_context"] = existing_search_context
-        merged["resolution_context"] = _deep_mutable_copy(existing_resolution_context)
-
+        merged["reusable"] = reusable
+        merged["search_context"] = existing.get("search_context")
+        merged.setdefault("resolution_context", None)
     return merged
 
 
@@ -791,7 +776,7 @@ class ScanResult:
 
         for key in _PARENT_INTEGRITY_METADATA_KEYS:
             if key in parent_identity:
-                self.metadata[key] = _deep_mutable_copy(parent_identity[key])
+                self.metadata[key] = parent_identity[key]
             else:
                 self.metadata.pop(key, None)
 
@@ -815,18 +800,12 @@ class ScanResult:
             SCANNER_DEPENDENCY_IDS_METADATA_KEY,
             "skipped_scanner_ids",
         }
+        # Legacy results kept these snapshots in the public metadata. Merge them
+        # before private ones so conflicting records retain the first binding.
+        legacy: list[tuple[str, Any]] = []
         for key, value in other.metadata.items():
-            if (
-                key == CALL_GRAPH_SOURCE_FINGERPRINTS_METADATA_KEY
-                and isinstance(self._private_metadata.get(key), Mapping)
-                and isinstance(value, Mapping)
-            ):
-                self._private_metadata[key] = _merge_call_graph_source_fingerprints_metadata(
-                    self._private_metadata[key], value
-                )
-                continue
             if key == CALL_GRAPH_SOURCE_FINGERPRINTS_METADATA_KEY and isinstance(value, Mapping):
-                self._private_metadata[key] = _deep_mutable_copy(value)
+                legacy.append((key, value))
                 continue
             if key in list_union_metadata_keys and isinstance(self.metadata.get(key), list) and isinstance(value, list):
                 existing_values = self.metadata[key]
@@ -865,17 +844,16 @@ class ScanResult:
                 self.metadata[key].update(value)
             else:
                 self.metadata[key] = value
-        for key, value in other._private_metadata.items():
+        for key, value in chain(legacy, other._private_metadata.items()):
             if key in _MEMBER_FILE_HASH_PRIVATE_METADATA_KEYS:
                 continue
+            previous = self._private_metadata.get(key)
             if (
                 key == CALL_GRAPH_SOURCE_FINGERPRINTS_METADATA_KEY
-                and isinstance(self._private_metadata.get(key), Mapping)
+                and isinstance(previous, Mapping)
                 and isinstance(value, Mapping)
             ):
-                self._private_metadata[key] = _merge_call_graph_source_fingerprints_metadata(
-                    self._private_metadata[key], value
-                )
+                self._private_metadata[key] = _merge_call_graph_source_fingerprints_metadata(previous, value)
             else:
                 self._private_metadata[key] = _deep_mutable_copy(value)
         self.reconcile_raw_detector_checks()

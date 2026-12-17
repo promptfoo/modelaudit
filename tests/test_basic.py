@@ -257,3 +257,21 @@ def test_public_version_matches_installed_distribution() -> None:
         r"?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$"
     )
     assert re.fullmatch(semver_pattern, installed)
+
+
+def test_conflict_between_legacy_and_private_source_snapshots() -> None:
+    parent = ScanResult(scanner_name="pytorch_zip")
+    child = ScanResult(scanner_name="pickle")
+    legacy = _source_snapshot(read_fingerprints={"file.py": _read("first")})
+    private = _source_snapshot(read_fingerprints={"file.py": _read("second"), "extra.py": _read("third")})
+    child.metadata[FINGERPRINTS] = legacy
+    child._private_metadata[FINGERPRINTS] = private
+
+    parent.merge(child)
+    legacy["read_fingerprints"]["file.py"]["fingerprint"] = "changed"
+    private["read_fingerprints"]["extra.py"]["fingerprint"] = "changed"
+
+    assert FINGERPRINTS not in parent.metadata
+    merged = parent._private_metadata[FINGERPRINTS]
+    assert merged["reusable"] is False
+    assert merged["read_fingerprints"] == {"file.py": _read("first"), "extra.py": _read("third")}
