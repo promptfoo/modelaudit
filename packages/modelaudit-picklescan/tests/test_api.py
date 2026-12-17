@@ -7105,6 +7105,25 @@ def test_large_storage_pid_proof_requires_complete_archive_evidence(
     _assert_storage_dangerous_call(report, archive_path)
 
 
+def test_scan_file_keeps_storage_trust_local_to_unique_checkpoint_members(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        for prefix in ("", "nested/data/", "duplicate/"):
+            archive.writestr(f"{prefix}data/0", bytes(4))
+            archive.writestr(f"{prefix}version", "3\n")
+            archive.writestr(f"{prefix}data.pkl", _pytorch_storage_persistent_id_payload("0"))
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            archive.writestr("duplicate/data/0", b"cos\nsystem\n(S'x'\ntR.")
+
+    report = scan_file(path)
+
+    assert report.verdict == SafetyVerdict.MALICIOUS
+    _assert_storage_dangerous_call(report, path, "duplicate/data/0")
+    unresolved = [finding.location for finding in report.findings if finding.rule_code == "PERSISTENT_ID"]
+    assert len(unresolved) == 1
+    assert unresolved[0] and unresolved[0].startswith(f"{path}:duplicate/data.pkl ")
+
+
 def test_scan_file_marks_storage_reference_opcode_budget_incomplete(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
