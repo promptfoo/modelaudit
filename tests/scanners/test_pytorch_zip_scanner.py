@@ -55,6 +55,7 @@ from modelaudit.scanners import pytorch_zip_scanner as pytorch_zip_scanner_modul
 from modelaudit.scanners.archive_dispatch import NESTED_SCAN_CALLBACK_CONFIG_KEY
 from modelaudit.scanners.base import FORMAT_VALIDATION_CONFIG_KEY, CheckStatus, IssueSeverity
 from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner
+from modelaudit.scanners.pytorch_zip_support.tensor_usage import uses_only_raw_tensors
 from modelaudit.utils.repository_context import (
     REPOSITORY_CURRENT_FILE_CONFIG_KEY,
     REPOSITORY_FILE_INVENTORY_CONFIG_KEY,
@@ -1956,6 +1957,84 @@ def _tensor_checkpoint_metadata(storage: bytes, *, half: bool = False) -> bytes:
         + _pytorch_empty_ordered_dict_reduce_expr()
         + b"tR."
     )
+
+
+def _modern_byte_tensor_state_dict(
+    *, rank: int = 4, stride: int = 1, suffix: bytes = b".", device: bytes = b"cpu"
+) -> bytes:
+    return (
+        b"\x80\x02"
+        + _pytorch_empty_ordered_dict_reduce_expr()
+        + b"("
+        + _pickle_binunicode(b"attn.bias")
+        + _pickle_global("torch._utils", "_rebuild_tensor_v2")
+        + b"(("
+        + _pickle_binunicode(b"storage")
+        + _pickle_global("torch", "ByteStorage")
+        + _pickle_binunicode(b"0")
+        + _pickle_binunicode(device)
+        + _pickle_binint(4)
+        + b"tQ"
+        + _pickle_binint(0)
+        + b"("
+        + b"".join(_pickle_binint(value) for value in (1,) * (rank - 2) + (2, 2))
+        + b"t("
+        + b"".join(_pickle_binint(value) for value in (4,) * (rank - 2) + (2, stride))
+        + b"t\x89"
+        + _pytorch_empty_ordered_dict_reduce_expr()
+        + b"tRu"
+        + suffix
+    )
+
+
+def test_modern_byte_tensor_state_dict_bounds_cuda_device_tags() -> None:
+    valid = _modern_byte_tensor_state_dict(device=b"cuda:127")
+    oversized = _modern_byte_tensor_state_dict(device=b"cuda:" + b"1" * 4096)
+    assert uses_only_raw_tensors(valid, {"0": 4}, lambda: False)
+    assert not uses_only_raw_tensors(oversized, {"0": 4}, lambda: False)
+
+
+@pytest.mark.parametrize("exclude_pickle", [False, True])
+@pytest.mark.parametrize("rank", [4, 9])
+def test_modern_byte_tensor_state_dict_verifies_marked_dimensions(
+    tmp_path: Path, exclude_pickle: bool, rank: int
+) -> None:
+    path = tmp_path / "modern-byte-tensor.pt"
+    metadata = _modern_byte_tensor_state_dict(rank=rank)
+    assert uses_only_raw_tensors(metadata, {"0": 4}, lambda: False)
+    _write_referenced_float_storage(path, b"\x96\xff\xff\xff", metadata=metadata)
+
+    config = {"exclude_scanners": ["pickle"]} if exclude_pickle else None
+    result = PyTorchZipScanner(config=config).scan(str(path))
+
+    assert any(
+        check.name == "PyTorch Tensor Storage" and check.details == {"verified_members": 1} for check in result.checks
+    )
+    assert "hidden_pickle_coverage" not in result.metadata
+    assert any(check.name == "Scanner Selection" for check in result.checks) == exclude_pickle
+
+
+@pytest.mark.parametrize("exclude_pickle", [False, True])
+def test_modern_byte_tensor_state_dict_rejects_unverified_loader(tmp_path: Path, exclude_pickle: bool) -> None:
+    path = tmp_path / "dangerous-byte-tensor.pt"
+    payload = _pickle_global("os", "system") + _pickle_binunicode(b"id") + b"\x85R."
+    metadata = _modern_byte_tensor_state_dict(suffix=payload)
+    assert not uses_only_raw_tensors(metadata, {"0": 4}, lambda: False)
+    assert not uses_only_raw_tensors(_modern_byte_tensor_state_dict(stride=2), {"0": 4}, lambda: False)
+    _write_referenced_float_storage(path, b"\x96\xff\xff\xff", metadata=metadata)
+
+    config = {"exclude_scanners": ["pickle"]} if exclude_pickle else None
+    result = PyTorchZipScanner(config=config).scan(str(path))
+
+    assert not any(check.name == "PyTorch Tensor Storage" for check in result.checks)
+    assert any(check.name == "Scanner Selection" for check in result.checks) == exclude_pickle
+    if not exclude_pickle:
+        assert any(
+            issue.severity == IssueSeverity.CRITICAL
+            and issue.details.get("pickle_rule_code") == "DANGEROUS_CALL"
+            and "os.system" in issue.message
+            for issue in result.issues
+        )
 
 
 @pytest.mark.usefixtures("unresolved_torchscript_imports")

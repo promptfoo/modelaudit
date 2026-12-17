@@ -178,22 +178,32 @@ def _legacy_pytorch_object_stream(
 
 
 @pytest.mark.parametrize(
+    ("storage_type", "element_count", "view"),
+    [
+        pytest.param(b"ctorch\nFloatStorage\n", 1, b"K\x01\x85K\x01\x85", id="float"),
+        # MARK/TUPLE shape (1, 1, 2, 2) and strides (4, 4, 2, 1) span all four bytes.
+        pytest.param(b"ctorch\nByteStorage\n", 4, b"(K\x01K\x01K\x02K\x02t(K\x04K\x04K\x02K\x01t", id="byte-4d"),
+    ],
+)
+@pytest.mark.parametrize(
     "case", ["verified", "untrusted", "older_companion", "extra_call", "tail", "bad_view", "extra_state"]
 )
 def test_legacy_tensor_rebuild_requires_complete_state_and_trusted_helper(
-    monkeypatch: pytest.MonkeyPatch, case: str
+    monkeypatch: pytest.MonkeyPatch, case: str, storage_type: bytes, element_count: int, view: bytes
 ) -> None:
     if case == "older_companion":
         monkeypatch.delattr(picklescan_api, "_verified_legacy_rebuild_origin")
     else:
         monkeypatch.setattr(picklescan_api, "_verified_legacy_rebuild_origin", lambda: case != "untrusted")
-    storage = _legacy_pytorch_storage_pid_tuple("0", 1, storage_type=b"ctorch\nFloatStorage\n")
+    storage = _legacy_pytorch_storage_pid_tuple("0", element_count, storage_type=storage_type)
     control = (
         b"\x80\x02ccollections\nOrderedDict\n)R("
         + _binunicode(b"weight")
         + b"ctorch._utils\n_rebuild_tensor_v2\n("
         + storage
-        + b"QK\x00K\x01\x85K\x01\x85\x89NtRu"
+        + b"QK\x00"
+        + view
+        + b"\x89NtRu"
     )
     if case == "extra_call":
         control += b"cbuiltins\neval\n" + _binunicode(b"1") + b"\x85R0"
@@ -201,7 +211,9 @@ def test_legacy_tensor_rebuild_requires_complete_state_and_trusted_helper(
         control = control.replace(b"QK\x00", b"QK\x01")
     control += b"}" + _binunicode(b"other" if case == "extra_state" else b"_metadata")
     control += b"ccollections\nOrderedDict\n)R(" + _binunicode(b"") + b"}" + _binunicode(b"version") + b"K\x01susb."
-    payload, _ = _make_legacy_pytorch_container_with_object_stream(bytes(4), control, declared_storage_size=1)
+    payload, _ = _make_legacy_pytorch_container_with_object_stream(
+        bytes(4), control, declared_storage_size=element_count
+    )
     if case == "tail":
         payload += b"N."
     scanner = PickleScanner()
