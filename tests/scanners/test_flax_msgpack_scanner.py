@@ -520,6 +520,26 @@ def test_flax_msgpack_trailing_objects_share_an_aggregate_node_budget(tmp_path: 
     assert budget_checks[0].details["max_allowed"] == 5
 
 
+def test_flax_msgpack_trailing_findings_do_not_replace_primary_metadata(tmp_path: Path) -> None:
+    path = tmp_path / "three_checkpoints.msgpack"
+    primary = {"params": {"encoder": [1]}}
+    trailing = ({"optimizer": "adam"}, {"restore_fn": "eval"})
+    path.write_bytes(b"".join(msgpack.packb(obj, use_bin_type=True) for obj in (primary, *trailing)))
+
+    # Both independent budgets are full when the object limit is reached.
+    config = {"max_msgpack_structure_nodes": 4, "max_msgpack_stream_objects": 3}
+    result = FlaxMsgpackScanner(config=config).scan(str(path))
+
+    assert result.metadata["msgpack_object_count"] == 3
+    assert result.metadata["msgpack_stream_analyzed_nodes"] == 8
+    assert result.metadata["top_level_keys"] == ["params"]
+    assert not result.metadata["jax_metadata"]["has_optimizer_state"]
+    assert any(
+        issue.location == "root[msgpack_object_2]/restore_fn" and issue.severity == IssueSeverity.CRITICAL
+        for issue in result.issues
+    )
+
+
 def test_flax_msgpack_node_budget_stops_before_incomplete_nested_object(tmp_path: Path) -> None:
     path = tmp_path / "nested_after_node_budget.msgpack"
     # The child array declares one value but has no body. Reading past the budget would report truncation.
