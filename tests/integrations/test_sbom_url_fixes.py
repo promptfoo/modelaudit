@@ -23,7 +23,13 @@ from click.testing import CliRunner
 
 from modelaudit.cli import cli
 from modelaudit.integrations.sbom_generator import generate_sbom, generate_sbom_pydantic
-from modelaudit.models import AssetModel, FileMetadataModel, ModelAuditResultModel, create_initial_audit_result
+from modelaudit.models import (
+    AssetModel,
+    FileHashesModel,
+    FileMetadataModel,
+    ModelAuditResultModel,
+    create_initial_audit_result,
+)
 from modelaudit.scanners.base import Issue, IssueSeverity
 from tests.helpers.file_creators import create_malicious_pickle
 from tests.helpers.file_creators import (
@@ -1334,6 +1340,28 @@ def test_legacy_sbom_uses_explicitly_serialized_metadata_even_when_false() -> No
     components = json.loads(generate_sbom([path], report))["components"]
     assert _component_property_values(components, "size") == {path: "37"}
     assert components[0]["licenses"] == [{"expression": "MIT"}]
+
+
+def test_legacy_sbom_keeps_producer_identity_and_digest_from_wrapped_typed_metadata() -> None:
+    source, producer = "s3://example/raw.xyz", "s3://example/original.pkl"
+
+    class Metadata:
+        def model_dump(self) -> FileMetadataModel:
+            return FileMetadataModel(
+                file_size=42,
+                file_hashes=FileHashesModel(sha256=_PICKLED_NONE_SHA256),
+                source_identity={"producer": "stream", "path": producer},
+                license="MIT",
+            )
+
+    issue = MappingProxyType({"location": producer, "severity": "critical"})
+    report = {"file_metadata": {source: Metadata()}, "issues": [issue]}
+    components = json.loads(generate_sbom([source], report))["components"]
+    assert _component_property_values(components, "risk_score") == {source: "5"}
+    assert _component_property_values(components, "size") == {source: "42"}
+    assert components[0]["hashes"] == [{"alg": "SHA-256", "content": _PICKLED_NONE_SHA256}]
+    assert components[0]["type"] == "machine-learning-model"
+    assert "licenses" not in components[0]
 
 
 def test_typed_sbom_false_metadata_only_contributes_identity_and_digest() -> None:

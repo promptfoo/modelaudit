@@ -269,7 +269,7 @@ def _symlink_target_parts(target: str, resolved_parts: list[str], scan_root: str
     return _relative_path_parts(relative_target)
 
 
-def _open_file_beneath_root(root_fd: int, relative_path: str, scan_root: str) -> int | None:
+def _open_file_beneath_root(root_fd: int, relative_path: str, scan_root: str, *, follow_links: bool) -> int | None:
     """Open a root-relative file without following mutable parent paths."""
     pending_parts = _relative_path_parts(relative_path)
     if not pending_parts:
@@ -285,7 +285,7 @@ def _open_file_beneath_root(root_fd: int, relative_path: str, scan_root: str) ->
             component_stat = os.stat(component, dir_fd=current_fd, follow_symlinks=False)
             if stat.S_ISLNK(component_stat.st_mode):
                 symlink_hops += 1
-                if symlink_hops > _MAX_SYMLINK_HOPS:
+                if not follow_links or symlink_hops > _MAX_SYMLINK_HOPS:
                     return None
                 target = os.readlink(component, dir_fd=current_fd)
                 current_stat = os.stat(component, dir_fd=current_fd, follow_symlinks=False)
@@ -334,15 +334,24 @@ def _local_digest(
         if not stat.S_ISREG(appeared.st_mode):
             return appeared.st_size, ""
 
+    # Only a newly materialized stream can also have created its parent.
+    reopen = new_stream and root_fd is None and _supports_descriptor_walk()
+    if reopen:
+        root_fd = _open_scan_root_fd(root)
     if root_fd is not None:
-        fd = _open_file_beneath_root(root_fd, relative, root)
+        try:
+            fd = _open_file_beneath_root(root_fd, relative, root, follow_links=not new_stream)
+        finally:
+            if reopen:
+                os.close(root_fd)
         if fd is None:
             return 0, ""
     else:
         # A failed descriptor walk must never downgrade to path-based access.
         if _supports_descriptor_walk() or not _is_path_within_directory(path, root):
             return 0, ""
-        hash_path = os.path.realpath(path)
+        # Preserve the final name for O_NOFOLLOW even if the link target has the same inode.
+        hash_path = os.path.join(root, relative) if new_stream else os.path.realpath(path)
         if not _is_path_within_directory(hash_path, root):
             return 0, ""
         try:
@@ -642,8 +651,6 @@ def _generate_sbom(
                     if metadata is not None and hasattr(metadata, "model_dump")
                     else metadata or {}
                 )
-                if not isinstance(metadata, dict):
-                    metadata = {}
 
             # A lazy metadata provider can materialize the file. Recheck before using recorded evidence.
             if local is None or (missing_stream and not os.path.lexists(path)):
@@ -654,6 +661,9 @@ def _generate_sbom(
             identity_path = classification_paths.get(path) if path == source and classification_paths else None
             if identity_path is None:
                 identity_path = _source_identity_path(path, metadata)
+            # A legacy wrapper may yield a typed record for digest and producer identity only.
+            if not typed and not isinstance(metadata, dict):
+                metadata = {}
             component = _component_for_file(
                 path,
                 metadata,

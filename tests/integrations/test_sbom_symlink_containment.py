@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -453,24 +454,56 @@ def test_sbom_omits_partial_sha256_prefix_for_remote_identifier() -> None:
     assert _property_value(component, "size") == "2048"
 
 
-@pytest.mark.parametrize("source", ["directory", "file", "streamed"])
+@pytest.mark.parametrize("source", ["directory", "file", "streamed", "new_parent"])
 def test_sbom_hashes_local_bytes_after_metadata_lookup(tmp_path: Path, source: str) -> None:
-    local = tmp_path / "model.bin"
-    if source != "streamed":
+    local = (tmp_path / "new" if source == "new_parent" else tmp_path) / "model.bin"
+    streamed = source in {"streamed", "new_parent"}
+    if not streamed:
         local.write_bytes(b"old")
 
     class LazyMetadata:
         def model_dump(self) -> dict[str, Any]:
+            local.parent.mkdir(exist_ok=True)
             local.write_bytes(b"resolved")
             return {"file_size": 123, "file_hashes": {"sha256": "a" * 64}}
 
-    assets = [{"path": str(local), "is_streamed": source == "streamed"}]
+    assets = [{"path": str(local), "is_streamed": streamed}]
     results = {"assets": assets, "file_metadata": {str(local): LazyMetadata()}}
     paths = [str(tmp_path if source == "directory" else local)]
     component = _component_named(json.loads(generate_sbom(paths, results)), local.name)
 
     assert _sha256_values(component) == [hashlib.sha256(b"resolved").hexdigest()]
     assert _property_value(component, "size") == "8"
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_sbom_rejects_stream_link_swapped_after_stat(
+    tmp_path: Path, requires_symlinks: None, monkeypatch: pytest.MonkeyPatch, fallback: bool
+) -> None:
+    if fallback:
+        monkeypatch.setattr("modelaudit.integrations.sbom_generator._supports_descriptor_walk", lambda: False)
+    local = tmp_path / "model.bin"
+    target = tmp_path / "other.bin"
+    is_regular = stat.S_ISREG
+
+    def replace_after_stat(mode: int) -> bool:
+        # Renaming keeps the inode identical even though the final path is now a link.
+        monkeypatch.setattr(stat, "S_ISREG", is_regular)
+        local.rename(target)
+        local.symlink_to(target.name)
+        return is_regular(mode)
+
+    class LazyMetadata:
+        def model_dump(self) -> dict[str, Any]:
+            local.write_bytes(b"resolved")
+            monkeypatch.setattr(stat, "S_ISREG", replace_after_stat)
+            return {}
+
+    assets = [{"path": str(local), "is_streamed": True}]
+    results = {"assets": assets, "file_metadata": {str(local): LazyMetadata()}}
+    component = _component_named(json.loads(generate_sbom([str(local)], results)), local.name)
+    assert local.is_symlink()
+    assert _sha256_values(component) == []
 
 
 def test_sbom_does_not_follow_a_link_replacing_a_missing_stream(tmp_path: Path) -> None:
