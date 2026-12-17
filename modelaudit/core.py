@@ -51,10 +51,8 @@ from modelaudit.scanner_selection import (
     SCANNER_SELECTION_PREFERRED_KIND,
     ScannerSelectionPolicy,
     add_scanner_selection_skip_check,
-    allows_protobuf_model_candidate_analysis,
     allows_zip_content_analysis,
     allows_zip_structure_analysis,
-    make_scanner_selection_skip_result,
     normalize_scanner_selection_config,
     policy_from_config,
     selected_scanner_extensions,
@@ -68,16 +66,17 @@ from modelaudit.scanners.archive_dispatch import (
     detect_safetensors_overlap_scanner_ids,
     incomplete_routing_result,
     merge_executable_zip_container_findings,
-    merge_flax_msgpack_overlap_findings,
+    merge_flax_overlaps,
     merge_hdf5_userblock_zip_findings,
-    merge_inconclusive_flax_msgpack_outcome,
     merge_pytorch_binary_supplemental_analysis,
     merge_safetensors_overlap_analysis,
     merge_supplemental_scanner_analysis,
     merge_tokenizer_privacy_analysis,
     prefer_selected_sentencepiece_zip,
+    preferred_scanner_for_format,
     record_skipped_json_owner,
     resolve_json_overlap,
+    selection_skip_result,
 )
 from modelaudit.scanners.base import (
     DEFAULT_MAX_FILE_READ_SIZE,
@@ -117,7 +116,6 @@ from modelaudit.utils.file.detection import (
     detect_file_format,
     detect_file_format_for_skip_filter,
     detect_file_format_from_magic,
-    detect_flax_msgpack_overlap_routes,
     detect_format_from_extension,
     detect_pytorch_binary_supplemental_format,
     detect_xgboost_ubjson_content_route,
@@ -363,7 +361,6 @@ _COMPRESSED_HEADER_FORMATS = frozenset({"compressed", "gzip", "bzip2", "xz", "lz
 _R_SERIALIZED_EXTENSIONS = frozenset({".rds", ".rda", ".rdata"})
 _XGBOOST_BINARY_EXTENSIONS = frozenset({".bst"})
 _XGBOOST_PICKLE_SPOOF_REASON = "xgboost_binary_pickle_spoof"
-_RECOGNIZED_FORMAT_SCANNER_UNAVAILABLE_REASON = "recognized_format_scanner_unavailable"
 _FORMAT_DETECTION_READ_FAILED_REASON = "format_detection_read_failed"
 _DVC_SCAN_BUDGET_EXHAUSTED_REASON = "dvc_scan_budget_exhausted"
 _DVC_DIRECTORY_WALK_FAILED_REASON = "dvc_directory_walk_failed"
@@ -3405,19 +3402,8 @@ class _ScanRun:
                     path,
                     scanner_selection=scanner_selection if scanner_selection.active else None,
                 )
-                if directory_owner_class is None and scanner_selection.active:
-                    candidate_owner_class = _registry.get_scanner_for_path(path)
-                    if candidate_owner_class is not None:
-                        candidate_owner_id = (
-                            _registry.get_scanner_id_for_class(candidate_owner_class.__name__)
-                            or candidate_owner_class.name
-                        )
-                        if not scanner_selection.allows(candidate_owner_id):
-                            directory_owner_result = make_scanner_selection_skip_result(
-                                path,
-                                candidate_owner_id,
-                                scanner_selection,
-                            )
+                if directory_owner_class is None:
+                    directory_owner_result = selection_skip_result(path, scanner_selection)
             except Exception as error:
                 scanner_name = directory_owner_class.name if directory_owner_class is not None else "directory"
                 directory_owner_result = _directory_owner_scan_error(path, scanner_name, error)
@@ -5945,13 +5931,15 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
     # Either content probe can report a routing failure.
     formats = (header_format, magic_format)
     validated_hdf5_nemo_overlap = NEMO_ROUTING_INCONCLUSIVE_FORMAT in formats and hdf5_signature_offset is not None
-    for route in EARLY_INCONCLUSIVE_ROUTES:
-        if route not in formats or (route == NEMO_ROUTING_INCONCLUSIVE_FORMAT and validated_hdf5_nemo_overlap):
+    for inconclusive_format in EARLY_INCONCLUSIVE_ROUTES:
+        if inconclusive_format not in formats or (
+            inconclusive_format == NEMO_ROUTING_INCONCLUSIVE_FORMAT and validated_hdf5_nemo_overlap
+        ):
             continue
-        sr = incomplete_routing_result(path, route, config)
-        if route == MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT:
+        sr = incomplete_routing_result(path, inconclusive_format, config)
+        if inconclusive_format == MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT:
             record_skipped_json_owner(sr, path, skipped_overlap_scanner_id, scanner_selection)
-        if route in (PICKLE_ROUTING_INCONCLUSIVE_FORMAT, TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT):
+        if inconclusive_format in (PICKLE_ROUTING_INCONCLUSIVE_FORMAT, TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT):
             merge_safetensors_overlap_analysis(path, sr, config, scanner_selection, safetensors_overlap_scanner_ids)
         return with_file_size(sr)
     if EXECUTABLE_ZIP_POLYGLOT_FORMAT in formats and hdf5_signature_offset is None:
@@ -6032,7 +6020,6 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
         logger.debug("File extension and detected header disagree.")
 
     # Prefer scanners based on trusted structure rather than the filename alone.
-    preferred_scanner: type[BaseScanner] | None = None
     hdf5_compressed_prefix_ownership: str | None = None
     try:
         scanner_id = (
@@ -6092,31 +6079,9 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
             safetensors_overlap_scanner_ids,
         )
         return exc.result
-    skipped_preferred_scanner_id: str | None = None
-    unavailable_preferred_scanner_id: str | None = None
-    trusted_flax_overlap_scanner_id: str | None = None
-    if scanner_id == "flax_msgpack" and not scanner_selection.allows(scanner_id):
-        skipped_preferred_scanner_id = scanner_id
-        trusted_flax_overlap_scanner_id = next(
-            (
-                overlap_scanner_id
-                for overlap_scanner_id in detect_flax_msgpack_overlap_routes(path)
-                if scanner_selection.allows(overlap_scanner_id)
-            ),
-            None,
-        )
-        if trusted_flax_overlap_scanner_id is not None:
-            scanner_id = trusted_flax_overlap_scanner_id
-    if scanner_id and (
-        scanner_selection.allows(scanner_id)
-        or (scanner_id == "protobuf_model_candidate" and allows_protobuf_model_candidate_analysis(scanner_selection))
-    ):
-        preferred_scanner = _registry.load_scanner_by_id(scanner_id)
-        if preferred_scanner is None and magic_format != "unknown" and scanner_id != PROTOBUF_MODEL_CANDIDATE_FORMAT:
-            unavailable_preferred_scanner_id = scanner_id
-    elif scanner_id:
-        skipped_preferred_scanner_id = scanner_id
-
+    route = preferred_scanner_for_format(path, scanner_id, magic_format, scanner_selection)
+    scanner_id = route.scanner_id
+    preferred_scanner = route.scanner
     result: ScanResult | None
 
     # We already checked use_extreme_handler above for size limit bypass
@@ -6170,7 +6135,7 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
                 logger.debug(f"File size optimization: {path} ({file_size:,} bytes)")
                 result = scan_large_file(path, scanner, progress_callback, timeout)
             elif (
-                unavailable_preferred_scanner_id is not None
+                route.unavailable is not None
                 or is_xgboost_pickle_spoof
                 or bypass_cache_for_pytorch_read_limit
                 or validated_hdf5_nemo_overlap
@@ -6198,7 +6163,7 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
         preferred_scanner
         and scanner_id
         and (
-            scanner_id == trusted_flax_overlap_scanner_id
+            route.trusted_flax_overlap
             or (scanner_id == "keras_h5" and hdf5_tar_prefix_ownership in {"scan_limit", "incomplete", "inconclusive"})
             or _preferred_scanner_can_handle(preferred_scanner, scanner_id, header_format, path, config)
         )
@@ -6208,79 +6173,39 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
         )
         result = run_scanner(preferred_scanner, config, preferred_id=scanner_id)
     else:
-        # Use registry's lazy loading method to avoid loading all scanners
-        scanner_class = None
-        if (
-            skipped_preferred_scanner_id == "pytorch_binary"
-            and pytorch_binary_supplemental_scanner_id is not None
-            and scanner_selection.allows(pytorch_binary_supplemental_scanner_id)
-        ):
-            scanner_class = _registry.load_scanner_by_id(pytorch_binary_supplemental_scanner_id)
-        if (
-            scanner_class is None
-            and skipped_preferred_scanner_id == "keras_h5"
-            and hdf5_userblock_supplemental_scanner_id in {"compressed", "nemo", "tar"}
-            and scanner_selection.allows(hdf5_userblock_supplemental_scanner_id)
-        ):
-            scanner_class = _registry.load_scanner_by_id(hdf5_userblock_supplemental_scanner_id)
-        if scanner_class is None and unavailable_preferred_scanner_id is not None:
-            fallback_scanner_id = HEADER_FORMAT_TO_SCANNER_ID.get(magic_format)
-            if (
-                fallback_scanner_id
-                and fallback_scanner_id != unavailable_preferred_scanner_id
-                and scanner_selection.allows(fallback_scanner_id)
-            ):
-                scanner_class = _registry.load_scanner_by_id(fallback_scanner_id)
-        elif scanner_class is None:
-            scanner_class = _registry.get_scanner_for_path(
-                path,
-                scanner_selection=scanner_selection if scanner_selection.active else None,
-            )
+        scanner_class = route.fallback(
+            path,
+            magic_format,
+            scanner_selection,
+            pytorch_supplement=pytorch_binary_supplemental_scanner_id,
+            hdf5_supplement=hdf5_userblock_supplemental_scanner_id,
+        )
         if scanner_class:
             logger.debug(f"Using {scanner_class.name} scanner for {path}")
             scanner_config = config
             selected_hdf5_userblock_scanner = (
-                skipped_preferred_scanner_id == "keras_h5"
-                and scanner_class.name == hdf5_userblock_supplemental_scanner_id
+                route.skipped == "keras_h5" and scanner_class.name == hdf5_userblock_supplemental_scanner_id
             )
             if selected_hdf5_userblock_scanner:
                 scanner_config = hdf5_userblock_scanner_config
-            if unavailable_preferred_scanner_id is not None:
+            if route.unavailable is not None:
                 scanner_config = dict(config)
                 scanner_config["cache_enabled"] = False
             result = run_scanner(scanner_class, scanner_config, userblock=selected_hdf5_userblock_scanner)
-            if unavailable_preferred_scanner_id is not None:
-                result.merge(
-                    _make_unavailable_recognized_format_result(
-                        path,
-                        unavailable_preferred_scanner_id,
-                        unavailable_preferred_scanner_id,
-                    )
-                )
-                # Refresh late metadata so incomplete coverage restores whitelist-downgraded findings.
-                _mark_inconclusive_scan_outcome(result, _RECOGNIZED_FORMAT_SCANNER_UNAVAILABLE_REASON)
-                _mark_operational_scan_error(result, _RECOGNIZED_FORMAT_SCANNER_UNAVAILABLE_REASON)
-            if skipped_preferred_scanner_id and result is not None:
+            route.report_unavailable(path, result)
+            if route.skipped and result is not None:
                 add_scanner_selection_skip_check(
                     result,
                     path,
-                    skipped_preferred_scanner_id,
+                    route.skipped,
                     scanner_selection,
                     context="preferred scanner",
                     kind=SCANNER_SELECTION_PREFERRED_KIND,
                 )
         else:
-            if unavailable_preferred_scanner_id is None and scanner_selection.active:
-                candidate_scanner_id = skipped_preferred_scanner_id
-                if candidate_scanner_id is None:
-                    candidate_scanner_class = _registry.get_scanner_for_path(path)
-                    if candidate_scanner_class:
-                        candidate_scanner_id = (
-                            _registry.get_scanner_id_for_class(candidate_scanner_class.__name__)
-                            or candidate_scanner_class.name
-                        )
-                if candidate_scanner_id and not scanner_selection.allows(candidate_scanner_id):
-                    result = make_scanner_selection_skip_result(path, candidate_scanner_id, scanner_selection)
+            if route.unavailable is None:
+                result = selection_skip_result(path, scanner_selection, route.skipped)
+                if result is not None:
                     if result.bytes_scanned == 0 and file_size > 0:
                         result.bytes_scanned = file_size
                     userblock_zip_allowed = hdf5_signature_offset not in (
@@ -6306,11 +6231,11 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
                     )
                     return result
 
-            if unavailable_preferred_scanner_id is not None:
+            if route.unavailable is not None:
                 sr = _make_unavailable_recognized_format_result(
                     path,
-                    unavailable_preferred_scanner_id,
-                    unavailable_preferred_scanner_id,
+                    route.unavailable,
+                    route.unavailable,
                 )
             elif format_probe_error is not None and magic_format == "unknown":
                 sr = _make_incomplete_format_detection_read_result(path, format_probe_error)
@@ -6376,42 +6301,17 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
                 _mark_operational_scan_error(result, _COMPRESSED_TAR_STREAM_INCOMPLETE_REASON)
             result.success = False
 
-    if (
-        skipped_preferred_scanner_id == "flax_msgpack"
-        and trusted_flax_overlap_scanner_id is not None
-        and result.scanner_name == trusted_flax_overlap_scanner_id
-    ):
+    if route.trusted_flax_overlap and result.scanner_name == scanner_id:
         add_scanner_selection_skip_check(
             result,
             path,
-            skipped_preferred_scanner_id,
+            "flax_msgpack",
             scanner_selection,
             context="preferred scanner",
             kind=SCANNER_SELECTION_PREFERRED_KIND,
         )
 
-    if result.scanner_name == "flax_msgpack":
-        merge_flax_msgpack_overlap_findings(
-            path,
-            result,
-            config,
-            context="Flax MessagePack overlapping content analysis",
-        )
-    elif skipped_preferred_scanner_id == "flax_msgpack":
-        merge_flax_msgpack_overlap_findings(
-            path,
-            result,
-            config,
-            context="Flax MessagePack overlapping content analysis",
-            scanned_scanner_ids=frozenset({result.scanner_name}),
-        )
-    elif result.scanner_name != "flax_msgpack":
-        merge_inconclusive_flax_msgpack_outcome(
-            path,
-            result,
-            config,
-            context="strict content owner overlapping ambiguous Flax analysis",
-        )
+    merge_flax_overlaps(path, result, config, route.skipped)
 
     if hdf5_signature_offset not in (None, 0):
         assert hdf5_signature_offset is not None
