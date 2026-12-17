@@ -17,7 +17,7 @@ import unicodedata
 import zipfile
 import zlib
 from array import array
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -6778,61 +6778,40 @@ def _is_cntk_signature(prefix: bytes) -> bool:
     return _looks_like_cntk_v2_signature(prefix)
 
 
-def _is_tensorflow_metagraph_file(path: str) -> bool:
+def _has_tensorflow_structure(path: str, *, saved_model: bool = False) -> bool:
+    """Validate a complete MetaGraphDef or the MetaGraphDefs inside a SavedModel."""
     file_path = Path(path)
     if not file_path.is_file():
         return False
-
     try:
         size = file_path.stat().st_size
-        if size < _TF_METAGRAPH_MIN_BYTES or size > _TF_METAGRAPH_MAX_VALIDATE_BYTES:
+        if not _TF_METAGRAPH_MIN_BYTES <= size <= _TF_METAGRAPH_MAX_VALIDATE_BYTES:
             return False
 
-        # Import vendored protos module (sets up sys.path for tensorflow.* imports)
-        # Order matters: modelaudit.protos must be imported first to set up sys.path
-        import modelaudit.protos  # noqa: F401, I001
+        # Configure trusted protobuf imports before importing any tensorflow.* module.
+        import modelaudit.protos  # noqa: F401
 
-        from tensorflow.core.protobuf.meta_graph_pb2 import MetaGraphDef
+        if not saved_model:
+            from tensorflow.core.protobuf.meta_graph_pb2 import MetaGraphDef
 
-        content = file_path.read_bytes()
-        metagraph = MetaGraphDef()
-        metagraph.ParseFromString(content)
+            metagraph = MetaGraphDef()
+            metagraph.ParseFromString(file_path.read_bytes())
+            metagraphs: Iterable[MetaGraphDef] = (metagraph,)
+        else:
+            from tensorflow.core.protobuf.saved_model_pb2 import SavedModel
 
-        graph_node_count = len(metagraph.graph_def.node)
-        function_node_count = sum(len(function.node_def) for function in metagraph.graph_def.library.function)
-        collection_count = len(metagraph.collection_def)
-        return graph_node_count > 0 or function_node_count > 0 or collection_count > 0
-    except Exception:
+            model = SavedModel()
+            model.ParseFromString(file_path.read_bytes())
+            metagraphs = model.meta_graphs
+
+        for graph in metagraphs:
+            if graph.collection_def:
+                return True
+            if graph.HasField("graph_def") and (
+                graph.graph_def.node or any(function.node_def for function in graph.graph_def.library.function)
+            ):
+                return True
         return False
-
-
-def _is_tensorflow_saved_model_file(path: str) -> bool:
-    file_path = Path(path)
-    if not file_path.is_file():
-        return False
-
-    try:
-        size = file_path.stat().st_size
-        if size < _TF_METAGRAPH_MIN_BYTES or size > _TF_METAGRAPH_MAX_VALIDATE_BYTES:
-            return False
-
-        import modelaudit.protos  # noqa: F401, I001
-
-        from tensorflow.core.protobuf.saved_model_pb2 import SavedModel
-
-        saved_model = SavedModel()
-        saved_model.ParseFromString(file_path.read_bytes())
-        return any(
-            len(metagraph.collection_def) > 0
-            or (
-                metagraph.HasField("graph_def")
-                and (
-                    len(metagraph.graph_def.node) > 0
-                    or any(function.node_def for function in metagraph.graph_def.library.function)
-                )
-            )
-            for metagraph in saved_model.meta_graphs
-        )
     except Exception:
         return False
 
@@ -6909,47 +6888,27 @@ def _classify_tensorflow_field_two_payload(
         # Raw GraphDef payloads are expected here; preserve the graph signal above.
         pass
 
-    if outer_hint == "tf_metagraph" and graph_signal:
-        return "tf_metagraph"
-    if outer_hint == "tf_savedmodel" and saved_model_signal:
-        return "tf_savedmodel"
-    if graph_signal and not saved_model_signal:
-        return "tf_metagraph"
-    if saved_model_signal and not graph_signal:
-        return "tf_savedmodel"
     if graph_signal and saved_model_signal:
-        return "inconclusive"
-    return "unknown"
+        return "inconclusive" if outer_hint == "unknown" else outer_hint
+    if graph_signal:
+        return "tf_metagraph"
+    return "tf_savedmodel" if saved_model_signal else "unknown"
 
 
-def _is_tensorflow_collection_payload(payload: bytes) -> bool:
-    """Return whether a bounded field looks like a TensorFlow collection entry."""
+def _has_tensorflow_wrapper_signal(payload: bytes, field_number: int) -> bool:
+    """Check MetaGraph metadata (field 1) or a collection entry (field 4)."""
     try:
         import modelaudit.protos  # noqa: F401, I001
 
         from tensorflow.core.protobuf.meta_graph_pb2 import MetaGraphDef
-    except Exception:
-        return False
-    try:
-        collection_entry = MetaGraphDef.CollectionDefEntry()
-        collection_entry.ParseFromString(payload)
-        return bool(collection_entry.key and collection_entry.value.WhichOneof("kind"))
-    except Exception:
-        return False
 
-
-def _is_tensorflow_metainfo_payload(payload: bytes) -> bool:
-    """Return whether field 1 contains recognizable MetaGraph metadata."""
-    try:
-        import modelaudit.protos  # noqa: F401, I001
-
-        from tensorflow.core.protobuf.meta_graph_pb2 import MetaGraphDef
-    except Exception:
-        return False
-    try:
-        metainfo = MetaGraphDef.MetaInfoDef()
-        metainfo.ParseFromString(payload)
-        return bool(metainfo.meta_graph_version or metainfo.tags)
+        if field_number == 1:
+            metainfo = MetaGraphDef.MetaInfoDef()
+            metainfo.ParseFromString(payload)
+            return bool(metainfo.meta_graph_version or metainfo.tags)
+        entry = MetaGraphDef.CollectionDefEntry()
+        entry.ParseFromString(payload)
+        return bool(entry.key and entry.value.WhichOneof("kind"))
     except Exception:
         return False
 
@@ -7038,9 +6997,8 @@ def _classify_bounded_tensorflow_protobuf_stream(stream: BinaryIO, file_size: in
     remaining_fields = [_TF_METAGRAPH_MAX_ROUTING_FIELDS]
     parsed_payload_bytes = 0
     outer_hint: _TensorFlowOuterHint = "unknown"
-    saw_tensorflow_wrapper_hint = False
-    saw_tensorflow_candidate = False
-    saw_structured_unknown = False
+    saw_metainfo = False
+    saw_structure = False
     while remaining_fields[0] > 0:
         remaining_fields[0] -= 1
         if stream.tell() >= file_size:
@@ -7053,61 +7011,40 @@ def _classify_bounded_tensorflow_protobuf_stream(stream: BinaryIO, file_size: in
         if field_number == 0:
             return "unknown"
         if wire_type in {2, 3}:
-            saw_structured_unknown = True
+            saw_structure = True
         if field_number == 1 and wire_type == 0:
             if _read_proto_varint_stream(stream) is None:
                 return "unknown"
             # SavedModel stores its version here, but field 1 varints
             # are common in unrelated protobuf messages. Keep this as
             # an interpretation hint until a TensorFlow structure is seen.
-            saw_tensorflow_wrapper_hint = True
             outer_hint = "tf_savedmodel"
             continue
-        if field_number == 1 and wire_type == 2:
+        if wire_type == 2 and field_number in {1, 2, 4}:
             length = _read_proto_varint_stream(stream)
             if length is None or stream.tell() + length > file_size:
                 return "unknown"
             if length > _TF_METAGRAPH_MAX_VALIDATE_BYTES:
-                return "oversized" if saw_tensorflow_candidate else "inconclusive"
+                if saw_metainfo:
+                    return "oversized"
+                return "inconclusive" if field_number == 1 else "oversized_candidate"
+            # Only graph and collection payloads share the cumulative parse budget.
+            if field_number != 1:
+                parsed_payload_bytes += length
+                if parsed_payload_bytes > _TF_METAGRAPH_MAX_ROUTING_PAYLOAD_BYTES:
+                    return "inconclusive"
             payload = stream.read(length)
             if len(payload) != length:
                 return "unknown"
-            if _is_tensorflow_metainfo_payload(payload):
-                saw_tensorflow_wrapper_hint = True
-                saw_tensorflow_candidate = True
+            if field_number == 2:
+                route = _classify_tensorflow_field_two_payload(payload, outer_hint=outer_hint)
+                if route != "unknown":
+                    return route
+            elif _has_tensorflow_wrapper_signal(payload, field_number):
+                if field_number == 4:
+                    return "tf_metagraph"
+                saw_metainfo = True
                 outer_hint = "tf_metagraph"
-            continue
-        if field_number == 2 and wire_type == 2:
-            length = _read_proto_varint_stream(stream)
-            if length is None or stream.tell() + length > file_size:
-                return "unknown"
-            if length > _TF_METAGRAPH_MAX_VALIDATE_BYTES:
-                # Field 2 is graph_def on MetaGraphDef and meta_graphs on SavedModel.
-                return "oversized" if saw_tensorflow_candidate else "oversized_candidate"
-            if parsed_payload_bytes + length > _TF_METAGRAPH_MAX_ROUTING_PAYLOAD_BYTES:
-                return "inconclusive"
-            parsed_payload_bytes += length
-            payload = stream.read(length)
-            if len(payload) != length:
-                return "unknown"
-            payload_route = _classify_tensorflow_field_two_payload(payload, outer_hint=outer_hint)
-            if payload_route != "unknown":
-                return payload_route
-            continue
-        if field_number == 4 and wire_type == 2:
-            length = _read_proto_varint_stream(stream)
-            if length is None or stream.tell() + length > file_size:
-                return "unknown"
-            if length > _TF_METAGRAPH_MAX_VALIDATE_BYTES:
-                return "oversized" if saw_tensorflow_candidate else "oversized_candidate"
-            if parsed_payload_bytes + length > _TF_METAGRAPH_MAX_ROUTING_PAYLOAD_BYTES:
-                return "inconclusive"
-            parsed_payload_bytes += length
-            payload = stream.read(length)
-            if len(payload) != length:
-                return "unknown"
-            if _is_tensorflow_collection_payload(payload):
-                return "tf_metagraph"
             continue
         if not _skip_proto_stream_value(
             stream,
@@ -7116,18 +7053,10 @@ def _classify_bounded_tensorflow_protobuf_stream(stream: BinaryIO, file_size: in
             field_number=field_number,
             remaining_fields=remaining_fields,
         ):
-            if remaining_fields[0] <= 0:
-                return (
-                    "inconclusive"
-                    if saw_tensorflow_wrapper_hint or saw_tensorflow_candidate or saw_structured_unknown
-                    else "unknown"
-                )
-            return "unknown"
-    return (
-        "inconclusive"
-        if saw_tensorflow_wrapper_hint or saw_tensorflow_candidate or saw_structured_unknown
-        else "unknown"
-    )
+            if remaining_fields[0] > 0:
+                return "unknown"
+            break
+    return "inconclusive" if outer_hint != "unknown" or saw_structure else "unknown"
 
 
 def _classify_bounded_tensorflow_protobuf(path: Path, file_size: int) -> _TensorFlowProtoRoute:
@@ -7189,8 +7118,8 @@ def _resolve_inconclusive_tensorflow_flax_overlap(file_path: Path, file_size: in
     """Use bounded strict parsing when an ambiguous protobuf also routes as Flax."""
     if file_size > _TF_METAGRAPH_MAX_VALIDATE_BYTES:
         return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
-    is_metagraph = _is_tensorflow_metagraph_file(str(file_path))
-    is_saved_model = _is_tensorflow_saved_model_file(str(file_path))
+    is_metagraph = _has_tensorflow_structure(str(file_path))
+    is_saved_model = _has_tensorflow_structure(str(file_path), saved_model=True)
     if is_metagraph and is_saved_model:
         return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
     if is_metagraph:
@@ -9342,7 +9271,7 @@ def detect_file_format_from_magic(path: str) -> str:
             return "unknown"
 
         if file_path.suffix.lower() == ".meta":
-            if _is_tensorflow_metagraph_file(path):
+            if _has_tensorflow_structure(path):
                 return "tf_metagraph"
             mxnet_route = _detect_content_routed_mxnet_symbol(file_path, b"{")
             if mxnet_route is not None:
@@ -9753,7 +9682,7 @@ def detect_file_format(path: str) -> str:
         return "pickle"
     if ext in _SUFFIX_FALLBACKS:
         return _EXTENSION_FORMAT_MAP[ext]
-    if ext == ".meta" and _is_tensorflow_metagraph_file(path):
+    if ext == ".meta" and _has_tensorflow_structure(path):
         return "tf_metagraph"
     if ext in (".dnn", ".cmf", ".t7", ".th", ".net"):
         return "unknown"
@@ -9923,7 +9852,7 @@ def validate_file_type_with_formats(
         if ext_format == "tf_metagraph":
             if header_format == "tf_savedmodel":
                 return True
-            return _is_tensorflow_metagraph_file(path)
+            return _has_tensorflow_structure(path)
 
         if ext_format == "openvino":
             return header_format in {"openvino", "unknown"}
