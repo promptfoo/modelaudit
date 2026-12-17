@@ -518,6 +518,12 @@ struct ActiveFrame {
     frame_len: usize,
 }
 
+#[derive(Clone, Copy)]
+enum MappingQuery<'a> {
+    Key(Option<&'a str>),
+    Path(&'a [Option<&'a str>]),
+}
+
 enum MappingLookup<'a> {
     Found(&'a GlobalRef),
     Shadowed,
@@ -3186,7 +3192,7 @@ impl<'a> ScanState<'a> {
         op_name: &'static str,
         position: usize,
     ) -> Vec<CallableInvocation> {
-        self.mapping_lookup_path_invocations(mapping, &[key], op_name, position)
+        self.mapping_query_invocations(mapping, MappingQuery::Key(key), op_name, position)
     }
 
     fn mapping_lookup_path_invocations(
@@ -3196,7 +3202,26 @@ impl<'a> ScanState<'a> {
         op_name: &'static str,
         position: usize,
     ) -> Vec<CallableInvocation> {
-        match self.mapping_lookup_default_factory_path(mapping, path) {
+        self.mapping_query_invocations(mapping, MappingQuery::Path(path), op_name, position)
+    }
+
+    fn mapping_query_invocations(
+        &mut self,
+        mapping: Option<&StackValue>,
+        query: MappingQuery<'_>,
+        op_name: &'static str,
+        position: usize,
+    ) -> Vec<CallableInvocation> {
+        let Some(mapping) = mapping else {
+            return Vec::new();
+        };
+        let mut visited_nodes = 0;
+        match self.mapping_lookup_default_factory(
+            mapping,
+            query,
+            &mut HashSet::new(),
+            &mut visited_nodes,
+        ) {
             Some(MappingLookup::Found(default_factory)) => {
                 vec![Self::zero_arg_invocation(
                     default_factory,
@@ -3215,25 +3240,10 @@ impl<'a> ScanState<'a> {
         }
     }
 
-    fn mapping_lookup_default_factory_path<'b>(
-        &'b self,
-        mapping: Option<&'b StackValue>,
-        path: &[Option<&str>],
-    ) -> Option<MappingLookup<'b>> {
-        let mut visited = HashSet::new();
-        let mut visited_nodes = 0;
-        self.mapping_lookup_default_factory_path_inner(
-            mapping?,
-            path,
-            &mut visited,
-            &mut visited_nodes,
-        )
-    }
-
-    fn mapping_lookup_default_factory_path_inner<'b>(
+    fn mapping_lookup_default_factory<'b>(
         &'b self,
         mapping: &'b StackValue,
-        path: &[Option<&str>],
+        query: MappingQuery<'_>,
         visited: &mut HashSet<(i64, usize)>,
         visited_nodes: &mut usize,
     ) -> Option<MappingLookup<'b>> {
@@ -3251,10 +3261,19 @@ impl<'a> ScanState<'a> {
                 unknown_key_values_overflowed,
                 ..
             } => {
+                // Single-key lookups skip repeated aliases across a whole ChainMap.
+                // Format paths only guard cycles on the current descent.
+                let path = match &query {
+                    MappingQuery::Key(key) => std::slice::from_ref(key),
+                    MappingQuery::Path(path) => *path,
+                };
                 let visit_key =
                     Self::tracked_dict_memo_index(mapping).map(|index| (index, path.len()));
                 if visit_key.is_some_and(|key| !visited.insert(key)) {
-                    return Some(MappingLookup::BudgetExceeded);
+                    return match query {
+                        MappingQuery::Key(_) => None,
+                        MappingQuery::Path(_) => Some(MappingLookup::BudgetExceeded),
+                    };
                 }
                 let result = if let Some((key, remaining_path)) = path.split_first() {
                     if let Some(key) = *key {
@@ -3264,9 +3283,9 @@ impl<'a> ScanState<'a> {
                             if remaining_path.is_empty() {
                                 Some(MappingLookup::Shadowed)
                             } else {
-                                self.mapping_lookup_default_factory_path_inner(
+                                self.mapping_lookup_default_factory(
                                     value,
-                                    remaining_path,
+                                    MappingQuery::Path(remaining_path),
                                     visited,
                                     visited_nodes,
                                 )
@@ -3285,7 +3304,7 @@ impl<'a> ScanState<'a> {
                 } else {
                     Some(MappingLookup::BudgetExceeded)
                 };
-                if let Some(visit_key) = visit_key {
+                if let (MappingQuery::Path(_), Some(visit_key)) = (query, visit_key) {
                     visited.remove(&visit_key);
                 }
                 result
@@ -3295,12 +3314,9 @@ impl<'a> ScanState<'a> {
                 mappings,
             } if reference.module == "collections" && reference.name == "ChainMap" => {
                 for mapping in mappings {
-                    if let Some(result) = self.mapping_lookup_default_factory_path_inner(
-                        mapping,
-                        path,
-                        visited,
-                        visited_nodes,
-                    ) {
+                    if let Some(result) =
+                        self.mapping_lookup_default_factory(mapping, query, visited, visited_nodes)
+                    {
                         return Some(result);
                     }
                 }
@@ -3311,12 +3327,7 @@ impl<'a> ScanState<'a> {
                 mappings,
             } if reference.module == "types" && reference.name == "MappingProxyType" => {
                 mappings.first().and_then(|mapping| {
-                    self.mapping_lookup_default_factory_path_inner(
-                        mapping,
-                        path,
-                        visited,
-                        visited_nodes,
-                    )
+                    self.mapping_lookup_default_factory(mapping, query, visited, visited_nodes)
                 })
             }
             _ => None,
@@ -7637,6 +7648,27 @@ mod tests {
         assert_eq!(scan.status, ScanStatus::Complete);
         assert!(!has_notice_code(&scan, "tracked_state_budget"));
         assert!(scan.tracked_state_bytes < MAX_TRACKED_STATE_BYTES / 2);
+    }
+
+    #[test]
+    fn single_key_lookup_skips_repeated_alias_after_memo_replacement() {
+        let options = default_test_options();
+        // Memoize two dictionaries at the same index. The second has too many
+        // opaque keys. Overwrite the memo slot before the ChainMap lookup.
+        let mut payload = b"coperator\ngetitem\n(ccollections\nChainMap\n(}q\x00}(".to_vec();
+        for _ in 0..=MAX_TRACKED_DICT_UNKNOWN_KEY_VALUES {
+            payload.extend_from_slice(b")N");
+        }
+        payload.extend_from_slice(
+            b"uq\x00Nq\x000ccollections\ndefaultdict\ncos\nsystem\n\x85RtRVx\ntR.",
+        );
+        let scan = run_test_scan("replaced-alias.pkl", &payload, &options);
+        assert_eq!(scan.status, ScanStatus::Complete);
+        assert!(scan.callable_invocations.iter().any(|details| {
+            detail_string(details, "module").as_deref() == Some("os")
+                && detail_string(details, "name").as_deref() == Some("system")
+                && detail_usize(details, "positional_arg_count") == Some(0)
+        }));
     }
 
     #[test]
