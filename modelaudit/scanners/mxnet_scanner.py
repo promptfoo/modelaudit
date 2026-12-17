@@ -364,6 +364,13 @@ class MXNetScanner(BaseScanner):
 
         self.scan_params_content_security(path, raw_bytes, result)
 
+    def _merge_filename_owned_result(self, result: ScanResult, owner_result: ScanResult) -> None:
+        """Merge an owner scan without dropping existing incomplete-coverage reasons."""
+        existing_reasons = list(result.metadata.get("scan_outcome_reasons", []))
+        result.merge(owner_result)
+        for reason in existing_reasons:
+            self._mark_inconclusive_scan_result(result, reason)
+
     def _scan_filename_owned_json_overlap(
         self,
         path: str,
@@ -371,12 +378,47 @@ class MXNetScanner(BaseScanner):
         parsed_payload: object | None = None,
     ) -> None:
         """Preserve additional JSON analyses for symbol-shaped content."""
-        from ._json_overlap import scan_json_overlap
+        from .jax_checkpoint_scanner import JaxCheckpointScanner
+        from .jinja2_template_scanner import Jinja2TemplateScanner
+        from .manifest_scanner import ManifestScanner
 
-        has_jax = parsed_payload is not None and has_jax_json_checkpoint_structure(parsed_payload)
-        scan_json_overlap(
-            path, result, self.config, jax_config=self.config if has_jax else None, jinja_config=self.config
-        )
+        scanner_selection = policy_from_config(self.config)
+        if parsed_payload is not None and has_jax_json_checkpoint_structure(parsed_payload):
+            if scanner_selection.allows("jax_checkpoint"):
+                self._merge_filename_owned_result(result, JaxCheckpointScanner(config=self.config).scan(path))
+            elif scanner_selection.active:
+                add_scanner_selection_skip_check(
+                    result,
+                    path,
+                    "jax_checkpoint",
+                    scanner_selection,
+                    context="overlapping JAX JSON analysis",
+                )
+        manifest_covered_templates = False
+        if ManifestScanner.can_handle(path):
+            if scanner_selection.allows("manifest"):
+                manifest_result = ManifestScanner(config=self.config).scan(path)
+                self._merge_filename_owned_result(result, manifest_result)
+                manifest_covered_templates = manifest_result.metadata.get("analysis_incomplete") is not True
+            elif scanner_selection.active:
+                add_scanner_selection_skip_check(
+                    result,
+                    path,
+                    "manifest",
+                    scanner_selection,
+                    context="overlapping manifest JSON analysis",
+                )
+        if not manifest_covered_templates and Jinja2TemplateScanner.can_handle(path):
+            if scanner_selection.allows("jinja2_template"):
+                self._merge_filename_owned_result(result, Jinja2TemplateScanner(config=self.config).scan(path))
+            elif scanner_selection.active:
+                add_scanner_selection_skip_check(
+                    result,
+                    path,
+                    "jinja2_template",
+                    scanner_selection,
+                    context="overlapping Jinja JSON analysis",
+                )
 
     def _scan_xgboost_overlap(self, path: str, payload: dict[str, Any], result: ScanResult) -> None:
         """Run XGBoost checks when a filename-owned symbol is also XGBoost JSON."""

@@ -1191,8 +1191,9 @@ def record_skipped_json_owner(
 
 
 def _merge_mxnet_overlaps(path: str, result: ScanResult, config: dict[str, Any] | None) -> None:
-    from ._json_overlap import scan_json_overlap
     from .jax_checkpoint_scanner import JaxCheckpointScanner
+    from .jinja2_template_scanner import Jinja2TemplateScanner
+    from .manifest_scanner import ManifestScanner
     from .mxnet_scanner import MXNetScanner
 
     scanner_selection = policy_from_config(config)
@@ -1211,19 +1212,46 @@ def _merge_mxnet_overlaps(path: str, result: ScanResult, config: dict[str, Any] 
 
     # Oversized files can still contain actionable JAX evidence within the bounded prefix.
     file_size = os.path.getsize(path)
-    has_jax = (
+    if (
         file_size <= JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES
         or JaxCheckpointScanner.should_analyze_inconclusive_json_overlap(path)
-    )
-    options = config or {}
-    scan_json_overlap(
-        path,
-        result,
-        options,
-        jax_config=options if has_jax else None,
-        jinja_config=options,
-        merge=_merge_inconclusive_owner_result,
-    )
+    ):
+        if scanner_selection.allows("jax_checkpoint"):
+            _merge_inconclusive_owner_result(result, JaxCheckpointScanner(config=config).scan(path))
+        elif scanner_selection.active:
+            add_scanner_selection_skip_check(
+                result,
+                path,
+                "jax_checkpoint",
+                scanner_selection,
+                context="overlapping JAX JSON analysis",
+            )
+
+    manifest_covered_templates = False
+    if ManifestScanner.can_handle(path):
+        if scanner_selection.allows("manifest"):
+            manifest_result = ManifestScanner(config=config).scan(path)
+            _merge_inconclusive_owner_result(result, manifest_result)
+            manifest_covered_templates = manifest_result.metadata.get("analysis_incomplete") is not True
+        elif scanner_selection.active:
+            add_scanner_selection_skip_check(
+                result,
+                path,
+                "manifest",
+                scanner_selection,
+                context="overlapping manifest JSON analysis",
+            )
+    if not manifest_covered_templates and Jinja2TemplateScanner.can_handle(path):
+        if scanner_selection.allows("jinja2_template"):
+            _merge_inconclusive_owner_result(result, Jinja2TemplateScanner(config=config).scan(path))
+        elif scanner_selection.active:
+            add_scanner_selection_skip_check(
+                result,
+                path,
+                "jinja2_template",
+                scanner_selection,
+                context="overlapping Jinja JSON analysis",
+            )
     # Supplemental JSON scanners all inspect the same file.
     result.bytes_scanned = file_size
 
