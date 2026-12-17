@@ -672,7 +672,7 @@ def test_read_zlib_stream_uses_bounded_decompression(monkeypatch: pytest.MonkeyP
         lambda: fake_decompressor,
     )
 
-    CompressedScanner._read_zlib_stream_with_limits(
+    CompressedScanner._stream_reader("zlib")(
         source=io.BytesIO(b"compressed"),
         destination=io.BytesIO(),
         max_decompressed_bytes=1024,
@@ -722,6 +722,37 @@ def test_read_concatenated_stream_uses_chunk_bounded_decompression() -> None:
     assert [length for fake in fake_decompressors for length in fake.max_lengths] == [8]
 
 
+def test_read_concatenated_stream_drains_buffered_output_without_more_input() -> None:
+    class BufferedDecoder:
+        eof = False
+        needs_input = True
+        unused_data = None
+
+        def decompress(self, chunk: bytes, max_length: int) -> bytes:
+            assert max_length == 1
+            if self.needs_input:
+                assert chunk == b"x"
+                self.needs_input = False
+                return b"a"
+            assert chunk == b""
+            self.eof = True
+            return b"b"
+
+    destination = io.BytesIO()
+    CompressedScanner._read_concatenated_stream_with_limits(
+        source=io.BytesIO(b"x"),
+        destination=destination,
+        decompressor_factory=BufferedDecoder,
+        error_types=(ValueError,),
+        codec="fake",
+        max_decompressed_bytes=2,
+        max_ratio=10.0,
+        compressed_size=1,
+        chunk_size=1,
+    )
+    assert destination.getvalue() == b"ab"
+
+
 def test_read_concatenated_stream_splits_member_after_chunk_boundary() -> None:
     class _FakeDecompressor:
         def __init__(self) -> None:
@@ -755,7 +786,7 @@ def test_read_gzip_stream_preserves_buffered_input_when_probe_cap_is_hit() -> No
     payload = b"x" * 64
     destination = io.BytesIO()
 
-    total_out = CompressedScanner._read_gzip_stream_with_limits(
+    total_out = CompressedScanner._stream_reader("gzip")(
         source=io.BytesIO(gzip.compress(payload)),
         destination=destination,
         max_decompressed_bytes=1024,
@@ -866,7 +897,7 @@ def test_read_zlib_stream_allows_exact_limit_real_stream() -> None:
     compressed = zlib.compress(payload)
     destination = io.BytesIO()
 
-    total_out = CompressedScanner._read_zlib_stream_with_limits(
+    total_out = CompressedScanner._stream_reader("zlib")(
         source=io.BytesIO(compressed),
         destination=destination,
         max_decompressed_bytes=len(payload),
@@ -877,6 +908,20 @@ def test_read_zlib_stream_allows_exact_limit_real_stream() -> None:
 
     assert total_out == len(payload)
     assert destination.getvalue() == payload
+
+
+def test_zlib_member_boundary_with_both_input_tails(tmp_path: Path) -> None:
+    # A bounded read can expose the next member in both unused_data and
+    # unconsumed_tail. The finished decoder must never receive that input again.
+    path = tmp_path / "split.txt.zlib"
+    path.write_bytes(zlib.compress(bytes(range(64)) * 3) + zlib.compress(pickle.dumps(_MaliciousPayload())))
+    result = CompressedScanner({"compressed_chunk_size": 7}).scan(str(path))
+
+    assert result.metadata["compressed_member_count"] == 2
+    assert any(
+        issue.severity == IssueSeverity.CRITICAL and issue.location == f"{path} -> split.txt#member-2"
+        for issue in result.issues
+    )
 
 
 def test_compressed_scanner_rejects_raw_trailer_after_zlib_member(tmp_path: Path) -> None:
