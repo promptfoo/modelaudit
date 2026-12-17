@@ -41,6 +41,7 @@ from ._evidence_redaction import (
     redact_untrusted_error_message,
 )
 from ._h5py import HAS_H5PY, h5py
+from ._hdf5_references import HDF5References
 from .archive_dispatch import (
     KNOWN_UNREADABLE_ARCHIVE_ENTRY_OFFSETS_CONFIG_KEY,
     SKIP_COMPOSED_ARCHIVE_MEMBER_SCAN_CONFIG_KEY,
@@ -2810,122 +2811,20 @@ class KerasZipScanner(BaseKerasScanner):
         analysis: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Collect HDF5 links, external storage, and virtual datasets without following sources."""
-        findings: list[dict[str, Any]] = []
-        external_reference_count = 0
-        external_storage_segments_truncated = False
-        virtual_sources_truncated = False
-        visited_virtual_source_count = 0
-        virtual_source_visits_truncated = False
+        refs = HDF5References(
+            embedded=True,
+            bound=cls._bounded_hdf5_reference_text,
+            max_reports=cls.MAX_HDF5_EXTERNAL_REFERENCE_REPORTS,
+            max_segments=cls.MAX_HDF5_EXTERNAL_STORAGE_SEGMENT_REPORTS,
+            max_sources=cls.MAX_HDF5_EXTERNAL_STORAGE_SEGMENT_REPORTS,
+            max_visits=cls.MAX_HDF5_VIRTUAL_SOURCE_VISITS,
+        )
 
         def visit(name: str, link: Any, obj: Any, path_truncated: bool) -> None:
-            nonlocal external_reference_count, external_storage_segments_truncated
-            nonlocal visited_virtual_source_count, virtual_source_visits_truncated, virtual_sources_truncated
             if isinstance(link, h5py.ExternalLink):
-                external_reference_count += 1
-                if len(findings) < cls.MAX_HDF5_EXTERNAL_REFERENCE_REPORTS:
-                    filename, filename_truncated = cls._bounded_hdf5_reference_text(link.filename)
-                    target_path, target_path_truncated = cls._bounded_hdf5_reference_text(link.path)
-                    link_finding: dict[str, Any] = {
-                        "kind": "ExternalLink",
-                        "hdf5_path": f"/{name}".replace("//", "/"),
-                        "filename": filename,
-                        "path": target_path,
-                    }
-                    if path_truncated:
-                        link_finding["hdf5_path_truncated"] = True
-                    if filename_truncated:
-                        link_finding["filename_truncated"] = True
-                    if target_path_truncated:
-                        link_finding["path_truncated"] = True
-                    findings.append(link_finding)
-                return
-
-            if not isinstance(obj, h5py.Dataset):
-                return
-
-            storage_properties = obj.id.get_create_plist()
-            external_storage_segment_count = storage_properties.get_external_count()
-            if external_storage_segment_count > 0:
-                external_reference_count += 1
-                if len(findings) < cls.MAX_HDF5_EXTERNAL_REFERENCE_REPORTS:
-                    segments = [
-                        {
-                            **cls._hdf5_external_storage_filename_details(filename),
-                            "offset": int(offset),
-                            "size": int(size),
-                        }
-                        for filename, offset, size in (
-                            storage_properties.get_external(index)
-                            for index in range(
-                                min(
-                                    external_storage_segment_count,
-                                    cls.MAX_HDF5_EXTERNAL_STORAGE_SEGMENT_REPORTS,
-                                )
-                            )
-                        )
-                    ]
-                    storage_finding: dict[str, Any] = {
-                        "kind": "external_storage",
-                        "hdf5_path": f"/{name}".replace("//", "/"),
-                        "segments": segments,
-                    }
-                    if path_truncated:
-                        storage_finding["hdf5_path_truncated"] = True
-                    if external_storage_segment_count > len(segments):
-                        external_storage_segments_truncated = True
-                        storage_finding["segment_count"] = external_storage_segment_count
-                        storage_finding["segments_truncated"] = True
-                    findings.append(storage_finding)
-
-            try:
-                virtual_source_count = storage_properties.get_virtual_count()
-            except ValueError:
-                virtual_source_count = 0
-            if virtual_source_count <= 0:
-                return
-
-            remaining_virtual_source_visits = max(
-                cls.MAX_HDF5_VIRTUAL_SOURCE_VISITS - visited_virtual_source_count,
-                0,
-            )
-            mappings_to_visit = min(virtual_source_count, remaining_virtual_source_visits)
-            external_virtual_source_count = 0
-            sources: list[dict[str, Any]] = []
-            for index in range(mappings_to_visit):
-                visited_virtual_source_count += 1
-                source_filename = storage_properties.get_virtual_filename(index)
-                if os.fsdecode(source_filename) == ".":
-                    continue
-                external_virtual_source_count += 1
-                if len(sources) < cls.MAX_HDF5_EXTERNAL_STORAGE_SEGMENT_REPORTS:
-                    sources.append(
-                        cls._hdf5_virtual_source_details(
-                            source_filename,
-                            storage_properties.get_virtual_dsetname(index),
-                        )
-                    )
-
-            if mappings_to_visit < virtual_source_count:
-                virtual_source_visits_truncated = True
-            if external_virtual_source_count <= 0:
-                return
-
-            external_reference_count += 1
-            if len(findings) >= cls.MAX_HDF5_EXTERNAL_REFERENCE_REPORTS:
-                return
-
-            virtual_finding: dict[str, Any] = {
-                "kind": "virtual_dataset",
-                "hdf5_path": f"/{name}".replace("//", "/"),
-                "sources": sources,
-            }
-            if path_truncated:
-                virtual_finding["hdf5_path_truncated"] = True
-            if external_virtual_source_count > len(sources):
-                virtual_sources_truncated = True
-                virtual_finding["source_count"] = external_virtual_source_count
-                virtual_finding["sources_truncated"] = True
-            findings.append(virtual_finding)
+                refs.external_link(name, link, path_truncated)
+            elif isinstance(obj, h5py.Dataset):
+                refs.dataset(name, obj, path_truncated)
 
         visited_link_count, link_visits_truncated = cls._visit_hdf5_links(
             h5_file,
@@ -2938,18 +2837,18 @@ class KerasZipScanner(BaseKerasScanner):
                     "visited_link_count": visited_link_count,
                     "max_link_visits": cls.MAX_HDF5_LINK_VISITS,
                     "link_visits_truncated": link_visits_truncated,
-                    "external_reference_count": external_reference_count,
-                    "reported_external_reference_count": len(findings),
-                    "external_references_truncated": external_reference_count > len(findings),
-                    "external_storage_segments_truncated": external_storage_segments_truncated,
-                    "visited_virtual_source_count": visited_virtual_source_count,
+                    "external_reference_count": refs.count,
+                    "reported_external_reference_count": len(refs.findings),
+                    "external_references_truncated": refs.count > len(refs.findings),
+                    "external_storage_segments_truncated": refs.segments_truncated,
+                    "visited_virtual_source_count": refs.visits,
                     "max_virtual_source_visits": cls.MAX_HDF5_VIRTUAL_SOURCE_VISITS,
-                    "virtual_source_visits_truncated": virtual_source_visits_truncated,
-                    "virtual_sources_truncated": virtual_sources_truncated,
+                    "virtual_source_visits_truncated": refs.visits_truncated,
+                    "virtual_sources_truncated": refs.sources_truncated,
                 }
             )
 
-        return findings
+        return refs.findings
 
     @classmethod
     def _visit_hdf5_links(cls, h5_file: Any, visit: Any, *, max_links: int) -> tuple[int, bool]:
@@ -3005,30 +2904,6 @@ class KerasZipScanner(BaseKerasScanner):
         redacted_text = redact_evidence_string(text, max_chars=cls.MAX_HDF5_REFERENCE_TEXT_CHARS)
         was_truncated = max(len(text), len(redacted_text)) > cls.MAX_HDF5_REFERENCE_TEXT_CHARS
         return redacted_text[: cls.MAX_HDF5_REFERENCE_TEXT_CHARS], was_truncated
-
-    @classmethod
-    def _hdf5_external_storage_filename_details(cls, filename: Any) -> dict[str, Any]:
-        """Return bounded external-storage filename evidence."""
-        bounded_filename, filename_truncated = cls._bounded_hdf5_reference_text(filename)
-        details: dict[str, Any] = {"filename": bounded_filename}
-        if filename_truncated:
-            details["filename_truncated"] = True
-        return details
-
-    @classmethod
-    def _hdf5_virtual_source_details(cls, filename: Any, dataset_path: Any) -> dict[str, Any]:
-        """Return bounded, redacted virtual-dataset source evidence."""
-        bounded_filename, filename_truncated = cls._bounded_hdf5_reference_text(filename)
-        bounded_dataset_path, dataset_path_truncated = cls._bounded_hdf5_reference_text(dataset_path)
-        details: dict[str, Any] = {
-            "filename": bounded_filename,
-            "dataset_path": bounded_dataset_path,
-        }
-        if filename_truncated:
-            details["filename_truncated"] = True
-        if dataset_path_truncated:
-            details["dataset_path_truncated"] = True
-        return details
 
     @staticmethod
     def _hdf5_object_identity(obj: Any) -> Any:
