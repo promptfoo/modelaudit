@@ -5874,6 +5874,28 @@ def test_file_backed_schema_matches_onnx_descriptors() -> None:
                 assert proto.message_type.full_name == schema[spec.kind][0]
 
 
+def test_file_backed_parser_returns_to_sibling_after_max_depth() -> None:
+    # Graph -> Node -> Attribute -> Graph adds three levels. The leaf node is at depth 128.
+    sibling = _proto_bytes(1, _proto_bytes(4, b"PythonOp"))
+    data = _proto_bytes(7, _nested_graph_payload(42) + sibling)
+    state = onnx_scanner_module._OnnxStructureParseState()
+    model = onnx_scanner_module._parse_onnx_model(io.BytesIO(data), len(data), state, 0)
+    assert state.graph_count == 43
+    assert [node.op_type for node in model.graph.node] == ["If", "PythonOp"]
+
+
+@pytest.mark.parametrize("wire", [1, 2, 5])
+def test_file_backed_parser_cannot_read_past_child_into_sibling(wire: int) -> None:
+    # The bytes needed to complete the first node exist only outside that node.
+    truncated = _proto_key(4, wire) + b"\x08"
+    sibling = _proto_bytes(1, _proto_bytes(4, b"PythonOp"))
+    data = _proto_bytes(7, _proto_bytes(1, truncated) + sibling)
+    state = onnx_scanner_module._OnnxStructureParseState()
+    with pytest.raises(onnx_scanner_module._OnnxStructureParseError) as caught:
+        onnx_scanner_module._parse_onnx_model(io.BytesIO(data), len(data), state, 0)
+    assert caught.value.reason == "declared_length_out_of_bounds"
+
+
 def test_file_backed_parser_rejects_duplicate_tensor() -> None:
     data = _raw_control_model_with_tensor_fragments(
         _raw_control_tensor_metadata(), _raw_control_bytes_field(9, b"x" * 8)

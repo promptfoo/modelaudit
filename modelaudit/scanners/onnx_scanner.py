@@ -1387,6 +1387,25 @@ class _OnnxStructureParseState:
         self.retained_object_count += amount
         self.record_retained_allocation(amount * _ONNX_STRUCTURE_RETAINED_OBJECT_BYTES)
 
+    def record_message(self, kind: type) -> None:
+        # Sparse tensors and training info eagerly allocate two child objects.
+        self.record_retained_object(3 if kind in {_OnnxLiteSparseTensor, _OnnxLiteTrainingInfo} else 1)
+        if kind is _OnnxLiteNode:
+            self.node_count += 1
+            label, count, limit = "node", self.node_count, _ONNX_STRUCTURE_MAX_NODES
+        elif kind is _OnnxLiteGraph:
+            self.graph_count += 1
+            label, count, limit = "graph", self.graph_count, _ONNX_STRUCTURE_MAX_GRAPHS
+        elif kind is _OnnxLiteTensor:
+            self.tensor_count += 1
+            label, count, limit = "tensor", self.tensor_count, _ONNX_STRUCTURE_MAX_TENSORS
+        else:
+            return
+        if count > limit:
+            raise _OnnxStructureParseError(
+                f"{label}_count_limit_exceeded", f"ONNX {label} count exceeds limit ({limit})"
+            )
+
     def record_retained_sequence_entry(self, reason: str = "retained_sequence_entries_limit_exceeded") -> None:
         if self.retained_sequence_entries >= _ONNX_STRUCTURE_MAX_RETAINED_SEQUENCE_ENTRIES:
             self.record_gap(reason)
@@ -1473,7 +1492,12 @@ def _read_onnx_varint(handle: BinaryIO, end: int) -> int:
     raise _OnnxStructureParseError("varint_too_long", "ONNX protobuf varint exceeds 10 bytes")
 
 
-def _read_onnx_key(handle: BinaryIO, end: int, state: _OnnxStructureParseState) -> tuple[int, int]:
+def _read_onnx_message_key(
+    handle: BinaryIO,
+    end: int,
+    state: _OnnxStructureParseState,
+    message_name: str,
+) -> tuple[int, int]:
     state.check_interrupted()
     state.fields_seen += 1
     key = _read_onnx_varint(handle, end)
@@ -1485,40 +1509,17 @@ def _read_onnx_key(handle: BinaryIO, end: int, state: _OnnxStructureParseState) 
             "field_number_out_of_range",
             f"ONNX protobuf field number exceeds maximum ({_ONNX_STRUCTURE_MAX_FIELD_NUMBER})",
         )
-    return field_number, key & 0x07
-
-
-def _read_onnx_message_key(
-    handle: BinaryIO,
-    end: int,
-    state: _OnnxStructureParseState,
-    message_name: str,
-) -> tuple[int, int]:
-    field_number, wire_type = _read_onnx_key(handle, end, state)
+    wire_type = key & 0x07
     if field_number not in _onnx_known_field_numbers(message_name):
         state.record_unknown_field(message_name, field_number, wire_type)
     return field_number, wire_type
 
 
-def _read_onnx_exact(handle: BinaryIO, length: int, end: int) -> bytes:
-    if length < 0 or handle.tell() + length > end:
-        raise _OnnxStructureParseError("declared_length_out_of_bounds", "ONNX protobuf field length exceeds input")
-    data = handle.read(length)
-    if len(data) != length:
-        raise _OnnxStructureParseError("truncated_field", "ONNX protobuf field is truncated")
-    return data
-
-
-def _skip_onnx_bytes(handle: BinaryIO, length: int, end: int) -> None:
-    if length < 0 or handle.tell() + length > end:
-        raise _OnnxStructureParseError("declared_length_out_of_bounds", "ONNX protobuf field length exceeds input")
-    handle.seek(length, os.SEEK_CUR)
-
-
-def _read_onnx_length_bounds(handle: BinaryIO, end: int) -> tuple[int, int]:
-    length = _read_onnx_varint(handle, end)
+def _read_onnx_length_bounds(handle: BinaryIO, end: int, width: int | None = None) -> tuple[int, int]:
+    """Bound fixed-width and length-delimited fields by their enclosing message before any read or seek."""
+    length = _read_onnx_varint(handle, end) if width is None else width
     payload_end = handle.tell() + length
-    if payload_end > end:
+    if length < 0 or payload_end > end:
         raise _OnnxStructureParseError("declared_length_out_of_bounds", "ONNX protobuf field length exceeds input")
     return length, payload_end
 
@@ -1526,13 +1527,10 @@ def _read_onnx_length_bounds(handle: BinaryIO, end: int) -> tuple[int, int]:
 def _skip_onnx_unknown_field(handle: BinaryIO, wire_type: int, end: int) -> None:
     if wire_type == 0:
         _read_onnx_varint(handle, end)
-    elif wire_type == 1:
-        _skip_onnx_bytes(handle, 8, end)
-    elif wire_type == 2:
-        length, payload_end = _read_onnx_length_bounds(handle, end)
-        _skip_onnx_bytes(handle, length, payload_end)
-    elif wire_type == 5:
-        _skip_onnx_bytes(handle, 4, end)
+    elif wire_type in {1, 2, 5}:
+        # Wire types 1 and 5 are fixed64 and fixed32, type 2 carries its own length.
+        _, payload_end = _read_onnx_length_bounds(handle, end, {1: 8, 5: 4}.get(wire_type))
+        handle.seek(payload_end)
     else:
         raise _OnnxStructureParseError(
             "unsupported_wire_type",
@@ -1553,7 +1551,9 @@ def _read_onnx_string(
         state.record_gap(f"{field_name}_string_too_large")
         handle.seek(payload_end)
         return ""
-    raw = _read_onnx_exact(handle, length, payload_end)
+    raw = handle.read(length)
+    if len(raw) != length:
+        raise _OnnxStructureParseError("truncated_field", "ONNX protobuf field is truncated")
     state.record_retained_string(length, field_name)
     try:
         return raw.decode("utf-8")
@@ -1720,11 +1720,8 @@ def _read_onnx_tensor_field(
     elif number in {4, 10}:
         name, width, scalar_wire = ("float_data", 4, 5) if number == 4 else ("double_data", 8, 1)
         values = getattr(tensor, name)
-        if wire == scalar_wire:
-            _skip_onnx_bytes(handle, width, end)
-            values.count += 1
-        elif wire == 2:
-            length, payload_end = _read_onnx_length_bounds(handle, end)
+        if wire in (scalar_wire, 2):
+            length, payload_end = _read_onnx_length_bounds(handle, end, width if wire == scalar_wire else None)
             if length % width:
                 raise _OnnxStructureParseError(f"malformed_packed_{name}", f"Packed {name} length is invalid")
             values.count += length // width
@@ -1793,75 +1790,62 @@ def _parse_onnx_model(
     state: _OnnxStructureParseState,
     depth: int,
 ) -> _OnnxLiteModel:
-    schema = _onnx_structure_schema()
-
-    def parse(kind: type, end: int, depth: int) -> Any:
-        # Sparse tensors and training info eagerly allocate two child objects.
-        state.record_retained_object(3 if kind in {_OnnxLiteSparseTensor, _OnnxLiteTrainingInfo} else 1)
-        if kind is _OnnxLiteNode:
-            state.node_count += 1
-            if state.node_count > _ONNX_STRUCTURE_MAX_NODES:
-                raise _OnnxStructureParseError(
-                    "node_count_limit_exceeded", f"ONNX node count exceeds limit ({_ONNX_STRUCTURE_MAX_NODES})"
-                )
-        elif kind is _OnnxLiteGraph:
-            state.graph_count += 1
-            if state.graph_count > _ONNX_STRUCTURE_MAX_GRAPHS:
-                raise _OnnxStructureParseError(
-                    "graph_count_limit_exceeded", f"ONNX graph count exceeds limit ({_ONNX_STRUCTURE_MAX_GRAPHS})"
-                )
-        elif kind is _OnnxLiteTensor:
-            state.tensor_count += 1
-            if state.tensor_count > _ONNX_STRUCTURE_MAX_TENSORS:
-                raise _OnnxStructureParseError(
-                    "tensor_count_limit_exceeded", f"ONNX tensor count exceeds limit ({_ONNX_STRUCTURE_MAX_TENSORS})"
-                )
-        message = kind()
-        name, fields = schema[kind]
-        seen_messages: set[int] = set()
-        while handle.tell() < end:
-            number, wire = _read_onnx_message_key(handle, end, state, name)
-            spec = fields.get(number)
-            if spec is None:
-                if kind is _OnnxLiteTensor:
-                    _read_onnx_tensor_field(message, number, wire, handle, end, state)
-                else:
-                    _skip_onnx_unknown_field(handle, wire, end)
-                continue
-            if spec.kind is int:
-                _read_onnx_int64_field(message, spec, wire, handle, end, state)
-                continue
-            if wire != 2:
-                _skip_onnx_unknown_field(handle, wire, end)
-                continue
-
-            # Charge the sequence budget before reading a string or descending into a submessage.
-            values = getattr(message, spec.name) if spec.limit is not None else None
-            if values is not None:
-                spec.reserve(values, state)
-            elif spec.kind is not str:
-                if number in seen_messages:
-                    field_name = f"{name.removeprefix('onnx.')}.{spec.name.lstrip('_')}"
-                    raise _OnnxStructureParseError(
-                        "duplicate_singular_message",
-                        f"ONNX protobuf singular message field is repeated: {field_name}",
-                    )
-                seen_messages.add(number)
-
-            if spec.kind is str:
-                value = _read_onnx_string(handle, end, state, field_name=spec.label)
-            else:
-                _ensure_onnx_parse_depth(depth + 1)
-                _, payload_end = _read_onnx_length_bounds(handle, end)
-                value = parse(spec.kind, payload_end, depth + 1)
-            if values is None:
-                setattr(message, spec.name, value)
-            else:
-                values.append(value)
-        return message
-
+    """Read nested messages without recursive calls or retaining the input in a closure."""
     _ensure_onnx_parse_depth(depth)
-    return parse(_OnnxLiteModel, end, depth)
+    schema = _onnx_structure_schema()
+    state.record_message(_OnnxLiteModel)
+    model = _OnnxLiteModel()
+    # Track each open message, its byte boundary and singular fields already assigned.
+    stack: list[tuple[Any, int, set[int]]] = [(model, end, set())]
+    while stack:
+        message, end, seen_messages = stack[-1]
+        if handle.tell() >= end:
+            stack.pop()
+            continue
+
+        name, fields = schema[type(message)]
+        number, wire = _read_onnx_message_key(handle, end, state, name)
+        spec = fields.get(number)
+        if spec is None:
+            if isinstance(message, _OnnxLiteTensor):
+                _read_onnx_tensor_field(message, number, wire, handle, end, state)
+            else:
+                _skip_onnx_unknown_field(handle, wire, end)
+            continue
+        if spec.kind is int:
+            _read_onnx_int64_field(message, spec, wire, handle, end, state)
+            continue
+        if wire != 2:
+            _skip_onnx_unknown_field(handle, wire, end)
+            continue
+
+        # Charge the sequence budget before reading a string or descending into a submessage.
+        values = getattr(message, spec.name) if spec.limit is not None else None
+        if values is not None:
+            spec.reserve(values, state)
+        elif spec.kind is not str:
+            if number in seen_messages:
+                field_name = f"{name.removeprefix('onnx.')}.{spec.name.lstrip('_')}"
+                raise _OnnxStructureParseError(
+                    "duplicate_singular_message",
+                    f"ONNX protobuf singular message field is repeated: {field_name}",
+                )
+            seen_messages.add(number)
+
+        value: Any
+        if spec.kind is str:
+            value = _read_onnx_string(handle, end, state, field_name=spec.label)
+        else:
+            _ensure_onnx_parse_depth(depth + len(stack))
+            _, payload_end = _read_onnx_length_bounds(handle, end)
+            state.record_message(spec.kind)
+            value = spec.kind()
+            stack.append((value, payload_end, set()))
+        if values is None:
+            setattr(message, spec.name, value)
+        else:
+            values.append(value)
+    return model
 
 
 def _load_onnx_structure_file_backed(
