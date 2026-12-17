@@ -10153,3 +10153,19 @@ def test_many_calls_share_assignment_analysis(monkeypatch: pytest.MonkeyPatch) -
 
     assert ("webbrowser.open", "S109") in detected
     assert visits <= 2  # The number of replays must not grow with the number of calls.
+
+
+@pytest.mark.parametrize("member", ["webbrowser.open", "ctypes.CDLL", "runpy.run_path"])
+@pytest.mark.parametrize("rebind", [False, True])
+def test_nested_reload_alias_can_be_shadowed(member: str, rebind: bool) -> None:
+    module, operation = member.split(".")
+    shadow = "restore: object = print\n" if rebind else ""
+    source = (
+        f"import importlib, {module} as m\n"
+        f"m.{operation} = print\n"
+        "_, [alias, restore] = 0, [m, importlib.reload]\n"
+        f"{shadow}restore(alias)\n"
+        f"m.{operation}('marker')"
+    )
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch")
+    assert any(f.type == "code_execution_pattern" for f in findings) is (not rebind)

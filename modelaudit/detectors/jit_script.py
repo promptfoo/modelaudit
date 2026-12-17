@@ -8220,6 +8220,28 @@ def _deterministic_named_expressions(
     )
 
 
+def _unpacked_targets(target: ast.AST, value: ast.AST) -> Iterator[tuple[ast.AST, ast.AST]]:
+    """Replay exact unpacking left to right. Starred or mismatched targets lose their aliases."""
+    pending = [(target, value)]
+    while pending:
+        target, value = pending.pop()
+        if isinstance(target, ast.Starred):
+            pending.append((target.value, ast.Constant(value=None)))
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
+                pending.extend(zip(reversed(target.elts), reversed(value.elts), strict=True))
+            else:
+                pending.extend((item, ast.Constant(value=None)) for item in reversed(target.elts))
+        else:
+            yield target, value
+
+
+def _alias_bindings(assignment: ast.AST, source: ast.AST) -> Iterator[tuple[str, ast.AST]]:
+    for item, value in _unpacked_targets(assignment, source):
+        if isinstance(item, ast.Name):
+            yield item.id, value
+
+
 class _ModuleAliases(NamedTuple):
     sys: set[str]
     modules: set[str]
@@ -8233,37 +8255,28 @@ class _ModuleAliases(NamedTuple):
     def bind(
         self,
         target: ast.AST,
-        value: ast.AST,
+        source: ast.AST,
         before: "_ModuleAliases",
         *,
         dotted_importlib: bool = False,
     ) -> None:
-        if isinstance(target, ast.Name):
+        for name, value in _alias_bindings(target, source):
             reference = _simple_reference_name(value) if dotted_importlib else None
             for names in self:
-                names.discard(target.id)
+                names.discard(name)
             if isinstance(value, ast.Name):
                 for previous, names in zip(before, self, strict=True):
                     if value.id in previous:
-                        names.add(target.id)
+                        names.add(name)
                         break
             elif _is_sys_modules_mapping(value, before.sys, before.modules):
-                self.modules.add(target.id)
+                self.modules.add(name)
             elif isinstance(value, ast.Attribute) and value.attr in {"pop", "__delitem__", "clear"}:
                 if _is_sys_modules_mapping(value.value, before.sys, before.modules):
                     names = self.clear if value.attr == "clear" else self.pop
-                    names.add(target.id)
+                    names.add(name)
             elif reference in before.importlib:
-                self.importlib.add(target.id)
-        elif (
-            isinstance(target, (ast.Tuple, ast.List))
-            and isinstance(value, (ast.Tuple, ast.List))
-            and len(target.elts) == len(value.elts)
-        ):
-            for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                self.bind(target_item, value_item, before, dotted_importlib=dotted_importlib)
-        else:
-            _module_alias_clearer(*self)(target)
+                self.importlib.add(name)
 
     def eviction(self, call: ast.Call) -> str | None:
         if isinstance(call.func, ast.Name):
@@ -9862,29 +9875,14 @@ def _update_compact_runpy_aliases(
     *,
     for_suppression: bool = False,
 ) -> None:
-    def clear_target(target: ast.AST) -> None:
-        if isinstance(target, ast.Name):
-            runpy_aliases.discard(target.id)
-        elif isinstance(target, ast.Starred):
-            clear_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for element in target.elts:
-                clear_target(element)
+    clear_target = _module_alias_clearer(runpy_aliases)
 
-    def bind_target(target: ast.AST, value: ast.AST, aliases_before: frozenset[str]) -> None:
-        if isinstance(target, ast.Name):
+    def bind_target(target: ast.AST, source: ast.AST, aliases_before: frozenset[str]) -> None:
+        for name, value in _alias_bindings(target, source):
             source_is_alias = isinstance(value, ast.Name) and value.id in aliases_before
-            runpy_aliases.discard(target.id)
+            runpy_aliases.discard(name)
             if source_is_alias:
-                runpy_aliases.add(target.id)
-        elif isinstance(target, ast.Starred):
-            clear_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_target(target_item, value_item, aliases_before)
-            else:
-                clear_target(target)
+                runpy_aliases.add(name)
 
     aliases_before = frozenset(runpy_aliases)
     condition_is_unknown = not isinstance(statement, ast.If) or _static_late_truth_value(statement.test) is None
@@ -10766,27 +10764,19 @@ def _reload_target_handlers(
 
     def bind_reload_target(
         target: ast.AST,
-        value: ast.AST,
+        source: ast.AST,
         aliases_before: frozenset[str],
         importlib_before: Collection[str],
     ) -> None:
-        if isinstance(target, ast.Name):
+        for name, value in _alias_bindings(target, source):
             reference = _simple_reference_name(value)
-            reload_aliases.discard(target.id)
+            reload_aliases.discard(name)
             if reference in aliases_before or (
                 reference is not None
                 and reference.endswith(".reload")
                 and reference.removesuffix(".reload") in importlib_before
             ):
-                reload_aliases.add(target.id)
-        elif isinstance(target, ast.Starred):
-            clear_reload_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_reload_target(target_item, value_item, aliases_before, importlib_before)
-            else:
-                clear_reload_target(target)
+                reload_aliases.add(name)
 
     return clear_reload_target, bind_reload_target
 
@@ -10886,37 +10876,19 @@ def _compact_snippet_runpy_print_overwrite_calls(
         if module_name in {"runpy", None}:
             cached_runpy_id = None
 
-    def bind_runpy_target(target: ast.AST, value: ast.AST, aliases_before: Mapping[str, int]) -> None:
-        if isinstance(target, ast.Name):
+    def bind_runpy_target(target: ast.AST, source: ast.AST, aliases_before: Mapping[str, int]) -> None:
+        for name, value in _alias_bindings(target, source):
             module_id = aliases_before.get(value.id) if isinstance(value, ast.Name) else None
-            runpy_alias_ids.pop(target.id, None)
+            runpy_alias_ids.pop(name, None)
             if module_id is not None:
-                runpy_alias_ids[target.id] = module_id
-        elif isinstance(target, ast.Starred):
-            bind_runpy_target(target.value, ast.Constant(value=None), aliases_before)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_runpy_target(target_item, value_item, aliases_before)
-            else:
-                for target_item in target.elts:
-                    bind_runpy_target(target_item, ast.Constant(value=None), aliases_before)
+                runpy_alias_ids[name] = module_id
 
-    def bind_mapping_target(target: ast.AST, value: ast.AST, aliases_before: Mapping[str, int]) -> None:
-        if isinstance(target, ast.Name):
+    def bind_mapping_target(target: ast.AST, source: ast.AST, aliases_before: Mapping[str, int]) -> None:
+        for name, value in _alias_bindings(target, source):
             module_id = runpy_mapping_id(value, aliases_before)
-            mapping_aliases.pop(target.id, None)
+            mapping_aliases.pop(name, None)
             if module_id is not None:
-                mapping_aliases[target.id] = module_id
-        elif isinstance(target, ast.Starred):
-            bind_mapping_target(target.value, ast.Constant(value=None), aliases_before)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_mapping_target(target_item, value_item, aliases_before)
-            else:
-                for target_item in target.elts:
-                    bind_mapping_target(target_item, ast.Constant(value=None), aliases_before)
+                mapping_aliases[name] = module_id
 
     def record_assignment_target(target: ast.AST, value: ast.AST) -> None:
         if isinstance(target, ast.Starred):
@@ -10983,8 +10955,9 @@ def _compact_snippet_runpy_print_overwrite_calls(
                 clear_module_helper_target(ast.Name(id=local_name))
                 if alias.name == "modules":
                     sys_modules_aliases.add(local_name)
-        elif isinstance(statement, ast.Assign):
-            for target in statement.targets:
+        elif isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            for target in targets:
                 bind_runpy_target(target, statement.value, runpy_alias_ids_before)
                 bind_mapping_target(target, statement.value, mapping_aliases_before)
                 module_aliases.bind(target, statement.value, module_aliases_before, dotted_importlib=True)
@@ -10993,20 +10966,6 @@ def _compact_snippet_runpy_print_overwrite_calls(
                 _invalidate_sys_modules_assignment(
                     target, module_aliases_before.sys, module_aliases_before.modules, invalidate_cached_runpy_name
                 )
-        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
-            bind_runpy_target(statement.target, statement.value, runpy_alias_ids_before)
-            bind_mapping_target(statement.target, statement.value, mapping_aliases_before)
-            module_aliases.bind(statement.target, statement.value, module_aliases_before, dotted_importlib=True)
-            bind_reload_target(
-                statement.target,
-                statement.value,
-                reload_aliases_before,
-                module_aliases_before.importlib,
-            )
-            record_assignment_target(statement.target, statement.value)
-            _invalidate_sys_modules_assignment(
-                statement.target, module_aliases_before.sys, module_aliases_before.modules, invalidate_cached_runpy_name
-            )
         elif isinstance(statement, ast.Delete):
             for target in statement.targets:
                 if isinstance(target, ast.Name):
@@ -11347,16 +11306,11 @@ def _compact_snippet_captured_runpy_high_risk_calls(
     dangerous_calls: set[tuple[str, str]] = set()
 
     def clear_captured_target(target: ast.AST) -> None:
-        if isinstance(target, ast.Name):
-            captured_members.pop(target.id, None)
-        elif isinstance(target, ast.Starred):
-            clear_captured_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for element in target.elts:
-                clear_captured_target(element)
+        for name in _assignment_target_names(target):
+            captured_members.pop(name, None)
 
-    def bind_captured_target(target: ast.AST, value: ast.AST, lineno: int) -> None:
-        if isinstance(target, ast.Name):
+    def bind_captured_target(target: ast.AST, source: ast.AST, lineno: int) -> None:
+        for name, value in _alias_bindings(target, source):
             captured: tuple[str, int] | None = None
             if (
                 isinstance(value, ast.Attribute)
@@ -11367,17 +11321,9 @@ def _compact_snippet_captured_runpy_high_risk_calls(
                 captured = (value.attr, lineno)
             elif isinstance(value, ast.Name):
                 captured = captured_members.get(value.id)
-            captured_members.pop(target.id, None)
+            captured_members.pop(name, None)
             if captured is not None:
-                captured_members[target.id] = captured
-        elif isinstance(target, ast.Starred):
-            clear_captured_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_captured_target(target_item, value_item, lineno)
-            else:
-                clear_captured_target(target)
+                captured_members[name] = captured
 
     parents, executed_statement_ids = _compact_module_scope_context(tree)
 
@@ -12155,103 +12101,59 @@ def _compact_snippet_typed_print_overwrite_replay(
         record_member(owner, member_name, value, conditional=conditional)
 
     def record_assignment_target(
-        target: ast.AST,
-        value: ast.AST,
+        assignment: ast.AST,
+        source: ast.AST,
         aliases_before: Mapping[str, tuple[str, int]],
         mapping_aliases_before: Mapping[str, tuple[str, int]],
-        target_builtins_aliases: set[str] | None = None,
-        target_builtins_mapping_aliases: set[str] | None = None,
-        value_builtins_aliases: frozenset[str] | None = None,
-        value_builtins_mapping_aliases: frozenset[str] | None = None,
+        target_builtins_aliases: set[str],
+        target_builtins_mapping_aliases: set[str],
+        value_builtins_aliases: frozenset[str],
+        value_builtins_mapping_aliases: frozenset[str],
     ) -> None:
-        if target_builtins_aliases is None:
-            target_builtins_aliases = set(active_print_builtins_aliases)
-        if target_builtins_mapping_aliases is None:
-            target_builtins_mapping_aliases = set(builtins_mapping_aliases)
-        if value_builtins_aliases is None:
-            value_builtins_aliases = frozenset(active_print_builtins_aliases)
-        if value_builtins_mapping_aliases is None:
-            value_builtins_mapping_aliases = frozenset(builtins_mapping_aliases)
-
-        if (
-            isinstance(target, ast.Attribute)
-            and isinstance(target.value, ast.Name)
-            and target.value.id in target_builtins_aliases
-        ):
-            record_builtins_helper_assignment(target.attr, value)
-        elif isinstance(target, ast.Subscript) and is_builtins_mapping_with_aliases(
-            target.value,
-            target_builtins_aliases,
-            target_builtins_mapping_aliases,
-        ):
-            record_builtins_helper_assignment(
-                _static_getattr_member_name(target.slice),
-                value,
-                conditional=mapping_expression_is_uncertain(target.value),
-            )
-        elif isinstance(target, ast.Name):
-            aliases_builtins_object = isinstance(value, ast.Name) and value.id in value_builtins_aliases
-            aliases_builtins_mapping = is_builtins_mapping_with_aliases(
-                value,
-                value_builtins_aliases,
-                value_builtins_mapping_aliases,
-            )
-            target_builtins_aliases.discard(target.id)
-            target_builtins_mapping_aliases.discard(target.id)
-            if aliases_builtins_object:
-                target_builtins_aliases.add(target.id)
-            if aliases_builtins_mapping:
-                target_builtins_mapping_aliases.add(target.id)
-        elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
-            record_attribute(aliases_before.get(target.value.id), target.attr, value)
-        elif isinstance(target, ast.Subscript):
-            owner = owner_name(target.value, mapping_aliases_before, aliases_before)
-            member_name = _static_getattr_member_name(target.slice)
-            if owner is not None and member_name is None:
-                safe_members.difference_update({member for member in safe_members if member[0] == owner})
-                deleted_members.difference_update({member for member in deleted_members if member[0] == owner})
-            else:
-                record_member(
-                    owner,
-                    member_name,
+        for target, value in _unpacked_targets(assignment, source):
+            if (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id in target_builtins_aliases
+            ):
+                record_builtins_helper_assignment(target.attr, value)
+            elif isinstance(target, ast.Subscript) and is_builtins_mapping_with_aliases(
+                target.value,
+                target_builtins_aliases,
+                target_builtins_mapping_aliases,
+            ):
+                record_builtins_helper_assignment(
+                    _static_getattr_member_name(target.slice),
                     value,
                     conditional=mapping_expression_is_uncertain(target.value),
                 )
-        elif isinstance(target, ast.Starred):
-            record_assignment_target(
-                target.value,
-                ast.Constant(value=None),
-                aliases_before,
-                mapping_aliases_before,
-                target_builtins_aliases,
-                target_builtins_mapping_aliases,
-                value_builtins_aliases,
-                value_builtins_mapping_aliases,
-            )
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    record_assignment_target(
-                        target_item,
-                        value_item,
-                        aliases_before,
-                        mapping_aliases_before,
-                        target_builtins_aliases,
-                        target_builtins_mapping_aliases,
-                        value_builtins_aliases,
-                        value_builtins_mapping_aliases,
-                    )
-            else:
-                for target_item in target.elts:
-                    record_assignment_target(
-                        target_item,
-                        ast.Constant(value=None),
-                        aliases_before,
-                        mapping_aliases_before,
-                        target_builtins_aliases,
-                        target_builtins_mapping_aliases,
-                        value_builtins_aliases,
-                        value_builtins_mapping_aliases,
+            elif isinstance(target, ast.Name):
+                aliases_builtins_object = isinstance(value, ast.Name) and value.id in value_builtins_aliases
+                aliases_builtins_mapping = is_builtins_mapping_with_aliases(
+                    value,
+                    value_builtins_aliases,
+                    value_builtins_mapping_aliases,
+                )
+                target_builtins_aliases.discard(target.id)
+                target_builtins_mapping_aliases.discard(target.id)
+                if aliases_builtins_object:
+                    target_builtins_aliases.add(target.id)
+                if aliases_builtins_mapping:
+                    target_builtins_mapping_aliases.add(target.id)
+            elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                record_attribute(aliases_before.get(target.value.id), target.attr, value)
+            elif isinstance(target, ast.Subscript):
+                owner = owner_name(target.value, mapping_aliases_before, aliases_before)
+                member_name = _static_getattr_member_name(target.slice)
+                if owner is not None and member_name is None:
+                    safe_members.difference_update({member for member in safe_members if member[0] == owner})
+                    deleted_members.difference_update({member for member in deleted_members if member[0] == owner})
+                else:
+                    record_member(
+                        owner,
+                        member_name,
+                        value,
+                        conditional=mapping_expression_is_uncertain(target.value),
                     )
 
     def invalidate_owner_state(owner: tuple[str, int]) -> None:
@@ -12447,21 +12349,12 @@ def _compact_snippet_typed_print_overwrite_replay(
             else:
                 aliases.discard(name)
 
-    def bind_safe_print_alias(target: ast.AST, value: ast.AST) -> None:
-        if isinstance(target, ast.Name):
+    def bind_safe_print_alias(target: ast.AST, source: ast.AST) -> None:
+        for name, value in _alias_bindings(target, source):
             is_safe_alias = is_safe_print_value(value)
-            safe_print_aliases.discard(target.id)
+            safe_print_aliases.discard(name)
             if is_safe_alias:
-                safe_print_aliases.add(target.id)
-        elif isinstance(target, ast.Starred):
-            bind_safe_print_alias(target.value, ast.Constant(value=None))
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_safe_print_alias(target_item, value_item)
-            else:
-                for target_item in target.elts:
-                    bind_safe_print_alias(target_item, ast.Constant(value=None))
+                safe_print_aliases.add(name)
 
     def clear_local_helper_alias(name: str) -> None:
         vars_helper_aliases.discard(name)
@@ -12478,24 +12371,15 @@ def _compact_snippet_typed_print_overwrite_replay(
 
     def bind_typed_alias(
         target: ast.AST,
-        value: ast.AST,
+        source: ast.AST,
         aliases_before: Mapping[str, tuple[str, int]] | None = None,
     ) -> None:
         current_aliases = typed_aliases if aliases_before is None else aliases_before
-        if isinstance(target, ast.Name):
+        for name, value in _alias_bindings(target, source):
             identity = current_aliases.get(_simple_reference_name(value) or "")
-            typed_aliases.pop(target.id, None)
+            typed_aliases.pop(name, None)
             if identity is not None:
-                typed_aliases[target.id] = identity
-        elif isinstance(target, ast.Starred):
-            bind_typed_alias(target.value, ast.Constant(value=None), current_aliases)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_typed_alias(target_item, value_item, current_aliases)
-            else:
-                for target_item in target.elts:
-                    bind_typed_alias(target_item, ast.Constant(value=None), current_aliases)
+                typed_aliases[name] = identity
 
     def typed_member_callable_value(
         value: ast.AST,
@@ -12522,7 +12406,7 @@ def _compact_snippet_typed_print_overwrite_replay(
 
     def bind_typed_member_callable_alias(
         target: ast.AST,
-        value: ast.AST,
+        source: ast.AST,
         member_aliases_before: Mapping[str, _TypedMemberCallableValue] | None = None,
         module_aliases_before: Mapping[str, tuple[str, int]] | None = None,
     ) -> None:
@@ -12530,35 +12414,11 @@ def _compact_snippet_typed_print_overwrite_replay(
             typed_member_callable_aliases if member_aliases_before is None else member_aliases_before
         )
         current_module_aliases = typed_aliases if module_aliases_before is None else module_aliases_before
-        if isinstance(target, ast.Name):
+        for name, value in _alias_bindings(target, source):
             member = typed_member_callable_value(value, current_member_aliases, current_module_aliases)
-            typed_member_callable_aliases.pop(target.id, None)
+            typed_member_callable_aliases.pop(name, None)
             if member:
-                typed_member_callable_aliases[target.id] = member
-        elif isinstance(target, ast.Starred):
-            bind_typed_member_callable_alias(
-                target.value,
-                ast.Constant(value=None),
-                current_member_aliases,
-                current_module_aliases,
-            )
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_typed_member_callable_alias(
-                        target_item,
-                        value_item,
-                        current_member_aliases,
-                        current_module_aliases,
-                    )
-            else:
-                for target_item in target.elts:
-                    bind_typed_member_callable_alias(
-                        target_item,
-                        ast.Constant(value=None),
-                        current_member_aliases,
-                        current_module_aliases,
-                    )
+                typed_member_callable_aliases[name] = member
 
     def merge_uncertain_typed_member_callable_alias(
         target: ast.AST,
@@ -13157,12 +13017,13 @@ def _compact_snippet_typed_print_overwrite_replay(
             clear_module_helper_target(ast.Name(id=statement.name))
             reload_aliases.discard(statement.name)
             clear_local_helper_alias(statement.name)
-        elif isinstance(statement, ast.Assign):
+        elif isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
             target_builtins_aliases = set(active_print_builtins_aliases)
             target_builtins_mapping_aliases = set(builtins_mapping_aliases)
             value_builtins_aliases = frozenset(active_print_builtins_aliases)
             value_builtins_mapping_aliases = frozenset(builtins_mapping_aliases)
-            for target in statement.targets:
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            for target in targets:
                 bind_typed_alias(target, statement.value, typed_aliases_before)
                 bind_typed_member_callable_alias(
                     target,
@@ -13190,40 +13051,9 @@ def _compact_snippet_typed_print_overwrite_replay(
                     bind_builtins_mapping_alias(target.id, statement.value)
                 module_aliases.bind(target, statement.value, module_aliases_before)
                 bind_reload_target(target, statement.value, reload_aliases_before, module_aliases_before.importlib)
-                bind_mapping_alias(target, statement.value, mapping_aliases_before)
-        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
-            bind_typed_alias(statement.target, statement.value, typed_aliases_before)
-            bind_typed_member_callable_alias(
-                statement.target,
-                statement.value,
-                typed_member_callable_aliases_before,
-                typed_aliases_before,
-            )
-            record_helper_shadow(statement.target, statement.value)
-            record_assignment_target(
-                statement.target,
-                statement.value,
-                typed_aliases_before,
-                mapping_aliases_before,
-            )
-            bind_safe_print_alias(statement.target, statement.value)
-            _invalidate_sys_modules_assignment(
-                statement.target,
-                module_aliases_before.sys,
-                module_aliases_before.modules,
-                invalidate_cached_module_name,
-            )
-            if isinstance(statement.target, ast.Name):
-                bind_local_helper_alias(statement.target.id, statement.value)
-                bind_builtins_mapping_alias(statement.target.id, statement.value)
-            module_aliases.bind(statement.target, statement.value, module_aliases_before)
-            bind_reload_target(
-                statement.target,
-                statement.value,
-                reload_aliases_before,
-                module_aliases_before.importlib,
-            )
-            bind_mapping_alias(statement.target, statement.value)
+                bind_mapping_alias(
+                    target, statement.value, mapping_aliases_before if isinstance(statement, ast.Assign) else None
+                )
         elif isinstance(statement, ast.Delete):
             for target in statement.targets:
                 if (
