@@ -16,7 +16,7 @@ import unicodedata
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
-from typing import Any, NoReturn, TypeGuard, cast
+from typing import Any, TypeGuard, cast
 
 import click
 from pydantic import TypeAdapter
@@ -78,16 +78,6 @@ from .scanner_selection import (
     selected_scanner_filenames,
 )
 from .scanners.base import make_trusted_source_provenance
-from .telemetry import (
-    flush_telemetry,
-    record_command_used,
-    record_download_completed,
-    record_download_started,
-    record_feature_used,
-    record_scan_completed,
-    record_scan_failed,
-    record_scan_started,
-)
 from .utils import resolve_dvc_file_with_metadata, should_skip_file
 from .utils._path_hardening import _darwin_fd_has_extended_acl
 from .utils.file.handlers import ShardedModelDetector, ValidatedShardTargets
@@ -2075,7 +2065,7 @@ def _local_path_will_be_scanned(path: str, *, skip_non_model_files: bool) -> boo
     return any(scanner_class().can_handle(path) for scanner_class in SCANNER_REGISTRY)
 
 
-def _resolve_scan_paths(paths: tuple[str, ...], scan_start_time: float) -> list[str]:
+def _resolve_scan_paths(paths: tuple[str, ...]) -> list[str]:
     """Expand user paths and order capped DVC pointers after concrete sibling inputs."""
     expanded_paths, missing_globs = expand_paths(paths)
     dvc_resolutions = {
@@ -2111,8 +2101,6 @@ def _resolve_scan_paths(paths: tuple[str, ...], scan_start_time: float) -> list[
             ),
             err=True,
         )
-        record_scan_failed(time.time() - scan_start_time, "No matching paths")
-        flush_telemetry()
         sys.exit(2)
 
     return list(dict.fromkeys([*ordered_paths, *capped_dvc_paths]))
@@ -2137,7 +2125,6 @@ def _resolve_scan_runtime_config(
     exclude_scanners: tuple[str, ...],
     suppress: tuple[str, ...],
     severity: tuple[str, ...],
-    scan_start_time: float,
 ) -> _ScanRuntimeConfig:
     """Build the effective scan runtime settings and apply rule config."""
     auto_defaults = generate_auto_defaults(expanded_paths)
@@ -2154,8 +2141,6 @@ def _resolve_scan_runtime_config(
             user_overrides["max_total_size"] = explicit_max_download_bytes
         except ValueError as exc:
             click.echo(f"Error parsing --max-size: {exc}", err=True)
-            record_scan_failed(time.time() - scan_start_time, f"Invalid max-size: {exc}")
-            flush_telemetry()
             sys.exit(2)
 
     if cache_dir is not None:
@@ -2189,8 +2174,6 @@ def _resolve_scan_runtime_config(
             )
         except ValueError as exc:
             click.echo(f"Error parsing scanner selection: {exc}", err=True)
-            record_scan_failed(time.time() - scan_start_time, f"Invalid scanner selection: {exc}")
-            flush_telemetry()
             sys.exit(2)
 
     config_values = apply_auto_overrides(user_overrides, auto_defaults)
@@ -2661,25 +2644,6 @@ def _record_suppressed_preferred_scanners(audit_result: ModelAuditResultModel) -
     return suppressions
 
 
-def _record_scan_end_and_exit(audit_result: ModelAuditResultModel, scan_start_time: float) -> NoReturn:
-    """Record final telemetry and exit with the scan result's status code."""
-    scan_duration = time.time() - scan_start_time
-    try:
-        if audit_result.has_errors:
-            failure_reason = (
-                "Model acquisition failed"
-                if _results_have_acquisition_error_metadata(audit_result)
-                else "Scan completed with errors"
-            )
-            record_scan_failed(scan_duration, failure_reason)
-        else:
-            record_scan_completed(scan_duration, audit_result.model_dump())
-    finally:
-        flush_telemetry()
-
-    sys.exit(determine_exit_code(audit_result))
-
-
 def _should_skip_non_model_file(scan_path: str, runtime: _ScanRuntimeConfig, *, verbose: bool) -> bool:
     """Return True when the local scan prefilter should skip a non-model file."""
     if _local_path_will_be_scanned(scan_path, skip_non_model_files=runtime.skip_non_model_files):
@@ -2849,13 +2813,6 @@ def _scan_local_or_downloaded_path(
             config_overrides[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] = source_result.repository_file_inventory
         if source_result.repository_current_file:
             config_overrides[REPOSITORY_CURRENT_FILE_CONFIG_KEY] = source_result.repository_current_file
-
-        if runtime.max_file_size > 0 or runtime.max_total_size > 0:
-            record_feature_used(
-                "large_model_support",
-                max_file_size=runtime.max_file_size,
-                max_total_size=runtime.max_total_size,
-            )
 
         scan_results: ModelAuditResultModel = scan_model_directory_or_file(
             actual_path,
@@ -3139,9 +3096,6 @@ def _resolve_scan_source_for_path(
                 hf_cache_dir = Path(tempfile.mkdtemp(prefix="modelaudit_hf_")).resolve(strict=True)
                 temp_dir = str(hf_cache_dir)
 
-            record_download_started("huggingface", display_path)
-            record_feature_used("huggingface_download", cache_enabled=runtime.cache_enabled)
-            download_start = time.time()
             trusted_source_provenance = None
             if source_model_id and source_model_source == "huggingface":
                 trusted_source_provenance = make_trusted_source_provenance(
@@ -3216,9 +3170,6 @@ def _resolve_scan_source_for_path(
                         streaming_result_aggregated = True
                         path_state.track_asset_paths_for_sbom(streaming_result, path)
 
-                download_duration = time.time() - download_start
-                record_download_completed("huggingface", download_duration, 0, display_path)
-
                 if runtime.show_styled_output:
                     if streaming_result.has_errors or not streaming_result.success:
                         click.echo(style_text("❌ Streaming scan incomplete", fg="red", bold=True))
@@ -3246,14 +3197,6 @@ def _resolve_scan_source_for_path(
                 timeout_seconds=runtime.timeout,
                 repository_file_inventory=download_repository_file_inventory,
             )
-            download_duration = time.time() - download_start
-            try:
-                download_size = sum(
-                    file_path.stat().st_size for file_path in Path(download_path).rglob("*") if file_path.is_file()
-                )
-                record_download_completed("huggingface", download_duration, download_size, display_path)
-            except Exception:
-                record_download_completed("huggingface", download_duration, 0, display_path)
 
             if download_spinner:
                 download_spinner.ok(style_text("✅ Downloaded", fg="green", bold=True))
@@ -3360,11 +3303,6 @@ def _resolve_scan_source_for_path(
 
         download_spinner = None
         try:
-            provider = "cloud_storage"
-            record_download_started(provider, path)
-            record_feature_used(f"{provider}_download", cache_enabled=runtime.cache_enabled)
-            download_start = time.time()
-
             cloud_download_kwargs = _download_filters(runtime)
             if runtime.scanner_selection is not None:
                 cloud_download_kwargs["scanner_selection"] = runtime.scanner_selection
@@ -3392,7 +3330,6 @@ def _resolve_scan_source_for_path(
                 )
                 path_state.track_asset_paths_for_sbom(streaming_result, path)
                 audit_result.aggregate_scan_result(streaming_result.model_dump())
-                record_download_completed(provider, time.time() - download_start, 0, path)
 
                 if runtime.show_styled_output:
                     click.echo(style_text("✅ Streaming scan complete", fg="green", bold=True))
@@ -3416,14 +3353,6 @@ def _resolve_scan_source_for_path(
                 stream_analyze=runtime.stream_analysis,
                 **cloud_download_kwargs,
             )
-            download_duration = time.time() - download_start
-            try:
-                download_size = sum(
-                    file_path.stat().st_size for file_path in Path(cloud_path).rglob("*") if file_path.is_file()
-                )
-                record_download_completed(provider, download_duration, download_size, path)
-            except Exception:
-                record_download_completed(provider, download_duration, 0, path)
 
             if download_spinner:
                 download_spinner.ok(style_text("✅ Downloaded", fg="green", bold=True))
@@ -3468,10 +3397,6 @@ def _resolve_scan_source_for_path(
             click.echo(f"Downloading from {display_path}...")
 
         try:
-            record_download_started("mlflow", path)
-            record_feature_used("mlflow_download")
-            download_start = time.time()
-
             from .integrations.mlflow import scan_mlflow_model
 
             results: ModelAuditResultModel = scan_mlflow_model(
@@ -3505,7 +3430,6 @@ def _resolve_scan_source_for_path(
                     )
                     click.echo(f"Download refused by {refusal_reason}")
             else:
-                record_download_completed("mlflow", time.time() - download_start, results.bytes_scanned, path)
                 if download_spinner:
                     download_spinner.ok(style_text("✅ Downloaded & Scanned", fg="green", bold=True))
                 elif runtime.show_styled_output:
@@ -3536,10 +3460,6 @@ def _resolve_scan_source_for_path(
             click.echo(f"Downloading and scanning from {display_path}...")
 
         try:
-            record_download_started("jfrog", path)
-            record_feature_used("jfrog_download")
-            download_start = time.time()
-
             jfrog_scan_kwargs = _download_filters(runtime)
             if runtime.explicit_max_download_bytes is not None:
                 jfrog_scan_kwargs["max_download_size"] = runtime.explicit_max_download_bytes
@@ -3558,7 +3478,6 @@ def _resolve_scan_source_for_path(
                 click.echo("Downloaded and scanned successfully")
 
             audit_result.aggregate_scan_result(jfrog_results.model_dump())
-            record_download_completed("jfrog", time.time() - download_start, jfrog_results.bytes_scanned, path)
             return _SourceDispatchResult(actual_path=path, local_scan_required=False)
         except Exception as exc:
             if download_spinner:
@@ -3652,13 +3571,9 @@ def auth() -> None:
 @click.option("-k", "--api-key", help="Login using an API key.")
 def login(org_id: str | None, host: str | None, api_key: str | None) -> None:
     """Login"""
-    start_time = time.time()
     try:
         token = None
         api_host = host or config.get_api_host()
-
-        # Record telemetry (stub for now)
-        # telemetry.record('command_used', {'name': 'auth login'})
 
         if api_key:
             token = api_key
@@ -3672,7 +3587,6 @@ def login(org_id: str | None, host: str | None, api_key: str | None) -> None:
                     style_text(f"Updating local email configuration from {existing_email} to {user.email}", fg="yellow")
                 )
             set_user_email(user.email)
-            record_command_used("auth_login", duration=time.time() - start_time, success=True, api_key_login=True)
             click.echo(style_text("Successfully logged in", fg="green"))
             return
         else:
@@ -3683,18 +3597,11 @@ def login(org_id: str | None, host: str | None, api_key: str | None) -> None:
                 f"After logging in, you can get your api token at "
                 f"{style_text('https://promptfoo.app/welcome', fg='green')}"
             )
-            record_command_used("auth_login", duration=time.time() - start_time, success=False, api_key_login=False)
 
         return
 
     except Exception as error:
         error_message = str(error)
-        record_command_used(
-            "auth_login",
-            duration=time.time() - start_time,
-            success=False,
-            error_type=type(error).__name__,
-        )
         click.echo(f"Authentication failed: {error_message}", err=True)
         sys.exit(1)
 
@@ -3702,19 +3609,16 @@ def login(org_id: str | None, host: str | None, api_key: str | None) -> None:
 @auth.command()
 def logout() -> None:
     """Logout"""
-    start_time = time.time()
     email = get_user_email()
     api_key = cloud_config.get_api_key()
 
     if not email and not api_key:
-        record_command_used("auth_logout", duration=time.time() - start_time, success=True, was_logged_in=False)
         click.echo(style_text("You're already logged out - no active session to terminate", fg="yellow"))
         return
 
     cloud_config.delete()
     # Always unset email on logout
     set_user_email("")
-    record_command_used("auth_logout", duration=time.time() - start_time, success=True, was_logged_in=True)
     click.echo(style_text("Successfully logged out", fg="green"))
     return
 
@@ -3722,13 +3626,11 @@ def logout() -> None:
 @auth.command()
 def whoami() -> None:
     """Show current user information"""
-    start_time = time.time()
     try:
         email = get_user_email()
         api_key = cloud_config.get_api_key()
 
         if not email or not api_key:
-            record_command_used("auth_whoami", duration=time.time() - start_time, success=False, logged_in=False)
             click.echo(f"Not logged in. Run {style_text('modelaudit auth login', bold=True)} to login.")
             return
 
@@ -3741,18 +3643,8 @@ def whoami() -> None:
         click.echo(f"Organization: {style_text(organization.get('name', 'Unknown'), fg='cyan')}")
         click.echo(f"App URL: {style_text(cloud_config.get_app_url(), fg='cyan')}")
 
-        # Record telemetry (stub for now)
-        # telemetry.record('command_used', {'name': 'auth whoami'})
-        record_command_used("auth_whoami", duration=time.time() - start_time, success=True, logged_in=True)
-
     except Exception as error:
         error_message = str(error)
-        record_command_used(
-            "auth_whoami",
-            duration=time.time() - start_time,
-            success=False,
-            error_type=type(error).__name__,
-        )
         click.echo(f"Failed to get user info: {error_message}", err=True)
         sys.exit(1)
 
@@ -3767,7 +3659,6 @@ def cache() -> None:
 @click.option("--dry-run", is_flag=True, help="Show what would be cleared without actually clearing")
 def clear(cache_dir: str | None, dry_run: bool) -> None:
     """Clear the entire scan results cache"""
-    start_time = time.time()
     from .cache import get_cache_manager
 
     try:
@@ -3778,13 +3669,6 @@ def clear(cache_dir: str | None, dry_run: bool) -> None:
             total_entries = stats.get("total_entries", 0)
             total_size_mb = stats.get("total_size_mb", 0.0)
 
-            record_command_used(
-                "cache_clear",
-                duration=time.time() - start_time,
-                success=True,
-                dry_run=True,
-                entries=total_entries,
-            )
             click.echo(f"Would clear {total_entries} cache entries ({total_size_mb:.1f}MB)")
             return
 
@@ -3797,47 +3681,19 @@ def clear(cache_dir: str | None, dry_run: bool) -> None:
         try:
             cache_manager.clear()
             success_msg = f"Cleared {total_entries} cache entries ({total_size_mb:.1f}MB)"
-            record_command_used(
-                "cache_clear",
-                duration=time.time() - start_time,
-                success=True,
-                dry_run=False,
-                entries=total_entries,
-            )
             click.echo(style_text(success_msg, fg="green"))
         except PermissionError as e:
             error_msg = f"Permission denied while clearing cache: {e}"
-            record_command_used(
-                "cache_clear",
-                duration=time.time() - start_time,
-                success=False,
-                dry_run=False,
-                error_type=type(e).__name__,
-            )
             click.echo(style_text(error_msg, fg="red"), err=True)
             click.echo("Try running with elevated permissions or check cache directory permissions.", err=True)
             sys.exit(1)
         except OSError as e:
             error_msg = f"File system error while clearing cache: {e}"
-            record_command_used(
-                "cache_clear",
-                duration=time.time() - start_time,
-                success=False,
-                dry_run=False,
-                error_type=type(e).__name__,
-            )
             click.echo(style_text(error_msg, fg="red"), err=True)
             sys.exit(1)
 
     except Exception as e:
         error_msg = f"Failed to clear cache: {e}"
-        record_command_used(
-            "cache_clear",
-            duration=time.time() - start_time,
-            success=False,
-            dry_run=dry_run,
-            error_type=type(e).__name__,
-        )
         click.echo(style_text(error_msg, fg="red"), err=True)
         sys.exit(1)
 
@@ -3848,7 +3704,6 @@ def clear(cache_dir: str | None, dry_run: bool) -> None:
 @click.option("--dry-run", is_flag=True, help="Show what would be cleaned without actually cleaning")
 def cleanup(cache_dir: str | None, max_age: int, dry_run: bool) -> None:
     """Clean up old cache entries"""
-    start_time = time.time()
     from .cache import get_cache_manager
 
     try:
@@ -3861,28 +3716,12 @@ def cleanup(cache_dir: str | None, max_age: int, dry_run: bool) -> None:
             total_entries = stats.get("total_entries", 0)
             total_size_mb = stats.get("total_size_mb", 0.0)
 
-            record_command_used(
-                "cache_cleanup",
-                duration=time.time() - start_time,
-                success=True,
-                dry_run=True,
-                max_age=max_age,
-                entries=total_entries,
-            )
             click.echo(f"Would cleanup cache entries older than {max_age} days")
             click.echo(f"Current cache: {total_entries} entries ({total_size_mb:.1f}MB)")
             return
 
         # Clean up old entries
         removed_count = cache_manager.cleanup(max_age)
-        record_command_used(
-            "cache_cleanup",
-            duration=time.time() - start_time,
-            success=True,
-            dry_run=False,
-            max_age=max_age,
-            removed_count=removed_count,
-        )
 
         if removed_count > 0:
             success_msg = f"Removed {removed_count} old cache entries (>{max_age} days old)"
@@ -3892,14 +3731,6 @@ def cleanup(cache_dir: str | None, max_age: int, dry_run: bool) -> None:
 
     except Exception as e:
         error_msg = f"Failed to cleanup cache: {e}"
-        record_command_used(
-            "cache_cleanup",
-            duration=time.time() - start_time,
-            success=False,
-            dry_run=dry_run,
-            max_age=max_age,
-            error_type=type(e).__name__,
-        )
         click.echo(style_text(error_msg, fg="red"), err=True)
         sys.exit(1)
 
@@ -3908,7 +3739,6 @@ def cleanup(cache_dir: str | None, max_age: int, dry_run: bool) -> None:
 @click.option("--cache-dir", type=click.Path(), help="Cache directory path [default: ~/.modelaudit/cache/scan_results]")
 def stats(cache_dir: str | None) -> None:
     """Show cache statistics"""
-    start_time = time.time()
     from .cache import get_cache_manager
 
     try:
@@ -3920,7 +3750,6 @@ def stats(cache_dir: str | None) -> None:
 
         enabled = stats.get("enabled", False)
         if not enabled:
-            record_command_used("cache_stats", duration=time.time() - start_time, success=True, enabled=False)
             click.echo(style_text("Cache is disabled", fg="yellow"))
             return
 
@@ -3940,19 +3769,8 @@ def stats(cache_dir: str | None) -> None:
             avg_size_kb = (total_size_mb * 1024) / total_entries
             click.echo(f"Average entry size: {avg_size_kb:.1f}KB")
 
-        record_command_used(
-            "cache_stats",
-            duration=time.time() - start_time,
-            success=True,
-            enabled=True,
-            entries=total_entries,
-        )
-
     except Exception as e:
         error_msg = f"Failed to get cache stats: {e}"
-        record_command_used(
-            "cache_stats", duration=time.time() - start_time, success=False, error_type=type(e).__name__
-        )
         click.echo(style_text(error_msg, fg="red"), err=True)
         sys.exit(1)
 
@@ -4167,7 +3985,6 @@ def scan_command(
         2 - Scan error (even with findings), or an incomplete or empty
             scan without warning or critical findings
     """
-    scan_start_time = time.time()
     baseline = None
     if sarif_baseline is not None:
         if format != "sarif" or list_scanners or dry_run:
@@ -4181,49 +3998,15 @@ def scan_command(
     if list_scanners:
         output_format = format or "text"
         _emit_scanner_catalog(output_format=output_format, output=output)
-        record_command_used("scan", duration=time.time() - scan_start_time, list_scanners=True, format=output_format)
-        flush_telemetry()
         return
 
     if not paths:
         click.echo("Error: Missing argument 'PATHS...'.", err=True)
-        record_scan_failed(time.time() - scan_start_time, "No paths provided")
-        flush_telemetry()
         sys.exit(2)
 
-    # Telemetry options - only include non-sensitive data
-    # DO NOT include actual blacklist patterns or file paths - only counts
-    telemetry_options = {
-        "format": format,
-        "timeout": timeout,
-        "has_max_file_size": bool(max_size),
-        "has_blacklist": bool(blacklist),
-        "num_blacklist_patterns": len(blacklist) if blacklist else 0,
-        "progress": progress,
-        "has_output_file": bool(output),
-        "has_sbom": bool(sbom),
-        "verbose": verbose,
-        "cache_enabled": not no_cache,
-        "strict": strict,
-        "no_whitelist": no_whitelist,
-        "dry_run": dry_run,
-        "assume_shard_family": assume_shard_family,
-        "has_scanner_selection": bool(scanners or exclude_scanners),
-        "num_paths": len(paths),
-    }
-
-    try:
-        for output_path in dict.fromkeys(path for path in (output, sbom) if path is not None):
-            _preflight_output_text_file(output_path)
-    except _OutputWriteError:
-        record_scan_failed(time.time() - scan_start_time, "Unable to prepare scan output")
-        flush_telemetry()
-        raise
-
-    record_command_used("scan", duration=None, **telemetry_options)
-    record_scan_started(list(paths), telemetry_options)
-
-    expanded_paths = _resolve_scan_paths(paths, scan_start_time)
+    for output_path in dict.fromkeys(path for path in (output, sbom) if path is not None):
+        _preflight_output_text_file(output_path)
+    expanded_paths = _resolve_scan_paths(paths)
     huggingface_preview_paths: list[str] = []
     if dry_run:
         huggingface_preview_paths = [path for path in expanded_paths if _is_huggingface_dry_run_preview_path(path)]
@@ -4236,8 +4019,6 @@ def scan_command(
                 f"{', '.join(non_preview_paths)}",
                 err=True,
             )
-            record_scan_failed(time.time() - scan_start_time, "Mixed Hugging Face dry-run preview inputs")
-            flush_telemetry()
             sys.exit(2)
 
     runtime = _resolve_scan_runtime_config(
@@ -4258,7 +4039,6 @@ def scan_command(
         exclude_scanners=exclude_scanners,
         suppress=suppress,
         severity=severity,
-        scan_start_time=scan_start_time,
     )
     if tokenizer_audit:
         runtime.config["tokenizer_audit"] = tuple(ref for ref in (tokenizer_audit, tokenizer_control) if ref)
@@ -4267,8 +4047,6 @@ def scan_command(
             "Error: Hugging Face dry-run previews support text or json output, not sarif",
             err=True,
         )
-        record_scan_failed(time.time() - scan_start_time, "Unsupported Hugging Face dry-run preview output")
-        flush_telemetry()
         sys.exit(2)
     _show_scan_runtime_defaults(
         runtime,
@@ -4386,68 +4164,52 @@ def scan_command(
 
     if dry_run and huggingface_preview_paths and path_state.has_no_scan_content(audit_result):
         try:
-            try:
-                if audit_result.has_errors:
-                    record_scan_failed(time.time() - scan_start_time, "Dry-run preview completed with errors")
-                    flush_telemetry()
-                    sys.exit(2)
-                if path_state.dry_run_previews:
-                    output_text = _format_huggingface_dry_run_previews(
-                        path_state.dry_run_previews, runtime.output_format
-                    )
-                    _emit_huggingface_dry_run_output(
-                        output_text,
-                        output=output,
-                        output_format=runtime.output_format,
-                    )
-            finally:
-                _cleanup_temp_artifacts(path_state.temp_cleanup_entries, verbose=verbose)
-        except _OutputWriteError:
-            record_scan_failed(time.time() - scan_start_time, "Unable to write scan output")
-            flush_telemetry()
-            raise
-        record_scan_completed(time.time() - scan_start_time, {"dry_run": True, "previews": path_state.dry_run_previews})
-        flush_telemetry()
+            if audit_result.has_errors:
+                sys.exit(2)
+            if path_state.dry_run_previews:
+                output_text = _format_huggingface_dry_run_previews(path_state.dry_run_previews, runtime.output_format)
+                _emit_huggingface_dry_run_output(
+                    output_text,
+                    output=output,
+                    output_format=runtime.output_format,
+                )
+        finally:
+            _cleanup_temp_artifacts(path_state.temp_cleanup_entries, verbose=verbose)
         sys.exit(0)
 
     if dry_run and path_state.dry_run_previews:
         cast(Any, audit_result).previews = path_state.dry_run_previews
 
     try:
-        try:
-            _write_scan_sbom(
-                sbom,
-                audit_result,
-                expanded_paths,
-                path_state,
-                scan_and_delete=runtime.scan_and_delete,
-            )
-        finally:
-            _cleanup_temp_artifacts(path_state.temp_cleanup_entries, verbose=verbose)
-
-        suppressions = _record_suppressed_preferred_scanners(audit_result)
-        if suppressions:
-            _announce_suppressed_preferred_scanners(suppressions)
-        output_text = _format_scan_output(
+        _write_scan_sbom(
+            sbom,
             audit_result,
             expanded_paths,
-            output_format=runtime.output_format,
-            verbose=verbose,
-            baseline=baseline,
+            path_state,
+            scan_and_delete=runtime.scan_and_delete,
         )
-        _emit_scan_output(
-            output_text,
-            audit_result,
-            output=output,
-            output_format=runtime.output_format,
-            verbose=verbose,
-        )
-    except _OutputWriteError:
-        record_scan_failed(time.time() - scan_start_time, "Unable to write scan output")
-        flush_telemetry()
-        raise
+    finally:
+        _cleanup_temp_artifacts(path_state.temp_cleanup_entries, verbose=verbose)
 
-    _record_scan_end_and_exit(audit_result, scan_start_time)
+    suppressions = _record_suppressed_preferred_scanners(audit_result)
+    if suppressions:
+        _announce_suppressed_preferred_scanners(suppressions)
+    output_text = _format_scan_output(
+        audit_result,
+        expanded_paths,
+        output_format=runtime.output_format,
+        verbose=verbose,
+        baseline=baseline,
+    )
+    _emit_scan_output(
+        output_text,
+        audit_result,
+        output=output,
+        output_format=runtime.output_format,
+        verbose=verbose,
+    )
+
+    sys.exit(determine_exit_code(audit_result))
 
 
 def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
@@ -5008,7 +4770,6 @@ def metadata(
     table_limit: int = 10,
 ) -> None:
     """Extract and display model metadata."""
-    start_time = time.time()
     from .metadata_extractor import ModelMetadataExtractor
 
     try:
@@ -5034,33 +4795,9 @@ def metadata(
         else:
             click.echo(output_text)
 
-        record_command_used(
-            "metadata",
-            duration=time.time() - start_time,
-            success=True,
-            format=output_format,
-            security_only=security_only,
-            trust_loaders=trust_loaders,
-            output_file=bool(output),
-        )
-
-    except _OutputWriteError as e:
-        record_command_used(
-            "metadata",
-            duration=time.time() - start_time,
-            success=False,
-            format=output_format,
-            error_type=type(e).__name__,
-        )
+    except _OutputWriteError:
         raise
     except Exception as e:
-        record_command_used(
-            "metadata",
-            duration=time.time() - start_time,
-            success=False,
-            format=output_format,
-            error_type=type(e).__name__,
-        )
         click.secho(f"Error extracting metadata: {_display_error(e, path)}", fg="red")
         sys.exit(1)
 
@@ -5145,7 +4882,6 @@ def doctor(show_failed: bool) -> None:
     """Diagnose scanner availability and dependencies"""
     from .scanners import _registry
 
-    start_time = time.time()
     click.echo("ModelAudit Scanner Diagnostic Report")
     click.echo("=" * 40)
 
@@ -5220,14 +4956,6 @@ def doctor(show_failed: bool) -> None:
                 click.echo("  Use a build of h5py compatible with the installed NumPy version.")
             if not show_failed:
                 click.echo("  Run 'modelaudit doctor --show-failed' to see the import error.")
-
-    record_command_used(
-        "doctor",
-        duration=time.time() - start_time,
-        success=True,
-        show_failed=show_failed,
-        failed_scanners=summary["failed_scanners"],
-    )
 
 
 def display_rules(rules: dict[str, Rule], output_format: str) -> None:

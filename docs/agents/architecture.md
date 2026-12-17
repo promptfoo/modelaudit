@@ -12,7 +12,7 @@
 - `packages/modelaudit-picklescan/`: Standalone Rust-backed pickle byte scanner used by root pickle and wrapper scanners
 - `utils/file/detection.py`: File type and content detection utilities
 - `utils/sources/huggingface_paths.py`: Leaf HuggingFace URL/cache provenance parsing
-- `version.py`: Leaf package-version lookup used by package init and telemetry
+- `version.py`: Leaf package-version lookup used by package init
 
 ## Routing & Coverage Invariants
 

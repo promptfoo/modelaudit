@@ -349,28 +349,11 @@ In JSON, review `issues` and failed `checks` alongside `files_scanned`, `has_err
 
 ## Telemetry and Privacy
 
-ModelAudit includes telemetry for product reliability and usage analytics.
-
-- Collected metadata can include command and feature usage, scan and download timing or size metadata, scanner/file-type usage, stable rule or CVE identifiers, severity aggregates, registered file extensions, coarse source or provider categories, and runtime version, platform, and CI metadata.
-- Telemetry does not include raw local paths, filenames, model IDs or names, repository or artifact identifiers, bucket or object keys, remote URL paths, free-form issue or error text, URL userinfo, query strings, fragments, or model binary contents.
-- Packaged installs enable telemetry by default. Telemetry is disabled automatically when `CI=true` is set or `IS_TESTING=true` is set, and in editable development installs unless `MODELAUDIT_TELEMETRY_DEV=1`. Events that are sent from other CI providers (TeamCity, CodeBuild, Bitbucket Pipelines, Jenkins) are tagged with `isRunningInCi=true` so they can be filtered downstream.
-- A persistent pseudonymous user identifier is stored in `~/.promptfoo/promptfoo.yaml` for cross-tool correlation with [Promptfoo](https://www.promptfoo.dev/), and each telemetry session uses a new session identifier. Existing IDs from `~/.modelaudit/user_config.json` are migrated on first run after upgrade. A legacy email value in that file, if present, may be attached to the analytics user profile.
-
-Opt out explicitly with either environment variable:
-
-```bash
-export PROMPTFOO_DISABLE_TELEMETRY=1
-# or
-export NO_ANALYTICS=1
-```
-
-To opt in during editable/development installs:
-
-```bash
-export MODELAUDIT_TELEMETRY_DEV=1
-```
-
-If you use `PROMPTFOO_POSTHOG_HOST` to route telemetry through a custom reverse proxy, PostHog 8 requires the proxy to forward `/i/v1/analytics/events`. Preserve the request headers, response status and response body as described in the [PostHog migration guide](https://github.com/PostHog/posthog-python/blob/posthog-v8.1.0/docs/migration-7.x-to-8.0.md#prepare-your-proxy).
+ModelAudit no longer sends usage events to PostHog or uses a persistent ID for analytics.
+No opt-out is required. Existing settings and IDs in `~/.promptfoo/promptfoo.yaml`
+and `~/.modelaudit/user_config.json` are left in place on upgrade.
+Remote downloads and other network features are separate. For restricted
+environments, see the [offline guide](docs/user/offline-air-gapped.md).
 
 ## Output Examples
 

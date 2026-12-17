@@ -32,7 +32,6 @@ from modelaudit.scanner_results import (
     mark_inconclusive_scan_result,
     normalize_unclassified_scan_failure,
 )
-from modelaudit.telemetry import record_issue_found
 from modelaudit.utils.helpers.assets import asset_from_scan_result
 from modelaudit.utils.tokenizer_audit import TOKENIZER_AUDIT_CHECK
 
@@ -263,19 +262,6 @@ def results_should_be_unsuccessful(results: ModelAuditResultModel) -> bool:
     )
 
 
-def to_telemetry_severity(severity: Any) -> str:
-    """Normalize severity values to stable telemetry strings."""
-    if hasattr(severity, "value"):
-        return str(severity.value).lower()
-    if hasattr(severity, "name"):
-        return str(severity.name).lower()
-
-    severity_str = str(severity).lower()
-    if severity_str.startswith("issueseverity."):
-        severity_str = severity_str.split(".", 1)[1]
-    return severity_str
-
-
 def add_asset_to_results(
     results: ModelAuditResultModel,
     file_path: str,
@@ -319,17 +305,6 @@ def append_scan_records(
     for issue in file_result.issues:
         issue_dict = issue.to_dict() if hasattr(issue, "to_dict") else issue
         if isinstance(issue_dict, dict):
-            issue_details = issue_dict.get("details")
-            issue_details = issue_details if isinstance(issue_details, dict) else {}
-            record_issue_found(
-                issue_type=str(issue_dict.get("type") or "unknown_issue"),
-                severity=to_telemetry_severity(issue_dict.get("severity", "unknown")),
-                scanner=file_result.scanner_name,
-                file_path=file_path,
-                rule_code=issue_dict.get("rule_code") if isinstance(issue_dict.get("rule_code"), str) else None,
-                cve_id=issue_details.get("cve_id") if isinstance(issue_details.get("cve_id"), str) else None,
-                issue_message=issue_dict.get("message") if isinstance(issue_dict.get("message"), str) else None,
-            )
             if fill_directory_defaults:
                 apply_defaults(issue_dict)
             results.issues.append(Issue(**issue_dict))
@@ -719,33 +694,8 @@ def merge_scan_result(
 ) -> None:
     """Merge a ScanResult object or dict into the aggregate results model."""
     if isinstance(scan_result, ScanResult):
-        file_path = scan_result.file_path if hasattr(scan_result, "file_path") else None
-        for issue in scan_result.issues:
-            issue_details = issue.details if isinstance(issue.details, dict) else {}
-            record_issue_found(
-                issue.type or "unknown_issue",
-                issue.severity.name if hasattr(issue.severity, "name") else str(issue.severity),
-                scan_result.scanner_name,
-                file_path=file_path,
-                rule_code=issue.rule_code,
-                cve_id=issue_details.get("cve_id") if isinstance(issue_details.get("cve_id"), str) else None,
-                issue_message=issue.message,
-            )
         results.aggregate_scan_result_direct(scan_result)
     else:
-        file_path = scan_result.get("file_path")
-        for issue in scan_result.get("issues", []):
-            raw_issue_details = issue.get("details") if isinstance(issue, dict) else None
-            issue_details = raw_issue_details if isinstance(raw_issue_details, dict) else {}
-            record_issue_found(
-                issue.get("type") or "unknown_issue",
-                issue.get("severity", "unknown"),
-                scan_result.get("scanner_name", "unknown"),
-                file_path=file_path,
-                rule_code=issue.get("rule_code") if isinstance(issue.get("rule_code"), str) else None,
-                cve_id=issue_details.get("cve_id") if isinstance(issue_details.get("cve_id"), str) else None,
-                issue_message=issue.get("message") if isinstance(issue.get("message"), str) else None,
-            )
         results.aggregate_scan_result(scan_result)
 
 

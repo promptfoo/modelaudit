@@ -3057,16 +3057,12 @@ def test_scan_cleans_temp_artifacts_when_sbom_output_fails(
     test_file = tmp_path / "test_file.dat"
     test_file.write_bytes(b"test content")
     cleanup = MagicMock()
-    record_failure = MagicMock()
-    flush = MagicMock()
 
     def reject_sbom(*_args: object, **_kwargs: object) -> None:
         raise cli_module._OutputWriteError("refused test SBOM")
 
     monkeypatch.setattr(cli_module, "_write_scan_sbom", reject_sbom)
     monkeypatch.setattr(cli_module, "_cleanup_temp_artifacts", cleanup)
-    monkeypatch.setattr(cli_module, "record_scan_failed", record_failure)
-    monkeypatch.setattr(cli_module, "flush_telemetry", flush)
 
     result = CliRunner().invoke(
         cli,
@@ -3076,8 +3072,6 @@ def test_scan_cleans_temp_artifacts_when_sbom_output_fails(
     assert result.exit_code == 2
     assert "refused test SBOM" in result.output
     cleanup.assert_called_once()
-    record_failure.assert_called_once()
-    flush.assert_called_once()
 
 
 def test_cli_report_writers_create_regular_output_files(tmp_path: Path) -> None:
@@ -3288,7 +3282,6 @@ def test_cloud_auto_size_limit_applies_to_download_budget(tmp_path: Path, cloud_
         exclude_scanners=(),
         suppress=(),
         severity=(),
-        scan_start_time=0.0,
     )
 
     assert runtime.max_file_size == 50 * 1024 * 1024 * 1024
@@ -4129,11 +4122,7 @@ def test_scan_huggingface_gated_json_reports_acquisition_error(
         "GatedRepoError: 403 Forbidden for https://huggingface.co/test/gated?token=hf_secret\nFORGED"
     )
 
-    with (
-        patch("modelaudit.cli.record_scan_completed") as mock_completed,
-        patch("modelaudit.cli.record_scan_failed") as mock_failed,
-    ):
-        result = CliRunner().invoke(cli, ["scan", "--quiet", "--no-cache", "--format", "json", url])
+    result = CliRunner().invoke(cli, ["scan", "--quiet", "--no-cache", "--format", "json", url])
 
     parsed = json.loads(result.stdout)
     source_key = f"{url}@{_HF_TEST_REVISION}"
@@ -4147,9 +4136,6 @@ def test_scan_huggingface_gated_json_reports_acquisition_error(
         expected_revision=_HF_TEST_REVISION,
     )
     mock_scan.assert_not_called()
-    mock_completed.assert_not_called()
-    mock_failed.assert_called_once()
-    assert mock_failed.call_args.args[1] == "Model acquisition failed"
 
 
 @pytest.mark.parametrize("token", ["", "abc403def", "unauthorized", "gated", "401"])
@@ -4774,8 +4760,6 @@ def test_scan_huggingface_streaming_dry_run_does_not_download_or_scan() -> None:
             "modelaudit.utils.sources.huggingface.plan_huggingface_streaming_download",
             return_value=_hf_preview_plan(),
         ),
-        patch("modelaudit.cli.record_download_started") as mock_download_started,
-        patch("modelaudit.cli.record_download_completed") as mock_download_completed,
     ):
         result = _invoke_huggingface_dry_run(
             "--stream", "--format", "json", "--no-cache", "--max-size", "1KB", "hf://test/model"
@@ -4786,8 +4770,6 @@ def test_scan_huggingface_streaming_dry_run_does_not_download_or_scan() -> None:
     _assert_huggingface_preview(preview)
     assert preview["mode"] == "streaming"
     assert preview["model_id"] == "test/model"
-    mock_download_started.assert_not_called()
-    mock_download_completed.assert_not_called()
 
 
 def test_scan_huggingface_streaming_dry_run_multiple_paths_emits_single_json_payload() -> None:
@@ -6866,11 +6848,8 @@ def test_scan_mlflow_uri_with_options(
     ],
     ids=["budget", "trust", "staging"],
 )
-@patch("modelaudit.cli.record_download_completed")
 @patch("modelaudit.integrations.mlflow.scan_mlflow_model")
-def test_scan_mlflow_uri_refusal_is_not_recorded_as_completed(
-    mock_scan_mlflow: MagicMock, mock_record_download_completed: MagicMock, issue_type: str, reason: str
-) -> None:
+def test_scan_mlflow_uri_refusal_reports_reason(mock_scan_mlflow: MagicMock, issue_type: str, reason: str) -> None:
     mock_scan_mlflow.return_value = create_mock_scan_result(
         bytes_scanned=0,
         issues=[{"message": "Refused download", "severity": "info", "type": issue_type}],
@@ -6885,7 +6864,6 @@ def test_scan_mlflow_uri_refusal_is_not_recorded_as_completed(
     assert result.exit_code == 2
     assert f"Download refused by {reason}" in result.output
     assert "Downloaded and scanned successfully" not in result.output
-    mock_record_download_completed.assert_not_called()
 
 
 @patch("modelaudit.integrations.mlflow.scan_mlflow_model")
