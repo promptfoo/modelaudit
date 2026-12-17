@@ -155,13 +155,6 @@ const TEMPLATE_PASSIVE_PREFIX_OPCODES: &[&str] = &[
     "REDUCE",
 ];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RegexLiteralInputMatch {
-    Matches,
-    DoesNotMatch,
-    Unknown,
-}
-
 struct RegexPatternSpec {
     pattern: String,
     flags: Option<isize>,
@@ -1350,19 +1343,15 @@ impl<'a> ScanState<'a> {
                     self.apply_setitems(values);
                 }
             }
-            "PUT" | "BINPUT" | "LONG_BINPUT" => {
+            "PUT" | "BINPUT" | "LONG_BINPUT" | "MEMOIZE" => {
                 if let Some(value) = self.stack.last().cloned() {
-                    if let Some(index) = opcode.arg.as_i64() {
-                        let value = self.with_memo_index(value, index);
-                        if !self.store_top_stack_value_in_memo(index, value, "memo_store") {
-                            self.replace_top_stack_value(StackValue::Other);
-                        }
-                    }
-                }
-            }
-            "MEMOIZE" => {
-                if let Some(value) = self.stack.last().cloned() {
-                    let index = self.next_public_memoize_index();
+                    let index = if opcode.name == "MEMOIZE" {
+                        self.next_public_memoize_index()
+                    } else if let Some(index) = opcode.arg.as_i64() {
+                        index
+                    } else {
+                        return;
+                    };
                     let value = self.with_memo_index(value, index);
                     if !self.store_top_stack_value_in_memo(index, value, "memo_store") {
                         self.replace_top_stack_value(StackValue::Other);
@@ -2803,7 +2792,7 @@ impl<'a> ScanState<'a> {
         else {
             return false;
         };
-        Self::regex_pattern_matches_literal_input(&pattern.pattern, &input, pattern.flags)
+        Self::regex_pattern_may_match_literal(&pattern.pattern, &input, pattern.flags)
     }
 
     fn regex_scanner_scan_invocation(
@@ -2825,7 +2814,7 @@ impl<'a> ScanState<'a> {
             .and_then(|value| stack_value_string(value, self.payload))?;
         rules
             .iter()
-            .find(|rule| Self::regex_pattern_matches_literal_input(&rule.pattern, &input, *flags))
+            .find(|rule| Self::regex_pattern_may_match_literal(&rule.pattern, &input, *flags))
             .map(|rule| Self::callable_invocation(rule.action.clone(), op_name, position, Some(2)))
     }
 
@@ -2856,248 +2845,69 @@ impl<'a> ScanState<'a> {
         !pattern.chars().any(Self::is_regex_metacharacter)
     }
 
-    fn regex_flags_may_enable(flags: Option<isize>, flag: isize) -> bool {
-        flags.is_none_or(|bits| bits & flag != 0)
-    }
+    // Only a definite mismatch rules out a callback. Unmodeled expressions
+    // remain possible matches, without compiling or running untrusted regexes.
+    fn regex_pattern_may_match_literal(pattern: &str, input: &str, flags: Option<isize>) -> bool {
+        if pattern.contains('|') {
+            return pattern.contains(['\\', '(', ')'])
+                || pattern
+                    .split('|')
+                    .any(|branch| Self::regex_pattern_may_match_literal(branch, input, flags));
+        }
 
-    fn regex_any_line_matches(input: &str, predicate: impl Fn(&str) -> bool) -> bool {
-        input.split('\n').any(predicate)
-    }
-
-    fn plain_regex_literal_matches_literal_input(
-        pattern: &str,
-        input: &str,
-        flags: Option<isize>,
-    ) -> bool {
-        pattern.is_empty()
-            || input.contains(pattern)
-            || (Self::regex_flags_may_enable(flags, REGEX_FLAG_IGNORECASE)
-                && input.to_lowercase().contains(&pattern.to_lowercase()))
-    }
-
-    fn regex_pattern_matches_literal_input(
-        pattern: &str,
-        input: &str,
-        flags: Option<isize>,
-    ) -> bool {
-        !matches!(
-            Self::classify_regex_pattern_literal_input(pattern, input, flags),
-            RegexLiteralInputMatch::DoesNotMatch
-        )
-    }
-
-    fn classify_regex_pattern_literal_input(
-        pattern: &str,
-        input: &str,
-        flags: Option<isize>,
-    ) -> RegexLiteralInputMatch {
-        if let Some(match_result) =
-            Self::simple_regex_alternative_matches_literal_input(pattern, input, flags)
-        {
-            return match_result;
-        }
-        if let Some(match_result) =
-            Self::simple_regex_anchor_matches_literal_input(pattern, input, flags)
-        {
-            return match_result;
-        }
-        if let Some(match_result) =
-            Self::simple_regex_char_class_matches_literal_input(pattern, input, flags)
-        {
-            return match_result;
-        }
-        if let Some(match_result) =
-            Self::simple_regex_dot_matches_literal_input(pattern, input, flags)
-        {
-            return match_result;
-        }
-        if let Some(match_result) =
-            Self::simple_regex_single_char_quantifier_matches_literal_input(pattern, input, flags)
-        {
-            return match_result;
-        }
+        let may_enable = |flag| flags.is_none_or(|bits| bits & flag != 0);
+        let ignore_case = may_enable(REGEX_FLAG_IGNORECASE);
         if Self::is_plain_regex_literal(pattern) {
-            return if Self::plain_regex_literal_matches_literal_input(pattern, input, flags) {
-                RegexLiteralInputMatch::Matches
-            } else {
-                RegexLiteralInputMatch::DoesNotMatch
+            return input.contains(pattern)
+                || (ignore_case && input.to_lowercase().contains(&pattern.to_lowercase()));
+        }
+
+        let anchored_start = pattern.starts_with('^');
+        let anchored_end = pattern.ends_with('$');
+        if anchored_start || anchored_end {
+            let inner = pattern.strip_prefix('^').unwrap_or(pattern);
+            let inner = inner.strip_suffix('$').unwrap_or(inner);
+            if !Self::is_plain_regex_literal(inner) {
+                return true;
+            }
+            let matches = |line: &str| match (anchored_start, anchored_end) {
+                (true, true) => line == inner,
+                (true, false) => line.starts_with(inner),
+                _ => line.ends_with(inner),
             };
+            return matches(input)
+                || (anchored_end && input.strip_suffix('\n').is_some_and(matches))
+                || (may_enable(REGEX_FLAG_MULTILINE) && input.split('\n').any(matches));
         }
-        RegexLiteralInputMatch::Unknown
-    }
 
-    fn simple_regex_alternative_matches_literal_input(
-        pattern: &str,
-        input: &str,
-        flags: Option<isize>,
-    ) -> Option<RegexLiteralInputMatch> {
-        if !pattern.contains('|') {
-            return None;
-        }
-        if pattern.contains('\\') || pattern.contains('(') || pattern.contains(')') {
-            return Some(RegexLiteralInputMatch::Unknown);
-        }
-        let mut saw_unknown = false;
-        for branch in pattern.split('|') {
-            match Self::classify_regex_pattern_literal_input(branch, input, flags) {
-                RegexLiteralInputMatch::Matches => return Some(RegexLiteralInputMatch::Matches),
-                RegexLiteralInputMatch::DoesNotMatch => {}
-                RegexLiteralInputMatch::Unknown => saw_unknown = true,
+        let same_char =
+            |a: char, b: char| a == b || (ignore_case && a.to_lowercase().eq(b.to_lowercase()));
+        if let Some(class) = pattern.strip_prefix('[').and_then(|p| p.strip_suffix(']')) {
+            let negated = class.starts_with('^');
+            let chars = class.strip_prefix('^').unwrap_or(class);
+            if chars.is_empty() || chars.contains(['[', ']', '\\', '-']) {
+                return true;
             }
-        }
-        Some(if saw_unknown {
-            RegexLiteralInputMatch::Unknown
-        } else {
-            RegexLiteralInputMatch::DoesNotMatch
-        })
-    }
-
-    fn simple_regex_anchor_matches_literal_input(
-        pattern: &str,
-        input: &str,
-        flags: Option<isize>,
-    ) -> Option<RegexLiteralInputMatch> {
-        if let Some(inner) = pattern
-            .strip_prefix('^')
-            .and_then(|remaining| remaining.strip_suffix('$'))
-        {
-            if Self::is_plain_regex_literal(inner) {
-                let matches = input == inner
-                    || input
-                        .strip_suffix('\n')
-                        .is_some_and(|without_final_newline| without_final_newline == inner)
-                    || (Self::regex_flags_may_enable(flags, REGEX_FLAG_MULTILINE)
-                        && Self::regex_any_line_matches(input, |line| line == inner));
-                return Some(if matches {
-                    RegexLiteralInputMatch::Matches
-                } else {
-                    RegexLiteralInputMatch::DoesNotMatch
-                });
-            }
-        }
-        if let Some(inner) = pattern.strip_prefix('^') {
-            if Self::is_plain_regex_literal(inner) {
-                let matches = input.starts_with(inner)
-                    || (Self::regex_flags_may_enable(flags, REGEX_FLAG_MULTILINE)
-                        && Self::regex_any_line_matches(input, |line| line.starts_with(inner)));
-                return Some(if matches {
-                    RegexLiteralInputMatch::Matches
-                } else {
-                    RegexLiteralInputMatch::DoesNotMatch
-                });
-            }
-        }
-        if let Some(inner) = pattern.strip_suffix('$') {
-            if Self::is_plain_regex_literal(inner) {
-                let matches = input.ends_with(inner)
-                    || input
-                        .strip_suffix('\n')
-                        .is_some_and(|without_final_newline| {
-                            without_final_newline.ends_with(inner)
-                        })
-                    || (Self::regex_flags_may_enable(flags, REGEX_FLAG_MULTILINE)
-                        && Self::regex_any_line_matches(input, |line| line.ends_with(inner)));
-                return Some(if matches {
-                    RegexLiteralInputMatch::Matches
-                } else {
-                    RegexLiteralInputMatch::DoesNotMatch
-                });
-            }
-        }
-        None
-    }
-
-    fn simple_regex_char_class_matches_literal_input(
-        pattern: &str,
-        input: &str,
-        flags: Option<isize>,
-    ) -> Option<RegexLiteralInputMatch> {
-        let inner = pattern.strip_prefix('[')?.strip_suffix(']')?;
-        let (negated, characters) = inner
-            .strip_prefix('^')
-            .map_or((false, inner), |characters| (true, characters));
-        if characters.is_empty()
-            || characters
+            return input
                 .chars()
-                .any(|character| matches!(character, '[' | ']' | '\\' | '-'))
-        {
-            return Some(RegexLiteralInputMatch::Unknown);
+                .any(|c| chars.chars().any(|candidate| same_char(c, candidate)) != negated);
         }
-        let matches = input.chars().any(|character| {
-            let contains = characters.chars().any(|candidate| {
-                candidate == character
-                    || (Self::regex_flags_may_enable(flags, REGEX_FLAG_IGNORECASE)
-                        && candidate.to_lowercase().to_string()
-                            == character.to_lowercase().to_string())
-            });
-            if negated {
-                !contains
-            } else {
-                contains
-            }
-        });
-        Some(if matches {
-            RegexLiteralInputMatch::Matches
-        } else {
-            RegexLiteralInputMatch::DoesNotMatch
-        })
-    }
 
-    fn simple_regex_dot_matches_literal_input(
-        pattern: &str,
-        input: &str,
-        flags: Option<isize>,
-    ) -> Option<RegexLiteralInputMatch> {
         match pattern {
-            "." | ".+" | ".+?" => Some(Self::dot_regex_atom_matches_literal_input(input, flags)),
-            ".*" | ".*?" | ".?" | ".??" => Some(RegexLiteralInputMatch::Matches),
-            _ => None,
-        }
-    }
-
-    fn dot_regex_atom_matches_literal_input(
-        input: &str,
-        flags: Option<isize>,
-    ) -> RegexLiteralInputMatch {
-        if input.chars().any(|character| {
-            character != '\n' || Self::regex_flags_may_enable(flags, REGEX_FLAG_DOTALL)
-        }) {
-            RegexLiteralInputMatch::Matches
-        } else {
-            RegexLiteralInputMatch::DoesNotMatch
-        }
-    }
-
-    fn simple_regex_single_char_quantifier_matches_literal_input(
-        pattern: &str,
-        input: &str,
-        flags: Option<isize>,
-    ) -> Option<RegexLiteralInputMatch> {
-        let mut characters = pattern.chars();
-        let atom = characters.next()?;
-        let quantifier = characters.next()?;
-        if characters.next().is_some()
-            || Self::is_regex_metacharacter(atom)
-            || !matches!(quantifier, '*' | '+' | '?')
-        {
-            return None;
-        }
-        Some(match quantifier {
-            '*' | '?' => RegexLiteralInputMatch::Matches,
-            '+' => {
-                if input.chars().any(|character| {
-                    character == atom
-                        || (Self::regex_flags_may_enable(flags, REGEX_FLAG_IGNORECASE)
-                            && atom.to_lowercase().to_string()
-                                == character.to_lowercase().to_string())
-                }) {
-                    RegexLiteralInputMatch::Matches
-                } else {
-                    RegexLiteralInputMatch::DoesNotMatch
+            "." | ".+" | ".+?" => input
+                .chars()
+                .any(|c| c != '\n' || may_enable(REGEX_FLAG_DOTALL)),
+            _ => {
+                // Of the simple one-character quantifiers, only '+' can fail.
+                let mut chars = pattern.chars();
+                match (chars.next(), chars.next(), chars.next()) {
+                    (Some(atom), Some('+'), None) if !Self::is_regex_metacharacter(atom) => {
+                        input.chars().any(|c| same_char(atom, c))
+                    }
+                    _ => true,
                 }
             }
-            _ => RegexLiteralInputMatch::Unknown,
-        })
+        }
     }
 
     fn builtins_format_invocations(
@@ -3377,23 +3187,7 @@ impl<'a> ScanState<'a> {
         op_name: &'static str,
         position: usize,
     ) -> Vec<CallableInvocation> {
-        match self.mapping_lookup_default_factory(mapping, key) {
-            Some(MappingLookup::Found(default_factory)) => {
-                vec![Self::zero_arg_invocation(
-                    default_factory,
-                    op_name,
-                    position,
-                )]
-            }
-            Some(MappingLookup::BudgetExceeded) => {
-                self.record_tracked_state_budget_exhausted(
-                    "mapping_traversal_nodes",
-                    MAX_MAPPING_TRAVERSAL_NODES + 1,
-                );
-                Vec::new()
-            }
-            Some(MappingLookup::Shadowed) | None => Vec::new(),
-        }
+        self.mapping_lookup_path_invocations(mapping, &[key], op_name, position)
     }
 
     fn mapping_lookup_path_invocations(
@@ -3422,16 +3216,6 @@ impl<'a> ScanState<'a> {
         }
     }
 
-    fn mapping_lookup_default_factory<'b>(
-        &'b self,
-        mapping: Option<&'b StackValue>,
-        key: Option<&str>,
-    ) -> Option<MappingLookup<'b>> {
-        let mut visited = HashSet::new();
-        let mut visited_nodes = 0;
-        self.mapping_lookup_default_factory_inner(mapping?, key, &mut visited, &mut visited_nodes)
-    }
-
     fn mapping_lookup_default_factory_path<'b>(
         &'b self,
         mapping: Option<&'b StackValue>,
@@ -3445,69 +3229,6 @@ impl<'a> ScanState<'a> {
             &mut visited,
             &mut visited_nodes,
         )
-    }
-
-    fn mapping_lookup_default_factory_inner<'b>(
-        &'b self,
-        mapping: &'b StackValue,
-        key: Option<&str>,
-        visited: &mut HashSet<i64>,
-        visited_nodes: &mut usize,
-    ) -> Option<MappingLookup<'b>> {
-        if *visited_nodes >= MAX_MAPPING_TRAVERSAL_NODES {
-            return Some(MappingLookup::BudgetExceeded);
-        }
-        *visited_nodes += 1;
-        match self.resolve_tracked_dict_alias(mapping) {
-            StackValue::DefaultDict { default_factory } => {
-                Some(MappingLookup::Found(default_factory))
-            }
-            StackValue::TrackedDict {
-                entries,
-                unknown_key_values,
-                unknown_key_values_overflowed,
-                ..
-            } => {
-                if Self::tracked_dict_memo_index(mapping)
-                    .is_some_and(|index| !visited.insert(index))
-                {
-                    return None;
-                }
-                let unknown_key_lookup_is_opaque = key.is_none() && !unknown_key_values.is_empty();
-                if key.is_some_and(|key| entries.iter().any(|(candidate, _)| candidate == key)) {
-                    Some(MappingLookup::Shadowed)
-                } else if unknown_key_lookup_is_opaque || *unknown_key_values_overflowed {
-                    Some(MappingLookup::BudgetExceeded)
-                } else {
-                    None
-                }
-            }
-            StackValue::MappingWrapper {
-                reference,
-                mappings,
-            } if reference.module == "collections" && reference.name == "ChainMap" => {
-                for mapping in mappings {
-                    if let Some(result) = self.mapping_lookup_default_factory_inner(
-                        mapping,
-                        key,
-                        visited,
-                        visited_nodes,
-                    ) {
-                        return Some(result);
-                    }
-                }
-                None
-            }
-            StackValue::MappingWrapper {
-                reference,
-                mappings,
-            } if reference.module == "types" && reference.name == "MappingProxyType" => {
-                mappings.first().and_then(|mapping| {
-                    self.mapping_lookup_default_factory_inner(mapping, key, visited, visited_nodes)
-                })
-            }
-            _ => None,
-        }
     }
 
     fn mapping_lookup_default_factory_path_inner<'b>(
@@ -7126,6 +6847,33 @@ mod tests {
     };
     use crate::report::{detail_string, detail_usize};
     use std::time::Duration;
+
+    #[test]
+    fn regex_callbacks_only_rule_out_definite_mismatches() {
+        let cases = [
+            ("one|two", "three", Some(0), false),
+            ("one|[a-z]", "3", Some(0), true), // unsupported range
+            (r"one\|two", "", Some(0), true),  // escaped alternation
+            ("^abc$", "abc\n", Some(0), true),
+            ("^abc$", "x\nabc", Some(0), false),
+            ("^abc$", "x\nabc", Some(REGEX_FLAG_MULTILINE), true),
+            ("^abc$", "x\nabc", None, true),
+            ("^🦀$", "🦀", Some(0), true),
+            ("[^ab]", "AB", Some(REGEX_FLAG_IGNORECASE), false),
+            ("a+", "b", Some(0), false),
+            ("a+", "A", None, true),
+            (".+?", "\n", Some(0), false),
+            (".+?", "\n", Some(REGEX_FLAG_DOTALL), true),
+            ("a?", "", Some(0), true),
+        ];
+        for (pattern, input, flags, expected) in cases {
+            assert_eq!(
+                ScanState::regex_pattern_may_match_literal(pattern, input, flags),
+                expected,
+                "{pattern:?} {input:?} {flags:?}"
+            );
+        }
+    }
 
     fn factoryless_defaultdict() -> StackValue {
         StackValue::Constructed {
