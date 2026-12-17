@@ -227,28 +227,15 @@ def _split_path_token_boundary(decoded: str) -> tuple[str, str] | None:
     return decoded[: match.start()], decoded[match.start() :]
 
 
-def _decode_path_token(value: str) -> str:
-    """Decode nested path escaping with a small fixed work bound."""
+def _decode_path_token(value: str, *, query: bool = False) -> str:
+    """Bound nested escapes. Only query components treat '+' as a space."""
+    decode = unquote_plus if query else unquote
     for _ in range(_MAX_PATH_TOKEN_DECODE_PASSES):
-        decoded = unquote(value)
+        decoded = decode(value)
         if decoded == value:
             return value
         value = decoded
-    if unquote(value) != value:
-        return _PATH_TOKEN_DECODE_LIMIT_SENTINEL
-    return value
-
-
-def _decode_query_component(value: str) -> str:
-    """Decode nested query escaping, including form-style plus separators."""
-    for _ in range(_MAX_PATH_TOKEN_DECODE_PASSES):
-        decoded = unquote_plus(value)
-        if decoded == value:
-            return value
-        value = decoded
-    if unquote_plus(value) != value:
-        return _PATH_TOKEN_DECODE_LIMIT_SENTINEL
-    return value
+    return _PATH_TOKEN_DECODE_LIMIT_SENTINEL if decode(value) != value else value
 
 
 def _shannon_entropy_per_char(value: str) -> float:
@@ -638,7 +625,7 @@ def _is_sensitive_path_key(key: str) -> bool:
 
 def _is_endpoint_location_key(key: str) -> bool:
     """Return whether a field explicitly names a network destination rather than a credential."""
-    decoded = _decode_query_component(key).strip()
+    decoded = _decode_path_token(key, query=True).strip()
     if decoded == _PATH_TOKEN_DECODE_LIMIT_SENTINEL:
         return False
     normalized = re.sub(r"[^a-z0-9]+", "", decoded.casefold())
@@ -1626,7 +1613,7 @@ def _is_match_redacted_from_url_component(
         return True
     if path_awaits_sensitive_value and not (separator and _is_endpoint_location_key(key)):
         return True
-    if separator and _is_sensitive_path_key(_decode_query_component(key)):
+    if separator and _is_sensitive_path_key(_decode_path_token(key, query=True)):
         return True
     nested_url_candidates = (field_value, _decode_path_token(field_value))
     for candidate in nested_url_candidates:
@@ -1648,7 +1635,7 @@ def _is_match_redacted_from_url_component(
                 return True
 
     field = component[field_start:field_end]
-    decoded_field = _decode_query_component(field)
+    decoded_field = _decode_path_token(field, query=True)
     if decoded_field == _PATH_TOKEN_DECODE_LIMIT_SENTINEL:
         return True
     delimited_parts = [part for part in re.split(r"(?i)&amp;|[/,:;&\s]", decoded_field) if part]
@@ -1798,10 +1785,10 @@ def _query_prefix_awaits_sensitive_value(prefix: str) -> bool:
 
         key, separator, field_value = field.partition("=")
         if separator:
-            awaiting_value = not field_value and _is_sensitive_path_key(_decode_query_component(key))
+            awaiting_value = not field_value and _is_sensitive_path_key(_decode_path_token(key, query=True))
             continue
 
-        decoded_field = _decode_query_component(field)
+        decoded_field = _decode_path_token(field, query=True)
         if decoded_field == _PATH_TOKEN_DECODE_LIMIT_SENTINEL:
             awaiting_value = True
             continue
@@ -1827,7 +1814,7 @@ def _decoded_nested_urls(url: str) -> Iterator[str]:
                 pending_sensitive_value = False
             key, separator, value = field.partition("=")
             candidate = value if separator else field
-            decoded_key = _decode_query_component(key)
+            decoded_key = _decode_path_token(key, query=True)
             path_key = decoded_key.rsplit("/", maxsplit=1)[-1]
             sensitive_key = bool(
                 separator and (_is_sensitive_path_key(decoded_key) or _is_sensitive_path_key(path_key))
@@ -1919,7 +1906,6 @@ _EXPLICIT_PROSE_PREFIX_PATTERN = re.compile(
 _MAX_PROSE_LINE_CONTEXT_BYTES = 512
 _MAX_README_IMAGE_EXAMPLE_BYTES = 64 * 1024
 _MAX_README_IMAGE_EXAMPLE_AST_NODES = 1024
-_MAX_README_IMAGE_EXAMPLE_FENCE_OPENINGS = 64
 _MAX_README_IMAGE_EXAMPLE_FENCES = 256
 _MAX_README_IMAGE_EXAMPLE_MAPPING_PROOF_WORK = 64 * _MAX_README_IMAGE_EXAMPLE_AST_NODES
 _MAX_README_IMAGE_EXAMPLE_NAMED_CALLABLE_PROOF_WORK = 64 * _MAX_README_IMAGE_EXAMPLE_AST_NODES
@@ -2150,50 +2136,15 @@ def _is_official_readme_sample_image_request(
     match_index: int,
     context: str,
     fence_cache: list[tuple[int, int, bool]],
-    preindexed: bool = False,
 ) -> bool:
+    """Consult only the scan's bounded index. Missing or unvalidated examples never suppress a finding."""
     if not _is_readme_image_example_context(context):
         return False
-    if preindexed:
-        fence_index = bisect_right(fence_cache, (match_index, len(data), True)) - 1
-        if fence_index < 0:
-            return False
-        fence_start, fence_end, is_safe = fence_cache[fence_index]
-        return fence_start <= match_index < fence_end and is_safe
-    for fence_start, fence_end, is_safe in reversed(fence_cache):
-        if fence_start <= match_index < fence_end:
-            return is_safe
-
-    example: bytes | None = None
-    example_start = 0
-    example_end = 0
-    window_start = max(0, match_index - _MAX_README_IMAGE_EXAMPLE_BYTES)
-    openings: list[re.Match[bytes]] = []
-    for opening in _PYTHON_README_FENCE_PATTERN.finditer(data, window_start, match_index + 1):
-        if len(openings) >= _MAX_README_IMAGE_EXAMPLE_FENCE_OPENINGS:
-            return False
-        openings.append(opening)
-    for opening in openings:
-        if opening.end() > match_index:
-            break
-        closing = _matching_readme_image_fence_end(
-            data,
-            opening,
-            opening.end(),
-            min(len(data), opening.end() + _MAX_README_IMAGE_EXAMPLE_BYTES),
-        )
-        if closing is not None and opening.end() <= match_index < closing.start():
-            example = data[opening.end() : closing.start()]
-            example_start = opening.end()
-            example_end = closing.start()
-            break
-    if example is None:
+    index = bisect_right(fence_cache, (match_index, len(data), True)) - 1
+    if index < 0:
         return False
-    is_safe = _is_valid_official_readme_sample_image_example(example)
-    if len(fence_cache) >= 64:
-        fence_cache.pop(0)
-    fence_cache.append((example_start, example_end, is_safe))
-    return is_safe
+    start, end, safe = fence_cache[index]
+    return start <= match_index < end and safe
 
 
 def _index_official_readme_sample_image_fences(
@@ -2210,22 +2161,14 @@ def _index_official_readme_sample_image_fences(
     while opening := _PYTHON_README_FENCE_PATTERN.search(data, cursor):
         if len(fences) >= _MAX_README_IMAGE_EXAMPLE_FENCES:
             return [], True
-        closing = _matching_readme_image_fence_end(
-            data,
-            opening,
-            opening.end(),
-            min(len(data), opening.end() + _MAX_README_IMAGE_EXAMPLE_BYTES),
-        )
+        limit = min(len(data), opening.end() + _MAX_README_IMAGE_EXAMPLE_BYTES)
+        closing = _matching_readme_image_fence_end(data, opening, limit)
         if closing is None:
             unvalidated_requests = True
-            cursor = min(len(data), opening.end() + _MAX_README_IMAGE_EXAMPLE_BYTES)
+            cursor = limit
             continue
         example = data[opening.end() : closing.start()]
-        is_safe = (
-            b"import requests" in example
-            and b"requests.get" in example
-            and _is_valid_official_readme_sample_image_example(example, proof_budget=proof_budget)
-        )
+        is_safe = _is_valid_official_readme_sample_image_example(example, proof_budget=proof_budget)
         if not is_safe and _contains_executable_requests_reference(example):
             unvalidated_requests = True
         fences.append((opening.end(), closing.start(), is_safe))
@@ -2282,11 +2225,10 @@ def _is_readme_image_example_context(context: str) -> bool:
 def _matching_readme_image_fence_end(
     data: bytes,
     opening: re.Match[bytes],
-    start: int,
     end: int,
 ) -> re.Match[bytes] | None:
     opening_width = len(opening.group("fence"))
-    cursor = start
+    cursor = opening.end()
     while closing := _README_FENCE_END_PATTERN.search(data, cursor, end):
         delimiter = data[closing.start() : closing.end()].strip(b" \t\r")
         if delimiter[:1] == opening.group("fence")[:1] and len(delimiter) >= opening_width:
@@ -4550,17 +4492,10 @@ def official_readme_urlopen_image_example_spans(data: bytes) -> tuple[tuple[int,
         inspected_fences += 1
         if inspected_fences > _MAX_README_IMAGE_EXAMPLE_FENCES:
             return ()
-        closing = _matching_readme_image_fence_end(
-            data,
-            opening,
-            opening.end(),
-            min(len(data), opening.end() + _MAX_README_IMAGE_EXAMPLE_BYTES),
-        )
+        limit = min(len(data), opening.end() + _MAX_README_IMAGE_EXAMPLE_BYTES)
+        closing = _matching_readme_image_fence_end(data, opening, limit)
         if closing is None:
-            next_cursor = min(len(data), opening.end() + _MAX_README_IMAGE_EXAMPLE_BYTES)
-            if next_cursor <= cursor:
-                break
-            cursor = next_cursor
+            cursor = limit
             continue
         if _is_official_readme_urlopen_image_example(data[opening.end() : closing.start()]):
             spans.append((opening.end(), closing.start()))
@@ -4591,36 +4526,18 @@ def _tokens_appear_outside_spans(
     return False
 
 
-def _is_timm_create_model_call(node: ast.AST) -> bool:
-    return (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "create_model"
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "timm"
-    )
-
-
 def _documented_image_binding_name(node: ast.AST) -> str | None:
-    if (
-        not isinstance(node, ast.Assign)
-        or len(node.targets) != 1
-        or not isinstance(node.targets[0], ast.Name)
-        or not isinstance(node.value, ast.Call)
-        or node.value.keywords
-        or len(node.value.args) != 1
-        or not isinstance(node.value.func, ast.Attribute)
-        or node.value.func.attr != "open"
-        or not isinstance(node.value.func.value, ast.Name)
-        or node.value.func.value.id != "Image"
-        or not isinstance(node.value.args[0], ast.Call)
-        or node.value.args[0].keywords
-        or len(node.value.args[0].args) != 1
-        or not isinstance(node.value.args[0].func, ast.Name)
-        or node.value.args[0].func.id != "urlopen"
-    ):
-        return None
-    return node.targets[0].id
+    match node:
+        case ast.Assign(
+            targets=[ast.Name(id=name)],
+            value=ast.Call(
+                func=ast.Attribute(value=ast.Name(id="Image"), attr="open"),
+                args=[ast.Call(func=ast.Name(id="urlopen"), args=[_], keywords=[])],
+                keywords=[],
+            ),
+        ):
+            return name
+    return None
 
 
 def _canonical_documented_image_example_dump(tree: ast.Module) -> str:
@@ -4635,15 +4552,12 @@ def _canonical_documented_image_example_dump(tree: ast.Module) -> str:
                 node.id = _DOCUMENTED_IMAGE_VARIABLE_SENTINEL
 
     for node in ast.walk(tree):
-        if (
-            _is_timm_create_model_call(node)
-            and isinstance(node, ast.Call)
-            and len(node.args) == 1
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-            and _DOCUMENTED_IMAGE_TIMM_REGISTRY_NAME_PATTERN.fullmatch(node.args[0].value) is not None
-        ):
-            node.args[0] = ast.Constant(value=_DOCUMENTED_IMAGE_MODEL_NAME_SENTINEL)
+        match node:
+            case ast.Call(
+                func=ast.Attribute(value=ast.Name(id="timm"), attr="create_model"),
+                args=[ast.Constant(value=str(name))],
+            ) if _DOCUMENTED_IMAGE_TIMM_REGISTRY_NAME_PATTERN.fullmatch(name):
+                node.args[0] = ast.Constant(value=_DOCUMENTED_IMAGE_MODEL_NAME_SENTINEL)
     return ast.dump(tree, include_attributes=False)
 
 
@@ -4669,6 +4583,48 @@ def _is_official_readme_urlopen_image_example(example: bytes) -> bool:
     return _canonical_documented_image_example_dump(tree) in _DOCUMENTED_IMAGE_EXAMPLE_AST_DUMPS
 
 
+_BUCKET = rb"[a-zA-Z0-9.\-_]+"
+_CONTAINER = rb"[^\s\"'<>@]+@"
+_BLOB_HOST = rb"\.blob\.core\.windows\.net"
+_BINARY_DOMAIN_EXTENSIONS = (".bin", ".pt", ".pth", ".ckpt", ".h5", ".pb", ".onnx")
+_BINARY_PORT_EXTENSIONS = (*_BINARY_DOMAIN_EXTENSIONS, ".safetensors", ".pkl", ".pickle", ".joblib")
+_SUSPICIOUS_TLDS = frozenset({"tk", "ml", "ga", "cf", "cc", "to", "pw"})
+_SUPPORTED_TLDS = _SUSPICIOUS_TLDS.union(
+    {"com", "org", "net", "edu", "gov", "mil", "int", "app", "dev", "example", "xyz"},
+    {"io", "co", "uk", "de", "fr", "jp", "cn", "au", "us", "ru", "ch", "it", "nl", "se", "no", "es", "ca", "ai"},
+)
+
+
+def _is_ipv4_false_positive(data: bytes, match: re.Match[bytes], ip: str, *, requirements: bool) -> bool:
+    """Filter dependency pins, version literals and numeric model data."""
+    if (
+        requirements
+        and _REQUIREMENT_PIN_PREFIX.search(data, max(0, match.start() - 512), match.start())
+        and _REQUIREMENT_PIN_END.match(data, match.end(), min(len(data), match.end() + 512))
+    ):
+        return True
+
+    window = data[max(0, match.start() - 20) : match.end() + 20]
+    if any(
+        literal["value"] == match.group()
+        for pattern in (_EXPLICIT_VERSION_LITERAL_CONTEXT_PATTERN, _PLAIN_VERSION_LITERAL_CONTEXT_PATTERN)
+        for literal in pattern.finditer(window)
+    ):
+        return True
+    surrounding = window.decode("utf-8", errors="ignore").lower()
+    quoted = f'"{ip}"' in surrounding or f"'{ip}'" in surrounding
+    if quoted and all(int(part) < 100 for part in ip.split(".")):
+        return True
+
+    bracketed = ("[" in surrounding and "]" in surrounding) or ("{" in surrounding and "}" in surrounding)
+    return bracketed and any(term in surrounding for term in (".0", "float", "weight", "bias"))
+
+
+def _cloud_url(prefix: bytes) -> re.Pattern[bytes]:
+    """Match an exact cloud authority or bucket with an optional object path."""
+    return re.compile(prefix + rb"(?:/[^\s\"'<>]*)?", re.IGNORECASE)
+
+
 class NetworkCommDetector:
     """Detector for network communication patterns in model files."""
 
@@ -4677,66 +4633,23 @@ class NetworkCommDetector:
         rb"(?:https?|ftp|ftps|ssh|telnet|ws|wss)://[a-zA-Z0-9\-._~:/?#[\]@!$&'()*+,;=%]+", re.IGNORECASE
     )
 
-    # Cloud storage URL patterns for detecting external resource references
-    # These patterns detect references to cloud storage that could indicate
-    # external dependencies or potential data exfiltration vectors
     CLOUD_STORAGE_PATTERNS: ClassVar[list[tuple[re.Pattern[bytes], str, str]]] = [
-        # AWS S3
-        (re.compile(rb"s3://[a-zA-Z0-9.\-_]+(?:/[^\s\"'<>]*)?", re.IGNORECASE), "AWS S3 URI", "s3"),
+        (_cloud_url(rb"s3://" + _BUCKET), "AWS S3 URI", "s3"),
+        (_cloud_url(rb"https?://" + _BUCKET + rb"\.s3\.amazonaws\.com"), "AWS S3 URL", "s3"),
+        (_cloud_url(rb"https?://s3\.amazonaws\.com/" + _BUCKET), "AWS S3 URL", "s3"),
+        (_cloud_url(rb"https?://s3\.[a-z0-9-]+\.amazonaws\.com/" + _BUCKET), "AWS S3 Regional URL", "s3"),
+        (_cloud_url(rb"gs://" + _BUCKET), "Google Cloud Storage URI", "gcs"),
+        (_cloud_url(rb"https?://storage\.googleapis\.com/" + _BUCKET), "Google Cloud Storage URL", "gcs"),
+        (_cloud_url(rb"https?://storage\.cloud\.google\.com/" + _BUCKET), "Google Cloud Storage URL", "gcs"),
+        (_cloud_url(rb"https?://" + _BUCKET + _BLOB_HOST), "Azure Blob Storage URL", "azure"),
+        (_cloud_url(rb"az://" + _BUCKET), "Azure Storage URI", "azure"),
+        (_cloud_url(rb"wasbs?://" + _CONTAINER + _BUCKET + _BLOB_HOST), "Azure WASB URI", "azure"),
         (
-            re.compile(rb"https?://[a-zA-Z0-9.\-_]+\.s3\.amazonaws\.com(?:/[^\s\"'<>]*)?", re.IGNORECASE),
-            "AWS S3 URL",
-            "s3",
-        ),
-        (
-            re.compile(rb"https?://s3\.amazonaws\.com/[a-zA-Z0-9.\-_]+(?:/[^\s\"'<>]*)?", re.IGNORECASE),
-            "AWS S3 URL",
-            "s3",
-        ),
-        (
-            re.compile(rb"https?://s3\.[a-z0-9-]+\.amazonaws\.com/[a-zA-Z0-9.\-_]+(?:/[^\s\"'<>]*)?", re.IGNORECASE),
-            "AWS S3 Regional URL",
-            "s3",
-        ),
-        # Google Cloud Storage
-        (re.compile(rb"gs://[a-zA-Z0-9.\-_]+(?:/[^\s\"'<>]*)?", re.IGNORECASE), "Google Cloud Storage URI", "gcs"),
-        (
-            re.compile(rb"https?://storage\.googleapis\.com/[a-zA-Z0-9.\-_]+(?:/[^\s\"'<>]*)?", re.IGNORECASE),
-            "Google Cloud Storage URL",
-            "gcs",
-        ),
-        (
-            re.compile(rb"https?://storage\.cloud\.google\.com/[a-zA-Z0-9.\-_]+(?:/[^\s\"'<>]*)?", re.IGNORECASE),
-            "Google Cloud Storage URL",
-            "gcs",
-        ),
-        # Azure Blob Storage
-        (
-            re.compile(rb"https?://[a-zA-Z0-9.\-_]+\.blob\.core\.windows\.net(?:/[^\s\"'<>]*)?", re.IGNORECASE),
-            "Azure Blob Storage URL",
-            "azure",
-        ),
-        (re.compile(rb"az://[a-zA-Z0-9.\-_]+(?:/[^\s\"'<>]*)?", re.IGNORECASE), "Azure Storage URI", "azure"),
-        (
-            re.compile(
-                rb"wasbs?://[^\s\"'<>@]+@[a-zA-Z0-9.\-_]+\.blob\.core\.windows\.net(?:/[^\s\"'<>]*)?", re.IGNORECASE
-            ),
-            "Azure WASB URI",
-            "azure",
-        ),
-        (
-            re.compile(
-                rb"abfss?://[^\s\"'<>@]+@[a-zA-Z0-9.\-_]+\.dfs\.core\.windows\.net(?:/[^\s\"'<>]*)?", re.IGNORECASE
-            ),
+            _cloud_url(rb"abfss?://" + _CONTAINER + _BUCKET + rb"\.dfs\.core\.windows\.net"),
             "Azure ADLS Gen2 URI",
             "azure",
         ),
-        # Hugging Face Hub (external model references)
-        (
-            re.compile(rb"https?://huggingface\.co/[a-zA-Z0-9.\-_]+/[a-zA-Z0-9.\-_]+(?:/[^\s\"'<>]*)?", re.IGNORECASE),
-            "HuggingFace Hub URL",
-            "huggingface",
-        ),
+        (_cloud_url(rb"https?://huggingface\.co/" + _BUCKET + b"/" + _BUCKET), "HuggingFace Hub URL", "huggingface"),
     ]
 
     # IP address patterns (v4 and v6)
@@ -4947,20 +4860,6 @@ class NetworkCommDetector:
             f"port={port}".encode(),
             f"port {port}".encode(),
             f"PORT={port}".encode(),
-        ]
-        for port in SUSPICIOUS_PORTS
-    }
-    EXPLICIT_PORT_PATTERNS: ClassVar[dict[int, list[re.Pattern]]] = {
-        port: [
-            re.compile(pattern, re.IGNORECASE | re.DOTALL)
-            for pattern in [
-                f"connect.*:{port}".encode(),
-                f"socket.*port={port}".encode(),
-                f"http://.*:{port}".encode(),
-                f"https://.*:{port}".encode(),
-                f"ssh.*:{port}".encode(),
-                f"telnet.*:{port}".encode(),
-            ]
         ]
         for port in SUSPICIOUS_PORTS
     }
@@ -5313,32 +5212,8 @@ class NetworkCommDetector:
 
     def _scan_network_commands(self, data: bytes, context: str) -> None:
         """Scan for explicit network client commands with concrete destinations."""
-        for match in self.NETCAT_COMMAND_PATTERN.finditer(data):
-            port = int(match.group("port"))
-            if not 1 <= port <= 65535:
-                continue
-            command = match.group("command").decode("utf-8", errors="ignore")
-            destination = match.group("destination").decode("utf-8", errors="ignore")
-            if ":" in destination:
-                try:
-                    ipaddress.ip_address(destination.removeprefix("[").removesuffix("]"))
-                except ValueError:
-                    continue
-            if not self._record_finding(
-                {
-                    "type": "network_command",
-                    "severity": "HIGH",
-                    "confidence": 0.9,
-                    "message": f"Netcat network command detected: {destination}:{port}",
-                    "command": command,
-                    "destination": destination,
-                    "port": port,
-                    "position": match.start("destination"),
-                    "context": context,
-                }
-            ):
-                return
         for command_type, pattern in (
+            ("Netcat", self.NETCAT_COMMAND_PATTERN),
             ("SSH", self.SSH_COMMAND_PATTERN),
             ("Git clone", self.GIT_CLONE_COMMAND_PATTERN),
             ("Docker pull", self.DOCKER_PULL_COMMAND_PATTERN),
@@ -5346,16 +5221,29 @@ class NetworkCommDetector:
             for match in pattern.finditer(data):
                 command = match.group("command").decode("utf-8", errors="ignore")
                 destination = match.group("destination").decode("utf-8", errors="ignore")
-                safe_destination = redact_url_for_finding(destination) if "://" in destination else destination
+                extra: dict[str, Any]
+                if command_type == "Netcat":
+                    port = int(match.group("port"))
+                    if not 1 <= port <= 65535:
+                        continue
+                    if ":" in destination:
+                        try:
+                            ipaddress.ip_address(destination.removeprefix("[").removesuffix("]"))
+                        except ValueError:
+                            continue
+                    extra = {"destination": destination, "port": port}
+                    display = f"{destination}:{port}"
+                else:
+                    display = redact_url_for_finding(destination) if "://" in destination else destination
+                    extra = {"command_type": command_type.casefold().replace(" ", "_"), "destination": display}
                 if not self._record_finding(
                     {
                         "type": "network_command",
                         "severity": "HIGH",
                         "confidence": 0.9,
-                        "message": f"{command_type} network command detected: {safe_destination}",
+                        "message": f"{command_type} network command detected: {display}",
                         "command": command,
-                        "command_type": command_type.casefold().replace(" ", "_"),
-                        "destination": safe_destination,
+                        **extra,
                         "position": match.start("destination"),
                         "context": context,
                     }
@@ -5629,98 +5517,38 @@ class NetworkCommDetector:
 
     def _scan_ip_addresses(self, data: bytes, context: str) -> None:
         """Scan for IP address patterns."""
-        is_requirements = _REQUIREMENTS_FILENAME.fullmatch(context.replace("\\", "/").rsplit("/", 1)[-1])
-        # IPv4
-        for match in self.IPV4_PATTERN.finditer(data):
-            if not self._should_scan_endpoint(data, match.start()):
-                continue
-            ip = match.group().decode("utf-8", errors="ignore")
-
-            if self._is_redacted_url_value(data, match.start(), ip):
-                continue
-
-            if (
-                is_requirements
-                and _REQUIREMENT_PIN_PREFIX.search(data, max(0, match.start() - 512), match.start())
-                and _REQUIREMENT_PIN_END.match(data, match.end(), min(len(data), match.end() + 512))
-            ):
-                continue
-
-            # Check for common false positives (version numbers) only when the
-            # matched token itself is the version literal.
-            start = max(0, match.start() - 20)
-            end = min(len(data), match.end() + 20)
-            surrounding_bytes = data[start:end]
-            surrounding = surrounding_bytes.decode("utf-8", errors="ignore").lower()
-
-            # Check whether the token is explicitly presented as a version literal.
-            version_token = match.group()
-            if any(
-                match.group("value") == version_token
-                for pattern in (_EXPLICIT_VERSION_LITERAL_CONTEXT_PATTERN, _PLAIN_VERSION_LITERAL_CONTEXT_PATTERN)
-                for match in pattern.finditer(surrounding_bytes)
-            ):
-                continue
-
-            # Skip if surrounded by quotes and has typical version patterns
-            if '"' + ip + '"' in surrounding or "'" + ip + "'" in surrounding:
-                parts = ip.split(".")
-                # Version numbers typically have small numbers
-                if all(int(p) < 100 for p in parts):
+        requirements = _REQUIREMENTS_FILENAME.fullmatch(context.replace("\\", "/").rsplit("/", 1)[-1]) is not None
+        for pattern, address in (
+            (self.IPV4_PATTERN, ipaddress.IPv4Address),
+            (self.IPV6_PATTERN, ipaddress.IPv6Address),
+        ):
+            for match in pattern.finditer(data):
+                if not self._should_scan_endpoint(data, match.start()):
+                    continue
+                ip = match.group().decode("utf-8", errors="ignore")
+                if self._is_redacted_url_value(data, match.start(), ip):
+                    continue
+                if address is ipaddress.IPv4Address and _is_ipv4_false_positive(
+                    data, match, ip, requirements=requirements
+                ):
+                    continue
+                try:
+                    parsed = address(ip)
+                except ipaddress.AddressValueError:
                     continue
 
-            # Skip patterns that look like array indices or numeric data
-            # e.g., [1.0, 2.0, 3.0, 4.0] or similar
-            if (("[" in surrounding and "]" in surrounding) or ("{" in surrounding and "}" in surrounding)) and (
-                ".0" in surrounding or "float" in surrounding or "weight" in surrounding or "bias" in surrounding
-            ):
-                continue
-
-            # Validate it's a real IP
-            with suppress(ipaddress.AddressValueError):
-                ip_obj = ipaddress.IPv4Address(ip)
-
-                # Check if it's private/reserved
-                confidence = 0.4
-                if ip_obj.is_private:
-                    confidence = 0.3  # Lower confidence for private IPs
-                elif ip_obj.is_global:
-                    confidence = 0.7  # Higher for public IPs
-
+                confidence = 0.6
+                if isinstance(parsed, ipaddress.IPv4Address):
+                    confidence = 0.3 if parsed.is_private else 0.7 if parsed.is_global else 0.4
                 if not self._record_finding(
                     {
-                        "type": "ipv4_address",
+                        "type": f"ipv{parsed.version}_address",
                         "severity": "MEDIUM",
                         "confidence": confidence,
-                        "message": f"IPv4 address detected: {ip}",
+                        "message": f"IPv{parsed.version} address detected: {ip}",
                         "ip": ip,
-                        "is_private": ip_obj.is_private,
-                        "is_global": ip_obj.is_global,
-                        "position": match.start(),
-                        "context": context,
-                    }
-                ):
-                    return
-
-        # IPv6
-        for match in self.IPV6_PATTERN.finditer(data):
-            if not self._should_scan_endpoint(data, match.start()):
-                continue
-            ip = match.group().decode("utf-8", errors="ignore")
-            if self._is_redacted_url_value(data, match.start(), ip):
-                continue
-            with suppress(ipaddress.AddressValueError):
-                ip6_obj = ipaddress.IPv6Address(ip)
-
-                if not self._record_finding(
-                    {
-                        "type": "ipv6_address",
-                        "severity": "MEDIUM",
-                        "confidence": 0.6,
-                        "message": f"IPv6 address detected: {ip}",
-                        "ip": ip,
-                        "is_private": ip6_obj.is_private,
-                        "is_global": ip6_obj.is_global,
+                        "is_private": parsed.is_private,
+                        "is_global": parsed.is_global,
                         "position": match.start(),
                         "context": context,
                     }
@@ -5734,8 +5562,7 @@ class NetworkCommDetector:
         # Skip domain detection in binary ML model files to avoid false positives
         # Binary weights can randomly match domain patterns
         if context and (
-            any(ext in context.lower() for ext in [".bin", ".pt", ".pth", ".ckpt", ".h5", ".pb", ".onnx"])
-            or self._onnx_metadata is not None
+            any(ext in context.lower() for ext in _BINARY_DOMAIN_EXTENSIONS) or self._onnx_metadata is not None
         ):
             # For ML model files, only look for very explicit domain references
             # that are unlikely to occur randomly
@@ -5830,45 +5657,7 @@ class NetworkCommDetector:
                 continue  # Skip patterns like "8.to", "h8.cc", etc.
             tld = domain_parts[-1]
             # Common TLDs (not exhaustive, but covers most)
-            valid_tlds = [
-                "com",
-                "org",
-                "net",
-                "edu",
-                "gov",
-                "mil",
-                "int",
-                "io",
-                "co",
-                "uk",
-                "de",
-                "fr",
-                "jp",
-                "cn",
-                "au",
-                "us",
-                "ru",
-                "ch",
-                "it",
-                "nl",
-                "se",
-                "no",
-                "es",
-                "ca",
-                "tk",
-                "ml",
-                "ga",
-                "cf",
-                "cc",
-                "to",
-                "pw",
-                "ai",
-                "app",
-                "dev",
-                "example",
-                "xyz",
-            ]
-            if tld not in valid_tlds:
+            if tld not in _SUPPORTED_TLDS:
                 self._account_filtered_domain_redaction(data, match.start(), domain)
                 continue
             if self._is_redacted_url_value(data, match.start(), domain):
@@ -5877,31 +5666,24 @@ class NetworkCommDetector:
             seen_domains.add(domain)
 
             # Check TLD for suspicious domains
-            suspicious_tlds = ["tk", "ml", "ga", "cf", "cc", "to", "pw"]
-
-            confidence = 0.3
-            if tld in suspicious_tlds:
-                confidence = 0.7
-            if any(sus in domain for sus in ["malware", "evil", "hack", "exploit"]):
+            confidence = 0.7 if tld in _SUSPICIOUS_TLDS else 0.3
+            if any(term in domain for term in ("malware", "evil", "hack", "exploit")):
                 confidence = 0.9
 
-            if confidence > 0.2:  # Only report domains with reasonable confidence
-                severity = "INFO" if self._is_informational_domain(domain) else "MEDIUM"
-                if confidence >= 0.7:
-                    severity = "HIGH"
-                if not self._record_finding(
-                    {
-                        "type": "domain_name",
-                        "severity": severity,
-                        "confidence": confidence,
-                        "message": f"Domain name detected: {domain}",
-                        "domain": domain,
-                        "tld": tld,
-                        "position": match.start(),
-                        "context": context,
-                    }
-                ):
-                    return
+            severity = "INFO" if self._is_informational_domain(domain) else "MEDIUM"
+            if not self._record_finding(
+                {
+                    "type": "domain_name",
+                    "severity": "HIGH" if confidence >= 0.7 else severity,
+                    "confidence": confidence,
+                    "message": f"Domain name detected: {domain}",
+                    "domain": domain,
+                    "tld": tld,
+                    "position": match.start(),
+                    "context": context,
+                }
+            ):
+                return
 
     @classmethod
     def _is_cloud_storage_url(cls, url: str) -> bool:
@@ -5934,7 +5716,6 @@ class NetworkCommDetector:
                             match_index=match_index,
                             context=context,
                             fence_cache=self._official_readme_image_fences,
-                            preindexed=True,
                         )
                     ):
                         continue
@@ -5983,7 +5764,6 @@ class NetworkCommDetector:
                         match_index=idx,
                         context=context,
                         fence_cache=self._official_readme_image_fences,
-                        preindexed=True,
                     )
                 ):
                     continue
@@ -6063,20 +5843,7 @@ class NetworkCommDetector:
                     return
             return
 
-        ml_extensions = [
-            ".bin",
-            ".pt",
-            ".pth",
-            ".ckpt",
-            ".h5",
-            ".pb",
-            ".onnx",
-            ".safetensors",
-            ".pkl",
-            ".pickle",
-            ".joblib",
-        ]
-        if context and any(ext in context.lower() for ext in ml_extensions):
+        if context and any(ext in context.lower() for ext in _BINARY_PORT_EXTENSIONS):
             # Binary model weights can contain random byte sequences that match port patterns.
             self._scan_explicit_network_patterns_in_ml_models(data, context)
             return
