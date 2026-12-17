@@ -569,3 +569,22 @@ def test_sbom_hashes_beneath_execute_only_parent(
     component = _component_named(json.loads(sbom_text), model_file.name)
     assert _sha256_values(component) == [hashlib.sha256(content).hexdigest()]
     assert _property_value(component, "size") == str(len(content))
+
+
+@pytest.mark.skipif(not _supports_descriptor_walk(), reason="requires descriptor-relative containment")
+@pytest.mark.parametrize("directory", [True, False])
+def test_sbom_failed_root_pin_never_falls_back_to_path_or_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory: bool
+) -> None:
+    path = tmp_path / "weights.bin"
+    path.write_bytes(b"local bytes")
+    metadata = {"file_size": 10, "file_hashes": {"sha256": "a" * 64}}
+    monkeypatch.setattr("modelaudit.integrations.sbom_generator._open_scan_root_fd", lambda *a, **kw: None)
+    source = tmp_path if directory else path
+    report = json.loads(generate_sbom([str(source)], {"file_metadata": {str(path): metadata}}))
+    if directory:
+        assert not report.get("components")
+    else:
+        component = _component_named(report, path.name)
+        assert _sha256_values(component) == []
+        assert _property_value(component, "size") == "0"

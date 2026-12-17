@@ -1086,3 +1086,21 @@ def test_sbom_saved_oversized_streams_keep_source_associations(legacy: bool, sca
             assert all(not c.get("hashes") for c in components)
         exports.append(components)
     assert exports[0] == exports[1] == exports[2]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_sbom_scores_accumulate_and_cap_independently_by_source(legacy: bool) -> None:
+    a, b = "s3://example/a.pkl", "s3://example/b.pkl"
+    issues = [
+        Issue(message="test", location=path, severity=severity)
+        for path, severity in [
+            (a, IssueSeverity.CRITICAL),
+            (b, IssueSeverity.WARNING),
+            (a, IssueSeverity.WARNING),
+            (b, IssueSeverity.INFO),
+            (a, IssueSeverity.CRITICAL),
+        ]
+    ]
+    result = _scan_result(files_scanned=2, issues=issues)
+    text = generate_sbom([a, b], result.model_dump()) if legacy else generate_sbom_pydantic([a, b], result)
+    assert _component_property_values(json.loads(text)["components"], "risk_score") == {a: "10", b: "3"}
