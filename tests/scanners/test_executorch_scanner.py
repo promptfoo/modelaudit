@@ -16,6 +16,7 @@ from modelaudit.scanners.executorch_scanner import (
     _ZIP_EOCD_MIN_SIZE,
     _ZIP_EOCD_SIGNATURE,
     _ZIP_MAX_COMMENT_SIZE,
+    _ZIP_PREAMBLE_SCAN_CHUNK_SIZE,
     ExecuTorchScanner,
 )
 from modelaudit.scanners.pytorch_binary_scanner import PyTorchBinaryScanner
@@ -934,6 +935,23 @@ def test_executorch_zip_entry_preflight_rejects_prior_zip64_archive_with_legacy_
 
     assert result.success is False
     assert "executorch_zip_central_directory_invalid" in result.metadata["scan_outcome_reasons"]
+
+
+@pytest.mark.parametrize("split", [1, 2, 3])
+@pytest.mark.parametrize("hidden", [True, False])
+def test_executorch_zip_entry_preflight_handles_split_preamble_signature(
+    tmp_path: Path, split: int, hidden: bool
+) -> None:
+    marker = _ZIP_EOCD_SIGNATURE + bytes(18)
+    prefix = create_executorch_archive(tmp_path, malicious=True).read_bytes() if hidden else marker
+    # Force the signature across a chunk boundary, outside the bounded EOCD tail.
+    padding = _ZIP_PREAMBLE_SCAN_CHUNK_SIZE - split - prefix.rindex(_ZIP_EOCD_SIGNATURE)
+    trailer = bytes(_ZIP_MAX_COMMENT_SIZE + _ZIP_EOCD_MIN_SIZE + 1) + marker
+    archive = bytes(padding) + prefix + trailer
+
+    preflight = ExecuTorchScanner._read_zip_entry_count(BytesIO(archive), len(archive), 10, 2048)
+
+    assert preflight == (0, 0, not hidden)
 
 
 def test_executorch_zip_entry_preflight_allows_preamble_eocd_near_match(tmp_path: Path) -> None:
