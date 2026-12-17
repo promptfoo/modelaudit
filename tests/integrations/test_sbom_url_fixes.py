@@ -1155,3 +1155,19 @@ def test_sbom_uses_text_of_unhashable_producer_path(oversized: bool) -> None:
         output = generate_sbom([source], {"issues": issues, "file_metadata": {source: metadata}})
     (component,) = json.loads(output)["components"]
     assert next(p["value"] for p in component["properties"] if p["name"] == "risk_score") == "5"
+
+
+def test_legacy_sbom_accepts_iterables_without_truth_values() -> None:
+    class Records(list[dict[str, str]]):
+        def __bool__(self) -> bool:
+            raise ValueError("Ambiguous truth value")
+
+    path = "s3://example/model.pkl"
+    report = {
+        "assets": Records([{"type": "streaming", "path": path}]),
+        "file_metadata": {path: {"license_info": Records([{"spdx_id": "MIT"}, {"spdx_id": "Apache-2.0"}])}},
+        "issues": [MappingProxyType({"location": path, "severity": "critical"})],
+    }
+    components = json.loads(generate_sbom([path], report))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "5"}
+    assert components[0]["licenses"] == [{"expression": "MIT OR Apache-2.0"}]

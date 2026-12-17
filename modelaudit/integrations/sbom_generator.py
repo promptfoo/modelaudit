@@ -452,7 +452,7 @@ def _trusted_metadata_fallback_paths(assets: Iterable[Any] | None) -> set[str]:
     """Collect ephemeral streamed assets whose scan-time metadata is authoritative."""
     return {
         path
-        for asset in assets or ()
+        for asset in (() if assets is None else assets)
         if (_field(asset, "is_streamed") is True or _field(asset, "type") == "streaming")
         and isinstance(path := _field(asset, "path"), str)
     }
@@ -484,7 +484,8 @@ def _license_expression(metadata: FileMetadataModel | dict[str, Any]) -> License
     """Combine first-seen identifiers, starting with the legacy license field."""
     legacy = _field(metadata, "license")
     identifiers = [str(legacy)] if legacy else []
-    for item in _field(metadata, "license_info") or ():
+    detected = _field(metadata, "license_info")
+    for item in () if detected is None else detected:
         if not isinstance(metadata, FileMetadataModel) and not isinstance(item, dict):
             continue
         identifier = _field(item, "spdx_id") or _field(item, "name")
