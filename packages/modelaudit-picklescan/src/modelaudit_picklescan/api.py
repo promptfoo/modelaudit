@@ -6,7 +6,6 @@ import ast
 import base64
 import binascii
 import codecs
-import functools
 import hashlib
 import io
 import os
@@ -17,7 +16,7 @@ import time
 import zipfile
 from _collections import OrderedDict as _CANONICAL_COLLECTIONS_ORDERED_DICT
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
@@ -2698,74 +2697,79 @@ def _contains_pickle_frame_opcode(sample: bytes) -> bool:
         return False
 
 
-def _probe_pickle_streams(sample: bytes, *, require_complete: bool) -> bool:
+def _make_stream_probe(*, require_complete: bool) -> Callable[[bytes], bool]:
     """Walk concatenated pickle streams. An opcode alone suffices for the
     security probe, even in a malformed stream. The completeness probe needs
     STOP and frame bounds before accepting the first nontrivial stream.
     """
-    stream = io.BytesIO(sample)
-    offset = 0
-    skipped_trivial_prefix = False
-    sample_length = len(sample)
-    while offset < sample_length:
-        if (
-            offset + 1 < sample_length
-            and sample[offset : offset + 1] == b"#"
-            and sample[offset + 1] in _PROTO0_1_START_BYTES
-        ):
-            offset += 1
-        trivial_offset = _repeated_trivial_stream_offset(sample, offset)
-        if trivial_offset != offset:
-            if trivial_offset >= sample_length:
-                return False
-            if sample[trivial_offset] in _BINARY_SECURITY_OPCODE_REQUIRING_EXISTING_STACK_BYTES:
-                return False
-            offset = trivial_offset
-            skipped_trivial_prefix = True
-            continue
-        stream.seek(offset)
-        active_frame_end = 0
-        opcode_count = 0
-        has_non_trivial_opcode = False
-        has_security_relevant_opcode = False
-        try:
-            for opcode, arg, pos in pickletools.genops(stream):
-                opcode_count += 1
-                if not require_complete and opcode.name in _PICKLE_SECURITY_RELEVANT_OPCODES:
-                    return True
-                if pos is None:
-                    continue
-                if opcode.name == "STOP":
-                    if require_complete:
-                        if opcode_count < 2 or active_frame_end > sample_length:
+
+    def probe(sample: bytes) -> bool:
+        stream = io.BytesIO(sample)
+        offset = 0
+        skipped_trivial_prefix = False
+        sample_length = len(sample)
+        while offset < sample_length:
+            if (
+                offset + 1 < sample_length
+                and sample[offset : offset + 1] == b"#"
+                and sample[offset + 1] in _PROTO0_1_START_BYTES
+            ):
+                offset += 1
+            trivial_offset = _repeated_trivial_stream_offset(sample, offset)
+            if trivial_offset != offset:
+                if trivial_offset >= sample_length:
+                    return False
+                if sample[trivial_offset] in _BINARY_SECURITY_OPCODE_REQUIRING_EXISTING_STACK_BYTES:
+                    return False
+                offset = trivial_offset
+                skipped_trivial_prefix = True
+                continue
+            stream.seek(offset)
+            active_frame_end = 0
+            opcode_count = 0
+            has_non_trivial_opcode = False
+            has_security_relevant_opcode = False
+            try:
+                for opcode, arg, pos in pickletools.genops(stream):
+                    opcode_count += 1
+                    if not require_complete and opcode.name in _PICKLE_SECURITY_RELEVANT_OPCODES:
+                        return True
+                    if pos is None:
+                        continue
+                    if opcode.name == "STOP":
+                        if require_complete:
+                            if opcode_count < 2 or active_frame_end > sample_length:
+                                return False
+                            if has_non_trivial_opcode:
+                                return has_security_relevant_opcode or not skipped_trivial_prefix
+                        offset = pos + 1
+                        while offset < sample_length and sample[offset] in _PROTO0_1_IGNORABLE_TRAILING_BYTES:
+                            offset += 1
+                        skipped_trivial_prefix = True
+                        break
+                    if not require_complete:
+                        continue
+                    if opcode.name == "FRAME":
+                        if not isinstance(arg, int):
                             return False
-                        if has_non_trivial_opcode:
-                            return has_security_relevant_opcode or not skipped_trivial_prefix
-                    offset = pos + 1
-                    while offset < sample_length and sample[offset] in _PROTO0_1_IGNORABLE_TRAILING_BYTES:
-                        offset += 1
-                    skipped_trivial_prefix = True
-                    break
-                if not require_complete:
-                    continue
-                if opcode.name == "FRAME":
-                    if not isinstance(arg, int):
-                        return False
-                    active_frame_end = max(active_frame_end, pos + _PICKLE_FRAME_OPCODE_BYTES + arg)
-                elif opcode.name not in _PROTO0_1_TRIVIAL_LEADING_OPCODES:
-                    has_non_trivial_opcode = True
-                    if opcode.name in _PICKLE_SECURITY_RELEVANT_OPCODES:
-                        has_security_relevant_opcode = True
-            else:
+                        active_frame_end = max(active_frame_end, pos + _PICKLE_FRAME_OPCODE_BYTES + arg)
+                    elif opcode.name not in _PROTO0_1_TRIVIAL_LEADING_OPCODES:
+                        has_non_trivial_opcode = True
+                        if opcode.name in _PICKLE_SECURITY_RELEVANT_OPCODES:
+                            has_security_relevant_opcode = True
+                else:
+                    return False
+            except Exception:
                 return False
-        except Exception:
-            return False
-    return False
+        return False
+
+    return probe
 
 
-# Bind the decision without an extra Python frame at the recursion limit.
-_has_security_relevant_pickle_opcode = functools.partial(_probe_pickle_streams, require_complete=False)
-_has_complete_pickle_stream_without_frame_stop_overrun = functools.partial(_probe_pickle_streams, require_complete=True)
+# Bind each mode once. Both wrappers and functools.partial can cost a
+# recursion level on Python 3.11, changing decisions near the stack limit.
+_has_security_relevant_pickle_opcode = _make_stream_probe(require_complete=False)
+_has_complete_pickle_stream_without_frame_stop_overrun = _make_stream_probe(require_complete=True)
 
 
 def _repeated_trivial_stream_offset(sample: bytes, offset: int) -> int:
