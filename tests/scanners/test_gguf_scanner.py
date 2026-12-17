@@ -2172,6 +2172,25 @@ def test_gguf_metadata_array_strings_after_large_benign_prefix_are_scanned(tmp_p
     assert checks[0].details["evidence_type"] == "remote_fetch"
 
 
+def test_gguf_nested_metadata_preserves_command_priority_and_array_paths(tmp_path: Path) -> None:
+    path = tmp_path / "nested-commands.gguf"
+    first = _encode_gguf_string("model . eval()") + _encode_gguf_string(
+        "exec('x'); sudo -u root timeout --kill-after 2 5s env X=y rm -r --force target"
+    )
+    second = _encode_gguf_string("sudo -u root rm --recursive target") + _encode_gguf_string(
+        "timeout -k=2 3m doas -u user pwsh -Command whoami"
+    )
+    groups = _encode_gguf_array(8, first, 2) + _encode_gguf_array(8, second, 2)
+    _write_gguf_raw_metadata_entries(path, [("commands", 9, _encode_gguf_array(9, groups, 2))])
+
+    checks = _failed_metadata_value_checks(GgufScanner().scan(str(path)))
+
+    assert [(check.details["value_path"], check.details["pattern"]) for check in checks] == [
+        ("[0][1]", "destructive_rm"),
+        ("[1][1]", "shell_command"),
+    ]
+
+
 def test_gguf_nested_metadata_array_strings_are_scanned_without_flagging_benign_urls(tmp_path: Path) -> None:
     path = tmp_path / "nested-string-array.gguf"
     _write_gguf_raw_metadata_entries(

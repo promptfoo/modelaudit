@@ -202,7 +202,7 @@ _GGUF_FETCH_SHORT_OPTIONS_WITH_VALUE = {
     "curl": frozenset("AadeFHKmouxX"),
     "wget": frozenset("OUadhmoux"),
 }
-_GGUF_PYTHON_EXEC_CALLS = ("eval", "exec", "__import__")
+_GGUF_PYTHON_EXEC_CALL = re.compile(r"\b(?:eval|exec|__import__)\s*\(")
 _GGUF_NETWORK_API_PREFILTERS = ("requests", "httpx", "urllib", "urlopen", "urlretrieve", "fetch")
 _GGUF_NETWORK_METHODS = {
     "httpx": ("get", "post", "put", "patch", "delete", "head", "options", "request", "stream"),
@@ -230,6 +230,9 @@ _GGUF_REMOTE_URL_PATTERN = re.compile(r"(?i)\b(?:https?|ftp)://[^\s'\"<>)\]}]+")
 _GGUF_REMOTE_URL_POSITION_LIMIT = 512
 _GGUF_EXECUTION_SINK_COMMANDS = frozenset(
     {"bash", "sh", "zsh", "fish", "cmd", "powershell", "pwsh", "python", "python3", "perl", "ruby", "node"}
+)
+_GGUF_EXECUTION_SINK_TOKEN = re.compile(
+    r"(?<![\w.-])(?:" + "|".join(sorted(_GGUF_EXECUTION_SINK_COMMANDS)) + r")(?![\w.-])"
 )
 _GGUF_DOCUMENTATION_URL_HOSTS = frozenset({"hf.co", "huggingface.co", "www.huggingface.co"})
 _GGUF_SHELL_IFS_PATTERN = re.compile(r"(?i)\$\{ifs(?:[^}]*)?\}|\$ifs\b")
@@ -1244,28 +1247,17 @@ class GgufScanner(BaseScanner):
             output["max_reported_tokenizer_metadata_array_items"] = limit
 
     @staticmethod
-    def _metadata_decode_variants(value: str) -> tuple[str, ...]:
-        variants: list[str] = []
-        current = value
-        for _ in range(3):
-            if current not in variants:
-                variants.append(current)
-            decoded = unquote(current)
-            if decoded == current:
-                break
-            current = decoded
-        if current not in variants:
-            variants.append(current)
-        return tuple(variants)
-
-    @classmethod
-    def _contains_path_traversal(cls, value: str) -> bool:
-        for candidate in cls._metadata_decode_variants(value):
-            if ".." not in candidate:
-                continue
-            normalized = candidate.replace("\\", "/")
-            if normalized == ".." or normalized.startswith("../") or normalized.endswith("/..") or "/../" in normalized:
+    def _contains_path_traversal(value: str) -> bool:
+        # Inspect the original and up to three successive URL decodings.
+        for depth in range(4):
+            if ".." in value and re.search(r"(?:^|[\\/])\.\.(?:[\\/]|\Z)", value):
                 return True
+            if depth == 3 or "%" not in value:
+                break
+            decoded = unquote(value)
+            if decoded == value:
+                break
+            value = decoded
         return False
 
     @staticmethod
@@ -1453,14 +1445,6 @@ class GgufScanner(BaseScanner):
         )
 
     @classmethod
-    def _text_may_contain_execution_sink(cls, value_lower: str) -> bool:
-        for command in _GGUF_EXECUTION_SINK_COMMANDS:
-            for position in cls._iter_substring_positions(value_lower, command):
-                if cls._has_token_boundary(value_lower, position, command):
-                    return True
-        return False
-
-    @classmethod
     def _text_pipes_to_execution_sink(cls, text: str) -> bool:
         for piped_part in text.split("|")[1:]:
             segments = cls._shell_command_segments(piped_part)
@@ -1473,19 +1457,35 @@ class GgufScanner(BaseScanner):
 
     @classmethod
     def _shell_command_index(cls, words: list[str]) -> int:
-        """Find the command after assignments and wrappers such as sudo and timeout."""
+        """Skip assignments and wrapper-specific options, including their operands."""
         index = 0
         while index < len(words):
             word = words[index]
             command = cls._shell_command_name(word)
-            if command == "timeout":
-                index = cls._skip_timeout_prefix_arguments(words, index + 1)
-            elif command in _GGUF_COMMAND_WRAPPERS:
-                index = cls._skip_command_prefix_arguments(command, words, index + 1)
-            elif "=" in word and not word.startswith("-"):
+            if command != "timeout" and command not in _GGUF_COMMAND_WRAPPERS:
+                if "=" not in word or word.startswith("-"):
+                    break
                 index += 1
-            else:
-                break
+                continue
+
+            index += 1
+            while index < len(words):
+                argument = words[index]
+                if argument.startswith("-"):
+                    index += 1
+                    if "=" not in argument and (
+                        (command == "timeout" and argument in _GGUF_TIMEOUT_OPTIONS_WITH_VALUE)
+                        or (command in {"sudo", "doas"} and argument in _GGUF_PREFIX_OPTIONS_WITH_VALUE)
+                    ):
+                        index += 1
+                elif command == "timeout":
+                    if _GGUF_TIMEOUT_DURATION_PATTERN.fullmatch(argument.strip("\"'")):
+                        index += 1
+                    break
+                elif "=" in argument:
+                    index += 1
+                else:
+                    break
         return index
 
     @staticmethod
@@ -1496,85 +1496,23 @@ class GgufScanner(BaseScanner):
         return command.lower()
 
     @staticmethod
-    def _is_destructive_rm_target(word: str) -> bool:
-        target = word.strip("\"'").replace("\\", "/")
-        return bool(target)
-
-    @staticmethod
-    def _rm_option_flags(word: str) -> tuple[bool, bool]:
-        option = word.lower().split("=", 1)[0]
-        if option in {"--recursive", "--force"}:
-            return option == "--recursive", option == "--force"
-        if option.startswith("--"):
-            return False, False
-        short_options = option.lstrip("-")
-        return "r" in short_options, "f" in short_options
-
-    @staticmethod
-    def _is_timeout_duration(word: str) -> bool:
-        return bool(_GGUF_TIMEOUT_DURATION_PATTERN.fullmatch(word.strip("\"'")))
-
-    @classmethod
-    def _skip_timeout_prefix_arguments(cls, words: list[str], index: int) -> int:
-        while index < len(words):
+    def _destructive_rm(words: list[str], start: int) -> bool:
+        recursive = force = target = False
+        for index in range(start, len(words)):
             word = words[index]
-            option = word.split("=", 1)[0]
-            if option in _GGUF_TIMEOUT_OPTIONS_WITH_VALUE:
-                index += 1 if "=" in word else 2
-                continue
-            if word.startswith("-"):
-                index += 1
-                continue
-            if cls._is_timeout_duration(word):
-                return index + 1
-            return index
-        return index
-
-    @staticmethod
-    def _skip_command_prefix_arguments(command_name: str, words: list[str], index: int) -> int:
-        while index < len(words):
-            word = words[index]
-            option = word.split("=", 1)[0]
-            if word.startswith("-"):
-                if command_name in {"sudo", "doas"} and option in _GGUF_PREFIX_OPTIONS_WITH_VALUE:
-                    index += 1 if "=" in word else 2
-                    continue
-                index += 1
-                continue
-            if "=" in word:
-                index += 1
-                continue
-            break
-        return index
-
-    @classmethod
-    def _destructive_rm_segment(cls, words: list[str]) -> bool:
-        index = cls._shell_command_index(words)
-        if index >= len(words) or cls._shell_command_name(words[index]) != "rm":
-            return False
-
-        has_recursive = False
-        has_force = False
-        has_target = False
-        index += 1
-        while index < len(words):
-            word = words[index]
-            if word.startswith("-"):
-                option_recursive, option_force = cls._rm_option_flags(word)
-                has_recursive = has_recursive or option_recursive
-                has_force = has_force or option_force
+            if not word.startswith("-"):
+                target |= bool(word.strip("\"'"))
             else:
-                has_target = has_target or cls._is_destructive_rm_target(word)
-            index += 1
-
-        return has_recursive and has_force and has_target
-
-    @classmethod
-    def _destructive_rm_pattern(cls, value: str) -> bool:
-        value_lower = value.lower()
-        if "rm" not in value_lower:
-            return False
-        return any(cls._destructive_rm_segment(segment) for segment in cls._shell_command_segments(value_lower))
+                option = word.partition("=")[0]
+                if option.startswith("--"):
+                    recursive |= option == "--recursive"
+                    force |= option == "--force"
+                else:
+                    recursive |= "r" in option
+                    force |= "f" in option
+            if recursive and force and target:
+                return True
+        return False
 
     @staticmethod
     def _iter_substring_positions(value: str, needle: str) -> Iterable[int]:
@@ -1587,57 +1525,48 @@ class GgufScanner(BaseScanner):
             start = position + 1
 
     @staticmethod
-    def _previous_nonspace_character(value: str, position: int) -> str:
-        index = position - 1
-        while index >= 0 and value[index].isspace():
-            index -= 1
-        return value[index] if index >= 0 else ""
-
-    @staticmethod
     def _next_nonspace_position(value: str, position: int) -> int:
         index = position
         while index < len(value) and value[index].isspace():
             index += 1
         return index
 
-    @staticmethod
-    def _has_python_identifier_boundary(value: str, position: int, token: str) -> bool:
-        before = value[position - 1] if position else ""
-        after_position = position + len(token)
-        after = value[after_position] if after_position < len(value) else ""
-        if before and (before.isalnum() or before == "_"):
-            return False
-        return not (after and (after.isalnum() or after == "_"))
-
-    @classmethod
-    def _standalone_python_exec_call_pattern(cls, value: str) -> str | None:
-        value_lower = value.lower()
-        for call_name in _GGUF_PYTHON_EXEC_CALLS:
-            for position in cls._iter_substring_positions(value_lower, call_name):
-                if not cls._has_python_identifier_boundary(value_lower, position, call_name):
-                    continue
-                if cls._previous_nonspace_character(value_lower, position) == ".":
-                    continue
-                open_position = cls._next_nonspace_position(value_lower, position + len(call_name))
-                if open_position < len(value_lower) and value_lower[open_position] == "(":
-                    return "python_command_api"
-        return None
-
     @classmethod
     def _command_pattern(cls, value: str) -> str | None:
-        if cls._destructive_rm_pattern(value):
-            return "destructive_rm"
-        value_lower = value.lower()
-        if not any(marker in value_lower for marker in _GGUF_METADATA_COMMAND_API_PREFILTERS) and not (
-            cls._text_may_contain_execution_sink(value_lower)
-        ):
+        lowered = value.lower()
+        check_api = any(marker in lowered for marker in _GGUF_METADATA_COMMAND_API_PREFILTERS) or bool(
+            _GGUF_EXECUTION_SINK_TOKEN.search(lowered)
+        )
+        # Parse each segment once. Destructive removal takes priority over all
+        # other matches, then explicit API signatures, then shell options.
+        check_rm = "rm" in lowered
+        check_shell = check_api and any(command in lowered for command in _GGUF_EXECUTION_SINK_COMMANDS)
+        shell_command = False
+        if check_rm or check_shell:
+            for words in cls._shell_command_segments(lowered):
+                index = cls._shell_command_index(words)
+                if index + 1 >= len(words):
+                    continue
+                command = cls._shell_command_name(words[index])
+                if check_rm and command == "rm" and cls._destructive_rm(words, index + 1):
+                    return "destructive_rm"
+                if check_shell and command in _GGUF_EXECUTION_SINK_COMMANDS:
+                    shell_command |= cls._shell_execution_payload_option(command, words[index + 1])
+        if not check_api:
             return None
         for pattern_name, pattern in _GGUF_METADATA_COMMAND_PATTERNS:
             if pattern.search(value):
                 return pattern_name
-        if cls._shell_execution_command_pattern(value):
+        if shell_command:
             return "shell_command"
-        return cls._standalone_python_exec_call_pattern(value)
+        for match in _GGUF_PYTHON_EXEC_CALL.finditer(lowered):
+            # Ignore method calls, including whitespace after the dot.
+            index = match.start() - 1
+            while index >= 0 and lowered[index].isspace():
+                index -= 1
+            if index < 0 or lowered[index] != ".":
+                return "python_command_api"
+        return None
 
     @staticmethod
     def _shell_execution_payload_option(command: str, word: str) -> bool:
@@ -1646,27 +1575,10 @@ class GgufScanner(BaseScanner):
             return option in {"/c", "-c", "-command", "-encodedcommand"}
         return option in {"-c", "-e"}
 
-    @classmethod
-    def _shell_execution_command_pattern(cls, value: str) -> bool:
-        value_lower = value.lower()
-        if not any(command in value_lower for command in _GGUF_EXECUTION_SINK_COMMANDS):
-            return False
-
-        for segment in cls._shell_command_segments(value_lower):
-            index = cls._shell_command_index(segment)
-            if index + 1 < len(segment):
-                command_name = cls._shell_command_name(segment[index])
-                if command_name in _GGUF_EXECUTION_SINK_COMMANDS and cls._shell_execution_payload_option(
-                    command_name,
-                    segment[index + 1],
-                ):
-                    return True
-        return False
-
     @staticmethod
     def _is_remote_url_token(word: str) -> bool:
         token = word.strip("\"'<>[]{}(),")
-        return any(token.lower().startswith(scheme) for scheme in _GGUF_REMOTE_URL_SCHEMES)
+        return token.lower().startswith(_GGUF_REMOTE_URL_SCHEMES)
 
     @classmethod
     def _shell_url_variable_name(cls, word: str) -> str | None:
@@ -1866,15 +1778,10 @@ class GgufScanner(BaseScanner):
     def _remote_url_assignments_truncated_before(assignments: _GgufRemoteUrlAssignments, position: int) -> bool:
         return assignments.truncated_after_position is not None and assignments.truncated_after_position < position
 
-    @classmethod
-    def _argument_window_uses_variable(cls, argument_window: str, names: set[str]) -> bool:
-        for name in names:
-            if not name:
-                continue
-            for position in cls._iter_substring_positions(argument_window, name):
-                if cls._has_token_boundary(argument_window, position, name):
-                    return True
-        return False
+    @staticmethod
+    def _argument_window_uses_variable(argument_window: str, names: set[str]) -> bool:
+        # Match whole tokens using the same boundaries as network API names.
+        return any(match[0] in names for match in re.finditer(r"[\w.-]+", argument_window))
 
     @classmethod
     def _argument_window_variable_names(cls, argument_window: str) -> set[str]:
@@ -2155,7 +2062,7 @@ class GgufScanner(BaseScanner):
 
         return not (
             "|" in value
-            and cls._text_may_contain_execution_sink(value_lower)
+            and _GGUF_EXECUTION_SINK_TOKEN.search(value_lower) is not None
             and cls._text_pipes_to_execution_sink(value)
         )
 
@@ -2187,19 +2094,23 @@ class GgufScanner(BaseScanner):
             evidence.append({"evidence_type": "remote_fetch", "pattern": fetch})
         return evidence
 
-    @classmethod
-    def _iter_metadata_strings(cls, value: Any) -> Iterable[tuple[str, str]]:
-        stack: list[tuple[str, Any]] = [("", value)]
-        while stack:
-            path, current = stack.pop()
-            if isinstance(current, str):
-                yield path, current
-                continue
-            if isinstance(current, list):
-                for index in range(len(current) - 1, -1, -1):
-                    item = current[index]
-                    item_path = f"{path}[{index}]" if path else f"[{index}]"
-                    stack.append((item_path, item))
+    @staticmethod
+    def _iter_metadata_strings(value: Any) -> Iterable[tuple[str, str]]:
+        if isinstance(value, str):
+            yield "", value
+        elif isinstance(value, list):
+            # Retain one iterator per level, even for million-item tokenizer arrays.
+            stack = [("", enumerate(value))]
+            while stack:
+                path, items = stack[-1]
+                for index, item in items:
+                    if isinstance(item, str):
+                        yield f"{path}[{index}]", item
+                    elif isinstance(item, list):
+                        stack.append((f"{path}[{index}]", enumerate(item)))
+                        break
+                else:
+                    stack.pop()
 
     def _report_metadata_value_security_checks(self, key: str, value: Any, result: ScanResult) -> None:
         if self._is_inert_tokenizer_array_key(key, value):
