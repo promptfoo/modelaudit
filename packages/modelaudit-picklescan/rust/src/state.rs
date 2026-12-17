@@ -3,6 +3,7 @@ use pyo3::types::{IntoPyDict, PyDict, PyList};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::expansion::{
@@ -31,8 +32,8 @@ use crate::options::{deadline_from_timeout, ScanOptions};
 use crate::policy::{callable_severity, global_import_is_allowlisted, global_severity};
 use crate::post_budget::post_budget_global_matches;
 use crate::report::{
-    detail_bool, detail_string, detail_usize, notice_to_detail_value, scan_error_to_detail_value,
-    text_field, Detail, DetailValue, Finding, FindingDedupeKey, Notice, NoticeDedupeKey, ScanError,
+    detail_string, detail_usize, notice_to_detail_value, scan_error_to_detail_value, text_field,
+    Detail, DetailValue, Finding, FindingDedupeKey, Notice, NoticeDedupeKey, ScanError,
 };
 use crate::stack::{
     collapse_tuple_values, is_known_pytorch_storage_global, operand_preview,
@@ -256,18 +257,21 @@ fn global_ref_details(
 }
 
 type ImportReferenceDedupeKey = (String, String, String);
-type CallableInvocationDedupeKey = (
-    String,
-    String,
-    String,
-    Option<usize>,
-    Option<usize>,
-    Option<usize>,
-    Option<bool>,
-    Option<Vec<String>>,
-    Option<bool>,
-    Option<bool>,
-);
+// Keep the ordered evidence and the deduplication index on the same key.
+// Recovered streams can then merge records without parsing report fields.
+#[derive(PartialEq, Eq, Hash)]
+struct InvocationKey {
+    module: String,
+    name: String,
+    opcode: &'static str,
+    getattr_positions: Option<(usize, usize)>,
+    positional_arg_count: Option<usize>,
+    build_uses_slot_state: Option<bool>,
+    keyword_arg_names: Option<Vec<String>>,
+    template_receiver_state_unmodified: Option<bool>,
+    template_mapping_callbacks_complete: Option<bool>,
+}
+type RecordedInvocation = (Arc<InvocationKey>, Vec<Detail>);
 type PendingGlobalImportFinding = (String, usize, Vec<Detail>);
 
 fn detail_value_content_bytes(value: &DetailValue) -> usize {
@@ -486,8 +490,8 @@ pub(crate) struct ScanState<'a> {
     protocols: Vec<i64>,
     import_references: Vec<Vec<Detail>>,
     import_reference_keys: HashSet<ImportReferenceDedupeKey>,
-    callable_invocations: Vec<Vec<Detail>>,
-    callable_invocation_keys: HashSet<CallableInvocationDedupeKey>,
+    callable_invocations: Vec<RecordedInvocation>,
+    callable_invocation_keys: HashSet<Arc<InvocationKey>>,
     template_receiver_may_have_mutated: bool,
     template_execution_may_be_unmodeled: bool,
     non_allowlisted_global_imports: Vec<PendingGlobalImportFinding>,
@@ -5073,28 +5077,21 @@ impl<'a> ScanState<'a> {
             }
             self.template_receiver_may_have_mutated = true;
         }
-        let dedupe_key = (
-            invocation.reference.module.clone(),
-            invocation.reference.name.clone(),
-            invocation.op_name.to_string(),
-            is_builtin_getattr_reference(&invocation.reference)
-                .then_some(invocation.reference.position),
-            is_builtin_getattr_reference(&invocation.reference)
-                .then_some(invocation.opcode_position),
-            invocation.positional_arg_count,
-            invocation.build_uses_slot_state,
-            invocation.keyword_arg_names.clone(),
+        let key = InvocationKey {
+            module: invocation.reference.module.clone(),
+            name: invocation.reference.name.clone(),
+            opcode: invocation.op_name,
+            getattr_positions: is_builtin_getattr_reference(&invocation.reference)
+                .then_some((invocation.reference.position, invocation.opcode_position)),
+            positional_arg_count: invocation.positional_arg_count,
+            build_uses_slot_state: invocation.build_uses_slot_state,
+            keyword_arg_names: invocation.keyword_arg_names.clone(),
             template_receiver_state_unmodified,
             template_mapping_callbacks_complete,
-        );
-        if self.callable_invocation_keys.contains(&dedupe_key) {
+        };
+        if !self.accepts_invocation(&key) {
             return;
         }
-        if self.callable_invocations.len() >= MAX_IMPORT_REFERENCES {
-            self.record_callable_invocations_truncated_notice();
-            return;
-        }
-        self.callable_invocation_keys.insert(dedupe_key);
 
         let mut details = global_ref_details(
             &invocation.reference,
@@ -5155,7 +5152,23 @@ impl<'a> ScanState<'a> {
         ) {
             details.extend(static_getattr_reconstruction_details(&reconstruction));
         }
-        self.callable_invocations.push(details);
+        self.store_invocation(Arc::new(key), details);
+    }
+
+    fn accepts_invocation(&mut self, key: &InvocationKey) -> bool {
+        if self.callable_invocation_keys.contains(key) {
+            return false;
+        }
+        if self.callable_invocations.len() >= MAX_IMPORT_REFERENCES {
+            self.record_callable_invocations_truncated_notice();
+            return false;
+        }
+        true
+    }
+
+    fn store_invocation(&mut self, key: Arc<InvocationKey>, details: Vec<Detail>) {
+        self.callable_invocation_keys.insert(Arc::clone(&key));
+        self.callable_invocations.push((key, details));
     }
 
     fn mark_non_allowlisted_global_invoked(&mut self, invocation: &CallableInvocation) {
@@ -5971,80 +5984,17 @@ impl<'a> ScanState<'a> {
 
     fn merge_follow_on_callable_invocations(
         &mut self,
-        follow_on_invocations: Vec<Vec<Detail>>,
+        follow_on_invocations: Vec<RecordedInvocation>,
         follow_on_invocations_truncated: bool,
     ) {
         if follow_on_invocations_truncated {
             self.record_callable_invocations_truncated_notice();
         }
-        for invocation in follow_on_invocations {
-            let Some(invocation_key) = Self::callable_invocation_detail_key(&invocation) else {
-                continue;
-            };
-            if self.callable_invocation_keys.contains(&invocation_key) {
-                continue;
+        for (key, details) in follow_on_invocations {
+            if !key.module.is_empty() && !key.name.is_empty() && self.accepts_invocation(&key) {
+                self.store_invocation(key, details);
             }
-            if self.callable_invocations.len() >= MAX_IMPORT_REFERENCES {
-                self.record_callable_invocations_truncated_notice();
-                continue;
-            }
-            self.callable_invocation_keys.insert(invocation_key);
-            self.callable_invocations.push(invocation);
         }
-    }
-
-    fn callable_invocation_detail_key(details: &[Detail]) -> Option<CallableInvocationDedupeKey> {
-        let module = detail_string(details, "module").unwrap_or_default();
-        let name = detail_string(details, "name").unwrap_or_default();
-        if module.is_empty() || name.is_empty() {
-            return None;
-        }
-        let opcode = detail_string(details, "opcode")?;
-        let global_position = matches!(
-            (module.as_str(), name.as_str()),
-            ("builtins" | "__builtin__" | "__builtins__", "getattr")
-        )
-        .then(|| detail_usize(details, "global_position"))
-        .flatten();
-        let opcode_position = matches!(
-            (module.as_str(), name.as_str()),
-            ("builtins" | "__builtin__" | "__builtins__", "getattr")
-        )
-        .then(|| detail_usize(details, "opcode_position"))
-        .flatten();
-        let positional_arg_count = detail_usize(details, "positional_arg_count");
-        let build_uses_slot_state = detail_bool(details, "build_uses_slot_state");
-        let keyword_arg_names = details.iter().find_map(|(key, value)| {
-            if *key != "keyword_arg_names" {
-                return None;
-            }
-            let DetailValue::List(values) = value else {
-                return None;
-            };
-            values
-                .iter()
-                .map(|value| match value {
-                    DetailValue::String(value) => Some(value.clone()),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()
-        });
-        let template_receiver_state_unmodified =
-            detail_bool(details, "template_receiver_state_unmodified");
-        let template_mapping_callbacks_complete =
-            detail_bool(details, "template_mapping_callbacks_complete");
-        Some((
-            module,
-            name,
-            opcode,
-            global_position,
-            opcode_position,
-            positional_arg_count,
-            build_uses_slot_state,
-            keyword_arg_names,
-            template_receiver_state_unmodified,
-            template_mapping_callbacks_complete,
-        ))
     }
 
     fn finalize_verdict(&mut self) {
@@ -6120,7 +6070,7 @@ impl<'a> ScanState<'a> {
         // Serialize only the final report-wide proof, never an earlier true
         // snapshot that a later opaque or recovered segment invalidated.
         let template_execution_complete = self.template_execution_is_complete();
-        for invocation in &self.callable_invocations {
+        for (_, invocation) in &self.callable_invocations {
             let details = invocation.into_py_dict(py)?;
             details.set_item("template_execution_complete", template_execution_complete)?;
             callable_invocations.append(details)?;
@@ -6293,7 +6243,7 @@ mod tests {
         let names: Vec<_> = scan
             .callable_invocations
             .iter()
-            .filter_map(|call| detail_string(call, "import_reference"))
+            .filter_map(|(_, call)| detail_string(call, "import_reference"))
             .collect();
         assert_eq!(names, ["re.sub", "builtins.help"]);
     }
@@ -6342,7 +6292,7 @@ mod tests {
                 b"R\x940h\x00cbuiltins\niter\ncbuiltins\nhelp\n\x8c\x04stop\x86R\x86R.",
             );
             let scan = run_test_scan("factoryless-defaultdict-ior.pkl", &payload, &options);
-            assert!(scan.callable_invocations.iter().any(|details| {
+            assert!(scan.callable_invocations.iter().any(|(_, details)| {
                 detail_string(details, "module").as_deref() == Some("builtins")
                     && detail_string(details, "name").as_deref() == Some("help")
                     && detail_usize(details, "positional_arg_count") == Some(0)
@@ -6459,6 +6409,7 @@ mod tests {
                 let invocation = scan
                     .callable_invocations
                     .iter()
+                    .map(|(_, details)| details)
                     .find(|details| detail_string(details, "name").as_deref() == Some(method))
                     .expect("Template invocation");
                 assert!(invocation.iter().any(|(key, value)| {
@@ -6466,7 +6417,7 @@ mod tests {
                         && matches!(value, DetailValue::Bool(proven) if *proven != *lookup)
                 }));
                 assert_ne!(scan.template_execution_is_complete(), *lookup);
-                let help = scan.callable_invocations.iter().any(|details| {
+                let help = scan.callable_invocations.iter().any(|(_, details)| {
                     detail_string(details, "module").as_deref() == Some("builtins")
                         && detail_string(details, "name").as_deref() == Some("help")
                 });
@@ -6491,6 +6442,7 @@ mod tests {
             let invocation = scan
                 .callable_invocations
                 .iter()
+                .map(|(_, details)| details)
                 .find(|details| {
                     detail_string(details, "name").as_deref() == Some("Template.safe_substitute")
                 })
@@ -6565,7 +6517,7 @@ mod tests {
                 assert!(!scan.template_execution_is_complete());
                 for name in ["str", "Template.substitute"] {
                     assert!(
-                        scan.callable_invocations.iter().any(|details| {
+                        scan.callable_invocations.iter().any(|(_, details)| {
                             detail_string(details, "name").as_deref() == Some(name)
                         }),
                         "both report segments must be analyzed: {name}"
@@ -6626,8 +6578,9 @@ mod tests {
         assert!(scan.template_execution_may_be_unmodeled);
         assert_eq!(scan.callable_invocations.len(), 1);
         scan.template_execution_may_be_unmodeled = false;
+        let existing = scan.callable_invocations[0].clone();
         scan.callable_invocations
-            .resize(MAX_IMPORT_REFERENCES, Vec::new());
+            .resize(MAX_IMPORT_REFERENCES, existing);
         let mut distinct = invocation;
         distinct.reference.name = "repr".to_string();
         scan.push_callable_invocation(&distinct);
@@ -6705,17 +6658,20 @@ mod tests {
 
         invocation.args[1] = factoryless_defaultdict();
         scan.push_callable_invocation(&invocation);
-        let complete = scan.callable_invocations[0].clone();
-        let mut incomplete = complete.clone();
-        for (name, value) in &mut incomplete {
-            if *name == "template_mapping_callbacks_complete" {
-                *value = DetailValue::Bool(false);
-            }
+        // Isolate the mapping proof from receiver history across two streams.
+        let mut other = new_test_scan("template-unproven", b"", &options);
+        invocation.args[1] = StackValue::Other;
+        other.push_callable_invocation(&invocation);
+        scan.merge_follow_on_callable_invocations(other.callable_invocations, false);
+        assert_eq!(scan.callable_invocations.len(), 2);
+        for ((key, details), proven) in scan.callable_invocations.iter().zip([true, false]) {
+            assert_eq!(key.template_receiver_state_unmodified, Some(true));
+            assert_eq!(key.template_mapping_callbacks_complete, Some(proven));
+            assert_eq!(
+                crate::report::detail_bool(details, "template_mapping_callbacks_complete"),
+                Some(proven)
+            );
         }
-        assert_ne!(
-            ScanState::callable_invocation_detail_key(&complete),
-            ScanState::callable_invocation_detail_key(&incomplete),
-        );
     }
 
     fn encoded_probe_limit_decoy_literal() -> String {
@@ -7131,7 +7087,7 @@ mod tests {
         );
         let scan = run_test_scan("replaced-alias.pkl", &payload, &options);
         assert_eq!(scan.status, ScanStatus::Complete);
-        assert!(scan.callable_invocations.iter().any(|details| {
+        assert!(scan.callable_invocations.iter().any(|(_, details)| {
             detail_string(details, "module").as_deref() == Some("os")
                 && detail_string(details, "name").as_deref() == Some("system")
                 && detail_usize(details, "positional_arg_count") == Some(0)
@@ -7771,6 +7727,7 @@ mod tests {
         let invocation = scan
             .callable_invocations
             .iter()
+            .map(|(_, details)| details)
             .find(|details| detail_string(details, "opcode").as_deref() == Some("NEWOBJ_EX"))
             .expect("NEWOBJ_EX should emit callable metadata");
         assert!(invocation.iter().any(|(key, value)| {

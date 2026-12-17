@@ -98,6 +98,7 @@ pub(crate) fn detail_usize(details: &[Detail], key: &str) -> Option<usize> {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn detail_bool(details: &[Detail], key: &str) -> Option<bool> {
     details.iter().find_map(|(name, value)| match value {
         DetailValue::Bool(value) if *name == key => Some(*value),
