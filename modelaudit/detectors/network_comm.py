@@ -1185,21 +1185,20 @@ def _redact_network_evidence(text: str) -> str:
     return redact_evidence_string(safe_urls, max_chars=None)
 
 
-def _url_is_likely_call_endpoint(data: bytes, match_end: int, url_start: int) -> bool:
-    cursor = match_end
-    while cursor < url_start and data[cursor : cursor + 1] in {b" ", b"\t", b"\r", b"\n"}:
-        cursor += 1
-    if cursor >= url_start or data[cursor : cursor + 1] != b"(":
-        return False
+def _call_endpoint(prefix: bytes, *, bare: bool) -> bool:
+    """Bare hosts must be in the first argument. URLs can also be later literal arguments."""
+    if not bare:
+        prefix = prefix.lstrip(b" \t\r\n")
+        if not prefix.startswith(b"("):
+            return False
 
     paren_depth = 0
     bracket_depth = 0
     brace_depth = 0
     quote: int | None = None
     escaped = False
-    current_argument_start = cursor + 1
-    for index in range(cursor, url_start):
-        byte = data[index]
+    current_argument_start = 1
+    for index, byte in enumerate(prefix):
         if quote is not None:
             if escaped:
                 escaped = False
@@ -1225,12 +1224,18 @@ def _url_is_likely_call_endpoint(data: bytes, match_end: int, url_start: int) ->
         elif byte == ord("}"):
             brace_depth -= 1
         elif byte == ord(",") and paren_depth == 1 and bracket_depth == 0 and brace_depth == 0:
+            if bare:
+                return False
             current_argument_start = index + 1
+        elif bare and (byte in b"#\n\r" or (paren_depth == 0 and not chr(byte).isspace())):
+            return False
 
+    if bare:
+        return paren_depth >= 1 and bracket_depth >= 0 and brace_depth >= 0
     if paren_depth != 1 or bracket_depth != 0 or brace_depth != 0:
         return False
 
-    argument_prefix = data[current_argument_start:url_start].strip()
+    argument_prefix = prefix[current_argument_start:].strip()
     if b"#" in argument_prefix:
         return False
     string_prefix = rb"(?:[rRuUbBfF]{0,3})?(?:\"\"\"|'''|[\"'])"
@@ -1239,24 +1244,12 @@ def _url_is_likely_call_endpoint(data: bytes, match_end: int, url_start: int) ->
     return re.fullmatch(rb"(?i:(?:url|uri|endpoint))\s*=\s*" + string_prefix, argument_prefix) is not None
 
 
-def _is_url_associated_with_match(
-    data: bytes,
-    *,
-    match_start: int,
-    match_end: int,
-    url_start: int,
-    url_end: int,
-) -> bool:
-    if url_start <= match_start and match_end <= url_end:
-        return True
-    if url_start < match_end:
-        return False
-    if _url_is_likely_call_endpoint(data, match_end, url_start):
-        return True
-    assignment_prefix = data[match_end:url_start]
-    return _URL_ASSIGNMENT_PREFIX_PATTERN.fullmatch(
-        assignment_prefix
-    ) is not None or _is_structured_assignment_endpoint_prefix(assignment_prefix)
+def _endpoint_follows_match(prefix: bytes, *, bare: bool) -> bool:
+    return (
+        _call_endpoint(prefix, bare=bare)
+        or (not bare and _URL_ASSIGNMENT_PREFIX_PATTERN.fullmatch(prefix) is not None)
+        or _is_structured_assignment_endpoint_prefix(prefix)
+    )
 
 
 def _is_structured_assignment_endpoint_prefix(prefix: bytes) -> bool:
@@ -1293,64 +1286,6 @@ def _is_structured_assignment_endpoint_prefix(prefix: bytes) -> bool:
     return True
 
 
-def _is_first_call_argument_endpoint(data: bytes, call_end: int, endpoint_start: int) -> bool:
-    """Return whether an endpoint occurs inside the first argument of the matched call."""
-    prefix = data[call_end:endpoint_start]
-    paren_depth = 0
-    bracket_depth = 0
-    brace_depth = 0
-    quote: int | None = None
-    escaped = False
-
-    for byte in prefix:
-        if quote is not None:
-            if escaped:
-                escaped = False
-            elif byte == ord("\\"):
-                escaped = True
-            elif byte == quote:
-                quote = None
-            continue
-        if byte in {ord("'"), ord('"')}:
-            quote = byte
-        elif byte == ord("("):
-            paren_depth += 1
-        elif byte == ord(")"):
-            paren_depth -= 1
-            if paren_depth <= 0:
-                return False
-        elif byte == ord("["):
-            bracket_depth += 1
-        elif byte == ord("]"):
-            bracket_depth -= 1
-        elif byte == ord("{"):
-            brace_depth += 1
-        elif byte == ord("}"):
-            brace_depth -= 1
-        elif (
-            byte == ord("#")
-            or byte in {ord("\n"), ord("\r")}
-            or (byte == ord(",") and paren_depth == 1 and bracket_depth == 0 and brace_depth == 0)
-            or (paren_depth == 0 and not chr(byte).isspace())
-        ):
-            return False
-
-    return paren_depth >= 1 and bracket_depth >= 0 and brace_depth >= 0
-
-
-def _is_bare_endpoint_associated_with_match(
-    data: bytes,
-    *,
-    match_end: int,
-    endpoint_start: int,
-) -> bool:
-    if endpoint_start < match_end:
-        return False
-    if _is_first_call_argument_endpoint(data, match_end, endpoint_start):
-        return True
-    return _is_structured_assignment_endpoint_prefix(data[match_end:endpoint_start])
-
-
 def _bare_endpoint_with_optional_port(data: bytes, endpoint_start: int, endpoint_end: int, scan_end: int) -> str:
     endpoint = data[endpoint_start:endpoint_end].decode("utf-8", errors="ignore")
     port_match = _BARE_PORT_SUFFIX_PATTERN.match(data[endpoint_end : min(scan_end, endpoint_end + 32)])
@@ -1371,12 +1306,9 @@ def _redacted_snippet_for_match(data: bytes, match_start: int, match_end: int, *
         uri_spans.append((url_match.start(), url_match.end()))
         trimmed_url = _trim_matched_source_url(data, url_match)
         trimmed_url_end = url_match.start() + len(trimmed_url.encode("utf-8"))
-        if not _is_url_associated_with_match(
-            data,
-            match_start=match_start,
-            match_end=match_end,
-            url_start=url_match.start(),
-            url_end=trimmed_url_end,
+        start = url_match.start()
+        if not (start <= match_start and match_end <= trimmed_url_end) and (
+            start < match_end or not _endpoint_follows_match(data[match_end:start], bare=False)
         ):
             continue
         for nested_url in _decoded_nested_urls(trimmed_url):
@@ -1397,13 +1329,9 @@ def _redacted_snippet_for_match(data: bytes, match_start: int, match_end: int, *
         for endpoint_match in pattern.finditer(data, scan_start, scan_end)
     )
     for endpoint_start, endpoint_end, endpoint in bare_endpoint_matches:
-        if any(uri_start <= endpoint_start < uri_end for uri_start, uri_end in uri_spans):
+        if endpoint_start < match_end or _containing_span(uri_spans, endpoint_start) is not None:
             continue
-        if not _is_bare_endpoint_associated_with_match(
-            data,
-            match_end=match_end,
-            endpoint_start=endpoint_start,
-        ):
+        if not _endpoint_follows_match(data[match_end:endpoint_start], bare=True):
             continue
         if (
             _is_match_redacted_from_url(data, endpoint_start, endpoint)
@@ -1469,7 +1397,7 @@ def _match_starts_inside_percent_escape(data: bytes, match_start: int) -> bool:
     return int(data[match_start : match_start + 2], 16) in b"/=?&#;:@,'\" \t\r\n"
 
 
-_Span = TypeVar("_Span", tuple[int, int], tuple[int, int, str])
+_Span = TypeVar("_Span", tuple[int, int], tuple[int, int, str], tuple[int, int, bool])
 _SPAN_START = itemgetter(0)
 
 
@@ -2134,23 +2062,6 @@ def _is_doc_only_network_reference(
     if not has_prose_marker:
         return False
     return (metadata_context and word_count >= 4) or word_count >= 6
-
-
-def _is_official_readme_sample_image_request(
-    data: bytes,
-    *,
-    match_index: int,
-    context: str,
-    fence_cache: list[tuple[int, int, bool]],
-) -> bool:
-    """Consult only the scan's bounded index. Missing or unvalidated examples never suppress a finding."""
-    if not _is_readme_image_example_context(context):
-        return False
-    index = bisect_right(fence_cache, (match_index, len(data), True)) - 1
-    if index < 0:
-        return False
-    start, end, safe = fence_cache[index]
-    return start <= match_index < end and safe
 
 
 def _index_official_readme_sample_image_fences(
@@ -5695,13 +5606,11 @@ class NetworkCommDetector:
                 onnx_metadata_context=self._onnx_metadata is not None,
             ):
                 continue
-            if allow_image_example and _is_official_readme_sample_image_request(
-                data,
-                match_index=index,
-                context=context,
-                fence_cache=self._official_readme_image_fences,
-            ):
-                continue
+            if allow_image_example and _is_readme_image_example_context(context):
+                # Only the bounded index of validated README examples can suppress a hit.
+                fence = _containing_span(self._official_readme_image_fences, index)
+                if fence is not None and fence[2]:
+                    continue
             return index
         return None
 
