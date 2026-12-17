@@ -69,44 +69,54 @@ pub(crate) fn post_budget_global_matches(
     };
     record_post_budget_opcode_stream(tail, payload, initial_stack, initial_memo, &mut sink);
 
-    for index in 0..tail.len() {
-        match tail[index..] {
-            [b'c' | b'i', ..] => record_post_budget_module_name_pair(tail, index + 1, &mut sink),
-            [0x82, _, ..] | [0x83, _, _, ..] | [0x84, _, _, _, _, ..] => {
-                record_post_budget_extension_ref(tail, index, &mut sink)
+    // Raw GLOBAL and INST candidates on one line share their name and
+    // both delimiters. Advance only when a marker needs another line.
+    let mut ends = tail
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| (b == b'\n').then_some(i))
+        .peekable();
+    let mut mid = 0;
+    let mut module_line = "";
+    let mut name = "";
+    for (index, &byte) in tail.iter().enumerate() {
+        match byte {
+            b'c' | b'i' => {
+                let start = index + 1;
+                if index >= mid {
+                    mid = ends.find(|&pos| pos > index).unwrap_or(tail.len());
+                    name = ends
+                        .peek()
+                        .and_then(|&end| std::str::from_utf8(&tail[mid + 1..end]).ok())
+                        .unwrap_or("");
+                    // A marker after invalid bytes may still begin a valid reference.
+                    module_line = tail[start..mid]
+                        .utf8_chunks()
+                        .last()
+                        .filter(|chunk| chunk.invalid().is_empty())
+                        .map_or("", |chunk| chunk.valid());
+                }
+                if name.is_empty() || start == mid || start < mid - module_line.len() {
+                    continue;
+                }
+                // The byte before start is ASCII, so this is a character boundary.
+                let module = &module_line[start - (mid - module_line.len())..];
+                let Some(severity) = post_budget_global_severity(module, name) else {
+                    continue;
+                };
+                let (found, inserted) =
+                    sink.get_or_insert(module, name, sink.absolute_position(start), severity);
+                // Don't change a structured match's proximity on a raw duplicate.
+                if inserted {
+                    found.reduce_proximate =
+                        has_reduce_class_byte_nearby(tail, mid + name.len() + 2);
+                }
             }
+            0x82..=0x84 => record_post_budget_extension_ref(tail, index, &mut sink),
             _ => {}
         }
     }
-
     sink.matches
-}
-
-fn record_post_budget_module_name_pair(
-    tail: &[u8],
-    module_start: usize,
-    sink: &mut PostBudgetMatches,
-) {
-    let mut fields = tail[module_start..].splitn(3, |&byte| byte == b'\n');
-    let (Some(module), Some(name), Some(rest)) = (fields.next(), fields.next(), fields.next())
-    else {
-        return;
-    };
-    let (Ok(module), Ok(name)) = (std::str::from_utf8(module), std::str::from_utf8(name)) else {
-        return;
-    };
-    if module.is_empty() || name.is_empty() {
-        return;
-    }
-    let Some(severity) = post_budget_global_severity(module, name) else {
-        return;
-    };
-    let (found, inserted) =
-        sink.get_or_insert(module, name, sink.absolute_position(module_start), severity);
-    if inserted {
-        // The raw sweep leaves the structured match's proximity unchanged on a duplicate.
-        found.reduce_proximate = has_reduce_class_byte_nearby(tail, tail.len() - rest.len());
-    }
 }
 
 fn post_budget_owned_stack_value(value: &StackValue, payload: &[u8]) -> StackValue {
@@ -378,4 +388,38 @@ fn has_reduce_class_byte_nearby(tail: &[u8], start: usize) -> bool {
     tail[start..end]
         .iter()
         .any(|byte| POST_BUDGET_REDUCE_BYTES.contains(byte))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_lines_preserve_offsets_and_interleaved_extensions_after_stop() {
+        let tail = b".\xffcos\nsystem\n\x82\x0ai__main__\nf\nc\nignored\ncos\nsystem";
+        let matches = post_budget_global_matches(tail, 100, tail, &[], &HashMap::new());
+        let observed: Vec<_> = matches
+            .iter()
+            .map(|m| (m.position, m.module.as_str(), m.name.as_str()))
+            .collect();
+        assert_eq!(
+            observed,
+            [
+                (103, "os", "system"),
+                (113, "copyreg.extension", "code_10"),
+                (116, "__main__", "f")
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_markers_in_an_unterminated_tail_do_not_hide_extensions() {
+        let mut tail = b".\n".to_vec();
+        tail.extend_from_slice(&[b'c'; 16384]);
+        tail.extend_from_slice(b"\x83\x01\x00R");
+        let matches = post_budget_global_matches(&tail, 0, &tail, &[], &HashMap::new());
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].position, 16386);
+        assert!(matches[0].reduce_proximate);
+    }
 }

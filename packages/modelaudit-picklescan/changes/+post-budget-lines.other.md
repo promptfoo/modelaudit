@@ -1,0 +1,1 @@
+After reaching the opcode limit, the raw pickle scan now reuses line boundaries when checking possible global references. Repeated markers in an unterminated line no longer cause repeated searches through the remaining bytes.
