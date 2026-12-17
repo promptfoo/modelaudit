@@ -898,6 +898,23 @@ def test_delegated_listing_counts_siblings_even_after_finding_requested_file() -
     ]
 
 
+def test_repository_cannot_become_local_after_delegation(
+    tmp_path: Path, local_artifact_repository: type[_LocalArtifactRepository], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory appearing after target selection cannot exempt a delegated download."""
+    monkeypatch.delenv("MODELAUDIT_MLFLOW_ALLOWED_ARTIFACT_URIS", raising=False)
+    mlflow = MagicMock()
+    repository = local_artifact_repository(tmp_path)
+    mlflow.artifacts.get_artifact_repository.return_value = repository
+    with patch("modelaudit.integrations.mlflow._local_mlflow_artifact_root", side_effect=[None, None, tmp_path]):
+        result = _scan_with_mock_mlflow(mlflow)
+
+    assert determine_exit_code(result) == 2
+    assert result.checks[0].details["reason"] == "artifact_uri_not_allowlisted"
+    repository.list_artifacts.assert_not_called()
+    repository.download_artifacts.assert_not_called()
+
+
 def test_empty_local_directory_fits_a_finite_download_budget(
     tmp_path: Path, local_artifact_repository: type[_LocalArtifactRepository]
 ) -> None:

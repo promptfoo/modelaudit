@@ -511,12 +511,10 @@ def _mlflow_delegated_download_targets(
 def _mlflow_artifact_repository_uris(
     targets: tuple[_MlflowDelegatedDownloadTarget, ...],
 ) -> tuple[str, ...] | None:
+    """Validate every delegated target, even if a local directory has since appeared."""
     artifact_uris: list[str] = []
     for target in targets:
-        repository = target.artifact_repository
-        if _local_mlflow_artifact_root(repository) is not None:
-            continue
-        artifact_uri = getattr(repository, "artifact_uri", None)
+        artifact_uri = getattr(target.artifact_repository, "artifact_uri", None)
         if not isinstance(artifact_uri, str) or not artifact_uri:
             return None
         try:
@@ -548,47 +546,8 @@ def _partition_mlflow_delegated_targets(
             continue
         if remote_targets:
             return None
-        local_sources.append(
-            _MlflowLocalSource(
-                local_root,
-                target.artifact_path,
-                target.destination_subdirectory,
-            )
-        )
+        local_sources.append(_MlflowLocalSource(local_root, target.artifact_path, target.destination_subdirectory))
     return tuple(remote_targets), tuple(local_sources)
-
-
-def _unbounded_mlflow_download_policy_result(
-    model_uri: str,
-    details: dict[str, Any],
-    targets: tuple[_MlflowDelegatedDownloadTarget, ...],
-) -> ModelAuditResultModel | None:
-    artifact_uris = _mlflow_artifact_repository_uris(targets)
-    untrusted_artifact_uris = (
-        [artifact_uri for artifact_uri in artifact_uris if not _mlflow_artifact_uri_is_allowlisted(artifact_uri)]
-        if artifact_uris is not None
-        else []
-    )
-    if artifact_uris is not None and not untrusted_artifact_uris:
-        return None
-
-    artifact_uri = untrusted_artifact_uris[0] if untrusted_artifact_uris else None
-    if artifact_uri is None and targets:
-        candidate_uri = getattr(targets[0].artifact_repository, "artifact_uri", None)
-        artifact_uri = candidate_uri if isinstance(candidate_uri, str) and candidate_uri else None
-    details.update(
-        {
-            "reason": "artifact_uri_not_allowlisted",
-            "artifact_repository_uri": artifact_uri,
-            "artifact_repository_uris": list(artifact_uris) if artifact_uris is not None else None,
-            "allowlist_env_var": _MLFLOW_ALLOWED_ARTIFACT_URIS_ENV,
-        }
-    )
-    return _mlflow_artifact_trust_failure_result(
-        model_uri,
-        "MLflow artifact repository is not in the configured allowlist",
-        details,
-    )
 
 
 def _trusted_mlflow_delegated_targets(
@@ -609,11 +568,26 @@ def _trusted_mlflow_delegated_targets(
             details,
         )
     remote_targets, _ = partitioned_targets
-    policy_failure = _unbounded_mlflow_download_policy_result(model_uri, details, remote_targets)
-    if policy_failure is not None:
-        return policy_failure
+    uris = _mlflow_artifact_repository_uris(remote_targets)
+    if uris is None:
+        candidate = getattr(remote_targets[0].artifact_repository, "artifact_uri", None)
+        rejected = candidate if isinstance(candidate, str) and candidate else None
+    else:
+        rejected = next((uri for uri in uris if not _mlflow_artifact_uri_is_allowlisted(uri)), None)
+        if rejected is None:
+            return partitioned_targets
 
-    return partitioned_targets
+    return _mlflow_artifact_trust_failure_result(
+        model_uri,
+        "MLflow artifact repository is not in the configured allowlist",
+        {
+            **details,
+            "reason": "artifact_uri_not_allowlisted",
+            "artifact_repository_uri": rejected,
+            "artifact_repository_uris": list(uris) if uris is not None else None,
+            "allowlist_env_var": _MLFLOW_ALLOWED_ARTIFACT_URIS_ENV,
+        },
+    )
 
 
 def _format_mlflow_error(error: object) -> str:

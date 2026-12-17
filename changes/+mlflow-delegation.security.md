@@ -1,0 +1,1 @@
+MLflow now checks every delegated repository against the artifact allowlist. If a missing local directory appears after ModelAudit has selected a delegated download, the scan can now stop with an artifact trust error (exit 2). Retry once the directory is available so ModelAudit can verify and copy the local files itself.
