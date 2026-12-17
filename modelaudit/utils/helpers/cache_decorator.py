@@ -247,14 +247,13 @@ def _has_embedded_keras_hdf5_weights(file_path: str) -> bool:
         from ..file.detection import _normalize_archive_member_name
 
         with open_preflighted_zip(file_path) as archive:
-            member_names = {
-                _normalize_archive_member_name(info.filename)
-                for info in archive.infolist()
-                if info.filename and not info.is_dir()
-            }
+            missing = {"config.json", "model.weights.h5"}
+            for info in archive.infolist():
+                if info.filename and not info.is_dir():
+                    missing.discard(_normalize_archive_member_name(info.filename))
     except (OSError, zipfile.BadZipFile, ZipPreflightRejected, UnicodeError, NotImplementedError):
         return False
-    return "config.json" in member_names and "model.weights.h5" in member_names
+    return not missing
 
 
 def should_bypass_cache_for_safetensors_header_limit(file_path: str, config: dict[str, Any]) -> bool:
