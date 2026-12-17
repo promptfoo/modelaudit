@@ -5855,6 +5855,25 @@ def _raw_control_model_with_tensor_fragments(*fragments: bytes) -> bytes:
     return _raw_control_bytes_field(7, graph)
 
 
+def test_file_backed_schema_matches_onnx_descriptors() -> None:
+    """Catch field-number, cardinality and type drift in the bounded structural reader."""
+    schema = onnx_scanner_module._onnx_structure_schema()
+    for kind, (name, fields) in schema.items():
+        descriptor = getattr(onnx, name.removeprefix("onnx.")).DESCRIPTOR
+        instance = kind()
+        for number, spec in fields.items():
+            proto = descriptor.fields_by_number[number]
+            assert proto.name == spec.name.lstrip("_")
+            assert hasattr(instance, spec.name)
+            assert onnx_scanner_module._onnx_proto_field_is_repeated(proto) == (spec.limit is not None)
+            if spec.kind is str:
+                assert proto.type == proto.TYPE_STRING
+            elif spec.kind is int:
+                assert proto.type == proto.TYPE_INT64
+            else:
+                assert proto.message_type.full_name == schema[spec.kind][0]
+
+
 def test_file_backed_parser_rejects_duplicate_tensor() -> None:
     data = _raw_control_model_with_tensor_fragments(
         _raw_control_tensor_metadata(), _raw_control_bytes_field(9, b"x" * 8)
