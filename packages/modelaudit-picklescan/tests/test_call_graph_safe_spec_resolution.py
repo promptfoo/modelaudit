@@ -45,6 +45,34 @@ import modelaudit_picklescan.call_graph as call_graph
 from modelaudit_picklescan import PickleReport, SafetyVerdict, ScanStatus, Severity
 
 
+def test_inherited_members_resolve_without_binding_or_testing_their_owner() -> None:
+    class Owner(type):
+        def __bool__(cls) -> bool:
+            raise AssertionError("must not truth-test the defining class")
+
+    class Base(metaclass=Owner):
+        empty = None
+
+        @property
+        def guarded(self) -> str:
+            raise AssertionError("must not invoke the descriptor")
+
+    class Derived(Base):
+        pass
+
+    instance = Derived()
+    vars(instance)["guarded"] = "shadow"
+    resolved, member, dispatch = call_graph._runtime_attribute_path_without_hooks(instance, ("guarded",))
+    assert resolved and member is vars(Base)["guarded"]
+    assert dispatch == (object.__getattribute__, property.__get__)
+    assert call_graph._runtime_attribute_path_without_hooks(instance, ("empty",)) == (
+        True,
+        None,
+        (object.__getattribute__,),
+    )
+    assert call_graph._runtime_attribute_path_without_hooks(instance, ("absent",)) == (False, None, ())
+
+
 @pytest.mark.parametrize(
     ("body", "expected"),
     [

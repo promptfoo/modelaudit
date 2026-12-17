@@ -4756,6 +4756,12 @@ def test_merge_call_graph_source_fingerprints_preserves_source_independence_only
     )
 
 
+def test_integer_flag_does_not_prove_critical_source_coverage() -> None:
+    proof = package_api._source_independent_call_graph_fingerprint_metadata()
+    malformed = {**proof, "critical_references_covered": 1}
+    assert package_api._merge_call_graph_source_fingerprint_metadata(malformed, proof) == proof
+
+
 def test_pytorch_zip_fingerprint_merge_isolates_member_bindings_and_retains_conflicts() -> None:
     key = "call_graph_source_fingerprints"
 

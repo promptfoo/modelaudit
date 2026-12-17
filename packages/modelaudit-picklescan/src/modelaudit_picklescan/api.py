@@ -4137,11 +4137,15 @@ def _merge_call_graph_source_fingerprint_metadata(
 ) -> dict[str, Any]:
     """Extend the archive's own bindings without copying prior members on every merge."""
     if _is_source_independent_call_graph_fingerprint_metadata(incoming):
-        if combined is None or (
-            incoming.get("critical_references_covered") is True
-            and _is_source_independent_call_graph_fingerprint_metadata(combined)
-        ):
+        if combined is None:
             return dict(incoming)
+        if _is_source_independent_call_graph_fingerprint_metadata(combined):
+            return _source_independent_call_graph_fingerprint_metadata(
+                critical_references=(
+                    incoming.get("critical_references_covered") is True
+                    or combined.get("critical_references_covered") is True
+                )
+            )
         return combined
 
     if combined is not None and _is_source_independent_call_graph_fingerprint_metadata(combined):
