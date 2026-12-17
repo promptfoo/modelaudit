@@ -5108,7 +5108,7 @@ def test_pytorch_zip_operand_recovery_work_is_linear(
     elif scan_kind in {"inst", "inst_local"}:
         value = b"K(" + b"i!" * repeats + (b"(imod\nrun\n." if security_signal else b"N.")
         signal = (
-            PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(value, 0, len(value), [64])
+            PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(value, [64], window=(0, len(value)))
             if scan_kind == "inst"
             else PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(value, [64])
         )
@@ -5957,20 +5957,18 @@ def test_pytorch_zip_raw_nested_inst_context_ignores_literal_mark_before_valid_o
     live_mark_value += (b"!" * (candidate_bytes + 16)) + b"ishutil\nrmtree\n"
 
     assert (
-        PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+        PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
             benign_value,
-            0,
-            len(benign_value),
             [pytorch_zip_scanner_module._MAX_RAW_NESTED_PICKLE_CANDIDATES],
+            window=(0, len(benign_value)),
         )
         is False
     )
     assert (
-        PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+        PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
             live_mark_value,
-            0,
-            len(live_mark_value),
             [pytorch_zip_scanner_module._MAX_RAW_NESTED_PICKLE_CANDIDATES],
+            window=(0, len(live_mark_value)),
         )
         is True
     )
@@ -6245,11 +6243,10 @@ def test_pytorch_zip_prior_window_inst_name_parse_is_window_bounded(monkeypatch:
     value = b"x" * 64 + b"i" * (window_end * 4)
 
     assert (
-        PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+        PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
             value,
-            0,
-            window_end,
             parse_budget_remaining,
+            window=(0, window_end),
         )
         is False
     )
@@ -6266,20 +6263,18 @@ def test_pytorch_zip_proto0_inst_context_ignores_mark_inside_literal() -> None:
     positive_value = b"(" + invalid_inst_tail
 
     assert (
-        PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+        PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
             benign_value,
-            0,
-            len(benign_value),
             [pytorch_zip_scanner_module._MAX_RAW_NESTED_PICKLE_CANDIDATES],
+            window=(0, len(benign_value)),
         )
         is False
     )
     assert (
-        PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+        PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
             positive_value,
-            0,
-            len(positive_value),
             [pytorch_zip_scanner_module._MAX_RAW_NESTED_PICKLE_CANDIDATES],
+            window=(0, len(positive_value)),
         )
         is True
     )
@@ -6479,11 +6474,10 @@ def test_pytorch_zip_prior_window_inst_name_parse_fails_closed_after_budget() ->
     parse_budget_remaining = [0]
 
     assert (
-        PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+        PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
             value,
-            0,
-            pytorch_zip_scanner_module._PICKLE_DISCOVERY_LONG_PROBE_BYTES,
             parse_budget_remaining,
+            window=(0, pytorch_zip_scanner_module._PICKLE_DISCOVERY_LONG_PROBE_BYTES),
         )
         is True
     )
@@ -17120,8 +17114,8 @@ def test_pytorch_zip_native7_p2_inst_exhaustion_is_not_absent_mark(allowance: in
     value = b"C\x01(0" * 128 + b"ix\nz\n" * 16
     remaining = [allowance]
     if window:
-        result = PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
-            value, 0, len(value), [64], work_budget_remaining=remaining
+        result = PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
+            value, [64], window=(0, len(value)), work_budget_remaining=remaining
         )
     else:
         result = PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(value, [64], work_budget_remaining=remaining)

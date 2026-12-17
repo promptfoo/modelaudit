@@ -3702,11 +3702,10 @@ class PyTorchZipScanner(BaseScanner):
                 inst_name_offset=search_start,
                 known_size=None if known_size is None else known_size - search_start,
             )
-            or PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+            or PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
                 value,
-                search_start,
-                min(len(value), search_start + _PICKLE_DISCOVERY_LONG_PROBE_BYTES),
                 parse_budget_remaining,
+                window=(search_start, min(len(value), search_start + _PICKLE_DISCOVERY_LONG_PROBE_BYTES)),
                 work_budget_remaining=work_budget_remaining,
                 inst_name_validation=inst_name_validation,
             )
@@ -3823,11 +3822,10 @@ class PyTorchZipScanner(BaseScanner):
                 known_size=None if known_size is None else known_size - window_start,
             ):
                 return True
-            if PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+            if PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
                 value,
-                window_start,
-                window_end,
                 parse_budget_remaining,
+                window=(window_start, window_end),
                 window_start_spans=window_start_spans,
                 work_budget_remaining=work_budget_remaining,
                 inst_name_validation=inst_name_validation,
@@ -4410,11 +4408,10 @@ class PyTorchZipScanner(BaseScanner):
                 inst_name_validation=inst_name_validation,
                 inst_name_offset=len(value) - len(stripped_suffix),
             )
-            or PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+            or PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
                 value,
-                search_start,
-                min(len(value), search_start + _PICKLE_DISCOVERY_LONG_PROBE_BYTES),
                 parse_budget_remaining,
+                window=(search_start, min(len(value), search_start + _PICKLE_DISCOVERY_LONG_PROBE_BYTES)),
                 work_budget_remaining=work_budget_remaining,
                 inst_name_validation=inst_name_validation,
             )
@@ -5919,12 +5916,20 @@ class PyTorchZipScanner(BaseScanner):
         value: bytes,
         parse_budget_remaining: list[int],
         *,
+        window: tuple[int, int] | None = None,
+        window_start_spans: dict[int, tuple[int, int, int] | None] | None = None,
         original_value: bytes | None = None,
         original_offset: int = 0,
         work_budget_remaining: list[int] | None = None,
         inst_name_validation: _InstNameValidation | None = None,
         inst_name_offset: int | None = None,
     ) -> bool:
+        """Check INST names and preceding MARKs in masked bytes or a raw window.
+
+        Masked probes read names from the original bytes at the supplied offset.
+        Raw windows must skip literal payloads and charge truncated names against
+        the structural parse budget, even if no preceding MARK was found.
+        """
         if work_budget_remaining is None:
             work_budget_remaining = [_PICKLE_DISCOVERY_LONG_PROBE_BYTES]
         if work_budget_remaining[0] < 0:
@@ -5934,21 +5939,34 @@ class PyTorchZipScanner(BaseScanner):
         if inst_name_validation is not None and inst_name_offset is not None:
             name_source = inst_name_validation[0]
             name_offset = inst_name_offset
-        search_limit = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
-        search_start = 0
+        lower, search_limit = window if window is not None else (0, min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES))
+        name_limit = min(len(value), search_limit) if window is not None else name_offset + search_limit
+        search_start = lower
         mark_search_start = 0
         prior_mark = -1
         mark_span_at = PyTorchZipScanner._raw_nested_literal_span_lookup(
             value, search_end=search_limit, work_budget_remaining=work_budget_remaining
         )
+        span_at = None
+        if window is not None:
+            span_at = PyTorchZipScanner._raw_nested_literal_span_lookup(
+                value,
+                lower if window_start_spans is not None else 0,
+                search_limit,
+                initial_span=window_start_spans[lower] if window_start_spans is not None else None,
+                work_budget_remaining=work_budget_remaining,
+            )
         while search_start < search_limit:
             offset = value.find(b"i", search_start, search_limit)
             if offset < 0:
                 return False
+            if span_at is not None and (span := span_at(offset)) is not None:
+                search_start = PyTorchZipScanner._raw_nested_offset_after_literal_span(value, offset, span[2])
+                continue
             name_end, next_search_start, truncated = PyTorchZipScanner._raw_nested_proto0_name_end(
                 name_source,
                 name_offset + offset,
-                name_offset + search_limit,
+                name_limit,
                 work_budget_remaining=work_budget_remaining,
                 inst_name_validation=inst_name_validation,
             )
@@ -5967,6 +5985,10 @@ class PyTorchZipScanner(BaseScanner):
                     return True
             if name_end is None:
                 if truncated:
+                    if window is not None and not PyTorchZipScanner._consume_raw_nested_structural_parse_budget(
+                        parse_budget_remaining
+                    ):
+                        return True
                     if prior_mark >= 0:
                         return True
                     next_mark = next(
@@ -5985,9 +6007,9 @@ class PyTorchZipScanner(BaseScanner):
                         prior_mark = next_mark
                         mark_search_start = next_mark + 1
                     next_search_start = next_mark + 1 if next_mark >= 0 else search_limit
-                search_start = next_search_start
+                search_start = max(next_search_start, offset + 1) if window is not None else next_search_start
                 continue
-            window_start = max(0, offset - _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES + 1)
+            window_start = max(lower, offset - _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES + 1)
             mark = prior_mark
             if mark < window_start and not PyTorchZipScanner._consume_raw_nested_structural_parse_budget(
                 parse_budget_remaining
@@ -6057,116 +6079,6 @@ class PyTorchZipScanner(BaseScanner):
                 search_start = mark + 1
             else:
                 search_start = PyTorchZipScanner._raw_nested_offset_after_literal_span(value, mark, literal_span[2])
-
-    @staticmethod
-    def _raw_nested_proto0_inst_with_prior_window_mark_seen(
-        value: bytes,
-        window_start: int,
-        window_end: int,
-        parse_budget_remaining: list[int],
-        *,
-        window_start_spans: dict[int, tuple[int, int, int] | None] | None = None,
-        work_budget_remaining: list[int] | None = None,
-        inst_name_validation: _InstNameValidation | None = None,
-    ) -> bool:
-        if work_budget_remaining is None:
-            work_budget_remaining = [_PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-        if work_budget_remaining[0] < 0:
-            return True
-        search_start = window_start
-        mark_search_start = 0
-        prior_mark = -1
-        mark_span_at = PyTorchZipScanner._raw_nested_literal_span_lookup(
-            value, search_end=window_end, work_budget_remaining=work_budget_remaining
-        )
-        span_at = PyTorchZipScanner._raw_nested_literal_span_lookup(
-            value,
-            window_start if window_start_spans is not None else 0,
-            window_end,
-            initial_span=window_start_spans[window_start] if window_start_spans is not None else None,
-            work_budget_remaining=work_budget_remaining,
-        )
-        while search_start < window_end:
-            offset = value.find(b"i", search_start, window_end)
-            if offset < 0:
-                return False
-            span = span_at(offset)
-            if span is not None:
-                search_start = PyTorchZipScanner._raw_nested_offset_after_literal_span(value, offset, span[2])
-                continue
-            name_limit = min(len(value), window_end)
-            name_end, next_search_start, truncated = PyTorchZipScanner._raw_nested_proto0_name_end(
-                value,
-                offset,
-                name_limit,
-                work_budget_remaining=work_budget_remaining,
-                inst_name_validation=inst_name_validation,
-            )
-            if work_budget_remaining[0] < 0:
-                return True
-            if name_end is not None or truncated:
-                for found_mark in PyTorchZipScanner._raw_nested_marks_outside_literals(
-                    value, mark_search_start, offset, work_budget_remaining=work_budget_remaining, span_at=mark_span_at
-                ):
-                    prior_mark = found_mark
-                mark_search_start = offset
-                if work_budget_remaining[0] < 0:
-                    return True
-            if name_end is None:
-                if truncated:
-                    if not PyTorchZipScanner._consume_raw_nested_structural_parse_budget(parse_budget_remaining):
-                        return True
-                    if prior_mark >= 0:
-                        return True
-                    next_mark = next(
-                        PyTorchZipScanner._raw_nested_marks_outside_literals(
-                            value,
-                            offset + 1,
-                            window_end,
-                            work_budget_remaining=work_budget_remaining,
-                            span_at=mark_span_at,
-                        ),
-                        -1,
-                    )
-                    if work_budget_remaining[0] < 0:
-                        return True
-                    if next_mark >= 0:
-                        prior_mark = next_mark
-                        mark_search_start = next_mark + 1
-                    next_search_start = next_mark + 1 if next_mark >= 0 else window_end
-                search_start = max(next_search_start, offset + 1)
-                continue
-
-            local_window_start = max(window_start, offset - _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES + 1)
-            mark = prior_mark
-            if mark < local_window_start and not PyTorchZipScanner._consume_raw_nested_structural_parse_budget(
-                parse_budget_remaining
-            ):
-                return True
-            while mark >= local_window_start:
-                if not PyTorchZipScanner._consume_raw_nested_structural_parse_budget(parse_budget_remaining):
-                    return True
-                candidate = value[mark : mark + _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
-                if mark + len(candidate) <= name_end:
-                    return True
-                candidate_is_prefix = mark + len(candidate) < len(value)
-                if PyTorchZipScanner._has_security_relevant_pickle_opcode(candidate) and (
-                    PyTorchZipScanner._has_complete_pickle_stream_without_frame_stop_overrun(candidate)
-                    or _looks_like_proto0_or_1_pickle(candidate, sample_is_prefix=candidate_is_prefix)
-                ):
-                    return True
-                # Backward queries cannot reuse a forward-only ownership lookup.
-                if not PyTorchZipScanner._consume_raw_nested_pickle_work_budget(work_budget_remaining, len(value)):
-                    return True
-                mark = PyTorchZipScanner._raw_nested_prior_mark_outside_literal(
-                    value, 0, mark, work_budget_remaining=work_budget_remaining
-                )
-                if work_budget_remaining[0] < 0:
-                    return True
-            if mark >= 0:
-                return True
-            search_start = offset + 1
-        return False
 
     @staticmethod
     def _raw_nested_binary_protocol_candidate_has_structural_signal(
