@@ -27,6 +27,17 @@ def test_cache_schema_invalidates_legacy_scan_policies(tmp_path: Path, legacy_ve
     assert key is not None and old_key is not None and old_key != key
 
 
+def test_cache_schema_applies_even_with_custom_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    path = tmp_path / "model.bst"
+    path.write_bytes(b"binf" + bytes(4092))
+    custom = {"plugin": "custom"}
+    current = cache.generate_cache_key(str(path), version_context=custom)
+    monkeypatch.setattr("modelaudit.cache.scan_results_cache.CACHE_SCHEMA_VERSION", "legacy")
+    old = cache.generate_cache_key(str(path), version_context=custom)
+    assert current is not None and old is not None and current != old
+
+
 class TestCacheConfiguration:
     """Tests for CacheConfiguration class."""
 

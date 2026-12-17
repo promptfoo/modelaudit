@@ -9,8 +9,6 @@ from modelaudit.scanner_results import (
     SUPPRESSED_FAILED_CHECKS_METADATA_KEY,
 )
 
-# Cache eligibility is optional. A plugin can supply fresh copies on every read.
-_MAX_DYNAMIC_METADATA = 4096
 _FINDING_COLLECTIONS = (list, tuple, set, frozenset)
 
 _OPERATIONAL_ERROR_INDICATORS = (
@@ -91,18 +89,15 @@ def should_cache_scan_result(scan_result: dict[str, Any]) -> bool:
 def _metadata_disqualifies_cache(metadata: Any) -> bool:
     """Check all result details, even when a finding also has children."""
     pending = [metadata]
-    remaining = _MAX_DYNAMIC_METADATA
-    # Keep temporary details alive so later copies cannot reuse their IDs.
-    seen: dict[int, dict[str, Any]] = {}
+    seen: set[int] = set()
     while pending:
         item = pending.pop()
         if not isinstance(item, dict) or id(item) in seen:
             continue
+        # Plugin getters may return a fresh snapshot or reuse a buffer on each read.
         if type(item) is not dict:
-            remaining -= 1
-            if remaining < 0:
-                return True
-        seen[id(item)] = item
+            return True
+        seen.add(id(item))
         if (
             _metadata_has_incomplete_coverage(item)
             or item.get("operational_error")
@@ -116,14 +111,12 @@ def _metadata_disqualifies_cache(metadata: Any) -> bool:
         findings = item.get("findings")
         if not isinstance(findings, _FINDING_COLLECTIONS):
             pending.append(findings)
-        elif any(type(findings) is kind for kind in _FINDING_COLLECTIONS):
+        elif not any(type(findings) is kind for kind in _FINDING_COLLECTIONS):
+            # Plugin iterators can overwrite earlier findings with later records.
+            return True
+        elif id(findings) not in seen:
+            seen.add(id(findings))
             pending.extend(findings)
-        else:
-            for finding in findings:
-                remaining -= 1
-                if remaining < 0:
-                    return True
-                pending.append(finding)
     return False
 
 

@@ -5726,20 +5726,12 @@ def test_cache_rejects_incomplete_findings_with_copied_details(tmp_path: Path) -
     _assert_dict_result_cacheability(tmp_path, {"success": True, "metadata": {"findings": findings}}, cacheable=False)
 
 
-@pytest.mark.parametrize("shape", ["cycle", "shared", "collection"])
-def test_cache_bounds_copy_on_read_metadata(shape: str) -> None:
-    from modelaudit.cache.cache_policy import _MAX_DYNAMIC_METADATA, should_cache_scan_result
-
-    # Raise if the traversal stops enforcing its limit.
-    budget = iter(range(2 * _MAX_DYNAMIC_METADATA + 2))
+def test_cache_declines_dynamic_metadata_without_reading_it() -> None:
+    from modelaudit.cache.cache_policy import should_cache_scan_result
 
     class Snapshot(dict[str, Any]):
         def get(self, key: str, default: Any = None, /) -> Any:
-            value = super().get(key, default)
-            if isinstance(value, dict):
-                next(budget)
-                return Snapshot(value)
-            return value
+            raise AssertionError("A plugin could return a new copy on every read")
 
     class NoComparison(type):
         def __eq__(cls, other: object) -> bool:
@@ -5747,25 +5739,54 @@ def test_cache_bounds_copy_on_read_metadata(shape: str) -> None:
 
     class Findings(list[dict[str, Any]], metaclass=NoComparison):
         def __iter__(self) -> Iterator[dict[str, Any]]:
-            for item in super().__iter__():
-                next(budget)
-                yield item.copy()
+            raise AssertionError("A plugin iterator may be unbounded")
 
-    node: dict[str, Any] = Snapshot()
-    if shape == "cycle":
-        node["details"] = node
-    elif shape == "shared":
-        for _ in range(14):
-            node = Snapshot(details=node, findings=node)
-    else:
-        node = {}
-        node["findings"] = Findings([node])
-
-    assert not should_cache_scan_result({"success": True, "metadata": node})
+    assert not should_cache_scan_result({"metadata": Snapshot()})
+    assert not should_cache_scan_result({"metadata": {"details": Snapshot()}})
+    assert not should_cache_scan_result({"metadata": {"findings": Findings()}})
 
 
-def test_plain_findings_do_not_spend_the_dynamic_metadata_budget() -> None:
-    from modelaudit.cache.cache_policy import _MAX_DYNAMIC_METADATA, should_cache_scan_result
+def test_cache_checks_shared_plain_collections_once() -> None:
+    from modelaudit.cache.cache_policy import should_cache_scan_result
 
-    records: list[dict[str, Any]] = [{} for _ in range(_MAX_DYNAMIC_METADATA + 1)]
+    records: list[dict[str, Any]] = [{}]
+    records.extend({"findings": records} for _ in range(128))
+    report = {"metadata": {"findings": records}}
+    assert should_cache_scan_result(report)
+    records[0]["analysis_incomplete"] = True
+    assert not should_cache_scan_result(report)
+
+
+def test_cache_accepts_large_plain_findings() -> None:
+    from modelaudit.cache.cache_policy import should_cache_scan_result
+
+    records: list[dict[str, Any]] = [{} for _ in range(4097)]
     assert should_cache_scan_result({"success": True, "metadata": {"findings": records}})
+
+
+def test_cache_rechecks_findings_with_a_reused_iterator_buffer(tmp_path: Path) -> None:
+    class Findings(list[dict[str, Any]]):
+        def __iter__(self) -> Iterator[dict[str, Any]]:
+            current: dict[str, Any] = {}
+            for row in super().__iter__():
+                current.clear()
+                current.update(row)
+                yield current
+
+    findings = Findings([{"details": {"analysis_incomplete": True}}, {}])
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "metadata": {"findings": findings}}, cacheable=False)
+
+
+def test_cache_rechecks_findings_with_a_reused_details_buffer(tmp_path: Path) -> None:
+    current: dict[str, Any] = {}
+
+    class Finding(dict[str, Any]):
+        def get(self, key: str, default: Any = None, /) -> Any:
+            if key != "details":
+                return super().get(key, default)
+            current.clear()
+            current.update(self[key])
+            return current
+
+    findings = [Finding(details={"analysis_incomplete": True}), Finding(details={})]
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "metadata": {"findings": findings}}, cacheable=False)

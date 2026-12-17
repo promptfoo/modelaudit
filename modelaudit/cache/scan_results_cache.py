@@ -36,7 +36,7 @@ from modelaudit_picklescan.call_graph import _source_resolution_context as _pick
 from ..utils.helpers.secure_hasher import SecureFileHasher
 from ..utils.repository_context import REPOSITORY_SCAN_ROOT_CONFIG_KEY
 from .adaptive_cache_keys import AdaptiveCacheKeyGenerator
-from .optimized_config import build_cache_version_context
+from .optimized_config import CACHE_SCHEMA_VERSION, build_cache_version_context
 
 logger = logging.getLogger(__name__)
 
@@ -1518,6 +1518,8 @@ class ScanResultsCache:
             return None
 
         return {
+            # A caller-supplied config context can omit the current schema.
+            "cache_schema_version": CACHE_SCHEMA_VERSION,
             "modelaudit_version": modelaudit_version,
             "scanner_versions": scanner_versions,
             "config_hash": config_hash,
