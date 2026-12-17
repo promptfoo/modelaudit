@@ -585,6 +585,7 @@ def _component_for_file(
     if isinstance(metadata, FileMetadataModel) and not metadata:
         metadata = None
 
+    license_expression = _license_expression(metadata) if metadata is not None else None
     # Legacy input defaults to an empty dict and marks even missing metadata as scanned.
     if metadata is not None:
         _append_metadata_properties(props, metadata)
@@ -604,7 +605,7 @@ def _component_for_file(
         properties=props,
     )
 
-    if metadata is not None and (license_expression := _license_expression(metadata)) is not None:
+    if license_expression is not None:
         component.licenses.add(license_expression)
 
     return component
@@ -647,6 +648,8 @@ def _generate_sbom(
                 if not isinstance(metadata, dict):
                     metadata = {}
 
+            if digest is None:
+                digest = _recorded_digest(metadata)
             # CLI classification overrides only apply to explicit inputs, not discovered children.
             identity_path = _source_identity_path(path, metadata)
             if path == source and classification_paths:
@@ -654,7 +657,7 @@ def _generate_sbom(
             component = _component_for_file(
                 path,
                 metadata,
-                _recorded_digest(metadata) if digest is None else digest,
+                digest,
                 score_for(identity_path),
                 identity_path,
                 refs,

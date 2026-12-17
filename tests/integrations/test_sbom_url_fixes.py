@@ -1355,3 +1355,26 @@ def test_typed_sbom_false_metadata_only_contributes_identity_and_digest() -> Non
     assert props == {"size": "78", "risk_score": "0"}
     assert component["type"] == "file"
     assert "licenses" not in component
+
+
+def test_legacy_sbom_reads_license_before_properties_from_shared_iterator() -> None:
+    path = "s3://example/model.pkl"
+    records = iter([{"spdx_id": "MIT", "holder": "Example"}])
+    report = {"file_metadata": {path: {"license_info": records, "copyright_notices": records}}}
+    component = json.loads(generate_sbom([path], report))["components"][0]
+    assert component["licenses"] == [{"expression": "MIT"}]
+
+
+def test_legacy_sbom_resolves_recorded_metadata_before_scoring() -> None:
+    path, producer = "s3://example/model.pkl", "s3://example/original.pkl"
+
+    class LazyMetadata(dict[str, Any]):
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "file_size":
+                self["source_identity"] = {"producer": "stream", "path": producer}
+            return super().get(key, default)
+
+    issue = MappingProxyType({"location": producer, "severity": "critical"})
+    report = {"file_metadata": {path: LazyMetadata(file_size=5)}, "issues": [issue]}
+    components = json.loads(generate_sbom([path], report))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "5"}
