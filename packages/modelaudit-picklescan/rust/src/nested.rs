@@ -56,44 +56,37 @@ pub(crate) fn decode_possible_encoded_pickle(
         if base64_structural_prefix_has_pickle_prefix(&candidate)
             || short_base64_literal_has_security_evidence(&candidate)
         {
-            let strict_base64 = take_base64_literal_prefix(
-                &candidate,
-                max_base64_nested_pickle_chars.min(candidate.len()),
-            );
-            for bounded_base64 in base64_literal_candidates(
+            for literal in base64_literal_candidates(
                 &candidate,
                 max_base64_nested_pickle_chars,
                 candidate.len(),
             ) {
-                if let Some(decoded) = decode_base64_candidate(&bounded_base64) {
-                    let mut decoded_payloads =
-                        decoded_pickle_payloads(&decoded, max_nested_pickle_bytes);
-                    if decoded_payloads.is_empty()
-                        && bounded_base64.len() < MIN_GENERAL_ENCODED_LITERAL_CHARS
-                        && bounded_base64.ends_with('=')
-                        && explicitly_padded_short_base64_prefix_requires_fail_closed(&decoded)
-                    {
-                        decoded_payloads.push((decoded.clone(), true));
-                    }
-                    for (payload, analysis_incomplete) in decoded_payloads {
-                        if !base64_nested_payload_has_sufficient_evidence(
-                            &bounded_base64,
-                            &payload,
-                            analysis_incomplete,
-                            bounded_base64 != strict_base64,
-                        ) {
-                            continue;
-                        }
-                        if decoded_values.iter().any(|existing| {
-                            existing.encoding == "base64"
-                                && existing.payload == payload
-                                && existing.analysis_incomplete == analysis_incomplete
-                        }) {
-                            continue;
-                        }
+                let token = literal.text();
+                let Some(decoded) = decode_base64_candidate(token) else {
+                    continue;
+                };
+                let mut payloads = decoded_pickle_payloads(&decoded, max_nested_pickle_bytes);
+                if payloads.is_empty()
+                    && token.len() < MIN_GENERAL_ENCODED_LITERAL_CHARS
+                    && token.ends_with('=')
+                    && explicitly_padded_short_base64_prefix_requires_fail_closed(&decoded)
+                {
+                    payloads.push((&decoded, true));
+                }
+                for (payload, analysis_incomplete) in payloads {
+                    if base64_nested_payload_has_sufficient_evidence(
+                        token,
+                        payload,
+                        analysis_incomplete,
+                        matches!(literal, Base64Token::Lenient(_)),
+                    ) && !decoded_values.iter().any(|existing| {
+                        existing.encoding == "base64"
+                            && existing.payload == payload
+                            && existing.analysis_incomplete == analysis_incomplete
+                    }) {
                         decoded_values.push(DecodedNestedPayload {
                             encoding: "base64",
-                            payload,
+                            payload: payload.to_vec(),
                             analysis_incomplete,
                         });
                     }
@@ -116,7 +109,7 @@ pub(crate) fn decode_possible_encoded_pickle(
                 {
                     decoded_values.push(DecodedNestedPayload {
                         encoding,
-                        payload,
+                        payload: payload.to_vec(),
                         analysis_incomplete,
                     });
                 }
@@ -135,10 +128,9 @@ fn base64_nested_payload_has_sufficient_evidence(
 ) -> bool {
     // A single Base64 quartet can prefix an ordinary word. Preserve explicit
     // tokens and security-relevant candidates while dropping that weak match.
-    let consumes_candidate =
-        base64_prefix_len_for_payload(encoded_candidate, payload) == Some(encoded_candidate.len());
     if analysis_incomplete {
-        return consumes_candidate
+        return base64_prefix_len_for_payload(encoded_candidate, payload)
+            == Some(encoded_candidate.len())
             || has_high_confidence_truncated_execution_prefix(payload)
             || protocol0_global_or_inst_prefix_has_import_reference_lines(payload);
     }
@@ -146,29 +138,34 @@ fn base64_nested_payload_has_sufficient_evidence(
         return has_execution_opcode(payload) || has_opaque_external_context_opcode(payload);
     }
     if encoded_candidate.len() < MIN_GENERAL_ENCODED_LITERAL_CHARS {
-        return has_execution_opcode(payload)
-            || (consumes_candidate
-                && (payload.len() >= MIN_NON_EXECUTING_BASE64_PICKLE_BYTES
-                    || has_opaque_external_context_opcode(payload)));
+        return short_base64_payload_has_evidence(encoded_candidate, payload);
     }
     payload.len() >= MIN_NON_EXECUTING_BASE64_PICKLE_BYTES
         || has_execution_opcode(payload)
         || has_opaque_external_context_opcode(payload)
 }
 
-fn decoded_pickle_payloads(decoded: &[u8], max_nested_pickle_bytes: usize) -> Vec<(Vec<u8>, bool)> {
+fn short_base64_payload_has_evidence(token: &str, payload: &[u8]) -> bool {
+    has_execution_opcode(payload)
+        || (base64_prefix_len_for_payload(token, payload) == Some(token.len())
+            && (payload.len() >= MIN_NON_EXECUTING_BASE64_PICKLE_BYTES
+                || has_opaque_external_context_opcode(payload)))
+}
+
+// Keep probes as slices and only copy payloads that pass the evidence checks.
+fn decoded_pickle_payloads(decoded: &[u8], max_nested_pickle_bytes: usize) -> Vec<(&[u8], bool)> {
     let mut payloads = Vec::new();
     let mut search_start = 0usize;
     match pickle_payload_extent_result(decoded, max_nested_pickle_bytes) {
         Ok(Some(payload_len)) => {
-            payloads.push((decoded[..payload_len].to_vec(), false));
+            payloads.push((&decoded[..payload_len], false));
             search_start = payload_len;
             if search_start >= decoded.len() {
                 return payloads;
             }
         }
         Err(error) if error.scan_incomplete_prefix => {
-            payloads.push((decoded.to_vec(), true));
+            payloads.push((decoded, true));
             return payloads;
         }
         Ok(None) | Err(_) => {}
@@ -176,7 +173,7 @@ fn decoded_pickle_payloads(decoded: &[u8], max_nested_pickle_bytes: usize) -> Ve
 
     if let Some(payload_len) = opaque_buffer_pickle_extent(&decoded[search_start..]) {
         let payload_end = search_start.saturating_add(payload_len);
-        payloads.push((decoded[search_start..payload_end].to_vec(), false));
+        payloads.push((&decoded[search_start..payload_end], false));
         search_start = payload_end;
         if search_start >= decoded.len() {
             return payloads;
@@ -190,8 +187,7 @@ fn decoded_pickle_payloads(decoded: &[u8], max_nested_pickle_bytes: usize) -> Ve
         && (has_high_confidence_truncated_execution_prefix(remaining)
             || protocol0_dangerous_global_prefix(remaining))
     {
-        let payload_len = remaining.len().min(max_nested_pickle_bytes);
-        payloads.push((remaining[..payload_len].to_vec(), true));
+        payloads.push((remaining, true));
         return payloads;
     }
 
@@ -215,8 +211,7 @@ fn decoded_pickle_payloads(decoded: &[u8], max_nested_pickle_bytes: usize) -> Ve
                 }
                 Ok(None) | Err(_) => continue,
             };
-        let span = (offset, offset.saturating_add(payload_len));
-        payloads.push((decoded[span.0..span.1].to_vec(), analysis_incomplete));
+        payloads.push((&probe[..payload_len], analysis_incomplete));
         if analysis_incomplete {
             break;
         }
@@ -250,16 +245,16 @@ pub(crate) fn detect_oversized_encoded_pickle_prefixes(
     if base64_structural_prefix_has_pickle_prefix(stripped) {
         let max_base64_probe_chars = probe_decoded_bytes.div_ceil(3).saturating_mul(4).max(16);
         let oversized_prefix_found =
-            base64_literal_candidates(stripped, max_base64_probe_chars, stripped.len())
-                .into_iter()
-                .any(|bounded| {
-                    decode_base64_candidate(&bounded).is_some_and(|decoded| {
+            base64_literal_candidates(stripped, max_base64_probe_chars, stripped.len()).any(
+                |bounded| {
+                    decode_base64_candidate(bounded.text()).is_some_and(|decoded| {
                         oversized_decoded_pickle_prefix_requires_fail_closed(
                             &decoded,
                             max_nested_pickle_bytes,
                         )
                     })
-                });
+                },
+            );
         if oversized_prefix_found {
             let strict_token = take_base64_literal_prefix(stripped, stripped.len());
             let payload_size = estimate_base64_decoded_size(strict_token)
@@ -1476,27 +1471,18 @@ pub(crate) fn encoded_nested_window_char_limit(
 }
 
 fn encoded_literal_probe(value: &str) -> String {
-    let stripped = value.trim();
-    let max_probe_chars = ENCODED_LITERAL_PROBE_CHARS * 2;
-    if stripped.len() <= max_probe_chars {
-        return stripped.to_string();
-    }
-    let prefix_bytes = stripped.get(..ENCODED_LITERAL_PROBE_CHARS);
-    let suffix_start = stripped.len().saturating_sub(ENCODED_LITERAL_PROBE_CHARS);
-    let suffix_bytes = stripped.get(suffix_start..);
-    if let (Some(prefix), Some(suffix)) = (prefix_bytes, suffix_bytes) {
-        if prefix.is_ascii() && suffix.is_ascii() {
-            return format!("{prefix}{suffix}");
-        }
-    }
-    if stripped.chars().count() <= max_probe_chars {
-        return stripped.to_string();
-    }
-    format!(
-        "{}{}",
-        take_chars(stripped, ENCODED_LITERAL_PROBE_CHARS),
-        take_last_chars(stripped, ENCODED_LITERAL_PROBE_CHARS)
-    )
+    let text = value.trim();
+    let Some((start, _)) = text.char_indices().nth(ENCODED_LITERAL_PROBE_CHARS) else {
+        return text.to_owned();
+    };
+    // Inspect only the two edges, even when the middle contains non-ASCII text.
+    let Some((end, _)) = text[start..]
+        .char_indices()
+        .nth_back(ENCODED_LITERAL_PROBE_CHARS - 1)
+    else {
+        return text.to_owned();
+    };
+    format!("{}{}", &text[..start], &text[start + end..])
 }
 
 fn uses_base64_alphabet(value: &str) -> bool {
@@ -1641,21 +1627,9 @@ fn strict_base64_has_encoded_pickle_candidate(text: &str) -> bool {
 }
 
 fn base64_prefix_len_for_payload(value: &str, payload: &[u8]) -> Option<usize> {
-    let unpadded_len =
-        payload
-            .len()
-            .checked_div(3)?
-            .checked_mul(4)?
-            .checked_add(match payload.len() % 3 {
-                0 => 0,
-                1 => 2,
-                _ => 3,
-            })?;
-    let padded_len = payload
-        .len()
-        .checked_add(2)?
-        .checked_div(3)?
-        .checked_mul(4)?;
+    let padded_len = payload.len().div_ceil(3).checked_mul(4)?;
+    let padding = (3 - payload.len() % 3) % 3;
+    let unpadded_len = padded_len - padding;
     for candidate_len in [padded_len, unpadded_len] {
         let Some(candidate) = value.get(..candidate_len) else {
             continue;
@@ -1781,26 +1755,19 @@ fn base64_prefix_has_pickle_prefix_with_probe_chars(
     max_input_bytes: usize,
     max_encoded_chars: usize,
 ) -> bool {
-    let strict = take_base64_literal_prefix(value, max_encoded_chars.min(max_input_bytes));
-    if decode_base64_candidate(strict)
-        .is_some_and(|decoded| decoded_contains_pickle_prefix(&decoded))
-    {
-        return true;
-    }
-
-    let lenient = normalize_base64_literal(value, max_encoded_chars, max_input_bytes);
-    lenient != strict
-        && decode_base64_candidate(&lenient)
-            .is_some_and(|decoded| has_nested_probe_prefix(&decoded))
+    base64_literal_candidates(value, max_encoded_chars, max_input_bytes).any(|candidate| {
+        decode_base64_candidate(candidate.text()).is_some_and(|decoded| match candidate {
+            Base64Token::Strict(_) => decoded_contains_pickle_prefix(&decoded),
+            Base64Token::Lenient(_) => has_nested_probe_prefix(&decoded),
+        })
+    })
 }
 
 fn base64_prefix_has_nested_probe_prefix(value: &str, max_input_bytes: usize) -> bool {
-    base64_literal_candidates(value, ENCODED_LITERAL_PROBE_CHARS, max_input_bytes)
-        .into_iter()
-        .any(|prefix| {
-            decode_base64_candidate(&prefix)
-                .is_some_and(|decoded| has_nested_probe_prefix(&decoded))
-        })
+    base64_literal_candidates(value, ENCODED_LITERAL_PROBE_CHARS, max_input_bytes).any(|prefix| {
+        decode_base64_candidate(prefix.text())
+            .is_some_and(|decoded| has_nested_probe_prefix(&decoded))
+    })
 }
 
 fn base64_prefix_has_complete_protocol0_line(value: &str, max_input_bytes: usize) -> bool {
@@ -1845,57 +1812,34 @@ fn short_base64_token_has_security_evidence(value: &str) -> bool {
         .into_iter()
         .any(|(payload, analysis_incomplete)| {
             if analysis_incomplete {
-                has_high_confidence_truncated_execution_prefix(&payload)
+                has_high_confidence_truncated_execution_prefix(payload)
             } else {
-                let consumes_token =
-                    base64_prefix_len_for_payload(token, &payload) == Some(token.len());
-                has_execution_opcode(&payload)
-                    || (consumes_token
-                        && (payload.len() >= MIN_NON_EXECUTING_BASE64_PICKLE_BYTES
-                            || has_opaque_external_context_opcode(&payload)))
+                short_base64_payload_has_evidence(token, payload)
             }
         })
 }
 
 fn short_base64_literal_has_security_evidence(value: &str) -> bool {
-    let strict = take_base64_literal_prefix(value, MIN_GENERAL_ENCODED_LITERAL_CHARS);
-    if short_base64_token_has_security_evidence(strict) {
-        return true;
-    }
-    let normalized =
-        normalize_base64_literal(value, MIN_GENERAL_ENCODED_LITERAL_CHARS, value.len());
-    normalized != strict && short_base64_token_has_security_evidence(&normalized)
+    base64_literal_candidates(value, MIN_GENERAL_ENCODED_LITERAL_CHARS, value.len())
+        .any(|token| short_base64_token_has_security_evidence(token.text()))
 }
 
 fn short_base64_literal_has_complete_payload(value: &str) -> bool {
-    let strict = take_base64_literal_prefix(value, MIN_GENERAL_ENCODED_LITERAL_CHARS);
-    for candidate in [
-        strict.to_string(),
-        normalize_base64_literal(value, MIN_GENERAL_ENCODED_LITERAL_CHARS, value.len()),
-    ] {
-        let Some(decoded) = decode_base64_candidate(&candidate) else {
-            continue;
-        };
-        if decoded_pickle_payloads(&decoded, decoded.len())
-            .into_iter()
-            .any(|(payload, analysis_incomplete)| {
-                !analysis_incomplete && has_execution_opcode(&payload)
-            })
-        {
-            return true;
-        }
-    }
-    false
+    base64_literal_candidates(value, MIN_GENERAL_ENCODED_LITERAL_CHARS, value.len())
+        .filter_map(|token| decode_base64_candidate(token.text()))
+        .any(|decoded| {
+            decoded_pickle_payloads(&decoded, decoded.len())
+                .into_iter()
+                .any(|(payload, incomplete)| !incomplete && has_execution_opcode(payload))
+        })
 }
 
 fn starts_base64_token_at(value: &str, index: usize) -> bool {
     index == 0
-        || value.as_bytes().get(index - 1).is_some_and(|byte| {
-            !matches!(
-                *byte,
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/'
-            )
-        })
+        || value
+            .as_bytes()
+            .get(index - 1)
+            .is_some_and(|&byte| base64_value(byte).is_none())
 }
 
 fn follows_terminal_base64_padding(value: &str, index: usize) -> bool {
@@ -1905,7 +1849,7 @@ fn follows_terminal_base64_padding(value: &str, index: usize) -> bool {
     let lookback = &value.as_bytes()[lookback_start..index];
     let Some(padding_end) = lookback
         .iter()
-        .rposition(|byte| !matches!(*byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/'))
+        .rposition(|&byte| base64_value(byte).is_none())
     else {
         return false;
     };
@@ -2044,21 +1988,37 @@ fn normalize_base64_literal(
     normalized
 }
 
+enum Base64Token<'a> {
+    Strict(&'a str),
+    Lenient(String),
+}
+
+impl Base64Token<'_> {
+    fn text(&self) -> &str {
+        match self {
+            Self::Strict(token) => token,
+            Self::Lenient(token) => token,
+        }
+    }
+}
+
+// Only a distinct normalized token needs stronger evidence.
+// Defer allocating it until the caller asks for another candidate.
 fn base64_literal_candidates(
     value: &str,
     max_encoded_chars: usize,
     max_input_bytes: usize,
-) -> Vec<String> {
-    let mut candidates = Vec::with_capacity(2);
-    let strict = take_base64_literal_prefix(value, max_encoded_chars).to_string();
-    if !strict.is_empty() {
-        candidates.push(strict);
-    }
-    let lenient = normalize_base64_literal(value, max_encoded_chars, max_input_bytes);
-    if !lenient.is_empty() && !candidates.iter().any(|candidate| candidate == &lenient) {
-        candidates.push(lenient);
-    }
-    candidates
+) -> impl Iterator<Item = Base64Token<'_>> {
+    let strict = take_base64_literal_prefix(value, max_encoded_chars.min(max_input_bytes));
+    let lenient = std::iter::once_with(move || {
+        normalize_base64_literal(value, max_encoded_chars, max_input_bytes)
+    })
+    .filter(move |token| !token.is_empty() && token != strict)
+    .map(Base64Token::Lenient);
+    (!strict.is_empty())
+        .then_some(Base64Token::Strict(strict))
+        .into_iter()
+        .chain(lenient)
 }
 
 // Only consume complete escape sequences. A digit limit also bounds the work of
@@ -2216,8 +2176,11 @@ fn take_last_chars(value: &str, count: usize) -> String {
         let start = value.len().saturating_sub(count);
         return value[start..].to_string();
     }
-    let len = value.chars().count();
-    value.chars().skip(len.saturating_sub(count)).collect()
+    let start = value
+        .char_indices()
+        .nth_back(count)
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    value[start..].to_owned()
 }
 
 fn take_bytes_str(value: &str, count: usize) -> String {
@@ -2240,6 +2203,35 @@ mod tests {
     use super::*;
 
     const TEST_MAX_NESTED_PICKLE_BYTES: usize = 2 * 1024 * 1024;
+
+    #[test]
+    fn base64_tokens_preserve_origin_and_bounds() {
+        // The short-token gate counts non-padding bytes. At exactly 16
+        // encoded characters, a data-only prefix with trailing noise is weak.
+        let padded = encode_base64_for_test(b"\x80\x04N.README");
+        assert_eq!(padded.len(), MIN_GENERAL_ENCODED_LITERAL_CHARS);
+        assert!(!short_base64_token_has_security_evidence(&padded));
+        let mut candidates = base64_literal_candidates("gA!ROLg==", 8, 9);
+        assert!(matches!(candidates.next(), Some(Base64Token::Strict("gA"))));
+        assert!(matches!(candidates.next(), Some(Base64Token::Lenient(s)) if s == "gAROLg=="));
+        assert!(candidates.next().is_none());
+        assert_eq!(base64_literal_candidates("gAROLg==", 8, 8).count(), 1);
+        assert_eq!(base64_literal_candidates("gA!ROLg==", 8, 2).count(), 1);
+    }
+
+    #[test]
+    fn literal_probe_handles_multibyte_edges_without_overlap() {
+        for len in [63, 64, 65, 127, 128, 129, 500] {
+            let text = format!("{}💡{}", "é".repeat(len), "你".repeat(len));
+            let probe = encoded_literal_probe(&text);
+            let expected = if len < 64 {
+                text
+            } else {
+                format!("{}{}", "é".repeat(64), "你".repeat(64))
+            };
+            assert_eq!(probe, expected);
+        }
+    }
 
     fn encode_base64_for_test(value: &[u8]) -> String {
         const ALPHABET: &[u8; 64] =
@@ -3025,7 +3017,7 @@ mod tests {
     #[test]
     fn decoded_payloads_ignore_execution_like_benign_text_and_suffixes() {
         let payloads = decoded_pickle_payloads(b"\x80\x04N.README", 64);
-        assert_eq!(payloads, vec![(b"\x80\x04N.".to_vec(), false)]);
+        assert_eq!(payloads, vec![(b"\x80\x04N.".as_slice(), false)]);
 
         assert!(decoded_pickle_payloads(b"(README benign text", 64).is_empty());
     }
