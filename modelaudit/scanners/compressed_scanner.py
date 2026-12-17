@@ -78,6 +78,35 @@ class _BoundedCompressedSource:
         return data
 
 
+class _Lz4ChunkDecoder:
+    """Adapt the legacy LZ4 chunk API to the same bounded member reader as other codecs."""
+
+    def __init__(self, frame: Any):
+        create = getattr(frame, "create_decompression_context", None)
+        decode = getattr(frame, "decompress_chunk", None)
+        if not callable(create) or not callable(decode):
+            raise _CorruptStreamError("Invalid lz4 stream: lz4.frame lacks supported incremental decompression APIs")
+        self._decode = decode
+        self._context = create()
+        self._partial = b""
+        self.eof = False
+        self.needs_input = True
+        self.unconsumed_tail = b""
+
+    def decompress(self, data: bytes, *, max_length: int) -> bytes:
+        data = self._partial + data
+        output, consumed, self.eof = self._decode(self._context, data, max_length=max_length)
+        if not isinstance(consumed, int) or not 0 <= consumed <= len(data):
+            raise _CorruptStreamError("Invalid lz4 stream: decompressor reported invalid consumed byte count")
+
+        # An incomplete frame header needs more input before retrying the same bytes.
+        stalled = not (self.eof or consumed or output)
+        self._partial = data if stalled else b""
+        self.unconsumed_tail = b"" if stalled else data[consumed:]
+        self.needs_input = len(output) < max_length
+        return output
+
+
 @dataclass
 class _Payload:
     paths: list[str]
@@ -243,14 +272,6 @@ class CompressedScanner(BaseScanner):
             },
         )
 
-    def _check_source_size_limit(self, path: str, source_size: int) -> ScanResult | None:
-        if not self._source_size_limit_exceeded(source_size):
-            return None
-        result = self._create_result()
-        self._record_source_size_limit_failure(result, path, source_size)
-        result.finish(success=False)
-        return result
-
     @staticmethod
     def _accept_zero_padding(pending: bytes, source: Any, chunk_size: int) -> bool:
         """Consume a bounded all-zero trailer after a complete compressed stream."""
@@ -283,22 +304,11 @@ class CompressedScanner(BaseScanner):
         return cls._EXTENSION_TO_CODEC.get(extension)
 
     @classmethod
-    def _has_declared_wrapper_extension(cls, path: str) -> bool:
-        return Path(path).suffix.lower() in cls._EXTENSION_TO_CODEC
-
-    @classmethod
     def _detect_codec_from_header(cls, header: bytes) -> str | None:
-        if header.startswith(cls._CODEC_MAGIC_PREFIXES["gzip"]):
-            return "gzip"
-        if header.startswith(cls._CODEC_MAGIC_PREFIXES["bzip2"]):
-            return "bzip2"
-        if header.startswith(cls._CODEC_MAGIC_PREFIXES["xz"]):
-            return "xz"
-        if header.startswith(cls._CODEC_MAGIC_PREFIXES["lz4"]):
-            return "lz4"
-        if is_zlib_header(header[:2]):
-            return "zlib"
-        return None
+        for codec, magic in cls._CODEC_MAGIC_PREFIXES.items():
+            if header.startswith(magic):
+                return codec
+        return "zlib" if is_zlib_header(header[:2]) else None
 
     @classmethod
     def can_handle(cls, path: str) -> bool:
@@ -317,33 +327,14 @@ class CompressedScanner(BaseScanner):
             return detected_codec is not None
         return detected_codec == expected_codec
 
-    @staticmethod
-    def _derive_inner_suffix(path: str) -> str:
-        wrapper_path = Path(path)
-        if not CompressedScanner._has_declared_wrapper_extension(path):
-            return wrapper_path.suffix or ".bin"
-
-        stem_without_wrapper = (
-            wrapper_path.name[: -len(wrapper_path.suffix)] if wrapper_path.suffix else wrapper_path.name
-        )
-        inferred_suffix = Path(stem_without_wrapper).suffix
-        if inferred_suffix:
-            return inferred_suffix
-        if stem_without_wrapper.lower() in {"tokenizer", "spiece", "sentencepiece"}:
+    @classmethod
+    def _derive_inner_suffix(cls, path: str) -> str:
+        wrapper = Path(path)
+        if cls._expected_codec_for_path(path) is None:
+            return wrapper.suffix or ".bin"
+        if wrapper.stem.lower() in {"tokenizer", "spiece", "sentencepiece"}:
             return ""
-        return ".bin"
-
-    @staticmethod
-    def _uses_tokenizer_extensionless_inner(path: str) -> bool:
-        wrapper_path = Path(path)
-        if not wrapper_path.suffix or not CompressedScanner._has_declared_wrapper_extension(path):
-            return False
-        stem_without_wrapper = wrapper_path.name[: -len(wrapper_path.suffix)]
-        return not Path(stem_without_wrapper).suffix and stem_without_wrapper.lower() in {
-            "tokenizer",
-            "spiece",
-            "sentencepiece",
-        }
+        return Path(wrapper.stem).suffix or ".bin"
 
     @staticmethod
     def _is_sentencepiece_candidate(path: str) -> bool:
@@ -351,7 +342,7 @@ class CompressedScanner(BaseScanner):
 
     @classmethod
     def _route_tokenizer_extensionless_or_bin(cls, wrapper_path: str, temp_paths: list[str]) -> list[str]:
-        if not cls._uses_tokenizer_extensionless_inner(wrapper_path):
+        if cls._derive_inner_suffix(wrapper_path):
             return temp_paths
         # These extensionless files are in our own private directory.
         for i, path in enumerate(temp_paths):
@@ -359,20 +350,6 @@ class CompressedScanner(BaseScanner):
                 os.replace(path, path + ".bin")
                 temp_paths[i] = path + ".bin"
         return temp_paths
-
-    @staticmethod
-    def _derive_inner_display_name(path: str) -> str:
-        wrapper_path = Path(path)
-        if wrapper_path.suffix and CompressedScanner._has_declared_wrapper_extension(path):
-            return wrapper_path.name[: -len(wrapper_path.suffix)]
-        return f"{wrapper_path.name}.inner"
-
-    @staticmethod
-    def _derive_inner_security_name(path: str) -> str:
-        wrapper_path = Path(path)
-        if wrapper_path.suffix and CompressedScanner._has_declared_wrapper_extension(path):
-            return wrapper_path.name[: -len(wrapper_path.suffix)]
-        return wrapper_path.name
 
     @staticmethod
     def _write_decompressed_output_with_limits(
@@ -400,14 +377,8 @@ class CompressedScanner(BaseScanner):
         return total_out
 
     @staticmethod
-    def _remaining_decompressed_budget(total_out: int, max_decompressed_bytes: int) -> int:
-        return max(max_decompressed_bytes - total_out, 0)
-
-    @staticmethod
     def _probe_limit(total_out: int, max_decompressed_bytes: int, chunk_size: int) -> int:
-        remaining_budget = CompressedScanner._remaining_decompressed_budget(total_out, max_decompressed_bytes)
-        budget_probe = remaining_budget + 1 if remaining_budget > 0 else 1
-        return min(budget_probe, max(chunk_size, 1))
+        return max(1, min(max_decompressed_bytes - total_out + 1, chunk_size))
 
     @staticmethod
     def _read_concatenated_stream_with_limits(
@@ -532,21 +503,7 @@ class CompressedScanner(BaseScanner):
         on_new_member: Callable[[], None] | None = None,
         allow_zero_padding_trailing: bool = False,
     ) -> int:
-        try:
-            decompressor_factory = lz4_frame.LZ4FrameDecompressor
-        except AttributeError:
-            return CompressedScanner._read_lz4_chunk_stream_with_limits(
-                source=source,
-                destination=destination,
-                lz4_frame=lz4_frame,
-                max_decompressed_bytes=max_decompressed_bytes,
-                max_ratio=max_ratio,
-                compressed_size=compressed_size,
-                chunk_size=chunk_size,
-                on_new_member=on_new_member,
-                allow_zero_padding_trailing=allow_zero_padding_trailing,
-            )
-
+        decompressor_factory = getattr(lz4_frame, "LZ4FrameDecompressor", partial(_Lz4ChunkDecoder, lz4_frame))
         return CompressedScanner._read_concatenated_stream_with_limits(
             source=source,
             destination=destination,
@@ -560,102 +517,6 @@ class CompressedScanner(BaseScanner):
             on_new_member=on_new_member,
             allow_zero_padding_trailing=allow_zero_padding_trailing,
         )
-
-    @staticmethod
-    def _read_lz4_chunk_stream_with_limits(
-        source: Any,
-        destination: Any,
-        lz4_frame: Any,
-        max_decompressed_bytes: int,
-        max_ratio: float,
-        compressed_size: int,
-        chunk_size: int,
-        on_new_member: Callable[[], None] | None = None,
-        allow_zero_padding_trailing: bool = False,
-    ) -> int:
-        create_context = getattr(lz4_frame, "create_decompression_context", None)
-        decompress_chunk = getattr(lz4_frame, "decompress_chunk", None)
-        if not callable(create_context) or not callable(decompress_chunk):
-            raise _CorruptStreamError("Invalid lz4 stream: lz4.frame lacks supported incremental decompression APIs")
-
-        context = create_context()
-        error_types = CompressedScanner._lz4_error_types(lz4_frame)
-        total_out = 0
-        frame_eof = False
-        pending = b""
-        probe_buffered_output = False
-
-        while True:
-            if not pending and not probe_buffered_output:
-                pending = source.read(chunk_size)
-                if not pending:
-                    break
-
-                if frame_eof:
-                    if allow_zero_padding_trailing and CompressedScanner._accept_zero_padding(
-                        pending,
-                        source,
-                        chunk_size,
-                    ):
-                        break
-                    if on_new_member is not None:
-                        on_new_member()
-                    context = create_context()
-                    frame_eof = False
-
-            max_length = CompressedScanner._probe_limit(total_out, max_decompressed_bytes, chunk_size)
-            try:
-                output, bytes_read, frame_eof = decompress_chunk(
-                    context,
-                    pending,
-                    max_length=max_length,
-                )
-            except error_types as exc:
-                raise _CorruptStreamError(f"Invalid lz4 stream: {exc}") from exc
-
-            if not isinstance(bytes_read, int) or bytes_read < 0 or bytes_read > len(pending):
-                raise _CorruptStreamError("Invalid lz4 stream: decompressor reported invalid consumed byte count")
-
-            total_out = CompressedScanner._write_decompressed_output_with_limits(
-                output=output,
-                destination=destination,
-                total_out=total_out,
-                max_decompressed_bytes=max_decompressed_bytes,
-                max_ratio=max_ratio,
-                compressed_size=compressed_size,
-            )
-
-            pending = pending[bytes_read:]
-            if frame_eof:
-                if pending:
-                    if allow_zero_padding_trailing and CompressedScanner._accept_zero_padding(
-                        pending,
-                        source,
-                        chunk_size,
-                    ):
-                        break
-                    if on_new_member is not None:
-                        on_new_member()
-                    context = create_context()
-                    frame_eof = False
-                probe_buffered_output = False
-                continue
-
-            if pending and bytes_read == 0 and not output:
-                next_chunk = source.read(chunk_size)
-                if not next_chunk:
-                    break
-                pending += next_chunk
-                continue
-
-            probe_buffered_output = not pending and bool(output) and len(output) >= max_length
-            if pending or probe_buffered_output:
-                continue
-
-        if not frame_eof:
-            raise _CorruptStreamError("Invalid lz4 stream: missing end-of-stream marker")
-
-        return total_out
 
     @contextmanager
     def _decompressed_payload(
@@ -893,10 +754,14 @@ class CompressedScanner(BaseScanner):
         # Extracted temp paths are removed after this scan and cannot yield reusable cache entries.
         nested_config["cache_enabled"] = False
         wrapper_name = compressed_wrapper_name(path, self.config)
-        security_name = self._derive_inner_security_name(wrapper_name)
+        wrapper = Path(wrapper_name)
+        if self._expected_codec_for_path(wrapper_name):
+            security_name = inner_display = wrapper.stem
+        else:
+            security_name = wrapper.name
+            inner_display = f"{security_name}.inner"
         inner_result = self._scan_decompressed_file(temp_path, security_name, nested_config)
 
-        inner_display = self._derive_inner_display_name(wrapper_name)
         provenance = f"{path} -> {inner_display}"
         self._rewrite_inner_locations(inner_result, temp_path, provenance)
         self._scan_decompressed_payload_security(
@@ -1214,7 +1079,7 @@ def classify_compressed_prefix_ownership(
     scanner_config["compressed_max_decompression_ratio"] = float("inf")
     scanner = CompressedScanner(scanner_config)
     source_size = scanner._source_size(path)
-    if scanner._check_source_size_limit(path, source_size) is not None:
+    if scanner._source_size_limit_exceeded(source_size):
         return "scan_limit"
 
     try:

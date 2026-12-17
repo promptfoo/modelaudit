@@ -1321,7 +1321,7 @@ def test_read_lz4_chunk_stream_splits_members_across_chunk_boundary() -> None:
     destination = io.BytesIO()
     member_boundaries: list[None] = []
 
-    total_out = CompressedScanner._read_lz4_chunk_stream_with_limits(
+    total_out = CompressedScanner._read_lz4_stream_with_limits(
         source=io.BytesIO(_LZ4_FRAME_MAGIC + b"A" + _LZ4_FRAME_MAGIC + b"B"),
         destination=destination,
         lz4_frame=fake_lz4_frame,
@@ -1529,3 +1529,27 @@ def test_discard_all_outputs_after_failed_tokenizer_routing(
             assert result.metadata["scan_outcome"] == "inconclusive"
     assert calls == 2
     assert not list(scratch.iterdir())
+
+
+def test_lz4_chunk_reader_retries_partial_headers() -> None:
+    class SplitHeader(_FakeLz4ChunkModule):
+        def decompress_chunk(
+            self, context: _FakeLz4ChunkContext, data: bytes, max_length: int = -1
+        ) -> tuple[bytes, int, bool]:
+            if len(data) <= len(_LZ4_FRAME_MAGIC):
+                return b"", 0, False
+            return super().decompress_chunk(context, data, max_length)
+
+    source = _LZ4_FRAME_MAGIC + b"A" + _LZ4_FRAME_MAGIC + b"B"
+    output = io.BytesIO()
+    count = CompressedScanner._read_lz4_stream_with_limits(
+        source=io.BytesIO(source),
+        destination=output,
+        lz4_frame=SplitHeader({b"A": b"a", b"B": b"b"}),
+        max_decompressed_bytes=2,
+        max_ratio=100.0,
+        compressed_size=len(source),
+        chunk_size=3,
+    )
+    assert count == 2
+    assert output.getvalue() == b"ab"
