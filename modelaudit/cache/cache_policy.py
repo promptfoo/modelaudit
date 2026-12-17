@@ -116,7 +116,7 @@ def _metadata_disqualifies_cache(metadata: Any) -> bool:
         findings = item.get("findings")
         if not isinstance(findings, _FINDING_COLLECTIONS):
             pending.append(findings)
-        elif type(findings) in _FINDING_COLLECTIONS:
+        elif any(type(findings) is kind for kind in _FINDING_COLLECTIONS):
             pending.extend(findings)
         else:
             for finding in findings:

@@ -5741,7 +5741,11 @@ def test_cache_bounds_copy_on_read_metadata(shape: str) -> None:
                 return Snapshot(value)
             return value
 
-    class Findings(list[dict[str, Any]]):
+    class NoComparison(type):
+        def __eq__(cls, other: object) -> bool:
+            raise AssertionError("Collection type checks must not dispatch to plugin equality")
+
+    class Findings(list[dict[str, Any]], metaclass=NoComparison):
         def __iter__(self) -> Iterator[dict[str, Any]]:
             for item in super().__iter__():
                 next(budget)
