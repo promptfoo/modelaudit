@@ -474,6 +474,9 @@ def _risk_scorer(issues: Iterable[Any], *, typed: bool) -> Callable[[str], int]:
             # Producer identity changes location but never severity. Don't retain a second copy of the evidence.
             if type(record) is dict or type(record) is Issue:
                 issue = record
+            elif type(issue) is dict:
+                # A mapping subclass can override get(). Keep the copied dict's value.
+                issue = {"severity": issue.get("severity")}
             if path is None or type(path) is str:
                 by_path.setdefault(path, []).append(issue)
             else:
