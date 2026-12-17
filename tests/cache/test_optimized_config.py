@@ -9,13 +9,22 @@ from modelaudit.cache.optimized_config import (
     CacheConfiguration,
     build_cache_version_context,
 )
+from modelaudit.cache.scan_results_cache import ScanResultsCache
 from modelaudit.utils.helpers.cache_decorator import cached_scan
 
 
-def test_cache_schema_invalidates_pre_whitelist_policy_entries() -> None:
-    """Security-policy changes must not reuse cached pre-fix severities."""
-    assert CACHE_SCHEMA_VERSION == "2.2"
-    assert build_cache_version_context()["cache_schema_version"] == "2.2"
+@pytest.mark.parametrize("legacy_version", ["2.1", "2.2"])
+def test_cache_schema_invalidates_legacy_scan_policies(tmp_path: Path, legacy_version: str) -> None:
+    """Do not reuse pre-whitelist severities or retired native loader results."""
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    path = tmp_path / "model.bst"
+    path.write_bytes(b"binf" + bytes(4092))
+    current = build_cache_version_context({"enable_xgb_loading": True})
+    assert current["cache_schema_version"] == CACHE_SCHEMA_VERSION
+    legacy = {**current, "cache_schema_version": legacy_version}
+    old_key = cache.generate_cache_key(str(path), version_context=legacy)
+    key = cache.generate_cache_key(str(path), version_context=current)
+    assert key is not None and old_key is not None and old_key != key
 
 
 class TestCacheConfiguration:
