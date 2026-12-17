@@ -18,7 +18,7 @@ import struct
 import tempfile
 import time
 import zipfile
-from collections.abc import Callable, Container, Iterator
+from collections.abc import Callable, Container, Iterator, Mapping
 from contextlib import suppress
 from copy import copy, deepcopy
 from dataclasses import dataclass
@@ -487,41 +487,21 @@ class _PyTorchVersionCveMetadata:
     """Metadata for PyTorch version-gated CVE checks."""
 
     cve_id: str
-    check_name: str
     fix_version: str
-    fix_version_parts: tuple[int, int, int]
     vulnerable_message_suffix: str
-    description: str
-    remediation: str
-    cvss: float
-    cwe: str
-    why: str
+    advisory: Mapping[str, object]
+    why: str | None = None
+    rule_code: str | None = None
+    report_fixed: bool = False
+    vulnerability_description: str | None = None
+    recommendation: str | None = None
 
+    @property
+    def check_name(self) -> str:
+        return f"{self.cve_id} PyTorch Version Check"
 
-def _build_pytorch_version_cve_metadata(
-    *,
-    cve_id: str,
-    check_name: str,
-    fix_version: str,
-    fix_version_parts: tuple[int, int, int],
-    vulnerable_message_suffix: str,
-    why: str,
-) -> _PyTorchVersionCveMetadata:
-    """Build PyTorch version-check metadata from the canonical CVE registry."""
-    cve_info = CVE_COMBINED_PATTERNS[cve_id]
-    cvss = cve_info.get("cvss", 0.0)
-    return _PyTorchVersionCveMetadata(
-        cve_id=cve_id,
-        check_name=check_name,
-        fix_version=fix_version,
-        fix_version_parts=fix_version_parts,
-        vulnerable_message_suffix=vulnerable_message_suffix,
-        description=str(cve_info["description"]),
-        remediation=str(cve_info["remediation"]),
-        cvss=float(cvss) if isinstance(cvss, int | float) else 0.0,
-        cwe=str(cve_info["cwe"]),
-        why=why,
-    )
+    def details(self) -> dict[str, object]:
+        return {key: self.advisory[key] for key in ("cvss", "cwe", "description", "remediation")}
 
 
 _InstNameValidation = tuple[bytes, dict[int, tuple[tuple[int, ...], int, int | None]]]
@@ -570,12 +550,41 @@ class PyTorchZipScanner(BaseScanner):
     CVE_2024_48063_ID: ClassVar[str] = "CVE-2024-48063"
     CVE_2024_48063_FIX_VERSION: ClassVar[str] = "2.5.0"
 
-    _PYTORCH_VERSION_CVE_METADATA: ClassVar[dict[str, _PyTorchVersionCveMetadata]] = {
-        CVE_2022_45907_ID: _build_pytorch_version_cve_metadata(
+    _PYTORCH_VERSION_CVE_METADATA: ClassVar[tuple[_PyTorchVersionCveMetadata, ...]] = (
+        _PyTorchVersionCveMetadata(
+            cve_id=CVE_2025_32434_ID,
+            fix_version=CVE_2025_32434_FIX_VERSION,
+            vulnerable_message_suffix="in the legacy TAR loader",
+            rule_code="S902",
+            # The TAR advisory has no corresponding ZIP content pattern.
+            advisory={
+                "description": CVE_2025_32434_DESCRIPTION,
+                "remediation": "Upgrade to PyTorch 2.6.0 or later before loading untrusted legacy TAR checkpoints.",
+                "cvss": 9.8,
+                "cwe": "CWE-502",
+            },
+        ),
+        _PyTorchVersionCveMetadata(
+            cve_id=CVE_2026_24747_ID,
+            fix_version=CVE_2026_24747_FIX_VERSION,
+            advisory=CVE_COMBINED_PATTERNS[CVE_2026_24747_ID],
+            vulnerable_message_suffix=f"({CVE_2026_24747_DESCRIPTION})",
+            vulnerability_description=CVE_2026_24747_DESCRIPTION,
+            recommendation=(
+                "Update to PyTorch 2.10.0 or later. Use SafeTensors format "
+                "for inherent safety against deserialization attacks."
+            ),
+            report_fixed=True,
+            why=(
+                "CVE-2026-24747 allows bypassing the weights_only=True restricted unpickler "
+                "via SETITEM/SETITEMS opcodes applied to non-dict objects and tensor storage "
+                "size mismatches, enabling heap layout manipulation and arbitrary code execution."
+            ),
+        ),
+        _PyTorchVersionCveMetadata(
             cve_id=CVE_2022_45907_ID,
-            check_name="CVE-2022-45907 PyTorch Version Check",
             fix_version=CVE_2022_45907_FIX_VERSION,
-            fix_version_parts=(1, 13, 1),
+            advisory=CVE_COMBINED_PATTERNS[CVE_2022_45907_ID],
             vulnerable_message_suffix="(unsafe eval() in torch.jit.annotations.parse_type_line)",
             why=(
                 "CVE-2022-45907 (CVSS 9.8) allows arbitrary code execution via crafted type "
@@ -583,11 +592,10 @@ class PyTorchZipScanner(BaseScanner):
                 "user-controlled strings to Python's eval()."
             ),
         ),
-        CVE_2024_5480_ID: _build_pytorch_version_cve_metadata(
+        _PyTorchVersionCveMetadata(
             cve_id=CVE_2024_5480_ID,
-            check_name="CVE-2024-5480 PyTorch Version Check",
             fix_version=CVE_2024_5480_FIX_VERSION,
-            fix_version_parts=(2, 2, 3),
+            advisory=CVE_COMBINED_PATTERNS[CVE_2024_5480_ID],
             vulnerable_message_suffix="(RPC framework arbitrary function execution via PythonUDF)",
             why=(
                 "CVE-2024-5480 (CVSS 10.0) allows remote code execution because "
@@ -595,11 +603,10 @@ class PyTorchZipScanner(BaseScanner):
                 "attacker to send eval/exec as PythonUDF payloads."
             ),
         ),
-        CVE_2024_48063_ID: _build_pytorch_version_cve_metadata(
+        _PyTorchVersionCveMetadata(
             cve_id=CVE_2024_48063_ID,
-            check_name="CVE-2024-48063 PyTorch Version Check",
             fix_version=CVE_2024_48063_FIX_VERSION,
-            fix_version_parts=(2, 5, 0),
+            advisory=CVE_COMBINED_PATTERNS[CVE_2024_48063_ID],
             vulnerable_message_suffix="(RemoteModule deserialization RCE via pickle)",
             why=(
                 "CVE-2024-48063 (CVSS 9.8) allows RCE through deserialization of "
@@ -607,7 +614,7 @@ class PyTorchZipScanner(BaseScanner):
                 "Disputed as 'intended behavior' but still poses a critical risk."
             ),
         ),
-    }
+    )
 
     # Security limits for archive manipulation protection
     MAX_COMPRESSION_RATIO: ClassVar[int] = 100  # 100:1 compression ratio threshold
@@ -7003,11 +7010,8 @@ class PyTorchZipScanner(BaseScanner):
         pytorch_version_info = self._extract_pytorch_version_info(zip_file, safe_entries, result)
         result.metadata.update(pytorch_version_info)
         self._add_pytorch_version_provenance_check(pytorch_version_info, result, path)
-        self._check_cve_2025_32434_vulnerability(pytorch_version_info, result, path)
-        self._check_cve_2026_24747_vulnerability(pytorch_version_info, result, path)
-        self._check_cve_2022_45907_vulnerability(pytorch_version_info, result, path)
-        self._check_cve_2024_5480_vulnerability(pytorch_version_info, result, path)
-        self._check_cve_2024_48063_vulnerability(pytorch_version_info, result, path)
+        for cve in self._PYTORCH_VERSION_CVE_METADATA:
+            self._check_pytorch_runtime_cve(pytorch_version_info, result, path, cve)
 
     def _legacy_torchscript_global_positions(
         self,
@@ -9785,26 +9789,14 @@ class PyTorchZipScanner(BaseScanner):
         self,
         result: ScanResult,
         path: str,
-        *,
-        check_name: str,
-        cve_id: str,
-        fix_version: str,
-        description: str,
-        remediation: str,
-        fail_closed: bool,
-        producer_version: str | None = None,
-        producer_source: str | None = None,
-        cvss: float | None = None,
-        cwe: str | None = None,
+        cve: _PyTorchVersionCveMetadata,
+        version_info: dict[str, Any],
     ) -> None:
         """Record explicit unknown applicability for runtime-version-gated CVEs."""
-        if fail_closed:
-            mark_inconclusive_scan_result(result, self.RUNTIME_VERSION_UNKNOWN_INCONCLUSIVE_REASON)
-
+        producer_version, producer_source = self._producer_framework_version_evidence(version_info)
         details: dict[str, Any] = {
-            "cve_id": cve_id,
-            "description": description,
-            "remediation": remediation,
+            "cve_id": cve.cve_id,
+            **cve.details(),
             "producer_pytorch_version": producer_version,
             "producer_pytorch_version_source": producer_source,
             "installed_pytorch_version": None,
@@ -9813,22 +9805,19 @@ class PyTorchZipScanner(BaseScanner):
             "runtime_cve_applicability": "unknown",
             "runtime_cve_version_gate": "local_environment_only",
             "analysis_incomplete": True,
-            "fixed_in": f"PyTorch {fix_version}",
+            "fixed_in": f"PyTorch {cve.fix_version}",
         }
-        if fail_closed:
+        if producer_version is not None:
+            mark_inconclusive_scan_result(result, self.RUNTIME_VERSION_UNKNOWN_INCONCLUSIVE_REASON)
             details["scan_outcome_reason"] = self.RUNTIME_VERSION_UNKNOWN_INCONCLUSIVE_REASON
-        if cvss is not None:
-            details["cvss"] = cvss
-        if cwe is not None:
-            details["cwe"] = cwe
 
         result.checks.append(
             Check(
-                name=check_name,
+                name=cve.check_name,
                 status=CheckStatus.SKIPPED,
                 message=(
-                    f"PyTorch runtime version is unknown; cannot determine {cve_id} applicability "
-                    f"(fixed in PyTorch {fix_version})."
+                    f"PyTorch runtime version is unknown; cannot determine {cve.cve_id} applicability "
+                    f"(fixed in PyTorch {cve.fix_version})."
                 ),
                 severity=IssueSeverity.INFO,
                 location=path,
@@ -9909,153 +9898,9 @@ class PyTorchZipScanner(BaseScanner):
             },
         )
 
-    def _check_cve_2025_32434_vulnerability(self, version_info: dict[str, Any], result: ScanResult, path: str) -> None:
-        """Check for CVE-2025-32434 using conservative PyTorch version evidence."""
-        detected_version, version_source = self._select_pytorch_version_for_check(
-            version_info, self._is_vulnerable_pytorch_version
-        )
-        if not detected_version:
-            producer_version, producer_source = self._producer_framework_version_evidence(version_info)
-            self._add_unknown_pytorch_runtime_version_check(
-                result,
-                path,
-                check_name="CVE-2025-32434 PyTorch Version Check",
-                cve_id=self.CVE_2025_32434_ID,
-                fix_version=self.CVE_2025_32434_FIX_VERSION,
-                description=self.CVE_2025_32434_DESCRIPTION,
-                remediation=("Upgrade to PyTorch 2.6.0 or later before loading untrusted legacy TAR checkpoints."),
-                fail_closed=producer_version is not None,
-                producer_version=producer_version,
-                producer_source=producer_source,
-                cvss=9.8,
-                cwe="CWE-502",
-            )
-            return
-
-        is_vulnerable = self._is_vulnerable_pytorch_version(detected_version)
-        source_prefix = self._format_pytorch_version_source(version_source)
-
-        if is_vulnerable:
-            result.add_check(
-                name="CVE-2025-32434 PyTorch Version Check",
-                passed=False,
-                message=(
-                    f"{source_prefix} {detected_version} is vulnerable to CVE-2025-32434 in the legacy TAR loader. "
-                    f"Upgrade to PyTorch 2.6.0 or later."
-                ),
-                severity=IssueSeverity.CRITICAL,
-                location=path,
-                details={
-                    "cve_id": self.CVE_2025_32434_ID,
-                    "cvss": 9.8,
-                    "cwe": "CWE-502",
-                    "description": self.CVE_2025_32434_DESCRIPTION,
-                    "remediation": (
-                        "Upgrade to PyTorch 2.6.0 or later before loading untrusted legacy TAR checkpoints."
-                    ),
-                    "detected_pytorch_version": detected_version,
-                    "pytorch_version_source": version_source,
-                    "installed_pytorch_version": self._get_installed_pytorch_version(),
-                    "installed_pytorch_metadata_path": self._get_installed_pytorch_metadata_path(),
-                    "runtime_version_known": True,
-                    "runtime_cve_applicability": "vulnerable",
-                    "vulnerability_description": self.CVE_2025_32434_DESCRIPTION,
-                    "fixed_in": f"PyTorch {self.CVE_2025_32434_FIX_VERSION}",
-                    "recommendation": (
-                        "Upgrade to PyTorch 2.6.0 or later before loading untrusted legacy TAR checkpoints."
-                    ),
-                },
-                rule_code="S902",
-            )
-
     def _is_vulnerable_pytorch_version(self, version: str) -> bool:
         """Check if a PyTorch version is vulnerable to CVE-2025-32434 (≤2.5.1)"""
         return self._is_vulnerable_pytorch_version_for(version, *self.CVE_2025_32434_FIX_VERSION_PARTS)
-
-    def _check_cve_2026_24747_vulnerability(self, version_info: dict[str, Any], result: ScanResult, path: str) -> None:
-        """Check for CVE-2026-24747 using conservative PyTorch version evidence."""
-        detected_version, version_source = self._select_pytorch_version_for_check(
-            version_info, self._is_vulnerable_pytorch_version_2026
-        )
-        if not detected_version:
-            cve_info = CVE_COMBINED_PATTERNS[self.CVE_2026_24747_ID]
-            producer_version, producer_source = self._producer_framework_version_evidence(version_info)
-            self._add_unknown_pytorch_runtime_version_check(
-                result,
-                path,
-                check_name="CVE-2026-24747 PyTorch Version Check",
-                cve_id=self.CVE_2026_24747_ID,
-                fix_version=self.CVE_2026_24747_FIX_VERSION,
-                description=str(cve_info["description"]),
-                remediation=str(cve_info["remediation"]),
-                fail_closed=producer_version is not None,
-                producer_version=producer_version,
-                producer_source=producer_source,
-                cvss=float(str(cve_info["cvss"])),
-                cwe=str(cve_info["cwe"]),
-            )
-            return
-
-        is_vulnerable = self._is_vulnerable_pytorch_version_2026(detected_version)
-        source_prefix = self._format_pytorch_version_source(version_source)
-        cve_info = CVE_COMBINED_PATTERNS[self.CVE_2026_24747_ID]
-        if is_vulnerable:
-            result.add_check(
-                name="CVE-2026-24747 PyTorch Version Check",
-                passed=False,
-                message=(
-                    f"{source_prefix} {detected_version} is vulnerable to CVE-2026-24747 "
-                    f"(weights_only=True bypass via SETITEM abuse and tensor metadata mismatch). "
-                    f"Upgrade to PyTorch {self.CVE_2026_24747_FIX_VERSION} or later."
-                ),
-                severity=IssueSeverity.CRITICAL,
-                location=path,
-                details={
-                    "cve_id": self.CVE_2026_24747_ID,
-                    "cvss": cve_info["cvss"],
-                    "cwe": cve_info["cwe"],
-                    "description": cve_info["description"],
-                    "remediation": cve_info["remediation"],
-                    "detected_pytorch_version": detected_version,
-                    "pytorch_version_source": version_source,
-                    "installed_pytorch_version": self._get_installed_pytorch_version(),
-                    "installed_pytorch_metadata_path": self._get_installed_pytorch_metadata_path(),
-                    "runtime_version_known": True,
-                    "runtime_cve_applicability": "vulnerable",
-                    "vulnerability_description": self.CVE_2026_24747_DESCRIPTION,
-                    "fixed_in": f"PyTorch {self.CVE_2026_24747_FIX_VERSION}",
-                    "recommendation": (
-                        "Update to PyTorch 2.10.0 or later. Use SafeTensors format "
-                        "for inherent safety against deserialization attacks."
-                    ),
-                },
-                why=(
-                    "CVE-2026-24747 allows bypassing the weights_only=True restricted unpickler "
-                    "via SETITEM/SETITEMS opcodes applied to non-dict objects and tensor storage "
-                    "size mismatches, enabling heap layout manipulation and arbitrary code execution."
-                ),
-            )
-        elif not self._version_metadata_analysis_incomplete(result):
-            result.add_check(
-                name="CVE-2026-24747 PyTorch Version Check",
-                passed=True,
-                message=(
-                    f"{source_prefix} {detected_version} is not vulnerable to CVE-2026-24747 "
-                    f"(fixed in {self.CVE_2026_24747_FIX_VERSION}+)."
-                ),
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "cve_id": self.CVE_2026_24747_ID,
-                    "detected_pytorch_version": detected_version,
-                    "pytorch_version_source": version_source,
-                    "installed_pytorch_version": self._get_installed_pytorch_version(),
-                    "installed_pytorch_metadata_path": self._get_installed_pytorch_metadata_path(),
-                    "runtime_version_known": True,
-                    "runtime_cve_applicability": "not_vulnerable",
-                    "fixed_in": f"PyTorch {self.CVE_2026_24747_FIX_VERSION}",
-                },
-            )
 
     def _is_vulnerable_pytorch_version_2026(self, version: str) -> bool:
         """Check if a PyTorch version is vulnerable to CVE-2026-24747 (< 2.10.0)."""
@@ -10100,97 +9945,67 @@ class PyTorchZipScanner(BaseScanner):
         except Exception:
             return True
 
-    def _check_metadata_driven_pytorch_version_vulnerability(
+    def _check_pytorch_runtime_cve(
         self,
         version_info: dict[str, Any],
         result: ScanResult,
         path: str,
-        cve_metadata: _PyTorchVersionCveMetadata,
+        cve: _PyTorchVersionCveMetadata,
     ) -> None:
-        """Check for a version-gated PyTorch CVE using shared declarative metadata."""
+        """Gate runtime findings only on installed PyTorch, never checkpoint provenance."""
+        major, minor, patch = map(int, cve.fix_version.split("."))
 
         def is_vulnerable(version: str) -> bool:
-            return self._is_vulnerable_pytorch_version_for(version, *cve_metadata.fix_version_parts)
+            return self._is_vulnerable_pytorch_version_for(version, major, minor, patch)
 
-        detected_version, version_source = self._select_pytorch_version_for_check(
-            version_info,
-            is_vulnerable,
-        )
-        if not detected_version:
-            producer_version, producer_source = self._producer_framework_version_evidence(version_info)
-            self._add_unknown_pytorch_runtime_version_check(
-                result,
-                path,
-                check_name=cve_metadata.check_name,
-                cve_id=cve_metadata.cve_id,
-                fix_version=cve_metadata.fix_version,
-                description=cve_metadata.description,
-                remediation=cve_metadata.remediation,
-                fail_closed=producer_version is not None,
-                producer_version=producer_version,
-                producer_source=producer_source,
-                cvss=cve_metadata.cvss,
-                cwe=cve_metadata.cwe,
+        version, source = self._select_pytorch_version_for_check(version_info, is_vulnerable)
+        if not version:
+            self._add_unknown_pytorch_runtime_version_check(result, path, cve, version_info)
+            return
+
+        vulnerable = is_vulnerable(version)
+        if not vulnerable and (not cve.report_fixed or self._version_metadata_analysis_incomplete(result)):
+            return
+
+        prefix = f"{self._format_pytorch_version_source(source)} {version}"
+        details = {
+            "cve_id": cve.cve_id,
+            "detected_pytorch_version": version,
+            "pytorch_version_source": source,
+            "installed_pytorch_version": version,
+            "installed_pytorch_metadata_path": self._get_installed_pytorch_metadata_path(),
+            "runtime_version_known": True,
+            "runtime_cve_applicability": "vulnerable" if vulnerable else "not_vulnerable",
+            "fixed_in": f"PyTorch {cve.fix_version}",
+        }
+        if not vulnerable:
+            result.add_check(
+                name=cve.check_name,
+                passed=True,
+                message=f"{prefix} is not vulnerable to {cve.cve_id} (fixed in {cve.fix_version}+).",
+                severity=IssueSeverity.INFO,
+                location=path,
+                details=details,
             )
             return
-        if not is_vulnerable(detected_version):
-            return
 
-        source_prefix = self._format_pytorch_version_source(version_source)
         result.add_check(
-            name=cve_metadata.check_name,
+            name=cve.check_name,
             passed=False,
             message=(
-                f"{source_prefix} {detected_version} is vulnerable to {cve_metadata.cve_id} "
-                f"{cve_metadata.vulnerable_message_suffix}. "
-                f"Upgrade to PyTorch {cve_metadata.fix_version} or later."
+                f"{prefix} is vulnerable to {cve.cve_id} {cve.vulnerable_message_suffix}. "
+                f"Upgrade to PyTorch {cve.fix_version} or later."
             ),
             severity=IssueSeverity.CRITICAL,
             location=path,
             details={
-                "cve_id": cve_metadata.cve_id,
-                "cvss": cve_metadata.cvss,
-                "cwe": cve_metadata.cwe,
-                "description": cve_metadata.description,
-                "remediation": cve_metadata.remediation,
-                "detected_pytorch_version": detected_version,
-                "pytorch_version_source": version_source,
-                "installed_pytorch_version": self._get_installed_pytorch_version(),
-                "installed_pytorch_metadata_path": self._get_installed_pytorch_metadata_path(),
-                "runtime_version_known": True,
-                "runtime_cve_applicability": "vulnerable",
-                "vulnerability_description": cve_metadata.description,
-                "fixed_in": f"PyTorch {cve_metadata.fix_version}",
-                "recommendation": cve_metadata.remediation,
+                **details,
+                **cve.details(),
+                "vulnerability_description": cve.vulnerability_description or cve.advisory["description"],
+                "recommendation": cve.recommendation or cve.advisory["remediation"],
             },
-            why=cve_metadata.why,
-        )
-
-    def _check_cve_2022_45907_vulnerability(self, version_info: dict[str, Any], result: ScanResult, path: str) -> None:
-        """Check for CVE-2022-45907 using conservative PyTorch version evidence."""
-        self._check_metadata_driven_pytorch_version_vulnerability(
-            version_info,
-            result,
-            path,
-            self._PYTORCH_VERSION_CVE_METADATA[self.CVE_2022_45907_ID],
-        )
-
-    def _check_cve_2024_5480_vulnerability(self, version_info: dict[str, Any], result: ScanResult, path: str) -> None:
-        """Check for CVE-2024-5480 using conservative PyTorch version evidence."""
-        self._check_metadata_driven_pytorch_version_vulnerability(
-            version_info,
-            result,
-            path,
-            self._PYTORCH_VERSION_CVE_METADATA[self.CVE_2024_5480_ID],
-        )
-
-    def _check_cve_2024_48063_vulnerability(self, version_info: dict[str, Any], result: ScanResult, path: str) -> None:
-        """Check for CVE-2024-48063 using conservative PyTorch version evidence."""
-        self._check_metadata_driven_pytorch_version_vulnerability(
-            version_info,
-            result,
-            path,
-            self._PYTORCH_VERSION_CVE_METADATA[self.CVE_2024_48063_ID],
+            why=cve.why,
+            rule_code=cve.rule_code,
         )
 
     def _validate_tensor_metadata_consistency(

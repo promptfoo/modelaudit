@@ -15,6 +15,14 @@ from ._read_errors import ReadFailure
 from .base import BaseScanner, IssueSeverity, ScanResult, logger
 
 
+def _call_pattern(label: bytes, name: bytes) -> tuple[bytes, re.Pattern[bytes]]:
+    """Match a call with bounded whitespace around dots and before the opening parenthesis."""
+    whitespace = rb"[ \t\r\n]{0,8}"
+    separator = whitespace + rb"\." + whitespace
+    qualified_name = separator.join(re.escape(part) for part in name.split(b"."))
+    return label, re.compile(rb"(?<![\w.])" + qualified_name + whitespace + rb"\(")
+
+
 class PyTorchBinaryScanner(BaseScanner):
     """Scanner for raw PyTorch binary tensor files (.bin)"""
 
@@ -34,54 +42,21 @@ class PyTorchBinaryScanner(BaseScanner):
     }
     SECURITY_CODE_REGEX_MAX_MATCH_BYTES: ClassVar[int] = len(b"ctypes.windll.LoadLibrary(") + 5 * 8
     SECURITY_CODE_REGEX_PATTERNS: ClassVar[tuple[tuple[bytes, re.Pattern[bytes]], ...]] = (
-        (b"eval(", re.compile(rb"(?<![\w.])eval[ \t\r\n]{0,8}\(")),
-        (b"exec(", re.compile(rb"(?<![\w.])exec[ \t\r\n]{0,8}\(")),
-        (b"__import__", re.compile(rb"(?<![\w.])__import__[ \t\r\n]{0,8}\(")),
-        (b"execfile(", re.compile(rb"(?<![\w.])execfile[ \t\r\n]{0,8}\(")),
-        (
-            b"os.system",
-            re.compile(rb"(?<![\w.])os[ \t\r\n]{0,8}\.[ \t\r\n]{0,8}system[ \t\r\n]{0,8}\("),
-        ),
-        (
-            b"subprocess.call",
-            re.compile(rb"(?<![\w.])subprocess[ \t\r\n]{0,8}\.[ \t\r\n]{0,8}call[ \t\r\n]{0,8}\("),
-        ),
-        (
-            b"subprocess.Popen",
-            re.compile(rb"(?<![\w.])subprocess[ \t\r\n]{0,8}\.[ \t\r\n]{0,8}Popen[ \t\r\n]{0,8}\("),
-        ),
-        (
-            b"socket.socket",
-            re.compile(rb"(?<![\w.])socket[ \t\r\n]{0,8}\.[ \t\r\n]{0,8}socket[ \t\r\n]{0,8}\("),
-        ),
-        (
-            b"ctypes.CDLL",
-            re.compile(rb"(?<![\w.])ctypes[ \t\r\n]{0,8}\.[ \t\r\n]{0,8}CDLL[ \t\r\n]{0,8}\("),
-        ),
-        (
-            b"ctypes.cdll",
-            re.compile(
-                rb"(?<![\w.])ctypes[ \t\r\n]{0,8}\.[ \t\r\n]{0,8}cdll"
-                rb"[ \t\r\n]{0,8}\.[ \t\r\n]{0,8}LoadLibrary[ \t\r\n]{0,8}\("
-            ),
-        ),
-        (
-            b"ctypes.windll",
-            re.compile(
-                rb"(?<![\w.])ctypes[ \t\r\n]{0,8}\.[ \t\r\n]{0,8}windll"
-                rb"[ \t\r\n]{0,8}\.[ \t\r\n]{0,8}LoadLibrary[ \t\r\n]{0,8}\("
-            ),
-        ),
-        (
-            b"ctypes.WinDLL",
-            re.compile(rb"(?<![\w.])ctypes[ \t\r\n]{0,8}\.[ \t\r\n]{0,8}WinDLL[ \t\r\n]{0,8}\("),
-        ),
-        (
-            b"ffi.dlopen",
-            re.compile(rb"(?<![\w.])ffi[ \t\r\n]{0,8}\.[ \t\r\n]{0,8}dlopen[ \t\r\n]{0,8}\("),
-        ),
-        (b"dlopen(", re.compile(rb"(?<![\w.])dlopen[ \t\r\n]{0,8}\(")),
-        (b"LoadLibrary", re.compile(rb"(?<![\w.])LoadLibrary[ \t\r\n]{0,8}\(")),
+        _call_pattern(b"eval(", b"eval"),
+        _call_pattern(b"exec(", b"exec"),
+        _call_pattern(b"__import__", b"__import__"),
+        _call_pattern(b"execfile(", b"execfile"),
+        _call_pattern(b"os.system", b"os.system"),
+        _call_pattern(b"subprocess.call", b"subprocess.call"),
+        _call_pattern(b"subprocess.Popen", b"subprocess.Popen"),
+        _call_pattern(b"socket.socket", b"socket.socket"),
+        _call_pattern(b"ctypes.CDLL", b"ctypes.CDLL"),
+        _call_pattern(b"ctypes.cdll", b"ctypes.cdll.LoadLibrary"),
+        _call_pattern(b"ctypes.windll", b"ctypes.windll.LoadLibrary"),
+        _call_pattern(b"ctypes.WinDLL", b"ctypes.WinDLL"),
+        _call_pattern(b"ffi.dlopen", b"ffi.dlopen"),
+        _call_pattern(b"dlopen(", b"dlopen"),
+        _call_pattern(b"LoadLibrary", b"LoadLibrary"),
     )
     SECURITY_CODE_REGEX_PATTERN_LABELS: ClassVar[frozenset[bytes]] = frozenset(
         pattern for pattern, _ in SECURITY_CODE_REGEX_PATTERNS
@@ -268,7 +243,6 @@ class PyTorchBinaryScanner(BaseScanner):
         overlap_prefix_len: int = 0,
     ) -> None:
         """Check for patterns that might indicate embedded code"""
-        found_suspicious = False
         reported_matches: set[tuple[bytes, int]] = set()
 
         def add_pattern_finding(
@@ -278,7 +252,6 @@ class PyTorchBinaryScanner(BaseScanner):
             end_pos: int | None = None,
             severity: IssueSeverity | None = None,
         ) -> None:
-            nonlocal found_suspicious
             if (end_pos if end_pos is not None else pos + len(pattern)) <= overlap_prefix_len:
                 return
             absolute_offset = offset + pos
@@ -304,12 +277,11 @@ class PyTorchBinaryScanner(BaseScanner):
                     ),
                 },
             )
-            found_suspicious = True
 
         for pattern, regex in self.SECURITY_CODE_REGEX_PATTERNS:
-            for match in regex.finditer(chunk):
+            match = regex.search(chunk)
+            if match:
                 add_pattern_finding(pattern, match.start(), end_pos=match.end(), severity=IssueSeverity.WARNING)
-                break
 
         for pattern in BINARY_CODE_PATTERNS:
             search_start = 0
@@ -331,7 +303,7 @@ class PyTorchBinaryScanner(BaseScanner):
                 )
                 break
 
-        if not found_suspicious and offset == 0:  # Only record success on first chunk
+        if not reported_matches and offset == 0:  # Only record success on first chunk
             result.add_check(
                 name="Embedded Code Pattern Detection",
                 passed=True,
@@ -355,28 +327,20 @@ class PyTorchBinaryScanner(BaseScanner):
             if not pattern_bytes:
                 continue
 
-            search_start = 0
-            while True:
-                pos = chunk.find(pattern_bytes, search_start)
-                if pos == -1:
-                    break
-                search_start = pos + 1
-                if pos + len(pattern_bytes) <= overlap_prefix_len:
-                    continue
-                result.add_check(
-                    name="Blacklist Pattern Check",
-                    passed=False,
-                    message=f"Blacklisted pattern found: {pattern}",
-                    severity=IssueSeverity.CRITICAL,
-                    location=f"{self.current_file_path} (offset: {offset + pos})",
-                    rule_code="S1001",
-                    details={
-                        "pattern": pattern,
-                        "offset": offset + pos,
-                    },
-                )
-                found_blacklisted = True
-                break
+            # Include matches crossing the boundary, but skip those wholly in the previous chunk.
+            pos = chunk.find(pattern_bytes, max(0, overlap_prefix_len - len(pattern_bytes) + 1))
+            if pos == -1:
+                continue
+            result.add_check(
+                name="Blacklist Pattern Check",
+                passed=False,
+                message=f"Blacklisted pattern found: {pattern}",
+                severity=IssueSeverity.CRITICAL,
+                location=f"{self.current_file_path} (offset: {offset + pos})",
+                rule_code="S1001",
+                details={"pattern": pattern, "offset": offset + pos},
+            )
+            found_blacklisted = True
 
         if not found_blacklisted and offset == 0:  # Only record success on first chunk
             result.add_check(
@@ -388,21 +352,8 @@ class PyTorchBinaryScanner(BaseScanner):
             )
 
     def _verify_shebang_context(self, data: bytes, offset_in_chunk: int) -> bool:
-        """
-        Verify that a shebang pattern has the context of a real executable script.
-
-        Real shebangs must have:
-        1. Valid interpreter path after #!/
-        2. Proper line ending after interpreter path
-        """
-        # Extract enough bytes to check full shebang line
-        max_shebang_len = self.SHEBANG_CONTEXT_BYTES
-        snippet = data[offset_in_chunk : offset_in_chunk + max_shebang_len]
-
-        if len(snippet) < 10:  # Need at least #!/bin/sh
-            return False
-
-        # Valid interpreter paths
+        """Require a known interpreter followed by whitespace or a line ending."""
+        snippet = data[offset_in_chunk : offset_in_chunk + self.SHEBANG_CONTEXT_BYTES]
         valid_interpreters = [
             b"#!/bin/bash",
             b"#!/bin/sh",
@@ -415,23 +366,11 @@ class PyTorchBinaryScanner(BaseScanner):
             b"#!/usr/bin/ruby",
         ]
 
-        # Check if snippet matches a valid interpreter
-        for interpreter in valid_interpreters:
-            if snippet.startswith(interpreter):
-                # Found valid interpreter - check what follows
-                interp_len = len(interpreter)
-
-                if len(snippet) <= interp_len:
-                    return False
-
-                # Get character right after interpreter
-                next_char = snippet[interp_len : interp_len + 1]
-
-                # Valid next characters: newline or whitespace before interpreter arguments.
-                if next_char in (b"\n", b"\r", b" ", b"\t"):
-                    return True
-
-        return False
+        return any(
+            snippet.startswith(interpreter)
+            and snippet[len(interpreter) : len(interpreter) + 1] in (b"\n", b"\r", b" ", b"\t")
+            for interpreter in valid_interpreters
+        )
 
     def _is_valid_embedded_pe(
         self,
@@ -447,32 +386,21 @@ class PyTorchBinaryScanner(BaseScanner):
         if absolute_offset < 0 or absolute_offset + 0x40 > file_size:
             return False
 
-        pointer_offset = offset_in_chunk + 0x3C
-        if pointer_offset + 4 <= len(data):
-            pe_pointer = data[pointer_offset : pointer_offset + 4]
-        else:
-            try:
-                with open(self.current_file_path, "rb") as f:
-                    f.seek(absolute_offset + 0x3C)
-                    pe_pointer = f.read(4)
-            except OSError:
-                return False
-        if len(pe_pointer) != 4:
+        # DOS e_lfanew points to the signature relative to the embedded image.
+        pointer = self._read_embedded_header(
+            data, offset_in_chunk + 0x3C, absolute_offset + 0x3C, 4, file_size=file_size
+        )
+        if len(pointer) != 4:
             return False
-        pe_offset = int.from_bytes(pe_pointer, "little")
+        pe_offset = int.from_bytes(pointer, "little")
         if pe_offset < 0x40:
             return False
-        if absolute_offset + pe_offset + 4 > file_size:
-            return False
-        signature_offset = offset_in_chunk + pe_offset
-        if signature_offset + 4 <= len(data):
-            return data[signature_offset : signature_offset + 4] == b"PE\x00\x00"
-        try:
-            with open(self.current_file_path, "rb") as f:
-                f.seek(absolute_offset + pe_offset)
-                return f.read(4) == b"PE\x00\x00"
-        except OSError:
-            return False
+        return (
+            self._read_embedded_header(
+                data, offset_in_chunk + pe_offset, absolute_offset + pe_offset, 4, file_size=file_size
+            )
+            == b"PE\x00\x00"
+        )
 
     def _read_embedded_header(
         self,
@@ -560,6 +488,20 @@ class PyTorchBinaryScanner(BaseScanner):
             and load_command_count * 8 <= load_command_bytes <= bytes_after_header
         )
 
+    def _valid_executable_signature(self, sig: bytes, chunk: bytes, index: int, position: int, file_size: int) -> bool:
+        if sig == b"#!/":
+            return self._verify_shebang_context(chunk, index)
+        # Magic bytes inside weights need structural confirmation.
+        if position == 0:
+            return True
+        if sig == b"MZ":
+            return self._is_valid_embedded_pe(chunk, index, position, file_size=file_size)
+        if sig == b"\x7fELF":
+            return self._is_valid_embedded_elf(chunk, index, position, file_size=file_size)
+        if sig in self.MACHO_HEADER_LAYOUTS:
+            return self._is_valid_embedded_macho(chunk, index, position, sig, file_size=file_size)
+        return True
+
     def _check_for_executable_signatures(
         self,
         chunk: bytes,
@@ -580,111 +522,34 @@ class PyTorchBinaryScanner(BaseScanner):
         if finding_budget <= 0:
             return 0
 
-        # Count patterns for density analysis
-        pattern_counts: dict[bytes, tuple[list[int], str]] = {}
-
-        # Common executable signatures
+        ml_context = None
+        new_findings = 0
+        effective_size_mb = max(file_size / (1024 * 1024), 1.0)
         for sig, description in EXECUTABLE_SIGNATURES.items():
             if sig.startswith(b"#!/") and sig != b"#!/":
                 continue
-            if sig in chunk:
-                # Count all occurrences
-                positions = []
-                pos = 0
-                while True:
-                    pos = chunk.find(sig, pos)
-                    if pos == -1:
-                        break
-                    if pos + len(sig) > overlap_prefix_len or sig == b"#!/":
-                        positions.append(offset + pos)
-                    pos += len(sig)
 
-                if positions:
-                    pattern_counts[sig] = (positions, description)
+            # Keep the raw count for density analysis, including invalid headers.
+            positions = []
+            start = 0
+            while (index := chunk.find(sig, start)) != -1:
+                start = index + len(sig)
+                if start > overlap_prefix_len or sig == b"#!/":
+                    positions.append(offset + index)
+            if not positions:
+                continue
 
-        if not pattern_counts:
-            return 0
-
-        ml_context = analyze_binary_for_ml_context(chunk, file_size)
-        new_findings = 0
-
-        # Process findings with context-aware filtering
-        for sig, (positions, description) in pattern_counts.items():
-            # Calculate pattern density more reasonably for small files
-            file_size_mb = file_size / (1024 * 1024)
-            # Use at least 1MB for density calculation to avoid inflated densities in small files
-            effective_size_mb = max(file_size_mb, 1.0)
+            if ml_context is None:
+                ml_context = analyze_binary_for_ml_context(chunk, file_size)
             pattern_density = len(positions) / effective_size_mb
-
-            # Apply context-aware filtering
-            filtered_positions = []
             ignored_count = 0
-
             for pos in positions:
-                # For shell shebangs, verify they have valid interpreter context
-                if sig.startswith(b"#!/"):
-                    # Calculate position within chunk
-                    pos_in_chunk = pos - offset
-                    if not self._verify_shebang_context(chunk, pos_in_chunk):
-                        ignored_count += 1
-                        continue  # Skip - not a real shebang
-
-                # Middle-of-file MZ pairs are common in weights; retain only
-                # structurally validated embedded PE images.
-                if (
-                    sig == b"MZ"
-                    and pos != 0
-                    and not self._is_valid_embedded_pe(
-                        chunk,
-                        pos - offset,
-                        pos,
-                        file_size=file_size,
-                    )
-                ):
+                if not self._valid_executable_signature(
+                    sig, chunk, pos - offset, pos, file_size
+                ) or should_ignore_executable_signature(sig, pos, ml_context, pattern_density, len(positions)):
                     ignored_count += 1
                     continue
 
-                if (
-                    sig == b"\x7fELF"
-                    and pos != 0
-                    and not self._is_valid_embedded_elf(
-                        chunk,
-                        pos - offset,
-                        pos,
-                        file_size=file_size,
-                    )
-                ):
-                    ignored_count += 1
-                    continue
-
-                if (
-                    sig in self.MACHO_HEADER_LAYOUTS
-                    and pos != 0
-                    and not self._is_valid_embedded_macho(
-                        chunk,
-                        pos - offset,
-                        pos,
-                        sig,
-                        file_size=file_size,
-                    )
-                ):
-                    ignored_count += 1
-                    continue
-
-                if should_ignore_executable_signature(
-                    sig,
-                    pos,
-                    ml_context,
-                    pattern_density,
-                    len(positions),
-                ):
-                    ignored_count += 1
-                    continue
-
-                filtered_positions.append(pos)
-
-            # Report significant patterns that weren't filtered out
-            for pos in filtered_positions:
                 signature_key = (sig.hex(), pos)
                 if signature_key in reported_signatures:
                     continue
