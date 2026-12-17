@@ -409,6 +409,7 @@ def test_manifest_scanner_owns_only_supported_config_names(tmp_path: Path) -> No
         assert ManifestScanner.can_handle(str(path)) is accepted, name
 
 
+@pytest.mark.parametrize("probe_status", ["normal", "timeout", "worker_error"])
 @pytest.mark.parametrize("parent", ["data", "model", "huggingface"])
 @pytest.mark.parametrize(
     ("name", "content", "location"),
@@ -426,9 +427,23 @@ def test_manifest_scanner_owns_only_supported_config_names(tmp_path: Path) -> No
     ids=["block", "flow", "role", "tokenizer", "malformed"],
 )
 def test_yaml_config_template_coverage_is_independent_of_parent(
-    tmp_path: Path, parent: str, name: str, content: str, location: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parent: str,
+    name: str,
+    content: str,
+    location: str,
+    probe_status: str,
 ) -> None:
     pytest.importorskip("yaml")
+    if probe_status != "normal":
+        pytest.importorskip("jinja2.sandbox")
+        from modelaudit.scanners.jinja2_template_scanner import Jinja2TemplateScanner
+
+        def fail_sandbox_probe(self: Jinja2TemplateScanner, template_content: str) -> tuple[str, str | None]:
+            return probe_status, None
+
+        monkeypatch.setattr(Jinja2TemplateScanner, "_test_template_safety_with_budget", fail_sandbox_probe)
     directory = tmp_path / parent
     directory.mkdir()
     path = directory / name
@@ -437,8 +452,19 @@ def test_yaml_config_template_coverage_is_independent_of_parent(
     result = scan_model_directory_or_file(str(directory), cache_enabled=False, skip_file_types=False)
 
     assert determine_exit_code(result) == 1
-    assert {i.details["template_location"] for i in result.issues if "template_location" in i.details} == {location}
+    detection_checks = _failed_checks(result, "Jinja2 Template Injection Detection")
+    assert {
+        details["template_location"]
+        for check in detection_checks
+        for details in check.details.get("findings", [check.details])
+    } == {location}
     assert result.bytes_scanned == path.stat().st_size
+    if probe_status != "normal":
+        probe_checks = _failed_checks(result, "Template Sandbox Safety Probe")
+        assert len(probe_checks) == 1
+        assert probe_checks[0].severity == IssueSeverity.INFO
+        assert probe_checks[0].details["budget_type"] == probe_status
+        assert probe_checks[0].details["template_location"] == f"{path}:{location}"
 
 
 def test_yaml_config_combines_manifest_and_template_checks_once(tmp_path: Path) -> None:
