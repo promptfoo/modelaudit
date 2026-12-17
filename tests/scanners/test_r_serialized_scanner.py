@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import bz2
 import gzip
 import logging
 import lzma
@@ -1390,9 +1391,14 @@ def test_scan_doc_heavy_content_with_risky_words_is_not_critical(tmp_path: Path)
     assert _single_check_status(result, "Executable Symbol Context Analysis") == CheckStatus.PASSED
 
 
-def test_scan_corrupt_gzip_stream_is_handled_fail_closed(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "payload",
+    [b"\x1f\x8b\x08\x00\x00\x00", b"\x1f\x8b\x08\x00" + bytes(30)],
+    ids=["truncated-header", "invalid-deflate"],
+)
+def test_scan_corrupt_gzip_stream_is_handled_fail_closed(tmp_path: Path, payload: bytes) -> None:
     path = tmp_path / "corrupt.rds"
-    path.write_bytes(b"\x1f\x8b\x08\x00\x00\x00")
+    path.write_bytes(payload)
 
     assert RSerializedScanner.can_handle(str(path))
     result = RSerializedScanner().scan(str(path))
@@ -1401,6 +1407,25 @@ def test_scan_corrupt_gzip_stream_is_handled_fail_closed(tmp_path: Path) -> None
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert "r_serialized_decode_incomplete" in result.metadata["scan_outcome_reasons"]
     assert "operational_error" not in result.metadata
+    assert _single_check_status(result, "R Serialized Decompression") == CheckStatus.FAILED
+
+    aggregate = core.scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert core.determine_exit_code(aggregate) == 2
+    assert "r_serialized_decode_incomplete" in aggregate.file_metadata[str(path)]["scan_outcome_reasons"]
+
+
+@pytest.mark.parametrize("compression", ["gzip", "bzip2"])
+@pytest.mark.parametrize("limit", ["r_max_decompressed_bytes", "r_max_decompression_ratio"])
+def test_scan_enforces_compressed_payload_limits(tmp_path: Path, compression: str, limit: str) -> None:
+    path = tmp_path / "compressed.rds"
+    payload = b"X\n" + b"A" * 512
+    path.write_bytes(gzip.compress(payload) if compression == "gzip" else bz2.compress(payload))
+
+    assert RSerializedScanner.can_handle(str(path))
+    result = RSerializedScanner(config={limit: 2}).scan(str(path))
+    assert result.success is False
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert "r_serialized_decode_incomplete" in result.metadata["scan_outcome_reasons"]
     assert _single_check_status(result, "R Serialized Decompression") == CheckStatus.FAILED
 
 
