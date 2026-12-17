@@ -9,6 +9,7 @@ import stat
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from io import BytesIO
 from itertools import chain
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar
@@ -250,7 +251,6 @@ class _OnnxNetworkDetectorSection:
 
 @dataclass(frozen=True)
 class _OnnxNetworkDetectorInput:
-    data: bytes
     sections: tuple[_OnnxNetworkDetectorSection, ...]
     field_count: int
     metadata_field_count: int
@@ -264,8 +264,8 @@ class _OnnxNetworkTextCollector:
     max_bytes: int
     max_fields: int
     check_interrupted: Callable[[], None]
-    _chunks: list[bytes] = field(default_factory=list, init=False)
-    _structural_chunks: list[bytes] = field(default_factory=list, init=False)
+    _structural: BytesIO = field(default_factory=BytesIO, init=False)
+    _structural_fields: int = field(default=0, init=False)
     _metadata_chunk_entries: list[tuple[str, bytes]] = field(default_factory=list, init=False)
     _metadata_props: dict[tuple[str, int], dict[str, str]] = field(default_factory=dict, init=False)
     _byte_count: int = field(default=0, init=False)
@@ -286,28 +286,34 @@ class _OnnxNetworkTextCollector:
 
     def add(self, label: str, value: Any, *, field_visited: bool = False) -> None:
         self.check_interrupted()
-        if value is None:
-            return
-        if isinstance(value, (str, bytes)) and not value:
+        if value is None or (isinstance(value, (str, bytes)) and not value):
             return
         if not field_visited and not self.visit_field():
             return
-        label_bytes = label.encode("utf-8", errors="surrogatepass")
-        entry_overhead = len(label_bytes) + len(b": \n")
-        remaining_bytes = self.max_bytes - self._byte_count - entry_overhead
-        value_bytes = _onnx_network_text_value_bytes(value, max_bytes=remaining_bytes)
-        if value_bytes is None:
+
+        prefix = label.encode("utf-8", errors="surrogatepass") + b": "
+        remaining = self.max_bytes - self._byte_count - len(prefix) - 1  # newline
+        if remaining <= 0 or (isinstance(value, (str, bytes)) and len(value) > remaining):
+            self.omit()
+            return
+        if isinstance(value, str):
+            value_bytes = value.encode("utf-8", errors="surrogatepass")
+        elif isinstance(value, bytes):
+            value_bytes = value
+        else:
+            return
+        if len(value_bytes) > remaining:
             self.omit()
             return
         if not value_bytes:
             return
-        entry = label_bytes + b": " + value_bytes + b"\n"
-        self._chunks.append(entry)
-        if _is_onnx_metadata_text_label(label):
+        entry = prefix + value_bytes + b"\n"
+        if ".metadata_props[" in label:
             self._metadata_chunk_entries.append((label, entry))
             self._record_metadata_prop(label, value)
         else:
-            self._structural_chunks.append(entry)
+            self._structural.write(entry)
+            self._structural_fields += 1
         self._byte_count += len(entry)
 
     def _record_metadata_prop(self, label: str, value: Any) -> None:
@@ -319,15 +325,11 @@ class _OnnxNetworkTextCollector:
         entry_key = (match.group("prefix"), int(match.group("index")))
         self._metadata_props.setdefault(entry_key, {})[match.group("field")] = value
 
-    def metadata_prop_entries(self) -> list[tuple[str, int, str, str]]:
-        entries: list[tuple[str, int, str, str]] = []
+    def metadata_prop_entries(self) -> Iterable[tuple[str, int, str, str]]:
         for prefix, index in sorted(self._metadata_props):
-            fields = self._metadata_props[(prefix, index)]
-            key = fields.get("key")
-            value = fields.get("value")
-            if key is not None and value is not None:
-                entries.append((prefix, index, key, value))
-        return entries
+            fields = self._metadata_props[prefix, index]
+            if "key" in fields and "value" in fields:
+                yield prefix, index, fields["key"], fields["value"]
 
     def omit(self, reason: str = "text_field_budget_exceeded") -> None:
         self._truncation_reason = self._truncation_reason or reason
@@ -339,13 +341,10 @@ class _OnnxNetworkTextCollector:
         metadata_data_sections: tuple[tuple[frozenset[str], bytes], ...] = (),
     ) -> _OnnxNetworkDetectorInput:
         sections: list[_OnnxNetworkDetectorSection] = []
-        if self._structural_chunks:
+        if self._structural_fields:
             sections.append(
                 _OnnxNetworkDetectorSection(
-                    name="structured_text_fields",
-                    data=b"".join(self._structural_chunks),
-                    field_count=len(self._structural_chunks),
-                    metadata_owned=False,
+                    "structured_text_fields", self._structural.getvalue(), self._structural_fields, metadata_owned=False
                 )
             )
         # Complete key/value pairs use protobuf-owned sections. Keep any remaining metadata as text.
@@ -358,33 +357,13 @@ class _OnnxNetworkTextCollector:
             name = "metadata_text_fields" if metadata_data_sections else "metadata_props"
             sections.append(_OnnxNetworkDetectorSection(name, b"".join(remaining), len(remaining), metadata_owned=True))
         return _OnnxNetworkDetectorInput(
-            data=b"".join(self._chunks),
             sections=tuple(sections),
-            field_count=len(self._chunks),
+            field_count=self._structural_fields + len(self._metadata_chunk_entries),
             metadata_field_count=len(self._metadata_chunk_entries),
             omitted_field_count=self._omitted_field_count,
             truncated=self.is_truncated(),
             truncation_reason=self._truncation_reason,
         )
-
-
-def _onnx_network_text_value_bytes(value: Any, *, max_bytes: int) -> bytes | None:
-    if max_bytes <= 0:
-        return None
-    if value is None:
-        return b""
-    if isinstance(value, bytes):
-        if len(value) > max_bytes:
-            return None
-        return value
-    if isinstance(value, str):
-        if len(value) > max_bytes:
-            return None
-        value_bytes = value.encode("utf-8", errors="surrogatepass")
-        if len(value_bytes) > max_bytes:
-            return None
-        return value_bytes
-    return b""
 
 
 def _network_communication_max_findings(config: dict[str, Any] | None) -> int | None:
@@ -430,10 +409,6 @@ def _network_finding_limit_payload(
     }
 
 
-def _is_onnx_metadata_text_label(label: str) -> bool:
-    return ".metadata_props[" in label
-
-
 def _onnx_proto_field_is_repeated(proto_field: Any) -> bool:
     is_repeated = getattr(proto_field, "is_repeated", None)
     if is_repeated is not None:
@@ -452,15 +427,10 @@ def _collect_onnx_network_detector_input(
         check_interrupted=check_interrupted,
     )
     _collect_onnx_proto_text_fields(collector, model, "model")
-    metadata_props = collector.metadata_prop_entries()
-    metadata_data_sections = _onnx_metadata_props_detector_sections(
-        model,
-        metadata_props,
-        max_bytes=_ONNX_NETWORK_TEXT_MAX_BYTES,
+    sections = _onnx_metadata_props_detector_sections(
+        model, collector.metadata_prop_entries(), max_bytes=collector.max_bytes
     )
-    return collector.finish(
-        metadata_data_sections=metadata_data_sections,
-    )
+    return collector.finish(metadata_data_sections=sections)
 
 
 def _onnx_metadata_props_detector_sections(
