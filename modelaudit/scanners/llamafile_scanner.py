@@ -176,10 +176,26 @@ LITERAL_HEREDOC_DATA_CONSUMERS = frozenset(
 LLAMAFILE_RUNTIME_MAX_HEREDOC_LINE_BYTES = 64 * 1024
 LLAMAFILE_RUNTIME_MAX_HEREDOC_DECLARATIONS = 64
 TRANSFER_TERMINATING_LONG_OPTIONS = frozenset({"--help", "--manual", "--version"})
-TRANSFER_TERMINATING_SHORT_OPTIONS = {
-    "curl": frozenset({"h", "M", "V"}),
-    "wget": frozenset({"h", "V"}),
+
+
+@dataclass(frozen=True)
+class _CommandOptions:
+    flags: frozenset[str]
+    values: frozenset[str]
+    terminators: frozenset[str]
+
+
+def _short_options(flags: str, values: str, terminators: str) -> _CommandOptions:
+    """Single letters in a curl or wget option cluster."""
+    return _CommandOptions(frozenset(flags), frozenset(values), frozenset(terminators))
+
+
+_SHORT_OPTIONS = {
+    "curl": _short_options(flags="#012346aBfgGIJkLMNOqRsSvVZ", values="AbcCdDeEFHhKmoPrtTuUwxXyYz", terminators="hMV"),
+    "wget": _short_options(flags="46bcdEFHhkmNnpqSvVx", values="AaBeIiloOPQRtTUwX", terminators="hV"),
 }
+
+
 TRANSFER_VALUE_OPTIONS = frozenset(
     {
         "--connect-timeout",
@@ -229,40 +245,6 @@ TRANSFER_VALUE_OPTIONS = frozenset(
         "--upload-file",
     }
 )
-CURL_SHORT_VALUE_OPTIONS = frozenset(
-    {
-        "-A",
-        "-b",
-        "-c",
-        "-C",
-        "-d",
-        "-D",
-        "-e",
-        "-E",
-        "-F",
-        "-H",
-        "-h",
-        "-K",
-        "-m",
-        "-o",
-        "-P",
-        "-r",
-        "-t",
-        "-T",
-        "-u",
-        "-U",
-        "-w",
-        "-x",
-        "-X",
-        "-y",
-        "-Y",
-        "-z",
-    }
-)
-WGET_SHORT_VALUE_OPTIONS = frozenset(
-    {"-A", "-a", "-B", "-e", "-I", "-i", "-l", "-o", "-O", "-P", "-Q", "-R", "-t", "-T", "-U", "-w", "-X"}
-)
-TRANSFER_URL_OPTIONS = frozenset({"--url"})
 TRANSFER_FLAG_OPTIONS = frozenset(
     {
         "--compressed",
@@ -284,39 +266,6 @@ TRANSFER_FLAG_OPTIONS = frozenset(
         "--timestamping",
         "--verbose",
     }
-)
-CURL_SHORT_FLAG_OPTIONS = frozenset(
-    {
-        "-#",
-        "-0",
-        "-1",
-        "-2",
-        "-3",
-        "-4",
-        "-6",
-        "-a",
-        "-B",
-        "-f",
-        "-g",
-        "-G",
-        "-I",
-        "-J",
-        "-k",
-        "-L",
-        "-M",
-        "-N",
-        "-O",
-        "-q",
-        "-R",
-        "-s",
-        "-S",
-        "-v",
-        "-V",
-        "-Z",
-    }
-)
-WGET_SHORT_FLAG_OPTIONS = frozenset(
-    {"-4", "-6", "-b", "-c", "-d", "-E", "-F", "-H", "-h", "-k", "-m", "-N", "-n", "-p", "-q", "-S", "-v", "-V", "-x"}
 )
 TRANSFER_NETWORK_VALUE_OPTIONS = frozenset(
     {
@@ -494,7 +443,6 @@ def _transfer_token_is_executable(token: str) -> bool:
 
 def _interpreter_command_analysis(text: str) -> tuple[int | None, bool]:
     """Return an executable command start and whether argv analysis hit its bound."""
-    shell_names = {"bash", "sh", "zsh", "dash", "ksh", "fish"}
     shell_long_flags = {
         "--debug",
         "--debugger",
@@ -540,7 +488,7 @@ def _interpreter_command_analysis(text: str) -> tuple[int | None, bool]:
         if argv_limited:
             args.pop()
 
-        if name in shell_names:
+        if name in SHELL_STDIN_INTERPRETERS:
             noexec = False
             dump_translatable_strings = False
             index = 0
@@ -625,6 +573,60 @@ def _interpreter_command_analysis(text: str) -> tuple[int | None, bool]:
     return None, token_scan_limited
 
 
+def _wrapper(flags: str = "", values: str = "", terminators: str = "--help --version") -> _CommandOptions:
+    """Classify wrapper options once. Unknown options still make analysis inconclusive."""
+    return _CommandOptions(frozenset(flags.split()), frozenset(values.split()), frozenset(terminators.split()))
+
+
+_WRAPPERS = {
+    "builtin": _wrapper(),
+    "busybox": _wrapper(),
+    "chroot": _wrapper("--skip-chdir", "--groups --userspec"),
+    "command": _wrapper("-p", terminators="-v -V"),
+    "doas": _wrapper("-n -s", "-a -u", "-L -C"),
+    "env": _wrapper("-0 -i -v --debug --ignore-environment --null", "-C -S -u --chdir --split-string --unset"),
+    "eval": _wrapper(),
+    "exec": _wrapper("-c -l", "-a", ""),
+    "ionice": _wrapper(
+        "-t --ignore", "-c -n --class --classdata", "-h -V --help --version -p -P -u --pid --pgid --uid"
+    ),
+    "nice": _wrapper(values="-n --adjustment"),
+    "nohup": _wrapper(),
+    "parallel": _wrapper(),
+    "runuser": _wrapper(
+        "-f -l -m -P -w --fast --login --preserve-environment --pty",
+        "-c -g -G -s -u --command --group --session-command --shell --supp-group --user",
+        "-h -V --help --version",
+    ),
+    "setsid": _wrapper("-c -f -w --ctty --fork --wait", terminators="-h -V --help --version"),
+    "stdbuf": _wrapper(values="-e -i -o --error --input --output"),
+    "strace": _wrapper(
+        "-c -C -d -f -F -i -k -q -qq -r -t -tt -ttt -T -x -xx -y -yy",
+        "-e -I -o -P -s -S -u -U",
+        "-h -V --help --version -p",
+    ),
+    "sudo": _wrapper(
+        "-b -E -H -k -K -n -S --background --non-interactive --preserve-env --reset-timestamp --set-home --stdin",
+        "-C -D -g -h -p -r -T -t -u --chdir --close-from --command-timeout --group --host --prompt --role "
+        "--type --user",
+        "-e -l -L -v -V --edit --help --list --validate --version",
+    ),
+    "taskset": _wrapper("-a -c --all-tasks --cpu-list", terminators="-h -V --help --version"),
+    "time": _wrapper("-a -p -q -v --append --portability --quiet --verbose", "-f -o --format --output"),
+    "timeout": _wrapper("-v --foreground --preserve-status --verbose", "-k -s --kill-after --signal"),
+    "watch": _wrapper(
+        "-b -e -g -p -t -x --beep --chgexit --differences --errexit --exec --no-title --precise",
+        "-n --interval",
+        "-h -v --help --version",
+    ),
+    "xargs": _wrapper(
+        "-0 -p -r -t -x --interactive --no-run-if-empty --null --show-limits --verbose --exit",
+        "-a -d -E -I -L -n -P -s --arg-file --delimiter --eof --max-args --max-chars --max-lines --max-procs "
+        "--process-slot-var --replace",
+    ),
+}
+
+
 def _transfer_wrapper_prefix_context(tokens: list[str]) -> tuple[bool, bool]:
     """Return whether bounded wrapper argv executes the next token and whether parsing is ambiguous."""
     assignment = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
@@ -641,237 +643,10 @@ def _transfer_wrapper_prefix_context(tokens: list[str]) -> tuple[bool, bool]:
         quoted_time = token == "\\time"
         wrapper_token = "time" if quoted_time else token
         name = re.split(r"[\\/]", wrapper_token)[-1].lower().removesuffix(".exe")
-        if name not in {
-            "builtin",
-            "busybox",
-            "chroot",
-            "command",
-            "doas",
-            "env",
-            "eval",
-            "exec",
-            "ionice",
-            "nice",
-            "nohup",
-            "parallel",
-            "runuser",
-            "setsid",
-            "stdbuf",
-            "strace",
-            "sudo",
-            "taskset",
-            "time",
-            "timeout",
-            "watch",
-            "xargs",
-        }:
+        options = _WRAPPERS.get(name)
+        if options is None:
             return False, False
         index += 1
-
-        if name == "sudo":
-            flag_options = {
-                "-b",
-                "-E",
-                "-H",
-                "-k",
-                "-K",
-                "-n",
-                "-S",
-                "--background",
-                "--non-interactive",
-                "--preserve-env",
-                "--reset-timestamp",
-                "--set-home",
-                "--stdin",
-            }
-            value_options = {
-                "-C",
-                "-D",
-                "-g",
-                "-h",
-                "-p",
-                "-r",
-                "-T",
-                "-t",
-                "-u",
-                "--chdir",
-                "--close-from",
-                "--command-timeout",
-                "--group",
-                "--host",
-                "--prompt",
-                "--role",
-                "--type",
-                "--user",
-            }
-            terminating_options = {
-                "-e",
-                "-l",
-                "-L",
-                "-v",
-                "-V",
-                "--edit",
-                "--help",
-                "--list",
-                "--validate",
-                "--version",
-            }
-        elif name == "env":
-            flag_options = {"-0", "-i", "-v", "--debug", "--ignore-environment", "--null"}
-            value_options = {"-C", "-S", "-u", "--chdir", "--split-string", "--unset"}
-            terminating_options = {"--help", "--version"}
-        elif name == "command":
-            flag_options = {"-p"}
-            value_options = set()
-            terminating_options = {"-v", "-V"}
-        elif name == "exec":
-            flag_options = {"-c", "-l"}
-            value_options = {"-a"}
-            terminating_options = set()
-        elif name == "time":
-            flag_options = {
-                "-a",
-                "-p",
-                "-q",
-                "-v",
-                "--append",
-                "--portability",
-                "--quiet",
-                "--verbose",
-            }
-            value_options = {"-f", "-o", "--format", "--output"}
-            terminating_options = {"--help", "--version"}
-        elif name == "timeout":
-            flag_options = {"-v", "--foreground", "--preserve-status", "--verbose"}
-            value_options = {"-k", "-s", "--kill-after", "--signal"}
-            terminating_options = {"--help", "--version"}
-        elif name == "nice":
-            flag_options = set()
-            value_options = {"-n", "--adjustment"}
-            terminating_options = {"--help", "--version"}
-        elif name == "setsid":
-            flag_options = {"-c", "-f", "-w", "--ctty", "--fork", "--wait"}
-            value_options = set()
-            terminating_options = {"-h", "-V", "--help", "--version"}
-        elif name == "stdbuf":
-            flag_options = set()
-            value_options = {"-e", "-i", "-o", "--error", "--input", "--output"}
-            terminating_options = {"--help", "--version"}
-        elif name == "xargs":
-            flag_options = {
-                "-0",
-                "-p",
-                "-r",
-                "-t",
-                "-x",
-                "--interactive",
-                "--no-run-if-empty",
-                "--null",
-                "--show-limits",
-                "--verbose",
-                "--exit",
-            }
-            value_options = {
-                "-a",
-                "-d",
-                "-E",
-                "-I",
-                "-L",
-                "-n",
-                "-P",
-                "-s",
-                "--arg-file",
-                "--delimiter",
-                "--eof",
-                "--max-args",
-                "--max-chars",
-                "--max-lines",
-                "--max-procs",
-                "--process-slot-var",
-                "--replace",
-            }
-            terminating_options = {"--help", "--version"}
-        elif name == "watch":
-            flag_options = {
-                "-b",
-                "-e",
-                "-g",
-                "-p",
-                "-t",
-                "-x",
-                "--beep",
-                "--chgexit",
-                "--differences",
-                "--errexit",
-                "--exec",
-                "--no-title",
-                "--precise",
-            }
-            value_options = {"-n", "--interval"}
-            terminating_options = {"-h", "-v", "--help", "--version"}
-        elif name == "strace":
-            flag_options = {
-                "-c",
-                "-C",
-                "-d",
-                "-f",
-                "-F",
-                "-i",
-                "-k",
-                "-q",
-                "-qq",
-                "-r",
-                "-t",
-                "-tt",
-                "-ttt",
-                "-T",
-                "-x",
-                "-xx",
-                "-y",
-                "-yy",
-            }
-            value_options = {"-e", "-I", "-o", "-p", "-P", "-s", "-S", "-u", "-U"}
-            terminating_options = {"-h", "-V", "--help", "--version"}
-        elif name == "ionice":
-            flag_options = {"-t", "--ignore"}
-            value_options = {"-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"}
-            terminating_options = {"-h", "-V", "--help", "--version"}
-        elif name == "taskset":
-            flag_options = {"-a", "-c", "--all-tasks", "--cpu-list"}
-            value_options = set()
-            terminating_options = {"-h", "-V", "--help", "--version"}
-        elif name == "chroot":
-            flag_options = {"--skip-chdir"}
-            value_options = {"--groups", "--userspec"}
-            terminating_options = {"--help", "--version"}
-        elif name == "doas":
-            flag_options = {"-n", "-s"}
-            value_options = {"-a", "-C", "-u"}
-            terminating_options = {"-L"}
-        elif name == "runuser":
-            flag_options = {"-f", "-l", "-m", "-P", "-w", "--fast", "--login", "--preserve-environment", "--pty"}
-            value_options = {
-                "-c",
-                "-g",
-                "-G",
-                "-s",
-                "-u",
-                "--command",
-                "--group",
-                "--session-command",
-                "--shell",
-                "--supp-group",
-                "--user",
-            }
-            terminating_options = {"-h", "-V", "--help", "--version"}
-        elif name in {"builtin", "busybox", "eval", "parallel"}:
-            flag_options = set()
-            value_options = set()
-            terminating_options = {"--help", "--version"}
-        else:
-            flag_options = set()
-            value_options = set()
-            terminating_options = {"--help", "--version"}
 
         while index < len(tokens) and tokens[index].startswith("-"):
             option = tokens[index]
@@ -879,15 +654,9 @@ def _transfer_wrapper_prefix_context(tokens: list[str]) -> tuple[bool, bool]:
             if option == "--":
                 index += 1
                 break
-            if (name == "ionice" and option_name in {"-p", "-P", "-u", "--pid", "--pgid", "--uid"}) or (
-                name == "strace" and option_name == "-p"
-            ):
+            if option_name in options.terminators:
                 return False, False
-            if name == "doas" and option_name == "-C":
-                return False, False
-            if option_name in terminating_options:
-                return False, False
-            if option in flag_options or (name == "sudo" and re.fullmatch(r"-[bEHkKnS]+", option)):
+            if option in options.flags or (name == "sudo" and re.fullmatch(r"-[bEHkKnS]+", option)):
                 index += 1
                 continue
             if name == "nice" and re.fullmatch(r"-\d+", option):
@@ -899,7 +668,7 @@ def _transfer_wrapper_prefix_context(tokens: list[str]) -> tuple[bool, bool]:
             if name == "stdbuf" and re.fullmatch(r"-[eio].+", option):
                 index += 1
                 continue
-            if option_name in value_options:
+            if option_name in options.values:
                 if "=" in option:
                     index += 1
                     continue
@@ -1170,20 +939,9 @@ def _shell_command_prefix_context(
 
 def _shell_execution_prefix_context(tokens: list[str]) -> tuple[bool, bool]:
     """Return whether shell control syntax and wrappers execute the next token."""
-    redirection_re = re.compile(r"^(?:\d*|&)(?:<<<|<<-?|<>|<&|<|>>?|>\||>&)(?P<target>.*)$")
-    command_tokens: list[str] = []
-    index = 0
-    while index < len(tokens):
-        redirection = redirection_re.fullmatch(tokens[index])
-        if redirection is None:
-            command_tokens.append(tokens[index])
-            index += 1
-            continue
-        if not redirection.group("target"):
-            if index + 1 >= len(tokens):
-                return False, True
-            index += 1
-        index += 1
+    command_tokens = _strip_shell_redirection_tokens(tokens, here_strings=True)
+    if command_tokens is None:
+        return False, True
 
     if (
         len(command_tokens) >= 3
@@ -1193,25 +951,11 @@ def _shell_execution_prefix_context(tokens: list[str]) -> tuple[bool, bool]:
     ):
         command_tokens = command_tokens[3:]
 
-    case_index = 0 if command_tokens and command_tokens[0] == "case" else None
-    in_index = (
-        next(
-            (index for index in range(case_index + 1, len(command_tokens)) if command_tokens[index] == "in"),
-            None,
-        )
-        if case_index is not None
-        else None
-    )
-    case_command_start = (
-        next(
-            (index + 1 for index in range(in_index + 1, len(command_tokens)) if command_tokens[index].endswith(")")),
-            None,
-        )
-        if in_index is not None
-        else None
-    )
-    if case_command_start is not None:
-        command_tokens = command_tokens[case_command_start:]
+    if command_tokens and command_tokens[0] == "case" and "in" in command_tokens:
+        for index in range(command_tokens.index("in") + 1, len(command_tokens)):
+            if command_tokens[index].endswith(")"):
+                command_tokens = command_tokens[index + 1 :]
+                break
 
     index = 0
     while index < len(command_tokens) and command_tokens[index] in SHELL_CONTROL_PREFIXES:
@@ -1425,9 +1169,12 @@ def _shell_stdin_mode(tokens: list[str]) -> str | None:
     return "noexec" if noexec else "execute"
 
 
-def _strip_shell_redirection_tokens(tokens: list[str]) -> list[str] | None:
+def _strip_shell_redirection_tokens(tokens: list[str], *, here_strings: bool = False) -> list[str] | None:
     """Remove complete shell redirections from argv-like tokens."""
-    redirection_re = re.compile(r"^(?:\d*|&)(?:<<-?|<>|<&|<|>>?|>\||>&)(?P<target>.*)$")
+    operators = r"<<-?|<>|<&|<|>>?|>\||>&"
+    if here_strings:
+        operators = "<<<|" + operators
+    redirection_re = re.compile(rf"^(?:\d*|&)(?:{operators})(?P<target>.*)$")
     stripped: list[str] = []
     index = 0
     while index < len(tokens):
@@ -1787,18 +1534,9 @@ def _python_line_analysis(line: str) -> PythonLineAnalysis | None:
 
 
 def _python_command_payload(
-    text: str,
-    command_match: re.Match[str],
-    line_start: int,
-    line_end: int,
-    analysis: PythonLineAnalysis | None = None,
+    command_match: re.Match[str], line_start: int, analysis: PythonLineAnalysis
 ) -> tuple[str, int] | None:
     """Return shell code or direct argv passed to a Python execution API."""
-    line = text[line_start:line_end]
-    if analysis is None:
-        analysis = _python_line_analysis(line)
-    if analysis is None:
-        return None
     leading_chars, _, payloads = analysis
     command_offset = command_match.start() - line_start - leading_chars
     tool = _transfer_match_tool(command_match)
@@ -1808,25 +1546,12 @@ def _python_command_payload(
     return None
 
 
-def _python_transfer_token_is_inert(
-    text: str,
-    command_match: re.Match[str],
-    analysis: PythonLineAnalysis | None = None,
-) -> bool:
-    """Return whether a transfer word is inside Python string/comment data."""
-    line_start = max(text.rfind("\n", 0, command_match.start()), text.rfind("\r", 0, command_match.start())) + 1
-    line_end_candidates = [
-        offset for offset in (text.find("\n", command_match.end()), text.find("\r", command_match.end())) if offset >= 0
-    ]
-    line_end = min(line_end_candidates, default=len(text))
-    line = text[line_start:line_end]
-    if analysis is None:
-        analysis = _python_line_analysis(line)
-    if analysis is None:
-        return False
-    leading_chars, inert_spans, _ = analysis
-    command_offset = command_match.start() - line_start - leading_chars
-    return any(start <= command_offset < end for start, end in inert_spans)
+def _line_start(match: re.Match[str]) -> int:
+    return max(match.string.rfind("\n", 0, match.start()), match.string.rfind("\r", 0, match.start())) + 1
+
+
+def _line_end(text: str, start: int) -> int:
+    return min((pos for sep in "\r\n" if (pos := text.find(sep, start)) >= 0), default=len(text))
 
 
 def _shell_offset_is_inert(line: str, offset: int) -> bool:
@@ -1893,19 +1618,10 @@ def _transfer_command_context(
     shell_stdin_depth: int = 0,
 ) -> tuple[bool, int | None, bool, bool]:
     """Return executable context, quote boundary, limit state, and ambiguity state."""
-    line_start = (
-        max(
-            text.rfind("\n", 0, command_match.start()),
-            text.rfind("\r", 0, command_match.start()),
-        )
-        + 1
-    )
+    line_start = _line_start(command_match)
     if command_match.start() - line_start > LLAMAFILE_RUNTIME_MAX_TRANSFER_CONTEXT_BYTES:
         return False, None, True, False
-    line_end_candidates = [
-        offset for offset in (text.find("\n", command_match.end()), text.find("\r", command_match.end())) if offset >= 0
-    ]
-    line_end = min(line_end_candidates, default=len(text))
+    line_end = _line_end(text, command_match.end())
     context_end = min(line_end, command_match.start() + LLAMAFILE_RUNTIME_MAX_TRANSFER_CONTEXT_BYTES)
     line_prefix = text[line_start : command_match.start()]
     array_assignment = re.search(
@@ -2583,6 +2299,105 @@ class _LiteralHeredocStreamFilter:
         return bytes(filtered)
 
 
+def _transfer_arguments(
+    tool: str,
+    tokens: list[tuple[str, int, int]],
+    opaque_value_spans: list[tuple[int, int]],
+    *,
+    allow_single_label: bool,
+) -> tuple[bool, bool, bool, bool]:
+    """Classify one invocation. Return target, remote, parsing stopped, and ambiguous arity."""
+    short = _SHORT_OPTIONS[tool]
+    positional_only = stopped = terminated = ambiguous = False
+    has_target = remote = network_option_remote = False
+    tentative_target = tentative_remote = False
+    args = iter(tokens)
+    for token, start, end in args:
+        if token in {";", "|", "||", "&&"}:
+            stopped = True
+            break
+        if not positional_only and token == "--":
+            positional_only = True
+            continue
+        if positional_only or not token.startswith("-") or token == "-":
+            recognized, is_remote = _classify_transfer_target(token, allow_single_label=allow_single_label)
+            if not recognized:
+                stopped = True
+                break
+            has_target = True
+            remote |= is_remote
+            continue
+
+        long_option = token.startswith("--")
+        if long_option:
+            option, separator, value = token.partition("=")
+            option = option.lower()
+            if option in TRANSFER_TERMINATING_LONG_OPTIONS:
+                stopped = terminated = True
+                break
+            if option in TRANSFER_FLAG_OPTIONS:
+                continue
+            attached = bool(separator)
+            known = attached or option in TRANSFER_VALUE_OPTIONS or option == "--url"
+        else:
+            # The first value-taking option ends the cluster. Its argument
+            # can contain letters that would otherwise terminate the command.
+            unknown_flag = False
+            option = value = ""
+            for position, letter in enumerate(token[1:], 1):
+                if letter in short.terminators:
+                    terminated = True
+                    break
+                if letter in short.values:
+                    ambiguous |= unknown_flag
+                    option = "-" + letter
+                    value = token[position + 1 :]
+                    break
+                unknown_flag |= letter not in short.flags
+            if terminated:
+                stopped = True
+                break
+            known = bool(option)
+            if not known and not unknown_flag:
+                continue
+            attached = bool(value)
+
+        # Attached and separate arguments share the same proxy and target rules.
+        if not attached:
+            argument = next(args, None)
+            if argument is None:
+                if not long_option and known:
+                    opaque_value_spans.append((start, end))
+                elif not long_option:
+                    ambiguous = True
+                continue
+            value, start, end = argument
+        if option == "--url":
+            recognized, is_remote = _classify_transfer_target(value, allow_single_label=True)
+            has_target |= recognized
+            remote |= recognized and is_remote
+            continue
+
+        opaque_value_spans.append((start, end))
+        if not known:
+            recognized, is_remote = _classify_transfer_target(value, allow_single_label=allow_single_label)
+            tentative_target |= recognized
+            tentative_remote |= recognized and is_remote
+        elif tool == "wget" and option in {"--execute", "-e"}:
+            directive, recognized, is_remote = _wget_execute_network_target(value)
+            network_option_remote |= is_remote
+            ambiguous |= directive and not recognized
+        elif tool == "curl" and option == "-x":
+            network_option_remote |= _transfer_network_option_is_remote("--proxy", value)
+        elif option in TRANSFER_NETWORK_VALUE_OPTIONS:
+            network_option_remote |= _transfer_network_option_is_remote(option, value)
+
+    # Unknown options may have swallowed a positional or remote target.
+    ambiguous |= tentative_target and (not has_target or (not remote and tentative_remote))
+    has_target &= not terminated
+    return has_target, has_target and (network_option_remote or remote), stopped, ambiguous
+
+
 def _transfer_invocation_signals(
     text: str,
     *,
@@ -2615,13 +2430,8 @@ def _transfer_invocation_signals(
             if payload_index >= 64:
                 token_scan_limited = True
                 break
-            line_start = max(text.rfind("\n", 0, payload_match.start()), text.rfind("\r", 0, payload_match.start())) + 1
-            line_end_candidates = [
-                offset
-                for offset in (text.find("\n", payload_match.end()), text.find("\r", payload_match.end()))
-                if offset >= 0
-            ]
-            line_end = min(line_end_candidates, default=len(text))
+            line_start = _line_start(payload_match)
+            line_end = _line_end(text, payload_match.end())
             stdin_payload: tuple[str, int] | None = None
             if has_stdin_payload_marker:
                 stdin_payload, stdin_payload_limited = _shell_stdin_payload(
@@ -2635,13 +2445,7 @@ def _transfer_invocation_signals(
             if has_python_payload_marker:
                 parsed_python_line = python_analysis(line_start, line_end)
                 if parsed_python_line is not None:
-                    python_payload = _python_command_payload(
-                        text,
-                        payload_match,
-                        line_start,
-                        line_end,
-                        parsed_python_line,
-                    )
+                    python_payload = _python_command_payload(payload_match, line_start, parsed_python_line)
             payload_candidates = (
                 stdin_payload,
                 _shell_eval_payload(text, payload_match, line_start, line_end) if has_eval_payload_marker else None,
@@ -2677,24 +2481,13 @@ def _transfer_invocation_signals(
         if command_match.start() in payload_command_starts:
             continue
         if has_python_payload_marker:
-            python_line_start = (
-                max(
-                    text.rfind("\n", 0, command_match.start()),
-                    text.rfind("\r", 0, command_match.start()),
-                )
-                + 1
-            )
-            python_line_end_candidates = [
-                offset
-                for offset in (text.find("\n", command_match.end()), text.find("\r", command_match.end()))
-                if offset >= 0
-            ]
-            python_line_end = min(python_line_end_candidates, default=len(text))
-            parsed_python_line = python_analysis(python_line_start, python_line_end)
-            if parsed_python_line is not None and _python_transfer_token_is_inert(
-                text, command_match, parsed_python_line
-            ):
-                continue
+            line_start = _line_start(command_match)
+            parsed_python_line = python_analysis(line_start, _line_end(text, command_match.end()))
+            if parsed_python_line is not None:
+                leading_chars, inert_spans, _ = parsed_python_line
+                offset = command_match.start() - line_start - leading_chars
+                if any(start <= offset < end for start, end in inert_spans):
+                    continue
         if skip_non_executable_segment:
             intervening = text[skip_segment_start : command_match.start()]
             if re.search(r"[\r\n;|&`]|\$\(|[<>]\(", intervening) is None:
@@ -2726,17 +2519,13 @@ def _transfer_invocation_signals(
                 skip_segment_start = command_match.end()
             if not command_context_limited:
                 continue
-        allow_single_label_target = command_executable
         command_end = command_match.end()
         if command_end < len(text) and text[command_end] in {'"', "'"}:
             command_end += 1
 
         tokens: list[tuple[str, int, int]] = []
         tokens_truncated = False
-        line_end_candidates = [
-            offset for offset in (text.find("\n", command_end), text.find("\r", command_end)) if offset >= 0
-        ]
-        default_context_end = min(line_end_candidates, default=len(text))
+        default_context_end = _line_end(text, command_end)
         for token_match in TRANSFER_TOKEN_RE.finditer(
             text,
             command_end,
@@ -2750,152 +2539,11 @@ def _transfer_invocation_signals(
             if token in {";", "|", "||", "&&"}:
                 break
 
-        positional_only = False
-        network_option_remote = False
-        positional_targets: list[tuple[bool, bool]] = []
-        tentative_option_targets: list[tuple[bool, bool, tuple[int, int]]] = []
-        parse_terminated = False
-        invocation_terminated = False
-        index = 0
-        while index < len(tokens):
-            token, token_start, token_end = tokens[index]
-            if token in {";", "|", "||", "&&"}:
-                parse_terminated = True
-                break
-            if not positional_only and token == "--":
-                positional_only = True
-                index += 1
-                continue
-            if not positional_only and token.startswith("--"):
-                option, separator, attached_value = token.partition("=")
-                option = option.lower()
-                if option in TRANSFER_TERMINATING_LONG_OPTIONS:
-                    invocation_terminated = True
-                    parse_terminated = True
-                    break
-                if option in TRANSFER_URL_OPTIONS:
-                    if not separator and index + 1 < len(tokens):
-                        index += 1
-                        attached_value = tokens[index][0]
-                    recognized, remote = _classify_transfer_target(attached_value, allow_single_label=True)
-                    positional_targets.append((recognized, remote))
-                elif option in TRANSFER_FLAG_OPTIONS:
-                    pass
-                elif separator:
-                    if command_tool == "wget" and option == "--execute":
-                        network_directive, endpoint_recognized, endpoint_remote = _wget_execute_network_target(
-                            attached_value
-                        )
-                        network_option_remote |= endpoint_remote
-                        option_arity_ambiguous |= network_directive and not endpoint_recognized
-                    elif option in TRANSFER_NETWORK_VALUE_OPTIONS:
-                        network_option_remote |= _transfer_network_option_is_remote(option, attached_value)
-                    opaque_value_spans.append((token_start, token_end))
-                elif index + 1 < len(tokens):
-                    index += 1
-                    value, value_start, value_end = tokens[index]
-                    if option in TRANSFER_VALUE_OPTIONS:
-                        if command_tool == "wget" and option == "--execute":
-                            network_directive, endpoint_recognized, endpoint_remote = _wget_execute_network_target(
-                                value
-                            )
-                            network_option_remote |= endpoint_remote
-                            option_arity_ambiguous |= network_directive and not endpoint_recognized
-                        elif option in TRANSFER_NETWORK_VALUE_OPTIONS:
-                            network_option_remote |= _transfer_network_option_is_remote(option, value)
-                        opaque_value_spans.append((value_start, value_end))
-                    else:
-                        tentative_option_targets.append(
-                            (
-                                *_classify_transfer_target(
-                                    value,
-                                    allow_single_label=allow_single_label_target,
-                                ),
-                                (value_start, value_end),
-                            )
-                        )
-                index += 1
-                continue
-            if not positional_only and token.startswith("-") and len(token) >= 2:
-                value_options = CURL_SHORT_VALUE_OPTIONS if command_tool == "curl" else WGET_SHORT_VALUE_OPTIONS
-                flag_options = CURL_SHORT_FLAG_OPTIONS if command_tool == "curl" else WGET_SHORT_FLAG_OPTIONS
-                body = token[1:]
-                value_position = next(
-                    (position for position, letter in enumerate(body) if f"-{letter}" in value_options),
-                    None,
-                )
-                terminating_position = next(
-                    (
-                        position
-                        for position, letter in enumerate(body)
-                        if letter in TRANSFER_TERMINATING_SHORT_OPTIONS[command_tool]
-                    ),
-                    None,
-                )
-                if terminating_position is not None and (
-                    value_position is None or terminating_position <= value_position
-                ):
-                    invocation_terminated = True
-                    parse_terminated = True
-                    break
-                if value_position is not None:
-                    option = f"-{body[value_position]}"
-                    if any(f"-{letter}" not in flag_options for letter in body[:value_position]):
-                        option_arity_ambiguous = True
-                    attached_value = body[value_position + 1 :]
-                    if not attached_value and index + 1 < len(tokens):
-                        index += 1
-                        attached_value = tokens[index][0]
-                        opaque_value_spans.append((tokens[index][1], tokens[index][2]))
-                    else:
-                        opaque_value_spans.append((token_start, token_end))
-                    if command_tool == "curl" and option == "-x":
-                        network_option_remote |= _transfer_network_option_is_remote("--proxy", attached_value)
-                    elif command_tool == "wget" and option == "-e":
-                        network_directive, endpoint_recognized, endpoint_remote = _wget_execute_network_target(
-                            attached_value
-                        )
-                        network_option_remote |= endpoint_remote
-                        option_arity_ambiguous |= network_directive and not endpoint_recognized
-                elif all(f"-{letter}" in flag_options for letter in body):
-                    pass
-                elif index + 1 < len(tokens):
-                    index += 1
-                    value, value_start, value_end = tokens[index]
-                    tentative_option_targets.append(
-                        (
-                            *_classify_transfer_target(
-                                value,
-                                allow_single_label=allow_single_label_target,
-                            ),
-                            (value_start, value_end),
-                        )
-                    )
-                else:
-                    option_arity_ambiguous = True
-                index += 1
-                continue
-
-            recognized, remote = _classify_transfer_target(
-                token,
-                allow_single_label=allow_single_label_target,
-            )
-            if not recognized:
-                parse_terminated = True
-                break
-            positional_targets.append((recognized, remote))
-            index += 1
-        if tokens_truncated and not parse_terminated:
-            token_scan_limited = True
-        targets = [target for target in positional_targets if target[0]]
-        tentative_targets = [(recognized, remote) for recognized, remote, _ in tentative_option_targets if recognized]
-        if tentative_targets and (
-            not targets or (not any(remote for _, remote in targets) and any(remote for _, remote in tentative_targets))
-        ):
-            option_arity_ambiguous = True
-        opaque_value_spans.extend(span for _, _, span in tentative_option_targets)
-        invocation_has_target = bool(targets) and not invocation_terminated
-        invocation_is_remote = invocation_has_target and (network_option_remote or any(remote for _, remote in targets))
+        invocation_has_target, invocation_is_remote, stopped, ambiguous = _transfer_arguments(
+            command_tool, tokens, opaque_value_spans, allow_single_label=command_executable
+        )
+        token_scan_limited |= tokens_truncated and not stopped
+        option_arity_ambiguous |= ambiguous
         invocation_seen |= invocation_has_target
         remote_target_seen |= invocation_is_remote
         if invocation_is_remote:
