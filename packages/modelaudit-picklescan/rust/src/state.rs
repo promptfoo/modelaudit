@@ -163,6 +163,15 @@ const REGEX_FLAG_IGNORECASE: isize = 2;
 const REGEX_FLAG_MULTILINE: isize = 8;
 const REGEX_FLAG_DOTALL: isize = 16;
 
+enum NestedFailure {
+    DepthLimit,
+    Partial {
+        status: ScanStatus,
+        errors: Vec<ScanError>,
+        notices: Vec<Notice>,
+    },
+}
+
 enum LimitError {
     OpcodeBudgetExceeded,
     Timeout,
@@ -4195,70 +4204,56 @@ impl<'a> ScanState<'a> {
         suppress_hex_escape: bool,
     ) {
         let max_chars = self.options.max_string_literal_scan_chars;
-        if max_chars == 0 {
-            if !value.is_empty() {
-                self.record_literal_scan_truncated(
-                    "string",
-                    value.chars().count(),
+        let Some(length) = (value.len() > max_chars)
+            .then(|| value.chars().count())
+            .filter(|&len| len > max_chars)
+        else {
+            if max_chars > 0 {
+                self.record_string_literal_matches(
+                    suspicious_string_matches(value),
                     op_name,
                     position,
+                    suppress_hex_escape,
                 );
             }
             return;
-        }
-        if value.len() <= max_chars {
-            self.scan_string_literal_candidate(value, op_name, position, suppress_hex_escape);
+        };
+        self.record_literal_scan_truncated("string", length, op_name, position);
+        if max_chars == 0 {
             return;
         }
 
-        let value_len = string_char_len(value);
-        if value_len <= max_chars {
-            self.scan_string_literal_candidate(value, op_name, position, suppress_hex_escape);
-            return;
-        }
-
-        self.record_literal_scan_truncated("string", value_len, op_name, position);
-        let suspicious_window_chars = max_chars.max(MIN_SUSPICIOUS_LITERAL_SCAN_WINDOW_CHARS);
-        let overlap_chars = suspicious_window_chars
-            .saturating_sub(1)
-            .min(SUSPICIOUS_LITERAL_SCAN_OVERLAP_CHARS);
-        let step_chars = suspicious_window_chars.saturating_sub(overlap_chars).max(1);
+        // Budgets count characters, but continuation positions are UTF-8 byte offsets.
+        // Use the known character count instead of rechecking ASCII for every window.
+        let advance = |start: usize, count| {
+            if length == value.len() {
+                return start.saturating_add(count).min(value.len());
+            }
+            value[start..]
+                .char_indices()
+                .nth(count)
+                .map_or(value.len(), |(offset, _)| start + offset)
+        };
+        let overlap = SUSPICIOUS_LITERAL_SCAN_OVERLAP_CHARS;
+        let width = max_chars.max(MIN_SUSPICIOUS_LITERAL_SCAN_WINDOW_CHARS);
+        let step = width.saturating_sub(overlap).max(1);
         let mut window_start = 0usize;
         let mut url_continuation = None;
         loop {
-            let window_end = advance_chars_from(value, window_start, suspicious_window_chars);
-            let next_window_start = advance_chars_from(value, window_start, step_chars);
-            let next_window_offset = next_window_start.saturating_sub(window_start);
+            let next_window_start = advance(window_start, step);
+            let window_end = advance(next_window_start, width - step);
             let (matches, next_url_continuation) = suspicious_string_matches_window(
                 &value[window_start..window_end],
                 url_continuation,
-                next_window_offset,
+                next_window_start - window_start,
             );
             self.record_string_literal_matches(matches, op_name, position, suppress_hex_escape);
-            if window_end >= value.len() {
-                break;
-            }
-            if next_window_start <= window_start {
+            if window_end == value.len() {
                 break;
             }
             window_start = next_window_start;
             url_continuation = next_url_continuation;
         }
-    }
-
-    fn scan_string_literal_candidate(
-        &mut self,
-        value: &str,
-        op_name: &'static str,
-        position: usize,
-        suppress_hex_escape: bool,
-    ) {
-        self.record_string_literal_matches(
-            suspicious_string_matches(value),
-            op_name,
-            position,
-            suppress_hex_escape,
-        );
     }
 
     fn record_string_literal_matches(
@@ -4364,18 +4359,11 @@ impl<'a> ScanState<'a> {
             match pickle_payload_extent_result(probe, max_bytes) {
                 Ok(Some(payload_len)) => {
                     let candidate = &probe[..payload_len];
-                    let nested_has_execution_opcode = has_execution_opcode(candidate);
-                    let surface_outcome =
-                        self.surface_nested_pickle_findings(candidate, "raw", position + offset);
-                    if surface_outcome.depth_limited {
-                        return;
-                    }
-                    self.record_complete_nested_payload(
+                    let surface_outcome = self.surface_nested_pickle_findings(
+                        candidate,
                         "raw",
-                        candidate.len(),
                         position + offset,
-                        nested_has_execution_opcode,
-                        &surface_outcome,
+                        true,
                     );
                     if surface_outcome.should_stop_raw_probe_scan() {
                         return;
@@ -4384,7 +4372,7 @@ impl<'a> ScanState<'a> {
                     continue;
                 }
                 Err(error) if error.scan_incomplete_prefix => {
-                    self.surface_nested_pickle_findings(probe, "raw", position + offset);
+                    self.surface_nested_pickle_findings(probe, "raw", position + offset, false);
                     return;
                 }
                 Ok(None) | Err(_) => {}
@@ -4582,135 +4570,89 @@ impl<'a> ScanState<'a> {
             return (false, false);
         }
 
-        let whole_literal_is_encoded_pickle = encoded_pickle_consumes_literal(value);
-        let mut found_candidate = false;
-        if value.len() <= self.options.max_string_literal_scan_chars {
-            found_candidate |= self.scan_encoded_nested_pickle_candidate(value, position);
-        } else {
-            let value_len = string_char_len(value);
-            if value_len <= self.options.max_string_literal_scan_chars {
-                found_candidate |= self.scan_encoded_nested_pickle_candidate(value, position);
-            } else {
-                self.record_literal_scan_truncated(
-                    "string",
-                    value_len,
-                    "encoded_nested_pickle",
-                    position,
-                );
-            }
+        let max_chars = self.options.max_string_literal_scan_chars;
+        let max_bytes = self.options.max_nested_pickle_bytes;
+        let window_limit = encoded_nested_window_char_limit(value, max_bytes);
+        let char_count = value.chars().count();
+        if char_count > max_chars {
+            self.record_literal_scan_truncated(
+                "string",
+                char_count,
+                "encoded_nested_pickle",
+                position,
+            );
         }
-
-        let max_window_chars =
-            encoded_nested_window_char_limit(value, self.options.max_nested_pickle_bytes);
-        let probe_coverage_incomplete = encoded_nested_literal_probe_coverage_incomplete(
-            value,
-            max_window_chars,
-            self.options.max_nested_pickle_bytes,
-        );
-        if !found_candidate
-            && (value.len() <= max_window_chars || value.chars().count() <= max_window_chars)
-        {
-            found_candidate |= self.scan_encoded_nested_pickle_candidate(value, position);
-        }
-
-        let probe_windows =
-            encoded_nested_literal_probe_windows_with_limit(value, max_window_chars);
-        for candidate in probe_windows.windows {
-            if found_candidate && candidate.synthetic_prefix_bytes == 0 && candidate.value == value
-            {
+        // Either budget can admit a whole-literal probe. Never decode it twice.
+        let probe_whole = char_count <= max_chars.max(window_limit);
+        let mut found =
+            probe_whole && self.scan_encoded_nested_pickle_candidate(value, position, 0);
+        let windows = encoded_nested_literal_probe_windows_with_limit(value, window_limit);
+        for candidate in windows.windows {
+            if probe_whole && candidate.synthetic_prefix_bytes == 0 && candidate.value == value {
                 continue;
             }
-            found_candidate |= self.scan_encoded_nested_pickle_candidate_with_synthetic_prefix(
+            found |= self.scan_encoded_nested_pickle_candidate(
                 &candidate.value,
                 position,
                 candidate.synthetic_prefix_bytes,
             );
         }
 
-        if probe_coverage_incomplete {
+        let incomplete =
+            encoded_nested_literal_probe_coverage_incomplete(value, window_limit, max_bytes);
+        if incomplete && char_count <= max_chars {
             self.record_literal_scan_truncated(
                 "string",
-                string_char_len(value),
+                char_count,
                 "encoded_nested_pickle",
                 position,
             );
         }
-
-        if let Some(encoding) = probe_windows.limit_exceeded_encoding {
-            self.record_nested_probe_limit_exceeded(encoding, string_char_len(value), position);
+        if let Some(encoding) = windows.limit_exceeded_encoding {
+            self.record_nested_probe_limit_exceeded(encoding, char_count, position);
         }
-
-        if found_candidate {
-            return (true, whole_literal_is_encoded_pickle);
-        }
-
-        if probe_coverage_incomplete || probe_windows.limit_exceeded_encoding.is_some() {
-            return (false, false);
-        }
-
-        if value.len() > self.options.max_string_literal_scan_chars
-            && string_char_len(value) > self.options.max_string_literal_scan_chars
-        {
-            self.record_literal_scan_truncated(
-                "string",
-                string_char_len(value),
-                "encoded_nested_pickle",
-                position,
-            );
-        }
-        (false, whole_literal_is_encoded_pickle)
+        // An inconclusive decode must not suppress the independent raw probe.
+        let can_classify = found || (!incomplete && windows.limit_exceeded_encoding.is_none());
+        (
+            found,
+            can_classify && encoded_pickle_consumes_literal(value),
+        )
     }
 
-    fn scan_encoded_nested_pickle_candidate(&mut self, value: &str, position: usize) -> bool {
-        self.scan_encoded_nested_pickle_candidate_with_synthetic_prefix(value, position, 0)
-    }
-
-    fn scan_encoded_nested_pickle_candidate_with_synthetic_prefix(
+    fn scan_encoded_nested_pickle_candidate(
         &mut self,
         value: &str,
         position: usize,
         synthetic_prefix_bytes: usize,
     ) -> bool {
-        let mut decoded_payload_found = false;
+        let mut found = false;
         let scan_limit = self
             .options
             .max_nested_pickle_bytes
             .saturating_add(synthetic_prefix_bytes);
         for DecodedNestedPayload {
             encoding,
-            payload: mut decoded,
+            payload,
             analysis_incomplete,
         } in decode_possible_encoded_pickle(value, scan_limit)
         {
-            if synthetic_prefix_bytes > 0 {
-                if decoded.len() < synthetic_prefix_bytes {
-                    continue;
-                }
-                decoded.drain(..synthetic_prefix_bytes);
+            if let Some(decoded) = payload.get(synthetic_prefix_bytes..) {
+                found = true;
+                self.surface_nested_pickle_findings(
+                    decoded,
+                    encoding,
+                    position,
+                    !analysis_incomplete,
+                );
             }
-            decoded_payload_found = true;
-            let nested_has_execution_opcode = has_execution_opcode(&decoded);
-            let surface_outcome = self.surface_nested_pickle_findings(&decoded, encoding, position);
-            if analysis_incomplete || surface_outcome.depth_limited {
-                continue;
-            }
-            self.record_complete_nested_payload(
-                encoding,
-                decoded.len(),
-                position,
-                nested_has_execution_opcode,
-                &surface_outcome,
-            );
         }
-        let mut oversized_prefix_found = false;
-        for (encoding, encoded_payload_size) in
-            detect_oversized_encoded_pickle_prefixes(value, scan_limit)
+        for (encoding, encoded_size) in detect_oversized_encoded_pickle_prefixes(value, scan_limit)
         {
-            oversized_prefix_found = true;
-            let payload_size = encoded_payload_size.saturating_sub(synthetic_prefix_bytes);
-            self.record_oversized_nested_payload(encoding, payload_size, position);
+            found = true;
+            let size = encoded_size.saturating_sub(synthetic_prefix_bytes);
+            self.record_oversized_nested_payload(encoding, size, position);
         }
-        decoded_payload_found || oversized_prefix_found
+        found
     }
 
     fn record_nested_probe_limit_exceeded(
@@ -4800,7 +4742,7 @@ impl<'a> ScanState<'a> {
 
     fn scan_raw_execution_prefix(&mut self, probe: &[u8], position: usize) {
         if self
-            .surface_nested_pickle_findings(probe, "raw", position)
+            .surface_nested_pickle_findings(probe, "raw", position, false)
             .depth_limited
         {
             return;
@@ -5791,50 +5733,14 @@ impl<'a> ScanState<'a> {
         payload: &[u8],
         encoding: &'static str,
         position: usize,
+        complete_payload: bool,
     ) -> NestedSurfaceOutcome {
         let nested_source = format!(
             "{} (nested {} pickle at pos {})",
             self.source, encoding, position
         );
         if self.nested_depth >= self.options.max_nested_depth {
-            self.status.mark_inconclusive_if_complete();
-            let details = vec![
-                ("nested_encoding", DetailValue::String(encoding.to_string())),
-                (
-                    "nested_status",
-                    DetailValue::String(ScanStatus::Inconclusive.as_str().to_string()),
-                ),
-                ("nested_depth", DetailValue::UInt(self.nested_depth)),
-                (
-                    "max_nested_depth",
-                    DetailValue::UInt(self.options.max_nested_depth),
-                ),
-                (
-                    "incomplete_reason",
-                    DetailValue::String("max_nested_depth".to_string()),
-                ),
-                ("analysis_incomplete", DetailValue::Bool(true)),
-            ];
-            self.add_finding(Finding {
-                message: "Nested pickle analysis did not complete".to_string(),
-                severity: "critical",
-                location: Some(nested_source.clone()),
-                rule_code: Some(nested_rule_code_for_encoding(encoding)),
-                details: details.clone(),
-                why: Some(
-                    "Incomplete nested pickle analysis is treated as unsafe because depth-limited nested payloads can hide deserialization gadgets.",
-                ),
-            });
-            let mut notice_details = details;
-            notice_details.push(("nested_errors", DetailValue::List(Vec::new())));
-            notice_details.push(("nested_notices", DetailValue::List(Vec::new())));
-            self.add_notice(Notice {
-                message: "Nested pickle analysis did not complete".to_string(),
-                severity: "info",
-                location: Some(nested_source),
-                code: Some("nested_pickle_incomplete"),
-                details: notice_details,
-            });
+            self.record_incomplete_nested_scan(encoding, nested_source, NestedFailure::DepthLimit);
             return NestedSurfaceOutcome {
                 incomplete: true,
                 depth_limited: true,
@@ -5842,6 +5748,7 @@ impl<'a> ScanState<'a> {
             };
         }
 
+        let has_execution = complete_payload && has_execution_opcode(payload);
         let mut nested_scan = ScanState::new(
             nested_source.clone(),
             payload,
@@ -5856,25 +5763,22 @@ impl<'a> ScanState<'a> {
         // Preserve their complete execution proof before moving any child fields.
         self.template_execution_may_be_unmodeled |= !nested_scan.template_execution_is_complete();
 
-        let nested_had_findings = !nested_scan.findings.is_empty();
+        let incomplete = !nested_scan.status.is_complete();
         let mut outcome = NestedSurfaceOutcome {
-            incomplete: !nested_scan.status.is_complete(),
+            incomplete,
+            has_unclassified_execution: !incomplete
+                && nested_scan.findings.is_empty()
+                && !nested_scan_has_only_allowlisted_constructor_refs(&nested_scan),
             ..NestedSurfaceOutcome::default()
         };
-        if !outcome.incomplete
-            && !nested_had_findings
-            && !nested_scan_has_only_allowlisted_constructor_refs(&nested_scan)
-        {
-            outcome.has_unclassified_execution = true;
-        }
-        let nested_incomplete = !nested_scan.status.is_complete();
-        let nested_import_references = std::mem::take(&mut nested_scan.import_references);
-        let child_opcode_counts = nested_scan.take_opcode_counts();
+        Self::merge_opcode_counts(
+            &mut self.nested_opcode_counts,
+            nested_scan.take_opcode_counts(),
+        );
         self.merge_follow_on_import_references(
-            nested_import_references,
+            nested_scan.import_references,
             nested_scan.import_references_truncated,
         );
-        Self::merge_opcode_counts(&mut self.nested_opcode_counts, child_opcode_counts);
 
         for nested_finding in nested_scan.findings {
             if nested_finding.severity == "critical" {
@@ -5901,56 +5805,95 @@ impl<'a> ScanState<'a> {
             });
         }
 
-        if nested_incomplete {
-            self.status.mark_inconclusive_if_complete();
-            self.add_finding(Finding {
-                message: "Nested pickle analysis did not complete".to_string(),
-                severity: "critical",
-                location: Some(nested_source.clone()),
-                rule_code: Some(nested_rule_code_for_encoding(encoding)),
-                details: vec![
-                    (
-                        "nested_encoding",
-                        DetailValue::String(encoding.to_string()),
-                    ),
-                    (
-                        "nested_status",
-                        DetailValue::String(nested_scan.status.as_str().to_string()),
-                    ),
-                    ("analysis_incomplete", DetailValue::Bool(true)),
-                ],
-                why: Some(
-                    "Incomplete nested pickle analysis is treated as unsafe because truncated or budget-limited nested payloads can hide deserialization gadgets.",
-                ),
-            });
-            let nested_errors = nested_scan
-                .errors
-                .into_iter()
-                .map(scan_error_to_detail_value)
-                .collect::<Vec<_>>();
-            let nested_notices = nested_scan
-                .notices
-                .into_iter()
-                .map(notice_to_detail_value)
-                .collect::<Vec<_>>();
-            self.add_notice(Notice {
-                message: "Nested pickle analysis did not complete".to_string(),
-                severity: "info",
-                location: Some(nested_source),
-                code: Some("nested_pickle_incomplete"),
-                details: vec![
-                    ("nested_encoding", DetailValue::String(encoding.to_string())),
-                    (
-                        "nested_status",
-                        DetailValue::String(nested_scan.status.as_str().to_string()),
-                    ),
-                    ("nested_errors", DetailValue::List(nested_errors)),
-                    ("nested_notices", DetailValue::List(nested_notices)),
-                    ("analysis_incomplete", DetailValue::Bool(true)),
-                ],
-            });
+        if incomplete {
+            self.record_incomplete_nested_scan(
+                encoding,
+                nested_source,
+                NestedFailure::Partial {
+                    status: nested_scan.status,
+                    errors: nested_scan.errors,
+                    notices: nested_scan.notices,
+                },
+            );
+        }
+        if complete_payload {
+            self.record_complete_nested_payload(
+                encoding,
+                payload.len(),
+                position,
+                has_execution,
+                &outcome,
+            );
         }
         outcome
+    }
+
+    fn record_incomplete_nested_scan(
+        &mut self,
+        encoding: &'static str,
+        source: String,
+        failure: NestedFailure,
+    ) {
+        self.status.mark_inconclusive_if_complete();
+        let depth_limited = matches!(failure, NestedFailure::DepthLimit);
+        let (status, errors, notices, why) = match failure {
+            NestedFailure::DepthLimit => (
+                ScanStatus::Inconclusive, Vec::new(), Vec::new(),
+                "Incomplete nested pickle analysis is treated as unsafe because depth-limited nested payloads can hide deserialization gadgets.",
+            ),
+            NestedFailure::Partial { status, errors, notices } => (status, errors, notices,
+                "Incomplete nested pickle analysis is treated as unsafe because truncated or budget-limited nested payloads can hide deserialization gadgets.",
+            ),
+        };
+        let mut details = vec![
+            text_field("nested_encoding", Some(encoding)),
+            text_field("nested_status", Some(status.as_str())),
+        ];
+        if depth_limited {
+            details.extend([
+                ("nested_depth", DetailValue::UInt(self.nested_depth)),
+                (
+                    "max_nested_depth",
+                    DetailValue::UInt(self.options.max_nested_depth),
+                ),
+                text_field("incomplete_reason", Some("max_nested_depth")),
+            ]);
+        }
+        details.push(("analysis_incomplete", DetailValue::Bool(true)));
+        let message = "Nested pickle analysis did not complete";
+        self.add_finding(Finding {
+            message: message.to_owned(),
+            severity: "critical",
+            location: Some(source.clone()),
+            rule_code: Some(nested_rule_code_for_encoding(encoding)),
+            details: details.clone(),
+            why: Some(why),
+        });
+
+        let diagnostics = [
+            (
+                "nested_errors",
+                DetailValue::List(errors.into_iter().map(scan_error_to_detail_value).collect()),
+            ),
+            (
+                "nested_notices",
+                DetailValue::List(notices.into_iter().map(notice_to_detail_value).collect()),
+            ),
+        ];
+        // Depth-limit notices historically append diagnostics after analysis_incomplete.
+        let index = if depth_limited {
+            details.len()
+        } else {
+            details.len() - 1
+        };
+        details.splice(index..index, diagnostics);
+        self.add_notice(Notice {
+            message: message.to_owned(),
+            severity: "info",
+            location: Some(source),
+            code: Some("nested_pickle_incomplete"),
+            details,
+        });
     }
 
     fn scan_post_budget_tail(&mut self, read_offset: usize) {
@@ -6423,29 +6366,6 @@ fn nested_scan_has_only_allowlisted_constructor_refs(scan: &ScanState<'_>) -> bo
     saw_import_reference
 }
 
-fn advance_chars_from(value: &str, start: usize, count: usize) -> usize {
-    if count == 0 || start >= value.len() {
-        return start;
-    }
-    if value.is_ascii() {
-        return start.saturating_add(count).min(value.len());
-    }
-    for (chars_seen, (offset, _)) in value[start..].char_indices().enumerate() {
-        if chars_seen == count {
-            return start + offset;
-        }
-    }
-    value.len()
-}
-
-fn string_char_len(value: &str) -> usize {
-    if value.is_ascii() {
-        value.len()
-    } else {
-        value.chars().count()
-    }
-}
-
 fn contains_escaped_hex_marker(value: &str) -> bool {
     value.contains("\\x") || value.contains("\\X")
 }
@@ -6784,10 +6704,10 @@ mod tests {
             b"\x80\x04cstring\nTemplate.substitute\ncstring\nTemplate\n\x8c\x05plain\x85R}\x86R.";
         let mut scan = run_test_scan("template-outer.pkl", direct, &options);
         assert!(scan.template_execution_is_complete());
-        scan.surface_nested_pickle_findings(b"\x80\x04N.", "raw", 0);
+        scan.surface_nested_pickle_findings(b"\x80\x04N.", "raw", 0, true);
         assert!(scan.template_execution_is_complete());
         let nested = b"\x80\x04cfunctools\npartial\ncstring\nTemplate.substitute\n\x85R.";
-        scan.surface_nested_pickle_findings(nested, "raw", 0);
+        scan.surface_nested_pickle_findings(nested, "raw", 0, true);
         assert!(scan.template_execution_may_be_unmodeled);
         assert!(!scan.template_execution_is_complete());
 
@@ -6795,7 +6715,7 @@ mod tests {
         limited_options.max_nested_depth = 0;
         let mut limited = run_test_scan("template-depth.pkl", direct, &limited_options);
         assert!(limited.template_execution_is_complete());
-        let outcome = limited.surface_nested_pickle_findings(b"\x80\x04N.", "raw", 0);
+        let outcome = limited.surface_nested_pickle_findings(b"\x80\x04N.", "raw", 0, true);
         assert!(outcome.incomplete);
         assert!(has_notice_code(&limited, "nested_pickle_incomplete"));
         assert!(!limited.template_execution_is_complete());
@@ -8170,6 +8090,33 @@ mod tests {
                 detail_string(&finding.details, "module_operand").as_deref(),
                 Some(expected_preview)
             );
+        }
+    }
+
+    #[test]
+    fn literal_windows_preserve_split_calls_and_character_budgets() {
+        let options = ScanOptions {
+            max_string_literal_scan_chars: 16,
+            ..default_test_options()
+        };
+        for filler in ["a", "界", "🟠"] {
+            let mut scan = new_test_scan("window.pkl", b"", &options);
+            let value = filler.repeat(MIN_SUSPICIOUS_LITERAL_SCAN_WINDOW_CHARS - 5)
+                + " os.system('marker')";
+            scan.scan_string_literal(&value, "BINUNICODE", 3, false);
+            let notice = scan
+                .notices
+                .iter()
+                .find(|n| n.code == Some("literal_scan_truncated"))
+                .unwrap();
+            assert_eq!(
+                detail_usize(&notice.details, "literal_length"),
+                Some(value.chars().count())
+            );
+            assert!(scan
+                .findings
+                .iter()
+                .any(|f| f.rule_code == Some("SUSPICIOUS_STRING")));
         }
     }
 
