@@ -4,6 +4,7 @@ import pytest
 
 from modelaudit_picklescan import Finding, PickleReport, SafetyVerdict, ScanStatus, Severity
 from modelaudit_picklescan.api import (
+    _classify_invocation_positions,
     _with_unanalyzed_call_graph_notices,
     _without_proven_safe_getattr_reconstruction_findings,
 )
@@ -68,3 +69,21 @@ def test_only_direct_critical_evidence_covers_unanalyzed_calls() -> None:
     assert updated.verdict == SafetyVerdict.MALICIOUS
     assert updated.findings == report.findings
     assert [notice.details["name"] for notice in updated.notices] == ["c", "d"]
+
+
+def test_invocation_trust_requires_a_single_policy_for_the_whole_position() -> None:
+    formatter = {"module": "string", "name": "Formatter"}
+    module_spec = {"module": "_frozen_importlib", "name": "ModuleSpec"}
+    calls = (
+        {"global_position": 1, "opcode": "REDUCE", **formatter},
+        {"global_position": 1, "opcode": "BUILD", **formatter},
+        {"global_position": 2, "opcode": "REDUCE", **formatter},
+        {"global_position": 2, "opcode": "REDUCE", **module_spec},
+        {"global_position": 3, "opcode": "BUILD", **module_spec},
+        {"global_position": 3, "opcode": "NEWOBJ"},
+        {"global_position": 4, "opcode": "REDUCE"},
+        {"global_position": 5, "opcode": "REDUCE", **formatter},
+    )
+    invoked, trusted = _classify_invocation_positions(calls)
+    assert invoked == {1, 2, 3, 4, 5}
+    assert trusted == {3, 5}

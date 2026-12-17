@@ -4861,15 +4861,19 @@ def _with_import_origin_findings(report: PickleReport) -> PickleReport:
     )
 
 
+def _is_getattr_reduce(details: Mapping[str, object]) -> bool:
+    return (
+        str(details.get("opcode", "")) == "REDUCE"
+        and str(details.get("module", "")) in {"builtins", "__builtin__", "__builtins__"}
+        and str(details.get("name", "")) == "getattr"
+    )
+
+
 def _proven_safe_getattr_reconstruction_keys(callable_invocations: object) -> frozenset[tuple[int, int]]:
     keys: set[tuple[int, int]] = set()
     for raw_invocation in _sequence(callable_invocations):
         invocation = _mapping(raw_invocation)
-        if not _trusted_static_getattr_reconstruction(invocation):
-            continue
-        if not _getattr_reconstruction_has_source_backed_proof(invocation):
-            continue
-        if _getattr_reconstruction_reaches_dangerous_call_graph(invocation):
+        if not _is_getattr_reduce(invocation) or not _getattr_target_is_proven_safe(invocation):
             continue
         global_position = _optional_int(invocation.get("global_position"))
         opcode_position = _optional_int(invocation.get("opcode_position"))
@@ -4879,20 +4883,13 @@ def _proven_safe_getattr_reconstruction_keys(callable_invocations: object) -> fr
     return frozenset(keys)
 
 
-def _trusted_static_getattr_reconstruction(invocation: Mapping[str, object]) -> bool:
-    if str(invocation.get("opcode", "")) != "REDUCE":
-        return False
-    module = str(invocation.get("module", ""))
-    name = str(invocation.get("name", ""))
-    if module not in {"builtins", "__builtin__", "__builtins__"} or name != "getattr":
-        return False
-    if invocation.get("getattr_reconstruction") is not True:
-        return False
-    if invocation.get("getattr_attribute_is_safe_identifier") is not True:
-        return False
-    if invocation.get("getattr_callable_is_direct") is not True:
-        return False
-    if invocation.get("getattr_target_is_direct") is not True:
+def _getattr_target_is_proven_safe(invocation: Mapping[str, object]) -> bool:
+    if (
+        invocation.get("getattr_reconstruction") is not True
+        or invocation.get("getattr_attribute_is_safe_identifier") is not True
+        or invocation.get("getattr_callable_is_direct") is not True
+        or invocation.get("getattr_target_is_direct") is not True
+    ):
         return False
     target_module = str(invocation.get("getattr_target_module", ""))
     target_name = str(invocation.get("getattr_target_name", ""))
@@ -4901,41 +4898,27 @@ def _trusted_static_getattr_reconstruction(invocation: Mapping[str, object]) -> 
     resolved_name = str(invocation.get("getattr_resolved_name", ""))
     if (target_module, target_name, attribute_name) not in _TRUSTED_STATIC_GETATTR_RECONSTRUCTIONS:
         return False
-    return resolved_module == target_module and resolved_name == f"{target_name}.{attribute_name}"
-
-
-def _getattr_reconstruction_has_source_backed_proof(invocation: Mapping[str, object]) -> bool:
-    target_module = str(invocation.get("getattr_target_module", ""))
-    target_name = str(invocation.get("getattr_target_name", ""))
-    attribute_name = str(invocation.get("getattr_attribute_name", ""))
+    if resolved_module != target_module or resolved_name != f"{target_name}.{attribute_name}":
+        return False
     if not module_initialization_is_proven_inert(target_module):
         return False
     if not class_static_attribute_lookup_is_proven_source_backed(target_module, target_name, attribute_name):
         return False
-    resolved_invocation = _getattr_reconstruction_resolved_source_proof_invocation(invocation)
-    analyzed_positions = find_analyzed_callable_call_graph_global_positions((resolved_invocation,))
-    return _GETATTR_RESOLVED_SOURCE_PROOF_POSITION in analyzed_positions
 
-
-def _getattr_reconstruction_reaches_dangerous_call_graph(invocation: Mapping[str, object]) -> bool:
-    resolved_invocation = _getattr_reconstruction_resolved_source_proof_invocation(invocation)
-    return bool(find_dangerous_call_graphs((), (resolved_invocation,)))
-
-
-def _getattr_reconstruction_resolved_source_proof_invocation(
-    invocation: Mapping[str, object],
-) -> dict[str, object]:
-    resolved_module = str(invocation.get("getattr_resolved_module", ""))
-    resolved_name = str(invocation.get("getattr_resolved_name", ""))
-    return {
-        "opcode": "REDUCE",
-        "module": resolved_module,
-        "name": resolved_name,
-        "import_reference": f"{resolved_module}.{resolved_name}",
-        "positional_arg_count": 0,
-        "global_position": _GETATTR_RESOLVED_SOURCE_PROOF_POSITION,
-        "opcode_position": invocation.get("opcode_position"),
-    }
+    # Both analyses must cover the same resolved method before dropping evidence.
+    resolved = (
+        {
+            "opcode": "REDUCE",
+            "module": resolved_module,
+            "name": resolved_name,
+            "import_reference": f"{resolved_module}.{resolved_name}",
+            "positional_arg_count": 0,
+            "global_position": _GETATTR_RESOLVED_SOURCE_PROOF_POSITION,
+            "opcode_position": invocation.get("opcode_position"),
+        },
+    )
+    analyzed = find_analyzed_callable_call_graph_global_positions(resolved)
+    return _GETATTR_RESOLVED_SOURCE_PROOF_POSITION in analyzed and not find_dangerous_call_graphs((), resolved)
 
 
 def _without_proven_safe_getattr_reconstruction_findings(
@@ -4949,12 +4932,7 @@ def _without_proven_safe_getattr_reconstruction_findings(
     for index, finding in enumerate(report.findings):
         details = finding.details
         opcode = _optional_int(details.get("opcode_position"))
-        if (
-            finding.rule_code != "DANGEROUS_CALL"
-            or str(details.get("opcode", "")) != "REDUCE"
-            or str(details.get("module", "")) not in {"builtins", "__builtin__", "__builtins__"}
-            or str(details.get("name", "")) != "getattr"
-        ):
+        if finding.rule_code != "DANGEROUS_CALL" or not _is_getattr_reduce(details):
             continue
         position = _optional_int(details.get("global_position"))
         if position is None:
@@ -4983,16 +4961,13 @@ def _verdict_for_findings(status: ScanStatus, findings: tuple[Finding, ...]) -> 
 
 
 def _proven_inert_initialization_modules(report: PickleReport) -> frozenset[str]:
-    modules: list[str] = []
-    seen: set[str] = set()
+    modules: dict[str, None] = {}
     for finding in report.findings:
         if finding.rule_code != "NON_ALLOWLISTED_GLOBAL":
             continue
         module = str(finding.details.get("module", ""))
-        if not module or module in seen:
-            continue
-        seen.add(module)
-        modules.append(module)
+        if module:
+            modules[module] = None
         if len(modules) >= _MAX_INERT_INITIALIZATION_MODULES:
             break
     return frozenset(module for module in modules if module_initialization_is_proven_inert(module))
@@ -5323,9 +5298,7 @@ def _proven_trusted_invocation_global_positions(callable_invocations: object) ->
         name = str(invocation.get("name", ""))
         if position is None or not module or not name:
             continue
-        if module == "numpy" or module.startswith("numpy."):
-            continue
-        if (module, name) not in _SOURCE_BACKED_FRAMEWORK_IDENTITY_REFERENCES:
+        if not _source_backed_framework_identity_requires_contextual_invocation(module, name):
             continue
         grouped.setdefault(position, []).append(invocation)
     trusted_positions: list[int] = []
@@ -5454,31 +5427,30 @@ def _invocation_load_safe_modules(
 
 def _classify_invocation_positions(callable_invocations: object) -> tuple[frozenset[int], frozenset[int]]:
     """Return all invoked positions and those used only for trusted reconstruction."""
-    opcodes_by_position: dict[int, set[str]] = {}
-    references_by_position: dict[int, set[tuple[str, str]]] = {}
+    invoked: set[int] = set()
+    named: set[int] = set()
+    invalid_reductions: set[int] = set()
+    invalid_reconstructions: set[int] = set()
     for raw_invocation in _sequence(callable_invocations):
         invocation = _mapping(raw_invocation)
         position = _optional_int(invocation.get("global_position"))
         if position is None:
             continue
-        opcodes_by_position.setdefault(position, set()).add(str(invocation.get("opcode", "")))
+        invoked.add(position)
+        opcode = str(invocation.get("opcode", ""))
         module = str(invocation.get("module", ""))
         name = str(invocation.get("name", ""))
-        if module and name:
-            references_by_position.setdefault(position, set()).add((module, name))
-    trusted_reconstructions = frozenset(
-        position
-        for position, references in references_by_position.items()
-        if (
-            opcodes_by_position[position] <= _TRUSTED_REFERENCE_RECONSTRUCTION_OPCODES
-            and references <= _TRUSTED_RECONSTRUCTION_WITHOUT_SOURCE_ANALYSIS_REFERENCES
-        )
-        or (
-            opcodes_by_position[position] <= {"REDUCE"}
-            and references <= _TRUSTED_REDUCE_WITHOUT_SOURCE_ANALYSIS_REFERENCES
-        )
-    )
-    return frozenset(opcodes_by_position), trusted_reconstructions
+        reference = (module, name) if module and name else None
+        if reference:
+            named.add(position)
+        if opcode != "REDUCE" or (reference and reference not in _TRUSTED_REDUCE_WITHOUT_SOURCE_ANALYSIS_REFERENCES):
+            invalid_reductions.add(position)
+        if opcode not in _TRUSTED_REFERENCE_RECONSTRUCTION_OPCODES or (
+            reference and reference not in _TRUSTED_RECONSTRUCTION_WITHOUT_SOURCE_ANALYSIS_REFERENCES
+        ):
+            invalid_reconstructions.add(position)
+    # At least one named reference is required, and one policy must cover the entire group.
+    return frozenset(invoked), frozenset(named - (invalid_reductions & invalid_reconstructions))
 
 
 def _call_graph_finding_is_safe_numpy_reconstruction_noise(
