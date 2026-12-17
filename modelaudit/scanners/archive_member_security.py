@@ -158,25 +158,42 @@ _LOADER_AWAIT_HOOKS = _loader_hooks("__await__")
 _LOADER_MRO_HOOKS = _loader_hooks("__mro_entries__")
 _LOADER_MATCH_HOOKS = _loader_hooks("__len__", "__getitem__", "keys", "__eq__")
 
-# Track the union, including protocols which have no dedicated fast path.
-# Binary operators have direct, reflected and in-place forms except divmod.
-_BINARY_OPERATORS = (
-    "add",
-    "sub",
-    "mul",
-    "matmul",
-    "truediv",
-    "floordiv",
-    "mod",
-    "pow",
-    "lshift",
-    "rshift",
-    "and",
-    "xor",
-    "or",
-)
-_LOADER_HOOKS = frozenset[str]().union(
-    _LOADER_CONSTRUCTION_HOOKS,
+# Use the same tables to check individual syntax nodes and track all bindings.
+_LOADER_UNARY_HOOKS = {
+    ast.UAdd: _loader_hooks("__pos__"),
+    ast.USub: _loader_hooks("__neg__"),
+    ast.Invert: _loader_hooks("__invert__"),
+}
+_LOADER_COMPARISON_HOOKS = {
+    ast.Eq: _loader_hooks("__eq__"),
+    ast.NotEq: _loader_hooks("__ne__"),
+    ast.Lt: _loader_hooks("__lt__", "__gt__"),
+    ast.LtE: _loader_hooks("__le__", "__ge__"),
+    ast.Gt: _loader_hooks("__gt__", "__lt__"),
+    ast.GtE: _loader_hooks("__ge__", "__le__"),
+    ast.In: _loader_hooks("__contains__", "__iter__"),
+    ast.NotIn: _loader_hooks("__contains__", "__iter__"),
+}
+_BINARY_OPERATORS = {
+    ast.Add: "add",
+    ast.Sub: "sub",
+    ast.Mult: "mul",
+    ast.MatMult: "matmul",
+    ast.Div: "truediv",
+    ast.FloorDiv: "floordiv",
+    ast.Mod: "mod",
+    ast.Pow: "pow",
+    ast.LShift: "lshift",
+    ast.RShift: "rshift",
+    ast.BitAnd: "and",
+    ast.BitXor: "xor",
+    ast.BitOr: "or",
+}
+_LOADER_BINARY_HOOKS = {op: _loader_hooks(f"__{name}__", f"__r{name}__") for op, name in _BINARY_OPERATORS.items()}
+_LOADER_AUGMENTED_HOOKS = {
+    op: _LOADER_BINARY_HOOKS[op] | _loader_hooks(f"__i{name}__") for op, name in _BINARY_OPERATORS.items()
+}
+_LOADER_HOOKS = _LOADER_CONSTRUCTION_HOOKS.union(
     _LOADER_MUTATION_HOOKS,
     _LOADER_EXISTING_ATTRIBUTE_HOOKS,
     _LOADER_ATTRIBUTE_HOOKS,
@@ -198,9 +215,11 @@ _LOADER_HOOKS = frozenset[str]().union(
     _LOADER_AWAIT_HOOKS,
     _LOADER_MRO_HOOKS,
     _LOADER_MATCH_HOOKS,
-    _loader_hooks("__reversed__", "__contains__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"),
-    _loader_hooks("__pos__", "__neg__", "__invert__", "__divmod__", "__rdivmod__"),
-    (f"ctypes.LibraryLoader.__{prefix}{op}__" for op in _BINARY_OPERATORS for prefix in ("", "r", "i")),
+    *_LOADER_UNARY_HOOKS.values(),
+    *_LOADER_COMPARISON_HOOKS.values(),
+    *_LOADER_BINARY_HOOKS.values(),
+    *_LOADER_AUGMENTED_HOOKS.values(),
+    _loader_hooks("__reversed__", "__divmod__", "__rdivmod__"),
 )
 _STATIC_UNCERTAIN_MEMBER_PREFIX = "<uncertain>:"
 _STATIC_CANONICAL_MEMBER_PREFIX = "<canonical-member>:"
@@ -4322,51 +4341,6 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             return True
         return False
 
-    @staticmethod
-    def _inert_loader_unary_dispatch_references(operator: ast.unaryop) -> frozenset[str]:
-        member = {
-            ast.UAdd: "__pos__",
-            ast.USub: "__neg__",
-            ast.Invert: "__invert__",
-        }.get(type(operator))
-        return frozenset({f"ctypes.LibraryLoader.{member}"}) if member is not None else frozenset()
-
-    @staticmethod
-    def _inert_loader_binary_dispatch_references(operator: ast.operator, *, augmented: bool = False) -> frozenset[str]:
-        member = {
-            ast.Add: "add",
-            ast.Sub: "sub",
-            ast.Mult: "mul",
-            ast.MatMult: "matmul",
-            ast.Div: "truediv",
-            ast.FloorDiv: "floordiv",
-            ast.Mod: "mod",
-            ast.Pow: "pow",
-            ast.LShift: "lshift",
-            ast.RShift: "rshift",
-            ast.BitAnd: "and",
-            ast.BitXor: "xor",
-            ast.BitOr: "or",
-        }.get(type(operator))
-        if member is None:
-            return frozenset()
-        prefixes = {"", "r", "i"} if augmented else {"", "r"}
-        return frozenset(f"ctypes.LibraryLoader.__{prefix}{member}__" for prefix in prefixes)
-
-    @staticmethod
-    def _inert_loader_compare_dispatch_references(operator: ast.cmpop) -> frozenset[str]:
-        references = {
-            ast.Eq: {"__eq__"},
-            ast.NotEq: {"__ne__"},
-            ast.Lt: {"__lt__", "__gt__"},
-            ast.LtE: {"__le__", "__ge__"},
-            ast.Gt: {"__gt__", "__lt__"},
-            ast.GtE: {"__ge__", "__le__"},
-            ast.In: {"__contains__", "__iter__"},
-            ast.NotIn: {"__contains__", "__iter__"},
-        }.get(type(operator), set())
-        return frozenset(f"ctypes.LibraryLoader.{reference}" for reference in references)
-
     def _shadow_binding_target(self, target: ast.AST) -> None:
         for name in _binding_names(target):
             self._bind_name(name, None)
@@ -5692,7 +5666,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         self.visit(node.value)
-        dispatch_references = self._inert_loader_binary_dispatch_references(node.op, augmented=True)
+        dispatch_references = _LOADER_AUGMENTED_HOOKS.get(type(node.op), frozenset())
         self._invalidate_noncanonical_module_protocol_use(
             node.target, inert_loader_dispatch_references=dispatch_references
         )
@@ -5919,13 +5893,13 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             return
         self.visit(node.operand)
         self._invalidate_noncanonical_module_protocol_use(
-            node.operand, inert_loader_dispatch_references=self._inert_loader_unary_dispatch_references(node.op)
+            node.operand, inert_loader_dispatch_references=_LOADER_UNARY_HOOKS.get(type(node.op), frozenset())
         )
 
     def visit_BinOp(self, node: ast.BinOp) -> None:
         self.visit(node.left)
         self.visit(node.right)
-        dispatch_references = self._inert_loader_binary_dispatch_references(node.op)
+        dispatch_references = _LOADER_BINARY_HOOKS.get(type(node.op), frozenset())
         self._invalidate_noncanonical_module_protocol_use(
             node.left, inert_loader_dispatch_references=dispatch_references
         )
@@ -5939,7 +5913,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         for operator, comparator in zip(node.ops, node.comparators, strict=True):
             self.visit(comparator)
             if not isinstance(operator, (ast.Is, ast.IsNot)):
-                dispatch_references = self._inert_loader_compare_dispatch_references(operator)
+                dispatch_references = _LOADER_COMPARISON_HOOKS.get(type(operator), frozenset())
                 self._invalidate_noncanonical_module_protocol_use(
                     left, inert_loader_dispatch_references=dispatch_references
                 )
