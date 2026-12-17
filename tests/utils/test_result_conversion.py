@@ -195,3 +195,34 @@ def test_lazy_record_labels_are_resolved_before_reading_severity_and_status() ->
     assert result.has_errors
     assert result.checks[0].status is CheckStatus.FAILED
     assert result.checks[0].severity is IssueSeverity.CRITICAL
+
+
+def test_lazy_issue_type_populates_rule_and_timestamp_before_validation() -> None:
+    from typing import Any
+
+    class LazyIssue(dict[str, Any]):
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "type":
+                self.update(rule_code="S201", timestamp=1_700_000_000)
+            return super().get(key, default)
+
+    issue = LazyIssue(message="Unsafe global", severity="critical", type="unsafe_global", timestamp=None)
+    result = scan_result_from_dict({"issues": [issue]})
+    assert result.has_errors
+    assert result.issues[0].rule_code == "S201"
+    assert result.issues[0].timestamp == 1_700_000_000
+
+
+def test_lazy_check_can_resolve_severity_during_presence_check() -> None:
+    from typing import Any
+
+    class LazyCheck(dict[str, str]):
+        def get(self, key: str, default: Any = None) -> Any:
+            value = super().get(key, default)
+            if key == "severity":
+                self["severity"] = "critical"
+            return value
+
+    check = LazyCheck(status="failed", message="Unsafe global", severity="pending")
+    result = scan_result_from_dict({"checks": [check]})
+    assert result.checks[0].severity is IssueSeverity.CRITICAL

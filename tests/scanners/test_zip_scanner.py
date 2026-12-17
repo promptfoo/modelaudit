@@ -9083,3 +9083,16 @@ def test_executable_signature_rejects_nonseekable_member_before_read(monkeypatch
     monkeypatch.setattr(archive_member_security, "open", open_member, raising=False)
     assert archive_member_security.probe_executable_archive_member_content("member") == "absent"
     assert archive_member_security.executable_archive_member_content_rule_code("member") == "S502"
+
+
+def test_renamed_zip_scanner_keeps_format_in_depth_report(tmp_path: Path) -> None:
+    class CustomScanner(ZipScanner):
+        name = "custom"
+
+    path = tmp_path / "model.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("model.txt", b"hello")
+
+    result = CustomScanner({"max_zip_depth": 0}).scan(str(path))
+    assert "zip_depth_limit" in result.metadata["scan_outcome_reasons"]
+    assert any(check.name == "ZIP Depth Bomb Protection" for check in result.checks)

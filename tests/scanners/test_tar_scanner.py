@@ -2995,3 +2995,16 @@ def _assert_truncated_nemo_tar_route(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert result.success is False
     assert any(check.name == "CVE-2025-23304: Dangerous Hydra _target_" for check in result.checks)
     assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+
+
+def test_renamed_tar_scanner_keeps_format_in_depth_report(tmp_path: Path) -> None:
+    class CustomScanner(TarScanner):
+        name = "custom"
+
+    path = tmp_path / "model.tar"
+    with tarfile.open(path, "w") as archive:
+        _add_tar_bytes(archive, "model.txt", b"hello")
+
+    result = CustomScanner({"max_tar_depth": 0}).scan(str(path))
+    assert "tar_depth_limit" in result.metadata["scan_outcome_reasons"]
+    assert any(check.name == "TAR Depth Bomb Protection" for check in result.checks)

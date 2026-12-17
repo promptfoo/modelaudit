@@ -359,6 +359,7 @@ class TarScanner(BaseArchiveScanner):
     """Scanner for TAR archive files."""
 
     name = "tar"
+    _archive_format = name
     description = "Scans TAR archive files and their contents recursively"
     default_max_file_read_size: ClassVar[int] = 0
     supported_extensions: ClassVar[list[str]] = [

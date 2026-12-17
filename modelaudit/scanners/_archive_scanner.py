@@ -13,6 +13,7 @@ class BaseArchiveScanner(BaseScanner):
     """Keep container-specific preflight, extraction and routing in each scanner."""
 
     UNLIMITED_ARCHIVE_SIZE: ClassVar[int] = 1024**4
+    _archive_format: ClassVar[str]
     max_depth: int
 
     def _archive_limit(self, key: str, default: int, *public_keys: str) -> int:
@@ -26,11 +27,11 @@ class BaseArchiveScanner(BaseScanner):
         return min(limits, default=self.UNLIMITED_ARCHIVE_SIZE)
 
     def _depth_allowed(self, result: ScanResult, path: str, depth: int, *, rule_code: str) -> bool:
-        kind = self.name.upper()
+        kind = self._archive_format.upper()
         exceeded = depth >= self.max_depth
         details: dict[str, Any] = {"depth": depth, "max_depth": self.max_depth}
         if exceeded:
-            reason = f"{self.name}_depth_limit"
+            reason = f"{self._archive_format}_depth_limit"
             mark_archive_scan_incomplete(result, reason)
             details.update(analysis_incomplete=True, scan_outcome_reason=reason)
         result.add_check(
@@ -58,9 +59,9 @@ class BaseArchiveScanner(BaseScanner):
     def _record_entry_error(
         self, result: ScanResult, path: str, name: str, exc: Exception, *, reason: str | None = None
     ) -> None:
-        kind = self.name.upper()
+        kind = self._archive_format.upper()
         message = f"Unable to fully inspect {kind} entry" if reason else f"Error scanning {kind} entry"
-        reason = reason or f"{self.name}_entry_scan_incomplete"
+        reason = reason or f"{self._archive_format}_entry_scan_incomplete"
         mark_archive_scan_incomplete(result, reason)
         result.add_check(
             name=f"{kind} Entry Scan",

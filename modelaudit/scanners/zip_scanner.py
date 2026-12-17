@@ -126,6 +126,7 @@ class ZipScanner(BaseArchiveScanner):
     """Scanner for generic ZIP archive files"""
 
     name = "zip"
+    _archive_format = name
     description = "Scans ZIP archive files and their contents recursively"
     # Include .mar so non-TorchServe archives still receive generic ZIP scanning.
     supported_extensions: ClassVar[list[str]] = [".zip", ".npz", ".mar"]
