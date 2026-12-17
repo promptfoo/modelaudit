@@ -11,6 +11,7 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -1201,50 +1202,20 @@ class JaxCheckpointScanner(BaseScanner):
             if text_value is not None
         )
 
-    def _add_orbax_metadata_read_failure(
-        self,
-        *,
-        result: ScanResult,
-        metadata_path: Path,
-        metadata_file: str,
-        error: Exception | str,
-    ) -> None:
-        """Record incomplete Orbax metadata coverage without treating it as a security finding."""
+    @staticmethod
+    def _add_orbax_metadata_read_failure(result: ScanResult, path: Path, error: Exception | str) -> None:
+        """Record incomplete coverage without treating it as a security finding."""
         error_message = str(error)
         _add_inconclusive_format_check(
             result,
-            str(metadata_path),
+            str(path),
             name="Orbax Metadata Read Check",
             reason="jax_orbax_metadata_read_failed",
             message=f"Error reading Orbax metadata: {error_message}",
-            context={"error": error_message, "file": metadata_file},
+            context={"error": error_message, "file": path.name},
         )
 
-    def _add_uninspected_orbax_checkpoint_entry(
-        self,
-        *,
-        result: ScanResult,
-        entry_path: Path,
-        entry_type: str,
-    ) -> None:
-        """Fail closed when a recognized checkpoint entry is not a regular file."""
-        _add_inconclusive_format_check(
-            result,
-            str(entry_path),
-            name="Orbax Checkpoint Entry Coverage",
-            reason=self._ORBAX_CHECKPOINT_ENTRY_UNINSPECTED_REASON,
-            message="Recognized Orbax/JAX checkpoint entry is not a regular file and was not inspected",
-            context={"entry": entry_path.name, "entry_type": entry_type},
-        )
-
-    def _handle_oversized_orbax_metadata(
-        self,
-        *,
-        metadata_path: Path,
-        metadata_file: str,
-        file_size: int,
-        result: ScanResult,
-    ) -> None:
+    def _handle_oversized_orbax_metadata(self, result: ScanResult, metadata_path: Path, file_size: int) -> None:
         """Fail closed on oversized Orbax metadata while scanning a bounded visible prefix."""
         _add_inconclusive_format_check(
             result,
@@ -1253,7 +1224,7 @@ class JaxCheckpointScanner(BaseScanner):
             reason=self._ORBAX_METADATA_ANALYSIS_SIZE_LIMIT_REASON,
             message="Orbax metadata analysis incomplete because the file exceeds the bounded parsing limit",
             context={
-                "file": metadata_file,
+                "file": metadata_path.name,
                 "file_size": file_size,
                 "max_json_analysis_bytes": JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES,
             },
@@ -1269,7 +1240,7 @@ class JaxCheckpointScanner(BaseScanner):
                 severity=IssueSeverity.INFO,
                 location=str(metadata_path),
                 details={
-                    "file": metadata_file,
+                    "file": metadata_path.name,
                     "error_type": type(e).__name__,
                     "analysis_incomplete": True,
                     "scan_outcome_reason": self._ORBAX_METADATA_PREFIX_PATTERN_READ_FAILED_REASON,
@@ -1292,20 +1263,10 @@ class JaxCheckpointScanner(BaseScanner):
             except FileNotFoundError:
                 continue
             except OSError as e:
-                self._add_orbax_metadata_read_failure(
-                    result=result,
-                    metadata_path=metadata_path,
-                    metadata_file=metadata_file,
-                    error=e,
-                )
+                self._add_orbax_metadata_read_failure(result, metadata_path, e)
                 continue
             if not self._is_regular_file(metadata_stat):
-                self._add_orbax_metadata_read_failure(
-                    result=result,
-                    metadata_path=metadata_path,
-                    metadata_file=metadata_file,
-                    error="metadata path is not a regular file",
-                )
+                self._add_orbax_metadata_read_failure(result, metadata_path, "metadata path is not a regular file")
                 continue
 
             file_size = metadata_stat.st_size
@@ -1313,12 +1274,7 @@ class JaxCheckpointScanner(BaseScanner):
             accounting.bytes_scanned += min(file_size, JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES)
 
             if file_size > JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES:
-                self._handle_oversized_orbax_metadata(
-                    metadata_path=metadata_path,
-                    metadata_file=metadata_file,
-                    file_size=file_size,
-                    result=result,
-                )
+                self._handle_oversized_orbax_metadata(result, metadata_path, file_size)
                 continue
 
             try:
@@ -1335,22 +1291,15 @@ class JaxCheckpointScanner(BaseScanner):
                     name="Orbax Metadata JSON Validation",
                     reason="jax_orbax_metadata_parse_failed",
                     message=f"Invalid JSON in Orbax metadata: {e}",
-                    context={"error": str(e), "file": metadata_file},
+                    context={"error": str(e), "file": metadata_path.name},
                 )
             except Exception as e:
-                self._add_orbax_metadata_read_failure(
-                    result=result,
-                    metadata_path=metadata_path,
-                    metadata_file=metadata_file,
-                    error=e,
-                )
+                self._add_orbax_metadata_read_failure(result, metadata_path, e)
 
         # Scan checkpoint files
-        directory_entries_seen = 0
         checkpoint_files_seen = 0
         uninspected_checkpoint_entry_reported = False
-        for checkpoint_file in path_obj.iterdir():
-            directory_entries_seen += 1
+        for directory_entries_seen, checkpoint_file in enumerate(path_obj.iterdir(), start=1):
             if directory_entries_seen > self.max_orbax_directory_entries:
                 _add_inconclusive_format_check(
                     result,
@@ -1375,10 +1324,13 @@ class JaxCheckpointScanner(BaseScanner):
                         if checkpoint_file.is_dir()
                         else "non_regular"
                     )
-                    self._add_uninspected_orbax_checkpoint_entry(
-                        result=result,
-                        entry_path=checkpoint_file,
-                        entry_type=entry_type,
+                    _add_inconclusive_format_check(
+                        result,
+                        str(checkpoint_file),
+                        name="Orbax Checkpoint Entry Coverage",
+                        reason=self._ORBAX_CHECKPOINT_ENTRY_UNINSPECTED_REASON,
+                        message="Recognized Orbax/JAX checkpoint entry is not a regular file and was not inspected",
+                        context={"entry": checkpoint_file.name, "entry_type": entry_type},
                     )
                     uninspected_checkpoint_entry_reported = True
                 continue
@@ -1511,10 +1463,9 @@ class JaxCheckpointScanner(BaseScanner):
             with open(path, "rb") as f:
                 data = f.read(self.max_pickle_scan_bytes + 1)
 
-            pickle_prefix_truncated = False
-            if len(data) > self.max_pickle_scan_bytes:
+            pickle_prefix_truncated = len(data) > self.max_pickle_scan_bytes
+            if pickle_prefix_truncated:
                 data = data[: self.max_pickle_scan_bytes]
-                pickle_prefix_truncated = True
                 _add_inconclusive_format_check(
                     result,
                     path,
@@ -1527,171 +1478,134 @@ class JaxCheckpointScanner(BaseScanner):
                     context={"max_pickle_scan_bytes": self.max_pickle_scan_bytes},
                 )
 
-            pickle_stack: list[Any] = []
-            pickle_memo: OrderedDict[int, Any] = OrderedDict()
-            sticky_pickle_memo: OrderedDict[int, Any] = OrderedDict()
-            next_pickle_memo_index = 0
-            dangerous_pickle_memo_tokens = frozenset(
-                token
-                for module_name, global_name in self._DANGEROUS_PICKLE_GLOBALS
-                for token in (module_name, global_name)
-            )
+            stack: list[Any] = []
+            memo: OrderedDict[int, Any] = OrderedDict()
+            sticky: OrderedDict[int, Any] = OrderedDict()
+            next_index = 0
+            dangerous_tokens = {token for pair in self._DANGEROUS_PICKLE_GLOBALS for token in pair}
             dangerous_opcode_findings = 0
-            finding_limit_reported = False
-            sticky_memo_limit_reported = False
-            memo_lookup_gap_reported = False
+            finding_limit_reported = sticky_limit_reported = gap_reported = False
+            warn = partial(
+                result.add_check, passed=False, severity=IssueSeverity.WARNING, location=path, rule_code="S902"
+            )
 
-            def _push_pickle_value(value: Any) -> None:
-                """Push one modeled pickle stack value while bounding stack state."""
-                pickle_stack.append(value)
-                if len(pickle_stack) > self._PICKLE_STACK_STATE_LIMIT:
-                    del pickle_stack[: -self._PICKLE_STACK_STATE_LIMIT]
+            def push(value: Any) -> None:
+                stack.append(value)
+                if len(stack) > self._PICKLE_STACK_STATE_LIMIT:
+                    del stack[: -self._PICKLE_STACK_STATE_LIMIT]
 
-            def _memoize_pickle_value(memo_index: int) -> None:
-                """Store the current stack top in the bounded pickle memo model."""
-                nonlocal next_pickle_memo_index, sticky_memo_limit_reported
-
-                if not pickle_stack:
-                    return
-                memo_value = pickle_stack[-1]
-                next_pickle_memo_index = max(next_pickle_memo_index, memo_index + 1)
-                if memo_index in pickle_memo:
-                    pickle_memo.move_to_end(memo_index)
-                elif len(pickle_memo) >= self._PICKLE_MEMO_STATE_LIMIT:
-                    pickle_memo.popitem(last=False)
-                pickle_memo[memo_index] = memo_value
-                if (isinstance(memo_value, str) and memo_value.lower() in dangerous_pickle_memo_tokens) or (
-                    isinstance(memo_value, tuple)
-                    and len(memo_value) == 2
-                    and isinstance(memo_value[0], str)
-                    and isinstance(memo_value[1], str)
-                    and self._is_dangerous_pickle_global(memo_value[0], memo_value[1])
-                ):
-                    if memo_index in sticky_pickle_memo:
-                        sticky_pickle_memo.move_to_end(memo_index)
-                    elif len(sticky_pickle_memo) >= self._PICKLE_STICKY_MEMO_STATE_LIMIT:
-                        sticky_pickle_memo.popitem(last=False)
-                        if not sticky_memo_limit_reported:
-                            result.add_check(
-                                name="Pickle Sticky Memo State Limit",
-                                passed=False,
-                                message=(
-                                    "Reached the maximum sticky pickle memo size for preserving dangerous memo "
-                                    "values; older dangerous memo slots may require reconstruction-gap warnings"
-                                ),
-                                rule_code="S902",
-                                severity=IssueSeverity.WARNING,
-                                location=path,
-                                details={
-                                    "max_pickle_sticky_memo_state": self._PICKLE_STICKY_MEMO_STATE_LIMIT,
-                                },
-                            )
-                            sticky_memo_limit_reported = True
-                    sticky_pickle_memo[memo_index] = memo_value
-                else:
-                    sticky_pickle_memo.pop(memo_index, None)
+            def store(entries: OrderedDict[int, Any], index: int, value: Any, limit: int) -> bool:
+                """Refresh overwritten slots, evicting only for a new index at capacity."""
+                evicted = False
+                if index in entries:
+                    entries.move_to_end(index)
+                elif len(entries) >= limit:
+                    entries.popitem(last=False)
+                    evicted = True
+                entries[index] = value
+                return evicted
 
             try:
                 for opcode, arg, pos in pickletools.genops(data):
                     if opcode.name in self._PICKLE_STRING_OPCODES and isinstance(arg, str):
-                        _push_pickle_value(arg)
+                        push(arg)
                         continue
                     if opcode.name == "DUP":
-                        if pickle_stack:
-                            _push_pickle_value(pickle_stack[-1])
+                        if stack:
+                            push(stack[-1])
                         continue
-                    if opcode.name == "MEMOIZE":
-                        _memoize_pickle_value(next_pickle_memo_index)
-                        continue
-                    if opcode.name in {"BINPUT", "LONG_BINPUT", "PUT"}:
-                        memo_index = _coerce_memo_key(arg)
-                        if memo_index is not None:
-                            _memoize_pickle_value(memo_index)
+                    if opcode.name in {"MEMOIZE", "BINPUT", "LONG_BINPUT", "PUT"}:
+                        index = next_index if opcode.name == "MEMOIZE" else _coerce_memo_key(arg)
+                        if index is None or not stack:
+                            continue
+                        value = stack[-1]
+                        next_index = max(next_index, index + 1)
+                        store(memo, index, value, self._PICKLE_MEMO_STATE_LIMIT)
+                        # Only resolved GLOBAL pairs enter the stack as tuples.
+                        if (isinstance(value, str) and value.lower() in dangerous_tokens) or (
+                            isinstance(value, tuple) and self._is_dangerous_pickle_global(*value)
+                        ):
+                            evicted = store(sticky, index, value, self._PICKLE_STICKY_MEMO_STATE_LIMIT)
+                            if evicted and not sticky_limit_reported:
+                                warn(
+                                    "Pickle Sticky Memo State Limit",
+                                    message=(
+                                        "Reached the maximum sticky pickle memo size for preserving dangerous memo "
+                                        "values; older dangerous memo slots may require reconstruction-gap warnings"
+                                    ),
+                                    details={"max_pickle_sticky_memo_state": self._PICKLE_STICKY_MEMO_STATE_LIMIT},
+                                )
+                                sticky_limit_reported = True
+                        else:
+                            sticky.pop(index, None)
                         continue
                     if opcode.name in {"BINGET", "LONG_BINGET", "GET"}:
-                        memo_index = _coerce_memo_key(arg)
-                        if memo_index is None:
+                        index = _coerce_memo_key(arg)
+                        if index is None:
                             continue
-                        if memo_index in pickle_memo:
-                            _push_pickle_value(pickle_memo[memo_index])
-                        elif memo_index in sticky_pickle_memo:
-                            _push_pickle_value(sticky_pickle_memo[memo_index])
+                        if index in memo:
+                            push(memo[index])
+                        elif index in sticky:
+                            push(sticky[index])
                         else:
-                            _push_pickle_value(self._PICKLE_PLACEHOLDER)
-                            if memo_index < next_pickle_memo_index and not memo_lookup_gap_reported:
-                                result.add_check(
-                                    name="Pickle Memo Reconstruction Gap",
-                                    passed=False,
+                            push(self._PICKLE_PLACEHOLDER)
+                            if index < next_index and not gap_reported:
+                                warn(
+                                    "Pickle Memo Reconstruction Gap",
                                     message=(
                                         "Unable to resolve a pickle memo reference from the bounded scanner state; "
                                         "STACK_GLOBAL reconstruction may be incomplete for evicted memo slots"
                                     ),
-                                    rule_code="S902",
-                                    severity=IssueSeverity.WARNING,
-                                    location=path,
                                     details={
                                         "opcode": opcode.name,
                                         "position": pos,
-                                        "memo_index": memo_index,
+                                        "memo_index": index,
                                         "max_pickle_memo_state": self._PICKLE_MEMO_STATE_LIMIT,
                                     },
                                 )
-                                memo_lookup_gap_reported = True
+                                gap_reported = True
                         continue
 
                     parsed_global = None
                     if opcode.name in {"GLOBAL", "INST"} and isinstance(arg, str):
                         parsed_global = self._parse_pickle_global_reference(arg)
-                        if parsed_global is not None:
-                            _push_pickle_value(parsed_global)
-                    elif opcode.name == "STACK_GLOBAL" and len(pickle_stack) >= 2:
-                        global_name = pickle_stack.pop()
-                        module_name = pickle_stack.pop()
+                    elif opcode.name == "STACK_GLOBAL" and len(stack) >= 2:
+                        global_name = stack.pop()
+                        module_name = stack.pop()
                         if isinstance(module_name, str) and isinstance(global_name, str):
                             parsed_global = (module_name, global_name)
-                            _push_pickle_value(parsed_global)
 
-                    if parsed_global is not None and self._is_dangerous_pickle_global(*parsed_global):
-                        module_name, global_name = parsed_global
-                        if dangerous_opcode_findings >= self.max_pickle_opcode_findings:
-                            if not finding_limit_reported:
-                                result.add_check(
-                                    name="Pickle Opcode Finding Limit",
-                                    passed=False,
-                                    message=(
-                                        "Reached the maximum number of recorded dangerous pickle opcode findings; "
-                                        "additional matches were suppressed"
-                                    ),
-                                    rule_code="S902",
-                                    severity=IssueSeverity.WARNING,
-                                    location=path,
-                                    details={
-                                        "max_pickle_opcode_findings": self.max_pickle_opcode_findings,
-                                    },
-                                )
-                                finding_limit_reported = True
-                            continue
-
-                        result.add_check(
-                            name="Pickle Opcode Security Check",
-                            passed=False,
-                            message=(f"Dangerous pickle opcode detected: {opcode.name} {module_name}.{global_name}"),
-                            rule_code="S902",
-                            severity=IssueSeverity.CRITICAL,
-                            location=path,
-                            details={
-                                "opcode": opcode.name,
-                                "position": pos,
-                                "global": f"{module_name}.{global_name}",
-                            },
-                        )
-                        dangerous_opcode_findings += 1
+                    if parsed_global is None:
+                        self._apply_pickle_stack_effect(stack, opcode, probe=False)
                         continue
 
-                    if parsed_global is not None:
+                    push(parsed_global)
+                    if not self._is_dangerous_pickle_global(*parsed_global):
+                        continue
+                    if dangerous_opcode_findings >= self.max_pickle_opcode_findings:
+                        if not finding_limit_reported:
+                            warn(
+                                "Pickle Opcode Finding Limit",
+                                message=(
+                                    "Reached the maximum number of recorded dangerous pickle opcode findings; "
+                                    "additional matches were suppressed"
+                                ),
+                                details={"max_pickle_opcode_findings": self.max_pickle_opcode_findings},
+                            )
+                            finding_limit_reported = True
                         continue
 
-                    self._apply_pickle_stack_effect(pickle_stack, opcode, probe=False)
+                    target = ".".join(parsed_global)
+                    result.add_check(
+                        name="Pickle Opcode Security Check",
+                        passed=False,
+                        message=f"Dangerous pickle opcode detected: {opcode.name} {target}",
+                        rule_code="S902",
+                        severity=IssueSeverity.CRITICAL,
+                        location=path,
+                        details={"opcode": opcode.name, "position": pos, "global": target},
+                    )
+                    dangerous_opcode_findings += 1
             except ValueError:
                 if not pickle_prefix_truncated:
                     raise

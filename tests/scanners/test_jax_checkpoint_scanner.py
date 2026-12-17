@@ -1266,6 +1266,39 @@ def test_many_memoize_events_keep_high_memo_index_resolution_bounded(tmp_path: P
     _assert_stack_global_system_detected(result)
 
 
+def test_sticky_pickle_slots_refresh_and_forget_overwrites(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(JaxCheckpointScanner, "_PICKLE_MEMO_STATE_LIMIT", 1)
+    monkeypatch.setattr(JaxCheckpointScanner, "_PICKLE_STICKY_MEMO_STATE_LIMIT", 2)
+    path = tmp_path / "state.checkpoint"
+
+    def store(value: str, index: int) -> bytes:
+        return _proto4_short_unicode(value) + b"q" + bytes([index]) + b"0"
+
+    call = b"h\x00h\x02\x930"
+    path.write_bytes(
+        b"\x80\x04"
+        + store("os", 0)
+        + store("run", 1)
+        + store("os", 0)  # Refresh slot zero before evicting slot one.
+        + store("system", 2)
+        + b"h\x010h\x010"  # Repeated missing references should warn once.
+        + call
+        + store("safe", 0)
+        + store("safe", 3)  # The old sticky slot must not reappear after normal eviction.
+        + call
+        + b"N."
+    )
+    result = JaxCheckpointScanner().scan(str(path))
+    assert [check.name for check in result.checks if check.name.startswith("Pickle ")] == [
+        "Pickle Sticky Memo State Limit",
+        "Pickle Memo Reconstruction Gap",
+        "Pickle Opcode Security Check",
+    ]
+    assert [issue.details["global"] for issue in result.issues if issue.severity == IssueSeverity.CRITICAL] == [
+        "os.system"
+    ]
+
+
 def test_pickle_opcode_findings_are_capped_for_repeated_dangerous_globals(tmp_path: Path) -> None:
     pickle_path = tmp_path / "repeated_dangerous_globals.pickle"
     payload = bytearray(b"\x80\x04")
