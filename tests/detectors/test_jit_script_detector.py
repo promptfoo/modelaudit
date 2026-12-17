@@ -6006,6 +6006,22 @@ class TestJITScriptDetector:
         source = b"import builtins as b, runpy as r\n" + mutation + b"\nr.run_module('x')\n"
         assert ("Dynamic module execution detected" in _execution_patterns(source)) is should_detect
 
+    @pytest.mark.parametrize(
+        "mutation",
+        [
+            b"put = dict.update\nput(ns, **{'run_path': %s})",
+            b"put = ns.__setitem__\nput('run_' + 'path', %s)",
+            b"del ns['run_path']; ns.setdefault('run_path', %s)",
+        ],
+    )
+    @pytest.mark.parametrize(("replacement", "should_detect"), [(b"original", True), (b"print", False)])
+    def test_late_runpy_namespace_replacement(self, mutation: bytes, replacement: bytes, should_detect: bool) -> None:
+        data = _padded_source(
+            b"\x00\xffimport runpy as rp\noriginal = rp.run_path\nrp.run_path = print\n",
+            b"ns = vars(rp)\n" + mutation % replacement + b"\nrp.run_path('payload.py')\n",
+        )
+        assert ("Dynamic module execution detected" in _execution_patterns(data)) is should_detect
+
     @pytest.mark.parametrize("method", [b"pop", b"__delitem__"])
     def test_scan_model_keeps_runpy_call_after_shadowed_dict_descriptor_delete(self, method: bytes) -> None:
         arguments = b"rp.__dict__, 'run_path'" + (b", None" if method == b"pop" else b"")
