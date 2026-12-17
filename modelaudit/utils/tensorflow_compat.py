@@ -1,14 +1,4 @@
-"""
-TensorFlow compatibility utilities for parsing TensorFlow models without the full TensorFlow package.
-
-This module provides:
-1. Protobuf parsing for SavedModel and GraphDef without TensorFlow
-2. tensor_proto_to_ndarray() - replacement for tf.make_ndarray()
-3. Checkpoint reading utilities (requires full TensorFlow)
-
-The goal is to eliminate the TensorFlow/Keras dependency for basic model scanning,
-avoiding exposure to Keras CVEs while maintaining full scanning functionality.
-"""
+"""Parse SavedModel, GraphDef and tensor data without importing TensorFlow."""
 
 from __future__ import annotations
 
@@ -82,9 +72,6 @@ DTYPE_MAP: dict[int, np.dtype[Any]] = {
     DataType.DT_FLOAT8_E4M3FN: np.dtype(np.uint8),  # float8 stored as uint8
 }
 
-OBJECT_POINTER_SIZE = np.dtype(object).itemsize
-
-
 # TensorProto fields and their storage types. Signed int_val tensors use their mapped dtype.
 _TYPED_STORAGE: dict[int, tuple[str, type[np.generic] | None]] = {
     DataType.DT_STRING: ("string_val", np.object_),
@@ -110,44 +97,13 @@ _TYPED_STORAGE: dict[int, tuple[str, type[np.generic] | None]] = {
 }
 
 
-def _get_tensor_field_materialization_bytes(tensor_proto: Any, dtype_enum: int) -> int:
-    """Estimate bytes allocated when materializing typed TensorProto fields."""
-    storage = _TYPED_STORAGE.get(dtype_enum)
-    if storage is None:
-        return 0
-    field_name, component_type = storage
-    count = len(getattr(tensor_proto, field_name))
-    if field_name == "string_val":
-        return count * OBJECT_POINTER_SIZE
-    dtype = DTYPE_MAP[dtype_enum] if component_type is None else np.dtype(component_type)
-    return count * dtype.itemsize
-
-
 def tensor_proto_to_ndarray(tensor_proto: Any, *, max_tensor_bytes: int | None = None) -> np.ndarray[Any, Any]:
-    """
-    Convert a TensorProto to a numpy ndarray.
+    """Decode tensor content or typed fields, bounding both input and padded array sizes."""
 
-    This is a drop-in replacement for tf.make_ndarray() that doesn't require TensorFlow.
+    def check_size(size: int) -> None:
+        if max_tensor_bytes and max_tensor_bytes > 0 and size > max_tensor_bytes:
+            raise ValueError(f"Tensor materialization size {size} exceeds configured limit {max_tensor_bytes}")
 
-    The algorithm follows TensorFlow's implementation:
-    1. Extract shape and dtype from the proto
-    2. Fast path: if tensor_content exists, use frombuffer
-    3. Slow path: extract from typed fields (float_val, int_val, etc.)
-    4. Handle padding for scalar broadcasting
-    5. Reshape to final shape
-
-    Args:
-        tensor_proto: A TensorProto message (from tensorflow.core.framework.tensor_pb2)
-        max_tensor_bytes: Optional upper bound for materialized tensor size in bytes.
-            If exceeded, conversion fails before allocating large arrays.
-
-    Returns:
-        numpy ndarray containing the tensor data
-
-    Raises:
-        ValueError: If dtype is unsupported or data is malformed
-    """
-    # Extract shape
     if hasattr(tensor_proto, "tensor_shape") and tensor_proto.tensor_shape.dim:
         shape = tuple(d.size for d in tensor_proto.tensor_shape.dim)
     else:
@@ -156,78 +112,42 @@ def tensor_proto_to_ndarray(tensor_proto: Any, *, max_tensor_bytes: int | None =
     if any(dim < 0 for dim in shape):
         raise ValueError(f"Invalid tensor shape with negative dimensions: {shape}")
 
-    num_elements = math.prod(shape) if shape else 1
+    num_elements = math.prod(shape)
 
-    # Get dtype
     dtype_enum = tensor_proto.dtype
     if dtype_enum not in DTYPE_MAP:
         raise ValueError(f"Unsupported TensorFlow dtype: {dtype_enum}")
 
     dtype = DTYPE_MAP[dtype_enum]
 
-    materialized_itemsize = OBJECT_POINTER_SIZE if dtype == np.dtype(object) else dtype.itemsize
+    # For object arrays dtype.itemsize is the pointer size.
+    expected_bytes = num_elements * dtype.itemsize
+    check_size(expected_bytes)
 
-    if max_tensor_bytes and max_tensor_bytes > 0:
-        estimated_bytes = num_elements * materialized_itemsize
-        if estimated_bytes > max_tensor_bytes:
+    content = tensor_proto.tensor_content
+    if content:
+        check_size(len(content))
+        if len(content) != expected_bytes:
             raise ValueError(
-                f"Tensor materialization size {estimated_bytes} exceeds configured limit {max_tensor_bytes}"
+                f"Tensor content size {len(content)} does not match expected size {expected_bytes} for shape {shape}"
             )
-
-    # Fast path: binary content (most common for large tensors)
-    if tensor_proto.tensor_content:
-        actual_bytes = len(tensor_proto.tensor_content)
-        expected_bytes = num_elements * dtype.itemsize
-
-        if max_tensor_bytes and max_tensor_bytes > 0 and actual_bytes > max_tensor_bytes:
-            raise ValueError(f"Tensor materialization size {actual_bytes} exceeds configured limit {max_tensor_bytes}")
-        if actual_bytes != expected_bytes:
-            raise ValueError(
-                f"Tensor content size {actual_bytes} does not match expected size {expected_bytes} for shape {shape}"
-            )
-
-        # Handle special dtypes that need reinterpretation
-        arr: np.ndarray[Any, Any]
-        if dtype_enum == DataType.DT_BFLOAT16:
-            # bfloat16 is stored as bytes, interpret as uint16 then view as bfloat16
-            arr = np.frombuffer(tensor_proto.tensor_content, dtype=np.uint16).copy()
-            # Note: numpy doesn't natively support bfloat16, keep as uint16
-            # Users can convert with ml_dtypes if needed
-        elif dtype_enum in (DataType.DT_FLOAT8_E5M2, DataType.DT_FLOAT8_E4M3FN):
-            # float8 types stored as bytes
-            arr = np.frombuffer(tensor_proto.tensor_content, dtype=np.uint8).copy()
-        else:
-            arr = np.frombuffer(tensor_proto.tensor_content, dtype=dtype).copy()
-
-        result: np.ndarray[Any, Any] = arr.reshape(shape) if shape else arr
-        return result
-
-    # Slow path: extract from typed fields
-    values: np.ndarray[Any, Any]
-
-    if max_tensor_bytes and max_tensor_bytes > 0:
-        source_bytes = _get_tensor_field_materialization_bytes(tensor_proto, dtype_enum)
-        if source_bytes > max_tensor_bytes:
-            raise ValueError(f"Tensor materialization size {source_bytes} exceeds configured limit {max_tensor_bytes}")
+        arr = np.frombuffer(content, dtype=dtype).copy()
+        return arr.reshape(shape) if shape else arr
 
     storage = _TYPED_STORAGE.get(dtype_enum)
     if storage is None:
         raise ValueError(f"Unsupported TensorFlow dtype for typed field extraction: {dtype_enum}")
-    field_name, component_type = storage
+    field, component_type = storage
+    source = getattr(tensor_proto, field)
+    component_dtype = dtype if component_type is None else np.dtype(component_type)
+    check_size(len(source) * component_dtype.itemsize)
 
-    if dtype_enum == DataType.DT_STRING:
-        values = np.array(list(tensor_proto.string_val), dtype=object)
-    elif dtype_enum in (DataType.DT_COMPLEX64, DataType.DT_COMPLEX128):
-        # Complex fields contain alternating real and imaginary components.
-        components: np.ndarray[Any, Any] = np.array(getattr(tensor_proto, field_name), dtype=component_type)
-        values = components[0::2] + 1j * components[1::2]
-        values = values.astype(np.complex64 if field_name == "scomplex_val" else np.complex128)
+    values = np.array(list(source) if dtype_enum == DataType.DT_STRING else source, dtype=component_dtype)
+    if dtype_enum in (DataType.DT_COMPLEX64, DataType.DT_COMPLEX128):
+        # Complex fields alternate real and imaginary components.
+        values = (values[0::2] + 1j * values[1::2]).astype(dtype)
     elif dtype_enum == DataType.DT_HALF:
-        # Half precision stored in half_val as uint16
-        half_vals = np.array(tensor_proto.half_val, dtype=np.uint16)
-        values = half_vals.view(np.float16)
-    else:
-        values = np.array(getattr(tensor_proto, field_name), dtype=dtype if component_type is None else component_type)
+        values = values.view(dtype)
 
     # Handle scalar broadcasting (TensorFlow pads with last value)
     if values.size > 0 and values.size < num_elements:
@@ -273,55 +193,3 @@ def has_tensorflow_protobuf_stubs() -> bool:
             logger.debug("TensorFlow protobuf stubs probe failed: %s", exc)
             _HAS_PROTOBUF_STUBS = False
     return _HAS_PROTOBUF_STUBS
-
-
-# Checkpoint reading requires full TensorFlow (no lightweight alternative)
-def list_checkpoint_variables(checkpoint_path: str) -> list[tuple[str, list[int]]]:
-    """
-    List variables in a TensorFlow checkpoint.
-
-    This requires full TensorFlow - there's no lightweight alternative for checkpoint reading.
-
-    Args:
-        checkpoint_path: Path to checkpoint prefix (without .index/.data-* suffix)
-
-    Returns:
-        List of (variable_name, shape) tuples
-
-    Raises:
-        ImportError: If TensorFlow is not installed
-    """
-    try:
-        import tensorflow as tf
-    except ImportError as e:
-        raise ImportError(
-            "Checkpoint reading requires TensorFlow. Install with: pip install modelaudit[tensorflow]"
-        ) from e
-
-    return [(name, list(shape)) for name, shape in tf.train.list_variables(checkpoint_path)]
-
-
-def load_checkpoint_variable(checkpoint_path: str, variable_name: str) -> np.ndarray[Any, Any]:
-    """
-    Load a variable from a TensorFlow checkpoint.
-
-    This requires full TensorFlow - there's no lightweight alternative for checkpoint reading.
-
-    Args:
-        checkpoint_path: Path to checkpoint prefix (without .index/.data-* suffix)
-        variable_name: Name of variable to load
-
-    Returns:
-        numpy array containing the variable data
-
-    Raises:
-        ImportError: If TensorFlow is not installed
-    """
-    try:
-        import tensorflow as tf
-    except ImportError as e:
-        raise ImportError(
-            "Checkpoint reading requires TensorFlow. Install with: pip install modelaudit[tensorflow]"
-        ) from e
-
-    return np.array(tf.train.load_variable(checkpoint_path, variable_name))

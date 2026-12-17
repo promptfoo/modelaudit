@@ -153,3 +153,36 @@ def test_benchmark_rejects_missing_input_or_zero_iterations(tmp_path: Path) -> N
     path.write_bytes(b"abc")
     with pytest.raises(ValueError, match="Iterations"):
         benchmark_hashing_performance(str(path), iterations=0)
+
+
+@pytest.mark.parametrize("threshold", [1, 10], ids=["fingerprint", "full"])
+def test_rejects_stale_cache_stat(tmp_path: Path, threshold: int) -> None:
+    path = tmp_path / "weights.bin"
+    path.write_bytes(b"abc")
+    original_stat = path.stat()
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"def")
+    replacement.replace(path)
+
+    with pytest.raises(ValueError, match="changed before hashing"):
+        SecureFileHasher(threshold).hash_file_with_stat(str(path), original_stat)
+
+
+@pytest.mark.parametrize("threshold", [1, 10], ids=["fingerprint", "full"])
+def test_rejects_growth_during_hash(tmp_path: Path, threshold: int) -> None:
+    path = tmp_path / "weights.bin"
+    path.write_bytes(b"abc")
+    fstat = os.fstat
+
+    def grow_after_open(fd: int) -> os.stat_result:
+        opened = fstat(fd)
+        if opened.st_size == 3:
+            with path.open("ab") as stream:
+                stream.write(b"d")
+        return opened
+
+    with (
+        patch("modelaudit.utils.helpers.secure_hasher.os.fstat", side_effect=grow_after_open),
+        pytest.raises(ValueError, match="changed during hashing"),
+    ):
+        SecureFileHasher(threshold).hash_file(str(path))
