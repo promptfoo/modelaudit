@@ -86,23 +86,20 @@ fn suspicious_string_matches_impl(value: &str, scan_base64: bool) -> Vec<String>
     let raw_has_plain_seed = has_suspicious_ascii_seed(value.as_bytes())
         || strip_python_line_continuations(value)
             .is_some_and(|normalized| has_suspicious_ascii_seed(normalized.as_bytes()));
-    let raw_has_encoded_seed = scan_base64
-        && has_base64_dangerous_seed(
-            value
-                .bytes()
+    let encoded_seed = |text: &str| {
+        has_base64_dangerous_seed(
+            text.bytes()
                 .filter(|byte| !is_base64_ignored_whitespace(*byte)),
-        );
+        )
+    };
+    let raw_has_encoded_seed = scan_base64 && encoded_seed(value);
     if !raw_has_plain_seed && !raw_has_encoded_seed {
         return Vec::new();
     }
 
     let (plain_value, url_limit_exceeded, url_context_incomplete) = strip_url_spans(value);
     let has_encoded_seed = raw_has_encoded_seed
-        && has_base64_dangerous_seed(
-            plain_value
-                .bytes()
-                .filter(|byte| !is_base64_ignored_whitespace(*byte)),
-        );
+        && (matches!(plain_value, Cow::Borrowed(_)) || encoded_seed(&plain_value));
     let mut matches = Vec::new();
     if url_limit_exceeded {
         matches.push(URL_SCAN_LIMIT_SENTINEL.to_string());
@@ -320,106 +317,80 @@ fn strip_url_spans_with_context(
 
         let step_start = cursor;
         let byte = bytes[cursor];
-        match lex_stack.last().copied() {
-            Some(StringLexFrame::Comment(_)) => {
-                if matches!(byte, b'\r' | b'\n') {
+        use StringLexFrame::{Comment, FormatSpec, FormattedExpression as Expr, String as Quoted};
+        let mut opening = None;
+        match (lex_stack.last_mut(), byte) {
+            (Some(Comment(_) | Quoted(_, 1, _)), b'\r' | b'\n') => {
+                lex_stack.pop();
+            }
+            (Some(Quoted(_, _, true) | FormatSpec), b'{') => {
+                if bytes.get(cursor + 1) == Some(&b'{') {
+                    cursor += 1;
+                } else {
+                    opening = Some(Expr(1, 0));
+                }
+            }
+            (Some(Quoted(_, _, formatted)), b'\\') => {
+                if !*formatted || bytes.get(cursor + 1) != Some(&b'{') {
+                    cursor += if bytes.get(cursor + 1..cursor + 3) == Some(b"\r\n") {
+                        2
+                    } else {
+                        1
+                    };
+                }
+            }
+            (Some(Quoted(delimiter, width, _)), _)
+                if url_quote_closes(bytes, cursor, Some((*delimiter, *width))) =>
+            {
+                cursor += *width - 1;
+                lex_stack.pop();
+            }
+            (Some(FormatSpec), b'}') => {
+                lex_stack.pop();
+                if matches!(lex_stack.last(), Some(Expr(..))) {
                     lex_stack.pop();
                 }
             }
-            Some(StringLexFrame::String(delimiter, width, formatted)) => {
-                if width == 1 && matches!(byte, b'\r' | b'\n') {
-                    lex_stack.pop();
-                } else if formatted && byte == b'{' {
-                    if bytes.get(cursor + 1) == Some(&b'{') {
-                        cursor += 1;
-                    } else {
-                        context_incomplete |= !push_lex_frame(
-                            &mut lex_stack,
-                            StringLexFrame::FormattedExpression(1, 0),
-                        );
-                    }
-                } else if byte == b'\\' {
-                    if !formatted || bytes.get(cursor + 1) != Some(&b'{') {
-                        cursor += if bytes.get(cursor + 1..cursor + 3) == Some(b"\r\n") {
-                            2
-                        } else {
-                            1
-                        };
-                    }
-                } else if url_quote_closes(bytes, cursor, Some((delimiter, width))) {
-                    lex_stack.pop();
+            (Some(Expr(depth, _)), b'{') => *depth += 1,
+            (Some(Expr(_, grouping)), b'(' | b'[') => *grouping += 1,
+            (Some(Expr(_, grouping)), b')' | b']') if *grouping > 0 => *grouping -= 1,
+            (Some(Expr(1, 0)), b':') => opening = Some(FormatSpec),
+            (Some(Expr(1, _)), b'}') => {
+                lex_stack.pop();
+            }
+            (Some(Expr(depth, _)), b'}') => *depth -= 1,
+            (None, b'#') => opening = Some(Comment(!starts_comment(bytes, cursor))),
+            (Some(Expr(..)), b'#') => opening = Some(Comment(false)),
+            (context @ (None | Some(Expr(..))), b'\'' | b'"') => {
+                // Only unquoted text outside expressions has the long-run ambiguity.
+                let run = if context.is_none() {
+                    bytes[cursor..]
+                        .iter()
+                        .take_while(|candidate| **candidate == byte)
+                        .count()
+                } else {
+                    0
+                };
+                if run > 6 {
+                    context_incomplete = true;
+                    cursor += run - 1;
+                } else if let Some((frame, width)) = string_lex_frame_with_lookbehind(
+                    bytes,
+                    cursor,
+                    &lexical_lookbehind,
+                    continuation_trailing_backslash_odd,
+                ) {
+                    opening = Some(frame);
                     cursor += width - 1;
                 }
             }
-            Some(StringLexFrame::FormattedExpression(depth, grouping_depth)) => match byte {
-                b'#' => {
-                    context_incomplete |=
-                        !push_lex_frame(&mut lex_stack, StringLexFrame::Comment(false));
-                }
-                b'\'' | b'"' => {
-                    if let Some((frame, width)) = string_lex_frame_with_lookbehind(
-                        bytes,
-                        cursor,
-                        &lexical_lookbehind,
-                        continuation_trailing_backslash_odd,
-                    ) {
-                        context_incomplete |= !push_lex_frame(&mut lex_stack, frame);
-                        cursor += width - 1;
-                    }
-                }
-                b'{' => set_expr(&mut lex_stack, depth + 1, grouping_depth),
-                b'(' | b'[' => set_expr(&mut lex_stack, depth, grouping_depth + 1),
-                b')' | b']' if grouping_depth > 0 => {
-                    set_expr(&mut lex_stack, depth, grouping_depth - 1)
-                }
-                b':' if depth == 1 && grouping_depth == 0 => {
-                    context_incomplete |=
-                        !push_lex_frame(&mut lex_stack, StringLexFrame::FormatSpec);
-                }
-                b'}' if depth == 1 => {
-                    lex_stack.pop();
-                }
-                b'}' => set_expr(&mut lex_stack, depth - 1, grouping_depth),
-                _ => {}
-            },
-            Some(StringLexFrame::FormatSpec) => match byte {
-                b'{' if bytes.get(cursor + 1) == Some(&b'{') => cursor += 1,
-                b'{' => {
-                    context_incomplete |=
-                        !push_lex_frame(&mut lex_stack, StringLexFrame::FormattedExpression(1, 0));
-                }
-                b'}' => {
-                    lex_stack.pop();
-                    if matches!(
-                        lex_stack.last(),
-                        Some(StringLexFrame::FormattedExpression(..))
-                    ) {
-                        lex_stack.pop();
-                    }
-                }
-                _ => {}
-            },
-            None => {
-                if byte == b'#' {
-                    lex_stack.push(StringLexFrame::Comment(!starts_comment(bytes, cursor)));
-                } else if matches!(byte, b'\'' | b'"') {
-                    let quote_run = bytes[cursor..]
-                        .iter()
-                        .take_while(|candidate| **candidate == byte)
-                        .count();
-                    if quote_run > 6 {
-                        context_incomplete = true;
-                        cursor += quote_run - 1;
-                    } else if let Some((frame, width)) = string_lex_frame_with_lookbehind(
-                        bytes,
-                        cursor,
-                        &lexical_lookbehind,
-                        continuation_trailing_backslash_odd,
-                    ) {
-                        lex_stack.push(frame);
-                        cursor += width - 1;
-                    }
-                }
+            _ => {}
+        }
+        if let Some(frame) = opening {
+            if lex_stack.len() >= MAX_STRING_LEXER_DEPTH {
+                context_incomplete = true;
+            } else {
+                lex_stack.push(frame);
             }
         }
         let base64_feed_end = (cursor + 1).min(next_window_start);
@@ -461,19 +432,6 @@ fn strip_url_spans_with_context(
         context_incomplete,
         next_continuation,
     )
-}
-
-fn push_lex_frame(stack: &mut Vec<StringLexFrame>, frame: StringLexFrame) -> bool {
-    if stack.len() >= MAX_STRING_LEXER_DEPTH {
-        false
-    } else {
-        stack.push(frame);
-        true
-    }
-}
-
-fn set_expr(stack: &mut [StringLexFrame], depth: usize, grouping_depth: usize) {
-    *stack.last_mut().unwrap() = StringLexFrame::FormattedExpression(depth, grouping_depth);
 }
 
 fn string_lex_frame_with_lookbehind(
