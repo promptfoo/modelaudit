@@ -9,6 +9,7 @@ import logging
 import re
 import tomllib
 from dataclasses import dataclass, field
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +31,7 @@ def _expand_rule_codes(codes: list[str]) -> list[str]:
             if end_num < start_num:
                 logger.warning("Invalid rule range %s (end before start); skipping", code)
                 continue
-            expanded.extend([f"S{num}" for num in range(start_num, end_num + 1)])
+            expanded.extend(f"S{num}" for num in range(start_num, end_num + 1))
         else:
             expanded.append(code)
     return expanded
@@ -65,138 +66,82 @@ class ModelAuditConfig:
 
     @classmethod
     def load(cls, path: Path | None = None, *, discover_local: bool = False) -> ModelAuditConfig:
-        """
-        Load configuration from file or use defaults.
-
-        Search order:
-        1. Specified path (if provided)
-        2. .modelaudit.toml in current directory (when discover_local=True)
-        3. pyproject.toml [tool.modelaudit] section (when discover_local=True)
-        4. Default empty config
-        """
+        """Read an explicit path. Only search the working directory when opted in."""
         config = cls()
-
-        if path and path.exists():
-            if path.name == "pyproject.toml":
-                config._load_from_pyproject(path)
-            else:
-                config._load_from_file(path)
-            return config
-
+        candidates = [path] if path is not None else []
         if discover_local:
-            modelaudit_toml = Path(".modelaudit.toml")
-            if modelaudit_toml.exists():
-                config._load_from_file(modelaudit_toml)
-                return config
-
-            pyproject_toml = Path("pyproject.toml")
-            if pyproject_toml.exists():
-                config._load_from_pyproject(pyproject_toml)
-                return config
-
+            candidates.extend((Path(".modelaudit.toml"), Path("pyproject.toml")))
+        for candidate in candidates:
+            if not candidate.exists():
+                continue
+            try:
+                with candidate.open("rb") as handle:
+                    data = tomllib.load(handle)
+                if candidate.name == "pyproject.toml":
+                    data = data.get("tool", {}).get("modelaudit", {})
+                if isinstance(data, dict):
+                    config._parse_config(data)
+            except Exception as exc:
+                logger.debug("Failed to load config from %s: %s", candidate, exc)
+            # A malformed higher-priority config must not enable local fallback.
+            break
         return config
 
-    def _load_from_file(self, path: Path) -> None:
-        """Load configuration from a TOML file."""
-        try:
-            with path.open("rb") as f:
-                data = tomllib.load(f)
-                self._parse_config(data)
-        except Exception as exc:
-            logger.debug("Failed to load config from %s: %s", path, exc)
-
-    def _load_from_pyproject(self, path: Path) -> None:
-        """Load configuration from pyproject.toml [tool.modelaudit] section."""
-        try:
-            with path.open("rb") as f:
-                data = tomllib.load(f)
-            tool_section = data.get("tool", {})
-            modelaudit_section = tool_section.get("modelaudit")
-            if modelaudit_section:
-                self._parse_config(modelaudit_section)
-        except Exception as exc:
-            logger.debug("Failed to load config from pyproject.toml: %s", exc)
-
     def _parse_config(self, data: dict[str, Any]) -> None:
-        """Parse configuration dictionary into this object."""
-        valid_rule_codes = set(RuleRegistry.get_all_rules().keys())
+        """Parse TOML rules, warning on invalid entries instead of rejecting the file."""
+        valid = RuleRegistry.get_all_rules().keys()
 
-        if "suppress" in data and isinstance(data["suppress"], list):
-            raw_suppress = [str(code).strip().upper() for code in data["suppress"] if isinstance(code, str)]
-            expanded_suppress = _expand_rule_codes(raw_suppress)
-            unknown_suppress = {code for code in expanded_suppress if code not in valid_rule_codes}
-            if unknown_suppress:
-                logger.warning(
-                    "Ignoring unknown suppress rule code(s): %s",
-                    _summarize_codes(unknown_suppress),
-                )
-            self.suppress = {code for code in expanded_suppress if code in valid_rule_codes}
+        def file_codes(codes: list[Any], pattern: str | None = None) -> list[str]:
+            raw = [code.strip().upper() for code in codes if isinstance(code, str)]
+            expanded = dict.fromkeys(_expand_rule_codes(raw))
+            unknown = expanded.keys() - valid
+            if pattern is not None:
+                unknown.discard("ALL")
+            if unknown:
+                summary = _summarize_codes(unknown)
+                if pattern is None:
+                    logger.warning("Ignoring unknown suppress rule code(s): %s", summary)
+                else:
+                    logger.warning("Ignoring unknown ignore rule code(s) for pattern '%s': %s", pattern, summary)
+            return [code for code in expanded if code not in unknown]
 
-        if "severity" in data and isinstance(data["severity"], dict):
-            for rule_code, severity_str in data["severity"].items():
+        suppress = data.get("suppress")
+        if isinstance(suppress, list):
+            self.suppress = set(file_codes(suppress))
+
+        severity = data.get("severity")
+        if isinstance(severity, dict):
+            for rule_code, severity_str in severity.items():
                 normalized_code = str(rule_code).strip().upper()
-                if normalized_code not in valid_rule_codes:
+                if normalized_code not in valid:
                     logger.warning("Ignoring unknown severity override rule code: %s", normalized_code)
                     continue
                 try:
                     self.severity[normalized_code] = Severity(str(severity_str).strip().upper())
-                except (ValueError, AttributeError):
-                    logger.warning(
-                        "Ignoring invalid severity '%s' for rule %s",
-                        severity_str,
-                        normalized_code,
-                    )
+                except ValueError:
+                    logger.warning("Ignoring invalid severity '%s' for rule %s", severity_str, normalized_code)
 
-        if "ignore" in data and isinstance(data["ignore"], dict):
-            expanded: dict[str, list[str]] = {}
-            for pattern, codes in data["ignore"].items():
-                if not isinstance(codes, list):
-                    continue
-                raw_codes = [str(code).strip().upper() for code in codes if isinstance(code, str)]
-                expanded_codes = _expand_rule_codes(raw_codes)
+        ignore = data.get("ignore")
+        if isinstance(ignore, dict):
+            self.ignore = {}
+            for pattern, codes in ignore.items():
+                if isinstance(codes, list) and (accepted := file_codes(codes, pattern)):
+                    self.ignore[pattern] = accepted
 
-                valid_codes: list[str] = []
-                unknown_codes: set[str] = set()
-                for code in expanded_codes:
-                    if code == "ALL" or code in valid_rule_codes:
-                        valid_codes.append(code)
-                    else:
-                        unknown_codes.add(code)
-
-                if unknown_codes:
-                    logger.warning(
-                        "Ignoring unknown ignore rule code(s) for pattern '%s': %s",
-                        pattern,
-                        _summarize_codes(unknown_codes),
-                    )
-
-                if valid_codes:
-                    expanded[pattern] = list(dict.fromkeys(valid_codes))
-            self.ignore = expanded
-
-        if "options" in data and isinstance(data["options"], dict):
+        if isinstance(data.get("options"), dict):
             self.options = data["options"]
 
-    def _matches_pattern(self, file_path: str, pattern: str) -> bool:
-        """
-        Check if a file path matches a glob-style pattern.
-
-        Note: This uses fnmatch, not full gitignore semantics.
-        """
-        from fnmatch import fnmatch
-
-        return fnmatch(file_path, pattern) or fnmatch(Path(file_path).name, pattern)
-
     def is_suppressed(self, rule_code: str, file_path: str | None = None) -> bool:
-        """Check if a rule should be suppressed for a file path."""
+        """Check global suppressions and globs matching either full path or basename."""
         if rule_code in self.suppress:
             return True
-
-        if file_path and self.ignore:
-            for pattern, rules in self.ignore.items():
-                if self._matches_pattern(file_path, pattern) and (rule_code in rules or "ALL" in rules):
-                    return True
-        return False
+        if not file_path or not self.ignore:
+            return False
+        name = Path(file_path).name
+        return any(
+            (rule_code in rules or "ALL" in rules) and (fnmatch(file_path, pattern) or fnmatch(name, pattern))
+            for pattern, rules in self.ignore.items()
+        )
 
     def get_severity(self, rule_code: str, default: Severity) -> Severity:
         """Get the configured severity for a rule."""
@@ -214,7 +159,7 @@ class ModelAuditConfig:
         Create config from CLI arguments merged with file config.
         """
         config = base_config.copy() if base_config is not None else cls.load(discover_local=False)
-        valid_rule_codes = set(RuleRegistry.get_all_rules().keys())
+        valid_rule_codes = RuleRegistry.get_all_rules().keys()
 
         if suppress:
             expanded_suppress = _expand_rule_codes(list(suppress))

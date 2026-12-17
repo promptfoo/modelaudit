@@ -237,6 +237,28 @@ def test_load_can_discover_local_config_when_opted_in(tmp_path: Path, monkeypatc
     assert "S710" in config.suppress
 
 
+def test_discovery_stops_at_malformed_explicit_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".modelaudit.toml").write_text('suppress = ["S101"]')
+    explicit = tmp_path / "rules.toml"
+    explicit.write_text("invalid toml")
+
+    assert ModelAuditConfig.load(explicit, discover_local=True).suppress == set()
+
+
+def test_all_is_only_valid_in_path_specific_ignores(tmp_path: Path) -> None:
+    config_path = tmp_path / "rules.toml"
+    config_path.write_text(
+        'suppress = ["all", "s101"]\n[ignore]\n"model.pkl" = ["ALL"]\n"other.pkl" = ["S102", "S101-S103", "s102"]\n'
+    )
+
+    config = ModelAuditConfig.load(config_path)
+    assert config.suppress == {"S101"}
+    assert config.ignore["other.pkl"] == ["S102", "S101", "S103"]
+    assert config.is_suppressed("S201", "nested/model.pkl")
+    assert not config.is_suppressed("S201", "nested/other.pkl")
+
+
 def test_find_local_config_for_paths_uses_shared_ancestor(tmp_path: Path) -> None:
     """All scanned paths under the same config root should resolve one candidate."""
     root = tmp_path / "repo"
