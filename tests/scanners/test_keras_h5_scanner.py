@@ -1419,7 +1419,10 @@ def test_variable_string_vector_custom_objects_does_not_skip_training_config(tmp
     )
 
 
-def test_empty_variable_string_name_attribute_is_not_truncated(tmp_path: Path) -> None:
+@pytest.mark.parametrize("worker", [False, True])
+def test_empty_variable_string_name_attribute_is_not_truncated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker: bool
+) -> None:
     import numpy as np
 
     model_path = tmp_path / "empty_variable_names.h5"
@@ -1431,18 +1434,29 @@ def test_empty_variable_string_name_attribute_is_not_truncated(tmp_path: Path) -
         )
 
     with h5py.File(model_path, "r") as f:
+        if worker:
+            monkeypatch.setattr(KerasH5Scanner, "_HDF5_ATTRIBUTE_WORKER_FILE_SIZE_THRESHOLD", 0)
         names, truncated = KerasH5Scanner._read_bounded_hdf5_name_attribute(f.attrs, "layer_names")
-        attr_id = f.attrs.get_id("layer_names")
-        direct_names, direct_truncated = KerasH5Scanner._read_hdf5_variable_string_name_attribute(
-            attr_id,
-            max_bytes=KerasH5Scanner._MAX_HDF5_NAME_ATTRIBUTE_BYTES,
-            point_count=0,
-        )
 
     assert names == []
     assert truncated is False
-    assert direct_names == []
-    assert direct_truncated is False
+
+
+@pytest.mark.parametrize("worker", [False, True])
+def test_h5_empty_scalar_weight_name_preserves_group_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker: bool
+) -> None:
+    model_path = tmp_path / "empty_scalar.h5"
+    with h5py.File(model_path, "w") as f:
+        f.attrs["weight_names"] = ""
+    if worker:
+        monkeypatch.setattr(KerasH5Scanner, "_HDF5_ATTRIBUTE_WORKER_FILE_SIZE_THRESHOLD", 0)
+    with h5py.File(model_path, "r") as f:
+        names, truncated = KerasH5Scanner._read_bounded_hdf5_name_attribute(f.attrs, "weight_names")
+
+    # The legacy local reader uses "" to refer to the current group.
+    assert names == ([] if worker else [""])
+    assert truncated is False
 
 
 def test_large_h5_empty_weight_names_preserve_later_external_references(tmp_path: Path) -> None:

@@ -22,6 +22,7 @@ from ..config.explanations import (
     get_pattern_explanation,
 )
 from ..utils.file.hdf5 import find_hdf5_signature_offset
+from . import _hdf5_attributes
 from ._evidence_redaction import (
     redact_evidence_string,
     redact_evidence_value,
@@ -37,190 +38,6 @@ from .keras_utils import (
     check_lambda_list_function,
     is_known_safe_keras_layer_class,
 )
-
-_HDF5_ATTRIBUTE_WORKER_CODE = r"""
-import base64
-import json
-import os
-import sys
-
-for _name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
-    os.environ.setdefault(_name, "1")
-
-_request = json.loads(sys.stdin.read())
-_memory_limit = int(_request.get("memory_limit_bytes") or 0)
-if _memory_limit > 0:
-    try:
-        import resource
-
-        resource.setrlimit(resource.RLIMIT_AS, (_memory_limit, _memory_limit))
-    except Exception:
-        pass
-
-try:
-    import h5py
-    import numpy as np
-except BaseException as exc:
-    print(json.dumps({"status": "error", "error_type": type(exc).__name__, "error": str(exc)[:200]}))
-    raise SystemExit(0)
-
-
-def _emit(payload):
-    print(json.dumps(payload, separators=(",", ":")))
-
-
-def _jsonable(value):
-    if isinstance(value, bytes):
-        return {"__bytes__": base64.b64encode(value).decode("ascii")}
-    if isinstance(value, np.ndarray):
-        return [_jsonable(item) for item in value.reshape(-1).tolist()]
-    if isinstance(value, np.generic):
-        return _jsonable(value.item())
-    if isinstance(value, (str, int, float, bool)) or value is None:
-        return value
-    if isinstance(value, (list, tuple)):
-        return [_jsonable(item) for item in value]
-    return str(value)
-
-
-def _decode_names(value):
-    if hasattr(value, "tolist"):
-        value = value.tolist()
-    if isinstance(value, bytes):
-        return [value.decode("utf-8", errors="ignore")]
-    if isinstance(value, str):
-        return [value]
-    try:
-        items = list(value)
-    except TypeError:
-        items = [value]
-    names = []
-    for item in items:
-        if isinstance(item, bytes):
-            names.append(item.decode("utf-8", errors="ignore"))
-        elif isinstance(item, str):
-            names.append(item)
-    return [name for name in names if name]
-
-
-def _is_variable_string(attr_id):
-    attr_type = attr_id.get_type()
-    return attr_type.get_class() == h5py.h5t.STRING and attr_type.is_variable_str()
-
-
-def _read_variable_string(attr_id, *, max_bytes, max_items, mode, max_text_chars):
-    space = attr_id.get_space()
-    point_count = int(space.get_simple_extent_npoints())
-    if point_count <= 0 or point_count > max_items:
-        return {"status": "skipped", "reason": "point_count_exceeded", "point_count": point_count}
-
-    per_item_limit = max(max_bytes // point_count, 1)
-    if mode == "names":
-        per_item_limit = min(max_text_chars, per_item_limit)
-    per_item_bytes = per_item_limit + 1
-    if point_count * per_item_bytes > max_bytes + max_items:
-        return {"status": "skipped", "reason": "storage_size_exceeded", "storage_size": point_count * per_item_bytes}
-
-    dims = tuple(int(dimension) for dimension in space.get_simple_extent_dims())
-    buffer_shape = dims if dims else ()
-    memory_type = h5py.h5t.C_S1.copy()
-    memory_type.set_size(per_item_bytes)
-    buffer = np.zeros(buffer_shape, dtype=f"S{per_item_bytes}")
-    attr_id.read(buffer, memory_type)
-    raw_items = [buffer.item()] if buffer_shape == () else buffer.reshape(-1).tolist()
-
-    values = []
-    total_bytes = 0
-    truncated = False
-    for raw_item in raw_items:
-        raw_bytes = bytes(raw_item) if isinstance(raw_item, bytes) else str(raw_item).encode("utf-8", "ignore")
-        total_bytes += len(raw_bytes)
-        if len(raw_bytes) >= per_item_bytes or total_bytes > max_bytes:
-            truncated = True
-        values.append(raw_bytes.decode("utf-8", errors="ignore"))
-    values = [value for value in values if value]
-    if len(values) > max_items:
-        values = values[:max_items]
-        truncated = True
-    if mode == "names":
-        return {"status": "value", "value": values, "truncated": truncated}
-    if truncated:
-        return {"status": "skipped", "reason": "storage_size_exceeded", "storage_size": max(total_bytes, max_bytes + 1)}
-    return {"status": "value", "value": values[0] if len(values) == 1 else values, "truncated": truncated}
-
-
-def _read_one_attribute(h5_file, request):
-    object_path = request["object_path"]
-    attr_name = request["attr_name"]
-    mode = request["mode"]
-    max_bytes = int(request["max_bytes"])
-    max_items = int(request["max_items"])
-    max_text_chars = int(_request["max_text_chars"])
-
-    try:
-        obj = h5_file if object_path in {"", "/"} else h5_file.get(object_path, getlink=False)
-        if obj is None:
-            return {"status": "error", "reason": "object_missing"}
-        if attr_name not in obj.attrs:
-            return {"status": "missing"}
-
-        attr_id = obj.attrs.get_id(attr_name)
-        space = attr_id.get_space()
-        point_count = int(space.get_simple_extent_npoints())
-        # H5Aget_storage_size can raise on an empty fixed-width attribute.
-        if point_count == 0 and mode == "names":
-            return {"status": "value", "value": [], "truncated": False}
-        if point_count > max_items:
-            return {"status": "skipped", "reason": "point_count_exceeded", "point_count": point_count}
-
-        if _is_variable_string(attr_id):
-            return _read_variable_string(
-                attr_id,
-                max_bytes=max_bytes,
-                max_items=max_items,
-                mode=mode,
-                max_text_chars=max_text_chars,
-            )
-
-        storage_size = int(attr_id.get_storage_size())
-        if storage_size > max_bytes:
-            return {"status": "skipped", "reason": "storage_size_exceeded", "storage_size": storage_size}
-
-        # Mirror the in-process guard, including nested compound/array fields.
-        if attr_id.dtype.hasobject:
-            return {"status": "unsafe_dtype", "attribute": attr_name}
-        value = obj.attrs[attr_name]
-        if mode == "names":
-            names = _decode_names(value)
-            truncated = len(names) > max_items
-            return {"status": "value", "value": names[:max_items], "truncated": truncated}
-        return {"status": "value", "value": _jsonable(value), "truncated": False}
-    except Exception as exc:
-        return {"status": "error", "error_type": type(exc).__name__, "error": str(exc)[:200]}
-
-
-try:
-    file_path = _request["file_path"]
-    with h5py.File(file_path, "r") as h5_file:
-        requests = _request.get("attributes")
-        if requests is not None:
-            _emit({"status": "batch", "results": [_read_one_attribute(h5_file, request) for request in requests]})
-        else:
-            _emit(
-                _read_one_attribute(
-                    h5_file,
-                    {
-                        "object_path": _request["object_path"],
-                        "attr_name": _request["attr_name"],
-                        "mode": _request["mode"],
-                        "max_bytes": _request["max_bytes"],
-                        "max_items": _request["max_items"],
-                    },
-                )
-            )
-except Exception as exc:
-    _emit({"status": "error", "error_type": type(exc).__name__, "error": str(exc)[:200]})
-"""
 
 _KERAS_VERSION_SEPARATOR = r"[._-]?"
 _KERAS_LOCAL_VERSION_SUFFIX = r"\+[a-z0-9]+(?:[._-][a-z0-9]+)*"
@@ -251,7 +68,6 @@ class KerasH5Scanner(BaseKerasScanner):
     default_max_file_read_size: ClassVar[int] = 0
     _JSON_ATTRIBUTE_PARSE_FAILED: ClassVar[object] = object()
     _HDF5_ATTRIBUTE_READ_SKIPPED: ClassVar[object] = object()
-    _HDF5_ATTRIBUTE_UNSAFE: ClassVar[object] = object()
     _HDF5_ATTRIBUTE_MISSING: ClassVar[object] = object()
     _SAFE_K_BACKEND_LAMBDA_FUNCTIONS: ClassVar[frozenset[str]] = frozenset(
         {"abs", "elu", "hard_sigmoid", "l2_normalize", "relu", "sigmoid", "softmax", "softplus", "softsign", "tanh"}
@@ -683,93 +499,6 @@ class KerasH5Scanner(BaseKerasScanner):
             },
         )
 
-    @staticmethod
-    def _json_attribute_size(attr_value: Any) -> int | None:
-        """Best-effort byte size for a loaded JSON-like HDF5 attribute."""
-        if isinstance(attr_value, str):
-            return len(attr_value.encode("utf-8", errors="ignore"))
-        if isinstance(attr_value, bytes | bytearray | memoryview):
-            return len(attr_value)
-
-        nbytes = getattr(attr_value, "nbytes", None)
-        if isinstance(nbytes, int):
-            return nbytes
-
-        return None
-
-    @staticmethod
-    def _hdf5_attribute_is_variable_string(attr_id: Any) -> bool:
-        try:
-            attr_type = attr_id.get_type()
-            is_variable_str = getattr(attr_type, "is_variable_str", None)
-            return bool(is_variable_str()) if callable(is_variable_str) else False
-        except Exception:
-            return False
-
-    @staticmethod
-    def _read_hdf5_variable_string_attribute(
-        attr_id: Any,
-        *,
-        max_bytes: int,
-        max_items: int,
-        max_item_chars: int | None = None,
-    ) -> tuple[str | list[str] | None, bool, int | None]:
-        import numpy as np
-
-        try:
-            space = attr_id.get_space()
-            point_count = int(space.get_simple_extent_npoints())
-        except Exception:
-            return None, True, None
-        if point_count <= 0 or point_count > max_items:
-            return None, True, None
-
-        per_item_limit = max(max_bytes // point_count, 1)
-        if max_item_chars is not None:
-            per_item_limit = min(max_item_chars, per_item_limit)
-        per_item_bytes = per_item_limit + 1
-        if point_count * per_item_bytes > max_bytes + max_items:
-            return None, True, point_count * per_item_bytes
-
-        try:
-            dims = tuple(int(dimension) for dimension in space.get_simple_extent_dims())
-        except Exception:
-            dims = ()
-        buffer_shape = dims if dims else ()
-        memory_type = h5py.h5t.C_S1.copy()
-        memory_type.set_size(per_item_bytes)
-        buffer = np.zeros(buffer_shape, dtype=f"S{per_item_bytes}")
-        try:
-            attr_id.read(buffer, memory_type)
-        except Exception:
-            return None, True, None
-
-        raw_items = [buffer.item()] if buffer_shape == () else buffer.reshape(-1).tolist()
-        values: list[str] = []
-        total_bytes = 0
-        truncated = False
-        for raw_item in raw_items:
-            raw_bytes = bytes(raw_item) if isinstance(raw_item, bytes) else str(raw_item).encode("utf-8", "ignore")
-            total_bytes += len(raw_bytes)
-            if len(raw_bytes) >= per_item_bytes or total_bytes > max_bytes:
-                truncated = True
-            values.append(raw_bytes.decode("utf-8", errors="ignore"))
-        values = [value for value in values if value]
-        if len(values) > max_items:
-            values = values[:max_items]
-            truncated = True
-        if not values:
-            return "", truncated, total_bytes
-        return (values[0] if len(values) == 1 else values), truncated, total_bytes
-
-    @classmethod
-    def _read_fixed_hdf5_attribute(cls, attrs: Any, attr_id: Any, attr_name: str) -> Any:
-        # Only the bounded string reader handles object-backed strings. All other
-        # attributes must be free of object fields, including nested fields.
-        if attr_id.dtype.hasobject:
-            return cls._HDF5_ATTRIBUTE_UNSAFE
-        return attrs[attr_name]
-
     def _mark_unsafe_hdf5_attribute(self, result: ScanResult, attr_name: str) -> None:
         reason = "keras_h5_unsafe_attribute_dtype"
         self._mark_inconclusive_scan_result(result, reason)
@@ -879,52 +608,44 @@ class KerasH5Scanner(BaseKerasScanner):
         return False
 
     @classmethod
-    def _read_hdf5_attribute_in_worker(
-        cls,
-        attrs: Any,
-        attr_name: str,
-        *,
-        mode: str,
-        max_bytes: int,
-        max_items: int,
+    def _read_hdf5_attribute(
+        cls, attrs: Any, attr_name: str, *, mode: str, max_bytes: int, max_items: int
     ) -> dict[str, Any]:
-        return cls._read_hdf5_attributes_in_worker(
-            [
-                {
-                    "attrs": attrs,
-                    "attr_name": attr_name,
-                    "mode": mode,
-                    "max_bytes": max_bytes,
-                    "max_items": max_items,
-                }
-            ]
-        )[0]
+        request: dict[str, Any] = {
+            "attrs": attrs,
+            "attr_name": attr_name,
+            "mode": mode,
+            "max_bytes": max_bytes,
+            "max_items": max_items,
+        }
+        if cls._should_use_hdf5_attribute_worker(attrs):
+            return cls._read_hdf5_attributes_in_worker([request])[0]
+        return _hdf5_attributes.read_attribute(**request, max_text_chars=cls._MAX_HDF5_REFERENCE_TEXT_CHARS)
 
     @classmethod
     def _read_hdf5_attributes_in_worker(cls, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not requests:
             return []
 
-        error_results = [{"status": "error", "reason": "missing_context"} for _request in requests]
-        contexts = [cls._hdf5_attribute_context(request["attrs"]) for request in requests]
-        if any(context is None for context in contexts):
-            return error_results
-
-        file_paths = {context[0] for context in contexts if context is not None}
-        if len(file_paths) != 1:
-            return [{"status": "error", "reason": "mixed_file_batch"} for _request in requests]
-
-        file_path = file_paths.pop()
-        attribute_requests = [
-            {
-                "object_path": context[1] if context is not None else "/",
-                "attr_name": request["attr_name"],
-                "mode": request["mode"],
-                "max_bytes": request["max_bytes"],
-                "max_items": request["max_items"],
-            }
-            for request, context in zip(requests, contexts, strict=True)
-        ]
+        file_path = None
+        attribute_requests = []
+        for request in requests:
+            context = cls._hdf5_attribute_context(request["attrs"])
+            if context is None:
+                return [{"status": "error", "reason": "missing_context"}] * len(requests)
+            path, object_path = context
+            if file_path is not None and file_path != path:
+                return [{"status": "error", "reason": "mixed_file_batch"}] * len(requests)
+            file_path = path
+            attribute_requests.append(
+                {
+                    "object_path": object_path,
+                    "attr_name": request["attr_name"],
+                    "mode": request["mode"],
+                    "max_bytes": request["max_bytes"],
+                    "max_items": request["max_items"],
+                }
+            )
         worker_result = cls._run_hdf5_attribute_worker(
             {
                 "file_path": file_path,
@@ -946,7 +667,7 @@ class KerasH5Scanner(BaseKerasScanner):
             env.setdefault(env_name, "1")
         try:
             completed = subprocess.run(
-                [sys.executable, "-c", _HDF5_ATTRIBUTE_WORKER_CODE],
+                [sys.executable, "-P", _hdf5_attributes.__file__],
                 input=json.dumps(request),
                 text=True,
                 capture_output=True,
@@ -974,16 +695,8 @@ class KerasH5Scanner(BaseKerasScanner):
 
     @classmethod
     def _hdf5_attribute_exists(cls, attrs: Any, attr_name: str) -> bool:
-        if cls._should_use_hdf5_attribute_worker(attrs):
-            worker_result = cls._read_hdf5_attribute_in_worker(
-                attrs,
-                attr_name,
-                mode="raw",
-                max_bytes=1,
-                max_items=1,
-            )
-            return worker_result.get("status") != "missing"
-        return attr_name in attrs
+        response = cls._read_hdf5_attribute(attrs, attr_name, mode="exists", max_bytes=1, max_items=1)
+        return response["status"] != "missing"
 
     def _read_bounded_hdf5_attribute(
         self,
@@ -997,114 +710,39 @@ class KerasH5Scanner(BaseKerasScanner):
         max_bytes = (
             self._MAX_HDF5_REFERENCE_TEXT_CHARS if attr_name == "keras_version" else self.max_hdf5_json_attribute_bytes
         )
-        if self._should_use_hdf5_attribute_worker(attrs):
-            worker_result = self._read_hdf5_attribute_in_worker(
-                attrs,
-                attr_name,
-                mode="raw",
-                max_bytes=max_bytes,
-                max_items=self._MAX_HDF5_LINK_VISITS,
-            )
-            worker_status = worker_result.get("status")
-            if worker_status == "missing":
-                return self._HDF5_ATTRIBUTE_MISSING
-            if worker_status == "value":
-                return self._decode_hdf5_attribute_worker_value(worker_result.get("value"))
-            if worker_status == "unsafe_dtype":
-                self._mark_unsafe_hdf5_attribute(result, attr_name)
-                return self._HDF5_ATTRIBUTE_READ_SKIPPED
-            if worker_status == "skipped":
-                attr_size = worker_result.get("storage_size")
-                if not isinstance(attr_size, int):
-                    attr_size = max_bytes + 1
-                self._mark_hdf5_attribute_size_limit(
-                    result,
-                    attr_name,
-                    attr_size=attr_size,
-                    max_bytes=max_bytes,
-                    fail_closed=fail_closed,
-                )
-                return self._HDF5_ATTRIBUTE_READ_SKIPPED
-
-            if fail_closed:
-                self._mark_hdf5_attribute_native_limit(
-                    result,
-                    attr_name,
-                    fail_closed=fail_closed,
-                    reason=str(worker_result.get("reason") or worker_result.get("error_type") or "worker_failed"),
-                )
-            return self._HDF5_ATTRIBUTE_READ_SKIPPED
-
-        if attr_name not in attrs:
+        response = self._read_hdf5_attribute(
+            attrs, attr_name, mode="raw", max_bytes=max_bytes, max_items=self._MAX_HDF5_LINK_VISITS
+        )
+        status = response["status"]
+        if status == "missing":
             return self._HDF5_ATTRIBUTE_MISSING
-
-        attr_id = attrs.get_id(attr_name)
-        if self._hdf5_attribute_is_variable_string(attr_id):
-            attr_value, truncated, attr_size = self._read_hdf5_variable_string_attribute(
-                attr_id,
-                max_bytes=max_bytes,
-                max_items=self._MAX_HDF5_LINK_VISITS,
-            )
-            if truncated:
-                self._mark_hdf5_attribute_size_limit(
-                    result,
-                    attr_name,
-                    attr_size=attr_size if attr_size is not None else max_bytes + 1,
-                    max_bytes=max_bytes,
-                    fail_closed=fail_closed,
-                )
-                return self._HDF5_ATTRIBUTE_READ_SKIPPED
-            return attr_value
-
-        with suppress(Exception):
-            storage_size = int(attr_id.get_storage_size())
-            if storage_size > max_bytes:
-                self._mark_hdf5_attribute_size_limit(
-                    result,
-                    attr_name,
-                    attr_size=storage_size,
-                    max_bytes=max_bytes,
-                    fail_closed=fail_closed,
-                )
-                return self._HDF5_ATTRIBUTE_READ_SKIPPED
-
-        attr_value = self._read_fixed_hdf5_attribute(attrs, attr_id, attr_name)
-        if attr_value is self._HDF5_ATTRIBUTE_UNSAFE:
+        if status == "value":
+            return self._decode_hdf5_attribute_worker_value(response["value"])
+        if status == "unsafe_dtype":
             self._mark_unsafe_hdf5_attribute(result, attr_name)
-            return self._HDF5_ATTRIBUTE_READ_SKIPPED
-        attr_size = self._json_attribute_size(attr_value)
-        if attr_size is not None and attr_size > max_bytes:
+        elif status == "skipped":
             self._mark_hdf5_attribute_size_limit(
                 result,
                 attr_name,
-                attr_size=attr_size,
+                attr_size=response.get("storage_size", max_bytes + 1),
                 max_bytes=max_bytes,
                 fail_closed=fail_closed,
             )
-            return self._HDF5_ATTRIBUTE_READ_SKIPPED
-
-        return attr_value
+        elif fail_closed:
+            self._mark_hdf5_attribute_native_limit(
+                result,
+                attr_name,
+                fail_closed=fail_closed,
+                reason=str(response.get("reason") or response.get("error_type") or "worker_failed"),
+            )
+        return self._HDF5_ATTRIBUTE_READ_SKIPPED
 
     def _load_json_attribute(self, attr_value: Any, result: ScanResult, attr_name: str) -> Any:
         """Load a Keras JSON attribute, marking the scan incomplete on malformed metadata."""
-        attr_size = self._json_attribute_size(attr_value)
+        attr_size = _hdf5_attributes.attribute_size(attr_value)
         if attr_size is not None and attr_size > self.max_hdf5_json_attribute_bytes:
-            reason = f"keras_h5_{attr_name}_size_limit_exceeded"
-            self._mark_inconclusive_scan_result(result, reason)
-            result.add_check(
-                name="Keras H5 Config Size Limit",
-                passed=False,
-                message=f"Keras H5 {attr_name} exceeds bounded parse budget",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
-                details={
-                    "attribute": attr_name,
-                    "attribute_bytes": attr_size,
-                    "max_attribute_bytes": self.max_hdf5_json_attribute_bytes,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": reason,
-                },
-                rule_code="S902",
+            self._mark_hdf5_attribute_size_limit(
+                result, attr_name, attr_size=attr_size, max_bytes=self.max_hdf5_json_attribute_bytes, fail_closed=True
             )
             return self._JSON_ATTRIBUTE_PARSE_FAILED
 
@@ -1443,102 +1081,32 @@ class KerasH5Scanner(BaseKerasScanner):
         return isinstance(group.get(name, getlink=False), h5py.Group)
 
     @classmethod
-    def _decode_hdf5_names(cls, value: Any, *, truncated: bool = False) -> tuple[list[str], bool]:
-        """Apply the same name limit to local, variable-string and worker results."""
-        if hasattr(value, "tolist"):
-            value = value.tolist()
-        scalar = isinstance(value, str | bytes)
-        if scalar:
-            value = [value]
-        if not isinstance(value, list | tuple):
-            return [], truncated
-
-        names: list[str] = []
-        for item in value:
-            if isinstance(item, bytes):
-                item = item.decode("utf-8", errors="ignore")
-            if not isinstance(item, str) or (not item and not scalar):
-                continue
-            if len(names) >= cls._MAX_HDF5_LINK_VISITS:
-                return names, True
-            names.append(item)
-        return names, truncated
-
-    @staticmethod
-    def _reject_hdf5_names(attr_name: str, unsafe_attrs: set[str] | None) -> tuple[list[str], bool]:
-        if unsafe_attrs is None:
-            # A layout probe must defer to the full weight scan.
-            return [], True
-        # Record incomplete coverage without stopping inspection of sibling roots.
-        unsafe_attrs.add(attr_name)
-        return [], False
-
-    @classmethod
     def _read_bounded_hdf5_name_attribute(
         cls, attrs: Any, attr_name: str, unsafe_attrs: set[str] | None = None
     ) -> tuple[list[str], bool]:
         """Read Keras HDF5 name-list attributes only when their encoded size is bounded."""
-        if cls._should_use_hdf5_attribute_worker(attrs):
-            worker_result = cls._read_hdf5_attribute_in_worker(
+        try:
+            response = cls._read_hdf5_attribute(
                 attrs,
                 attr_name,
                 mode="names",
                 max_bytes=cls._MAX_HDF5_NAME_ATTRIBUTE_BYTES,
                 max_items=cls._MAX_HDF5_LINK_VISITS,
             )
-            return cls._decode_hdf5_name_attribute_worker_result(worker_result, unsafe_attrs)
-
-        if attr_name not in attrs:
-            return [], False
-
-        try:
-            attr_id = attrs.get_id(attr_name)
         except Exception:
             return [], True
+        return cls._name_attribute_result(response, unsafe_attrs)
 
-        attr_point_count: int | None = None
-        with suppress(Exception):
-            attr_space = attr_id.get_space()
-            attr_point_count = int(attr_space.get_simple_extent_npoints())
-            if attr_point_count > cls._MAX_HDF5_LINK_VISITS:
-                return [], True
-
-        if cls._hdf5_attribute_is_variable_string(attr_id):
-            return cls._read_hdf5_variable_string_name_attribute(
-                attr_id,
-                max_bytes=cls._MAX_HDF5_NAME_ATTRIBUTE_BYTES,
-                point_count=attr_point_count,
-            )
-
-        with suppress(Exception):
-            if int(attr_id.get_storage_size()) > cls._MAX_HDF5_NAME_ATTRIBUTE_BYTES:
-                return [], True
-
-        try:
-            attr_value = cls._read_fixed_hdf5_attribute(attrs, attr_id, attr_name)
-        except Exception:
-            return [], True
-        if attr_value is cls._HDF5_ATTRIBUTE_UNSAFE:
-            return cls._reject_hdf5_names(attr_name, unsafe_attrs)
-
-        attr_size = cls._json_attribute_size(attr_value)
-        if attr_size is not None and attr_size > cls._MAX_HDF5_NAME_ATTRIBUTE_BYTES:
-            return [], True
-
-        return cls._decode_hdf5_names(attr_value)
-
-    @classmethod
-    def _decode_hdf5_name_attribute_worker_result(
-        cls, worker_result: dict[str, Any], unsafe_attrs: set[str] | None
-    ) -> tuple[list[str], bool]:
-        worker_status = worker_result.get("status")
-        if worker_status == "unsafe_dtype":
-            return cls._reject_hdf5_names(worker_result["attribute"], unsafe_attrs)
-        if worker_status == "missing":
+    @staticmethod
+    def _name_attribute_result(response: dict[str, Any], unsafe_attrs: set[str] | None) -> tuple[list[str], bool]:
+        status = response["status"]
+        if status == "unsafe_dtype" and unsafe_attrs is not None:
+            # Leave layout probes inconclusive, but keep inspecting siblings during the full scan.
+            unsafe_attrs.add(response["attribute"])
             return [], False
-        if worker_status == "value":
-            return cls._decode_hdf5_names(worker_result.get("value"), truncated=bool(worker_result.get("truncated")))
-        return [], True
+        if status == "value":
+            return response["value"], response["truncated"]
+        return [], status != "missing"
 
     @classmethod
     def _read_bounded_hdf5_name_attributes(
@@ -1560,37 +1128,8 @@ class KerasH5Scanner(BaseKerasScanner):
                     for attrs, attr_name in requests
                 ]
             )
-            return [
-                cls._decode_hdf5_name_attribute_worker_result(worker_result, unsafe_attrs)
-                for worker_result in worker_results
-            ]
+            return [cls._name_attribute_result(worker_result, unsafe_attrs) for worker_result in worker_results]
         return [cls._read_bounded_hdf5_name_attribute(attrs, attr_name, unsafe_attrs) for attrs, attr_name in requests]
-
-    @classmethod
-    def _read_hdf5_variable_string_name_attribute(
-        cls,
-        attr_id: Any,
-        *,
-        max_bytes: int,
-        point_count: int | None,
-    ) -> tuple[list[str], bool]:
-        if point_count is None:
-            with suppress(Exception):
-                point_count = int(attr_id.get_space().get_simple_extent_npoints())
-        if point_count == 0:
-            return [], False
-        if point_count is None or point_count < 0 or point_count > cls._MAX_HDF5_LINK_VISITS:
-            return [], True
-
-        attr_value, truncated, _attr_size = cls._read_hdf5_variable_string_attribute(
-            attr_id,
-            max_bytes=max_bytes,
-            max_items=cls._MAX_HDF5_LINK_VISITS,
-            max_item_chars=cls._MAX_HDF5_REFERENCE_TEXT_CHARS,
-        )
-        if attr_value is None:
-            return [], True
-        return cls._decode_hdf5_names(attr_value, truncated=truncated)
 
     @staticmethod
     def _normalize_hdf5_soft_link_path(source_name: str, target_path: str) -> str | None:
