@@ -8114,6 +8114,20 @@ class TestDetectNetworkCommunication:
         assert cc_findings[0]["pattern"] == "my_custom_pattern"
 
 
+def test_network_finding_limit_preserves_exhausted_classification_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Even after ambiguous values exhaust classification, direct endpoints can hit the findings limit."""
+    monkeypatch.setattr(network_comm, "_EVIDENCE_REDACTION_CLASSIFICATIONS_PER_BLOCK", 1)
+    data = b'get("token", "45.33.32.156")\nget("token", "45.33.32.157")\nendpoint=12.34.56.178\nendpoint=12.34.56.179'
+    first, limit = NetworkCommDetector({"max_findings": 1}).scan(data, "hook.py")
+
+    assert first["ip"] == "12.34.56.178"
+    assert limit["type"] == "detector_finding_limit"
+    assert limit["max_findings"] == limit["max_classifications"] == 1
+    assert limit["analysis_incomplete"] is limit["redaction_analysis_incomplete"] is True
+    assert limit["truncated_finding_type"] == "ipv4_address"
+    assert limit["truncated_finding"]["ip"] == "12.34.56.179"
+
+
 def test_network_finding_limit_preserves_high_signal_before_noisy_urls() -> None:
     detector = NetworkCommDetector({"max_findings": 2})
     data = (b"https://docs.example.com/reference\n" * 10) + b"callback_url=https://evil.example/exfil\n"

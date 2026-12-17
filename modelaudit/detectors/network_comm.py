@@ -1719,7 +1719,9 @@ def _is_split_sensitive_url_value(data: bytes, match_start: int) -> bool:
     return _url_path_awaits_sensitive_value(url)
 
 
-def _is_redacted_evidence_value(data: bytes, match_start: int, value: str) -> bool:
+def _is_redacted_evidence_value(
+    data: bytes, match_start: int, value: str, *, reserve: Callable[[], bool] | None = None
+) -> bool:
     """Use the shared redactor to reject endpoint-shaped credential values."""
     direct_decision = _direct_evidence_redaction_decision(data, match_start)
     if direct_decision is not None:
@@ -1730,6 +1732,10 @@ def _is_redacted_evidence_value(data: bytes, match_start: int, value: str) -> bo
     evidence = data[before:after]
     if _SENSITIVE_EVIDENCE_HINT_PATTERN.search(evidence) is None:
         return False
+
+    # Only ambiguous evidence charges the detector's budget. Standalone snippets have no shared counter.
+    if reserve is not None and not reserve():
+        return True
 
     marked_text = "".join(
         (
@@ -5048,42 +5054,30 @@ class NetworkCommDetector:
             if self.findings_truncated:
                 break
 
-        if self.findings_truncated:
-            self.findings.append(
-                {
-                    "type": "detector_finding_limit",
-                    "detector": "network_communication",
-                    "severity": "INFO",
-                    "message": "Network communication findings exceeded the configured reporting limit",
-                    "max_findings": self.max_findings,
-                    "truncated_finding_type": self.truncated_finding_type,
-                    "truncated_finding": self.truncated_finding,
-                    "analysis_incomplete": True,
-                    "context": context,
-                    **(
-                        {
-                            "redaction_analysis_incomplete": True,
-                            "max_classifications": self._evidence_redaction_limit,
-                        }
-                        if self._evidence_redaction_limit_reached
-                        else {}
-                    ),
-                }
-            )
-        elif self._evidence_redaction_limit_reached:
-            self.findings.append(
-                {
-                    "type": "detector_finding_limit",
-                    "detector": "network_communication",
-                    "severity": "INFO",
-                    "message": "Network endpoint redaction classification exceeded the safe work limit",
-                    "max_classifications": self._evidence_redaction_limit,
-                    "truncated_finding_type": "endpoint_redaction_classification",
-                    "truncated_finding": None,
-                    "analysis_incomplete": True,
-                    "context": context,
-                }
-            )
+        if self.findings_truncated or self._evidence_redaction_limit_reached:
+            limit: dict[str, Any] = {
+                "type": "detector_finding_limit",
+                "detector": "network_communication",
+                "severity": "INFO",
+            }
+            if self.findings_truncated:
+                limit.update(
+                    message="Network communication findings exceeded the configured reporting limit",
+                    max_findings=self.max_findings,
+                    truncated_finding_type=self.truncated_finding_type,
+                    truncated_finding=self.truncated_finding,
+                )
+            else:
+                limit.update(
+                    message="Network endpoint redaction classification exceeded the safe work limit",
+                    max_classifications=self._evidence_redaction_limit,
+                    truncated_finding_type="endpoint_redaction_classification",
+                    truncated_finding=None,
+                )
+            limit.update(analysis_incomplete=True, context=context)
+            if self.findings_truncated and self._evidence_redaction_limit_reached:
+                limit.update(redaction_analysis_incomplete=True, max_classifications=self._evidence_redaction_limit)
+            self.findings.append(limit)
 
         return self.findings
 
@@ -5151,20 +5145,14 @@ class NetworkCommDetector:
         )
 
     def _is_redacted_evidence_value(self, data: bytes, match_start: int, value: str) -> bool:
-        """Bound expensive shared-redactor classifications and fail closed on exhaustion."""
-        direct_decision = _direct_evidence_redaction_decision(data, match_start)
-        if direct_decision is not None:
-            return direct_decision
-        before = max(0, match_start - _MAX_URL_TEXT_LOOKUP_BYTES)
-        match_end = match_start + len(value.encode("utf-8"))
-        after = min(len(data), match_end + _MAX_URL_TEXT_LOOKUP_BYTES)
-        if _SENSITIVE_EVIDENCE_HINT_PATTERN.search(data[before:after]) is None:
-            return False
+        return _is_redacted_evidence_value(data, match_start, value, reserve=self._reserve_classification)
+
+    def _reserve_classification(self) -> bool:
         if self._evidence_redaction_classifications >= self._evidence_redaction_limit:
             self._evidence_redaction_limit_reached = True
-            return True
+            return False
         self._evidence_redaction_classifications += 1
-        return _is_redacted_evidence_value(data, match_start, value)
+        return True
 
     def _account_filtered_domain_redaction(self, data: bytes, match_start: int, value: str) -> None:
         """Preserve bounded evidence accounting for domain candidates filtered before reporting."""
@@ -5696,103 +5684,80 @@ class NetworkCommDetector:
         """Return whether a generic domain hit is covered by informational model/cloud URL handling."""
         return any(domain == suffix or domain.endswith(f".{suffix}") for suffix in cls.INFORMATIONAL_DOMAIN_SUFFIXES)
 
+    def _first_reference(
+        self, data: bytes, context: str, pattern: bytes, *, requires_call: bool, allow_image_example: bool
+    ) -> int | None:
+        """Find the first reference outside prose and previously validated README examples."""
+        for index in _iter_pattern_matches(data, pattern):
+            if _is_doc_only_network_reference(
+                data,
+                match_index=index,
+                token_len=len(pattern),
+                context=context,
+                requires_call=requires_call,
+                onnx_metadata_context=self._onnx_metadata is not None,
+            ):
+                continue
+            if allow_image_example and _is_official_readme_sample_image_request(
+                data,
+                match_index=index,
+                context=context,
+                fence_cache=self._official_readme_image_fences,
+            ):
+                continue
+            return index
+        return None
+
     def _scan_network_libraries(self, data: bytes, context: str) -> None:
-        """Scan for network library imports."""
         for lib in self.NETWORK_LIBRARIES:
             for pattern in self.NETWORK_LIBRARY_PATTERNS[lib]:
-                for match_index in _iter_pattern_matches(data, pattern):
-                    if _is_doc_only_network_reference(
-                        data,
-                        match_index=match_index,
-                        token_len=len(pattern),
-                        context=context,
-                        requires_call=not pattern.startswith((b"import ", b"from ")),
-                        onnx_metadata_context=self._onnx_metadata is not None,
-                    ) or (
-                        lib == b"requests"
-                        and not self._official_readme_image_unvalidated_requests
-                        and _is_official_readme_sample_image_request(
-                            data,
-                            match_index=match_index,
-                            context=context,
-                            fence_cache=self._official_readme_image_fences,
-                        )
-                    ):
-                        continue
-
-                    confidence = 0.7
-                    severity = "HIGH"
-
-                    # Some libraries are more suspicious than others
-                    if lib in [b"socket", b"paramiko", b"pycurl"]:
-                        confidence = 0.8
-                        severity = "CRITICAL"
-
-                    if not self._record_finding(
-                        {
-                            "type": "network_library",
-                            "severity": severity,
-                            "confidence": confidence,
-                            "message": f"Network library detected: {lib.decode()}",
-                            "library": lib.decode(),
-                            "pattern": pattern.decode("utf-8", errors="ignore"),
-                            "position": match_index,
-                            "context": context,
-                        }
-                    ):
-                        return
-                    break  # One finding per library
-                else:
-                    continue
-                break
-
-    def _scan_network_functions(self, data: bytes, context: str) -> None:
-        """Scan for network function calls."""
-        for func in self.NETWORK_FUNCTIONS:
-            for idx in _iter_pattern_matches(data, func):
-                if _is_doc_only_network_reference(
+                index = self._first_reference(
                     data,
-                    match_index=idx,
-                    token_len=len(func),
-                    context=context,
-                    requires_call=True,
-                    onnx_metadata_context=self._onnx_metadata is not None,
-                ) or (
-                    func == b"requests.get"
-                    and _is_official_readme_sample_image_request(
-                        data,
-                        match_index=idx,
-                        context=context,
-                        fence_cache=self._official_readme_image_fences,
-                    )
-                ):
+                    context,
+                    pattern,
+                    requires_call=not pattern.startswith((b"import ", b"from ")),
+                    allow_image_example=lib == b"requests" and not self._official_readme_image_unvalidated_requests,
+                )
+                if index is None:
                     continue
-
-                # Try to get some context around the function call
-                snippet = _redacted_snippet_for_match(data, idx, idx + len(func), before=50, after=100)
-
-                confidence = 0.6
-                severity = "HIGH"
-
-                # Higher confidence for certain functions
-                if b"socket.connect" in func or b"requests." in func:
-                    confidence = 0.8
-                    severity = "CRITICAL"
-
+                critical = lib in (b"socket", b"paramiko", b"pycurl")
                 if not self._record_finding(
                     {
-                        "type": "network_function",
-                        "severity": severity,
-                        "confidence": confidence,
-                        "message": f"Network function call detected: {func.decode()}",
-                        "function": func.decode(),
-                        "snippet": snippet,
-                        "position": idx,
+                        "type": "network_library",
+                        "severity": "CRITICAL" if critical else "HIGH",
+                        "confidence": 0.8 if critical else 0.7,
+                        "message": f"Network library detected: {lib.decode()}",
+                        "library": lib.decode(),
+                        "pattern": pattern.decode("utf-8", errors="ignore"),
+                        "position": index,
                         "context": context,
                     }
                 ):
                     return
-                break
+                break  # Preserve pattern priority and report each library once.
+
+    def _scan_network_functions(self, data: bytes, context: str) -> None:
+        for func in self.NETWORK_FUNCTIONS:
+            index = self._first_reference(
+                data, context, func, requires_call=True, allow_image_example=func == b"requests.get"
+            )
+            if index is None:
+                continue
+            snippet = _redacted_snippet_for_match(data, index, index + len(func), before=50, after=100)
+            critical = b"socket.connect" in func or b"requests." in func
+            if not self._record_finding(
+                {
+                    "type": "network_function",
+                    "severity": "CRITICAL" if critical else "HIGH",
+                    "confidence": 0.8 if critical else 0.6,
+                    "message": f"Network function call detected: {func.decode()}",
+                    "function": func.decode(),
+                    "snippet": snippet,
+                    "position": index,
+                    "context": context,
+                }
+            ):
+                return
 
     def _scan_cc_patterns(self, data: bytes, context: str) -> None:
         """Scan for command & control patterns."""
