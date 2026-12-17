@@ -161,7 +161,14 @@ def test_keras_zip_layer_counts_preserve_colliding_redacted_classes(tmp_path: Pa
 
 
 @pytest.mark.parametrize(
-    "notes", ["x+" * 1030 + "f'{x}'", "env" + ".x" * 1030 + "[token] = 'test'"], ids=["addition", "subscript"]
+    "notes",
+    [
+        "x+" * 1030 + "f'{x}'",
+        "env" + ".x" * 1030 + "[token] = 'test'",
+        "f'{x" + ".x" * 1030 + "}'",
+        "f'{x" + ".x" * 1030 + "}token={y}'",
+    ],
+    ids=["addition", "subscript", "formatted", "formatted-prefix"],
 )
 def test_deep_metadata_keeps_lambda_detection(tmp_path: Path, notes: str) -> None:
     code = base64.b64encode(b"exec('pass')").decode()

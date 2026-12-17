@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import copy
 import io
 import json
 import re
@@ -2398,37 +2397,28 @@ def _redact_fstring_value_tail(values: list[ast.expr], start_index: int) -> None
 
 
 def _redacted_sensitive_fstring(node: ast.JoinedStr) -> str | None:
-    redacted = copy.deepcopy(node)
-    changed = False
-    for index, value in enumerate(redacted.values[:-1]):
-        next_value = redacted.values[index + 1]
-        if (
-            not isinstance(value, ast.Constant)
-            or not isinstance(value.value, str)
-            or not isinstance(next_value, ast.FormattedValue)
-            or not _fstring_literal_ends_sensitive_assignment(value.value)
+    # This tree belongs to one edit pass. The outer span supersedes all edits to its children.
+    values = node.values
+    for index, literal in enumerate(values[:-1]):
+        if not isinstance(literal, ast.Constant) or not isinstance(literal.value, str):
+            continue
+        if not isinstance(values[index + 1], ast.FormattedValue):
+            continue
+        if _fstring_literal_ends_sensitive_assignment(literal.value):
+            literal.value = REDACTED_EVIDENCE_VALUE
+        elif not (
+            index
+            and re.fullmatch(r"\s*[:=]\s*", literal.value)
+            and isinstance(key := values[index - 1], ast.FormattedValue)
+            and _is_sensitive_literal_key(_static_string_literal_value(key.value))
         ):
             continue
-        value.value = REDACTED_EVIDENCE_VALUE
-        _redact_fstring_value_tail(redacted.values, index + 1)
-        changed = True
-        break
-    for index, key_value in enumerate(redacted.values[:-2]):
-        separator = redacted.values[index + 1]
-        candidate_value = redacted.values[index + 2]
-        if (
-            not isinstance(key_value, ast.FormattedValue)
-            or not _is_sensitive_literal_key(_static_string_literal_value(key_value.value))
-            or not isinstance(separator, ast.Constant)
-            or not isinstance(separator.value, str)
-            or re.fullmatch(r"\s*[:=]\s*", separator.value) is None
-            or not isinstance(candidate_value, ast.FormattedValue)
-        ):
-            continue
-        _redact_fstring_value_tail(redacted.values, index + 2)
-        changed = True
-        break
-    return ast.unparse(redacted) if changed else None
+        _redact_fstring_value_tail(values, index + 1)
+        try:
+            return ast.unparse(node)
+        except RecursionError:
+            return repr(REDACTED_EVIDENCE_VALUE)
+    return None
 
 
 def _is_literal_container_open(tokens: list[tokenize.TokenInfo], open_index: int) -> bool:
