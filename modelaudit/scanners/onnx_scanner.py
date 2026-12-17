@@ -2374,7 +2374,21 @@ class OnnxScanner(BaseScanner):
                     context=path,
                 )
         if check_net:
-            self._check_network(model, path, result, file_backed=model_data is None)
+            # Keep detector dispatch in this frame so deeply nested calls can still report evidence.
+            network_findings: list[dict[str, Any]] = []
+            network_complete = False
+            try:
+                detector_input = _collect_onnx_network_detector_input(model, check_interrupted=self.check_interrupted)
+                result.metadata["onnx_network_detector_input"] = _onnx_network_detector_input_metadata(detector_input)
+                if detector_input.truncated:
+                    self._mark_network_text_input_incomplete(result, path, detector_input)
+                if model_data is not None:
+                    self._scan_network_sections(detector_input, path, result, network_findings)
+                    network_complete = not detector_input.truncated
+            except Exception as e:
+                self._mark_detector_failure(result, path, "network_communication", "network", e)
+            if network_complete or network_findings:
+                self.add_network_communication_findings(network_findings, result, context=path)
 
         try:
             self._check_custom_ops(model, path, result)
@@ -2409,25 +2423,6 @@ class OnnxScanner(BaseScanner):
             message=message,
             details={"exception": redacted_error, "exception_type": type(error).__name__},
         )
-
-    def _check_network(self, model: Any, path: str, result: ScanResult, *, file_backed: bool) -> None:
-        findings: list[dict[str, Any]] = []
-        try:
-            detector_input = _collect_onnx_network_detector_input(model, check_interrupted=self.check_interrupted)
-            result.metadata["onnx_network_detector_input"] = _onnx_network_detector_input_metadata(detector_input)
-            if detector_input.truncated:
-                self._mark_network_text_input_incomplete(result, path, detector_input)
-            if file_backed:
-                return  # Only report coverage for the bounded structural parse.
-            self._scan_network_sections(detector_input, path, result, findings)
-        except Exception as e:
-            self._mark_detector_failure(result, path, "network_communication", "network", e)
-            if not findings:
-                return
-        else:
-            if detector_input.truncated and not findings:
-                return
-        self.add_network_communication_findings(findings, result, context=path)
 
     def _scan_network_sections(
         self,
