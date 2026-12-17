@@ -118,3 +118,21 @@ def test_editing_restored_fingerprints_preserves_the_cached_snapshot() -> None:
 
     assert fingerprints["module.py"]["sha256"] == "a" * 64
     assert "_private_metadata" not in scan_result_to_dict(restored)
+
+
+def test_cache_preserves_legacy_details_and_distinct_missing_severities() -> None:
+    class LegacyDetails:
+        def model_dump(self) -> None:
+            raise ValueError("unsupported")
+
+        def dict(self) -> dict[str, str]:
+            return {"global": "os.system"}
+
+    record = {"details": LegacyDetails(), "status": "fail", "rule_code": "S201"}
+    restored = scan_result_from_dict({"checks": [record], "issues": [record]})
+    issue, check = restored.issues[0], restored.checks[0]
+    assert issue.details == check.details == {"global": "os.system"}
+    assert issue.rule_code == check.rule_code == "S201"
+    assert issue.severity == IssueSeverity.INFO
+    assert check.severity is None
+    assert check.status == CheckStatus.FAILED
