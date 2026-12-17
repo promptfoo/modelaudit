@@ -287,6 +287,18 @@ def test_flax_msgpack_over_budget_padded_restore_fn_benign_value_is_not_critical
     ]
 
 
+@pytest.mark.parametrize("binary", [False, True])
+def test_flax_streamed_restore_fn_suffix_invalidates_padded_name(tmp_path: Path, binary: bool) -> None:
+    path = tmp_path / "padded_prefix.msgpack"
+    value = "eval" + " " * _STREAM_TEXT_CHUNK_BYTES + "safe"
+    create_msgpack_file(path, {"params": {}, "restore_fn": value.encode() if binary else value})
+
+    result = FlaxMsgpackScanner(config={"max_msgpack_decode_bytes": 16}).scan(str(path))
+
+    assert result.success
+    assert not any(check.name == "Object Attribute Security Check" for check in result.checks)
+
+
 def test_flax_msgpack_binary_function_metadata_value_still_critical(tmp_path: Path) -> None:
     path = tmp_path / "binary_callable.msgpack"
     create_msgpack_file(path, {"params": {"eval_fn": b"eval", "compiled_fn": b"exec"}})

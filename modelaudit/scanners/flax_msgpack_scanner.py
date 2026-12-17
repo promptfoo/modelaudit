@@ -26,6 +26,46 @@ from ._evidence_redaction import REDACTED_EVIDENCE_VALUE, redact_evidence_string
 from .base import BaseScanner, IssueSeverity, ScanResult
 
 _DANGEROUS_JAX_TRANSFORMS = ("jit_compile", "eval_jit", "exec_transform", "dynamic_eval", "runtime_eval")
+_MODEL_NAME_KEYS = {
+    "bert",
+    "roberta",
+    "distilbert",
+    "albert",
+    "electra",
+    "xlm",
+    "gpt2",
+    "gpt_neo",
+    "gpt_neox",
+    "gptj",
+    "opt",
+    "llama",
+    "t5",
+    "bart",
+    "pegasus",
+    "mbart",
+    "blenderbot",
+    "vit",
+    "clip",
+    "whisper",
+    "wav2vec2",
+    "flax_model",
+    "classifier",
+    "qa_outputs",
+    "lm_head",
+    "score",
+}
+_DANGEROUS_KEYS = {
+    "__class__",
+    "__module__",
+    "__reduce__",
+    "__getstate__",
+    "__setstate__",
+    "__dict__",
+    "__code__",
+    "__globals__",
+    "__builtins__",
+    "__import__",
+}
 _TRANSFORMER_KEYS = {"embeddings", "encoder", "decoder", "pooler", "lm_head", "transformer", "model"}
 _EVIDENCE_SAMPLE_CHARS = 200
 _EVIDENCE_LOCATION_CHARS = 300
@@ -266,53 +306,30 @@ class _BoundedNormalizedTextIdentity:
     max_chars: int
     parts: list[str] = field(default_factory=list)
     length: int = 0
-    started: bool = False
     overflow: bool = False
-    pending_whitespace: list[str] = field(default_factory=list)
-    pending_whitespace_overflow: bool = False
 
     def observe(self, chunk: str) -> None:
+        """Retain only a bounded prefix after leading whitespace.
+
+        Excess whitespace is safe to discard only at the end. Any non-space
+        beyond the limit invalidates the entire identity, including its prefix.
+        """
         if self.overflow:
             return
         for char in chunk:
-            if not self.started:
-                if char.isspace():
-                    continue
-                self.started = True
-                self._append(char.lower())
+            if char.isspace() and (self.length == 0 or self.length == self.max_chars):
                 continue
-
-            if char.isspace():
-                self._queue_whitespace(char)
-                continue
-
-            if self.pending_whitespace_overflow:
+            lowered = char.lower()
+            self.length += len(lowered)
+            if self.length > self.max_chars:
                 self.overflow = True
                 return
-            if self.pending_whitespace:
-                self._append("".join(self.pending_whitespace))
-                self.pending_whitespace.clear()
-            self._append(char.lower())
-
-    def _queue_whitespace(self, char: str) -> None:
-        if self.pending_whitespace_overflow:
-            return
-        if self.length + len(self.pending_whitespace) + 1 > self.max_chars:
-            self.pending_whitespace_overflow = True
-            return
-        self.pending_whitespace.append(char)
-
-    def _append(self, value: str) -> None:
-        if self.length + len(value) > self.max_chars:
-            self.overflow = True
-            return
-        self.parts.append(value)
-        self.length += len(value)
+            self.parts.append(lowered)
 
     def value(self) -> str | None:
-        if self.overflow or not self.started:
+        if self.overflow or not self.parts:
             return None
-        return "".join(self.parts)
+        return "".join(self.parts).rstrip()
 
 
 @dataclass
@@ -372,6 +389,10 @@ _MSGPACK_MARKER_HEADER_BYTES = {
     0xDE: 3,
     0xDF: 5,
 }
+
+
+def _is_map_marker(marker: int) -> bool:
+    return 0x80 <= marker <= 0x8F or marker in {0xDE, 0xDF}
 
 
 def _msgpack_declared_data_bytes(marker: int, prefix: bytes) -> int | None:
@@ -806,22 +827,7 @@ class FlaxMsgpackScanner(BaseScanner):
                     else tuple((anchor, re.compile(re.escape(anchor), re.IGNORECASE)) for anchor in anchors)
                 )
 
-        self.suspicious_keys = self.config.get(
-            "suspicious_keys",
-            {
-                # Standard Python serialization threats
-                "__class__",
-                "__module__",
-                "__reduce__",
-                "__getstate__",
-                "__setstate__",
-                "__dict__",
-                "__code__",
-                "__globals__",
-                "__builtins__",
-                "__import__",
-            },
-        )
+        self.suspicious_keys = self.config.get("suspicious_keys", _DANGEROUS_KEYS.copy())
         self.function_metadata_keys = self.config.get(
             "function_metadata_keys",
             {
@@ -909,8 +915,8 @@ class FlaxMsgpackScanner(BaseScanner):
             ],
         }
 
-    @staticmethod
-    def _positive_int_config_value(value: Any, default: int) -> int:
+    def _positive_int_config(self, key: str, default: int) -> int:
+        value = self.config.get(key, default)
         if isinstance(value, bool):
             return default
         try:
@@ -918,9 +924,6 @@ class FlaxMsgpackScanner(BaseScanner):
         except (TypeError, ValueError):
             return default
         return parsed if parsed > 0 else default
-
-    def _positive_int_config(self, key: str, default: int) -> int:
-        return self._positive_int_config_value(self.config.get(key, default), default)
 
     @classmethod
     def can_handle(cls, path: str) -> bool:
@@ -935,28 +938,8 @@ class FlaxMsgpackScanner(BaseScanner):
         # For files without clear extensions, check if they might be msgpack
         if HAS_MSGPACK and ext in [".ckpt", ""]:  # Some JAX checkpoints have no extension
             with suppress(Exception), open(path, "rb") as f:
-                # Read first few bytes to check for msgpack format
-                header = f.read(32)
-                if len(header) > 0 and header[0:1] in [
-                    b"\x80",
-                    b"\x81",
-                    b"\x82",
-                    b"\x83",
-                    b"\x84",
-                    b"\x85",
-                    b"\x86",
-                    b"\x87",
-                    b"\x88",
-                    b"\x89",
-                    b"\x8a",
-                    b"\x8b",
-                    b"\x8c",
-                    b"\x8d",
-                    b"\x8e",
-                    b"\x8f",
-                    b"\xde",
-                    b"\xdf",  # Common msgpack format markers
-                ]:
+                marker = f.read(1)
+                if marker and _is_map_marker(marker[0]):
                     return True
 
         return is_flax_msgpack_checkpoint_file(path)
@@ -1370,24 +1353,7 @@ class FlaxMsgpackScanner(BaseScanner):
             )
 
         # Always check for truly suspicious top-level keys regardless of ML confidence
-        dangerous_keys = {
-            "__class__",
-            "__module__",
-            "__reduce__",
-            "__getstate__",
-            "__setstate__",
-            "__dict__",
-            "__code__",
-            "__globals__",
-            "__builtins__",
-            "__import__",
-        }
-
-        suspicious_top_level = {
-            key_text
-            for key in found_keys
-            if (key_text := _text_for_security_matching(key)) is not None and key_text in dangerous_keys
-        }
+        suspicious_top_level = found_keys & _DANGEROUS_KEYS
         if suspicious_top_level:
             result.add_check(
                 name="Top-Level Key Security Check",
@@ -1624,27 +1590,6 @@ class FlaxMsgpackScanner(BaseScanner):
             jax_location=jax_location,
         )
 
-    def _analyze_large_binary_text(self, value: bytes | bytearray, location: str, result: ScanResult) -> None:
-        raw_value = memoryview(value)
-
-        def decoded_chunks() -> Iterable[str]:
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-            for offset in range(0, len(raw_value), _STREAM_TEXT_CHUNK_BYTES):
-                yield decoder.decode(raw_value[offset : offset + _STREAM_TEXT_CHUNK_BYTES], final=False)
-            final_chunk = decoder.decode(b"", final=True)
-            if final_chunk:
-                yield final_chunk
-
-        self._analyze_streamed_text_chunks(
-            decoded_chunks(),
-            location,
-            result,
-            full_length=len(value),
-            finding_location=f"{location}[decoded_binary]",
-            coverage_details={"binary_size": len(value)},
-            check_jax_transform=True,
-        )
-
     def _analyze_stream_scalar(
         self,
         value: Any,
@@ -1660,7 +1605,9 @@ class FlaxMsgpackScanner(BaseScanner):
             size = len(value)
             self._add_binary_blob_size_check(result, location, size)
             if size > _STREAM_TEXT_CHUNK_BYTES:
-                self._analyze_large_binary_text(value, location, result)
+                view = memoryview(value)
+                chunks = (view[i : i + _STREAM_TEXT_CHUNK_BYTES] for i in range(0, size, _STREAM_TEXT_CHUNK_BYTES))
+                self._analyze_binary_chunks(chunks, size, location, result)
             else:
                 decoded = bytes(value).decode("utf-8", errors="replace")
                 self._check_jax_transform("", decoded, location, result)
@@ -1732,27 +1679,27 @@ class FlaxMsgpackScanner(BaseScanner):
                 details={"length": length, "threshold": 100000},
             )
 
-    def _analyze_streamed_binary_text_chunks(
+    def _analyze_binary_chunks(
         self,
-        first_chunk: bytes,
-        cursor: _MsgpackStreamCursor,
-        remaining: int,
+        chunks: Iterable[bytes | memoryview],
         length: int,
         location: str,
         result: ScanResult,
-    ) -> str | None:
-        normalized_identity = _BoundedNormalizedTextIdentity(_MAX_STREAMED_VALUE_IDENTITY_CHARS)
-
-        def raw_chunks() -> Iterable[bytes]:
-            yield first_chunk
-            for chunk in cursor.iter_chunks(remaining):
-                self._check_timeout()
-                yield chunk
-
+        *,
+        identity: _BoundedNormalizedTextIdentity | None = None,
+    ) -> None:
         def decoded_chunks() -> Iterable[str]:
-            for chunk in codecs.iterdecode(raw_chunks(), "utf-8", errors="replace"):
-                normalized_identity.observe(chunk)
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            for raw in chunks:
+                chunk = decoder.decode(raw)
+                if identity is not None:
+                    identity.observe(chunk)
                 yield chunk
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                if identity is not None:
+                    identity.observe(tail)
+                yield tail
 
         self._analyze_streamed_text_chunks(
             decoded_chunks(),
@@ -1763,7 +1710,6 @@ class FlaxMsgpackScanner(BaseScanner):
             coverage_details={"binary_size": length},
             check_jax_transform=True,
         )
-        return normalized_identity.value()
 
     def _read_stream_metadata_int(self, cursor: _MsgpackStreamCursor) -> int:
         marker = cursor.read_marker()
@@ -1869,14 +1815,16 @@ class FlaxMsgpackScanner(BaseScanner):
         self._check_timeout()
         normalized_value_identity = None
         if _is_text_like_short_binary(sample):
-            normalized_value_identity = self._analyze_streamed_binary_text_chunks(
-                sample,
-                cursor,
-                remaining,
-                length,
-                location,
-                result,
-            )
+
+            def raw_chunks() -> Iterable[bytes]:
+                yield sample
+                for chunk in cursor.iter_chunks(remaining):
+                    self._check_timeout()
+                    yield chunk
+
+            identity = _BoundedNormalizedTextIdentity(_MAX_STREAMED_VALUE_IDENTITY_CHARS)
+            self._analyze_binary_chunks(raw_chunks(), length, location, result, identity=identity)
+            normalized_value_identity = identity.value()
         else:
             if is_tensor_like:
                 summary.analysis_complete = False
@@ -2069,18 +2017,12 @@ class FlaxMsgpackScanner(BaseScanner):
                 evidence_value=safe_key_str,
             )
         self._record_stream_text(key_str, summary)
-        layer_words = ("layer", "block", "level")
-        if len(key_str) <= _STREAM_TEXT_CHUNK_BYTES:
-            has_layer_word = any(layer_word in key_str.lower() for layer_word in layer_words)
-        else:
-            has_layer_word = any(
-                layer_word in key_str[offset : offset + _STREAM_TEXT_CHUNK_BYTES].lower()
-                for offset in range(0, len(key_str), _STREAM_TEXT_CHUNK_BYTES)
-                for layer_word in layer_words
-            )
-        if has_layer_word:
-            summary.layer_count += 1
-        return key_str, location_key
+        for offset in range(0, len(key_str), _STREAM_TEXT_CHUNK_BYTES):
+            chunk = key_str[offset : offset + _STREAM_TEXT_CHUNK_BYTES].lower()
+            if any(word in chunk for word in ("layer", "block", "level")):
+                summary.layer_count += 1
+                break
+        return key_str, key_value_location
 
     @staticmethod
     def _stream_key_digest_identity(kind: str, value: bytes) -> tuple[Any, ...]:
@@ -2218,10 +2160,6 @@ class FlaxMsgpackScanner(BaseScanner):
         result.metadata["operational_error_reason"] = "msgpack_stream_object_limit_exceeded"
         result.finish(success=False)
 
-    @staticmethod
-    def _is_msgpack_out_of_data(error: Exception) -> bool:
-        return type(error).__name__ == "OutOfData"
-
     def _report_stream_decode_limit(
         self,
         state: _StreamTraversalState,
@@ -2280,7 +2218,7 @@ class FlaxMsgpackScanner(BaseScanner):
             raise _StreamCoverageStopped
 
         marker = cursor.peek_marker()
-        if marker is not None and (0x80 <= marker <= 0x8F or marker in {0xDE, 0xDF}):
+        if marker is not None and _is_map_marker(marker):
             map_length = cursor.read_map_header()
             top_level = depth == 0
             if top_level:
@@ -2298,35 +2236,6 @@ class FlaxMsgpackScanner(BaseScanner):
                     path,
                     f"map length {map_length} exceeds max_map_len({self.max_items_per_container})",
                 )
-
-            model_name_keys = {
-                "bert",
-                "roberta",
-                "distilbert",
-                "albert",
-                "electra",
-                "xlm",
-                "gpt2",
-                "gpt_neo",
-                "gpt_neox",
-                "gptj",
-                "opt",
-                "llama",
-                "t5",
-                "bart",
-                "pegasus",
-                "mbart",
-                "blenderbot",
-                "vit",
-                "clip",
-                "whisper",
-                "wav2vec2",
-                "flax_model",
-                "classifier",
-                "qa_outputs",
-                "lm_head",
-                "score",
-            }
 
             for index in range(visible_items):
                 self._check_timeout()
@@ -2366,7 +2275,7 @@ class FlaxMsgpackScanner(BaseScanner):
                         f"map key length {key_length} exceeds max_msgpack_key_length({self.max_stream_key_length})",
                     )
                     raise _StreamCoverageStopped
-                key_str, safe_key_str = self._analyze_stream_key(key, location, result, summary)
+                key_str, key_location = self._analyze_stream_key(key, location, result, summary)
                 key_identity, key_identity_bytes = self._stream_key_identity(key)
                 if tracked_key_bytes + key_identity_bytes > self.max_duplicate_key_tracking_bytes:
                     self._add_duplicate_key_tracking_budget_check(
@@ -2383,7 +2292,6 @@ class FlaxMsgpackScanner(BaseScanner):
                 seen_keys.add(key_identity)
                 tracked_key_bytes += key_identity_bytes
                 key_text = _text_for_security_matching(key)
-                key_location = f"{location}/{safe_key_str}" if location else safe_key_str
                 if key_text is not None and key_text in _TRANSFORMER_KEYS:
                     has_transformer_key = True
                 if top_level:
@@ -2419,7 +2327,7 @@ class FlaxMsgpackScanner(BaseScanner):
                     top_level
                     and value.type_name == "dict"
                     and key_text is not None
-                    and (value.has_transformer_key or key_text.lower() in model_name_keys)
+                    and (value.has_transformer_key or key_text.lower() in _MODEL_NAME_KEYS)
                 ):
                     summary.has_nested_transformer_keys = True
 
@@ -2560,19 +2468,14 @@ class FlaxMsgpackScanner(BaseScanner):
                             location=location,
                             depth=0,
                         )
-                    except Exception as error:
-                        if self._is_msgpack_out_of_data(error):
-                            current_offset = cursor.tell()
-                            if current_offset == previous_offset and previous_offset == stream_size:
-                                break
-                            self._add_msgpack_truncated_stream_check(
-                                result,
-                                path,
-                                stream_offset=current_offset,
-                                stream_size=stream_size,
-                            )
-                            return None
-                        raise
+                    except OutOfData:
+                        current_offset = cursor.tell()
+                        if current_offset == previous_offset == stream_size:
+                            break
+                        self._add_msgpack_truncated_stream_check(
+                            result, path, stream_offset=current_offset, stream_size=stream_size
+                        )
+                        return None
                     object_types.append(value.type_name)
                     if object_index == 0:
                         primary_summary.top_level_type = value.type_name
@@ -2649,8 +2552,6 @@ class FlaxMsgpackScanner(BaseScanner):
             return result
 
         try:
-            self.current_file_path = path
-
             summary = self._scan_msgpack_stream_from_path(path, result)
             if summary is None:
                 return result
