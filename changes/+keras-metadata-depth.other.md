@@ -1,0 +1,1 @@
+Keras ZIP scans now keep checking model layers when metadata contains deeply nested strings of additions or attribute lookups. Previously, these expressions could interrupt a scan before a dangerous Lambda layer was reported.

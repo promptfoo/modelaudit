@@ -1437,18 +1437,12 @@ def _redact_concatenated_fstring(edits: _PythonEdits, tokens: list[tokenize.Toke
     prefix = ""
     leaves = _string_expression_leaves(node)
     for index, leaf in enumerate(leaves):
-        if isinstance(leaf, ast.Constant) and isinstance(leaf.value, str):
-            prefix += leaf.value
+        literal = _static_string_literal_value(leaf)
+        if isinstance(literal, str):
+            prefix += literal
             continue
         if not isinstance(leaf, ast.JoinedStr):
             return False
-        if not any(isinstance(value, ast.FormattedValue) for value in leaf.values):
-            static_value = _static_string_literal_value(leaf)
-            if not isinstance(static_value, str):
-                return False
-            prefix += static_value
-            continue
-
         redacted_source = _redacted_authorization_fstring(edits.text, leaf, prefix)
         if redacted_source is None:
             return False
@@ -1472,12 +1466,13 @@ def _redact_authorization_in_python_strings(text: str) -> str:
         tokens = []
 
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    has_fstring = any(isinstance(node, ast.JoinedStr) for node in parents)
     for node in ast.walk(tree):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             parent = parents.get(node)
             if isinstance(parent, ast.BinOp) and _static_string_literal_value(parent, allow_dynamic=True) is not None:
                 continue
-            if _redact_concatenated_fstring(edits, tokens, node):
+            if has_fstring and _redact_concatenated_fstring(edits, tokens, node):
                 continue
             literal = _static_string_literal_value(node)
             if literal is None:
@@ -1628,72 +1623,39 @@ def _contains_only_redacted_marker_values(container_text: str) -> bool:
     return is_redacted(parsed)
 
 
-def _redact_container_assignments(text: str) -> str:
-    redacted_chunks: list[str] = []
-    last_index = 0
-    search_index = 0
-
-    while match := GENERIC_CONTAINER_ASSIGNMENT_START_RE.search(text, search_index):
-        container_start = match.start("opener")
-        container_end = _find_balanced_container_end(text, container_start)
-        if container_end is None:
-            search_index = match.end()
+def _redact_container_assignments(text: str, *, calls: bool) -> str:
+    """First handle calls to sensitive keys, then normalize plain container values."""
+    pattern = CALL_ASSIGNMENT_START_RE if calls else GENERIC_CONTAINER_ASSIGNMENT_START_RE
+    parts: list[str] = []
+    cursor = search = 0
+    while match := pattern.search(text, search):
+        search = match.end()
+        sensitive = _is_sensitive_detail_key(match.group("key"))
+        if calls and not sensitive:
             continue
-        container_text = text[container_start:container_end]
-        if container_start == 0 and text[container_end:].strip():
-            search_index = container_end
+        start = match.start("opener")
+        end = _find_balanced_container_end(text, start)
+        if end is None and not calls:
             continue
-        if _is_sensitive_detail_key(match.group("key")):
-            if _contains_only_redacted_marker_values(container_text):
-                search_index = container_end
+        # An unclosed sensitive call consumes the remainder, including the callee.
+        search = len(text) if end is None else end
+        container = text[start:search]
+        if sensitive:
+            if end is not None and _contains_only_redacted_marker_values(container):
                 continue
-            redacted_chunks.append(text[last_index : match.start()])
-            redacted_chunks.append(f"{match.group('key')}{match.group('separator')}{REDACTED_EVIDENCE_VALUE}")
-            last_index = container_end
-        elif REDACTED_EVIDENCE_VALUE not in container_text:
-            redacted_container = _redact_structured_evidence(container_text, max_chars=len(container_text))
-            if redacted_container is not None and redacted_container != container_text:
-                redacted_chunks.append(text[last_index:container_start])
-                redacted_chunks.append(redacted_container)
-                last_index = container_end
-
-        search_index = container_end
-
-    if not redacted_chunks:
-        return text
-
-    redacted_chunks.append(text[last_index:])
-    return "".join(redacted_chunks)
-
-
-def _redact_call_assignments(text: str) -> str:
-    redacted_chunks: list[str] = []
-    last_index = 0
-    search_index = 0
-
-    while match := CALL_ASSIGNMENT_START_RE.search(text, search_index):
-        container_start = match.start("opener")
-        container_end = _find_balanced_container_end(text, container_start)
-        if not _is_sensitive_detail_key(match.group("key")):
-            search_index = match.end()
-            continue
-        if container_end is not None and _contains_only_redacted_marker_values(text[container_start:container_end]):
-            search_index = container_end
-            continue
-        redacted_chunks.append(text[last_index : match.start()])
-        redacted_chunks.append(f"{match.group('key')}{match.group('separator')}{REDACTED_EVIDENCE_VALUE}")
-        if container_end is None:
-            last_index = len(text)
-            break
-
-        last_index = container_end
-        search_index = container_end
-
-    if not redacted_chunks:
-        return text
-
-    redacted_chunks.append(text[last_index:])
-    return "".join(redacted_chunks)
+            start = match.end("separator")
+            replacement = REDACTED_EVIDENCE_VALUE
+        else:
+            if REDACTED_EVIDENCE_VALUE in container:
+                continue
+            normalized = _redact_structured_evidence(container, max_chars=len(container))
+            if normalized is None or normalized == container:
+                continue
+            replacement = normalized
+        parts.extend((text[cursor:start], replacement))
+        cursor = search
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _redact_embedded_structured_containers(text: str) -> str:
@@ -1805,107 +1767,95 @@ def _position_offset(offsets: list[int], position: tuple[int, int], text_length:
     return min(offsets[row - 1] + column, text_length)
 
 
-def _assignment_target_start(
-    tokens: list[tokenize.TokenInfo],
-    depths: list[int],
-    operator_index: int,
-    operator_depth: int,
-    *,
-    stop_at_comma: bool,
-) -> int:
+def _target_start(
+    tokens: list[tokenize.TokenInfo], depths: list[int], operator_index: int, *, comparison: bool
+) -> tuple[int, bool]:
+    """Find the left operand and whether a comma delimits a lambda parameter."""
+    depth = depths[operator_index]
+    comma = None
+    lambda_default = False
+    start = 0
     for index in range(operator_index - 1, -1, -1):
         token = tokens[index]
-        if depths[index] < operator_depth:
-            return index + 1
-        if depths[index] != operator_depth:
+        if depths[index] > depth:
             continue
-        if token.type in {tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT}:
-            return index + 1
-        if token.type == tokenize.OP and (
-            token.string == ";" or (token.string == "," and (operator_depth > 0 or stop_at_comma))
-        ):
-            return index + 1
-    return 0
+        if depths[index] < depth or token.type in {tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT}:
+            start = index + 1
+            break
+        if token.type == tokenize.OP:
+            if token.string == ";" or (
+                comparison and (token.string in {",", ":"} or token.string in PYTHON_SENSITIVE_COMPARISON_OPERATORS)
+            ):
+                start = index + 1
+                break
+            if token.string == "," and comma is None:
+                comma = index + 1
+        elif token.type == tokenize.NAME:
+            if comparison and token.string in {"and", "or", "if", "in", "not", "while", "assert"}:
+                start = index + 1
+                break
+            if token.string == "lambda":
+                lambda_default = True
+    if comma is not None and (depth or lambda_default):
+        start = comma
+    return start, lambda_default
 
 
-def _is_lambda_default_operator(
+def _right_operand(
+    edits: _PythonEdits,
     tokens: list[tokenize.TokenInfo],
     depths: list[int],
-    operator_index: int,
-    operator_depth: int,
-) -> bool:
-    for index in range(operator_index - 1, -1, -1):
-        token = tokens[index]
-        if depths[index] < operator_depth:
-            return False
-        if depths[index] != operator_depth:
-            continue
-        if token.type in {tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT}:
-            return False
-        if token.type == tokenize.OP and token.string == ";":
-            return False
-        if token.type == tokenize.NAME and token.string == "lambda":
-            return True
-    return False
-
-
-def _assignment_value_end(
-    tokens: list[tokenize.TokenInfo],
-    depths: list[int],
-    value_index: int,
-    operator: str,
-    operator_depth: int,
-    text_length: int,
-    offsets: list[int],
+    index: int,
     *,
-    is_lambda_default: bool,
-) -> tuple[int, list[tokenize.TokenInfo]]:
+    comparison: bool = False,
+    lambda_default: bool = False,
+) -> tuple[int, int, list[tokenize.TokenInfo]] | None:
+    """Bound one expression at the operator's nesting level, preserving inner delimiters."""
+    depth = depths[index]
+    separators = {";", ")", "]", "}"}
+    if comparison:
+        separators.update({":", ",", *PYTHON_SENSITIVE_COMPARISON_OPERATORS})
+    elif lambda_default:
+        separators.update({":", ","})
+    elif depth or tokens[index].string == ":":
+        separators.add(",")
+
+    index += 1
+    while index < len(tokens) and tokens[index].type in _IGNORED_TOKENS:
+        index += 1
+    if index >= len(tokens) or tokens[index].type == tokenize.ENDMARKER:
+        return None
+    start = edits.position(tokens[index].start)
+    end = len(edits.text)
     significant: list[tokenize.TokenInfo] = []
-    for index in range(value_index, len(tokens)):
-        token = tokens[index]
-        depth = depths[index]
+    for i in range(index, len(tokens)):
+        token = tokens[i]
         if token.type == tokenize.ENDMARKER:
-            return text_length, significant
-        if token.type == tokenize.NEWLINE and depth == operator_depth:
-            return _position_offset(offsets, token.start, text_length), significant
-        if token.type == tokenize.OP and depth == operator_depth:
-            if token.string == ";" or token.string in ")]}":
-                return _position_offset(offsets, token.start, text_length), significant
-            if token.string == "," and (operator == ":" or operator_depth > 0 or is_lambda_default):
-                return _position_offset(offsets, token.start, text_length), significant
-            if token.string == ":" and is_lambda_default:
-                return _position_offset(offsets, token.start, text_length), significant
+            break
+        if depths[i] == depth and (
+            token.type == tokenize.NEWLINE
+            or (token.type == tokenize.OP and token.string in separators)
+            or (comparison and token.type == tokenize.NAME and token.string in {"and", "in", "not", "or"})
+        ):
+            end = edits.position(token.start)
+            break
         if token.type not in _IGNORED_TOKENS:
             significant.append(token)
-    return text_length, significant
+    while end > start and edits.text[end - 1].isspace():
+        end -= 1
+    return start, end, significant
 
 
 def _is_simple_sensitive_assignment_tokens(tokens: list[tokenize.TokenInfo]) -> bool:
-    significant = tokens
-    while (
-        len(significant) >= 3
-        and significant[0].type == tokenize.OP
-        and significant[0].string == "("
-        and significant[-1].type == tokenize.OP
-        and significant[-1].string == ")"
-    ):
-        depth = 0
-        wraps_entire_value = True
-        for index, token in enumerate(significant):
-            if token.type != tokenize.OP:
-                continue
-            if token.string == "(":
-                depth += 1
-            elif token.string == ")":
-                depth -= 1
-                if depth == 0 and index != len(significant) - 1:
-                    wraps_entire_value = False
-                    break
-        if depth != 0 or not wraps_entire_value:
-            break
-        significant = significant[1:-1]
-
-    return len(significant) == 1 and significant[0].type in {tokenize.NAME, tokenize.NUMBER, tokenize.STRING}
+    # A single atom, optionally wrapped in matching parentheses.
+    if len(tokens) % 2 == 0:
+        return False
+    middle = len(tokens) // 2
+    return (
+        tokens[middle].type in {tokenize.NAME, tokenize.NUMBER, tokenize.STRING}
+        and all(t.type == tokenize.OP and t.string == "(" for t in tokens[:middle])
+        and all(t.type == tokenize.OP and t.string == ")" for t in tokens[middle + 1 :])
+    )
 
 
 def _is_simple_sensitive_assignment_value(value: str) -> bool:
@@ -1916,20 +1866,7 @@ def _is_simple_sensitive_assignment_value(value: str) -> bool:
         tokens = list(tokenize.generate_tokens(io.StringIO(value.replace("\r", " ")).readline))
     except (IndentationError, UnicodeError, tokenize.TokenError):
         return False
-    significant = [
-        token
-        for token in tokens
-        if token.type
-        not in {
-            tokenize.ENDMARKER,
-            tokenize.NL,
-            tokenize.NEWLINE,
-            tokenize.INDENT,
-            tokenize.DEDENT,
-            tokenize.COMMENT,
-        }
-    ]
-    return _is_simple_sensitive_assignment_tokens(significant)
+    return _is_simple_sensitive_assignment_tokens(_significant_tokens(tokens))
 
 
 def _assignment_boundary_start(text: str, assignment_start: int, value_start: int) -> int:
@@ -1943,101 +1880,50 @@ def _assignment_boundary_start(text: str, assignment_start: int, value_start: in
     return boundary
 
 
-def _unparseable_assignment_value_end(text: str, value_start: int) -> tuple[int, bool]:
-    """Find a statement boundary while respecting strings and continued expressions."""
+def _unparseable_assignment_value_end(
+    text: str, value_start: int, *, next_assignment: int | None = None
+) -> tuple[int, bool]:
+    """Locate the first top-level boundary, checking continuation across the entire statement."""
     index = value_start
     depth = 0
     quote: str | None = None
-    escaped = False
-    had_explicit_continuation = False
-
+    boundary = None
+    continued = False
     while index < len(text):
+        char = text[index]
         if quote is not None:
-            if escaped:
-                escaped = False
-                index += 1
-                continue
-            if text[index] == "\\":
-                escaped = True
-                index += 1
-                continue
             if text.startswith(quote, index):
                 index += len(quote)
                 quote = None
-                continue
-            index += 1
+            else:
+                index += 2 if char == "\\" else 1
             continue
 
-        if text.startswith('"""', index) or text.startswith("'''", index):
-            quote = text[index : index + 3]
-            index += 3
+        if depth == 0 and index == next_assignment:
+            boundary = index
+        if char in ('"', "'"):
+            quote = char * 3 if text.startswith(char * 3, index) else char
+            index += len(quote)
             continue
-        if text[index] in "\"'":
-            quote = text[index]
-            index += 1
-            continue
-        if text[index] in "([{":
+        if char in "([{":
             depth += 1
-            index += 1
-            continue
-        if text[index] in ")]}":
-            if depth == 0:
-                return index, had_explicit_continuation
+        elif char in ")]}":
+            if not depth:
+                break
             depth -= 1
-            index += 1
-            continue
-        if text[index] == ";" and depth == 0:
-            return index, had_explicit_continuation
-        if text[index] != "\n":
-            index += 1
-            continue
-
-        backslash_index = index - 1
-        if backslash_index >= value_start and text[backslash_index] == "\r":
-            backslash_index -= 1
-        backslash_count = 0
-        while backslash_index >= value_start and text[backslash_index] == "\\":
-            backslash_count += 1
-            backslash_index -= 1
-        if backslash_count % 2 == 1:
-            had_explicit_continuation = True
-            index += 1
-            continue
-        if depth == 0:
-            return index, had_explicit_continuation
+        elif char == ";" and not depth:
+            break
+        elif char == "\n":
+            end = index - 1 if index > value_start and text[index - 1] == "\r" else index
+            start = end
+            while start > value_start and text[start - 1] == "\\":
+                start -= 1
+            if (end - start) % 2:
+                continued = True
+            elif not depth:
+                break
         index += 1
-
-    return len(text), had_explicit_continuation
-
-
-def _is_top_level_assignment_boundary(text: str, value_start: int, boundary: int) -> bool:
-    depth = 0
-    quote: str | None = None
-    escaped = False
-    index = value_start
-    while index < boundary:
-        if quote is not None:
-            if escaped:
-                escaped = False
-            elif text[index] == "\\":
-                escaped = True
-            elif text.startswith(quote, index):
-                index += len(quote) - 1
-                quote = None
-            index += 1
-            continue
-        if text.startswith(('"""', "'''"), index):
-            quote = text[index : index + 3]
-            index += 3
-            continue
-        if text[index] in "\"'":
-            quote = text[index]
-        elif text[index] in "([{":
-            depth += 1
-        elif text[index] in ")]}" and depth > 0:
-            depth -= 1
-        index += 1
-    return depth == 0 and quote is None
+    return (min(index, len(text)) if boundary is None else boundary), continued
 
 
 def _redact_unparseable_sensitive_expression_assignments(text: str) -> str:
@@ -2053,24 +1939,18 @@ def _redact_unparseable_sensitive_expression_assignments(text: str) -> str:
             for match in (*matches, *GENERIC_ASSIGNMENT_START_RE.finditer(text))
         }
     )
-    replacements: list[tuple[int, int]] = []
+    edits = _PythonEdits(text)
     for match in matches:
         value_start = match.end()
         while value_start < len(text) and text[value_start] in " \t":
             value_start += 1
 
-        value_end, had_continuation = _unparseable_assignment_value_end(text, value_start)
-        next_assignment_start = next(
-            (assignment_start for assignment_start in assignment_starts if value_start < assignment_start < value_end),
-            None,
-        )
-        if next_assignment_start is not None and _is_top_level_assignment_boundary(
+        next_index = bisect_right(assignment_starts, value_start)
+        value_end, had_continuation = _unparseable_assignment_value_end(
             text,
             value_start,
-            next_assignment_start,
-        ):
-            value_end = next_assignment_start
-
+            next_assignment=assignment_starts[next_index] if next_index < len(assignment_starts) else None,
+        )
         candidate = text[value_start:value_end].rstrip()
         if not candidate:
             continue
@@ -2096,11 +1976,9 @@ def _redact_unparseable_sensitive_expression_assignments(text: str) -> str:
                 value_end = len(text)
         while value_end > value_start and text[value_end - 1].isspace():
             value_end -= 1
-        replacements.append((value_start, value_end))
+        edits.replacements.append((value_start, value_end, REDACTED_EVIDENCE_VALUE))
 
-    for start, end in reversed(_merge_replacement_ranges(replacements)):
-        text = f"{text[:start]}{REDACTED_EVIDENCE_VALUE}{text[end:]}"
-    return text
+    return edits.render()
 
 
 def _token_depths(tokens: list[tokenize.TokenInfo]) -> list[int]:
@@ -2249,14 +2127,11 @@ def _static_text_contains_sensitive_label(expression: ast.expr) -> bool:
 
 
 def _subscript_base_supports_identifier_key(expression: ast.expr) -> bool:
-    if isinstance(expression, ast.Name):
-        return expression.id.lower() in SENSITIVE_IDENTIFIER_SUBSCRIPT_CONTAINERS
-    if isinstance(expression, ast.Attribute):
-        return (
-            expression.attr.lower() in SENSITIVE_IDENTIFIER_SUBSCRIPT_CONTAINERS
-            or _subscript_base_supports_identifier_key(expression.value)
-        )
-    return False
+    while isinstance(expression, ast.Attribute):
+        if expression.attr.lower() in SENSITIVE_IDENTIFIER_SUBSCRIPT_CONTAINERS:
+            return True
+        expression = expression.value
+    return isinstance(expression, ast.Name) and expression.id.lower() in SENSITIVE_IDENTIFIER_SUBSCRIPT_CONTAINERS
 
 
 def _literal_sensitive_key(tokens: list[tokenize.TokenInfo]) -> bool:
@@ -2431,11 +2306,16 @@ class _PythonEdits:
 
 
 def _string_expression_leaves(expression: ast.expr) -> list[ast.expr]:
-    if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.Add):
-        return [*_string_expression_leaves(expression.left), *_string_expression_leaves(expression.right)]
-    if isinstance(expression, (ast.Constant, ast.JoinedStr)):
-        return [expression]
-    return []
+    # Walk additions in source order without building a fresh list for every subtree.
+    leaves: list[ast.expr] = []
+    pending = [expression]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            pending.extend((node.right, node.left))
+        elif isinstance(node, (ast.Constant, ast.JoinedStr)):
+            leaves.append(node)
+    return leaves
 
 
 def _redacted_python_string_source(source: str) -> str | None:
@@ -2740,29 +2620,6 @@ def _redact_sensitive_literal_pairs(text: str) -> str:
     return edits.render()
 
 
-def _comparison_target_start(
-    tokens: list[tokenize.TokenInfo],
-    depths: list[int],
-    operator_index: int,
-    operator_depth: int,
-) -> int:
-    for index in range(operator_index - 1, -1, -1):
-        token = tokens[index]
-        if depths[index] < operator_depth:
-            return index + 1
-        if depths[index] != operator_depth:
-            continue
-        if token.type in {tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT}:
-            return index + 1
-        if token.type == tokenize.NAME and token.string in {"and", "or", "if", "in", "not", "while", "assert"}:
-            return index + 1
-        if token.type == tokenize.OP and (
-            token.string in {",", ";", ":"} or token.string in PYTHON_SENSITIVE_COMPARISON_OPERATORS
-        ):
-            return index + 1
-    return 0
-
-
 # (key position, key keyword, value keyword). The value immediately follows the key.
 _KEYED_CALLS: Final = {
     "putenv": (0, "key", "value"),
@@ -2844,34 +2701,6 @@ def _redact_sensitive_keyed_calls(text: str) -> str:
     return edits.render()
 
 
-def _comparison_value_end(
-    tokens: list[tokenize.TokenInfo],
-    depths: list[int],
-    value_index: int,
-    operator_depth: int,
-    text_length: int,
-    offsets: list[int],
-) -> tuple[int, list[tokenize.TokenInfo]]:
-    significant: list[tokenize.TokenInfo] = []
-    for index in range(value_index, len(tokens)):
-        token = tokens[index]
-        depth = depths[index]
-        if token.type == tokenize.ENDMARKER:
-            return text_length, significant
-        if token.type == tokenize.NEWLINE and depth == operator_depth:
-            return _position_offset(offsets, token.start, text_length), significant
-        if depth == operator_depth:
-            if token.type == tokenize.OP and (
-                token.string in ":;,)]}" or token.string in PYTHON_SENSITIVE_COMPARISON_OPERATORS
-            ):
-                return _position_offset(offsets, token.start, text_length), significant
-            if token.type == tokenize.NAME and token.string in {"and", "in", "not", "or"}:
-                return _position_offset(offsets, token.start, text_length), significant
-        if token.type not in _IGNORED_TOKENS:
-            significant.append(token)
-    return text_length, significant
-
-
 def _redact_sensitive_comparisons(text: str) -> str:
     """Redact literal comparison operands for sensitive code targets."""
     token_input = text.replace("\x00", " ").replace("\r", " ")
@@ -2884,8 +2713,6 @@ def _redact_sensitive_comparisons(text: str) -> str:
 
     depths = _token_depths(tokens)
     edits = _PythonEdits(text)
-    offsets = edits.offsets
-    text_length = len(text)
     for index, token in enumerate(tokens):
         is_symbol_comparison = token.type == tokenize.OP and token.string in PYTHON_SENSITIVE_COMPARISON_OPERATORS
         is_membership_comparison = token.type == tokenize.NAME and token.string == "in"
@@ -2904,28 +2731,15 @@ def _redact_sensitive_comparisons(text: str) -> str:
                 and tokens[previous_index].string == "not"
             ):
                 operator_start_index = previous_index
-        target_start_index = _comparison_target_start(tokens, depths, operator_start_index, operator_depth)
-        target_start = _position_offset(offsets, tokens[target_start_index].start, text_length)
-        target_end = _position_offset(offsets, tokens[operator_start_index].start, text_length)
-        target = text[target_start:target_end]
+        target_start_index, _ = _target_start(tokens, depths, operator_start_index, comparison=True)
+        target = text[
+            edits.position(tokens[target_start_index].start) : edits.position(tokens[operator_start_index].start)
+        ]
         left_target_is_sensitive = SENSITIVE_ASSIGNMENT_TARGET_RE.search(target) is not None
-
-        value_index = index + 1
-        while value_index < len(tokens) and tokens[value_index].type in _IGNORED_TOKENS:
-            value_index += 1
-        if value_index >= len(tokens) or tokens[value_index].type == tokenize.ENDMARKER:
+        operand = _right_operand(edits, tokens, depths, index, comparison=True)
+        if operand is None:
             continue
-        value_end, significant = _comparison_value_end(
-            tokens,
-            depths,
-            value_index,
-            operator_depth,
-            text_length,
-            offsets,
-        )
-        value_start = _position_offset(offsets, tokens[value_index].start, text_length)
-        while value_end > value_start and text[value_end - 1].isspace():
-            value_end -= 1
+        value_start, value_end, significant = operand
         if left_target_is_sensitive and any(
             value_token.type in {tokenize.NUMBER, tokenize.STRING} for value_token in significant
         ):
@@ -2962,26 +2776,12 @@ def _redact_python_expression_assignments(text: str) -> str:
 
     depths = _token_depths(tokens)
 
-    offsets = _line_offsets(text)
-    text_length = len(text)
-    replacements: list[tuple[int, int]] = []
-
+    edits = _PythonEdits(text)
     for index, token in enumerate(tokens):
         if token.type != tokenize.OP or token.string not in PYTHON_ASSIGNMENT_OPERATORS:
             continue
-
-        operator_depth = depths[index]
-        is_lambda_default = _is_lambda_default_operator(tokens, depths, index, operator_depth)
-        target_start_index = _assignment_target_start(
-            tokens,
-            depths,
-            index,
-            operator_depth,
-            stop_at_comma=is_lambda_default,
-        )
-        target_start = _position_offset(offsets, tokens[target_start_index].start, text_length)
-        target_end = _position_offset(offsets, token.start, text_length)
-        target = text[target_start:target_end]
+        target_start_index, lambda_default = _target_start(tokens, depths, index, comparison=False)
+        target = text[edits.position(tokens[target_start_index].start) : edits.position(token.start)]
         stripped_target = target.strip()
         detail_target_is_sensitive = re.fullmatch(
             DETAIL_KEY_PATTERN, stripped_target
@@ -3003,37 +2803,20 @@ def _redact_python_expression_assignments(text: str) -> str:
         ):
             continue
 
-        value_index = index + 1
-        while value_index < len(tokens) and tokens[value_index].type in _IGNORED_TOKENS:
-            value_index += 1
-        if value_index >= len(tokens) or tokens[value_index].type == tokenize.ENDMARKER:
+        operand = _right_operand(edits, tokens, depths, index, lambda_default=lambda_default)
+        if operand is None:
             continue
-
-        value_end, significant = _assignment_value_end(
-            tokens,
-            depths,
-            value_index,
-            token.string,
-            operator_depth,
-            text_length,
-            offsets,
-            is_lambda_default=is_lambda_default,
-        )
-        value_start = _position_offset(offsets, tokens[value_index].start, text_length)
-        preserves_executable_value = _tokens_contain_dangerous_call(significant)
-        if preserves_executable_value:
+        value_start, value_end, significant = operand
+        if _tokens_contain_dangerous_call(significant):
             continue
         is_simple_value = _is_simple_sensitive_assignment_tokens(significant) or (
             SIMPLE_QUOTED_VALUE_RE.fullmatch(text[value_start:value_end].strip()) is not None
         )
-        generic_detail_container_value = (
-            detail_target_is_sensitive
-            and not regex_target_is_sensitive
-            and significant
-            and significant[0].type == tokenize.OP
-            and significant[0].string in {"(", "[", "{"}
+        detail_only = detail_target_is_sensitive and not regex_target_is_sensitive
+        container = bool(
+            significant and significant[0].type == tokenize.OP and significant[0].string in {"(", "[", "{"}
         )
-        if generic_detail_container_value and REDACTED_EVIDENCE_VALUE in text[value_start:value_end]:
+        if detail_only and container and REDACTED_EVIDENCE_VALUE in text[value_start:value_end]:
             continue
         is_annotated_target = ANNOTATED_SENSITIVE_ASSIGNMENT_TARGET_RE.search(target) is not None
         requires_token_redaction = (
@@ -3041,13 +2824,7 @@ def _redact_python_expression_assignments(text: str) -> str:
             or "," in target
             or PREFIXED_QUOTED_SENSITIVE_MAPPING_KEY_RE.search(target) is not None
             or TOKEN_ONLY_SENSITIVE_ASSIGNMENT_TARGET_RE.search(target) is not None
-            or (
-                detail_target_is_sensitive
-                and not regex_target_is_sensitive
-                and not (
-                    significant and significant[0].type == tokenize.OP and significant[0].string in {"(", "[", "{"}
-                )
-            )
+            or (detail_only and not container)
             or (
                 literal_target_is_sensitive
                 and (not source_target_is_sensitive or not _target_supports_regex_redaction(target))
@@ -3061,27 +2838,10 @@ def _redact_python_expression_assignments(text: str) -> str:
         ):
             continue
 
-        while value_end > value_start and text[value_end - 1].isspace():
-            value_end -= 1
         if value_end > value_start:
-            replacements.append((value_start, value_end))
+            edits.replacements.append((value_start, value_end, REDACTED_EVIDENCE_VALUE))
 
-    for start, end in reversed(_merge_replacement_ranges(replacements)):
-        text = f"{text[:start]}{REDACTED_EVIDENCE_VALUE}{text[end:]}"
-    return text
-
-
-def _merge_replacement_ranges(replacements: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    non_overlapping_replacements: list[tuple[int, int]] = []
-    for start, end in sorted(replacements):
-        if non_overlapping_replacements and end <= non_overlapping_replacements[-1][1]:
-            continue
-        if non_overlapping_replacements and start < non_overlapping_replacements[-1][1]:
-            previous_start, _previous_end = non_overlapping_replacements[-1]
-            non_overlapping_replacements[-1] = (previous_start, end)
-            continue
-        non_overlapping_replacements.append((start, end))
-    return non_overlapping_replacements
+    return edits.render()
 
 
 def _is_parseable_python_evidence(text: str) -> bool:
@@ -3319,8 +3079,8 @@ def _redact_evidence_content(text: str, *, url_depth: int = 0, decode_percent: b
     if python_evidence:
         redacted = _redact_python_expression_assignments(redacted)
     else:
-        redacted = _redact_call_assignments(redacted)
-        redacted = _redact_container_assignments(redacted)
+        redacted = _redact_container_assignments(redacted, calls=True)
+        redacted = _redact_container_assignments(redacted, calls=False)
         redacted = _redact_embedded_structured_containers(redacted)
     redacted = ESCAPED_QUOTED_MAPPING_SENSITIVE_ASSIGNMENT_RE.sub(_redact_escaped_quoted_mapping_assignment, redacted)
     redacted = BRACKETED_MAPPING_SENSITIVE_ASSIGNMENT_RE.sub(_redact_bracketed_mapping_assignment, redacted)
