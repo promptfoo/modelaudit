@@ -4680,74 +4680,6 @@ class TorchServeMarScanner(BaseScanner):
             return option.lower(), tokens[1].strip()
         return "", ""
 
-    def _analyze_requirement(
-        self, filename: str, line_number: int, line: str, option: str, value: str
-    ) -> tuple[list[dict[str, Any]], str | None]:
-        """Return findings for one requirement and any local include to follow."""
-        findings: list[dict[str, Any]] = []
-
-        def report(reason: str, message: str, severity: IssueSeverity = IssueSeverity.WARNING) -> None:
-            findings.append(
-                {
-                    "line": line_number,
-                    "line_content": line,
-                    "requirements_file": filename,
-                    "severity": severity,
-                    "reason": reason,
-                    "message": message,
-                }
-            )
-
-        if option in {"--requirement", "--constraint", "-r", "-c"}:
-            if self._is_remote_requirement_url(value):
-                report("remote_requirements_include", "requirements.txt includes a remote requirements file")
-            elif self._is_external_requirements_reference(value):
-                report(
-                    "external_requirements_include",
-                    "requirements.txt includes a local requirements file outside the archive",
-                )
-            else:
-                return findings, self._resolve_local_requirements_reference(filename, value)
-            return findings, None
-
-        insecure_http = "http://" in line.lower()
-        if option in {"--index-url", "--extra-index-url", "-i"}:
-            if self._is_non_pypi_index(value):
-                report(
-                    "non_pypi_index_url",
-                    "requirements.txt redirects package resolution to a non-PyPI index",
-                    IssueSeverity.CRITICAL,
-                )
-        elif option in {"--find-links", "-f"}:
-            if self._is_remote_requirement_url(value):
-                report("remote_find_links", "requirements.txt uses remote --find-links source")
-            insecure_http = "http://" in value.lower()
-        else:
-            if option in {"--editable", "-e"}:
-                report(
-                    "editable_install",
-                    "requirements.txt uses editable install, which can execute arbitrary setup code",
-                )
-            if "git+" in line.lower():
-                report(
-                    "git_install",
-                    "requirements.txt installs directly from git, which can execute arbitrary setup code",
-                )
-            if self._extract_direct_requirement_url(line) is not None:
-                report("direct_url_install", "requirements.txt installs package directly from a remote URL")
-
-        if insecure_http:
-            report("insecure_http_transport", "requirements.txt uses insecure HTTP transport")
-
-        package_name = self._extract_requirement_name(line)
-        if typo_target := POPULAR_ML_PACKAGE_TYPOS.get(package_name):
-            report(
-                "typosquatting_pattern",
-                f"Potential typosquatting package '{package_name}' (did you mean '{typo_target}'?)",
-            )
-
-        return findings, None
-
     def _collect_requirements_findings(
         self,
         archive: zipfile.ZipFile,
@@ -4771,25 +4703,80 @@ class TorchServeMarScanner(BaseScanner):
         findings: list[dict[str, Any]] = []
         incomplete_members: list[dict[str, str]] = []
 
+        def report(reason: str, message: str, severity: IssueSeverity = IssueSeverity.WARNING) -> None:
+            findings.append(
+                {
+                    **source,
+                    "severity": severity,
+                    "reason": reason,
+                    "message": message,
+                }
+            )
+
         for line_number, raw_line in enumerate(requirements_text.splitlines(), start=1):
             line = self._strip_inline_requirement_comment(raw_line)
             if not line:
                 continue
 
+            source = {"line": line_number, "line_content": line, "requirements_file": normalized_member}
             option, value = self._pip_option(line)
-            line_findings, include = self._analyze_requirement(normalized_member, line_number, line, option, value)
-            findings.extend(line_findings)
-            if include:
-                for included in members_by_normalized.get(include, []):
-                    nested_findings, nested_incomplete = self._collect_requirements_findings(
-                        archive,
-                        members_by_normalized,
-                        included,
-                        self._normalize_member_name(included.filename),
-                        visited=visited,
+            if option in {"--requirement", "--constraint", "-r", "-c"}:
+                if self._is_remote_requirement_url(value):
+                    report("remote_requirements_include", "requirements.txt includes a remote requirements file")
+                elif self._is_external_requirements_reference(value):
+                    report(
+                        "external_requirements_include",
+                        "requirements.txt includes a local requirements file outside the archive",
                     )
-                    findings.extend(nested_findings)
-                    incomplete_members.extend(nested_incomplete)
+                elif include := self._resolve_local_requirements_reference(normalized_member, value):
+                    for included in members_by_normalized.get(include, []):
+                        nested_findings, nested_incomplete = self._collect_requirements_findings(
+                            archive,
+                            members_by_normalized,
+                            included,
+                            self._normalize_member_name(included.filename),
+                            visited=visited,
+                        )
+                        findings.extend(nested_findings)
+                        incomplete_members.extend(nested_incomplete)
+                continue
+
+            insecure_http = "http://" in line.lower()
+            if option in {"--index-url", "--extra-index-url", "-i"}:
+                if self._is_non_pypi_index(value):
+                    report(
+                        "non_pypi_index_url",
+                        "requirements.txt redirects package resolution to a non-PyPI index",
+                        IssueSeverity.CRITICAL,
+                    )
+            elif option in {"--find-links", "-f"}:
+                if self._is_remote_requirement_url(value):
+                    report("remote_find_links", "requirements.txt uses remote --find-links source")
+                insecure_http = "http://" in value.lower()
+            else:
+                if option in {"--editable", "-e"}:
+                    report(
+                        "editable_install",
+                        "requirements.txt uses editable install, which can execute arbitrary setup code",
+                    )
+                if "git+" in line.lower():
+                    report(
+                        "git_install",
+                        "requirements.txt installs directly from git, which can execute arbitrary setup code",
+                    )
+                if self._extract_direct_requirement_url(line) is not None:
+                    report("direct_url_install", "requirements.txt installs package directly from a remote URL")
+
+            if insecure_http:
+                report("insecure_http_transport", "requirements.txt uses insecure HTTP transport")
+
+            package_name = self._extract_requirement_name(line)
+            if typo_target := POPULAR_ML_PACKAGE_TYPOS.get(package_name):
+                report(
+                    "typosquatting_pattern",
+                    f"Potential typosquatting package '{package_name}' (did you mean '{typo_target}'?)",
+                )
+
         return findings, incomplete_members
 
     def _is_non_pypi_index(self, url: str) -> bool:
