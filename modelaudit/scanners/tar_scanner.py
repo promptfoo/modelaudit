@@ -159,22 +159,15 @@ def _tar_shared_scan_budget_scope(
 class _TarBoundedStream:
     """Read wrapper that bounds TAR stream work before tarfile materializes metadata."""
 
-    def __init__(self, fileobj: Any, *, max_bytes: int, max_read_size: int) -> None:
+    def __init__(self, fileobj: _StrictConcatenatedDecompressionReader, *, max_bytes: int, max_read_size: int) -> None:
         self._fileobj = fileobj
         self.max_bytes = max_bytes
         self.max_read_size = max_read_size
         self.bytes_read = 0
 
-    @property
-    def ratio_excluded_compressed_bytes(self) -> int:
-        """Physical bytes accepted by framing but unrelated to payload output."""
-        zero_output = getattr(self._fileobj, "zero_output_stream_bytes", 0)
-        inter_stream_padding = getattr(self._fileobj, "inter_stream_padding_bytes", 0)
-        terminal_padding = getattr(self._fileobj, "terminal_padding_bytes", 0)
-        return sum(
-            value if isinstance(value, int) and value > 0 else 0
-            for value in (zero_output, inter_stream_padding, terminal_padding)
-        )
+    def payload_compressed_size(self, compressed_size: int) -> int:
+        """Exclude validated padding and empty streams from the ratio denominator."""
+        return max(compressed_size - self._fileobj.ratio_excluded_bytes, 1)
 
     def read(self, size: int = -1) -> bytes:
         if size is None or size < 0:
@@ -259,9 +252,7 @@ class _StrictConcatenatedDecompressionReader:
         self._eof = False
         self._current_stream_input_bytes = 0
         self._current_stream_output_bytes = 0
-        self.zero_output_stream_bytes = 0
-        self.inter_stream_padding_bytes = 0
-        self.terminal_padding_bytes = 0
+        self.ratio_excluded_bytes = 0
 
     def _new_decompressor(self) -> Any:
         if self._compression_codec == "gzip":
@@ -277,10 +268,10 @@ class _StrictConcatenatedDecompressionReader:
         block = initial
         stream_padding_size = 0
         while True:
-            nonzero_offset = len(block) - len(block.lstrip(b"\0"))
-            stream_padding_size += nonzero_offset
-            self._xz_padding_bytes_read += nonzero_offset
-            block = block[nonzero_offset:]
+            data = block.lstrip(b"\0")
+            padding = len(block) - len(data)
+            stream_padding_size += padding
+            self._xz_padding_bytes_read += padding
             if self._xz_padding_bytes_read > self._max_xz_padding_bytes:
                 raise _TarStreamBudgetExceeded(
                     "XZ stream padding exceeded bounded read limit "
@@ -289,19 +280,17 @@ class _StrictConcatenatedDecompressionReader:
                     max_bytes=self._max_xz_padding_bytes,
                     reason=TAR_COMPRESSED_PADDING_LIMIT_INCOMPLETE_REASON,
                 )
-            if block:
-                if self._compression_codec == "xz" and stream_padding_size % 4 != 0:
-                    raise _TarCompressedPhysicalTrailingData("Invalid XZ stream padding")
-                self.inter_stream_padding_bytes += stream_padding_size
-                return block
-
+            if data:
+                break
             padding_remaining = self._max_xz_padding_bytes - self._xz_padding_bytes_read
             block = self._fileobj.read(min(self._RAW_READ_SIZE, padding_remaining + 1))
             if not block:
-                if self._compression_codec == "xz" and stream_padding_size % 4 != 0:
-                    raise _TarCompressedPhysicalTrailingData("Invalid XZ stream padding")
-                self.terminal_padding_bytes += stream_padding_size
-                return None
+                break
+
+        if self._compression_codec == "xz" and stream_padding_size % 4 != 0:
+            raise _TarCompressedPhysicalTrailingData("Invalid XZ stream padding")
+        self.ratio_excluded_bytes += stream_padding_size
+        return data or None
 
     def _next_stream_input(self) -> bytes | None:
         block = cast(bytes, self._decompressor.unused_data)
@@ -336,7 +325,7 @@ class _StrictConcatenatedDecompressionReader:
                     cast(bytes, self._decompressor.unused_data)
                 )
                 if self._current_stream_output_bytes == 0:
-                    self.zero_output_stream_bytes += max(consumed_stream_bytes, 0)
+                    self.ratio_excluded_bytes += max(consumed_stream_bytes, 0)
                 self._completed_streams += 1
                 block = self._next_stream_input()
                 if block is None:
@@ -446,11 +435,10 @@ class TarScanner(BaseArchiveScanner):
                     read_start = max(cursor - ARCHIVE_MEMBER_COPY_CHUNK_BYTES, 0)
                     source.seek(read_start)
                     block = source.read(cursor - read_start)
-                    trailing_padding += len(block) - len(block.rstrip(b"\0"))
-                    if trailing_padding > self.max_xz_padding_bytes:
-                        return max(source_size - max(trailing_padding - protected_trailer_bytes, 0), 1)
-                    if any(block):
-                        return max(source_size - max(trailing_padding - protected_trailer_bytes, 0), 1)
+                    data = block.rstrip(b"\0")
+                    trailing_padding += len(block) - len(data)
+                    if data or trailing_padding > self.max_xz_padding_bytes:
+                        break
                     cursor = read_start
                 return max(source_size - max(trailing_padding - protected_trailer_bytes, 0), 1)
             finally:
@@ -612,20 +600,12 @@ class TarScanner(BaseArchiveScanner):
                 elif prefix.startswith(_XZ_MAGIC):
                     compression_codec = "xz"
 
+            tarinfo = cast(
+                type[tarfile.TarInfo],
+                bounded_tar_info_class(self._tar_metadata_limit(), exception_factory=self._metadata_budget_exception),
+            )
             if compression_codec is None:
-                archive = stack.enter_context(
-                    tarfile.open(
-                        fileobj=raw,
-                        mode="r:",
-                        tarinfo=cast(
-                            type[tarfile.TarInfo],
-                            bounded_tar_info_class(
-                                self._tar_metadata_limit(),
-                                exception_factory=self._metadata_budget_exception,
-                            ),
-                        ),
-                    )
-                )
+                archive = stack.enter_context(tarfile.open(fileobj=raw, mode="r:", tarinfo=tarinfo))
                 yield archive, None, None
                 return
 
@@ -644,13 +624,7 @@ class TarScanner(BaseArchiveScanner):
                     fileobj=cast(Any, bounded_stream),
                     mode="r|",
                     bufsize=tarfile.BLOCKSIZE,
-                    tarinfo=cast(
-                        type[tarfile.TarInfo],
-                        bounded_tar_info_class(
-                            self._tar_metadata_limit(),
-                            exception_factory=self._metadata_budget_exception,
-                        ),
-                    ),
+                    tarinfo=tarinfo,
                 )
             )
             yield archive, bounded_stream, compression_codec
@@ -1224,47 +1198,26 @@ class TarScanner(BaseArchiveScanner):
         shared_budget.member_bytes_consumed = projected_total
         return archive_uncompressed_size, True
 
-    def _project_compressed_stream_size(self, bounded_stream: _TarBoundedStream, member: tarfile.TarInfo) -> int:
-        return self._finalize_tar_stream_size(bounded_stream.bytes_read + _tar_padded_size(member.size))
-
-    @staticmethod
-    def _payload_compressed_size(bounded_stream: _TarBoundedStream, compressed_size: int) -> int:
-        """Exclude framing bytes that produce no payload from the ratio denominator."""
-        return max(compressed_size - bounded_stream.ratio_excluded_compressed_bytes, 1)
-
-    def _record_projected_compressed_member_limit(
-        self,
-        result: ScanResult,
-        path: str,
-        member: tarfile.TarInfo,
-        bounded_stream: _TarBoundedStream | None,
-        *,
-        compression_codec: str | None,
-        compressed_size: int,
-    ) -> bool:
-        if compression_codec is None or bounded_stream is None or compressed_size <= 0:
-            return False
-
-        projected_stream_size = self._project_compressed_stream_size(bounded_stream, member)
-        return self._record_compressed_stream_limit(
-            result,
-            path,
-            stream_size=projected_stream_size,
-            compressed_size=self._payload_compressed_size(bounded_stream, compressed_size),
-            compression_codec=compression_codec,
-        )
-
     def _record_compressed_stream_limit(
         self,
         result: ScanResult,
         path: str,
+        bounded_stream: _TarBoundedStream | None,
         *,
-        stream_size: int,
         compressed_size: int,
-        compression_codec: str,
+        compression_codec: str | None,
+        member_size: int | None = None,
         emit_pass: bool = False,
     ) -> bool:
-        actual_ratio = (stream_size / compressed_size) if compressed_size > 0 else 0.0
+        """Check projected size before extraction or actual size during and after drain."""
+        if compression_codec is None or bounded_stream is None:
+            return False
+        stream_size = bounded_stream.bytes_read
+        if member_size is not None:
+            # Including the padded body also bounds the header-only projection, even for empty entries.
+            stream_size = self._finalize_tar_stream_size(stream_size + _tar_padded_size(member_size))
+        compressed_size = bounded_stream.payload_compressed_size(compressed_size)
+        actual_ratio = stream_size / compressed_size
         if stream_size > self.max_decompressed_bytes:
             incomplete_reason = TAR_DECOMPRESSED_SIZE_LIMIT_INCOMPLETE_REASON
             message = f"Decompressed size exceeded limit ({stream_size} > {self.max_decompressed_bytes})"
@@ -1364,7 +1317,7 @@ class TarScanner(BaseArchiveScanner):
         cast(Any, tar.fileobj).bufsize = read_size
         try:
             while True:
-                payload_compressed_size = self._payload_compressed_size(bounded_stream, compressed_size)
+                payload_compressed_size = bounded_stream.payload_compressed_size(compressed_size)
                 ratio_remaining = (payload_compressed_size * self.max_decompression_ratio) - bounded_stream.bytes_read
                 tail_read_size = read_size
                 if ratio_remaining < read_size:
@@ -1376,8 +1329,8 @@ class TarScanner(BaseArchiveScanner):
                 if self._record_compressed_stream_limit(
                     result,
                     path,
-                    stream_size=bounded_stream.bytes_read,
-                    compressed_size=self._payload_compressed_size(bounded_stream, compressed_size),
+                    bounded_stream,
+                    compressed_size=compressed_size,
                     compression_codec=compression_codec,
                 ):
                     return False
@@ -1516,44 +1469,24 @@ class TarScanner(BaseArchiveScanner):
                         if not budget_reserved:
                             return False
 
-                    if compression_codec is not None and bounded_stream is not None:
-                        if self._record_projected_compressed_member_limit(
-                            result,
-                            path,
-                            member,
-                            bounded_stream,
-                            compression_codec=compression_codec,
-                            compressed_size=projected_compressed_size,
-                        ):
-                            return False
-                        estimated_stream_size = self._finalize_tar_stream_size(bounded_stream.bytes_read)
-                        if self._record_compressed_stream_limit(
-                            result,
-                            path,
-                            stream_size=estimated_stream_size,
-                            compressed_size=self._payload_compressed_size(
-                                bounded_stream,
-                                projected_compressed_size,
-                            ),
-                            compression_codec=compression_codec,
-                        ):
-                            return False
-
-                final_stream_size = bounded_stream.bytes_read if bounded_stream is not None else 0
+                    if self._record_compressed_stream_limit(
+                        result,
+                        path,
+                        bounded_stream,
+                        compressed_size=projected_compressed_size,
+                        compression_codec=compression_codec,
+                        member_size=member.size if projected_compressed_size > 0 else 0,
+                    ):
+                        return False
 
             self._record_completed_limits(result, path, entry_count, archive_uncompressed_size)
-
-            if (
-                compression_codec is not None
-                and bounded_stream is not None
-                and self._record_compressed_stream_limit(
-                    result,
-                    path,
-                    stream_size=final_stream_size,
-                    compressed_size=self._payload_compressed_size(bounded_stream, compressed_size),
-                    compression_codec=compression_codec,
-                    emit_pass=True,
-                )
+            if self._record_compressed_stream_limit(
+                result,
+                path,
+                bounded_stream,
+                compressed_size=compressed_size,
+                compression_codec=compression_codec,
+                emit_pass=True,
             ):
                 return False
 
@@ -1691,11 +1624,13 @@ class TarScanner(BaseArchiveScanner):
             return reserved
 
         def projection_exceeded(member: tarfile.TarInfo) -> bool:
-            return self._record_projected_compressed_member_limit(
+            if projected_compressed_size <= 0:
+                return False
+            return self._record_compressed_stream_limit(
                 result,
                 path,
-                member,
                 bounded_stream,
+                member_size=member.size,
                 compression_codec=compression_codec,
                 compressed_size=projected_compressed_size,
             )
@@ -2176,17 +2111,15 @@ class TarScanner(BaseArchiveScanner):
         if reached_eof:
             self._record_completed_limits(result, path, entry_count, archive_uncompressed_size)
 
-        if compressed_tail_complete and compression_codec is not None and bounded_stream is not None:
-            final_stream_size = bounded_stream.bytes_read
-            if self._record_compressed_stream_limit(
-                result,
-                path,
-                stream_size=final_stream_size,
-                compressed_size=self._payload_compressed_size(bounded_stream, compressed_size),
-                compression_codec=compression_codec,
-                emit_pass=True,
-            ):
-                scan_complete = False
+        if compressed_tail_complete and self._record_compressed_stream_limit(
+            result,
+            path,
+            bounded_stream,
+            compressed_size=compressed_size,
+            compression_codec=compression_codec,
+            emit_pass=True,
+        ):
+            scan_complete = False
 
         result.metadata["contents"] = contents
         result.metadata["file_size"] = self._effective_source_size(path, raw_file)
@@ -2232,10 +2165,7 @@ def classify_raw_tar_prefix_ownership(
                 entry_count += 1
                 if entry_count > scanner.max_entries:
                     return "scan_limit"
-                padded_member_end = (
-                    member.offset_data
-                    + ((max(member.size, 0) + tarfile.BLOCKSIZE - 1) // tarfile.BLOCKSIZE) * tarfile.BLOCKSIZE
-                )
+                padded_member_end = member.offset_data + _tar_padded_size(member.size)
                 if padded_member_end > boundary:
                     return "embedded_member"
     except _TarStreamBudgetExceeded:
