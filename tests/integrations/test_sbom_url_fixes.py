@@ -11,6 +11,7 @@ import os
 import sys
 import time
 from collections import ChainMap, UserDict, UserString
+from collections.abc import Iterator
 from contextlib import nullcontext
 from pathlib import Path
 from types import MappingProxyType, ModuleType, SimpleNamespace
@@ -1116,6 +1117,55 @@ def test_legacy_sbom_scores_mapping_issues() -> None:
     ]
     components = json.loads(generate_sbom([a, b], {"issues": issues}))["components"]
     assert _component_property_values(components, "risk_score") == {a: "5", b: "3"}
+
+
+def test_legacy_sbom_indexes_locations_after_enumerating_sources() -> None:
+    staged, final = "s3://example/staged.pkl", "s3://example/final.pkl"
+    issue = {"location": staged, "severity": "critical"}
+
+    def sources() -> Iterator[str]:
+        yield staged
+        issue["location"] = final
+        yield final
+
+    report = {"issues": [MappingProxyType(issue)]}
+    components = json.loads(generate_sbom(sources(), report))["components"]
+    assert _component_property_values(components, "risk_score") == {staged: "0", final: "5"}
+
+
+def test_legacy_sbom_skips_lazy_issues_when_no_components_exist(tmp_path: Path) -> None:
+    class UnusedIssue(dict[str, str]):
+        def get(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("Empty directories should not trigger issue scoring")
+
+    report = {"issues": [UnusedIssue()]}
+    assert not json.loads(generate_sbom([str(tmp_path)], report)).get("components")
+
+
+def test_sbom_risk_index_releases_producer_evidence_copies(monkeypatch: pytest.MonkeyPatch) -> None:
+    import gc
+    import weakref
+
+    from modelaudit.finding_identity import finding_identity, preserve_finding_identity
+    from modelaudit.integrations import sbom_generator
+
+    path = "s3://example/model.pkl"
+    issue = Issue(message="test", location="display", severity=IssueSeverity.CRITICAL)
+    preserve_finding_identity(issue, "stream", location=path)
+    copies: list[weakref.ReferenceType[Issue]] = []
+
+    def track_identity(record: Issue) -> Issue:
+        identity: Issue = finding_identity(record)
+        if identity is not record:
+            copies.append(weakref.ref(identity))
+        return identity
+
+    monkeypatch.setattr(sbom_generator, "finding_identity", track_identity)
+    score = sbom_generator._risk_scorer([issue], typed=True)
+    assert score(path) == 5
+    assert score("display") == 0
+    gc.collect()
+    assert all(ref() is None for ref in copies)
 
 
 def test_legacy_sbom_scores_string_wrappers_without_hashing_them() -> None:

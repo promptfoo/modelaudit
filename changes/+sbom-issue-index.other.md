@@ -1,0 +1,1 @@
+SBOM generation groups issues by producer location when it first needs a component score. A path generator can finish assigning locations while it enumerates inputs. Keep issue data stable once scoring begins. Legacy mapping inputs such as `ChainMap`, `UserDict` and `MappingProxyType` use the same severity weights as ordinary dictionaries.

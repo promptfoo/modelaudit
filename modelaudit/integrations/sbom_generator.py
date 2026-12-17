@@ -16,7 +16,7 @@ from cyclonedx.output import OutputFormat, SchemaVersion, make_outputter
 
 from ..finding_identity import finding_identity
 from ..models import FileMetadataModel, ModelAuditResultModel
-from ..scanner_results import IssueSeverity
+from ..scanner_results import Issue, IssueSeverity
 from .source_serialization import serialize_source_identifier, serialize_source_value
 
 SCANNER_VERSION = f"v{_pkg_version('modelaudit')}"
@@ -463,15 +463,21 @@ def _risk_scorer(issues: Iterable[Any], *, typed: bool) -> Callable[[str], int]:
     weights = ((IssueSeverity.CRITICAL, 5), (IssueSeverity.WARNING, 2), (IssueSeverity.INFO, 1))
     by_path: dict[str | None, list[Any]] = {}
     wrapped: list[tuple[Any, list[Any]]] = []
-    for record in issues:
-        issue = finding_identity(record)
-        path = issue.location if typed else issue.get("location")
-        if path is None or type(path) is str:
-            by_path.setdefault(path, []).append(issue)
-        else:
-            wrapped.append((path, [issue]))
+    pending = iter(issues)
 
     def score_for(identity: str) -> int:
+        # Build the index once, when the first component needs it. Enumerating
+        # sources can finalize issue locations or yield no components at all.
+        for record in pending:
+            issue = finding_identity(record)
+            path = issue.location if typed else issue.get("location")
+            # Producer identity changes location but never severity. Don't retain a second copy of the evidence.
+            if type(record) is dict or type(record) is Issue:
+                issue = record
+            if path is None or type(path) is str:
+                by_path.setdefault(path, []).append(issue)
+            else:
+                wrapped.append((path, [issue]))
         score = 0
         groups = [(identity, by_path.get(identity, []))] if type(identity) is str else by_path.items()
         for location, records in chain(groups, wrapped):
