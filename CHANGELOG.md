@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 Features and fixes increment the patch version. Breaking changes increment the minor version during 0.x. See the [version policy](docs/agents/release-process.md#version-scheme-0ver).
 
+## [0.3.2](https://github.com/promptfoo/modelaudit/compare/v0.3.1...v0.3.2) (2026-12-17)
+
+
+### Bug Fixes
+
+* close NeMo archives and progress logs on errors ([#2226](https://github.com/promptfoo/modelaudit/issues/2226)) ([e718b1d](https://github.com/promptfoo/modelaudit/commit/e718b1d9476674ba52383d6dd1a6a5b94a28bc07))
+* keep truncated UUID bearer headers independent of parent directories ([#2227](https://github.com/promptfoo/modelaudit/issues/2227)) ([886fd56](https://github.com/promptfoo/modelaudit/commit/886fd56222a392ae1bea7bbb08ce0afe018786b6))
+* **oci:** enforce preflight budgets for sparse members ([#2229](https://github.com/promptfoo/modelaudit/issues/2229)) ([469b007](https://github.com/promptfoo/modelaudit/commit/469b007e73c6afc661129aa4e1a8f0d97b1027e4))
+* report file coverage and keep SafeTensors shard results separate ([#2234](https://github.com/promptfoo/modelaudit/issues/2234)) ([d755836](https://github.com/promptfoo/modelaudit/commit/d7558365a3a8d02f3e99e1d7300905b3dca2d280))
+* **safetensors:** preserve shard evidence for relative paths ([#2236](https://github.com/promptfoo/modelaudit/issues/2236)) ([30057bf](https://github.com/promptfoo/modelaudit/commit/30057bf682b66604040c491d72ce7fd70bd3b1a9))
+* validate required SafeTensors shapes and escape invalid tokenizer keys ([#2237](https://github.com/promptfoo/modelaudit/issues/2237)) ([8fa8c56](https://github.com/promptfoo/modelaudit/commit/8fa8c56f7e9f77062a561ab0c3815f406c981b70))
+* verify modern PyTorch state dict storage ([#2232](https://github.com/promptfoo/modelaudit/issues/2232)) ([85f551f](https://github.com/promptfoo/modelaudit/commit/85f551f1be8ce4107c9ee63bf780ec23bf0bc20b))
+
 ## [Unreleased]
 
 [Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/v0.3.1...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit` from the repository root.
