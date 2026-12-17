@@ -97,6 +97,7 @@ _GzipTarTrailingStatus = Literal["entry_limit", "invalid", "nonzero"]
 _GZIP_TAR_STATUS_UNSET = object()
 _TORCH7_SIGNATURE_READ_BYTES = 4096
 _TORCH7_ASCII_HEADER_MAX_LINE_BYTES = 4096
+_TORCH7_ASCII_VERSION = re.compile(rb"V [+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 _LIGHTGBM_SIGNATURE_READ_BYTES = 8192
 _ONNX_FIELD_LIMITS = {"model": 4096, "graph": 4096, "node": 512}
 _ONNX_MAX_ROUTING_TEXT_BYTES = 1024
@@ -7163,7 +7164,7 @@ def _is_torch7_ascii_object_at(prefix: bytes, offset: int = 0) -> bool:
         object_index > 0
         and version_length == len(version)
         and class_name_length == len(class_name)
-        and re.fullmatch(rb"V [+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", version) is not None
+        and _TORCH7_ASCII_VERSION.fullmatch(version) is not None
         and class_name.startswith((b"torch.", b"nn.", b"cunn.", b"cutorch."))
     )
 
