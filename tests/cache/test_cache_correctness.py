@@ -44,6 +44,7 @@ from modelaudit_picklescan.call_graph import _source_resolution_context as _pick
 
 from modelaudit.cache import CacheManager, get_cache_manager, reset_cache_manager
 from modelaudit.cache import scan_results_cache as scan_results_cache_module
+from modelaudit.cache.adaptive_cache_keys import AdaptiveCacheKeyGenerator
 from modelaudit.cache.batch_operations import BatchCacheOperations
 from modelaudit.cache.optimized_config import (
     build_cache_version_context,
@@ -4824,6 +4825,37 @@ def test_get_cache_manager_reenables_cache_subsystems(tmp_path: Path) -> None:
     assert enabled_manager.cache is not None
     assert enabled_manager.key_generator is not None
     assert batch_ops.get_batch_stats()["enabled"] is True
+
+
+def test_repeated_key_generation_sees_changed_content(tmp_path: Path) -> None:
+    generator = AdaptiveCacheKeyGenerator()
+    generator.CONTENT_HASH_THRESHOLD = 1
+    path = tmp_path / "model.bin"
+    path.write_bytes(b"clean")
+    original = path.stat()
+    key = generator.generate_key(str(path))
+    path.write_bytes(b"evil!")
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert generator.generate_key(str(path)) != key
+
+
+def test_batch_lookup_deduplicates_paths_and_isolates_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = CacheManager(str(tmp_path / "cache"))
+    assert manager.cache is not None
+    good = str(_make_cacheable_file(tmp_path, name="good.bin"))
+    bad = str(_make_cacheable_file(tmp_path, name="bad.bin"))
+    calls: list[str] = []
+
+    def lookup(key: str, *, file_path: str, **kwargs: Any) -> dict[str, bool]:
+        calls.append(file_path)
+        if file_path == bad:
+            raise OSError("unreadable")
+        return {"success": True}
+
+    monkeypatch.setattr(manager.cache, "get_cached_result_by_key", lookup)
+    result = BatchCacheOperations(manager).batch_lookup([bad, good, good])
+    assert result == {bad: None, good: {"success": True}}
+    assert sorted(calls) == sorted([bad, good])
 
 
 def test_batch_lookup_returns_cached_entries(tmp_path: Path) -> None:

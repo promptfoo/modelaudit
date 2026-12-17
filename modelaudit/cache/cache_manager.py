@@ -94,22 +94,12 @@ class CacheManager:
                 version_context=version_context,
                 include_private_metadata=include_private_metadata,
             )
-            if cached_result is not None and not cached_scan_result_dependencies_available(cached_result):
-                logger.debug(f"Bypassing cached result with unavailable scanner dependencies: {Path(file_path).name}")
-                return None
-            return cached_result
+            return self._check_dependencies(file_path, cached_result)
 
-        # Preserve the established override contract for subclasses and monkeypatches.
-        cached_result, file_identity = self.get_cached_result_with_identity(
-            file_path,
-            version_context=version_context,
-            include_private_metadata=include_private_metadata,
+        # Legacy overrides accept no stat hint. Use the normal lookup and release its monitor.
+        return self.get_cached_result(
+            file_path, version_context=version_context, include_private_metadata=include_private_metadata
         )
-        try:
-            return cached_result
-        finally:
-            if file_identity is not None:
-                self.cache.release_ancestor_identity(file_identity[-1])
 
     def get_cached_result_with_identity(
         self,
@@ -127,10 +117,14 @@ class CacheManager:
             version_context=version_context,
             include_private_metadata=include_private_metadata,
         )
-        if cached_result is not None and not cached_scan_result_dependencies_available(cached_result):
-            logger.debug(f"Bypassing cached result with unavailable scanner dependencies: {Path(file_path).name}")
-            return None, file_identity
-        return cached_result, file_identity
+        return self._check_dependencies(file_path, cached_result), file_identity
+
+    @staticmethod
+    def _check_dependencies(file_path: str, result: dict[str, Any] | None) -> dict[str, Any] | None:
+        if result is not None and not cached_scan_result_dependencies_available(result):
+            logger.debug("Bypassing cached result with unavailable scanner dependencies: %s", Path(file_path).name)
+            return None
+        return result
 
     def store_result(
         self,

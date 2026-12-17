@@ -463,7 +463,8 @@ class ScanResultsCache:
         self._active_identity_captures = 0
         self._cache_clear_in_progress = False
 
-        self._ensure_metadata_exists()
+        if not self.metadata_file.exists():
+            self._create_initial_metadata()
 
     def get_cached_result(
         self,
@@ -619,7 +620,7 @@ class ScanResultsCache:
 
         except Exception as e:
             logger.debug(f"Cache lookup failed for {file_path}: {e}")
-            self._record_cache_miss("error")
+            self._record_lookup("cache_misses")
             return None, file_identity
         except BaseException:
             if file_identity is not None:
@@ -652,7 +653,7 @@ class ScanResultsCache:
                     logger.debug("Bypassing scan-result cache lookup for symlinked path %s", file_path)
                     return None
                 if not self._get_cache_file_path(cache_key).exists():
-                    self._record_cache_miss("not_found")
+                    self._record_lookup("cache_misses")
                     return None
                 scan_root = self._configured_repository_scan_root(version_context)
                 # Keyed lookups outside a repository capture a fresh stat.
@@ -672,7 +673,7 @@ class ScanResultsCache:
             cache_file_path, cache_entry = loaded
             if _is_sampled_hash(cache_entry.get("file_info", {}).get("hash")):
                 cache_file_path.unlink()
-                self._record_cache_miss("invalid")
+                self._record_lookup("cache_misses")
                 return None
             if not self._validate_and_record_hit(cache_file_path, cache_entry, source):
                 return None
@@ -681,7 +682,7 @@ class ScanResultsCache:
             return self._result_from_cache_entry(cache_entry, include_private_metadata=include_private_metadata)
         except Exception as e:
             logger.debug(f"Cache lookup failed for key {cache_key[:8]}...: {e}")
-            self._record_cache_miss("error")
+            self._record_lookup("cache_misses")
             return None
         finally:
             if file_identity is not None:
@@ -690,7 +691,7 @@ class ScanResultsCache:
     def _load_cache_entry(self, cache_key: str) -> tuple[Path, dict[str, Any]] | None:
         cache_file_path = self._get_cache_file_path(cache_key)
         if not cache_file_path.exists():
-            self._record_cache_miss("not_found")
+            self._record_lookup("cache_misses")
             return None
         with open(cache_file_path, encoding="utf-8") as f:
             return cache_file_path, json.load(f)
@@ -707,15 +708,15 @@ class ScanResultsCache:
             valid = self._cache_entry_matches_identity(cache_entry, source[1])
         if not valid:
             cache_file_path.unlink()
-            self._record_cache_miss("invalid")
+            self._record_lookup("cache_misses")
             return False
 
         self._update_cached_entry_access(cache_file_path, cache_entry)
         if source is not None and not self._file_identity_matches(*source):
-            self._record_cache_miss("changed")
+            self._record_lookup("cache_misses")
             return False
 
-        self._record_cache_hit()
+        self._record_lookup("cache_hits")
         return True
 
     @staticmethod
@@ -2073,11 +2074,6 @@ class ScanResultsCache:
 
         logger.debug("Cache cleared successfully")
 
-    def _ensure_metadata_exists(self):
-        """Ensure cache metadata file exists."""
-        if not self.metadata_file.exists():
-            self._create_initial_metadata()
-
     def _create_initial_metadata(self):
         """Create initial cache metadata."""
         metadata = {
@@ -2100,24 +2096,12 @@ class ScanResultsCache:
             # Return default metadata if file can't be loaded
             return {"statistics": {"cache_hits": 0, "cache_misses": 0, "avg_scan_time_ms": 0.0}}
 
-    def _record_cache_hit(self):
-        """Record a cache hit in statistics."""
+    def _record_lookup(self, counter: str) -> None:
+        """Update best-effort lookup statistics without failing the scan."""
         try:
             metadata = self._load_cache_metadata()
-            metadata["statistics"]["cache_hits"] += 1
-
+            metadata["statistics"][counter] += 1
             with open(self.metadata_file, "w", encoding="utf-8") as f:
                 json.dump(metadata, f, indent=2)
-        except Exception as e:
-            logger.debug(f"Failed to record cache hit: {e}")
-
-    def _record_cache_miss(self, reason: str = "unknown") -> None:
-        """Record a cache miss in statistics."""
-        try:
-            metadata = self._load_cache_metadata()
-            metadata["statistics"]["cache_misses"] += 1
-
-            with open(self.metadata_file, "w", encoding="utf-8") as f:
-                json.dump(metadata, f, indent=2)
-        except Exception as e:
-            logger.debug(f"Failed to record cache miss: {e}")
+        except Exception as error:
+            logger.debug("Failed to update %s: %s", counter, error)
