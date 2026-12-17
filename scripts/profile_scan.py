@@ -73,6 +73,9 @@ _TEMP_NAME = r"(?:tmp|modelaudit_(?:tar|7z)_|modelaudit-xgb-|llamafile-payload-)
 class _RecordNormalizer:
     def __init__(self, result: ModelAuditResultModel, root: str | None) -> None:
         self.root = root
+        # A private directory can contain a generated compressed payload. Never
+        # register its basename globally, since it can also be a real ZIP entry.
+        self.nested = re.compile(re.escape(root) + rf"((?:{re.escape(os.sep)}{_TEMP_NAME})+)") if root else None
         self.generated: set[str] = set()
         if root:
             # Compressed wrappers may repeat an extraction basename without
@@ -106,6 +109,8 @@ class _RecordNormalizer:
             value = self.pinned.sub("<pinned>", value)
         if not self.root:
             return value
+        if self.nested:
+            value = self.nested.sub(lambda m: "<extracted>" + re.sub(_TEMP_NAME, "<temp>", m[1]), value)
         if self.generated:
             value = re.sub(_TEMP_NAME, lambda m: "<temp>" if m[0] in self.generated else m[0], value)
         return value.replace(self.root, "<extracted>")
