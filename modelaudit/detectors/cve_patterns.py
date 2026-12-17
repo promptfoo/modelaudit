@@ -69,10 +69,6 @@ def analyze_cve_patterns(content: str, binary_content: bytes = b"") -> list[CVEA
     return attributions
 
 
-# Backwards-compatible name for the original single-line checker.
-_analyze_cve_patterns_basic = analyze_cve_patterns
-
-
 _DOCUMENTATION_LINE_PREFIXES = ("#", '"""', "'''", "warning:", "note:")
 
 
