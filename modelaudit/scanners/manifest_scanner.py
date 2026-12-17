@@ -25,6 +25,7 @@ from . import base as scanner_base
 from ._archive_config import get_archive_depth
 from ._evidence_redaction import redact_evidence_string
 from ._fairseq_config import check_fairseq_expressions
+from ._read_errors import ReadFailure
 from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, IssueSeverity, ScanResult, logger
 
 HAS_NAME_POLICIES = True
@@ -236,72 +237,56 @@ class ManifestScanner(BaseScanner):
             return False
 
         filename = os.path.basename(path).lower()
-
-        # Whitelist: Only scan files that are unique to AI/ML models
-        aiml_specific_patterns = [
-            # HuggingFace/Transformers specific configuration files
-            "config.json",
-            "generation_config.json",
-            "preprocessor_config.json",
-            "feature_extractor_config.json",
-            "image_processor_config.json",
-            "scheduler_config.json",
-            # Model metadata and manifest files specific to ML
-            "model_index.json",
-            "model_card.json",
-            "pytorch_model.bin.index.json",
-            "model.safetensors.index.json",
-            "tf_model.h5.index.json",
-            # ML-specific execution and deployment configs
-            "inference_config.json",
-            "deployment_config.json",
-            "serving_config.json",
-            # ONNX model specific
-            "onnx_config.json",
-            # Custom model configs
-            "custom_config.json",
-            "runtime_config.json",
-        ]
-
-        # Check if filename matches any AI/ML specific pattern (exact match or suffix match)
-        # Exclude tokenizer configs - they don't contain security-relevant model info
-        if "tokenizer" in filename:
+        if "tokenizer" in filename or filename in {
+            "package.json",
+            "tsconfig.json",
+            "jsconfig.json",
+            "webpack.config.json",
+        }:
             return False
 
-        # Exclude common web/JS framework configs that are unrelated to ML
-        web_configs = ["package.json", "tsconfig.json", "jsconfig.json", "webpack.config.json"]
-        if filename in web_configs:
-            return False
-
-        if filename in MANIFEST_EXACT_FILENAMES:
+        if filename in MANIFEST_EXACT_FILENAMES or os.path.splitext(filename)[1] in MANIFEST_EXACT_EXTENSIONS:
+            return True
+        if filename.endswith(
+            (
+                "model_index.json",
+                "model_card.json",
+                "pytorch_model.bin.index.json",
+                "model.safetensors.index.json",
+                "tf_model.h5.index.json",
+            )
+        ):
             return True
 
-        if os.path.splitext(filename)[1] in MANIFEST_EXACT_EXTENSIONS:
-            return True
-
-        if any(filename == pattern or filename.endswith(pattern) for pattern in aiml_specific_patterns):
-            return True
-
-        # Additional check: files with "config" in name that are in ML model context
-        # Note: tokenizer files are already excluded above
-        if "config" in filename and filename not in [
+        # This includes the standard Hugging Face, deployment and runtime config.json suffixes.
+        if "config" not in filename or filename in {
             "config.py",
             "config.yaml",
             "config.yml",
             "config.ini",
             "config.cfg",
-        ]:
-            # Config filenames already qualify for YAML template analysis, irrespective of parent directory.
-            if filename.endswith((".json", *_YAML_EXTENSIONS)):
-                return True
-            path_lower = path.lower()
-            return any(term in path_lower for term in ("model", "checkpoint", "huggingface", "transformers"))
+        }:
+            return False
+        if filename.endswith((".json", *_YAML_EXTENSIONS)):
+            return True
+        path_lower = path.lower()
+        return any(term in path_lower for term in ("model", "checkpoint", "huggingface", "transformers"))
 
-        return False
+    _preflight_failure = ReadFailure(
+        "manifest_read_failed", "Manifest File Read", "Unable to read manifest file: {error!s}"
+    )
+    _blacklist_failure = ReadFailure(
+        "manifest_blacklist_read_failed",
+        "Blacklist Pattern Check",
+        "Unable to load manifest text for configured policy analysis: {error!s}",
+    )
+    _parse_read_failure = ReadFailure(
+        "manifest_read_failed", "Manifest File Read", "Unable to read manifest file for structured analysis: {error!s}"
+    )
 
     def scan(self, path: str) -> ScanResult:
         """Scan a manifest or configuration file for blacklisted content"""
-        result = self._run_preflight_checks(path, on_unreadable=self._finish_read_failure)
+        result = self._run_preflight_checks(path, on_unreadable=self._preflight_failure)
         if not result.success or result.has_errors:
             return result
 
@@ -478,52 +463,11 @@ class ManifestScanner(BaseScanner):
         result.finish(success=True)
 
     def _record_read_failure(
-        self,
-        result: ScanResult,
-        path: str,
-        error: OSError | UnicodeError,
-        *,
-        reason: str,
-        check_name: str,
-        message: str,
+        self, result: ScanResult, path: str, error: OSError | UnicodeError, failure: ReadFailure
     ) -> None:
-        mark_inconclusive_scan_result(result, reason)
-        mark_operational_scan_error(result, reason)
-        result.add_check(
-            name=check_name,
-            passed=False,
-            message=f"{message}: {error!s}",
-            severity=IssueSeverity.INFO,
-            location=path,
-            details={
-                "exception": str(error),
-                "exception_type": type(error).__name__,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": reason,
-            },
-        )
-
+        failure.record(result, path, error)
         if isinstance(error, UnicodeDecodeError) and path.lower().endswith(_YAML_EXTENSIONS):
             self._scan_embedded_jinja_templates(path, _PARSE_FAILED, result)
-
-    def _finish_read_failure(
-        self,
-        result: ScanResult,
-        path: str,
-        error: OSError | UnicodeError,
-        *,
-        reason: str = "manifest_read_failed",
-    ) -> ScanResult:
-        self._record_read_failure(
-            result,
-            path,
-            error,
-            reason=reason,
-            check_name="Manifest File Read",
-            message="Unable to read manifest file",
-        )
-        result.finish(success=False)
-        return result
 
     def _check_file_for_blacklist(self, path: str, result: ScanResult) -> None:
         """Check the entire file content for blacklisted terms"""
@@ -565,14 +509,7 @@ class ManifestScanner(BaseScanner):
         except TimeoutError:
             raise
         except (OSError, UnicodeError) as e:
-            self._record_read_failure(
-                result,
-                path,
-                e,
-                reason="manifest_blacklist_read_failed",
-                check_name="Blacklist Pattern Check",
-                message="Unable to load manifest text for configured policy analysis",
-            )
+            self._record_read_failure(result, path, e, self._blacklist_failure)
         except Exception as e:
             result.add_check(
                 name="Blacklist Pattern Check",
@@ -645,14 +582,7 @@ class ManifestScanner(BaseScanner):
         except (OSError, UnicodeError) as e:
             logger.warning(f"Error reading file {path}: {e!s}")
             if result is not None:
-                self._record_read_failure(
-                    result,
-                    path,
-                    e,
-                    reason="manifest_read_failed",
-                    check_name="Manifest File Read",
-                    message="Unable to read manifest file for structured analysis",
-                )
+                self._record_read_failure(result, path, e, self._parse_read_failure)
         except Exception as e:
             logger.warning(f"Error parsing file {path}: {e!s}")
             if result is not None:
@@ -938,9 +868,6 @@ class ManifestScanner(BaseScanner):
 
     def _extract_model_metadata(self, content: dict[str, Any]) -> dict[str, Any]:
         """Extract model metadata from HuggingFace config files"""
-        model_info = {}
-
-        # Extract key model configuration
         metadata_keys = {
             "model_type": "model_type",
             "architectures": "architectures",
@@ -953,25 +880,16 @@ class ManifestScanner(BaseScanner):
             "transformers_version": "framework_version",
         }
 
-        for source_key, dest_key in metadata_keys.items():
-            if source_key in content:
-                model_info[dest_key] = content[source_key]
-
-        return model_info
+        return {dest: content[source] for source, dest in metadata_keys.items() if source in content}
 
     def _extract_license_info(self, content: dict[str, Any]) -> str | None:
-        """Return license string if found in manifest content"""
-        potential_keys = ["license", "licence", "licenses"]
-        for key in potential_keys:
-            if key in content:
-                value = content[key]
-                if isinstance(value, str):
-                    return value
-                if isinstance(value, list) and value:
-                    first = value[0]
-                    if isinstance(first, str):
-                        return first
-
+        """Return the first declared license when present."""
+        for key in ("license", "licence", "licenses"):
+            value = content.get(key)
+            if isinstance(value, list) and value:
+                value = value[0]
+            if isinstance(value, str):
+                return value
         return None
 
     def _check_model_name_policies(self, content: Any, result: ScanResult) -> None:
