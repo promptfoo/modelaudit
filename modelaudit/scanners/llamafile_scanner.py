@@ -16,6 +16,7 @@ from bisect import bisect_left
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar
 from urllib.parse import urlsplit
@@ -26,6 +27,8 @@ from ..utils.file.detection import (
     LLAMAFILE_MARKER,
     LLAMAFILE_ROUTE_SCAN_BYTES,
     LLAMAFILE_ROUTE_TAIL_SCAN_BYTES,
+    _has_torch7_binary_object_structure,
+    _is_torch7_ascii_object_at,
     find_structural_torch7_offset,
     find_torch7_candidate_offset,
     is_llamafile_executable,
@@ -37,7 +40,7 @@ from .archive_dispatch import (
     _mark_zip_container_dispatched,
     merge_executable_zip_container_findings,
 )
-from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, CheckStatus, IssueSeverity, ScanResult
+from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, Check, CheckStatus, Issue, IssueSeverity, ScanResult
 
 __all__ = ["LLAMAFILE_MARKER", "LLAMAFILE_ROUTE_SCAN_BYTES", "LLAMAFILE_ROUTE_TAIL_SCAN_BYTES", "LlamafileScanner"]
 
@@ -4267,9 +4270,7 @@ class LlamafileScanner(BaseScanner):
             )
 
         result.metadata["embedded_gguf_metadata"] = dict(embedded.metadata)
-        if embedded.metadata.get("scan_outcome") == INCONCLUSIVE_SCAN_OUTCOME or (
-            not embedded.success and not embedded.has_errors
-        ):
+        if self._embedded_result_is_incomplete(embedded):
             self._mark_inconclusive(result, LLAMAFILE_GGUF_ANALYSIS_INCOMPLETE_REASON)
 
     @staticmethod
@@ -4317,7 +4318,7 @@ class LlamafileScanner(BaseScanner):
         scanner = Torch7Scanner(config=self.config)
         actionable_results: list[tuple[ScanResult, int, int, IssueSeverity]] = []
         actionable_keys: set[tuple[str, str, str, str, str]] = set()
-        best_actionable_rank = 0
+        best_severity = IssueSeverity.WARNING
         deferred_incomplete: tuple[ScanResult, int, int] | None = None
         non_actionable_scans = 0
         actionable_scans = 0
@@ -4334,8 +4335,9 @@ class LlamafileScanner(BaseScanner):
             if next_offset is None:
                 marker_candidate_probe_limited = True
                 break
-            structurally_credible = self._embedded_torch7_candidate_is_structural(path, next_offset)
-            has_binary_payload = self._embedded_torch7_candidate_has_binary_payload_bytes(path, next_offset)
+            prefix = self._torch7_candidate_prefix(path, next_offset)
+            structurally_credible = find_structural_torch7_offset(prefix) == 0
+            has_binary_payload = self._torch7_prefix_has_binary_payload_bytes(prefix)
             actionable_signal_rank = self._embedded_torch7_candidate_actionable_signal_rank(
                 path, next_offset, scanner.max_scan_bytes
             )
@@ -4357,27 +4359,29 @@ class LlamafileScanner(BaseScanner):
                 best_scanned_signal_rank = max(best_scanned_signal_rank, actionable_signal_rank)
 
             embedded_result, carve_size = self._scan_embedded_torch7_candidate(path, scanner, result, next_offset)
-            if embedded_result is not None:
-                actionable_severity = self._torch7_result_actionable_severity(embedded_result)
-                if actionable_severity is not None:
-                    actionable_rank = self._torch7_severity_rank(actionable_severity)
-                    if actionable_rank > best_actionable_rank:
-                        actionable_results = []
-                        actionable_keys.clear()
-                        best_actionable_rank = actionable_rank
-                    if actionable_rank == best_actionable_rank:
-                        candidate_keys = self._torch7_actionable_finding_keys(embedded_result)
-                        if not candidate_keys or not candidate_keys.issubset(actionable_keys):
-                            actionable_results.append((embedded_result, next_offset, carve_size, actionable_severity))
-                            actionable_keys.update(candidate_keys)
-                else:
-                    non_actionable_scans += 1
-                if (
-                    deferred_incomplete is None
-                    and structurally_credible
-                    and self._torch7_result_is_incomplete(embedded_result)
-                ):
-                    deferred_incomplete = (embedded_result, next_offset, carve_size)
+            if embedded_result is None:
+                continue
+            if (
+                deferred_incomplete is None
+                and structurally_credible
+                and self._embedded_result_is_incomplete(embedded_result)
+            ):
+                deferred_incomplete = (embedded_result, next_offset, carve_size)
+
+            severity, candidate_keys = self._torch7_actionable_findings(embedded_result)
+            if severity is None:
+                non_actionable_scans += 1
+                continue
+            # Retain distinct findings only at the highest severity seen.
+            if severity != best_severity:
+                if severity == IssueSeverity.WARNING:
+                    continue
+                actionable_results.clear()
+                actionable_keys.clear()
+                best_severity = severity
+            if not candidate_keys.issubset(actionable_keys):
+                actionable_results.append((embedded_result, next_offset, carve_size, severity))
+                actionable_keys.update(candidate_keys)
 
         if marker_candidate_probe_limited:
             result.metadata["embedded_torch7_marker_candidate_probe_limited"] = True
@@ -4396,52 +4400,35 @@ class LlamafileScanner(BaseScanner):
             )
             self._mark_inconclusive(result, LLAMAFILE_TORCH7_CANDIDATE_PROBE_LIMIT_REASON)
 
+        if actionable_scan_limited:
+            result.metadata["embedded_torch7_candidate_scan_limited"] = True
+            result.metadata["embedded_torch7_actionable_candidate_scans"] = actionable_scans
         if actionable_results:
-            _, actionable_offset, carve_size, _ = actionable_results[0]
-            result.metadata["embedded_torch7_offset"] = actionable_offset
-            result.metadata["embedded_torch7_size"] = carve_size
+            result.metadata["embedded_torch7_offset"] = actionable_results[0][1]
+            result.metadata["embedded_torch7_size"] = actionable_results[0][2]
             result.metadata["embedded_torch7_candidates"] = [
                 {"offset": candidate_offset, "size": candidate_size, "severity": severity.value}
                 for _, candidate_offset, candidate_size, severity in actionable_results
             ]
-            if actionable_scan_limited:
-                result.metadata["embedded_torch7_candidate_scan_limited"] = True
-                result.metadata["embedded_torch7_actionable_candidate_scans"] = actionable_scans
             for embedded_result, candidate_offset, _, _ in actionable_results:
                 self._append_torch7_findings(result, embedded_result, candidate_offset)
-            return
-
-        if deferred_incomplete is not None:
+        elif deferred_incomplete is not None:
             embedded_result, incomplete_offset, carve_size = deferred_incomplete
             result.metadata["embedded_torch7_offset"] = incomplete_offset
             result.metadata["embedded_torch7_size"] = carve_size
-            if actionable_scan_limited:
-                result.metadata["embedded_torch7_candidate_scan_limited"] = True
-                result.metadata["embedded_torch7_actionable_candidate_scans"] = actionable_scans
             self._append_torch7_findings(result, embedded_result, incomplete_offset)
-        elif actionable_scan_limited:
-            result.metadata["embedded_torch7_candidate_scan_limited"] = True
-            result.metadata["embedded_torch7_actionable_candidate_scans"] = actionable_scans
 
     @staticmethod
-    def _embedded_torch7_candidate_is_structural(path: Path, offset: int) -> bool:
-        try:
-            with path.open("rb") as handle:
-                handle.seek(offset)
-                prefix = handle.read(TORCH7_SIGNATURE_WINDOW_BYTES)
-        except OSError:
-            return False
-        return find_structural_torch7_offset(prefix) == 0
-
-    @staticmethod
-    def _embedded_torch7_candidate_has_binary_payload_bytes(path: Path, offset: int) -> bool:
-        try:
-            with path.open("rb") as handle:
-                handle.seek(offset)
-                prefix = handle.read(TORCH7_SIGNATURE_WINDOW_BYTES)
-        except OSError:
-            return False
-        return LlamafileScanner._torch7_prefix_has_binary_payload_bytes(prefix)
+    def _torch7_candidate_prefix(path: Path, offset: int) -> bytes:
+        # Share the two probes' read, keeping a second attempt for transient I/O errors.
+        for _ in range(2):
+            try:
+                with path.open("rb") as handle:
+                    handle.seek(offset)
+                    return handle.read(TORCH7_SIGNATURE_WINDOW_BYTES)
+            except OSError:
+                continue
+        return b""
 
     @staticmethod
     def _torch7_prefix_has_binary_payload_bytes(prefix: bytes) -> bool:
@@ -4450,12 +4437,12 @@ class LlamafileScanner(BaseScanner):
         next_marker = prefix.find(TORCH7_BINARY_MARKER, len(TORCH7_BINARY_MARKER))
         window_end = 256 if next_marker == -1 else next_marker
         window = prefix[len(TORCH7_BINARY_MARKER) : window_end]
-        return any(byte not in b"\t\n\r" + bytes(range(0x20, 0x7F)) for byte in window)
+        return bool(window.strip(b"\t\n\r" + PRINTABLE_BYTES))
 
     @staticmethod
     def _torch7_has_suspicious_require(window: bytes) -> bool:
-        for quoted_paren, _, long_paren, quoted_bare, _, long_bare in TORCH7_REQUIRE_BYTES_RE.findall(window):
-            for module in (quoted_paren, long_paren, quoted_bare, long_bare):
+        for match in TORCH7_REQUIRE_BYTES_RE.finditer(window):
+            for module in match.group(1, 3, 4, 6):
                 if not module:
                     continue
                 normalized_module = module.strip().lower()
@@ -4476,9 +4463,9 @@ class LlamafileScanner(BaseScanner):
             context_window = b" ".join(strings[window_start:window_end])
             if TORCH7_NETWORK_OR_SHELL_BYTES_RE.search(context_window) is not None:
                 return 2
-        if TORCH7_DYNAMIC_LOAD_BYTES_RE.search(window) is not None or cls._torch7_has_suspicious_require(window):
-            rank = max(rank, 1)
-        return rank
+        if rank or TORCH7_DYNAMIC_LOAD_BYTES_RE.search(window) is not None:
+            return 1
+        return int(cls._torch7_has_suspicious_require(window))
 
     @classmethod
     def _embedded_torch7_candidate_actionable_signal_rank(
@@ -4523,49 +4510,11 @@ class LlamafileScanner(BaseScanner):
         return best_rank
 
     @staticmethod
-    def _torch7_ascii_candidate_is_structural(candidate_window: bytes) -> bool:
-        fields: list[bytes] = []
-        position = 0
-        while len(fields) < 6 and position < len(candidate_window):
-            line_limit = min(len(candidate_window), position + TORCH7_SIGNATURE_WINDOW_BYTES + 1)
-            newline = candidate_window.find(b"\n", position, line_limit)
-            carriage_return = candidate_window.find(b"\r", position, line_limit)
-            line_end_candidates = [index for index in (newline, carriage_return) if index != -1]
-            if not line_end_candidates:
-                if line_limit < len(candidate_window):
-                    return False
-                fields.append(candidate_window[position:line_limit])
-                break
-
-            line_end = min(line_end_candidates)
-            fields.append(candidate_window[position:line_end])
-            position = line_end + 2 if candidate_window[line_end : line_end + 2] == b"\r\n" else line_end + 1
-
-        if len(fields) < 6:
-            return False
-        try:
-            object_index = int(fields[1])
-            version_length = int(fields[2])
-            class_name_length = int(fields[4])
-        except ValueError:
-            return False
-
-        version = fields[3]
-        class_name = fields[5]
-        return (
-            object_index > 0
-            and version_length == len(version)
-            and class_name_length == len(class_name)
-            and re.fullmatch(rb"V [+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", version) is not None
-            and class_name.startswith((b"torch.", b"nn.", b"cunn.", b"cutorch."))
-        )
-
-    @classmethod
-    def _find_structural_torch7_boundary(cls, haystack: bytes, search_start: int) -> int:
+    def _find_structural_torch7_boundary(haystack: bytes, search_start: int) -> int:
         marker_offset = haystack.find(TORCH7_BINARY_MARKER, search_start)
         while marker_offset != -1:
             candidate_window = haystack[marker_offset : marker_offset + TORCH7_SIGNATURE_WINDOW_BYTES]
-            if find_structural_torch7_offset(candidate_window) == 0:
+            if _has_torch7_binary_object_structure(candidate_window):
                 return marker_offset
             marker_offset = haystack.find(TORCH7_BINARY_MARKER, marker_offset + 1)
 
@@ -4573,7 +4522,7 @@ class LlamafileScanner(BaseScanner):
         for match in re.finditer(rb"4(?:\r\n|[\r\n])", ascii_window):
             candidate_offset = search_start + match.start()
             candidate_window = haystack[candidate_offset : candidate_offset + TORCH7_SIGNATURE_WINDOW_BYTES]
-            if cls._torch7_ascii_candidate_is_structural(candidate_window):
+            if _is_torch7_ascii_object_at(candidate_window):
                 return candidate_offset
 
         return -1
@@ -4610,78 +4559,41 @@ class LlamafileScanner(BaseScanner):
             carved_path.unlink(missing_ok=True)
 
     @staticmethod
-    def _torch7_result_actionable_severity(result: ScanResult) -> IssueSeverity | None:
-        severities = [
-            check.severity
-            for check in result.checks
-            if check.status == CheckStatus.FAILED and check.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
-        ]
-        severities.extend(
-            issue.severity
-            for issue in result.issues
-            if issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}
-        )
-        if IssueSeverity.CRITICAL in severities:
-            return IssueSeverity.CRITICAL
-        if IssueSeverity.WARNING in severities:
-            return IssueSeverity.WARNING
-        return None
+    def _torch7_actionable_findings(
+        result: ScanResult,
+    ) -> tuple[IssueSeverity | None, set[tuple[str, str, str, str, str]]]:
+        highest = None
+        keys = set()
+        for record in chain[Check | Issue](result.checks, result.issues):
+            severity = record.severity
+            if severity not in (IssueSeverity.WARNING, IssueSeverity.CRITICAL):
+                continue
+            if isinstance(record, Check):
+                if record.status != CheckStatus.FAILED:
+                    continue
+                kind, name = "check", record.name
+            else:
+                kind, name = "issue", record.message
+
+            if highest is None or severity == IssueSeverity.CRITICAL:
+                highest = severity
+            signal = str(record.details.get("signal", ""))
+            examples = repr(record.details.get("examples", ""))
+            keys.add((kind, name, severity.value, signal, examples))
+        return highest, keys
 
     @staticmethod
-    def _torch7_severity_rank(severity: IssueSeverity) -> int:
-        return 2 if severity == IssueSeverity.CRITICAL else 1
-
-    @staticmethod
-    def _torch7_actionable_finding_keys(result: ScanResult) -> set[tuple[str, str, str, str, str]]:
-        keys: set[tuple[str, str, str, str, str]] = set()
-        for check in result.checks:
-            if check.status == CheckStatus.FAILED and check.severity in {
-                IssueSeverity.WARNING,
-                IssueSeverity.CRITICAL,
-            }:
-                examples = check.details.get("examples", "")
-                keys.add(
-                    (
-                        "check",
-                        check.name,
-                        check.severity.value,
-                        str(check.details.get("signal", "")),
-                        repr(examples),
-                    )
-                )
-        for issue in result.issues:
-            if issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}:
-                examples = issue.details.get("examples", "")
-                keys.add(
-                    (
-                        "issue",
-                        issue.message,
-                        issue.severity.value,
-                        str(issue.details.get("signal", "")),
-                        repr(examples),
-                    )
-                )
-        return keys
-
-    @staticmethod
-    def _torch7_result_is_incomplete(result: ScanResult) -> bool:
+    def _embedded_result_is_incomplete(result: ScanResult) -> bool:
         return result.metadata.get("scan_outcome") == INCONCLUSIVE_SCAN_OUTCOME or (
             not result.success and not result.has_errors
         )
 
     def _append_torch7_findings(self, result: ScanResult, embedded: ScanResult, offset: int) -> None:
         embedded_location = f"{self.current_file_path} (llamafile:{offset})"
-        for check in embedded.checks:
-            check.location = embedded_location
-            check.details = {
-                **check.details,
-                "embedded_offset": offset,
-                "embedded_scanner": embedded.scanner_name,
-            }
-        for issue in embedded.issues:
-            issue.location = embedded_location
-            issue.details = {
-                **issue.details,
+        for record in chain[Check | Issue](embedded.checks, embedded.issues):
+            record.location = embedded_location
+            record.details = {
+                **record.details,
                 "embedded_offset": offset,
                 "embedded_scanner": embedded.scanner_name,
             }
@@ -4690,9 +4602,7 @@ class LlamafileScanner(BaseScanner):
         result.issues.extend(embedded.issues)
         result.bytes_scanned += embedded.bytes_scanned
         result.metadata["embedded_torch7_metadata"] = dict(embedded.metadata)
-        if embedded.metadata.get("scan_outcome") == INCONCLUSIVE_SCAN_OUTCOME or (
-            not embedded.success and not embedded.has_errors
-        ):
+        if self._embedded_result_is_incomplete(embedded):
             self._mark_inconclusive(result, LLAMAFILE_TORCH7_ANALYSIS_INCOMPLETE_REASON)
 
     def _carve_payload(self, path: Path, offset: int, size: int, suffix: str = ".gguf") -> Path | None:
@@ -4854,7 +4764,7 @@ class LlamafileScanner(BaseScanner):
                         return
                     candidate_offsets_checked.add(absolute_offset)
                     candidate_window = haystack[match.start() : match.start() + TORCH7_SIGNATURE_WINDOW_BYTES]
-                    if cls._torch7_ascii_candidate_is_structural(candidate_window):
+                    if _is_torch7_ascii_object_at(candidate_window):
                         relative_offsets.add(match.start())
 
                 for relative_offset in sorted(relative_offsets):
@@ -4877,7 +4787,7 @@ class LlamafileScanner(BaseScanner):
         candidate_window: bytes,
         max_signal_scan_bytes: int,
     ) -> bool:
-        if find_structural_torch7_offset(candidate_window) == 0:
+        if _has_torch7_binary_object_structure(candidate_window):
             return True
         if cls._torch7_prefix_has_binary_payload_bytes(candidate_window):
             return True
