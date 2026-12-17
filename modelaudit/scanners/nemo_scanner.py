@@ -1243,10 +1243,9 @@ class NemoScanner(BaseScanner):
     ) -> None:
         """Extract and scan YAML configs from a NeMo tar archive."""
         yaml_configs_found = 0
-        yaml_config_files_found = 0
         scanned_member_entries: set[str] = set()
         scanned_regular_checkpoint_sources: set[tuple[str, int]] = set()
-        referenced_member_contexts: dict[str, tuple[str, str]] = {}
+        referenced_member_names: set[str] = set()
         scanned_yaml_sources: set[tuple[str, int]] = set()
         link_resolution_budget = [NEMO_MAX_LINK_RESOLUTION_MEMBER_VISITS]
         link_resolution_budget_reported = False
@@ -1257,23 +1256,91 @@ class NemoScanner(BaseScanner):
             archive_members = tar.getmembers()
             members_by_normalized_name: dict[str, list[tarfile.TarInfo]] = {}
             linked_loaded_paths: set[str] = set()
-            loaded_path_link_present = self._archive_has_link_mediated_loaded_path(
-                archive_members,
-                link_resolution_budget,
-            )
-            for archive_member in archive_members:
-                normalized_member_name = self._normalize_safe_archive_member_name(archive_member.name)
-                if normalized_member_name is not None:
-                    members_by_normalized_name.setdefault(normalized_member_name, []).append(archive_member)
-                    if (
-                        (archive_member.issym() or archive_member.islnk())
-                        and self._resolve_archive_link_member_name(archive_member) is not None
-                        and (
-                            self._is_root_config_member_name(archive_member.name)
-                            or archive_member.name.lower().endswith(tuple(NEMO_CHECKPOINT_MEMBER_EXTENSIONS))
+            for entry in archive_members:
+                normalized_name = self._normalize_safe_archive_member_name(entry.name)
+                if normalized_name is None:
+                    continue
+                members_by_normalized_name.setdefault(normalized_name, []).append(entry)
+                if (
+                    (entry.issym() or entry.islnk())
+                    and self._resolve_archive_link_member_name(entry) is not None
+                    and (
+                        self._is_root_config_member_name(entry.name)
+                        or entry.name.lower().endswith(tuple(NEMO_CHECKPOINT_MEMBER_EXTENSIONS))
+                    )
+                ):
+                    linked_loaded_paths.add(normalized_name)
+
+            def report_link_resolution_failure() -> None:
+                nonlocal link_resolution_budget_reported
+                if link_resolution_budget_reported:
+                    return
+                unsupported = link_resolution_budget[0] == -2
+                self._mark_inconclusive_scan_result(
+                    result,
+                    reason="nemo_link_resolution_unsupported"
+                    if unsupported
+                    else "nemo_link_resolution_budget_exceeded",
+                    check_name="NeMo Link Resolution",
+                    message=(
+                        "NeMo link analysis could not safely model mixed link mutation"
+                        if unsupported
+                        else "NeMo link analysis exceeded the member-visit safety limit"
+                    ),
+                    location=path,
+                )
+                link_resolution_budget_reported = True
+
+            def checkpoint_link_failure(link: tarfile.TarInfo, reason: str, message: str) -> None:
+                self._mark_inconclusive_scan_result(
+                    result,
+                    reason=reason,
+                    check_name="NeMo Checkpoint Nested Scan",
+                    message=message,
+                    location=f"{path}:{link.name}",
+                    details={"entry": link.name, "target": link.linkname},
+                )
+
+            def resolve_loaded_link(link: tarfile.TarInfo, checkpoint: bool) -> tarfile.TarInfo | None:
+                target_name = self._resolve_archive_link_member_name(link)
+                if target_name is None:
+                    if checkpoint:
+                        checkpoint_link_failure(
+                            link,
+                            "nemo_checkpoint_link_target_unresolved",
+                            f"Could not resolve checkpoint link target: {link.name}",
                         )
-                    ):
-                        linked_loaded_paths.add(normalized_member_name)
+                    return None
+
+                source = self._resolve_extractable_regular_link_target(
+                    link, members_by_normalized_name, archive_members, link_resolution_budget
+                )
+                if checkpoint:
+                    targets = members_by_normalized_name.get(target_name, [])
+                    if not targets:
+                        checkpoint_link_failure(
+                            link,
+                            "nemo_checkpoint_link_target_missing",
+                            f"Checkpoint link target not found: {link.name} -> {link.linkname}",
+                        )
+                        return None
+                    if link.islnk() and all(target.offset >= link.offset for target in targets):
+                        checkpoint_link_failure(
+                            link,
+                            "nemo_checkpoint_link_target_unresolved",
+                            f"Checkpoint hardlink target appears after link entry: {link.name}",
+                        )
+                        return None
+                if link_resolution_budget[0] < 0 and (checkpoint or source is None):
+                    report_link_resolution_failure()
+                    return None
+                if checkpoint and source is None:
+                    checkpoint_link_failure(
+                        link,
+                        "nemo_checkpoint_link_target_not_file",
+                        f"Checkpoint link target is not a regular file: {link.name}",
+                    )
+                return source
 
             def mark_linked_loaded_path_inconclusive() -> None:
                 nonlocal linked_loaded_path_reported
@@ -1288,233 +1355,100 @@ class NemoScanner(BaseScanner):
                 )
                 linked_loaded_path_reported = True
 
-            if loaded_path_link_present:
+            if self._archive_has_link_mediated_loaded_path(
+                archive_members, members_by_normalized_name, link_resolution_budget
+            ):
                 mark_linked_loaded_path_inconclusive()
             if link_resolution_budget[0] < 0:
-                self._mark_inconclusive_scan_result(
-                    result,
-                    reason="nemo_link_resolution_budget_exceeded",
-                    check_name="NeMo Link Resolution",
-                    message="NeMo link analysis exceeded the member-visit safety limit",
-                    location=path,
-                )
-                link_resolution_budget_reported = True
+                report_link_resolution_failure()
 
-            for member in tar:
+            temp_base = os.path.join(tempfile.gettempdir(), "extract_nemo")
+            for member in archive_members:
                 self.check_interrupted()
-
-                temp_base = os.path.join(tempfile.gettempdir(), "extract_nemo")
-                resolved_member, member_path_safe = sanitize_archive_path(member.name, temp_base)
-                if not member_path_safe:
-                    self._add_archive_path_traversal_check(
-                        result,
-                        archive_path=path,
-                        entry=member.name,
-                        target=None,
-                    )
+                resolved_member, member_safe = sanitize_archive_path(member.name, temp_base)
+                if not member_safe:
+                    self._add_archive_path_traversal_check(result, archive_path=path, entry=member.name, target=None)
                     continue
 
                 name_lower = member.name.lower()
-                if member.issym() or member.islnk():
-                    target_base = os.path.dirname(resolved_member)
-                    _target_resolved, target_safe = sanitize_archive_path(member.linkname, target_base)
+                is_checkpoint = name_lower.endswith(tuple(NEMO_CHECKPOINT_MEMBER_EXTENSIONS))
+                is_link = member.issym() or member.islnk()
+                # Read bytes from the resolved source, report evidence at the loaded name.
+                if is_link:
+                    _, target_safe = sanitize_archive_path(member.linkname, os.path.dirname(resolved_member))
                     if not target_safe:
                         self._add_archive_path_traversal_check(
-                            result,
-                            archive_path=path,
-                            entry=member.name,
-                            target=member.linkname,
+                            result, archive_path=path, entry=member.name, target=member.linkname
                         )
-                    elif name_lower.endswith(tuple(NEMO_CHECKPOINT_MEMBER_EXTENSIONS)):
-                        nemo_owned_entries.add(member.name)
-                        if not self._is_final_archive_member_for_path(member, members_by_normalized_name):
-                            continue
-                        mark_linked_loaded_path_inconclusive()
-                        link_target_name = self._resolve_archive_link_member_name(member)
-                        if link_target_name is None:
-                            self._mark_inconclusive_scan_result(
-                                result,
-                                reason="nemo_checkpoint_link_target_unresolved",
-                                check_name="NeMo Checkpoint Nested Scan",
-                                message=f"Could not resolve checkpoint link target: {member.name}",
-                                location=f"{path}:{member.name}",
-                                details={"entry": member.name, "target": member.linkname},
-                            )
-                        else:
-                            target_members = members_by_normalized_name.get(link_target_name, [])
-                            regular_target_member = self._resolve_extractable_regular_link_target(
-                                member,
-                                members_by_normalized_name,
-                                archive_members,
-                                link_resolution_budget,
-                            )
-                            if not target_members:
-                                self._mark_inconclusive_scan_result(
-                                    result,
-                                    reason="nemo_checkpoint_link_target_missing",
-                                    check_name="NeMo Checkpoint Nested Scan",
-                                    message=f"Checkpoint link target not found: {member.name} -> {member.linkname}",
-                                    location=f"{path}:{member.name}",
-                                    details={"entry": member.name, "target": member.linkname},
-                                )
-                            elif member.islnk() and all(
-                                target_member.offset >= member.offset for target_member in target_members
-                            ):
-                                self._mark_inconclusive_scan_result(
-                                    result,
-                                    reason="nemo_checkpoint_link_target_unresolved",
-                                    check_name="NeMo Checkpoint Nested Scan",
-                                    message=f"Checkpoint hardlink target appears after link entry: {member.name}",
-                                    location=f"{path}:{member.name}",
-                                    details={"entry": member.name, "target": member.linkname},
-                                )
-                            elif link_resolution_budget[0] < 0:
-                                if not link_resolution_budget_reported:
-                                    analysis_unsupported = link_resolution_budget[0] == -2
-                                    self._mark_inconclusive_scan_result(
-                                        result,
-                                        reason=(
-                                            "nemo_link_resolution_unsupported"
-                                            if analysis_unsupported
-                                            else "nemo_link_resolution_budget_exceeded"
-                                        ),
-                                        check_name="NeMo Link Resolution",
-                                        message=(
-                                            "NeMo link analysis could not safely model mixed link mutation"
-                                            if analysis_unsupported
-                                            else "NeMo link analysis exceeded the member-visit safety limit"
-                                        ),
-                                        location=path,
-                                    )
-                                    link_resolution_budget_reported = True
-                            elif regular_target_member is not None:
-                                self._scan_checkpoint_member(
-                                    tar,
-                                    regular_target_member,
-                                    path,
-                                    result,
-                                    entry_name=member.name,
-                                )
-                            else:
-                                self._mark_inconclusive_scan_result(
-                                    result,
-                                    reason="nemo_checkpoint_link_target_not_file",
-                                    check_name="NeMo Checkpoint Nested Scan",
-                                    message=f"Checkpoint link target is not a regular file: {member.name}",
-                                    location=f"{path}:{member.name}",
-                                    details={"entry": member.name, "target": member.linkname},
-                                )
-                    elif self._is_root_config_member_name(member.name):
-                        if not self._is_final_archive_member_for_path(member, members_by_normalized_name):
-                            continue
-                        mark_linked_loaded_path_inconclusive()
-                        link_target_name = self._resolve_archive_link_member_name(member)
-                        if link_target_name is not None:
-                            regular_target_member = self._resolve_extractable_regular_link_target(
-                                member,
-                                members_by_normalized_name,
-                                archive_members,
-                                link_resolution_budget,
-                            )
-                            if regular_target_member is not None:
-                                target_member = regular_target_member
-                                target_identity = self._tar_member_identity(target_member)
-                                if target_identity in scanned_yaml_sources:
-                                    continue
-                                yaml_config_files_found += 1
-                                if self._scan_yaml_config_member(
-                                    tar,
-                                    target_member,
-                                    member.name,
-                                    path,
-                                    result,
-                                    nemo_owned_entries,
-                                    scanned_member_entries,
-                                    scanned_regular_checkpoint_sources,
-                                    referenced_member_contexts,
-                                ):
-                                    yaml_configs_found += 1
-                                scanned_yaml_sources.add(target_identity)
-                            elif link_resolution_budget[0] < 0 and not link_resolution_budget_reported:
-                                analysis_unsupported = link_resolution_budget[0] == -2
-                                self._mark_inconclusive_scan_result(
-                                    result,
-                                    reason=(
-                                        "nemo_link_resolution_unsupported"
-                                        if analysis_unsupported
-                                        else "nemo_link_resolution_budget_exceeded"
-                                    ),
-                                    check_name="NeMo Link Resolution",
-                                    message=(
-                                        "NeMo link analysis could not safely model mixed link mutation"
-                                        if analysis_unsupported
-                                        else "NeMo link analysis exceeded the member-visit safety limit"
-                                    ),
-                                    location=path,
-                                )
-                                link_resolution_budget_reported = True
-                    continue
-
-                if not self._tar_member_materializes_file_content(member):
-                    continue
-
-                if inspect_embedded_members and not _tar_shared_scan_budget_exhausted(self.config):
-                    self._scan_embedded_member_for_known_risks(tar, member, path, result)
-
-                # Check for suspicious files in the archive
-                if name_lower.endswith((".py", ".sh", ".bat", ".cmd", ".ps1")):
-                    result.add_check(
-                        name="Suspicious File in NeMo Archive",
-                        passed=False,
-                        message=(f"Executable file found in NeMo archive: {member.name}"),
-                        severity=IssueSeverity.WARNING,
-                        location=f"{path}:{member.name}",
-                        details={"file": member.name},
-                    )
-
-                # Parse YAML config files
-                if name_lower.endswith((".yaml", ".yml")):
-                    normalized_member_name = self._normalize_safe_archive_member_name(member.name)
-                    if normalized_member_name in linked_loaded_paths and self._is_root_config_member_name(member.name):
-                        mark_linked_loaded_path_inconclusive()
-                    member_identity = self._tar_member_identity(member)
-                    if member_identity in scanned_yaml_sources:
                         continue
-                    yaml_config_files_found += 1
+                    if is_checkpoint:
+                        nemo_owned_entries.add(member.name)
+                    elif not self._is_root_config_member_name(member.name):
+                        continue
+                    if not self._is_final_archive_member_for_path(member, members_by_normalized_name):
+                        continue
+                    mark_linked_loaded_path_inconclusive()
+                    source = resolve_loaded_link(member, is_checkpoint)
+                    if source is None:
+                        continue
+                else:
+                    if not self._tar_member_materializes_file_content(member):
+                        continue
+                    source = member
+                    if inspect_embedded_members and not _tar_shared_scan_budget_exhausted(self.config):
+                        self._scan_embedded_member_for_known_risks(tar, member, path, result)
+                    if name_lower.endswith((".py", ".sh", ".bat", ".cmd", ".ps1")):
+                        result.add_check(
+                            name="Suspicious File in NeMo Archive",
+                            passed=False,
+                            message=f"Executable file found in NeMo archive: {member.name}",
+                            severity=IssueSeverity.WARNING,
+                            location=f"{path}:{member.name}",
+                            details={"file": member.name},
+                        )
+                    if is_checkpoint:
+                        nemo_owned_entries.add(member.name)
+                    elif not name_lower.endswith((".yaml", ".yml")):
+                        continue
+                    if self._normalize_safe_archive_member_name(member.name) in linked_loaded_paths and (
+                        is_checkpoint or self._is_root_config_member_name(member.name)
+                    ):
+                        mark_linked_loaded_path_inconclusive()
+
+                identity = self._tar_member_identity(source)
+                if is_checkpoint:
+                    # A link can select different bytes at a distinct checkpoint path.
+                    if not is_link and (
+                        member.name in scanned_member_entries or identity in scanned_regular_checkpoint_sources
+                    ):
+                        continue
+                    self._scan_nested_member(tar, source, path, result, entry_name=member.name)
+                    if not is_link:
+                        scanned_regular_checkpoint_sources.add(identity)
+                elif identity not in scanned_yaml_sources:
                     if self._scan_yaml_config_member(
                         tar,
-                        member,
+                        source,
                         member.name,
                         path,
                         result,
                         nemo_owned_entries,
                         scanned_member_entries,
                         scanned_regular_checkpoint_sources,
-                        referenced_member_contexts,
+                        referenced_member_names,
                     ):
                         yaml_configs_found += 1
-                    scanned_yaml_sources.add(member_identity)
+                    scanned_yaml_sources.add(identity)
 
-                if name_lower.endswith(tuple(NEMO_CHECKPOINT_MEMBER_EXTENSIONS)):
-                    nemo_owned_entries.add(member.name)
-                    normalized_member_name = self._normalize_safe_archive_member_name(member.name)
-                    if normalized_member_name in linked_loaded_paths:
-                        mark_linked_loaded_path_inconclusive()
-                    member_identity = self._tar_member_identity(member)
-                    if member.name in scanned_member_entries or member_identity in scanned_regular_checkpoint_sources:
-                        continue
-                    self._scan_checkpoint_member(tar, member, path, result)
-                    scanned_regular_checkpoint_sources.add(member_identity)
-
-        if referenced_member_contexts:
+        if referenced_member_names:
             referenced_link_mutation = self._archive_has_link_mediated_loaded_path(
                 archive_members,
+                members_by_normalized_name,
                 link_resolution_budget,
-                additional_loaded_member_names=set(referenced_member_contexts),
-                include_default_loaded_member_names=False,
+                referenced_member_names=referenced_member_names,
             )
             if referenced_link_mutation:
-                referenced_entries = sorted(referenced_member_contexts)
+                referenced_entries = sorted(referenced_member_names)
                 self._mark_inconclusive_scan_result(
                     result,
                     reason="nemo_referenced_link_semantics_incomplete",
@@ -1533,36 +1467,27 @@ class NemoScanner(BaseScanner):
                     check_name="NeMo Link Resolution",
                     message="NeMo link analysis exceeded the member-visit safety limit",
                     location=path,
-                    details={"entry_count": len(referenced_member_contexts)},
+                    details={"entry_count": len(referenced_member_names)},
                 )
 
-        if yaml_configs_found == 0:
-            message = (
-                "No YAML configuration found in NeMo archive"
-                if yaml_config_files_found == 0
-                else "No analyzable YAML configuration found in NeMo archive"
+        if not scanned_yaml_sources:
+            self._mark_inconclusive_scan_result(
+                result,
+                reason="nemo_config_missing",
+                check_name="NeMo Config Presence",
+                message="No YAML configuration found in NeMo archive",
+                location=path,
             )
-            if yaml_config_files_found == 0:
-                self._mark_inconclusive_scan_result(
-                    result,
-                    reason="nemo_config_missing",
-                    check_name="NeMo Config Presence",
-                    message=message,
-                    location=path,
-                )
-            else:
-                result.add_check(
-                    name="NeMo Config Presence",
-                    passed=False,
-                    message=message,
-                    severity=IssueSeverity.INFO,
-                    location=path,
-                )
         else:
             result.add_check(
                 name="NeMo Config Presence",
-                passed=True,
-                message=f"Found {yaml_configs_found} YAML config(s)",
+                passed=yaml_configs_found > 0,
+                message=(
+                    f"Found {yaml_configs_found} YAML config(s)"
+                    if yaml_configs_found
+                    else "No analyzable YAML configuration found in NeMo archive"
+                ),
+                severity=None if yaml_configs_found else IssueSeverity.INFO,
                 location=path,
             )
 
@@ -1576,44 +1501,19 @@ class NemoScanner(BaseScanner):
         """Apply bounded generic archive-member security checks inside NeMo files."""
         member_name_lower = member.name.lower()
         is_python_member = is_python_archive_member_name(member_name_lower)
-        if is_executable_archive_member_name(member_name_lower):
-            scan_archive_member_for_known_risks(
-                archive_kind="NeMo",
-                archive_path=archive_path,
-                member_name=member.name,
-                tmp_path=None,
-                total_size=member.size,
-                result=result,
-                max_python_analysis_bytes=NEMO_MAX_PYTHON_ANALYSIS_BYTES,
-                python_analysis_incomplete_reason="nemo_python_member_analysis_incomplete",
-                executable_analysis_incomplete_reason="nemo_executable_member_analysis_incomplete",
-            )
-            return
-
-        if is_python_member and member.size > NEMO_MAX_PYTHON_ANALYSIS_BYTES:
-            scan_archive_member_for_known_risks(
-                archive_kind="NeMo",
-                archive_path=archive_path,
-                member_name=member.name,
-                tmp_path=None,
-                total_size=member.size,
-                result=result,
-                max_python_analysis_bytes=NEMO_MAX_PYTHON_ANALYSIS_BYTES,
-                python_analysis_incomplete_reason="nemo_python_member_analysis_incomplete",
-                executable_analysis_incomplete_reason="nemo_executable_member_analysis_incomplete",
-            )
-            return
-
-        max_bytes = None
-        if not is_python_member:
-            max_bytes = (
-                NEMO_EXECUTABLE_PE_PROBE_BYTES
-                if self._member_starts_with_portable_executable_magic(tar, member)
-                else NEMO_EXECUTABLE_INITIAL_PROBE_BYTES
-            )
-        extracted_path = self._extract_member_to_tempfile(tar, member, max_bytes=max_bytes)
-        if extracted_path is None:
-            return
+        extracted_path = None
+        oversized_python = is_python_member and member.size > NEMO_MAX_PYTHON_ANALYSIS_BYTES
+        if not oversized_python and not is_executable_archive_member_name(member_name_lower):
+            max_bytes = None
+            if not is_python_member:
+                max_bytes = (
+                    NEMO_EXECUTABLE_PE_PROBE_BYTES
+                    if self._member_starts_with_portable_executable_magic(tar, member)
+                    else NEMO_EXECUTABLE_INITIAL_PROBE_BYTES
+                )
+            extracted_path = self._extract_member_to_tempfile(tar, member, max_bytes=max_bytes)
+            if extracted_path is None:
+                return
 
         try:
             scan_archive_member_for_known_risks(
@@ -1628,10 +1528,11 @@ class NemoScanner(BaseScanner):
                 executable_analysis_incomplete_reason="nemo_executable_member_analysis_incomplete",
             )
         finally:
-            try:
-                os.unlink(extracted_path)
-            except OSError:
-                logger.debug("Failed to remove temporary NeMo member security file: %s", extracted_path)
+            if extracted_path is not None:
+                try:
+                    os.unlink(extracted_path)
+                except OSError:
+                    logger.debug("Failed to remove temporary NeMo member security file: %s", extracted_path)
 
     @staticmethod
     def _member_starts_with_portable_executable_magic(tar: tarfile.TarFile, member: tarfile.TarInfo) -> bool:
@@ -1730,8 +1631,9 @@ class NemoScanner(BaseScanner):
         archive_path: str,
         result: ScanResult,
         declared_size: int | None = None,
+        references: dict[str, str] | None = None,
     ) -> bool:
-        """Analyze root NeMo config bytes reached by a generic TAR scan."""
+        """Inspect Hydra targets, optionally gathering artifact references for NeMo dispatch."""
         config = self._parse_yaml_config_bytes(
             raw,
             config_file=config_file,
@@ -1742,8 +1644,23 @@ class NemoScanner(BaseScanner):
         if config is None:
             return False
 
+        helper_scan_state: dict[str, Any] = {
+            "remaining": _HYDRA_DYNAMIC_CONFIG_SCAN_NODES,
+            "expanded_containers": set(),
+        }
+        # YAML aliases reuse values. Normalize each unique string only after the
+        # bounded walk succeeds so a recursive config cannot trigger nested work.
+        paths_by_value: dict[str, str] = {}
         try:
-            self._check_hydra_targets(config, config_file, archive_path, result)
+            for config_path, value, parent, key in self._iter_config_nodes(config):
+                if not isinstance(value, str):
+                    continue
+                if key == "_target_":
+                    self._evaluate_target(
+                        value, config_path, config_file, archive_path, result, parent, helper_scan_state, config
+                    )
+                if references is not None:
+                    paths_by_value.setdefault(value, config_path or "$")
         except _NemoConfigTraversalLimit as exc:
             self._mark_config_traversal_inconclusive(
                 result,
@@ -1754,6 +1671,11 @@ class NemoScanner(BaseScanner):
             )
             return False
 
+        if references is not None:
+            for value, config_path in paths_by_value.items():
+                member_name = self._extract_nemo_member_reference(value)
+                if member_name is not None:
+                    references.setdefault(member_name, config_path)
         return True
 
     def _scan_yaml_config_member(
@@ -1766,53 +1688,32 @@ class NemoScanner(BaseScanner):
         nemo_owned_entries: set[str],
         scanned_member_entries: set[str],
         scanned_regular_checkpoint_sources: set[tuple[str, int]],
-        referenced_member_contexts: dict[str, tuple[str, str]],
+        referenced_member_names: set[str],
     ) -> bool:
         """Analyze one YAML config entry, including a safe root-config link target."""
-        if member.size > self.MAX_CONFIG_SIZE:
-            self._parse_yaml_config_bytes(
-                b"",
-                config_file=config_file,
-                archive_path=archive_path,
-                result=result,
-                declared_size=member.size,
-            )
-            return False
+        raw = b""
+        if member.size <= self.MAX_CONFIG_SIZE:
+            member_file = tar.extractfile(member)
+            if member_file is None:
+                return False
+            with member_file:
+                raw = member_file.read(self.MAX_CONFIG_SIZE + 1)
 
-        member_file = tar.extractfile(member)
-        if member_file is None:
-            return False
-        with member_file:
-            raw = member_file.read(self.MAX_CONFIG_SIZE + 1)
-
-        config = self._parse_yaml_config_bytes(
+        referenced_members: dict[str, str] = {}
+        if not self.scan_reachable_root_config_bytes(
             raw,
             config_file=config_file,
             archive_path=archive_path,
             result=result,
             declared_size=member.size,
-        )
-        if config is None:
+            references=referenced_members,
+        ):
             return False
 
-        try:
-            self._check_hydra_targets(config, config_file, archive_path, result)
-            referenced_members = self._collect_nemo_member_references(config)
-        except _NemoConfigTraversalLimit as exc:
-            self._mark_config_traversal_inconclusive(
-                result,
-                config_file=config_file,
-                archive_path=archive_path,
-                reason=exc.reason,
-                message=str(exc),
-            )
-            return False
+        nemo_owned_entries.update(referenced_members)
+        referenced_member_names.update(referenced_members)
 
-        nemo_owned_entries.update(referenced_member_name for _, referenced_member_name in referenced_members)
-        for config_path, referenced_member_name in referenced_members:
-            referenced_member_contexts.setdefault(referenced_member_name, (config_file, config_path))
-
-        for config_path, referenced_member_name in referenced_members:
+        for referenced_member_name, config_path in referenced_members.items():
             if _tar_shared_scan_budget_exhausted(self.config):
                 break
             if referenced_member_name in scanned_member_entries:
@@ -1865,41 +1766,30 @@ class NemoScanner(BaseScanner):
         return normalized_name is not None and normalized_name.lower() in {"model_config.yaml", "model_config.yml"}
 
     @classmethod
-    def _is_loaded_member_name(cls, member_name: str) -> bool:
-        normalized_name = cls._normalize_safe_archive_member_name(member_name)
-        return normalized_name is not None and (
-            normalized_name.lower() in {"model_config.yaml", "model_config.yml"}
-            or normalized_name.lower().endswith(tuple(NEMO_CHECKPOINT_MEMBER_EXTENSIONS))
-        )
-
-    @classmethod
     def _archive_has_link_mediated_loaded_path(
         cls,
         archive_members: list[tarfile.TarInfo],
+        members_by_normalized_name: dict[str, list[tarfile.TarInfo]],
         member_visit_budget: list[int],
         *,
-        additional_loaded_member_names: set[str] | None = None,
-        include_default_loaded_member_names: bool = True,
+        referenced_member_names: set[str] | None = None,
     ) -> bool:
-        """Return whether extracted link behavior can mutate loaded NeMo content."""
-        additional_loaded_names = {
-            normalized_name
-            for member_name in additional_loaded_member_names or set()
-            if (normalized_name := cls._normalize_safe_archive_member_name(member_name)) is not None
+        """Replay links for default loaded paths, or for just the config references."""
+        references = {
+            normalized
+            for name in referenced_member_names or ()
+            if (normalized := cls._normalize_safe_archive_member_name(name)) is not None
         }
 
         def is_loaded_member_name(member_name: str) -> bool:
-            normalized_name = cls._normalize_safe_archive_member_name(member_name)
-            return normalized_name is not None and (
-                (include_default_loaded_member_names and cls._is_loaded_member_name(normalized_name))
-                or normalized_name in additional_loaded_names
+            normalized = cls._normalize_safe_archive_member_name(member_name)
+            if normalized is None:
+                return False
+            if referenced_member_names is not None:
+                return normalized in references
+            return normalized.lower() in {"model_config.yaml", "model_config.yml"} or normalized.lower().endswith(
+                tuple(NEMO_CHECKPOINT_MEMBER_EXTENSIONS)
             )
-
-        members_by_normalized_name: dict[str, list[tarfile.TarInfo]] = {}
-        for archive_member in archive_members:
-            normalized_name = cls._normalize_safe_archive_member_name(archive_member.name)
-            if normalized_name is not None:
-                members_by_normalized_name.setdefault(normalized_name, []).append(archive_member)
 
         symlink_targets: dict[str, str] = {}
         loaded_inode_paths: set[str] = set()
@@ -1917,7 +1807,7 @@ class NemoScanner(BaseScanner):
                 )
                 if destination_name is None:
                     continue
-                target_name = cls._resolve_archive_symlink_target_at_destination(member, destination_name)
+                target_name = cls._resolve_symlink_at_destination(member, destination_name)
                 if target_name is None:
                     continue
                 if is_loaded_member_name(destination_name):
@@ -1959,7 +1849,7 @@ class NemoScanner(BaseScanner):
                     if fallback_member.issym():
                         loaded_inode_paths.discard(destination_name)
                         symlink_targets.pop(destination_name, None)
-                        fallback_target = cls._resolve_archive_symlink_target_at_destination(
+                        fallback_target = cls._resolve_symlink_at_destination(
                             fallback_member,
                             destination_name,
                         )
@@ -1990,7 +1880,7 @@ class NemoScanner(BaseScanner):
                     member_visit_budget,
                 )
                 if fallback_member is not None and fallback_member.issym() and redirected_target not in occupied_names:
-                    fallback_target = cls._resolve_archive_symlink_target_at_destination(
+                    fallback_target = cls._resolve_symlink_at_destination(
                         fallback_member,
                         destination_name,
                     )
@@ -2033,15 +1923,16 @@ class NemoScanner(BaseScanner):
         member_visit_budget: list[int],
         *,
         follow_final_symlink: bool = True,
+        stop_at: str | None = None,
     ) -> str | None:
-        """Resolve an extraction destination through symlinks already created."""
+        """Resolve the destination or stop on a requested symlink prefix during traversal."""
         current_name = cls._normalize_safe_archive_member_name(member_name)
         if current_name is None:
             return None
         seen: set[str] = set()
         while current_name not in seen:
             seen.add(current_name)
-            if not symlink_targets:
+            if current_name == stop_at or not symlink_targets:
                 return current_name
             components = current_name.split("/")
             maximum_length = len(components) if follow_final_symlink else len(components) - 1
@@ -2056,6 +1947,8 @@ class NemoScanner(BaseScanner):
                 target_name = symlink_targets.get(prefix)
                 if target_name is None:
                     continue
+                if prefix == stop_at:
+                    return prefix
                 suffix = "/".join(components[length:])
                 redirected_name = target_name if not suffix else posixpath.join(target_name, suffix)
                 if posixpath.normpath(redirected_name) == ".":
@@ -2088,7 +1981,7 @@ class NemoScanner(BaseScanner):
         return True
 
     @classmethod
-    def _resolve_archive_symlink_target_at_destination(
+    def _resolve_symlink_at_destination(
         cls,
         member: tarfile.TarInfo,
         destination_name: str,
@@ -2162,21 +2055,20 @@ class NemoScanner(BaseScanner):
         member_visit_budget: list[int],
     ) -> tarfile.TarInfo | None:
         """Resolve a safe TAR link chain to the regular entry extraction materializes."""
-        pending = [root_link]
+        member: tarfile.TarInfo | None = root_link
         seen: set[tuple[str, int]] = set()
-        hardlink_members: list[tarfile.TarInfo] = []
-        while pending:
+        has_hardlink = False
+        while member is not None:
             if member_visit_budget[0] <= 0:
                 member_visit_budget[0] = -1
                 return None
             member_visit_budget[0] -= 1
-            member = pending.pop()
             identity = cls._tar_member_identity(member)
             if identity in seen:
-                continue
+                return None
             seen.add(identity)
             if cls._tar_member_materializes_file_content(member):
-                if hardlink_members:
+                if has_hardlink:
                     return cls._resolve_hardlink_inode_content(
                         root_link,
                         member,
@@ -2191,16 +2083,14 @@ class NemoScanner(BaseScanner):
                         member_visit_budget,
                     )
                 return member
-            if not (member.issym() or member.islnk()):
-                continue
-            if member.issym() and hardlink_members and root_link.islnk():
+            if member.islnk():
+                has_hardlink = True
+            elif not member.issym():
+                return None
+            elif has_hardlink and root_link.islnk():
                 member_visit_budget[0] = -2
                 return None
-            if member.islnk():
-                hardlink_members.append(member)
-            linked_member = cls._effective_archive_link_target_member(member, members_by_normalized_name)
-            if linked_member is not None:
-                pending.append(linked_member)
+            member = cls._effective_archive_link_target_member(member, members_by_normalized_name)
         return None
 
     @classmethod
@@ -2241,7 +2131,7 @@ class NemoScanner(BaseScanner):
                 member_visit_budget[0] = -2
                 return None
             if cls._tar_member_materializes_file_content(archive_member):
-                terminal_name = cls._resolve_symlink_terminal_name(
+                terminal_name = cls._resolve_archive_path_through_symlinks(
                     member_name,
                     symlink_targets,
                     member_visit_budget,
@@ -2253,7 +2143,7 @@ class NemoScanner(BaseScanner):
         observed_name = cls._normalize_safe_archive_member_name(observed_link.name)
         if observed_name is None:
             return None
-        terminal_name = cls._resolve_symlink_terminal_name(observed_name, symlink_targets, member_visit_budget)
+        terminal_name = cls._resolve_archive_path_through_symlinks(observed_name, symlink_targets, member_visit_budget)
         if terminal_name is None:
             return None
         return content_by_name.get(terminal_name)
@@ -2499,44 +2389,13 @@ class NemoScanner(BaseScanner):
         member_visit_budget: list[int],
     ) -> bool:
         """Return whether a symlink path currently traverses a candidate name."""
-        normalized_candidate = cls._normalize_safe_archive_member_name(candidate_name)
-        current_name = cls._normalize_safe_archive_member_name(start_name)
-        if normalized_candidate is None or current_name is None:
+        candidate = cls._normalize_safe_archive_member_name(candidate_name)
+        if candidate is None:
             return False
-        seen: set[str] = set()
-        while current_name not in seen:
-            if current_name == normalized_candidate:
-                return True
-            seen.add(current_name)
-            if not symlink_targets:
-                return False
-            components = current_name.split("/")
-            if not cls._consume_archive_prefix_probe_budget(
-                components,
-                len(components),
-                member_visit_budget,
-            ):
-                return False
-            for length in range(len(components), 0, -1):
-                prefix = "/".join(components[:length])
-                target_name = symlink_targets.get(prefix)
-                if target_name is None:
-                    continue
-                if prefix == normalized_candidate:
-                    return True
-                suffix = "/".join(components[length:])
-                redirected_name = target_name if not suffix else posixpath.join(target_name, suffix)
-                if posixpath.normpath(redirected_name) == ".":
-                    current_name = "."
-                    break
-                normalized_redirected = cls._normalize_safe_archive_member_name(redirected_name)
-                if normalized_redirected is None:
-                    return False
-                current_name = normalized_redirected
-                break
-            else:
-                return False
-        return False
+        resolved = cls._resolve_archive_path_through_symlinks(
+            start_name, symlink_targets, member_visit_budget, stop_at=candidate
+        )
+        return resolved == candidate
 
     @classmethod
     def _resolve_hardlink_fallback_member(
@@ -2566,17 +2425,6 @@ class NemoScanner(BaseScanner):
         return None
 
     @classmethod
-    def _resolve_symlink_at_destination(cls, symlink: tarfile.TarInfo, destination_name: str) -> str | None:
-        """Resolve a fallback symlink relative to the path where TAR installs it."""
-        linkname = symlink.linkname.replace("\\", "/")
-        if is_absolute_archive_path(linkname):
-            return None
-        candidate = posixpath.join(posixpath.dirname(destination_name), linkname)
-        if posixpath.normpath(candidate) == ".":
-            return "."
-        return cls._normalize_safe_archive_member_name(candidate)
-
-    @classmethod
     def _path_resolves_to_hardlink_inode(
         cls,
         member_name: str,
@@ -2591,20 +2439,6 @@ class NemoScanner(BaseScanner):
             member_visit_budget,
         )
         return terminal_name is not None and terminal_name in active_names
-
-    @classmethod
-    def _resolve_symlink_terminal_name(
-        cls,
-        member_name: str,
-        symlink_targets: dict[str, str],
-        member_visit_budget: list[int],
-    ) -> str | None:
-        """Resolve a safe extracted symlink chain to its terminal pathname."""
-        return cls._resolve_archive_path_through_symlinks(
-            member_name,
-            symlink_targets,
-            member_visit_budget,
-        )
 
     @classmethod
     def _effective_archive_link_target_member(
@@ -2674,86 +2508,92 @@ class NemoScanner(BaseScanner):
             ),
         )
 
-    def _scan_checkpoint_member(
+    def _scan_nested_member(
         self,
         tar: tarfile.TarFile,
         member: tarfile.TarInfo,
         archive_path: str,
         result: ScanResult,
         *,
-        entry_name: str | None = None,
+        entry_name: str,
+        reference: tuple[str, str] | None = None,
     ) -> None:
-        """Run existing nested scanners over small NeMo checkpoint members."""
+        """Scan a checkpoint or a config reference, keeping provenance for either route."""
         if _tar_shared_scan_budget_exhausted(self.config):
             return
 
-        report_entry = entry_name or member.name
+        kind = "checkpoint" if reference is None else "referenced"
+        source = {"source_entry": member.name}
+        if reference is not None:
+            source.update(config_file=reference[0], config_path=reference[1])
+
+        def incomplete(reason: str, message: str, **details: Any) -> None:
+            self._mark_inconclusive_scan_result(
+                result,
+                reason=reason,
+                check_name="NeMo Checkpoint Nested Scan",
+                message=message,
+                location=f"{archive_path}:{entry_name}",
+                details={"entry": entry_name, **source, **details},
+            )
+
         max_scan_bytes = self._normalize_positive_int_config(
             self.config.get("max_nemo_checkpoint_scan_bytes"),
             NEMO_MAX_CHECKPOINT_SCAN_BYTES,
         )
         if member.size > max_scan_bytes:
-            self._mark_inconclusive_scan_result(
-                result,
-                reason="nemo_checkpoint_scan_skipped_size_limit",
-                check_name="NeMo Checkpoint Nested Scan",
-                message=f"Checkpoint member exceeds nested scan limit: {report_entry}",
-                location=f"{archive_path}:{report_entry}",
-                details={
-                    "entry": report_entry,
-                    "source_entry": member.name,
-                    "size_bytes": member.size,
-                    "max_scan_bytes": max_scan_bytes,
-                },
+            incomplete(
+                "nemo_checkpoint_scan_skipped_size_limit",
+                f"{kind.capitalize()} member exceeds nested scan limit: {entry_name}",
+                size_bytes=member.size,
+                max_scan_bytes=max_scan_bytes,
             )
             return
 
-        extracted_path = self._extract_member_to_tempfile(tar, member, suffix_source=report_entry)
+        extracted_path = self._extract_member_to_tempfile(tar, member, suffix_source=entry_name)
         if extracted_path is None:
-            self._mark_inconclusive_scan_result(
-                result,
-                reason="nemo_checkpoint_extract_failed",
-                check_name="NeMo Checkpoint Nested Scan",
-                message=f"Could not extract checkpoint member for nested scan: {report_entry}",
-                location=f"{archive_path}:{report_entry}",
-                details={"entry": report_entry, "source_entry": member.name},
+            incomplete(
+                "nemo_checkpoint_extract_failed", f"Could not extract {kind} member for nested scan: {entry_name}"
             )
             return
 
         try:
             nested_config = dict(self.config)
             nested_config.pop(TAR_SOURCE_SIZE_LIMIT_CONFIG_KEY, None)
-            scanner = _get_nested_scanner_for_file(extracted_path, config=nested_config)
-            if scanner is None:
-                self._mark_inconclusive_scan_result(
-                    result,
-                    reason="nemo_checkpoint_no_nested_scanner",
-                    check_name="NeMo Checkpoint Nested Scan",
-                    message=f"No nested scanner available for checkpoint member: {report_entry}",
-                    location=f"{archive_path}:{report_entry}",
-                    details={"entry": report_entry, "source_entry": member.name},
-                )
-                return
+            # References can point to arbitrary artifacts and require content-based dispatch.
+            if reference is not None:
+                from .archive_dispatch import scan_nested_file
 
-            try:
-                nested_result = scanner.scan(extracted_path)
-            except Exception as exc:
-                self._mark_inconclusive_scan_result(
-                    result,
-                    reason="nemo_checkpoint_nested_scan_failed",
-                    check_name="NeMo Checkpoint Nested Scan",
-                    message=f"Nested scan failed for checkpoint member {report_entry}: {exc!s}",
-                    location=f"{archive_path}:{report_entry}",
-                    details={
-                        "entry": report_entry,
-                        "source_entry": member.name,
-                        "nested_scanner": scanner.name,
-                        "exception_type": type(exc).__name__,
-                    },
-                )
-                return
+                try:
+                    nested_result = scan_nested_file(extracted_path, config=nested_config)
+                except Exception as exc:
+                    incomplete(
+                        "nemo_referenced_nested_scan_failed",
+                        f"Nested scan failed for referenced member {entry_name}: {exc!s}",
+                        exception_type=type(exc).__name__,
+                        exception_message=str(exc),
+                    )
+                    return
+            else:
+                scanner = _get_nested_scanner_for_file(extracted_path, config=nested_config)
+                if scanner is None:
+                    incomplete(
+                        "nemo_checkpoint_no_nested_scanner",
+                        f"No nested scanner available for checkpoint member: {entry_name}",
+                    )
+                    return
+                try:
+                    nested_result = scanner.scan(extracted_path)
+                except Exception as exc:
+                    incomplete(
+                        "nemo_checkpoint_nested_scan_failed",
+                        f"Nested scan failed for checkpoint member {entry_name}: {exc!s}",
+                        nested_scanner=scanner.name,
+                        exception_type=type(exc).__name__,
+                    )
+                    return
 
-            self._merge_nested_security_findings(result, nested_result, extracted_path, archive_path, report_entry)
+            self._merge_nested_security_findings(result, nested_result, extracted_path, archive_path, entry_name)
             critical_issues = [
                 issue
                 for issue in nested_result.issues
@@ -2764,15 +2604,16 @@ class NemoScanner(BaseScanner):
                 self._add_checkpoint_deserialization_check(
                     result,
                     archive_path=archive_path,
-                    entry=report_entry,
+                    entry=entry_name,
                     nested_scanner=nested_result.scanner_name,
                     critical_issues=critical_issues,
+                    extra_details=source if reference is not None else None,
                 )
         finally:
             try:
                 os.unlink(extracted_path)
             except OSError:
-                logger.debug("Failed to remove temporary NeMo checkpoint scan file: %s", extracted_path)
+                logger.debug("Failed to remove temporary NeMo %s scan file: %s", kind, extracted_path)
 
     def _scan_config_referenced_member(
         self,
@@ -2813,102 +2654,10 @@ class NemoScanner(BaseScanner):
         if not member.isfile():
             return False
 
-        max_scan_bytes = self._normalize_positive_int_config(
-            self.config.get("max_nemo_checkpoint_scan_bytes"),
-            NEMO_MAX_CHECKPOINT_SCAN_BYTES,
+        self._scan_nested_member(
+            tar, member, archive_path, result, entry_name=referenced_member_name, reference=(config_file, config_path)
         )
-        if member.size > max_scan_bytes:
-            self._mark_inconclusive_scan_result(
-                result,
-                reason="nemo_checkpoint_scan_skipped_size_limit",
-                check_name="NeMo Checkpoint Nested Scan",
-                message=f"Referenced member exceeds nested scan limit: {referenced_member_name}",
-                location=f"{archive_path}:{referenced_member_name}",
-                details={
-                    "entry": referenced_member_name,
-                    "source_entry": member.name,
-                    "config_file": config_file,
-                    "config_path": config_path,
-                    "size_bytes": member.size,
-                    "max_scan_bytes": max_scan_bytes,
-                },
-            )
-            return True
-
-        extracted_path = self._extract_member_to_tempfile(tar, member, suffix_source=referenced_member_name)
-        if extracted_path is None:
-            self._mark_inconclusive_scan_result(
-                result,
-                reason="nemo_checkpoint_extract_failed",
-                check_name="NeMo Checkpoint Nested Scan",
-                message=f"Could not extract referenced member for nested scan: {referenced_member_name}",
-                location=f"{archive_path}:{referenced_member_name}",
-                details={
-                    "entry": referenced_member_name,
-                    "source_entry": member.name,
-                    "config_file": config_file,
-                    "config_path": config_path,
-                },
-            )
-            return True
-
-        try:
-            from .archive_dispatch import scan_nested_file
-
-            try:
-                nested_config = dict(self.config)
-                nested_config.pop(TAR_SOURCE_SIZE_LIMIT_CONFIG_KEY, None)
-                nested_result = scan_nested_file(extracted_path, config=nested_config)
-            except Exception as exc:
-                self._mark_inconclusive_scan_result(
-                    result,
-                    reason="nemo_referenced_nested_scan_failed",
-                    check_name="NeMo Checkpoint Nested Scan",
-                    message=f"Nested scan failed for referenced member {referenced_member_name}: {exc!s}",
-                    location=f"{archive_path}:{referenced_member_name}",
-                    details={
-                        "entry": referenced_member_name,
-                        "source_entry": member.name,
-                        "config_file": config_file,
-                        "config_path": config_path,
-                        "exception_type": type(exc).__name__,
-                        "exception_message": str(exc),
-                    },
-                )
-                return True
-
-            self._merge_nested_security_findings(
-                result,
-                nested_result,
-                extracted_path,
-                archive_path,
-                referenced_member_name,
-            )
-            critical_issues = [
-                issue
-                for issue in nested_result.issues
-                if issue.severity == IssueSeverity.CRITICAL
-                and self._is_nested_checkpoint_deserialization_issue(issue, nested_result.scanner_name)
-            ]
-            if critical_issues:
-                self._add_checkpoint_deserialization_check(
-                    result,
-                    archive_path=archive_path,
-                    entry=referenced_member_name,
-                    nested_scanner=nested_result.scanner_name,
-                    critical_issues=critical_issues,
-                    extra_details={
-                        "config_file": config_file,
-                        "config_path": config_path,
-                        "source_entry": member.name,
-                    },
-                )
-            return True
-        finally:
-            try:
-                os.unlink(extracted_path)
-            except OSError:
-                logger.debug("Failed to remove temporary NeMo referenced scan file: %s", extracted_path)
+        return True
 
     @staticmethod
     def _merge_nested_security_findings(
@@ -2984,29 +2733,9 @@ class NemoScanner(BaseScanner):
             )
             result.issues.append(issue)
 
-    @classmethod
-    def _collect_nemo_member_references(
-        cls,
-        config: Any,
-        path_prefix: str = "",
-    ) -> list[tuple[str, str]]:
-        """Collect internal `nemo:` artifact references from a parsed config."""
-        collected: list[tuple[str, str]] = []
-        for config_path, value, _parent, _key in cls._iter_config_nodes(config, path_prefix=path_prefix):
-            if not isinstance(value, str):
-                continue
-            member_name = cls._extract_nemo_member_reference(value)
-            if member_name is not None:
-                collected.append((config_path or "$", member_name))
-
-        return collected
-
-    @classmethod
+    @staticmethod
     def _iter_config_nodes(
-        cls,
         config: Any,
-        *,
-        path_prefix: str = "",
     ) -> Iterator[tuple[str, Any, dict[Any, Any] | None, Any]]:
         """Yield parsed config nodes while bounding depth, work, and YAML alias cycles."""
         visited_nodes = 0
@@ -3071,7 +2800,7 @@ class NemoScanner(BaseScanner):
                         child_path = _append_config_path(config_path, f"[{index}]")
                         yield from walk(child_value, child_path, depth + 1, child_ancestors, None, index)
 
-        yield from walk(config, path_prefix, 0, frozenset(), None, None)
+        yield from walk(config, "", 0, frozenset(), None, None)
 
     @staticmethod
     def _extract_nemo_member_reference(value: str) -> str | None:
@@ -3201,32 +2930,6 @@ class NemoScanner(BaseScanner):
                 "in the .nemo archive. Vulnerable NeMo loaders may deserialize these checkpoints during model load."
             ),
         )
-
-    def _check_hydra_targets(
-        self,
-        config: Any,
-        config_name: str,
-        archive_path: str,
-        result: ScanResult,
-        path_prefix: str = "",
-    ) -> None:
-        """Check _target_ values in Hydra config within shared traversal bounds."""
-        helper_scan_state: dict[str, Any] = {
-            "remaining": _HYDRA_DYNAMIC_CONFIG_SCAN_NODES,
-            "expanded_containers": set(),
-        }
-        for config_path, value, parent, key in self._iter_config_nodes(config, path_prefix=path_prefix):
-            if key == "_target_" and isinstance(value, str):
-                self._evaluate_target(
-                    value,
-                    config_path,
-                    config_name,
-                    archive_path,
-                    result,
-                    parent,
-                    helper_scan_state,
-                    config,
-                )
 
     def _evaluate_target(
         self,

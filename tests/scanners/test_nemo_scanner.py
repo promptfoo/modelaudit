@@ -2019,19 +2019,19 @@ class TestNemoArchiveVulnerabilityCoverage:
         def track_replay(
             cls: type[NemoScanner],
             archive_members: list[tarfile.TarInfo],
+            members_by_normalized_name: dict[str, list[tarfile.TarInfo]],
             member_visit_budget: list[int],
             *,
-            additional_loaded_member_names: set[str] | None = None,
-            include_default_loaded_member_names: bool = True,
+            referenced_member_names: set[str] | None = None,
         ) -> bool:
             _ = cls
-            if additional_loaded_member_names is not None:
-                scoped_replays.append(set(additional_loaded_member_names))
+            if referenced_member_names is not None:
+                scoped_replays.append(set(referenced_member_names))
             return original_replay(
                 archive_members,
+                members_by_normalized_name,
                 member_visit_budget,
-                additional_loaded_member_names=additional_loaded_member_names,
-                include_default_loaded_member_names=include_default_loaded_member_names,
+                referenced_member_names=referenced_member_names,
             )
 
         monkeypatch.setattr(NemoScanner, "_archive_has_link_mediated_loaded_path", classmethod(track_replay))
@@ -2044,6 +2044,35 @@ class TestNemoArchiveVulnerabilityCoverage:
 
         assert result.success is True
         assert scoped_replays == [referenced_names]
+
+    def test_repeated_config_references_keep_first_path_and_dispatch_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        counters = _track_nested_work(monkeypatch)
+        path = tmp_path / "aliases.nemo"
+        config = b"first: &ref nemo:weights.bin\nsecond: *ref\nthird: nemo:./weights.bin\n"
+        with _open_nemo_with_root_config(path, config) as tar:
+            _add_tar_bytes(tar, "weights.bin", _build_malicious_pickle())
+
+        result = NemoScanner().scan(str(path))
+
+        assert _single_checkpoint_cve_check(result, "weights.bin").details["config_path"] == "first"
+        assert counters.reference_dispatches == 1
+
+    def test_incomplete_config_keeps_hydra_findings_without_dispatching_partial_references(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        counters = _track_nested_work(monkeypatch)
+        path = tmp_path / "recursive.nemo"
+        config = b"_target_: os.system\nartifact: nemo:weights.bin\ncycle: &loop [*loop]\n"
+        with _open_nemo_with_root_config(path, config) as tar:
+            _add_tar_bytes(tar, "weights.bin", _build_malicious_pickle())
+
+        result = NemoScanner().scan(str(path))
+
+        assert "nemo_config_recursive_alias" in result.metadata["scan_outcome_reasons"]
+        assert any(issue.details.get("cve_id") == "CVE-2025-23304" for issue in result.issues)
+        assert counters.reference_dispatches == 0
 
     def test_config_referenced_checkpoint_suffix_is_not_scanned_twice(self, tmp_path: Path) -> None:
         nemo_path = tmp_path / "referenced-checkpoint.nemo"
