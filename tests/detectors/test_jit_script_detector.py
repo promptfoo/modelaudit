@@ -8401,6 +8401,32 @@ class TestJITScriptDetector:
     def test_scan_model_avoids_stale_tracked_sequence_state(self, body: str) -> None:
         _assert_benign_body_no_builtin(body)
 
+    def test_sparse_concatenation_tracks_callbacks_through_reverse(self) -> None:
+        prefix = "callbacks = ([len] * 4096 + ([eval] + [len]))[::-1]\n    "
+        _assert_eval_body_detected(prefix + "return callbacks[1](value)")
+        _assert_benign_body_no_builtin(prefix + "return callbacks[0](value)")
+
+    def test_conditional_callback_write_and_definite_replacement(self) -> None:
+        prefix = "callbacks = [len]\n    if flag:\n        callbacks[0] = eval\n    "
+        _assert_eval_body_detected(prefix + "return callbacks[0](value)")
+        _assert_benign_body_no_builtin(prefix + "callbacks[0] = len\n    return callbacks[0](value)")
+
+    def test_arithmetic_chain_does_not_revisit_every_prefix(self) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        class CountingVisitor(_DangerousBuiltinCallVisitor):
+            resolutions = 0
+
+            def _resolve_builtin_container(self, node: ast.AST) -> dict[tuple[object, ...], str | None]:
+                self.resolutions += 1
+                return super()._resolve_builtin_container(node)
+
+        visitor = CountingVisitor({"eval"})
+        terms = 12
+        expression = ast.parse(" + ".join(["1"] * terms), mode="eval").body
+        assert visitor._resolve_builtin_container(expression) == {}
+        assert visitor.resolutions <= 2 * terms
+
     @pytest.mark.parametrize(
         "body",
         [
