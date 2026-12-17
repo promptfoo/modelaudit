@@ -161,19 +161,21 @@ class ScannerRegistry:
 
     def get_scanner_id_for_content_routed_filename(self, path: str) -> str | None:
         """Resolve a scanner from an exact descriptor-owned filename route."""
-        match = self._filename_match(path, Path(path).name, self._candidates())
-        return match[0] if match else None
+        for scanner_id, scanner in self._filename_scanners(Path(path).name, self._candidates()):
+            if scanner.can_handle(path):
+                return scanner_id
+        return None
 
-    def _filename_match(
-        self, path: str, filename: str, candidates: list[tuple[str, dict[str, Any]]]
-    ) -> tuple[str, type[BaseScanner]] | None:
+    def _filename_scanners(
+        self, filename: str, candidates: list[tuple[str, dict[str, Any]]]
+    ) -> Iterator[tuple[str, type[BaseScanner]]]:
+        # Keep can_handle in the caller. An extra frame changes JSON parser limits on Python 3.11.
         filename = filename.lower()
         for scanner_id, info in candidates:
             if self._is_content_routed_filename(filename, info):
                 scanner = self._load_scanner(scanner_id)
-                if scanner and scanner.can_handle(path):
-                    return scanner_id, scanner
-        return None
+                if scanner:
+                    yield scanner_id, scanner
 
     def get_header_format_to_scanner_ids(self) -> dict[str, str]:
         """Return all descriptor-owned header-format routes without loading scanners."""
@@ -285,8 +287,10 @@ class ScannerRegistry:
                     return scanner_class
 
         if probe_failed:
-            match = self._filename_match(path, os.path.basename(path), candidates)
-            return match[1] if match else None
+            for _, scanner in self._filename_scanners(os.path.basename(path), candidates):
+                if scanner.can_handle(path):
+                    return scanner
+            return None
 
         # Some ZIP-backed artifacts intentionally use pickle/checkpoint suffixes.
         # If stricter extension-specific scanners all decline, fall back to the
@@ -332,8 +336,10 @@ class ScannerRegistry:
 
         # Manifest-like config files sometimes intentionally use generic or
         # missing extensions, so keep the descriptor-owned filename fallback.
-        match = self._filename_match(path, os.path.basename(path), candidates)
-        return match[1] if match else None
+        for _, scanner in self._filename_scanners(os.path.basename(path), candidates):
+            if scanner.can_handle(path):
+                return scanner
+        return None
 
     def get_available_scanners(self) -> list[str]:
         """Get list of available scanner IDs"""
