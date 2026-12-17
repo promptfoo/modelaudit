@@ -363,7 +363,10 @@ def _to_issue_severity(severity: Severity) -> IssueSeverity:
 def _should_suppress_parse_failure_escalation(report: PickleReport) -> bool:
     """Keep known benign malformed tails as INFO while preserving fail-closed truncation."""
     end = report.metadata.get("first_pickle_end_pos")
-    if report.has_security_findings or not isinstance(end, int) or end < 0:
+    if report.has_security_findings or not (isinstance(end, int) and end >= 0):
+        return False
+    # A subclass can override the comparison. Check the integer itself, excluding proxy objects.
+    if issubclass(type(end), int) and int.__lt__(end, 0):
         return False
     extension = Path(str.removesuffix(report.source, " (decompressed)")).suffix.lower()
     if extension not in {".bin", ".pkl", ".pickle", ".joblib", ".dill"}:

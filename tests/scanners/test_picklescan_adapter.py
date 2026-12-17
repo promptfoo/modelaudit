@@ -2042,3 +2042,25 @@ def _assert_incomplete_report_not_cached(report: PickleReport, reason: str) -> N
     assert result.metadata["scan_outcome_reasons"] == [reason]
     assert result.metadata["analysis_incomplete"] is True
     assert should_cache_scan_result(result.to_dict()) is False
+
+
+def test_tail_suppression_requires_a_nonnegative_pickle_boundary() -> None:
+    class UnknownOffset(int):
+        def __lt__(self, other: int, /) -> bool:
+            return False
+
+        def __ge__(self, other: int, /) -> bool:
+            return False
+
+    class AlwaysPositive(int):
+        def __ge__(self, other: int, /) -> bool:
+            return True
+
+    for end in (UnknownOffset(-1), UnknownOffset(19), AlwaysPositive(-1)):
+        report = _parse_incomplete_report(
+            "padding.pkl",
+            position=20,
+            exception_message="at position 20, opcode b'\\x00' unknown",
+            metadata={"first_pickle_end_pos": end, "import_references": []},
+        )
+        _assert_untrusted_tail_warning(report)

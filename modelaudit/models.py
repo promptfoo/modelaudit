@@ -601,7 +601,7 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
     success: bool = Field(default=True, description="Whether the scan completed successfully")
 
     def _add_scanner_name(self, name: str) -> None:
-        if name and name != "unknown" and name not in self.scanner_names:
+        if name and name not in self.scanner_names and name != "unknown":
             self.scanner_names.append(name)
 
     def aggregate_scan_result(self, results: "dict[str, Any] | ModelAuditResultModel") -> None:
@@ -658,14 +658,17 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
         for path, metadata in results_dict.get("file_metadata", {}).items():
             self.file_metadata[path] = _file_metadata_from_report(metadata) if isinstance(metadata, dict) else metadata
 
+        # A deferred report can refresh the destination while resolving the second field.
+        merged_names: list[str] = []
         for key in ("scanners", "scanner_names"):
             names = results_dict.get(key)
             if isinstance(names, str):
-                self._add_scanner_name(names)
+                merged_names.append(names)
             elif isinstance(names, (list, tuple, set)):
                 strings = [name for name in names if isinstance(name, str)]
-                for scanner in sorted(strings) if isinstance(names, set) else strings:
-                    self._add_scanner_name(scanner)
+                merged_names.extend(sorted(strings) if isinstance(names, set) else strings)
+        for scanner in merged_names:
+            self._add_scanner_name(scanner)
 
         # Merge content_hash if present (for streaming mode)
         if "content_hash" in results_dict and results_dict["content_hash"] is not None:

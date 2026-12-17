@@ -267,6 +267,19 @@ class TestModelAuditResultModel:
         assert result.failed_checks == 1
         assert result.checks[0].severity is IssueSeverity.CRITICAL
 
+    def test_aggregate_scanner_names_after_resolving_both_fields(self) -> None:
+        result = create_initial_audit_result()
+
+        class DeferredReport(dict[str, Any]):
+            def get(self, key: str, default: Any = None) -> Any:
+                if key == "scanner_names":
+                    result.scanner_names = ["plugin"]
+                return super().get(key, default)
+
+        report = DeferredReport(files_scanned=1, scanners=["pickle", "onnx"], scanner_names="safetensors")
+        result.aggregate_scan_result(report)
+        assert result.scanner_names == ["plugin", "pickle", "onnx", "safetensors"]
+
     def test_aggregate_scanner_names(self) -> None:
         """Test scanner names are tracked."""
         result = create_initial_audit_result()

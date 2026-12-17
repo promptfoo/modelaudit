@@ -318,7 +318,10 @@ def _create_results(
                 }
             }
             if issue.details and "line" in issue.details:
-                physical["region"] = {"startLine": issue.details["line"], "startColumn": issue.details.get("column", 1)}
+                physical["region"] = {
+                    "startLine": issue.details.get("line", 1),
+                    "startColumn": issue.details.get("column", 1),
+                }
             result["locations"].append({"physicalLocation": physical})
 
         properties.pop("rule_code", None)

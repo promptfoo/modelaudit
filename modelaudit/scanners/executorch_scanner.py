@@ -1072,9 +1072,9 @@ class ExecuTorchScanner(BaseScanner):
         if isinstance(supplemental_scanners, list):
             supplemental_scanners.append("pytorch_binary")
 
-    def _prepare_members(
-        self, result: ScanResult, path: str, archive: zipfile.ZipFile, archive_entries: list[zipfile.ZipInfo]
-    ) -> tuple[list[zipfile.ZipInfo], bool]:
+    def _safe_members(
+        self, result: ScanResult, path: str, archive_entries: list[zipfile.ZipInfo]
+    ) -> list[zipfile.ZipInfo]:
         """Filter archive members before opening any pickle streams."""
         safe_entries: list[zipfile.ZipInfo] = []
         temp_base = os.path.join(tempfile.gettempdir(), "extract")
@@ -1096,7 +1096,11 @@ class ExecuTorchScanner(BaseScanner):
 
         self._add_python_entry_checks(result, path, safe_entries)
         self._check_zip_aggregate_size(result, path, all_entries=archive_entries, safe_entries=safe_entries)
-        pickle_entries = self._discover_pickle_entries(archive, safe_entries, result)
+        return safe_entries
+
+    def _apply_pickle_budgets(
+        self, result: ScanResult, path: str, pickle_entries: list[zipfile.ZipInfo]
+    ) -> tuple[list[zipfile.ZipInfo], bool]:
         result.metadata["pickle_files"] = [entry.filename for entry in pickle_entries]
         pickle_entries, member_skipped = self._check_pickle_member_budgets(result, path, pickle_entries)
         pickle_entries, aggregate_skipped = self._limit_pickle_entries_to_aggregate_budget(result, pickle_entries)
@@ -1173,10 +1177,12 @@ class ExecuTorchScanner(BaseScanner):
                         if not self._check_zip_entry_count(result, path, len(archive_entries), pre_open=False):
                             return result
 
-                        pickle_entries, pickle_coverage_incomplete = self._prepare_members(
-                            result, path, z, archive_entries
+                        safe_entries = self._safe_members(result, path, archive_entries)
+                        # Keep discovery and scan_stream at their original depth for recursion-limited analysis.
+                        pickle_entries = self._discover_pickle_entries(z, safe_entries, result)
+                        pickle_entries, pickle_coverage_incomplete = self._apply_pickle_budgets(
+                            result, path, pickle_entries
                         )
-                        # Keep scan_stream at its original depth for recursion-limited source analysis.
                         bytes_scanned = 0
                         failed_count = 0
                         pickle_member_failures: list[dict[str, Any]] = []

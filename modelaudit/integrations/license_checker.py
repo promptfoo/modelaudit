@@ -433,6 +433,8 @@ def check_commercial_use_warnings(scan_results: Any, *, strict: bool = False) ->
     )
 
     file_metadata = scan_results.get("file_metadata", {})
+    # Nested multiprocessing proxies support keys() even when iteration is unavailable.
+    paths = list(file_metadata.keys())
     # Preserve completed (possibly empty) scans without rereading headers.
     license_info_by_path = {}
     known_non_dataset_paths = set()
@@ -446,13 +448,13 @@ def check_commercial_use_warnings(scan_results: Any, *, strict: bool = False) ->
         if info is not None:
             license_info_by_path[path] = info
     unlicensed_datasets = detect_unlicensed_datasets(
-        list(file_metadata), license_info_by_path=license_info_by_path, known_non_dataset_paths=known_non_dataset_paths
+        paths, license_info_by_path=license_info_by_path, known_non_dataset_paths=known_non_dataset_paths
     )
 
     dataset_files = []
     pickle_files = []
     for file_path in unlicensed_datasets:
-        if len(file_metadata) == 1:
+        if len(paths) == 1:
             # Only report a single candidate when it is substantial.
             try:
                 if os.path.getsize(file_path) <= 100 * 1024:

@@ -5,6 +5,7 @@ import os
 import pickle
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -582,6 +583,17 @@ def _license_results(file_path: str, **license_info: object) -> dict[str, object
 
 class TestCommercialUseWarnings:
     """Test commercial use warnings."""
+
+    def test_file_metadata_proxy(self, tmp_path: Path) -> None:
+        # Simulate a nested DictProxy without starting a multiprocessing manager.
+        path = str(tmp_path / "book.csv")
+        metadata = {path: {"license_info": [{"commercial_allowed": False}]}}
+        proxy = SimpleNamespace(keys=metadata.keys, items=metadata.items)
+        [warning] = check_commercial_use_warnings({"file_metadata": proxy}, strict=True)
+        assert warning["severity"] == "error"
+        assert warning["details"]["files"] == [path]
+        metadata[path]["license_info"].clear()
+        assert check_commercial_use_warnings({"file_metadata": proxy}) == []
 
     def test_agpl_detection(self, tmp_path: Path) -> None:
         path = str(tmp_path / "component.py")

@@ -428,6 +428,28 @@ class TestCreateRun:
 class TestCreateResults:
     """Tests for _create_results function."""
 
+    def test_region_lookup_materializes_line_and_coverage(self) -> None:
+        result = create_initial_audit_result()
+        result.files_scanned = 1
+        path = "weights.pkl"
+
+        class LazyDetails(dict[str, Any]):
+            def get(self, key: str, default: Any = None) -> Any:
+                if key == "line":
+                    self[key] = 84
+                    result.file_metadata[path] = FileMetadataModel(scan_outcome="inconclusive")
+                return super().get(key, default)
+
+        issue = Issue(message="Location", severity=IssueSeverity.INFO, location=path)
+        result.issues = [issue.model_copy(update={"details": LazyDetails(line=1, column=3)})]
+
+        (run,) = json.loads(format_sarif_output(result, [path]))["runs"]
+        (invocation,) = run["invocations"]
+        assert invocation["executionSuccessful"] is False
+        assert invocation["exitCode"] == 2
+        (row,) = run["results"]
+        assert row["locations"][0]["physicalLocation"]["region"] == {"startLine": 84, "startColumn": 3}
+
     def test_result_properties_prefer_issue_identity_fields(self) -> None:
         """Canonical issue identity fields should override stale details."""
         issue = Issue(
