@@ -6,10 +6,10 @@ import ast
 import math
 import re
 import shlex
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from types import EllipsisType
-from typing import TYPE_CHECKING, BinaryIO, Literal
+from typing import TYPE_CHECKING, BinaryIO, Literal, overload
 
 from ._archive_outcomes import mark_archive_scan_incomplete
 from .base import IssueSeverity
@@ -46,28 +46,12 @@ _PYTHON_ARCHIVE_MEMBER_SUFFIXES = (".py", ".pyw")
 _PYTHON_SHEBANG_COMMAND_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?w?|pypy(?:\d+(?:\.\d+)*)?)$")
 _ENV_SHEBANG_OPTIONS_WITH_ARGUMENT = frozenset({"-u", "--unset", "-C", "--chdir"})
 _OS_PROCESS_EXECUTION_CALLS = frozenset(
-    {
-        "os.execl",
-        "os.execle",
-        "os.execlp",
-        "os.execlpe",
-        "os.execv",
-        "os.execve",
-        "os.execvp",
-        "os.execvpe",
-        "os.popen",
-        "os.posix_spawn",
-        "os.posix_spawnp",
-        "os.spawnl",
-        "os.spawnle",
-        "os.spawnlp",
-        "os.spawnlpe",
-        "os.spawnv",
-        "os.spawnve",
-        "os.spawnvp",
-        "os.spawnvpe",
-        "os.startfile",
-        "os.system",
+    {"os.popen", "os.posix_spawn", "os.posix_spawnp", "os.startfile", "os.system"}
+    | {
+        f"os.{action}{args}{suffix}"
+        for action in ("exec", "spawn")
+        for args in ("l", "v")
+        for suffix in ("", "e", "p", "pe")
     }
 )
 _ASYNCIO_PROCESS_EXECUTION_CALLS = frozenset(
@@ -94,60 +78,23 @@ _RUNPY_CODE_EXECUTION_CALLS = frozenset(
         "runpy.run_path",
     }
 )
-_WEBBROWSER_LAUNCH_CALLS = frozenset(
-    {
-        "webbrowser.open",
-        "webbrowser.open_new",
-        "webbrowser.open_new_tab",
-    }
-)
 _WEBBROWSER_CONTROLLER_FACTORIES = frozenset({"webbrowser.get"})
 _WEBBROWSER_CONTROLLER_LAUNCH_METHODS = frozenset({"open", "open_new", "open_new_tab"})
+_WEBBROWSER_LAUNCH_CALLS = frozenset(f"webbrowser.{method}" for method in _WEBBROWSER_CONTROLLER_LAUNCH_METHODS)
 _CTYPES_LIBRARY_LOADER_INSTANCE_ROOT = "ctypes.LibraryLoader.__instance__"
 _CTYPES_DYNAMIC_LIBRARY_NAME = "<dynamic>"
-_CTYPES_LIBRARY_LOADER_OBJECTS = frozenset(
-    {
-        _CTYPES_LIBRARY_LOADER_INSTANCE_ROOT,
-        "ctypes.cdll",
-        "ctypes.oledll",
-        "ctypes.pydll",
-        "ctypes.windll",
-    }
-)
+_CTYPES_MODULE_LOADERS = frozenset({"ctypes.cdll", "ctypes.oledll", "ctypes.pydll", "ctypes.windll"})
+_CTYPES_LIBRARY_LOADER_OBJECTS = _CTYPES_MODULE_LOADERS | {_CTYPES_LIBRARY_LOADER_INSTANCE_ROOT}
 _CTYPES_LIBRARY_LOADER_DISPLAY_ROOTS = {_CTYPES_LIBRARY_LOADER_INSTANCE_ROOT: "ctypes.LibraryLoader"}
 _CTYPES_LIBRARY_LOADER_NON_LOADING_ATTRIBUTES = frozenset({"_FuncPtr", "_dlltype", "_handle", "_name"})
 _CTYPES_LIBRARY_LOADER_CONSTRUCTORS = frozenset({"ctypes.LibraryLoader"})
-_CTYPES_LIBRARY_LOADER_TYPES = frozenset(
-    {
-        "ctypes.CDLL",
-        "ctypes.OleDLL",
-        "ctypes.PyDLL",
-        "ctypes.WinDLL",
-    }
-)
-_CTYPES_LIBRARY_LOADER_TYPE_ALIASES = frozenset(
-    f"{loader_root}._dlltype"
-    for loader_root in _CTYPES_LIBRARY_LOADER_OBJECTS
-    if loader_root != _CTYPES_LIBRARY_LOADER_INSTANCE_ROOT
-)
-_CTYPES_LOADER_INIT_KEYWORDS = frozenset({"self", "name", "mode", "handle", "use_errno", "use_last_error", "winmode"})
+_CTYPES_LIBRARY_LOADER_TYPES = frozenset({"ctypes.CDLL", "ctypes.OleDLL", "ctypes.PyDLL", "ctypes.WinDLL"})
+_CTYPES_LIBRARY_LOADER_TYPE_ALIASES = frozenset(f"{loader}._dlltype" for loader in _CTYPES_MODULE_LOADERS)
 _CTYPES_LOADER_INIT_ARGUMENTS = ("self", "name", "mode", "handle", "use_errno", "use_last_error", "winmode")
-_CTYPES_NATIVE_LIBRARY_LOADING_CALLS = frozenset(
-    {
-        "ctypes.CDLL",
-        "ctypes.OleDLL",
-        "ctypes.PyDLL",
-        "ctypes.WinDLL",
-        "ctypes.cdll.__getitem__",
-        "ctypes.cdll.LoadLibrary",
-        "ctypes.oledll.__getitem__",
-        "ctypes.oledll.LoadLibrary",
-        "ctypes.pydll.__getitem__",
-        "ctypes.pydll.LoadLibrary",
-        "ctypes.windll.__getitem__",
-        "ctypes.windll.LoadLibrary",
-    }
-)
+_CTYPES_LOADER_INIT_KEYWORDS = frozenset(_CTYPES_LOADER_INIT_ARGUMENTS)
+_CTYPES_NATIVE_LIBRARY_LOADING_CALLS = _CTYPES_LIBRARY_LOADER_TYPES | {
+    f"{loader}.{method}" for loader in _CTYPES_MODULE_LOADERS for method in ("__getitem__", "LoadLibrary")
+}
 _STATIC_OVERWRITABLE_HIGH_RISK_REFERENCES = (
     _RUNPY_CODE_EXECUTION_CALLS
     | _WEBBROWSER_LAUNCH_CALLS
@@ -180,152 +127,80 @@ _STATIC_OPERATOR_ACCESSOR_HELPER_REFERENCES = frozenset(
     {"operator.attrgetter", "operator.itemgetter", "operator.methodcaller"}
 )
 _STATIC_KNOWN_PRESENT_MODULE_REFERENCES = frozenset({"os.getcwd"})
-_STATIC_CTYPES_LIBRARY_LOADER_CONSTRUCTION_DISPATCH_REFERENCES = frozenset(
-    {"ctypes.LibraryLoader.__new__", "ctypes.LibraryLoader.__init__", "ctypes.LibraryLoader.__setattr__"}
+
+
+def _loader_hooks(*members: str) -> frozenset[str]:
+    return frozenset(f"ctypes.LibraryLoader.{member}" for member in members)
+
+
+# Keep each operation's dispatch surface narrow. A rebinding invalidates the
+# corresponding proof even when a protocol method is invoked implicitly.
+_LOADER_CONSTRUCTION_HOOKS = _loader_hooks("__new__", "__init__", "__setattr__")
+_LOADER_ATTRIBUTE_HOOKS = _loader_hooks("__getattribute__", "__getattr__", "__setattr__")
+_LOADER_EXISTING_ATTRIBUTE_HOOKS = _loader_hooks("__getattribute__")
+_LOADER_ITEM_HOOKS = _LOADER_ATTRIBUTE_HOOKS | _loader_hooks("__getitem__")
+_LOADER_LOAD_LIBRARY_HOOKS = _loader_hooks("__getattribute__", "LoadLibrary")
+_LOADER_MUTATION_HOOKS = _loader_hooks("__setattr__")
+_LOADER_DELETE_HOOKS = _loader_hooks("__delattr__")
+_LOADER_ITEM_STORE_HOOKS = _loader_hooks("__setitem__")
+_LOADER_ITEM_DELETE_HOOKS = _loader_hooks("__delitem__")
+_LOADER_TRUTH_HOOKS = _loader_hooks("__bool__", "__len__")
+_LOADER_CALL_HOOKS = _loader_hooks("__call__")
+_LOADER_ITERATION_HOOKS = _loader_hooks("__iter__", "__getitem__")
+_LOADER_ASYNC_ITERATION_HOOKS = _loader_hooks("__aiter__", "__anext__")
+_LOADER_HASH_HOOKS = _loader_hooks("__hash__")
+_LOADER_MAPPING_EXPANSION_HOOKS = _loader_hooks("keys", "__getitem__")
+_LOADER_FORMAT_HOOKS = _loader_hooks("__format__", "__str__", "__repr__")
+_LOADER_INDEX_HOOKS = _loader_hooks("__index__")
+_LOADER_CONTEXT_HOOKS = _loader_hooks("__enter__", "__exit__")
+_LOADER_ASYNC_CONTEXT_HOOKS = _loader_hooks("__aenter__", "__aexit__")
+_LOADER_AWAIT_HOOKS = _loader_hooks("__await__")
+_LOADER_MRO_HOOKS = _loader_hooks("__mro_entries__")
+_LOADER_MATCH_HOOKS = _loader_hooks("__len__", "__getitem__", "keys", "__eq__")
+
+# Track the union, including protocols which have no dedicated fast path.
+# Binary operators have direct, reflected and in-place forms except divmod.
+_BINARY_OPERATORS = (
+    "add",
+    "sub",
+    "mul",
+    "matmul",
+    "truediv",
+    "floordiv",
+    "mod",
+    "pow",
+    "lshift",
+    "rshift",
+    "and",
+    "xor",
+    "or",
 )
-_STATIC_CTYPES_LIBRARY_LOADER_ATTRIBUTE_DISPATCH_REFERENCES = frozenset(
-    {"ctypes.LibraryLoader.__getattribute__", "ctypes.LibraryLoader.__getattr__", "ctypes.LibraryLoader.__setattr__"}
-)
-_STATIC_CTYPES_LIBRARY_LOADER_EXISTING_ATTRIBUTE_DISPATCH_REFERENCES = frozenset(
-    {"ctypes.LibraryLoader.__getattribute__"}
-)
-_STATIC_CTYPES_LIBRARY_LOADER_ITEM_DISPATCH_REFERENCES = frozenset(
-    {
-        "ctypes.LibraryLoader.__getitem__",
-        "ctypes.LibraryLoader.__getattribute__",
-        "ctypes.LibraryLoader.__getattr__",
-        "ctypes.LibraryLoader.__setattr__",
-    }
-)
-_STATIC_CTYPES_LIBRARY_LOADER_LOAD_LIBRARY_DISPATCH_REFERENCES = frozenset(
-    {"ctypes.LibraryLoader.__getattribute__", "ctypes.LibraryLoader.LoadLibrary"}
-)
-_STATIC_CTYPES_LIBRARY_LOADER_MUTATION_DISPATCH_REFERENCES = frozenset({"ctypes.LibraryLoader.__setattr__"})
-_STATIC_CTYPES_LIBRARY_LOADER_DELETE_DISPATCH_REFERENCES = frozenset({"ctypes.LibraryLoader.__delattr__"})
-_STATIC_CTYPES_LIBRARY_LOADER_ITEM_STORE_DISPATCH_REFERENCES = frozenset({"ctypes.LibraryLoader.__setitem__"})
-_STATIC_CTYPES_LIBRARY_LOADER_ITEM_DELETE_DISPATCH_REFERENCES = frozenset({"ctypes.LibraryLoader.__delitem__"})
-_STATIC_CTYPES_LIBRARY_LOADER_TRUTH_DISPATCH_REFERENCES = frozenset(
-    {"ctypes.LibraryLoader.__bool__", "ctypes.LibraryLoader.__len__"}
-)
-_STATIC_CTYPES_LIBRARY_LOADER_CALL_DISPATCH_REFERENCES = frozenset({"ctypes.LibraryLoader.__call__"})
-_STATIC_CTYPES_LIBRARY_LOADER_GENERIC_PROTOCOL_DISPATCH_REFERENCES = frozenset(
-    {
-        "ctypes.LibraryLoader.__bool__",
-        "ctypes.LibraryLoader.__len__",
-        "ctypes.LibraryLoader.__iter__",
-        "ctypes.LibraryLoader.__aiter__",
-        "ctypes.LibraryLoader.__anext__",
-        "ctypes.LibraryLoader.__reversed__",
-        "ctypes.LibraryLoader.__contains__",
-        "ctypes.LibraryLoader.__eq__",
-        "ctypes.LibraryLoader.__ne__",
-        "ctypes.LibraryLoader.__lt__",
-        "ctypes.LibraryLoader.__le__",
-        "ctypes.LibraryLoader.__gt__",
-        "ctypes.LibraryLoader.__ge__",
-        "ctypes.LibraryLoader.__format__",
-        "ctypes.LibraryLoader.__str__",
-        "ctypes.LibraryLoader.__repr__",
-        "ctypes.LibraryLoader.__hash__",
-        "ctypes.LibraryLoader.__index__",
-        "ctypes.LibraryLoader.__enter__",
-        "ctypes.LibraryLoader.__exit__",
-        "ctypes.LibraryLoader.__aenter__",
-        "ctypes.LibraryLoader.__aexit__",
-        "ctypes.LibraryLoader.__await__",
-        "ctypes.LibraryLoader.__mro_entries__",
-        "ctypes.LibraryLoader.__call__",
-        "ctypes.LibraryLoader.keys",
-        "ctypes.LibraryLoader.__getitem__",
-        "ctypes.LibraryLoader.__setitem__",
-        "ctypes.LibraryLoader.__delitem__",
-        "ctypes.LibraryLoader.__pos__",
-        "ctypes.LibraryLoader.__neg__",
-        "ctypes.LibraryLoader.__invert__",
-        "ctypes.LibraryLoader.__add__",
-        "ctypes.LibraryLoader.__radd__",
-        "ctypes.LibraryLoader.__iadd__",
-        "ctypes.LibraryLoader.__sub__",
-        "ctypes.LibraryLoader.__rsub__",
-        "ctypes.LibraryLoader.__isub__",
-        "ctypes.LibraryLoader.__mul__",
-        "ctypes.LibraryLoader.__rmul__",
-        "ctypes.LibraryLoader.__imul__",
-        "ctypes.LibraryLoader.__matmul__",
-        "ctypes.LibraryLoader.__rmatmul__",
-        "ctypes.LibraryLoader.__imatmul__",
-        "ctypes.LibraryLoader.__truediv__",
-        "ctypes.LibraryLoader.__rtruediv__",
-        "ctypes.LibraryLoader.__itruediv__",
-        "ctypes.LibraryLoader.__floordiv__",
-        "ctypes.LibraryLoader.__rfloordiv__",
-        "ctypes.LibraryLoader.__ifloordiv__",
-        "ctypes.LibraryLoader.__mod__",
-        "ctypes.LibraryLoader.__rmod__",
-        "ctypes.LibraryLoader.__imod__",
-        "ctypes.LibraryLoader.__divmod__",
-        "ctypes.LibraryLoader.__rdivmod__",
-        "ctypes.LibraryLoader.__pow__",
-        "ctypes.LibraryLoader.__rpow__",
-        "ctypes.LibraryLoader.__ipow__",
-        "ctypes.LibraryLoader.__lshift__",
-        "ctypes.LibraryLoader.__rlshift__",
-        "ctypes.LibraryLoader.__ilshift__",
-        "ctypes.LibraryLoader.__rshift__",
-        "ctypes.LibraryLoader.__rrshift__",
-        "ctypes.LibraryLoader.__irshift__",
-        "ctypes.LibraryLoader.__and__",
-        "ctypes.LibraryLoader.__rand__",
-        "ctypes.LibraryLoader.__iand__",
-        "ctypes.LibraryLoader.__xor__",
-        "ctypes.LibraryLoader.__rxor__",
-        "ctypes.LibraryLoader.__ixor__",
-        "ctypes.LibraryLoader.__or__",
-        "ctypes.LibraryLoader.__ror__",
-        "ctypes.LibraryLoader.__ior__",
-    }
-)
-_STATIC_CTYPES_LIBRARY_LOADER_ITERATION_DISPATCH_REFERENCES = frozenset(
-    {"ctypes.LibraryLoader.__iter__", "ctypes.LibraryLoader.__getitem__"}
-)
-_STATIC_CTYPES_LIBRARY_LOADER_ASYNC_ITERATION_DISPATCH_REFERENCES = frozenset(
-    {"ctypes.LibraryLoader.__aiter__", "ctypes.LibraryLoader.__anext__"}
-)
-_STATIC_CTYPES_LIBRARY_LOADER_HASH_DISPATCH_REFERENCES = frozenset({"ctypes.LibraryLoader.__hash__"})
-_STATIC_CTYPES_LIBRARY_LOADER_MAPPING_EXPANSION_DISPATCH_REFERENCES = frozenset(
-    {"ctypes.LibraryLoader.keys", "ctypes.LibraryLoader.__getitem__"}
-)
-_STATIC_CTYPES_LIBRARY_LOADER_FORMAT_DISPATCH_REFERENCES = frozenset(
-    {"ctypes.LibraryLoader.__format__", "ctypes.LibraryLoader.__str__", "ctypes.LibraryLoader.__repr__"}
-)
-_STATIC_CTYPES_LIBRARY_LOADER_INDEX_DISPATCH_REFERENCES = frozenset({"ctypes.LibraryLoader.__index__"})
-_STATIC_CTYPES_LIBRARY_LOADER_CONTEXT_DISPATCH_REFERENCES = frozenset(
-    {"ctypes.LibraryLoader.__enter__", "ctypes.LibraryLoader.__exit__"}
-)
-_STATIC_CTYPES_LIBRARY_LOADER_ASYNC_CONTEXT_DISPATCH_REFERENCES = frozenset(
-    {"ctypes.LibraryLoader.__aenter__", "ctypes.LibraryLoader.__aexit__"}
-)
-_STATIC_CTYPES_LIBRARY_LOADER_AWAIT_DISPATCH_REFERENCES = frozenset({"ctypes.LibraryLoader.__await__"})
-_STATIC_CTYPES_LIBRARY_LOADER_MRO_DISPATCH_REFERENCES = frozenset({"ctypes.LibraryLoader.__mro_entries__"})
-_STATIC_CTYPES_LIBRARY_LOADER_MATCH_DISPATCH_REFERENCES = frozenset(
-    {
-        "ctypes.LibraryLoader.__len__",
-        "ctypes.LibraryLoader.__getitem__",
-        "ctypes.LibraryLoader.keys",
-        "ctypes.LibraryLoader.__eq__",
-    }
-)
-_STATIC_CTYPES_LIBRARY_LOADER_DISPATCH_REFERENCES = (
-    _STATIC_CTYPES_LIBRARY_LOADER_CONSTRUCTION_DISPATCH_REFERENCES
-    | _STATIC_CTYPES_LIBRARY_LOADER_ATTRIBUTE_DISPATCH_REFERENCES
-    | _STATIC_CTYPES_LIBRARY_LOADER_ITEM_DISPATCH_REFERENCES
-    | _STATIC_CTYPES_LIBRARY_LOADER_LOAD_LIBRARY_DISPATCH_REFERENCES
-    | _STATIC_CTYPES_LIBRARY_LOADER_DELETE_DISPATCH_REFERENCES
-    | _STATIC_CTYPES_LIBRARY_LOADER_ITEM_STORE_DISPATCH_REFERENCES
-    | _STATIC_CTYPES_LIBRARY_LOADER_ITEM_DELETE_DISPATCH_REFERENCES
-    | _STATIC_CTYPES_LIBRARY_LOADER_TRUTH_DISPATCH_REFERENCES
-    | _STATIC_CTYPES_LIBRARY_LOADER_CALL_DISPATCH_REFERENCES
-    | _STATIC_CTYPES_LIBRARY_LOADER_GENERIC_PROTOCOL_DISPATCH_REFERENCES
+_LOADER_HOOKS = frozenset[str]().union(
+    _LOADER_CONSTRUCTION_HOOKS,
+    _LOADER_MUTATION_HOOKS,
+    _LOADER_EXISTING_ATTRIBUTE_HOOKS,
+    _LOADER_ATTRIBUTE_HOOKS,
+    _LOADER_ITEM_HOOKS,
+    _LOADER_LOAD_LIBRARY_HOOKS,
+    _LOADER_DELETE_HOOKS,
+    _LOADER_ITEM_STORE_HOOKS,
+    _LOADER_ITEM_DELETE_HOOKS,
+    _LOADER_TRUTH_HOOKS,
+    _LOADER_CALL_HOOKS,
+    _LOADER_ITERATION_HOOKS,
+    _LOADER_ASYNC_ITERATION_HOOKS,
+    _LOADER_HASH_HOOKS,
+    _LOADER_MAPPING_EXPANSION_HOOKS,
+    _LOADER_FORMAT_HOOKS,
+    _LOADER_INDEX_HOOKS,
+    _LOADER_CONTEXT_HOOKS,
+    _LOADER_ASYNC_CONTEXT_HOOKS,
+    _LOADER_AWAIT_HOOKS,
+    _LOADER_MRO_HOOKS,
+    _LOADER_MATCH_HOOKS,
+    _loader_hooks("__reversed__", "__contains__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"),
+    _loader_hooks("__pos__", "__neg__", "__invert__", "__divmod__", "__rdivmod__"),
+    (f"ctypes.LibraryLoader.__{prefix}{op}__" for op in _BINARY_OPERATORS for prefix in ("", "r", "i")),
 )
 _STATIC_UNCERTAIN_MEMBER_PREFIX = "<uncertain>:"
 _STATIC_CANONICAL_MEMBER_PREFIX = "<canonical-member>:"
@@ -346,7 +221,7 @@ _TRACKED_STATIC_MEMBER_REFERENCES = (
     | _STATIC_MUTABLE_BUILTIN_HELPER_REFERENCES
     | _STATIC_CONTEXT_MANAGER_HELPER_REFERENCES
     | _STATIC_OPERATOR_ACCESSOR_HELPER_REFERENCES
-    | _STATIC_CTYPES_LIBRARY_LOADER_DISPATCH_REFERENCES
+    | _LOADER_HOOKS
 )
 _TRACKED_STATIC_MODULE_ROOTS = frozenset(
     reference.partition(".")[0] for reference in _TRACKED_STATIC_MEMBER_REFERENCES if "." in reference
@@ -1036,105 +911,72 @@ def _resolve_static_item_key(
     return False, None
 
 
-def _resolve_static_namespace_update_items(node: ast.AST) -> list[tuple[str, ast.expr]] | None:
-    """Resolve bounded literal mapping updates accepted by dict.update and dict.__ior__."""
-    if isinstance(node, ast.Dict):
-        updates: list[tuple[str, ast.expr]] = []
-        for key, value in zip(node.keys, node.values, strict=True):
-            if key is None:
-                if not isinstance(value, ast.Dict):
-                    return None
-                expanded = _resolve_static_namespace_update_items(value)
-                if expanded is None:
-                    return None
-                updates.extend(expanded)
-            else:
-                resolved_key = _resolve_static_string(key)
-                if resolved_key is None:
-                    return None
-                updates.append((resolved_key, value))
-            if len(updates) > _MAX_STATIC_CONTAINER_UPDATE_ITEMS:
-                return None
-        return updates
-    if isinstance(node, (ast.List, ast.Tuple)):
-        updates = []
-        for element in node.elts:
-            if not isinstance(element, (ast.List, ast.Tuple)) or len(element.elts) != 2:
-                return None
-            resolved_key = _resolve_static_string(element.elts[0])
-            if resolved_key is None:
-                return None
-            updates.append((resolved_key, element.elts[1]))
-            if len(updates) > _MAX_STATIC_CONTAINER_UPDATE_ITEMS:
-                return None
-        return updates
-    return None
+@overload
+def _resolve_static_updates(node: ast.AST, *, namespace: Literal[True]) -> Sequence[tuple[str, ast.expr]] | None: ...
 
 
-def _resolve_static_container_update_items(node: ast.AST) -> list[tuple[_StaticItemKey, ast.expr]] | None:
-    """Resolve bounded literal mapping updates while preserving non-string keys."""
+@overload
+def _resolve_static_updates(
+    node: ast.AST, *, namespace: bool = False
+) -> Sequence[tuple[_StaticItemKey, ast.expr]] | None: ...
+
+
+def _resolve_static_updates(
+    node: ast.AST, *, namespace: bool = False
+) -> Sequence[tuple[_StaticItemKey, ast.expr]] | None:
+    """Bound literal updates to dicts and namespaces. Namespace keys must resolve to strings."""
+    pairs: Iterable[tuple[ast.expr | None, ast.expr]]
     if isinstance(node, ast.Dict):
-        updates: list[tuple[_StaticItemKey, ast.expr]] = []
-        for key_node, value_node in zip(node.keys, node.values, strict=True):
-            if key_node is None:
-                if not isinstance(value_node, ast.Dict):
-                    return None
-                expanded = _resolve_static_container_update_items(value_node)
-                if expanded is None:
-                    return None
-                updates.extend(expanded)
-            else:
-                key_resolved, key = _resolve_static_item_key(key_node)
-                if not key_resolved:
-                    return None
-                updates.append((key, value_node))
-            if len(updates) > _MAX_STATIC_CONTAINER_UPDATE_ITEMS:
+        pairs = zip(node.keys, node.values, strict=True)
+    elif isinstance(node, (ast.List, ast.Tuple)):
+        if len(node.elts) > _MAX_STATIC_CONTAINER_UPDATE_ITEMS:
+            return None
+        entries: list[tuple[ast.expr, ast.expr]] = []
+        for item in node.elts:
+            if not isinstance(item, (ast.List, ast.Tuple)) or len(item.elts) != 2:
                 return None
-        return updates
-    if isinstance(node, (ast.List, ast.Tuple)):
-        updates = []
-        for element in node.elts:
-            if not isinstance(element, (ast.List, ast.Tuple)) or len(element.elts) != 2:
+            entries.append((item.elts[0], item.elts[1]))
+        pairs = entries
+    else:
+        return None
+
+    updates: list[tuple[_StaticItemKey, ast.expr]] = []
+    for key, value in pairs:
+        if key is None:  # **mapping
+            if not isinstance(value, ast.Dict):
                 return None
-            key_resolved, key = _resolve_static_item_key(element.elts[0])
-            if not key_resolved:
+            expanded = _resolve_static_updates(value, namespace=namespace)
+            if expanded is None:
                 return None
-            updates.append((key, element.elts[1]))
-            if len(updates) > _MAX_STATIC_CONTAINER_UPDATE_ITEMS:
+            updates.extend(expanded)
+        elif namespace:
+            name = _resolve_static_string(key)
+            if name is None:
                 return None
-        return updates
-    return None
+            updates.append((name, value))
+        else:
+            resolved, item_key = _resolve_static_item_key(key)
+            if not resolved:
+                return None
+            updates.append((item_key, value))
+        if len(updates) > _MAX_STATIC_CONTAINER_UPDATE_ITEMS:
+            return None
+    return updates
 
 
 def _encode_operator_accessor_name(prefix: str, *fields: str) -> str:
     return f"{prefix}{''.join(f'{len(field)}:{field}' for field in fields)}"
 
 
-def _decode_operator_accessor_name(name: str, prefix: str, field_count: int) -> tuple[str, ...] | None:
-    if not name.startswith(prefix):
-        return None
-    remainder = name[len(prefix) :]
-    fields: list[str] = []
-    for _index in range(field_count):
-        length_text, separator, value = remainder.partition(":")
-        if not separator or not length_text.isdecimal():
-            return None
-        field_length = int(length_text)
-        if field_length > len(value):
-            return None
-        fields.append(value[:field_length])
-        remainder = value[field_length:]
-    if _strip_dunder_call_suffixes(remainder):
-        return None
-    return tuple(fields)
-
-
-def _decode_operator_accessor_fields(name: str, prefix: str) -> tuple[str, ...] | None:
+def _decode_operator_accessor_fields(name: str, prefix: str, field_count: int | None = None) -> tuple[str, ...] | None:
+    """Decode length-prefixed fields, rejecting invalid arity or trailing data."""
     if not name.startswith(prefix):
         return None
     remainder = name[len(prefix) :]
     fields: list[str] = []
     while remainder and not remainder.startswith(".__call__"):
+        if len(fields) == field_count:
+            return None
         length_text, separator, value = remainder.partition(":")
         if not separator or not length_text.isdecimal():
             return None
@@ -1143,7 +985,7 @@ def _decode_operator_accessor_fields(name: str, prefix: str) -> tuple[str, ...] 
             return None
         fields.append(value[:field_length])
         remainder = value[field_length:]
-    if not fields or _strip_dunder_call_suffixes(remainder):
+    if not fields or (field_count is not None and len(fields) != field_count) or _strip_dunder_call_suffixes(remainder):
         return None
     return tuple(fields)
 
@@ -1227,7 +1069,7 @@ def _decode_operator_itemgetter_key(field: str) -> tuple[bool, _StaticItemKey]:
 def _resolve_static_container_update_names(
     node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> list[tuple[_StaticItemKey, _AliasValue]] | None:
-    literal_updates = _resolve_static_container_update_items(node)
+    literal_updates = _resolve_static_updates(node)
     if literal_updates is not None:
         return [
             (
@@ -1242,7 +1084,7 @@ def _resolve_static_container_update_names(
         return None
     decoded_updates: dict[_StaticItemKey, set[str]] = {}
     for alias in aliases:
-        decoded = _decode_operator_accessor_name(alias, _STATIC_DICT_ITEM_ALIAS_PREFIX, 2)
+        decoded = _decode_operator_accessor_fields(alias, _STATIC_DICT_ITEM_ALIAS_PREFIX, 2)
         if decoded is None:
             continue
         key_resolved, key = _decode_operator_itemgetter_key(decoded[0])
@@ -2090,7 +1932,7 @@ def _resolve_static_container_item_names(
 ) -> tuple[frozenset[str] | None, bool] | None:
     selected_node: ast.AST | None = None
     if isinstance(node, ast.Dict):
-        updates = _resolve_static_container_update_items(node)
+        updates = _resolve_static_updates(node)
         if updates is None:
             return None
         for resolved_key, value_node in reversed(updates):
@@ -2138,12 +1980,12 @@ def _resolve_aliased_container_item_names(
     selected_value_guaranteed = False
     if any(not kind_is_complete for _alias_prefix, kind_is_complete in matching_kinds):
         for alias in container_aliases:
-            decoded = _decode_operator_accessor_name(alias, _STATIC_CONTAINER_POSSIBLE_ITEM_ALIAS_PREFIX, 1)
+            decoded = _decode_operator_accessor_fields(alias, _STATIC_CONTAINER_POSSIBLE_ITEM_ALIAS_PREFIX, 1)
             if decoded is not None and decoded[0]:
                 selected_names.update(_apply_aliases(decoded[0], alias_scopes) or frozenset())
     for alias_prefix, kind_is_complete in matching_kinds:
         for alias in container_aliases:
-            decoded = _decode_operator_accessor_name(alias, alias_prefix, 2)
+            decoded = _decode_operator_accessor_fields(alias, alias_prefix, 2)
             if decoded is None:
                 continue
             decoded_resolved, decoded_key = _decode_operator_itemgetter_key(decoded[0])
@@ -2184,7 +2026,7 @@ def _resolve_literal_container_aliases(
     node: ast.AST, alias_scopes: _AliasScopes, locals_alias: str | None
 ) -> set[str] | None:
     if isinstance(node, ast.Dict):
-        updates = _resolve_static_container_update_items(node)
+        updates = _resolve_static_updates(node)
         if updates is None:
             return None
         aliases = {_STATIC_DICT_COMPLETE_ALIAS}
@@ -2244,7 +2086,7 @@ def _operator_itemgetter_keys(accessor_names: frozenset[str] | None) -> frozense
 def _operator_methodcaller_fields(accessor_names: frozenset[str] | None) -> frozenset[tuple[str, str, str]]:
     fields: set[tuple[str, str, str]] = set()
     for accessor_name in accessor_names or frozenset():
-        decoded = _decode_operator_accessor_name(accessor_name, _OPERATOR_METHODCALLER_ALIAS_PREFIX, 3)
+        decoded = _decode_operator_accessor_fields(accessor_name, _OPERATOR_METHODCALLER_ALIAS_PREFIX, 3)
         if decoded is not None:
             fields.add((decoded[0], decoded[1], decoded[2]))
     return frozenset(fields)
@@ -3094,9 +2936,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def _statically_inert_call_result_names(self, value: ast.AST) -> frozenset[str] | None:
         if not self._is_statically_inert_loader_construction(
             value
-        ) or not self._statically_inert_loader_dispatch_is_canonical(
-            _STATIC_CTYPES_LIBRARY_LOADER_CONSTRUCTION_DISPATCH_REFERENCES
-        ):
+        ) or not self._statically_inert_loader_dispatch_is_canonical(_LOADER_CONSTRUCTION_HOOKS):
             return None
         return frozenset({_STATIC_INERT_CTYPES_LIBRARY_LOADER})
 
@@ -3500,7 +3340,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         for scope in self.alias_scopes:
             scope.pop(dotted_name, None)
 
-    def _apply_static_namespace_updates(self, roots: frozenset[str], updates: list[tuple[str, ast.expr]]) -> None:
+    def _apply_static_namespace_updates(self, roots: frozenset[str], updates: Sequence[tuple[str, ast.expr]]) -> None:
         if self._namespace_mapping_dispatch_is_uncertain(roots):
             self._invalidate_unknown_callable_side_effects()
             return
@@ -3593,7 +3433,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             return frozenset({key})
         positive_indices: set[int] = set()
         for alias in aliases:
-            decoded = _decode_operator_accessor_name(alias, _STATIC_SEQUENCE_ITEM_ALIAS_PREFIX, 2)
+            decoded = _decode_operator_accessor_fields(alias, _STATIC_SEQUENCE_ITEM_ALIAS_PREFIX, 2)
             if decoded is None:
                 continue
             resolved, decoded_key = _decode_operator_itemgetter_key(decoded[0])
@@ -3640,7 +3480,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         )
         updated_aliases = set(aliases)
         for alias in aliases:
-            decoded = _decode_operator_accessor_name(alias, item_prefix, 2)
+            decoded = _decode_operator_accessor_fields(alias, item_prefix, 2)
             if decoded is None:
                 continue
             resolved, decoded_key = _decode_operator_itemgetter_key(decoded[0])
@@ -3684,7 +3524,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         )
         updated_aliases = set(aliases)
         for alias in aliases:
-            decoded = _decode_operator_accessor_name(alias, item_prefix, 2)
+            decoded = _decode_operator_accessor_fields(alias, item_prefix, 2)
             if decoded is None:
                 continue
             resolved, decoded_key = _decode_operator_itemgetter_key(decoded[0])
@@ -3696,7 +3536,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def _static_sequence_items(aliases: frozenset[str]) -> list[frozenset[str]] | None:
         indexed_names: dict[int, set[str]] = {}
         for alias in aliases:
-            decoded = _decode_operator_accessor_name(alias, _STATIC_SEQUENCE_ITEM_ALIAS_PREFIX, 2)
+            decoded = _decode_operator_accessor_fields(alias, _STATIC_SEQUENCE_ITEM_ALIAS_PREFIX, 2)
             if decoded is None:
                 continue
             key_resolved, key = _decode_operator_itemgetter_key(decoded[0])
@@ -3750,7 +3590,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         possible_names: set[str] = set()
         if include_existing_as_possible:
             for alias in aliases:
-                decoded = _decode_operator_accessor_name(alias, item_prefix, 2)
+                decoded = _decode_operator_accessor_fields(alias, item_prefix, 2)
                 if decoded is not None and decoded[1]:
                     possible_names.add(decoded[1])
         if possible_value_node is not None:
@@ -4184,7 +4024,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 }
                 if bound_roots:
                     update_roots = frozenset(bound_roots)
-        positional_updates = _resolve_static_namespace_update_items(update_arguments[0]) if update_arguments else []
+        positional_updates = _resolve_static_updates(update_arguments[0], namespace=True) if update_arguments else []
         if (
             update_roots is not None
             and len(update_arguments) <= 1
@@ -4340,9 +4180,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         target_roots = self._resolve_reference_names(target_node)
         if target_roots is None:
             return False
-        self._invalidate_noncanonical_statically_inert_loader_dispatch(
-            target_node, _STATIC_CTYPES_LIBRARY_LOADER_DELETE_DISPATCH_REFERENCES
-        )
+        self._invalidate_noncanonical_statically_inert_loader_dispatch(target_node, _LOADER_DELETE_HOOKS)
         self._record_deleted_statically_inert_loader_member(target_roots, attr_name)
         target_names = {
             target_name
@@ -4465,7 +4303,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def _visit_truth_test(self, node: ast.AST) -> bool:
         self.visit(node)
         return self._invalidate_noncanonical_module_protocol_use(
-            node, inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_TRUTH_DISPATCH_REFERENCES
+            node, inert_loader_dispatch_references=_LOADER_TRUTH_HOOKS
         )
 
     def _invalidate_noncanonical_module_protocol_use(
@@ -4584,7 +4422,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         if not isinstance(target, (ast.Tuple, ast.List)):
             return
         self._invalidate_noncanonical_module_protocol_use(
-            value, inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_ITERATION_DISPATCH_REFERENCES
+            value, inert_loader_dispatch_references=_LOADER_ITERATION_HOOKS
         )
         if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
             for target_element, value_element in zip(target.elts, value.elts, strict=True):
@@ -4832,7 +4670,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         for decorator in node.decorator_list:
             self.visit(decorator)
             self._invalidate_noncanonical_module_protocol_use(
-                decorator, inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_CALL_DISPATCH_REFERENCES
+                decorator, inert_loader_dispatch_references=_LOADER_CALL_HOOKS
             )
         for default in [*node.args.defaults, *node.args.kw_defaults]:
             if default is not None:
@@ -5409,9 +5247,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def _statically_inert_loader_write_is_safe(
         self, member_name: str, value: ast.AST | None, resolved_value: _AliasValue
     ) -> bool:
-        if not self._statically_inert_loader_dispatch_is_canonical(
-            _STATIC_CTYPES_LIBRARY_LOADER_MUTATION_DISPATCH_REFERENCES
-        ):
+        if not self._statically_inert_loader_dispatch_is_canonical(_LOADER_MUTATION_HOOKS):
             return False
         if resolved_value in {frozenset({"len"}), frozenset({"builtins.len"})}:
             return True
@@ -5513,7 +5349,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         return (
             target_node,
             frozenset(resolved_names),
-            _STATIC_CTYPES_LIBRARY_LOADER_EXISTING_ATTRIBUTE_DISPATCH_REFERENCES,
+            _LOADER_EXISTING_ATTRIBUTE_HOOKS,
         )
 
     def _promote_mutated_statically_inert_loader_roots(
@@ -5529,9 +5365,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         if (
             inert_roots
             and invokes_setattr_dispatch
-            and not self._statically_inert_loader_dispatch_is_canonical(
-                _STATIC_CTYPES_LIBRARY_LOADER_MUTATION_DISPATCH_REFERENCES
-            )
+            and not self._statically_inert_loader_dispatch_is_canonical(_LOADER_MUTATION_HOOKS)
         ):
             self._invalidate_unknown_callable_side_effects()
         if not inert_roots or self._statically_inert_loader_write_is_safe(member_name, value, resolved_value):
@@ -5673,23 +5507,17 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         for decorator in node.decorator_list:
             self.visit(decorator)
             self._invalidate_noncanonical_module_protocol_use(
-                decorator, inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_CALL_DISPATCH_REFERENCES
+                decorator, inert_loader_dispatch_references=_LOADER_CALL_HOOKS
             )
         for base in node.bases:
             self.visit(base)
-            self._invalidate_noncanonical_module_protocol_use(
-                base, inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_MRO_DISPATCH_REFERENCES
-            )
+            self._invalidate_noncanonical_module_protocol_use(base, inert_loader_dispatch_references=_LOADER_MRO_HOOKS)
         for keyword in node.keywords:
             self.visit(keyword)
             dispatch_references = (
-                _STATIC_CTYPES_LIBRARY_LOADER_CALL_DISPATCH_REFERENCES
+                _LOADER_CALL_HOOKS
                 if keyword.arg == "metaclass"
-                else (
-                    _STATIC_CTYPES_LIBRARY_LOADER_MAPPING_EXPANSION_DISPATCH_REFERENCES
-                    if keyword.arg is None
-                    else frozenset()
-                )
+                else (_LOADER_MAPPING_EXPANSION_HOOKS if keyword.arg is None else frozenset())
             )
             self._invalidate_noncanonical_module_protocol_use(
                 keyword.value, inert_loader_dispatch_references=dispatch_references
@@ -5721,7 +5549,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         self.visit(node.subject)
         if any(self._match_pattern_uses_subject_protocol(case.pattern) for case in node.cases):
             self._invalidate_noncanonical_module_protocol_use(
-                node.subject, inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_MATCH_DISPATCH_REFERENCES
+                node.subject, inert_loader_dispatch_references=_LOADER_MATCH_HOOKS
             )
         branch_scopes: list[_AliasScope] = []
         for case in node.cases:
@@ -5762,7 +5590,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         self.visit(generators[0].iter)
         self._invalidate_noncanonical_module_protocol_use(
             generators[0].iter,
-            inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_ITERATION_DISPATCH_REFERENCES,
+            inert_loader_dispatch_references=_LOADER_ITERATION_HOOKS,
         )
         if self._literal_iter_truth(generators[0].iter) is False:
             return
@@ -5782,7 +5610,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 self.visit(generator.iter)
                 self._invalidate_noncanonical_module_protocol_use(
                     generator.iter,
-                    inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_ITERATION_DISPATCH_REFERENCES,
+                    inert_loader_dispatch_references=_LOADER_ITERATION_HOOKS,
                 )
                 self._invalidate_iterated_unpacking_target(generator.target, generator.iter)
                 self._bind_comprehension_target(generator.target, generator.iter)
@@ -5794,7 +5622,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 if any(result_node is hashed_result_node for hashed_result_node in hashed_result_nodes):
                     self._invalidate_noncanonical_module_protocol_use(
                         result_node,
-                        inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_HASH_DISPATCH_REFERENCES,
+                        inert_loader_dispatch_references=_LOADER_HASH_HOOKS,
                     )
         finally:
             self._non_module_scope_depth -= 1
@@ -5821,20 +5649,20 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             if key is not None:
                 self.visit(key)
                 self._invalidate_noncanonical_module_protocol_use(
-                    key, inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_HASH_DISPATCH_REFERENCES
+                    key, inert_loader_dispatch_references=_LOADER_HASH_HOOKS
                 )
             self.visit(value)
             if key is None:
                 self._invalidate_noncanonical_module_protocol_use(
                     value,
-                    inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_MAPPING_EXPANSION_DISPATCH_REFERENCES,
+                    inert_loader_dispatch_references=_LOADER_MAPPING_EXPANSION_HOOKS,
                 )
 
     def visit_Set(self, node: ast.Set) -> None:
         for element in node.elts:
             self.visit(element)
             self._invalidate_noncanonical_module_protocol_use(
-                element, inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_HASH_DISPATCH_REFERENCES
+                element, inert_loader_dispatch_references=_LOADER_HASH_HOOKS
             )
 
     def visit_Starred(self, node: ast.Starred) -> None:
@@ -5842,7 +5670,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         if isinstance(node.ctx, ast.Load):
             self._invalidate_noncanonical_module_protocol_use(
                 node.value,
-                inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_ITERATION_DISPATCH_REFERENCES,
+                inert_loader_dispatch_references=_LOADER_ITERATION_HOOKS,
             )
 
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -5873,7 +5701,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         )
         if isinstance(node.op, ast.BitOr):
             roots = _resolve_namespace_mapping_roots(node.target, self.alias_scopes, self._locals_alias)
-            updates = _resolve_static_namespace_update_items(node.value)
+            updates = _resolve_static_updates(node.value, namespace=True)
             if roots is not None and updates is not None:
                 self._apply_static_namespace_updates(roots, updates)
                 self.visit(node.target)
@@ -5949,13 +5777,9 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def visit_Delete(self, node: ast.Delete) -> None:
         for target in node.targets:
             if isinstance(target, ast.Attribute):
-                self._invalidate_noncanonical_statically_inert_loader_dispatch(
-                    target.value, _STATIC_CTYPES_LIBRARY_LOADER_DELETE_DISPATCH_REFERENCES
-                )
+                self._invalidate_noncanonical_statically_inert_loader_dispatch(target.value, _LOADER_DELETE_HOOKS)
             elif isinstance(target, ast.Subscript):
-                self._invalidate_noncanonical_statically_inert_loader_dispatch(
-                    target.value, _STATIC_CTYPES_LIBRARY_LOADER_ITEM_DELETE_DISPATCH_REFERENCES
-                )
+                self._invalidate_noncanonical_statically_inert_loader_dispatch(target.value, _LOADER_ITEM_DELETE_HOOKS)
             self._delete_target_binding(target)
             if isinstance(target, ast.Attribute):
                 resolved_owner_names = self._resolve_reference_names(target.value)
@@ -5978,9 +5802,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def _visit_loop(self, node: ast.For | ast.AsyncFor) -> None:
         self.visit(node.iter)
         dispatch_references = (
-            _STATIC_CTYPES_LIBRARY_LOADER_ASYNC_ITERATION_DISPATCH_REFERENCES
-            if isinstance(node, ast.AsyncFor)
-            else _STATIC_CTYPES_LIBRARY_LOADER_ITERATION_DISPATCH_REFERENCES
+            _LOADER_ASYNC_ITERATION_HOOKS if isinstance(node, ast.AsyncFor) else _LOADER_ITERATION_HOOKS
         )
         self._invalidate_noncanonical_module_protocol_use(
             node.iter, inert_loader_dispatch_references=dispatch_references
@@ -6074,7 +5896,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             if index == len(node.values) - 1:
                 return
             self._invalidate_noncanonical_module_protocol_use(
-                value, inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_TRUTH_DISPATCH_REFERENCES
+                value, inert_loader_dispatch_references=_LOADER_TRUTH_HOOKS
             )
             truth_value = _statically_known_truth_value(value, self.alias_scopes)
             short_circuits = (isinstance(node.op, ast.Or) and truth_value is True) or (
@@ -6129,7 +5951,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def visit_FormattedValue(self, node: ast.FormattedValue) -> None:
         self.visit(node.value)
         self._invalidate_noncanonical_module_protocol_use(
-            node.value, inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_FORMAT_DISPATCH_REFERENCES
+            node.value, inert_loader_dispatch_references=_LOADER_FORMAT_HOOKS
         )
         if node.format_spec is not None:
             self.visit(node.format_spec)
@@ -6137,13 +5959,13 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def visit_Await(self, node: ast.Await) -> None:
         self.visit(node.value)
         self._invalidate_noncanonical_module_protocol_use(
-            node.value, inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_AWAIT_DISPATCH_REFERENCES
+            node.value, inert_loader_dispatch_references=_LOADER_AWAIT_HOOKS
         )
 
     def visit_YieldFrom(self, node: ast.YieldFrom) -> None:
         self.visit(node.value)
         self._invalidate_noncanonical_module_protocol_use(
-            node.value, inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_ITERATION_DISPATCH_REFERENCES
+            node.value, inert_loader_dispatch_references=_LOADER_ITERATION_HOOKS
         )
 
     def visit_Slice(self, node: ast.Slice) -> None:
@@ -6151,7 +5973,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             if value is not None:
                 self.visit(value)
                 self._invalidate_noncanonical_module_protocol_use(
-                    value, inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_INDEX_DISPATCH_REFERENCES
+                    value, inert_loader_dispatch_references=_LOADER_INDEX_HOOKS
                 )
 
     def visit_Assert(self, node: ast.Assert) -> None:
@@ -6183,9 +6005,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         for item in node.items:
             self.visit(item.context_expr)
             dispatch_references = (
-                _STATIC_CTYPES_LIBRARY_LOADER_ASYNC_CONTEXT_DISPATCH_REFERENCES
-                if isinstance(node, ast.AsyncWith)
-                else _STATIC_CTYPES_LIBRARY_LOADER_CONTEXT_DISPATCH_REFERENCES
+                _LOADER_ASYNC_CONTEXT_HOOKS if isinstance(node, ast.AsyncWith) else _LOADER_CONTEXT_HOOKS
             )
             self._invalidate_noncanonical_module_protocol_use(
                 item.context_expr, inert_loader_dispatch_references=dispatch_references
@@ -6232,15 +6052,9 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         if self._noncanonical_module_namespace_roots(node):
             self._invalidate_unknown_callable_side_effects()
-        self._invalidate_noncanonical_statically_inert_loader_dispatch(
-            node.func, _STATIC_CTYPES_LIBRARY_LOADER_CALL_DISPATCH_REFERENCES
-        )
+        self._invalidate_noncanonical_statically_inert_loader_dispatch(node.func, _LOADER_CALL_HOOKS)
         if isinstance(node.func, ast.Attribute) and node.func.attr in {"LoadLibrary", "__getitem__"}:
-            dispatch_references = (
-                _STATIC_CTYPES_LIBRARY_LOADER_LOAD_LIBRARY_DISPATCH_REFERENCES
-                if node.func.attr == "LoadLibrary"
-                else _STATIC_CTYPES_LIBRARY_LOADER_ITEM_DISPATCH_REFERENCES
-            )
+            dispatch_references = _LOADER_LOAD_LIBRARY_HOOKS if node.func.attr == "LoadLibrary" else _LOADER_ITEM_HOOKS
             self._invalidate_noncanonical_statically_inert_loader_dispatch(node.func.value, dispatch_references)
         modeled_statically_present_reflective_read = self._statically_present_inert_loader_reflective_read(node)
         if modeled_statically_present_reflective_read is not None:
@@ -6308,13 +6122,11 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             if keyword.arg is None:
                 self._invalidate_noncanonical_module_protocol_use(
                     keyword.value,
-                    inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_MAPPING_EXPANSION_DISPATCH_REFERENCES,
+                    inert_loader_dispatch_references=_LOADER_MAPPING_EXPANSION_HOOKS,
                 )
         if self._is_statically_inert_loader_construction(
             node
-        ) and not self._statically_inert_loader_dispatch_is_canonical(
-            _STATIC_CTYPES_LIBRARY_LOADER_CONSTRUCTION_DISPATCH_REFERENCES
-        ):
+        ) and not self._statically_inert_loader_dispatch_is_canonical(_LOADER_CONSTRUCTION_HOOKS):
             self._invalidate_unknown_callable_side_effects()
         modeled_namespace_mutation = self._record_namespace_write_call(node)
         modeled_static_helper_mutation = self._record_setattr_call(node) or self._record_delattr_call(node)
@@ -6386,18 +6198,14 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
         dispatch_references = (
-            _STATIC_CTYPES_LIBRARY_LOADER_ITEM_DISPATCH_REFERENCES
+            _LOADER_ITEM_HOOKS
             if isinstance(node.ctx, ast.Load)
-            else (
-                _STATIC_CTYPES_LIBRARY_LOADER_ITEM_STORE_DISPATCH_REFERENCES
-                if isinstance(node.ctx, ast.Store)
-                else _STATIC_CTYPES_LIBRARY_LOADER_ITEM_DELETE_DISPATCH_REFERENCES
-            )
+            else (_LOADER_ITEM_STORE_HOOKS if isinstance(node.ctx, ast.Store) else _LOADER_ITEM_DELETE_HOOKS)
         )
         self._invalidate_noncanonical_statically_inert_loader_dispatch(node.value, dispatch_references)
         self._invalidate_noncanonical_module_protocol_use(node.value)
         self._invalidate_noncanonical_module_protocol_use(
-            node.slice, inert_loader_dispatch_references=_STATIC_CTYPES_LIBRARY_LOADER_INDEX_DISPATCH_REFERENCES
+            node.slice, inert_loader_dispatch_references=_LOADER_INDEX_HOOKS
         )
         if isinstance(node.ctx, ast.Load):
             resolved_names = self._resolve_reference_names(node)
@@ -6412,14 +6220,14 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         if isinstance(node.ctx, ast.Load):
             owner_names = self._resolve_reference_names(node.value) or frozenset()
             dispatch_references = (
-                _STATIC_CTYPES_LIBRARY_LOADER_EXISTING_ATTRIBUTE_DISPATCH_REFERENCES
+                _LOADER_EXISTING_ATTRIBUTE_HOOKS
                 if (
                     node.attr in _CTYPES_LIBRARY_LOADER_NON_LOADING_ATTRIBUTES
                     and not self._statically_inert_loader_member_was_deleted(owner_names, node.attr)
                 )
                 or self._statically_inert_loader_member_is_present(owner_names, node.attr)
                 or node.attr == "LoadLibrary"
-                else _STATIC_CTYPES_LIBRARY_LOADER_ATTRIBUTE_DISPATCH_REFERENCES
+                else _LOADER_ATTRIBUTE_HOOKS
             )
             self._invalidate_noncanonical_statically_inert_loader_dispatch(node.value, dispatch_references)
             if self._noncanonical_module_namespace_roots(
@@ -6472,74 +6280,67 @@ _PYTHON_MEMBER_CHECK_NAME = "Python Archive Member Security"
 _EXECUTABLE_MEMBER_CHECK_NAME = "Executable Archive Member Detection"
 
 
-def _add_python_archive_member_call_checks(
-    *,
-    archive_kind: str,
-    archive_path: str,
-    member_name: str,
-    result: ScanResult,
-    calls: set[HighRiskPythonCall],
-) -> bool:
-    if not calls:
-        return False
+@dataclass(frozen=True)
+class _MemberChecks:
+    result: ScanResult
+    kind: str
+    name: str
+    location: str
+    python_incomplete_reason: str
+    executable_incomplete_reason: str
 
-    # Emit one finding per rule code so SARIF consumers, dashboards, and
-    # per-rule severity overrides see accurate attribution (``os.system``
-    # as S101, ``subprocess.run`` as S103, etc.) instead of one S104
-    # catch-all that aggregates unrelated risk categories.
-    calls_by_rule: dict[str, list[str]] = {}
-    for call in calls:
-        calls_by_rule.setdefault(call.rule_code, []).append(call.name)
-    for rule_code in sorted(calls_by_rule):
-        names = sorted(calls_by_rule[rule_code])
-        reason = f"high-risk calls: {', '.join(names)}"
-        severity = IssueSeverity.CRITICAL if rule_code in {"S109", "S110"} else IssueSeverity.WARNING
-        result.add_check(
+    def python_calls(self, calls: set[HighRiskPythonCall]) -> None:
+        # Emit one finding per rule code so SARIF consumers, dashboards, and
+        # per-rule severity overrides see accurate attribution (``os.system``
+        # as S101, ``subprocess.run`` as S103, etc.) instead of one S104
+        # catch-all that aggregates unrelated risk categories.
+        calls_by_rule: dict[str, list[str]] = {}
+        for call in calls:
+            calls_by_rule.setdefault(call.rule_code, []).append(call.name)
+        for rule_code in sorted(calls_by_rule):
+            names = sorted(calls_by_rule[rule_code])
+            reason = f"high-risk calls: {', '.join(names)}"
+            severity = IssueSeverity.CRITICAL if rule_code in {"S109", "S110"} else IssueSeverity.WARNING
+            self.result.add_check(
+                name=_PYTHON_MEMBER_CHECK_NAME,
+                passed=False,
+                message=f"High-risk Python code found in {self.kind} member {self.name}: {reason}",
+                severity=severity,
+                location=self.location,
+                details={"entry": self.name, "reason": reason},
+                rule_code=rule_code,
+            )
+
+    def incomplete_python(self, problem: str, **details: object) -> None:
+        mark_archive_scan_incomplete(self.result, self.python_incomplete_reason)
+        self.result.add_check(
             name=_PYTHON_MEMBER_CHECK_NAME,
             passed=False,
-            message=f"High-risk Python code found in {archive_kind} member {member_name}: {reason}",
-            severity=severity,
-            location=f"{archive_path}:{member_name}",
-            details={"entry": member_name, "reason": reason},
-            rule_code=rule_code,
+            message=f"Python archive member {problem} for bounded security analysis: {self.name}",
+            severity=IssueSeverity.INFO,
+            location=self.location,
+            details={"entry": self.name, **details, "analysis_incomplete": True},
         )
-    return True
 
-
-def _add_executable_archive_member_check(
-    *,
-    archive_kind: str,
-    archive_path: str,
-    member_name: str,
-    result: ScanResult,
-) -> None:
-    result.add_check(
-        name=_EXECUTABLE_MEMBER_CHECK_NAME,
-        passed=False,
-        message=f"Executable file found in {archive_kind} archive: {member_name}",
-        severity=IssueSeverity.WARNING,
-        location=f"{archive_path}:{member_name}",
-        details={"entry": member_name},
-    )
-
-
-def _add_incomplete_executable_archive_member_check(
-    *,
-    archive_kind: str,
-    archive_path: str,
-    member_name: str,
-    result: ScanResult,
-    incomplete_reason: str,
-) -> None:
-    mark_archive_scan_incomplete(result, incomplete_reason)
-    result.add_check(
-        name=_EXECUTABLE_MEMBER_CHECK_NAME,
-        passed=False,
-        message=f"Executable content probe was inconclusive for {archive_kind} archive member: {member_name}",
-        severity=IssueSeverity.INFO,
-        location=f"{archive_path}:{member_name}",
-        details={"entry": member_name, "analysis_incomplete": True},
-    )
+    def executable(self, outcome: ExecutableArchiveMemberProbeOutcome) -> None:
+        if outcome == "absent":
+            return
+        incomplete = outcome == "incomplete"
+        details: dict[str, object] = {"entry": self.name}
+        if incomplete:
+            mark_archive_scan_incomplete(self.result, self.executable_incomplete_reason)
+            details["analysis_incomplete"] = True
+            message = f"Executable content probe was inconclusive for {self.kind} archive member: {self.name}"
+        else:
+            message = f"Executable file found in {self.kind} archive: {self.name}"
+        self.result.add_check(
+            name=_EXECUTABLE_MEMBER_CHECK_NAME,
+            passed=False,
+            message=message,
+            severity=IssueSeverity.INFO if incomplete else IssueSeverity.WARNING,
+            location=self.location,
+            details=details,
+        )
 
 
 def scan_archive_member_for_known_risks(
@@ -6565,113 +6366,50 @@ def scan_archive_member_for_known_risks(
     the member, (2) flags native/script executable-suffix members, and (3)
     leaves everything else to the caller's normal nested routing.
     """
-    normalized_name = member_name.replace("\\", "/").lstrip("/")
-    normalized_lower = normalized_name.lower()
-    location = f"{archive_path}:{member_name}"
+    normalized_lower = member_name.replace("\\", "/").lstrip("/").lower()
+    checks = _MemberChecks(
+        result=result,
+        kind=archive_kind,
+        name=member_name,
+        location=f"{archive_path}:{member_name}",
+        python_incomplete_reason=python_analysis_incomplete_reason,
+        executable_incomplete_reason=executable_analysis_incomplete_reason,
+    )
 
     if is_python_archive_member_name(normalized_lower) and analyze_python_source:
         if total_size > max_python_analysis_bytes:
-            mark_archive_scan_incomplete(result, python_analysis_incomplete_reason)
-            result.add_check(
-                name=_PYTHON_MEMBER_CHECK_NAME,
-                passed=False,
-                message=f"Python archive member too large for bounded security analysis: {member_name}",
-                severity=IssueSeverity.INFO,
-                location=location,
-                details={
-                    "entry": member_name,
-                    "file_size": total_size,
-                    "max_scan_bytes": max_python_analysis_bytes,
-                    "analysis_incomplete": True,
-                },
+            checks.incomplete_python(
+                "too large",
+                file_size=total_size,
+                max_scan_bytes=max_python_analysis_bytes,
             )
             if analyze_executable_content and tmp_path is not None:
-                executable_probe_outcome = _probe_python_archive_member_executable_content(tmp_path)
-                if executable_probe_outcome == "detected":
-                    _add_executable_archive_member_check(
-                        archive_kind=archive_kind,
-                        archive_path=archive_path,
-                        member_name=member_name,
-                        result=result,
-                    )
-                elif executable_probe_outcome == "incomplete":
-                    _add_incomplete_executable_archive_member_check(
-                        archive_kind=archive_kind,
-                        archive_path=archive_path,
-                        member_name=member_name,
-                        result=result,
-                        incomplete_reason=executable_analysis_incomplete_reason,
-                    )
+                checks.executable(_probe_python_archive_member_executable_content(tmp_path))
             return
-
         if tmp_path is None:
-            mark_archive_scan_incomplete(result, python_analysis_incomplete_reason)
-            result.add_check(
-                name=_PYTHON_MEMBER_CHECK_NAME,
-                passed=False,
-                message=f"Python archive member could not be extracted for bounded security analysis: {member_name}",
-                severity=IssueSeverity.INFO,
-                location=location,
-                details={"entry": member_name, "analysis_incomplete": True},
-            )
+            checks.incomplete_python("could not be extracted")
             return
 
         try:
             with open(tmp_path, "rb") as member_file:
                 source_bytes = member_file.read()
             if analyze_executable_content and _python_member_has_non_python_shebang(source_bytes):
-                _add_executable_archive_member_check(
-                    archive_kind=archive_kind,
-                    archive_path=archive_path,
-                    member_name=member_name,
-                    result=result,
-                )
+                checks.executable("detected")
                 return
             calls = high_risk_python_calls_in_source(source_bytes)
         except PythonArchiveMemberParseError as exc:
             if analyze_executable_content:
-                executable_probe_outcome = _probe_python_archive_member_executable_content(tmp_path)
-                if executable_probe_outcome == "detected":
-                    _add_executable_archive_member_check(
-                        archive_kind=archive_kind,
-                        archive_path=archive_path,
-                        member_name=member_name,
-                        result=result,
-                    )
+                outcome = _probe_python_archive_member_executable_content(tmp_path)
+                if outcome != "absent":
+                    checks.executable(outcome)
                     return
-                if executable_probe_outcome == "incomplete":
-                    _add_incomplete_executable_archive_member_check(
-                        archive_kind=archive_kind,
-                        archive_path=archive_path,
-                        member_name=member_name,
-                        result=result,
-                        incomplete_reason=executable_analysis_incomplete_reason,
-                    )
-                    return
-
-            mark_archive_scan_incomplete(result, python_analysis_incomplete_reason)
-            result.add_check(
-                name=_PYTHON_MEMBER_CHECK_NAME,
-                passed=False,
-                message=f"Python archive member could not be parsed for bounded security analysis: {member_name}",
-                severity=IssueSeverity.INFO,
-                location=location,
-                details={
-                    "entry": member_name,
-                    "exception": str(exc),
-                    "exception_type": type(exc).__name__,
-                    "analysis_incomplete": True,
-                },
+            checks.incomplete_python(
+                "could not be parsed",
+                exception=str(exc),
+                exception_type=type(exc).__name__,
             )
             return
-
-        _add_python_archive_member_call_checks(
-            archive_kind=archive_kind,
-            archive_path=archive_path,
-            member_name=member_name,
-            result=result,
-            calls=calls,
-        )
+        checks.python_calls(calls)
         return
 
     if (
@@ -6685,40 +6423,11 @@ def scan_archive_member_for_known_risks(
                 calls = high_risk_python_calls_in_source(member_file.read())
         except (OSError, PythonArchiveMemberParseError):
             calls = set()
-        if _add_python_archive_member_call_checks(
-            archive_kind=archive_kind,
-            archive_path=archive_path,
-            member_name=member_name,
-            result=result,
-            calls=calls,
-        ):
+        if calls:
+            checks.python_calls(calls)
             return
 
     if is_executable_archive_member_name(normalized_lower):
-        _add_executable_archive_member_check(
-            archive_kind=archive_kind,
-            archive_path=archive_path,
-            member_name=member_name,
-            result=result,
-        )
-        return
-
-    if tmp_path is None or not analyze_executable_content:
-        return
-
-    executable_probe_outcome = probe_executable_archive_member_content(tmp_path)
-    if executable_probe_outcome == "detected":
-        _add_executable_archive_member_check(
-            archive_kind=archive_kind,
-            archive_path=archive_path,
-            member_name=member_name,
-            result=result,
-        )
-    elif executable_probe_outcome == "incomplete":
-        _add_incomplete_executable_archive_member_check(
-            archive_kind=archive_kind,
-            archive_path=archive_path,
-            member_name=member_name,
-            result=result,
-            incomplete_reason=executable_analysis_incomplete_reason,
-        )
+        checks.executable("detected")
+    elif analyze_executable_content and tmp_path is not None:
+        checks.executable(probe_executable_archive_member_content(tmp_path))

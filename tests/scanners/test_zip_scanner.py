@@ -408,6 +408,21 @@ def test_python_analysis_reports_rebound_namespace_callable_target() -> None:
     _assert_python_call(source, "S101", "os.popen")
 
 
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("globals().update({**{'run': os.execvpe}})\nrun()", "os.execvpe"),
+        ("d = {}\nd.update({**{None: os.spawnlp}})\nd[None]()", "os.spawnlp"),
+        (
+            "d = {}\nd.update([((None, 'a:b'), os.spawnvpe)])\noperator.itemgetter((None, 'a:b'))(d)()",
+            "os.spawnvpe",
+        ),
+    ],
+)
+def test_python_analysis_resolves_process_launch_via_literal_update(source: str, target: str) -> None:
+    _assert_python_call(f"import operator, os\n{source}\n", "S101", target)
+
+
 def test_python_analysis_flags_namespace_bound_os_process_launch() -> None:
     source = (
         "import os\n"
