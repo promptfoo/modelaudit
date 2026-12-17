@@ -5,7 +5,7 @@ import io
 import operator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
 import click
@@ -52,27 +52,25 @@ class StreamedSourceByteAccounting:
             raise ValueError("source_path must be a non-empty string when provided")
 
 
+def _byte_count(value: object) -> int | None:
+    """Normalize sizes and caps before comparisons or EOF arithmetic can wrap."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        return None
+    size = operator.index(value)
+    return size if size >= 0 else None
+
+
 def resolve_streaming_max_bytes(max_bytes: object = None) -> int:
     """Return a bounded positive streaming-analysis read limit."""
-    return max_bytes if _is_positive_int(max_bytes) else STREAMING_ANALYSIS_DEFAULT_MAX_BYTES
-
-
-def _is_positive_int(value: object) -> TypeGuard[int]:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+    return _byte_count(max_bytes) or STREAMING_ANALYSIS_DEFAULT_MAX_BYTES
 
 
 def _streaming_max_bytes_from_scanner_config(scanner: "BaseScanner", max_bytes: object = None) -> int:
-    resolved_max = (
-        max_bytes
-        if _is_positive_int(max_bytes)
-        else resolve_streaming_max_bytes(scanner.config.get("streaming_max_bytes"))
-    )
-
-    for config_key in ("max_file_size", "max_file_read_size"):
-        configured_max = scanner.config.get(config_key)
-        if _is_positive_int(configured_max):
-            resolved_max = min(resolved_max, configured_max)
-    return resolved_max
+    limit = _byte_count(max_bytes) or resolve_streaming_max_bytes(scanner.config.get("streaming_max_bytes"))
+    for key in ("max_file_size", "max_file_read_size"):
+        if cap := _byte_count(scanner.config.get(key)):
+            limit = min(limit, cap)
+    return limit
 
 
 def _is_unproven_partial_scan_issue(issue: Any, *, known_file_size: int | None) -> bool:
@@ -207,11 +205,7 @@ def stream_analyze_file(
 
     try:
         reported_file_size = fs.info(fs_url).get("size")
-        known_size = None
-        if isinstance(reported_file_size, int) and not isinstance(reported_file_size, bool):
-            # Do byte arithmetic with a Python int so provider types cannot wrap the EOF probe.
-            size = operator.index(reported_file_size)
-            known_size = size if size >= 0 else None
+        known_size = _byte_count(reported_file_size)
         size_disproven = False
         limit = _streaming_max_bytes_from_scanner_config(scanner, max_bytes)
         # Only a size strictly below the cap leaves room for an EOF probe.
@@ -228,8 +222,8 @@ def stream_analyze_file(
                 extra = stream.read(1)
                 if not isinstance(extra, bytes):
                     raise TypeError("cloud filesystem returned non-bytes content")
-                bytes_complete = not extra
                 size_disproven = bool(extra)
+                bytes_complete = not size_disproven
             elif known_size is not None:
                 size_disproven = bytes_read > known_size
         if size_disproven:

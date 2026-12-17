@@ -970,3 +970,36 @@ def test_streaming_size_arithmetic_does_not_wrap(
     assert reads == expected_reads
     assert complete is (cap > 127)
     assert result is not None and result.metadata["bytes_analyzed"] == min(cap, 127)
+
+
+def test_streaming_cap_does_not_wrap_while_comparing_probe_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    class SignedLimit(int):
+        def __gt__(self, other: int) -> bool:
+            return int(self) > (other + 128) % 256 - 128
+
+    reads = _mock_s3_reads(monkeypatch, size=127, payload=b"x" * 127)
+    result, complete = streaming.stream_analyze_file(
+        "s3://bucket/model.pkl", RecordingStreamScanner(), max_bytes=SignedLimit(8)
+    )
+    assert reads == [8]
+    assert result is not None and result.bytes_scanned == 8
+    assert not complete
+
+
+def test_streaming_consumes_eof_probe_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    checked = False
+
+    class Probe(bytes):
+        def __bool__(self) -> bool:
+            nonlocal checked
+            if checked:
+                raise ValueError("probe already consumed")
+            checked = True
+            return bool(len(self))
+
+    filesystem = MagicMock()
+    filesystem.info.return_value = {"size": 2}
+    filesystem.open.return_value.__enter__.return_value.read.side_effect = [b"N.", Probe()]
+    monkeypatch.setattr(fsspec, "filesystem", lambda *args, **kwargs: filesystem)
+    result, complete = streaming.stream_analyze_file("s3://bucket/model.pkl", RecordingStreamScanner())
+    assert checked and complete and result is not None
