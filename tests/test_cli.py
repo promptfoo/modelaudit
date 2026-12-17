@@ -40,7 +40,6 @@ from modelaudit.cli import (
     _local_path_will_be_scanned,
     _resolve_scan_runtime_config,
     _ScanPathState,
-    _summarize_progress_tree,
     cli,
     expand_paths,
     format_text_output,
@@ -449,25 +448,25 @@ def test_cli_version():
     assert __version__ in result.output
 
 
-def test_summarize_progress_tree_walks_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Directory progress totals should come from one recursive traversal."""
-    nested_dir = tmp_path / "nested"
-    nested_dir.mkdir()
-    (tmp_path / "root.bin").write_bytes(b"abc")
-    (nested_dir / "child.bin").write_bytes(b"de")
-
-    original_rglob = Path.rglob
-    rglob_calls = 0
-
-    def counting_rglob(path: Path, pattern: str) -> Any:
-        nonlocal rglob_calls
-        rglob_calls += 1
-        return original_rglob(path, pattern)
-
-    monkeypatch.setattr(Path, "rglob", counting_rglob)
-
-    assert _summarize_progress_tree(str(tmp_path)) == (5, 3)
-    assert rglob_calls == 1
+@pytest.mark.parametrize("output_format", ["text", "json", "sarif"])
+def test_progress_avoids_extra_directory_walk(tmp_path: Path, output_format: str) -> None:
+    """Only the scanner should need a directory inventory."""
+    (tmp_path / "model.pkl").write_bytes(b"\x80\x02N.")
+    with (
+        patch.object(Path, "rglob", side_effect=AssertionError("extra directory walk")) as walk,
+        patch("modelaudit.cli.scan_model_directory_or_file", return_value=create_mock_scan_result()) as scan,
+    ):
+        result = CliRunner().invoke(
+            cli, ["scan", str(tmp_path), "--progress", "--format", output_format], catch_exceptions=False
+        )
+    assert result.exit_code == 0, result.output
+    walk.assert_not_called()
+    callback = scan.call_args.kwargs["progress_callback"]
+    if output_format == "text":
+        assert callable(callback)
+    else:
+        assert callback is None
+        assert isinstance(json.loads(result.stdout), dict)
 
 
 def test_scan_command_help() -> None:
@@ -6378,21 +6377,12 @@ def test_scan_rejects_cleartext_pytorch_hub_url_without_downloading(mock_downloa
     mock_download.assert_not_called()
 
 
-def test_progress_initial_status_preserves_signed_stream_url() -> None:
-    """Initial progress status includes the requested stream URL."""
+def test_progress_initial_status_preserves_signed_stream_url(capsys: pytest.CaptureFixture[str]) -> None:
     url = "stream://https://bucket.s3.amazonaws.com/model.bin?X-Amz-Signature=deadbeef&token=secret-token"
-
-    messages: list[str] = []
-    tracker = types.SimpleNamespace(
-        stats=types.SimpleNamespace(total_bytes=0, total_items=0),
-        messages=messages,
-        set_phase=lambda _phase, message: messages.append(message),
-        update_bytes=lambda _bytes_processed, _message: None,
-    )
-    callback = _create_path_progress_callback(spinner=None, progress_tracker=tracker, actual_path=url)
-
+    callback = _create_path_progress_callback(spinner=None, show_progress=True)
     assert callback is not None
-    assert tracker.messages == [f"Starting scan: {url}"]
+    callback(f"Streaming analysis: {url}", 0.0)
+    assert url in capsys.readouterr().out
 
 
 def test_scan_path_state_preserves_stream_fallback_for_sbom() -> None:
@@ -6427,39 +6417,25 @@ def test_scan_path_state_preserves_local_asset_path_for_sbom() -> None:
     assert path_state.scanned_paths == [local_path]
 
 
-def test_progress_callback_escapes_model_controlled_messages(tmp_path: Path) -> None:
-    model_path = tmp_path / "model\nname.pkl"
+def test_progress_callback_escapes_model_controlled_messages(capsys: pytest.CaptureFixture[str]) -> None:
+    callback = _create_path_progress_callback(spinner=None, show_progress=True)
+    assert callback is not None
+    with patch("modelaudit.cli.time.monotonic", return_value=1):
+        callback("Scanning model\nname.pkl", 0.0)
+        callback("Intermediate update", 50.0)
+        callback("Scanning member\nFORGED\x1b[2J", 100.0)
+    assert capsys.readouterr().out.splitlines() == [
+        "Scanning model\\nname.pkl (0.0%)",
+        "Scanning member\\nFORGED\\x1b[2J (100.0%)",
+    ]
 
-    messages: list[str] = []
-    tracker = types.SimpleNamespace(
-        stats=types.SimpleNamespace(total_bytes=0, total_items=0),
-        messages=messages,
-        set_phase=lambda _phase, message: messages.append(message),
-        update_bytes=lambda _bytes_processed, message: messages.append(message),
-    )
-    callback = _create_path_progress_callback(
-        spinner=None,
-        progress_tracker=tracker,
-        actual_path=str(model_path),
-    )
 
+def test_progress_callback_escapes_spinner_message() -> None:
+    spinner = types.SimpleNamespace(text="")
+    callback = _create_path_progress_callback(spinner=spinner, show_progress=False)
     assert callback is not None
     callback("Scanning member\nFORGED\x1b[2J", 50.0)
-
-    assert tracker.messages[0].endswith("model\\nname.pkl")
-    assert tracker.messages[1:] == ["Scanning member\\nFORGED\\x1b[2J", "Scanning member\\nFORGED\\x1b[2J"]
-
-
-def test_progress_callback_wrapper_escapes_spinner_message() -> None:
-    callback = MagicMock()
-    spinner = types.SimpleNamespace(text="")
-    wrapped_callback = cli_module.create_progress_callback_wrapper(callback, spinner)
-
-    assert wrapped_callback is not None
-    wrapped_callback("Scanning member\nFORGED\x1b[2J", 50.0)
-
-    callback.assert_called_once_with("Scanning member\nFORGED\x1b[2J", 50.0)
-    assert spinner.text == "Scanning member\\nFORGED\\x1b[2J"
+    assert spinner.text == "Scanning member\\nFORGED\\x1b[2J (50.0%)"
 
 
 def test_scan_stream_unexpected_verbose_error_omits_raw_traceback(caplog: pytest.LogCaptureFixture) -> None:
