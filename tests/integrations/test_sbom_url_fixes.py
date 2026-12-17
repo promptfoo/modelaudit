@@ -27,6 +27,7 @@ from modelaudit.models import (
     AssetModel,
     FileHashesModel,
     FileMetadataModel,
+    LicenseInfoModel,
     ModelAuditResultModel,
     create_initial_audit_result,
 )
@@ -1131,6 +1132,23 @@ def test_legacy_sbom_exports_indexed_license_and_ml_context_values() -> None:
     assert _component_property_values(components, "ml:confidence_score") == {path: "0"}
 
 
+def test_typed_license_lookup_resolves_evidence_before_scoring_the_next_component() -> None:
+    first, second = "s3://example/a.pkl", "s3://example/b.pkl"
+    report = _scan_result(issues=[Issue(message="test", severity=IssueSeverity.CRITICAL, location="pending")])
+
+    class DeferredLicenses(list[LicenseInfoModel]):
+        def __len__(self) -> int:
+            if not super().__len__():
+                self.append(LicenseInfoModel(spdx_id="MIT"))
+                report.issues[0].location = second
+            return super().__len__()
+
+    report.file_metadata[first] = FileMetadataModel().model_copy(update={"license_info": DeferredLicenses()})
+    components = json.loads(generate_sbom_pydantic([first, second], report))["components"]
+    assert next(c for c in components if c["bom-ref"] == first)["licenses"] == [{"expression": "MIT"}]
+    assert _component_property_values(components, "risk_score")[second] == "5"
+
+
 def test_legacy_sbom_reads_license_info_before_rendering_license() -> None:
     class LazyMetadata(dict[str, Any]):
         def get(self, key: str, default: Any = None) -> Any:
@@ -1392,6 +1410,32 @@ def test_typed_sbom_false_metadata_only_contributes_identity_and_digest() -> Non
     assert "licenses" not in component
 
 
+def test_typed_sbom_rechecks_metadata_after_exporting_license() -> None:
+    from pydantic import field_validator
+
+    class Queue(list[LicenseInfoModel]):
+        def __iter__(self) -> Iterator[LicenseInfoModel]:
+            while self:
+                yield self.pop()
+
+    class Metadata(FileMetadataModel):
+        @field_validator("license_info")
+        @classmethod
+        def defer(cls, values: list[LicenseInfoModel]) -> list[LicenseInfoModel]:
+            return Queue(values)
+
+        def __bool__(self) -> bool:
+            return bool(self.license_info)
+
+    path = "s3://example/a.xyz"
+    report = _scan_result()
+    report.file_metadata[path] = Metadata(is_model=True, license_info=[LicenseInfoModel(spdx_id="MIT")])
+    (component,) = json.loads(generate_sbom_pydantic([path], report))["components"]
+    assert component["licenses"] == [{"expression": "MIT"}]
+    assert "security:scanned" not in {prop["name"] for prop in component["properties"]}
+    assert component["type"] == "file"
+
+
 def test_legacy_sbom_reads_license_before_properties_from_shared_iterator() -> None:
     path = "s3://example/model.pkl"
     records = iter([{"spdx_id": "MIT", "holder": "Example"}])
@@ -1474,3 +1518,29 @@ def test_sbom_resolves_explicit_paths_before_digest_and_score(deferred: str) -> 
     assert props["risk_score"] == "5"
     assert props["size"] == "15"
     assert component["hashes"] == [{"alg": "SHA-256", "content": "a" * 64}]
+
+
+@pytest.mark.parametrize(("attribute", "ready"), [("file_size", 2), ("file_hashes", 3)])
+def test_legacy_sbom_resolves_typed_digest_before_scoring(attribute: str, ready: int) -> None:
+    source, producer = "s3://example/stage.tmp", "s3://example/model.pkl"
+    reads = 0
+
+    class DeferredRecord(FileMetadataModel):
+        def __getattribute__(self, key: str) -> Any:
+            nonlocal reads
+            if key == attribute:
+                reads += 1
+                if reads == ready:
+                    self.source_identity = {"producer": "stream", "path": producer}
+                    self.file_hashes = FileHashesModel(sha256=_PICKLED_NONE_SHA256)
+            return super().__getattribute__(key)
+
+    class Provider:
+        def model_dump(self) -> FileMetadataModel:
+            return DeferredRecord(file_size=42, file_hashes=FileHashesModel(sha256="a" * 64))
+
+    issue = MappingProxyType({"location": producer, "severity": "critical"})
+    report = {"issues": [issue], "file_metadata": {source: Provider()}}
+    components = json.loads(generate_sbom([source], report))["components"]
+    assert _component_property_values(components, "risk_score") == {source: "5"}
+    assert components[0]["hashes"] == [{"alg": "SHA-256", "content": _PICKLED_NONE_SHA256}]

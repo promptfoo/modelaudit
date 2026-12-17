@@ -3862,7 +3862,7 @@ _ISSUE_STYLES = {
 }
 
 
-def _append_findings(output_lines: list[str], groups: dict[str, list[Any]], counts: dict[str, int]) -> None:
+def _append_findings(output_lines: list[str], visible: list[Any], counts: dict[str, int], *, verbose: bool) -> None:
     for level, (icon, label, _, color) in _ISSUE_STYLES.items():
         count = counts[level]
         if count:
@@ -3873,14 +3873,17 @@ def _append_findings(output_lines: list[str], groups: dict[str, list[Any]], coun
     output_lines.append("")
     displayed_group = False
     for level, (icon, _, title, color) in _ISSUE_STYLES.items():
-        if not groups[level]:
+        if level == "debug" and not verbose:
+            continue
+        group = [issue for issue in visible if _get_issue_attr(issue, "severity") == level]
+        if not group:
             continue
         if displayed_group:
             output_lines.append("")
         output_lines.append(style_text(f"  {icon} {title}", fg=color, bold=True))
         output_lines.append("  " + "─" * 40)
         prefix = f"    └─ {icon} " + (" " if level == "info" else "")
-        for issue in groups[level]:
+        for issue in group:
             _format_issue(issue, output_lines, prefix)
             output_lines.append("")
         displayed_group = True
@@ -3927,17 +3930,9 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
     _append_failed_checks(results, output_lines)
 
     output_lines.extend(["", style_text("\n🔍 SECURITY FINDINGS", fg="white", bold=True), "─" * 60])
-    groups: dict[str, list[Any]] = {level: [] for level in _ISSUE_STYLES}
-    visible = False
     issues = results.get("issues", [])
-    for issue in issues:
-        severity = _get_issue_attr(issue, "severity")
-        if verbose or severity != "debug":
-            visible = True
-            # Compare directly: custom strings can disagree with their hashes.
-            for level, group in groups.items():
-                if (verbose or level != "debug") and severity == level:
-                    group.append(issue)
+    # An iterator can finish updating earlier records as it yields the rest.
+    visible = [issue for issue in issues if verbose or _get_issue_attr(issue, "severity") != "debug"]
 
     # Legacy summaries count missing severities as warnings, but the footer
     # and issue details use only the actual severities.
@@ -3952,7 +3947,7 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
     files_scanned = results.get("files_scanned", 0)
     is_dry_run = bool(results.get("dry_run"))
     if visible:
-        _append_findings(output_lines, groups, counts)
+        _append_findings(output_lines, visible, counts, verbose=verbose)
     else:
         if is_dry_run:
             note, color = "✅ Dry-run preview complete; no files were scanned", "green"
@@ -3965,6 +3960,8 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
         output_lines.extend(["  " + style_text(note, fg=color, bold=True), ""])
 
     output_lines.extend(["", "═" * 80])
+    critical = any(_get_issue_attr(issue, "severity") == "critical" for issue in visible)
+    warning = any(_get_issue_attr(issue, "severity") == "warning" for issue in visible)
     guidance = None
     if results.get("has_errors"):
         status_color = "red"
@@ -3979,8 +3976,8 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
         else:
             status_msg = "❌ SCAN COMPLETED WITH OPERATIONAL ERRORS"
             guidance = "Review warnings above and use --verbose for troubleshooting details."
-    elif groups["critical"] or groups["warning"]:
-        if groups["critical"]:
+    elif critical or warning:
+        if critical:
             status_msg = "❌ CRITICAL SECURITY ISSUES FOUND"
             status_color = "red"
         else:

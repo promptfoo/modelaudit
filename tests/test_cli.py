@@ -3895,6 +3895,18 @@ def test_text_cli_incomplete_coverage_path_status_is_not_clean(tmp_path: Path) -
     assert "SCAN COVERAGE INCOMPLETE" in clean_output
 
 
+def test_format_text_output_uses_final_severity_from_issue_iterator() -> None:
+    def findings() -> Iterator[dict[str, str]]:
+        finding = {"message": "deferred finding", "severity": "info"}
+        yield finding
+        finding["severity"] = "critical"
+
+    output = format_text_output({"files_scanned": 1, "issues": findings()})
+    assert "deferred finding" in output
+    assert "Critical Issues" in output
+    assert "CRITICAL SECURITY ISSUES FOUND" in output
+
+
 def test_format_text_output_only_info_issues():
     """Ensure info-only issues result in a success status."""
     results = {

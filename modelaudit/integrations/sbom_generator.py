@@ -390,7 +390,10 @@ def _local_digest(
 def _recorded_digest(metadata: FileMetadataModel | dict[str, Any] | None) -> tuple[int, str]:
     """Use scan evidence only for remote identifiers and missing streamed files."""
     if isinstance(metadata, FileMetadataModel):
-        return metadata.file_size or 0, (metadata.file_hashes.sha256 if metadata.file_hashes else None) or ""
+        # Read the value after checking availability. Resolving it can also finalize the producer path.
+        file_size = metadata.file_size if metadata.file_size is not None else 0
+        sha256 = metadata.file_hashes.sha256 if metadata.file_hashes and metadata.file_hashes.sha256 else ""
+        return file_size, sha256
     if isinstance(metadata, dict):
         size = metadata.get("file_size")
         hashes = metadata.get("file_hashes")
@@ -517,20 +520,20 @@ def _calculate_risk_score(path: str, issues: Iterable[Issue | dict[str, Any]], *
 
 
 def _license_expression(metadata: FileMetadataModel | dict[str, Any]) -> LicenseExpression | None:
-    """Combine first-seen identifiers, starting with the legacy license field."""
+    """Resolve both license fields before formatting, preserving first-seen identifiers."""
     legacy = _field(metadata, "license")
-    # Fetch both fields before rendering either one. Lazy providers can finalize them together.
-    detected = _field(metadata, "license_info")
+    detected = metadata.get("license_info", []) if isinstance(metadata, dict) else metadata.license_info or ()
     identifiers = [str(legacy)] if legacy else []
-    typed = isinstance(metadata, FileMetadataModel)
     for item in () if detected is None else detected:
-        if not typed and not isinstance(item, dict):
-            continue
-        for key in ("spdx_id", "name"):
-            if identifier := _field(item, key):
-                # Legacy dict subclasses can present a different value on indexed access.
-                identifiers.append(str(identifier if typed else item[key]))
-                break
+        if isinstance(metadata, FileMetadataModel):
+            identifier = item.spdx_id or item.name
+            if identifier:
+                identifiers.append(str(identifier))
+        elif isinstance(item, dict):
+            if item.get("spdx_id"):
+                identifiers.append(str(item["spdx_id"]))
+            elif item.get("name"):
+                identifiers.append(str(item["name"]))
     return LicenseExpression(" OR ".join(dict.fromkeys(identifiers))) if identifiers else None
 
 
@@ -593,20 +596,20 @@ def _component_for_file(
     size, sha256 = digest
     props = [Property(name="size", value=str(size)), Property(name="risk_score", value=str(score))]
 
-    # False typed metadata contributes its digest and source identity only.
-    if isinstance(metadata, FileMetadataModel) and not metadata:
-        metadata = None
-
-    license_expression = _license_expression(metadata) if metadata is not None else None
-    # Legacy input defaults to an empty dict and marks even missing metadata as scanned.
-    if metadata is not None:
+    # Legacy records count even when empty. Typed providers can expire while resolving properties.
+    license_expression = None
+    if isinstance(metadata, dict) or metadata:
+        license_expression = _license_expression(metadata)
         _append_metadata_properties(props, metadata)
+
+    if isinstance(metadata, dict) or metadata:
         props.append(Property(name="security:scanned", value="true"))
         props.append(Property(name="security:scanner", value="ModelAudit"))
         props.append(Property(name="security:scanner_version", value=SCANNER_VERSION))
 
-    component_metadata = metadata.model_dump() if isinstance(metadata, FileMetadataModel) else metadata
-    component_type = _get_component_type(identity_path, component_metadata)
+    if isinstance(metadata, FileMetadataModel):
+        metadata = metadata.model_dump() if metadata else None
+    component_type = _get_component_type(identity_path, metadata)
     component_name, bom_ref = _component_identity(path, sha256, bom_ref_state, reported_path)
 
     component = Component(
