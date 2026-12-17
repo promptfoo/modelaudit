@@ -629,7 +629,7 @@ class MXNetScanner(BaseScanner):
 
     @staticmethod
     def _read_bounded_bytes(path: Path, max_bytes: int) -> tuple[bytes, bool]:
-        with path.open("rb") as handle:
+        with open(path, "rb") as handle:
             data = handle.read(max_bytes + 1)
         if len(data) > max_bytes:
             return data[:max_bytes], True
