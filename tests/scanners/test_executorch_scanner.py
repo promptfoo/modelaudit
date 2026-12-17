@@ -819,6 +819,26 @@ def test_executorch_zip_entry_preflight_rejects_eocd_shaped_comment_suffix(
     )
 
 
+def test_executorch_zip_entry_preflight_rejects_ambiguity_before_directory_reads() -> None:
+    class TailReader(BytesIO):
+        reads = 0
+
+        def read(self, size: int | None = -1, /) -> bytes:
+            self.reads += 1
+            return super().read(size)
+
+    # The penultimate EOCD covers the last one in its comment. No earlier
+    # directory candidate should be parsed once the tail proves ambiguity.
+    directory = b"PK\x01\x02" + bytes(42)
+    candidate = _ZIP_EOCD_SIGNATURE + bytes(8) + struct.pack("<IIH", len(directory), 0, 0)
+    marker = _ZIP_EOCD_SIGNATURE + bytes(18)
+    archive = directory + candidate + marker[:-2] + struct.pack("<H", len(marker)) + marker
+    reader = TailReader(archive)
+
+    assert ExecuTorchScanner._read_zip_entry_count(reader, len(archive), 10, 2048) == (0, 0, False)
+    assert reader.reads == 1
+
+
 def test_executorch_zip_entry_preflight_rejects_trailing_eocd_overlay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

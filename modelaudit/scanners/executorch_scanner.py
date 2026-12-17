@@ -329,14 +329,17 @@ class ExecuTorchScanner(BaseScanner):
         central_directory_size_limit: int,
     ) -> bool:
         """Detect a complete ZIP archive hidden before a trailing EOCD overlay."""
-        selected = indexes[-1]
-        for index in indexes[:-1]:
-            comment_length = int.from_bytes(tail[index + 20 : index + 22], "little")
-            end = index + _ZIP_EOCD_MIN_SIZE + comment_length
-            if end == len(tail):
-                # A prior EOCD also ends exactly at EOF. The chosen EOCD could be in its comment.
-                return True
-            if end > selected:
+
+        def record_end(index: int) -> int:
+            return index + _ZIP_EOCD_MIN_SIZE + int.from_bytes(tail[index + 20 : index + 22], "little")
+
+        # A prior EOCD ending at EOF can hide the selected EOCD in its comment.
+        # Reject that ambiguity before probing any candidate directories.
+        prior = indexes[:-1]
+        if any(record_end(index) == len(tail) for index in prior):
+            return True
+        for index in prior:
+            if record_end(index) > indexes[-1]:
                 continue
 
             offset = tail_start + index
