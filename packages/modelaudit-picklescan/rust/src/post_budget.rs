@@ -87,22 +87,17 @@ fn record_post_budget_module_name_pair(
     module_start: usize,
     sink: &mut PostBudgetMatches,
 ) {
-    let Some(module_end) = find_byte_from(tail, module_start, b'\n') else {
+    let mut fields = tail[module_start..].splitn(3, |&byte| byte == b'\n');
+    let (Some(module), Some(name), Some(rest)) = (fields.next(), fields.next(), fields.next())
+    else {
         return;
     };
-    let name_start = module_end.saturating_add(1);
-    let Some(name_end) = find_byte_from(tail, name_start, b'\n') else {
+    let (Ok(module), Ok(name)) = (std::str::from_utf8(module), std::str::from_utf8(name)) else {
         return;
     };
-    if module_start == module_end || name_start == name_end {
+    if module.is_empty() || name.is_empty() {
         return;
     }
-    let Ok(module) = std::str::from_utf8(&tail[module_start..module_end]) else {
-        return;
-    };
-    let Ok(name) = std::str::from_utf8(&tail[name_start..name_end]) else {
-        return;
-    };
     let Some(severity) = post_budget_global_severity(module, name) else {
         return;
     };
@@ -110,7 +105,7 @@ fn record_post_budget_module_name_pair(
         sink.get_or_insert(module, name, sink.absolute_position(module_start), severity);
     if inserted {
         // The raw sweep leaves the structured match's proximity unchanged on a duplicate.
-        found.reduce_proximate = has_reduce_class_byte_nearby(tail, name_end.saturating_add(1));
+        found.reduce_proximate = has_reduce_class_byte_nearby(tail, tail.len() - rest.len());
     }
 }
 
@@ -190,7 +185,6 @@ fn handle_post_budget_opcode(
     sink: &mut PostBudgetMatches,
 ) {
     match opcode.name {
-        "PROTO" | "FRAME" | "STOP" => {}
         name if STACK_GLOBAL_STRING_OPCODES.contains(&name) => {
             stack.push(stack_value_from_text_arg(&opcode.arg, tail));
         }
@@ -208,9 +202,6 @@ fn handle_post_budget_opcode(
                 stack.push(value);
             }
         }
-        "POP_MARK" => {
-            pop_to_mark(stack);
-        }
         "TUPLE" | "LIST" | "DICT" | "SET" | "FROZENSET" => {
             pop_to_mark(stack);
             stack.push(StackValue::Other);
@@ -224,7 +215,7 @@ fn handle_post_budget_opcode(
                 discard_value_operand_preserving_mark(stack);
             }
         }
-        "APPENDS" | "SETITEMS" | "ADDITEMS" => {
+        "POP_MARK" | "APPENDS" | "SETITEMS" | "ADDITEMS" => {
             pop_to_mark(stack);
         }
         "PUT" | "BINPUT" | "LONG_BINPUT" => {
@@ -251,64 +242,53 @@ fn handle_post_budget_opcode(
                 stack.push(value);
             }
         }
-        "GLOBAL" | "INST" => {
-            let is_inst = opcode.name == "INST";
-            if is_inst {
-                pop_to_mark(stack);
-            }
-            let (module, name) = opcode.arg.global_parts();
-            let reference = GlobalRef::new(module, name, sink.absolute_position(opcode.pos));
-            stack.push(StackValue::Global(reference.clone()));
-            record_post_budget_global_ref(&reference, is_inst, opcode.next, tail, sink);
-        }
-        "STACK_GLOBAL" => {
-            let reference = {
-                let name_value = stack.pop();
-                let module_value = stack.pop();
-                GlobalRef::from_stack_operands(
-                    module_value.as_ref(),
-                    name_value.as_ref(),
-                    tail,
-                    sink.absolute_position(opcode.pos),
-                )
+        "GLOBAL" | "INST" | "STACK_GLOBAL" | "EXT1" | "EXT2" | "EXT4" => {
+            let position = sink.absolute_position(opcode.pos);
+            let reference = match opcode.name {
+                "GLOBAL" | "INST" => {
+                    if opcode.name == "INST" {
+                        pop_to_mark(stack);
+                    }
+                    let (module, name) = opcode.arg.global_parts();
+                    GlobalRef::new(module, name, position)
+                }
+                "STACK_GLOBAL" => {
+                    let name = stack.pop();
+                    let module = stack.pop();
+                    GlobalRef::from_stack_operands(module.as_ref(), name.as_ref(), tail, position)
+                }
+                _ => GlobalRef::extension(opcode.arg.as_i64().unwrap_or_default(), position),
             };
-            stack.push(StackValue::Global(reference.clone()));
-            record_post_budget_global_ref(&reference, false, opcode.next, tail, sink);
+            record_post_budget_global_ref(
+                &reference,
+                opcode.name == "INST",
+                opcode.next,
+                tail,
+                sink,
+            );
+            stack.push(StackValue::Global(reference));
         }
-        "EXT1" | "EXT2" | "EXT4" => {
-            let extension_code = opcode.arg.as_i64().unwrap_or_default();
-            let reference =
-                GlobalRef::extension(extension_code, sink.absolute_position(opcode.pos));
-            stack.push(StackValue::Global(reference.clone()));
-            record_post_budget_global_ref(&reference, false, opcode.next, tail, sink);
-        }
-        "REDUCE" | "NEWOBJ" | "BUILD" => {
-            let callable_value = consume_top_operands(stack, 2);
-            record_post_budget_callable_value(callable_value, opcode.next, tail, sink);
-        }
-        "NEWOBJ_EX" => {
-            let callable_value = consume_top_operands(stack, 3);
-            record_post_budget_callable_value(callable_value, opcode.next, tail, sink);
-        }
-        "OBJ" => {
-            let callable_value = pop_to_mark(stack);
-            push_constructed_result(stack, callable_value.as_ref());
-            record_post_budget_callable_value(callable_value, opcode.next, tail, sink);
+        "REDUCE" | "NEWOBJ" | "NEWOBJ_EX" | "BUILD" | "OBJ" => {
+            let callable = if opcode.name == "OBJ" {
+                pop_to_mark(stack)
+            } else {
+                let count = if opcode.name == "NEWOBJ_EX" { 3 } else { 2 };
+                stack
+                    .len()
+                    .checked_sub(count)
+                    .and_then(|start| stack.drain(start..).next())
+            };
+            if let Some(StackValue::Global(reference)) = callable {
+                record_post_budget_global_ref(&reference, true, opcode.next, tail, sink);
+                if !reference.malformed {
+                    stack.push(StackValue::Global(reference));
+                    return;
+                }
+            }
+            stack.push(StackValue::Other);
         }
         _ => {}
     }
-}
-
-fn record_post_budget_callable_value(
-    callable_value: Option<StackValue>,
-    proximity_start: usize,
-    tail: &[u8],
-    sink: &mut PostBudgetMatches,
-) {
-    let Some(StackValue::Global(reference)) = callable_value else {
-        return;
-    };
-    record_post_budget_global_ref(&reference, true, proximity_start, tail, sink);
 }
 
 fn record_post_budget_global_ref(
@@ -366,25 +346,6 @@ fn collapse_top_n(stack: &mut Vec<StackValue>, count: usize) {
     stack.push(StackValue::Other);
 }
 
-fn consume_top_operands(stack: &mut Vec<StackValue>, operand_count: usize) -> Option<StackValue> {
-    if stack.len() < operand_count {
-        stack.push(StackValue::Other);
-        return None;
-    }
-    let callable_value = stack.drain(stack.len() - operand_count..).next();
-    push_constructed_result(stack, callable_value.as_ref());
-    callable_value
-}
-
-fn push_constructed_result(stack: &mut Vec<StackValue>, callable_value: Option<&StackValue>) {
-    match callable_value {
-        Some(StackValue::Global(reference)) if !reference.malformed => {
-            stack.push(StackValue::Global(reference.clone()));
-        }
-        _ => stack.push(StackValue::Other),
-    }
-}
-
 fn record_post_budget_extension_ref(tail: &[u8], index: usize, sink: &mut PostBudgetMatches) {
     let Ok(ParsedOpcode {
         arg: ArgValue::Int(extension_code),
@@ -417,12 +378,4 @@ fn has_reduce_class_byte_nearby(tail: &[u8], start: usize) -> bool {
     tail[start..end]
         .iter()
         .any(|byte| POST_BUDGET_REDUCE_BYTES.contains(byte))
-}
-
-fn find_byte_from(haystack: &[u8], start: usize, needle: u8) -> Option<usize> {
-    haystack
-        .get(start..)?
-        .iter()
-        .position(|byte| *byte == needle)
-        .map(|offset| start + offset)
 }
