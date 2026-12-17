@@ -1,10 +1,7 @@
-use crate::opcode::{decode_hex_byte, parse_opcode, ParseErrorKind, ParsedOpcode};
+use crate::opcode::{decode_hex_byte, parse_opcode, ParseError, ParseErrorKind, ParsedOpcode};
 use crate::options::DEFAULT_MAX_STRING_LITERAL_SCAN_CHARS;
 use crate::policy::global_severity;
 
-const BASE64_LITERAL_CHARS: &[u8] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
-const HEX_LITERAL_CHARS: &[u8] = b"0123456789abcdefABCDEF";
 const ENCODED_LITERAL_PROBE_CHARS: usize = 64;
 const MIN_BASE64_LITERAL_CHARS: usize = 4;
 const MIN_GENERAL_ENCODED_LITERAL_CHARS: usize = 16;
@@ -108,27 +105,20 @@ pub(crate) fn decode_possible_encoded_pickle(
             && hex_structural_prefix_has_pickle_prefix(&candidate)
         {
             let hex_token = take_hex_literal_prefix(&candidate, candidate.len());
-            let encoding = hex_encoding_label(hex_token);
-            let bounded_hex =
-                take_hex_literal_prefix(hex_token, max_escaped_hex_nested_pickle_chars);
-            let mut hex_candidate = strip_escaped_hex_markers(bounded_hex);
-            hex_candidate.truncate(hex_candidate.len() - (hex_candidate.len() % 2));
-            if hex_candidate.len() >= 16
-                && is_hex_candidate(&hex_candidate)
-                && !is_repeated_single_char(&hex_candidate)
-            {
-                let bounded_hex_candidate =
-                    take_bytes_str(&hex_candidate, max_hex_nested_pickle_chars);
-                if let Some(decoded) = decode_hex(&bounded_hex_candidate) {
-                    for (payload, analysis_incomplete) in
-                        decoded_pickle_payloads(&decoded, max_nested_pickle_bytes)
-                    {
-                        decoded_values.push(DecodedNestedPayload {
-                            encoding,
-                            payload,
-                            analysis_incomplete,
-                        });
-                    }
+            if let Some(decoded) = decode_hex_candidate(
+                hex_token,
+                max_escaped_hex_nested_pickle_chars,
+                max_hex_nested_pickle_chars,
+            ) {
+                let encoding = hex_encoding_label(hex_token);
+                for (payload, analysis_incomplete) in
+                    decoded_pickle_payloads(&decoded, max_nested_pickle_bytes)
+                {
+                    decoded_values.push(DecodedNestedPayload {
+                        encoding,
+                        payload,
+                        analysis_incomplete,
+                    });
                 }
             }
         }
@@ -282,25 +272,16 @@ pub(crate) fn detect_oversized_encoded_pickle_prefixes(
 
     if hex_structural_prefix_has_pickle_prefix(stripped) {
         let hex_token = take_hex_literal_prefix(stripped, stripped.len());
-        let encoding = hex_encoding_label(hex_token);
         let max_hex_probe_chars = probe_decoded_bytes
             .saturating_mul(4)
             .max(ENCODED_LITERAL_PROBE_CHARS);
-        let bounded_hex = take_hex_literal_prefix(hex_token, max_hex_probe_chars);
-        let mut hex_candidate = strip_escaped_hex_markers(bounded_hex);
-        hex_candidate.truncate(hex_candidate.len() - (hex_candidate.len() % 2));
-        if hex_candidate.len() >= 16
-            && is_hex_candidate(&hex_candidate)
-            && !is_repeated_single_char(&hex_candidate)
-        {
-            if let Some(decoded) = decode_hex(&hex_candidate) {
-                if oversized_decoded_pickle_prefix_requires_fail_closed(
-                    &decoded,
-                    max_nested_pickle_bytes,
-                ) {
-                    detected.push((encoding, estimate_hex_decoded_size(hex_token)));
-                }
-            }
+        if decode_hex_candidate(hex_token, max_hex_probe_chars, usize::MAX).is_some_and(|decoded| {
+            oversized_decoded_pickle_prefix_requires_fail_closed(&decoded, max_nested_pickle_bytes)
+        }) {
+            detected.push((
+                hex_encoding_label(hex_token),
+                estimate_hex_decoded_size(hex_token),
+            ));
         }
     }
 
@@ -340,97 +321,92 @@ pub(crate) fn pickle_payload_extent_result(
     confirmed_pickle_payload_extent_result(value)
 }
 
+// Only inspect the first pickle in a probe. A parse failure ends the stream,
+// but extent and truncation checks need the error to report incomplete scans.
+fn first_stream(value: &[u8]) -> impl Iterator<Item = Result<ParsedOpcode, ParseError>> + '_ {
+    let mut index = 0;
+    std::iter::from_fn(move || {
+        if index >= value.len() {
+            return None;
+        }
+        let parsed = parse_opcode(value, index, value.len());
+        index = match &parsed {
+            Ok(op) if op.name != "STOP" => op.next,
+            _ => value.len(),
+        };
+        Some(parsed)
+    })
+}
+
 fn confirmed_pickle_payload_extent_result(
     value: &[u8],
 ) -> Result<Option<usize>, PicklePayloadExtentError> {
-    let mut index = 0usize;
     let mut stack_depth = 0usize;
     let mut mark_depths: Vec<usize> = Vec::new();
     let mut structured_pickle_evidence = has_binary_pickle_prefix(value);
-    while index < value.len() {
-        let parsed =
-            parse_opcode(value, index, value.len()).map_err(|error| PicklePayloadExtentError {
-                scan_incomplete_prefix: structured_pickle_evidence
-                    && error.kind == ParseErrorKind::Protocol0LineOperandLimit,
-                invalid_id_end: None,
-            })?;
+    for parsed in first_stream(value) {
+        let parsed = parsed.map_err(|error| PicklePayloadExtentError {
+            scan_incomplete_prefix: structured_pickle_evidence
+                && error.kind == ParseErrorKind::Protocol0LineOperandLimit,
+            invalid_id_end: None,
+        })?;
         // A malformed ID alone cannot establish a nested stream. Retain a recognized prefix
         // so the scanner can surface operations that run before the unpickler rejects the ID.
         if parsed.has_invalid_persistent_id() {
             return Err(PicklePayloadExtentError {
-                scan_incomplete_prefix: index > 0,
-                invalid_id_end: (index > 0).then_some(parsed.next),
+                scan_incomplete_prefix: parsed.pos > 0,
+                invalid_id_end: (parsed.pos > 0).then_some(parsed.next),
             });
         }
-        index = parsed.next;
         if !validate_pickle_stack_effect(&parsed, &mut stack_depth, &mut mark_depths) {
             return Ok(None);
         }
         structured_pickle_evidence |= is_structured_nested_probe_anchor(parsed.name);
         if parsed.name == "STOP" {
-            return Ok((stack_depth > 0).then_some(index));
+            return Ok((stack_depth > 0).then_some(parsed.next));
         }
     }
     Ok(None)
 }
 
+fn is_execution_opcode(name: &str) -> bool {
+    matches!(
+        name,
+        "INST" | "REDUCE" | "NEWOBJ" | "NEWOBJ_EX" | "OBJ" | "BUILD" | "PERSID" | "BINPERSID"
+    )
+}
+
 pub(crate) fn has_execution_opcode(value: &[u8]) -> bool {
-    let mut index = 0usize;
-    while index < value.len() {
-        let parsed = match parse_opcode(value, index, value.len()) {
-            Ok(parsed) => parsed,
-            Err(_) => return false,
-        };
-        if parsed.has_invalid_persistent_id() {
-            return false;
-        }
-        match parsed.name {
-            "INST" if protocol0_opcode_operands_are_plausible(&parsed) => return true,
-            "REDUCE" | "NEWOBJ" | "NEWOBJ_EX" | "OBJ" | "BUILD" | "PERSID" | "BINPERSID" => {
-                return true;
-            }
-            _ => {}
-        }
-        index = parsed.next;
-        if parsed.name == "STOP" {
-            return false;
-        }
-    }
-    false
+    first_stream(value)
+        .map_while(Result::ok)
+        .take_while(|op| !op.has_invalid_persistent_id())
+        .any(|op| {
+            is_execution_opcode(op.name)
+                && (op.name != "INST" || protocol0_opcode_operands_are_plausible(&op))
+        })
+}
+
+fn is_buffer_opcode(op: &ParsedOpcode) -> bool {
+    matches!(op.name, "NEXT_BUFFER" | "READONLY_BUFFER")
 }
 
 fn has_opaque_external_context_opcode(value: &[u8]) -> bool {
-    let mut index = 0usize;
-    while index < value.len() {
-        let parsed = match parse_opcode(value, index, value.len()) {
-            Ok(parsed) => parsed,
-            Err(_) => return false,
-        };
-        if matches!(parsed.name, "NEXT_BUFFER" | "READONLY_BUFFER") {
-            return true;
-        }
-        index = parsed.next;
-        if parsed.name == "STOP" {
-            return false;
-        }
-    }
-    false
+    first_stream(value)
+        .map_while(Result::ok)
+        .any(|op| is_buffer_opcode(&op))
 }
 
 fn opaque_buffer_pickle_extent(value: &[u8]) -> Option<usize> {
-    let mut index = 0usize;
-    let mut stack_depth = 0usize;
+    let mut stack_depth = 0;
     let mut mark_depths = Vec::new();
     let mut saw_buffer_opcode = false;
-    while index < value.len() {
-        let parsed = parse_opcode(value, index, value.len()).ok()?;
+    for parsed in first_stream(value).map_while(Result::ok) {
         if !validate_pickle_stack_effect(&parsed, &mut stack_depth, &mut mark_depths) {
             return None;
         }
-        saw_buffer_opcode |= matches!(parsed.name, "NEXT_BUFFER" | "READONLY_BUFFER");
-        index = parsed.next;
+        saw_buffer_opcode |= is_buffer_opcode(&parsed);
         if parsed.name == "STOP" {
-            return (saw_buffer_opcode && stack_depth > 0).then_some(index);
+            return (saw_buffer_opcode && stack_depth > 0).then_some(parsed.next);
         }
     }
     None
@@ -440,45 +416,17 @@ fn has_structurally_valid_execution_prefix(value: &[u8]) -> bool {
     if !has_pickle_prefix(value) {
         return false;
     }
-
-    let mut index = 0usize;
-    let mut stack_depth = 0usize;
+    let mut stack_depth = 0;
     let mut mark_depths = Vec::new();
-    while index < value.len() {
-        let parsed = match parse_opcode(value, index, value.len()) {
-            Ok(parsed) => parsed,
-            Err(_) => return false,
-        };
-        if parsed.has_invalid_persistent_id() {
-            return false;
-        }
-        if matches!(parsed.name, "GLOBAL" | "INST")
-            && !protocol0_opcode_operands_are_import_references(&parsed)
+    for parsed in first_stream(value).map_while(Result::ok) {
+        if parsed.has_invalid_persistent_id()
+            || !has_valid_import_operands(&parsed)
+            || !validate_pickle_stack_effect(&parsed, &mut stack_depth, &mut mark_depths)
         {
             return false;
         }
-        if !validate_pickle_stack_effect(&parsed, &mut stack_depth, &mut mark_depths) {
-            return false;
-        }
-        if matches!(
-            parsed.name,
-            "INST"
-                | "REDUCE"
-                | "NEWOBJ"
-                | "NEWOBJ_EX"
-                | "OBJ"
-                | "BUILD"
-                | "PERSID"
-                | "BINPERSID"
-                | "EXT1"
-                | "EXT2"
-                | "EXT4"
-        ) {
+        if is_execution_opcode(parsed.name) || matches!(parsed.name, "EXT1" | "EXT2" | "EXT4") {
             return true;
-        }
-        index = parsed.next;
-        if parsed.name == "STOP" {
-            return false;
         }
     }
     false
@@ -489,69 +437,51 @@ fn validate_pickle_stack_effect(
     stack_depth: &mut usize,
     mark_depths: &mut Vec<usize>,
 ) -> bool {
-    match opcode.name {
+    // Most opcodes replace a fixed number of operands with one result.
+    // Marks, stack manipulation and metadata have separate effects.
+    let operands = match opcode.name {
         "MARK" => {
             mark_depths.push(*stack_depth);
-            true
+            return true;
+        }
+        "POP" if mark_depths.last() == Some(stack_depth) => {
+            mark_depths.pop();
+            return true;
         }
         "POP" => {
-            if mark_depths.last().copied() == Some(*stack_depth) {
-                mark_depths.pop();
-                return true;
-            }
             if *stack_depth == 0 {
                 return false;
             }
             *stack_depth -= 1;
-            true
+            return true;
         }
-        "POP_MARK" | "APPENDS" | "SETITEMS" | "ADDITEMS" => match mark_depths.pop() {
-            Some(mark_depth) => {
-                *stack_depth = mark_depth;
-                true
-            }
-            None => false,
-        },
-        "TUPLE" | "LIST" | "DICT" | "FROZENSET" | "OBJ" | "INST" => match mark_depths.pop() {
-            Some(mark_depth) => {
-                *stack_depth = mark_depth + 1;
-                true
-            }
-            None => false,
-        },
-        "TUPLE1" | "BINPERSID" => *stack_depth >= 1,
-        "TUPLE2" | "APPEND" | "REDUCE" | "NEWOBJ" | "BUILD" | "STACK_GLOBAL" => {
-            if *stack_depth < 2 {
+        "POP_MARK" | "APPENDS" | "SETITEMS" | "ADDITEMS" => {
+            let Some(depth) = mark_depths.pop() else {
                 return false;
-            }
-            *stack_depth -= 1;
-            true
+            };
+            *stack_depth = depth;
+            return true;
         }
-        "TUPLE3" | "SETITEM" | "NEWOBJ_EX" => {
-            if *stack_depth < 3 {
+        "TUPLE" | "LIST" | "DICT" | "FROZENSET" | "OBJ" | "INST" => {
+            let Some(depth) = mark_depths.pop() else {
                 return false;
-            }
-            *stack_depth -= 2;
-            true
+            };
+            *stack_depth = depth;
+            0
         }
-        "PERSID" | "GET" | "BINGET" | "LONG_BINGET" | "NEXT_BUFFER" => {
-            *stack_depth += 1;
-            true
-        }
-        "DUP" => {
-            if *stack_depth == 0 {
-                return false;
-            }
-            *stack_depth += 1;
-            true
-        }
-        "PUT" | "BINPUT" | "LONG_BINPUT" | "MEMOIZE" | "PROTO" | "FRAME" | "STOP" => true,
-        "READONLY_BUFFER" => true,
-        _ => {
-            *stack_depth += 1;
-            true
-        }
-    }
+        "TUPLE1" | "BINPERSID" => 1,
+        "TUPLE2" | "APPEND" | "REDUCE" | "NEWOBJ" | "BUILD" | "STACK_GLOBAL" => 2,
+        "TUPLE3" | "SETITEM" | "NEWOBJ_EX" => 3,
+        "DUP" if *stack_depth == 0 => return false,
+        "PUT" | "BINPUT" | "LONG_BINPUT" | "MEMOIZE" | "PROTO" | "FRAME" | "STOP"
+        | "READONLY_BUFFER" => return true,
+        _ => 0,
+    };
+    let Some(remaining) = stack_depth.checked_sub(operands) else {
+        return false;
+    };
+    *stack_depth = remaining + 1;
+    true
 }
 
 fn hex_encoding_label(value: &str) -> &'static str {
@@ -591,45 +521,31 @@ fn has_nested_probe_prefix(value: &[u8]) -> bool {
             || protocol0_line_prefix_has_bounded_operand(value))
 }
 
-fn protocol0_global_prefix_is_nested_probe(value: &[u8]) -> bool {
-    let probe_len = value.len().min(NESTED_STRUCTURAL_PROBE_BYTES);
-    let probe = &value[..probe_len];
-    let Ok(global) = parse_opcode(probe, 0, probe.len()) else {
-        return false;
-    };
+fn protocol0_global(probe: &[u8]) -> Option<(String, String)> {
+    let global = parse_opcode(probe, 0, probe.len()).ok()?;
     if global.name != "GLOBAL" || !protocol0_opcode_operands_are_plausible(&global) {
-        return false;
+        return None;
     }
     let (module, name) = global.arg.global_parts();
-    if !is_protocol0_import_reference(module.as_bytes())
-        || !is_protocol0_import_reference(name.as_bytes())
-    {
+    (is_protocol0_import_reference(module.as_bytes())
+        && is_protocol0_import_reference(name.as_bytes()))
+    .then_some((module, name))
+}
+
+fn protocol0_global_prefix_is_nested_probe(value: &[u8]) -> bool {
+    let probe = &value[..value.len().min(NESTED_STRUCTURAL_PROBE_BYTES)];
+    let Some((module, name)) = protocol0_global(probe) else {
         return false;
-    }
-    if global_severity(&module, &name).is_some() {
-        return true;
-    }
-    if value.len() <= DEFAULT_MAX_STRING_LITERAL_SCAN_CHARS
-        && looks_like_pickle_payload(value, value.len())
-    {
-        return true;
-    }
-    pickle_prefix_has_structured_opcodes_with_minimum_anchors(probe, false, 2)
+    };
+    global_severity(&module, &name).is_some()
+        || (value.len() <= DEFAULT_MAX_STRING_LITERAL_SCAN_CHARS
+            && looks_like_pickle_payload(value, value.len()))
+        || pickle_prefix_has_structured_opcodes_with_minimum_anchors(probe, false, 2)
 }
 
 fn protocol0_dangerous_global_prefix(value: &[u8]) -> bool {
-    let probe_len = value.len().min(NESTED_STRUCTURAL_PROBE_BYTES);
-    let probe = &value[..probe_len];
-    let Ok(global) = parse_opcode(probe, 0, probe.len()) else {
-        return false;
-    };
-    if global.name != "GLOBAL" || !protocol0_opcode_operands_are_plausible(&global) {
-        return false;
-    }
-    let (module, name) = global.arg.global_parts();
-    is_protocol0_import_reference(module.as_bytes())
-        && is_protocol0_import_reference(name.as_bytes())
-        && global_severity(&module, &name).is_some()
+    protocol0_global(&value[..value.len().min(NESTED_STRUCTURAL_PROBE_BYTES)])
+        .is_some_and(|(module, name)| global_severity(&module, &name).is_some())
 }
 
 fn protocol0_line_prefix_has_bounded_operand(value: &[u8]) -> bool {
@@ -677,18 +593,19 @@ fn is_minimum_binary_pickle_prefix(value: &[u8]) -> bool {
     value.len() == 2 && has_binary_pickle_prefix(value)
 }
 
+// A partial name is useful for truncation checks. Other callers require both fields.
+fn protocol0_global_fields(value: &[u8]) -> Option<(&[u8], &[u8])> {
+    let [b'c' | b'i', rest @ ..] = value else {
+        return None;
+    };
+    let mut fields = rest.splitn(3, |&byte| byte == b'\n');
+    Some((fields.next()?, fields.next().unwrap_or_default()))
+}
+
 pub(crate) fn protocol0_global_or_inst_prefix_has_import_reference_lines(value: &[u8]) -> bool {
-    if !matches!(value.first().copied(), Some(b'c' | b'i')) {
-        return false;
-    }
-    let mut fields = value[1..].splitn(3, |byte| *byte == b'\n');
-    let Some(module) = fields.next() else {
-        return false;
-    };
-    let Some(name) = fields.next() else {
-        return false;
-    };
-    is_protocol0_import_reference(module) && is_protocol0_import_reference(name)
+    protocol0_global_fields(value).is_some_and(|(module, name)| {
+        is_protocol0_import_reference(module) && is_protocol0_import_reference(name)
+    })
 }
 
 fn pickle_prefix_has_structured_opcodes(value: &[u8], allow_truncated: bool) -> bool {
@@ -700,13 +617,12 @@ fn pickle_prefix_has_structured_opcodes_with_minimum_anchors(
     allow_truncated: bool,
     minimum_incomplete_anchors: usize,
 ) -> bool {
-    let mut index = 0usize;
-    let mut stack_depth = 0usize;
+    let mut stack_depth = 0;
     let mut mark_depths = Vec::new();
-    let mut parsed_count = 0usize;
-    let mut probe_anchor_count = 0usize;
-    while index < value.len() && parsed_count < 4 {
-        let parsed = match parse_opcode(value, index, value.len()) {
+    let mut parsed_count = 0;
+    let mut probe_anchor_count = 0;
+    for parsed in first_stream(value).take(4) {
+        let parsed = match parsed {
             Ok(parsed) => parsed,
             Err(error) => {
                 if allow_truncated {
@@ -716,9 +632,7 @@ fn pickle_prefix_has_structured_opcodes_with_minimum_anchors(
                 return probe_anchor_count >= minimum_incomplete_anchors && parsed_count >= 2;
             }
         };
-        if matches!(parsed.name, "GLOBAL" | "INST")
-            && !protocol0_opcode_operands_are_import_references(&parsed)
-        {
+        if !has_valid_import_operands(&parsed) {
             return false;
         }
         if !validate_pickle_stack_effect(&parsed, &mut stack_depth, &mut mark_depths) {
@@ -726,7 +640,6 @@ fn pickle_prefix_has_structured_opcodes_with_minimum_anchors(
         }
         probe_anchor_count += usize::from(is_structured_nested_probe_anchor(parsed.name));
         parsed_count += 1;
-        index = parsed.next;
         if parsed.name == "STOP" {
             return stack_depth > 0 && (allow_truncated || probe_anchor_count > 0);
         }
@@ -737,22 +650,8 @@ fn pickle_prefix_has_structured_opcodes_with_minimum_anchors(
 }
 
 fn is_structured_nested_probe_anchor(name: &str) -> bool {
-    matches!(
-        name,
-        "GLOBAL"
-            | "INST"
-            | "STACK_GLOBAL"
-            | "EXT1"
-            | "EXT2"
-            | "EXT4"
-            | "REDUCE"
-            | "NEWOBJ"
-            | "NEWOBJ_EX"
-            | "OBJ"
-            | "BUILD"
-            | "PERSID"
-            | "BINPERSID"
-    )
+    is_execution_opcode(name)
+        || matches!(name, "GLOBAL" | "STACK_GLOBAL" | "EXT1" | "EXT2" | "EXT4")
 }
 
 fn is_pickle_prefix_start_byte(byte: u8) -> bool {
@@ -786,31 +685,16 @@ fn is_pickle_prefix_start_byte(byte: u8) -> bool {
 }
 
 fn protocol0_global_or_inst_prefix_has_lines(value: &[u8]) -> bool {
-    if !matches!(value.first().copied(), Some(b'c' | b'i')) {
-        return false;
-    }
-    let mut fields = value[1..].splitn(3, |byte| *byte == b'\n');
-    let Some(module) = fields.next() else {
-        return false;
-    };
-    let Some(name) = fields.next() else {
-        return is_protocol0_global_operand(module);
-    };
-    is_protocol0_global_operand(module) && (name.is_empty() || is_protocol0_global_operand(name))
+    protocol0_global_fields(value).is_some_and(|(module, name)| {
+        is_protocol0_global_operand(module)
+            && (name.is_empty() || is_protocol0_global_operand(name))
+    })
 }
 
 fn protocol0_global_or_inst_prefix_has_complete_lines(value: &[u8]) -> bool {
-    if !matches!(value.first().copied(), Some(b'c' | b'i')) {
-        return false;
-    }
-    let mut fields = value[1..].splitn(3, |byte| *byte == b'\n');
-    let Some(module) = fields.next() else {
-        return false;
-    };
-    let Some(name) = fields.next() else {
-        return false;
-    };
-    is_protocol0_global_operand(module) && is_protocol0_global_operand(name)
+    protocol0_global_fields(value).is_some_and(|(module, name)| {
+        is_protocol0_global_operand(module) && is_protocol0_global_operand(name)
+    })
 }
 
 fn protocol0_opcode_operands_are_plausible(opcode: &ParsedOpcode) -> bool {
@@ -818,7 +702,10 @@ fn protocol0_opcode_operands_are_plausible(opcode: &ParsedOpcode) -> bool {
     is_protocol0_global_operand(module.as_bytes()) && is_protocol0_global_operand(name.as_bytes())
 }
 
-fn protocol0_opcode_operands_are_import_references(opcode: &ParsedOpcode) -> bool {
+fn has_valid_import_operands(opcode: &ParsedOpcode) -> bool {
+    if !matches!(opcode.name, "GLOBAL" | "INST") {
+        return true;
+    }
     let (module, name) = opcode.arg.global_parts();
     is_protocol0_import_reference(module.as_bytes())
         && is_protocol0_import_reference(name.as_bytes())
@@ -1539,9 +1426,8 @@ fn wrapped_encoded_literal_candidates(value: &str) -> Vec<String> {
             continue;
         }
         let starts_encoded = encoded_prefix_has_pickle_prefix(&compact);
-        let continues_encoded = !current.is_empty()
-            && compact.len() >= 8
-            && chars_are_in_alphabet(compact.as_bytes(), BASE64_LITERAL_CHARS);
+        let continues_encoded =
+            !current.is_empty() && compact.len() >= 8 && uses_base64_alphabet(&compact);
         if starts_encoded || continues_encoded {
             current.push_str(&compact);
             continue;
@@ -1574,28 +1460,19 @@ pub(crate) fn encoded_nested_window_char_limit(
     value: &str,
     max_nested_pickle_bytes: usize,
 ) -> usize {
-    let max_base64_chars = max_nested_pickle_bytes.div_ceil(3) * 4;
-    let max_plain_hex_chars = max_nested_pickle_bytes * 2;
-    let max_escaped_hex_chars = max_nested_pickle_bytes * 4;
-    let base64_window_chars = MAX_ENCODED_LITERAL_MID_SCAN_BYTES
-        .saturating_add(max_base64_chars.max(ENCODED_LITERAL_PROBE_CHARS));
-    let plain_hex_window_chars = MAX_ENCODED_LITERAL_MID_SCAN_BYTES
-        .saturating_add(max_plain_hex_chars.max(ENCODED_LITERAL_PROBE_CHARS));
-    let escaped_hex_window_chars = MAX_ENCODED_LITERAL_MID_SCAN_BYTES
-        .saturating_add(max_escaped_hex_chars.max(ENCODED_LITERAL_PROBE_CHARS));
     let probe = encoded_literal_probe(value);
-    if contains_escaped_hex_marker(&probe) {
-        return escaped_hex_window_chars;
-    }
-    if chars_are_in_alphabet(probe.as_bytes(), HEX_LITERAL_CHARS) {
-        return plain_hex_window_chars;
-    }
-    if chars_are_in_alphabet(probe.as_bytes(), BASE64_LITERAL_CHARS) {
-        return base64_window_chars;
-    }
-    base64_window_chars
-        .max(plain_hex_window_chars)
-        .max(escaped_hex_window_chars)
+    let encoded_chars = if contains_escaped_hex_marker(&probe) {
+        max_nested_pickle_bytes.saturating_mul(4)
+    } else if !probe.is_empty() && probe.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+        max_nested_pickle_bytes.saturating_mul(2)
+    } else if uses_base64_alphabet(&probe) {
+        max_nested_pickle_bytes.div_ceil(3).saturating_mul(4)
+    } else {
+        // Mixed content needs the largest possible window.
+        max_nested_pickle_bytes.saturating_mul(4)
+    };
+    MAX_ENCODED_LITERAL_MID_SCAN_BYTES
+        .saturating_add(encoded_chars.max(ENCODED_LITERAL_PROBE_CHARS))
 }
 
 fn encoded_literal_probe(value: &str) -> String {
@@ -1622,57 +1499,53 @@ fn encoded_literal_probe(value: &str) -> String {
     )
 }
 
-fn chars_are_in_alphabet(value: &[u8], alphabet: &[u8]) -> bool {
-    !value.is_empty() && value.iter().all(|byte| alphabet.contains(byte))
+fn uses_base64_alphabet(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte == b'=' || base64_value(byte).is_some())
+}
+
+// Ignore noise and padding between complete groups. Only whole-literal
+// validation needs to reject additional data following terminal padding.
+fn lenient_base64_span(value: &str) -> (usize, &str) {
+    let mut count = 0;
+    for (index, byte) in value.bytes().enumerate() {
+        if byte == b'=' && count % 4 != 0 {
+            return (count, &value[index..]);
+        }
+        if base64_value(byte).is_some() {
+            count += 1;
+        }
+    }
+    (count, "")
 }
 
 fn is_lenient_base64_candidate(value: &str) -> bool {
-    let mut unpadded_chars = 0usize;
-    let mut padding_seen = false;
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' if !padding_seen => {
-                unpadded_chars = unpadded_chars.saturating_add(1);
-            }
-            b'=' if unpadded_chars % 4 == 0 => {}
-            b'=' => padding_seen = true,
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => return false,
-            _ => {}
-        }
-    }
-    unpadded_chars > 0 && unpadded_chars % 4 != 1
+    let (count, tail) = lenient_base64_span(value);
+    count > 0 && count % 4 != 1 && tail.bytes().all(|byte| base64_value(byte).is_none())
+}
+
+fn is_unpadded_base64(value: &[u8]) -> bool {
+    !value.is_empty()
+        && value.len() % 4 != 1
+        && value.iter().all(|&byte| base64_value(byte).is_some())
 }
 
 fn base64_candidate_unpadded(value: &str) -> Option<&str> {
     let unpadded = value.trim_end_matches('=');
-    if unpadded.is_empty()
-        || unpadded.len() % 4 == 1
-        || !unpadded
-            .bytes()
-            .all(|byte| matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/'))
-    {
-        return None;
-    }
-    Some(unpadded)
+    is_unpadded_base64(unpadded.as_bytes()).then_some(unpadded)
 }
 
 pub(crate) fn is_strict_base64_literal(value: &[u8]) -> bool {
-    let Some(padding_start) = value.iter().position(|byte| *byte == b'=') else {
-        return !value.is_empty()
-            && value.len() % 4 != 1
-            && value.iter().all(
-                |byte| matches!(*byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/'),
-            );
+    let Some(start) = value.iter().position(|&byte| byte == b'=') else {
+        return is_unpadded_base64(value);
     };
-    let (unpadded, padding) = value.split_at(padding_start);
-    !unpadded.is_empty()
-        && unpadded.len() % 4 != 1
-        && unpadded
-            .iter()
-            .all(|byte| matches!(*byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/'))
+    let (unpadded, padding) = value.split_at(start);
+    value.len() % 4 == 0
         && padding.len() <= 2
-        && padding.iter().all(|byte| *byte == b'=')
-        && value.len() % 4 == 0
+        && padding.iter().all(|&byte| byte == b'=')
+        && is_unpadded_base64(unpadded)
 }
 
 fn has_raw_persistent_id_prefix(value: &[u8], last_q: usize) -> bool {
@@ -1869,20 +1742,17 @@ pub(crate) fn confirmed_base64_pickle_spans(
     spans
 }
 
-fn is_hex_candidate(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(is_hex_byte)
-}
-
-fn is_hex_byte(byte: u8) -> bool {
-    byte.is_ascii_hexdigit()
-}
-
-fn is_repeated_single_char(value: &str) -> bool {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    chars.all(|char_value| char_value == first)
+fn decode_hex_candidate(token: &str, max_input_bytes: usize, max_digits: usize) -> Option<Vec<u8>> {
+    let bounded = take_hex_literal_prefix(token, max_input_bytes);
+    let digits = strip_escaped_hex_markers(bounded);
+    let digits = &digits[..digits.len() / 2 * 2];
+    // Test repetition before applying the decoded payload budget.
+    if digits.len() < MIN_GENERAL_ENCODED_LITERAL_CHARS
+        || digits.bytes().all(|byte| byte == digits.as_bytes()[0])
+    {
+        return None;
+    }
+    decode_hex(&digits[..digits.len().min(max_digits)])
 }
 
 fn base64_prefix_has_pickle_prefix(value: &str) -> bool {
@@ -2102,12 +1972,10 @@ fn hex_prefix_has_pickle_prefix_with_probe_digits(
     if hex_candidate.len() % 2 == 1 {
         hex_candidate.pop();
     }
-    if hex_candidate.len() < 4 || !is_hex_candidate(&hex_candidate) {
+    if hex_candidate.len() < 4 {
         return false;
     }
-    decode_hex(&hex_candidate)
-        .map(|decoded| decoded_contains_pickle_prefix(&decoded))
-        .unwrap_or(false)
+    decode_hex(&hex_candidate).is_some_and(|decoded| decoded_contains_pickle_prefix(&decoded))
 }
 
 fn decoded_contains_pickle_prefix(decoded: &[u8]) -> bool {
@@ -2128,8 +1996,7 @@ fn take_base64_literal_prefix(value: &str, max_chars: usize) -> &str {
     let bytes = value.as_bytes();
     let limit = bytes.len().min(max_chars);
     let mut end = 0usize;
-    while end < limit && matches!(bytes[end], b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/')
-    {
+    while end < limit && base64_value(bytes[end]).is_some() {
         end += 1;
     }
     while end < limit && bytes[end] == b'=' {
@@ -2151,46 +2018,24 @@ fn normalize_base64_literal(
         return String::new();
     }
     let mut normalized = String::with_capacity(value.len().min(max_encoded_chars));
-    let mut unpadded_chars = 0usize;
-    let bytes = value.as_bytes();
-    let limit = bytes.len().min(max_input_bytes);
-    let mut index = 0usize;
-    while index < limit {
-        match bytes[index] {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => {
-                let byte = bytes[index];
-                normalized.push(char::from(byte));
-                unpadded_chars = unpadded_chars.saturating_add(1);
-                index += 1;
+    let mut pending_padding = 0;
+    for byte in value.bytes().take(max_input_bytes) {
+        if base64_value(byte).is_some() {
+            normalized.push(char::from(byte));
+            pending_padding = 0;
+        } else if byte == b'=' {
+            // Ignore noise between padding characters. A lone '=' after a
+            // two-digit group is not yet terminal, so wait for the next byte.
+            let required = match normalized.len() % 4 {
+                2 => 2,
+                3 => 1,
+                _ => 0,
+            };
+            pending_padding += 1;
+            if pending_padding == required {
+                normalized.extend(std::iter::repeat_n('=', required));
+                break;
             }
-            b'=' => {
-                let required_padding = match unpadded_chars % 4 {
-                    2 => 2,
-                    3 => 1,
-                    _ => 0,
-                };
-                let mut available_padding = 0usize;
-                let mut padding_index = index;
-                while padding_index < limit {
-                    match bytes[padding_index] {
-                        b'=' => {
-                            available_padding += 1;
-                            if available_padding >= required_padding {
-                                break;
-                            }
-                        }
-                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => break,
-                        _ => {}
-                    }
-                    padding_index += 1;
-                }
-                if required_padding > 0 && available_padding >= required_padding {
-                    normalized.extend(std::iter::repeat_n('=', required_padding));
-                    break;
-                }
-                index += 1;
-            }
-            _ => index += 1,
         }
         if normalized.len() >= max_encoded_chars {
             break;
@@ -2216,76 +2061,44 @@ fn base64_literal_candidates(
     candidates
 }
 
-fn take_hex_literal_prefix(value: &str, max_chars: usize) -> &str {
-    let bytes = value.as_bytes();
-    let limit = bytes.len().min(max_chars);
-    let mut index = 0usize;
-    while index < limit {
-        if bytes[index].is_ascii_whitespace() {
-            index += 1;
-            continue;
-        }
-        if bytes[index] == b'\\' && matches!(bytes.get(index + 1), Some(b'x' | b'X')) {
-            if index + 4 <= limit
-                && bytes.get(index + 2).is_some_and(|byte| is_hex_byte(*byte))
-                && bytes.get(index + 3).is_some_and(|byte| is_hex_byte(*byte))
+// Only consume complete escape sequences. A digit limit also bounds the work of
+// prefix probes when the full input is much larger than the decoded window.
+fn hex_prefix(value: &str, max_input_bytes: usize, max_digits: usize) -> &str {
+    let limit = value.len().min(max_input_bytes);
+    let mut remaining = &value.as_bytes()[..limit];
+    let mut digits = 0;
+    while digits < max_digits {
+        match remaining {
+            [b'\\', b'x' | b'X', high, low, rest @ ..]
+                if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() =>
             {
-                index += 4;
-                continue;
+                digits += 2;
+                remaining = rest;
             }
-            break;
+            [byte, rest @ ..] if byte.is_ascii_hexdigit() || byte.is_ascii_whitespace() => {
+                digits += usize::from(byte.is_ascii_hexdigit());
+                remaining = rest;
+            }
+            _ => break,
         }
-        if is_hex_byte(bytes[index]) {
-            index += 1;
-            continue;
-        }
-        break;
     }
-    &value[..index]
+    &value[..limit - remaining.len()]
+}
+
+fn take_hex_literal_prefix(value: &str, max_chars: usize) -> &str {
+    hex_prefix(value, max_chars, usize::MAX)
 }
 
 fn normalize_hex_literal(value: &str, max_hex_digits: usize, max_input_bytes: usize) -> String {
-    let bytes = value.as_bytes();
-    let limit = bytes.len().min(max_input_bytes);
-    let mut normalized = String::with_capacity(max_hex_digits.min(limit));
-    let mut index = 0usize;
-    while index < limit && normalized.len() < max_hex_digits {
-        if bytes[index].is_ascii_whitespace() {
-            index += 1;
-            continue;
-        }
-        if bytes[index] == b'\\' && matches!(bytes.get(index + 1), Some(b'x' | b'X')) {
-            if index + 4 <= limit
-                && bytes.get(index + 2).is_some_and(|byte| is_hex_byte(*byte))
-                && bytes.get(index + 3).is_some_and(|byte| is_hex_byte(*byte))
-            {
-                normalized.push(char::from(bytes[index + 2]));
-                if normalized.len() < max_hex_digits {
-                    normalized.push(char::from(bytes[index + 3]));
-                }
-                index += 4;
-                continue;
-            }
-            break;
-        }
-        if is_hex_byte(bytes[index]) {
-            normalized.push(char::from(bytes[index]));
-            index += 1;
-            continue;
-        }
-        break;
-    }
-    normalized
+    let mut digits = strip_escaped_hex_markers(hex_prefix(value, max_input_bytes, max_hex_digits));
+    digits.truncate(max_hex_digits);
+    digits
 }
 
 fn encoded_base64_first_byte(value: &[u8]) -> Option<u8> {
-    let first = base64_value(*value.first()?)?;
-    let second = value
-        .iter()
-        .skip(1)
-        .take(MAX_ENCODED_LITERAL_PREFIX_SCAN_BYTES)
-        .find_map(|byte| base64_value(*byte))?;
-    Some((first << 2) | (second >> 4))
+    encoded_base64_first_byte_unbounded(
+        &value[..value.len().min(1 + MAX_ENCODED_LITERAL_PREFIX_SCAN_BYTES)],
+    )
 }
 
 fn encoded_base64_first_byte_unbounded(value: &[u8]) -> Option<u8> {
@@ -2355,15 +2168,14 @@ fn base64_value(byte: u8) -> Option<u8> {
 }
 
 fn decode_hex(value: &str) -> Option<Vec<u8>> {
-    if value.len() % 2 != 0 || !is_hex_candidate(value) {
+    if value.len() % 2 != 0 {
         return None;
     }
-    let mut output = Vec::with_capacity(value.len() / 2);
-    let bytes = value.as_bytes();
-    for chunk in bytes.chunks(2) {
-        output.push(decode_hex_byte(chunk[0], chunk[1])?);
-    }
-    Some(output)
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| decode_hex_byte(pair[0], pair[1]))
+        .collect()
 }
 
 fn estimate_base64_decoded_size(value: &str) -> usize {
@@ -2371,32 +2183,20 @@ fn estimate_base64_decoded_size(value: &str) -> usize {
 }
 
 fn estimate_lenient_base64_decoded_size(value: &str) -> usize {
-    let mut unpadded_chars = 0usize;
-    let mut padding_seen = false;
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' if !padding_seen => {
-                unpadded_chars = unpadded_chars.saturating_add(1);
-            }
-            b'=' if unpadded_chars % 4 == 0 => {}
-            b'=' => padding_seen = true,
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => break,
-            _ => {}
-        }
-    }
-    unpadded_chars.saturating_mul(3) / 4
+    lenient_base64_span(value).0.saturating_mul(3) / 4
 }
 
-fn estimate_hex_decoded_size(value: &str) -> usize {
-    strip_escaped_hex_markers(value).len() / 2
+fn estimate_hex_decoded_size(token: &str) -> usize {
+    token.bytes().filter(u8::is_ascii_hexdigit).count() / 2
 }
 
-fn strip_escaped_hex_markers(value: &str) -> String {
-    value
-        .replace("\\x", "")
-        .replace("\\X", "")
-        .chars()
-        .filter(|character| !character.is_ascii_whitespace())
+// The input is a validated hex prefix, so only escape markers and whitespace
+// can be non-hexadecimal.
+fn strip_escaped_hex_markers(token: &str) -> String {
+    token
+        .bytes()
+        .filter(u8::is_ascii_hexdigit)
+        .map(char::from)
         .collect()
 }
 
@@ -2560,6 +2360,40 @@ mod tests {
                         .saturating_mul(4)
                         .max(ENCODED_LITERAL_PROBE_CHARS)
         );
+    }
+
+    #[test]
+    fn nested_probes_stop_at_first_stream_or_invalid_opcode() {
+        for prefix in [b"N.", b"N\xff"] {
+            assert!(!has_execution_opcode(
+                &[&prefix[..], b"cos\nsystem\n)R."].concat()
+            ));
+            assert!(!has_opaque_external_context_opcode(
+                &[&prefix[..], b"\x97."].concat()
+            ));
+        }
+        assert!(has_execution_opcode(b"cos\nsystem\n)R.N."));
+        assert!(has_opaque_external_context_opcode(b"\x97.N."));
+    }
+
+    #[test]
+    fn hex_probes_distinguish_input_and_digit_limits() {
+        let token = r"63 \x6f\X73 0a!";
+        assert_eq!(take_hex_literal_prefix(token, 6), "63 ");
+        assert_eq!(take_hex_literal_prefix(token, 7), r"63 \x6f");
+        assert_eq!(normalize_hex_literal(token, 3, token.len()), "636");
+        assert_eq!(normalize_hex_literal(token, 8, 10), "636f");
+        assert_eq!(normalize_hex_literal(token, 8, token.len()), "636f730a");
+        assert_eq!(normalize_hex_literal("63é6f", 8, 3), "63");
+    }
+
+    #[test]
+    fn lenient_padding_must_complete_the_group_before_stopping() {
+        assert_eq!(normalize_base64_literal("YQ=!=tail", 16, 16), "YQ==");
+        assert_eq!(normalize_base64_literal("YQ=!Ag", 16, 16), "YQAg");
+        assert_eq!(normalize_base64_literal("YQ=!=tail", 16, 4), "YQ");
+        assert!(!is_lenient_base64_candidate("YQ=!=tail"));
+        assert_eq!(estimate_lenient_base64_decoded_size("YQ=!=tail"), 1);
     }
 
     #[test]
