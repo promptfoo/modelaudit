@@ -428,12 +428,25 @@ def test_legacy_pytorch_storage_records_reject_zip_style_five_field_id() -> None
         (b"]((V1\nle.", None),  # nested list
         (b"](V1\na.", None),  # unmatched MARK
         (b"]cos\nsystem\na.", None),
-        (b"]p0\nV1\np0\na.", None),  # invalid memo overwrite
+        (b"]V1\nap0\n.", ("1",)),  # valid memo write
+        (b"p0\n]V1\na.", None),  # memo write with no value on the stack
     ],
 )
 def test_legacy_pytorch_storage_keys_require_flat_ordered_strings(
     data: bytes, expected: tuple[str, ...] | None
 ) -> None:
+    assert pickle_scanner._legacy_pytorch_storage_keys(data) == expected
+
+
+def test_legacy_pytorch_storage_key_memo_overwrite_follows_pickletools() -> None:
+    # The static stack validator began allowing replacement of a memo entry in Python 3.14.
+    data = b"]p0\nV1\np0\na."
+    try:
+        pickletools.dis(data, out=io.StringIO())
+    except ValueError:
+        expected = None
+    else:
+        expected = ("1",)
     assert pickle_scanner._legacy_pytorch_storage_keys(data) == expected
 
 
