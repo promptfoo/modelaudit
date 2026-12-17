@@ -4113,7 +4113,7 @@ def _combine_call_graph_source_fingerprint_private_metadata(
             continue
         combined = _merge_call_graph_source_fingerprint_metadata(combined, fingerprint_metadata)
     if missing_member_fingerprints:
-        combined = dict(combined or {})
+        combined = combined or {}
         combined.pop("source_independent", None)
         combined.pop("critical_references_covered", None)
         combined["reusable"] = False
@@ -4131,61 +4131,44 @@ _CALL_GRAPH_FINGERPRINT_MAPPING_KEYS = (
 )
 
 
-def _merge_call_graph_fingerprint_mapping(
-    existing: Mapping[str, Any] | None,
-    incoming: Mapping[str, Any],
-    key: str,
-) -> tuple[dict[str, Any], bool]:
-    existing_value = existing.get(key) if existing is not None else None
-    incoming_value = incoming.get(key)
-    merged = dict(existing_value) if isinstance(existing_value, Mapping) else {}
-    conflict = False
-    if isinstance(incoming_value, Mapping):
-        for item_key, value in incoming_value.items():
-            if item_key in merged and merged[item_key] != value:
-                conflict = True
-            else:
-                merged[item_key] = value
-    return merged, conflict
-
-
 def _merge_call_graph_source_fingerprint_metadata(
-    existing: Mapping[str, Any] | None,
+    combined: dict[str, Any] | None,
     incoming: Mapping[str, Any],
 ) -> dict[str, Any]:
-    incoming_is_source_independent = _is_source_independent_call_graph_fingerprint_metadata(incoming)
-    existing_is_source_independent = existing is not None and _is_source_independent_call_graph_fingerprint_metadata(
-        existing
-    )
-    if incoming_is_source_independent and existing_is_source_independent:
-        return _source_independent_call_graph_fingerprint_metadata(
-            critical_references=(
-                incoming.get("critical_references_covered") is True
-                or (existing or {}).get("critical_references_covered") is True
-            )
-        )
-    if incoming_is_source_independent:
-        return dict(existing) if existing is not None else dict(incoming)
-    if existing_is_source_independent:
-        return dict(incoming)
+    """Extend the archive's own bindings without copying prior members on every merge."""
+    if _is_source_independent_call_graph_fingerprint_metadata(incoming):
+        if combined is None or (
+            incoming.get("critical_references_covered") is True
+            and _is_source_independent_call_graph_fingerprint_metadata(combined)
+        ):
+            return dict(incoming)
+        return combined
 
-    merged = dict(existing or {})
-    mapping_conflict = False
-    for key in _CALL_GRAPH_FINGERPRINT_MAPPING_KEYS:
-        merged[key], conflict = _merge_call_graph_fingerprint_mapping(existing, incoming, key)
-        mapping_conflict = mapping_conflict or conflict
+    if combined is not None and _is_source_independent_call_graph_fingerprint_metadata(combined):
+        # A source-sensitive snapshot supersedes an independent proof. Own its mutable tables.
+        return {key: dict(value) if isinstance(value, Mapping) else value for key, value in incoming.items()}
 
     contexts = {key: incoming.get(key) for key in ("search_context", "resolution_context")}
-    if existing is not None and any(existing.get(key) != value for key, value in contexts.items()):
-        merged["reusable"] = False
-    else:
-        merged.update(contexts)
-        merged["reusable"] = (
-            not mapping_conflict
-            and incoming.get("reusable") is True
-            and (existing is None or existing.get("reusable") is True)
-        )
-    return merged
+    compatible = combined is None or not any(combined.get(key) != value for key, value in contexts.items())
+    reusable = incoming.get("reusable") is True and (combined is None or combined.get("reusable") is True)
+    if combined is None:
+        combined = {}
+    for key in _CALL_GRAPH_FINGERPRINT_MAPPING_KEYS:
+        if not isinstance(combined.get(key), dict):
+            combined[key] = {}
+        bindings = combined[key]
+        additions = incoming.get(key)
+        if isinstance(additions, Mapping):
+            for name, value in additions.items():
+                if name in bindings and bindings[name] != value:
+                    reusable = False
+                else:
+                    bindings[name] = value
+
+    if compatible:
+        combined.update(contexts)
+    combined["reusable"] = reusable and compatible
+    return combined
 
 
 def _combine_status(member_reports: list[PickleReport], notices: tuple[Notice, ...]) -> ScanStatus:

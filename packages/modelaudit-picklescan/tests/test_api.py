@@ -4756,6 +4756,28 @@ def test_merge_call_graph_source_fingerprints_preserves_source_independence_only
     )
 
 
+def test_pytorch_zip_fingerprint_merge_isolates_member_bindings_and_retains_conflicts() -> None:
+    key = "call_graph_source_fingerprints"
+
+    def member(snapshot: dict[str, Any]) -> PickleReport:
+        return PickleReport("data.pkl", ScanStatus.COMPLETE, SafetyVerdict.CLEAN, private_metadata={key: snapshot})
+
+    independent = member(package_api._source_independent_call_graph_fingerprint_metadata(critical_references=True))
+    source = member({"reusable": True, "fingerprints": {"helper.py": "first"}})
+    conflict = member({"reusable": True, "fingerprints": {"helper.py": "changed", "extra.py": "new"}})
+    reports = [independent, source, conflict, independent, source]
+
+    merged = package_api._combine_call_graph_source_fingerprint_private_metadata(reports)[key]
+
+    assert merged["fingerprints"] == {"helper.py": "first", "extra.py": "new"}
+    assert merged["reusable"] is False
+    assert "source_independent" not in merged
+    assert "critical_references_covered" not in merged
+    assert source.private_metadata[key]["fingerprints"] == {"helper.py": "first"}
+    assert conflict.private_metadata[key]["fingerprints"]["helper.py"] == "changed"
+    assert package_api._combine_call_graph_source_fingerprint_private_metadata([source])[key]["reusable"] is True
+
+
 def test_combine_pytorch_zip_reports_marks_missing_member_fingerprint_provenance_unreusable() -> None:
     source_independent = package_api._source_independent_call_graph_fingerprint_metadata()
     proven_member = PickleReport(
