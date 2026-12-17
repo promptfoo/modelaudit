@@ -12,6 +12,7 @@ import re
 import tarfile
 import tempfile
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
 from typing import Any, BinaryIO, ClassVar, cast
 
 from ..core_results import (
@@ -833,6 +834,15 @@ _NESTED_COVERAGE_ONLY_INCOMPLETE_SUFFIXES = ("_routing_incomplete",)
 _NESTED_NON_PROPAGATING_INCOMPLETE_REASONS = frozenset({"xgboost_binary_structure_too_small"})
 
 
+@dataclass
+class _HydraHelperScan:
+    """Structured helper arguments share a separate budget and alias history."""
+
+    root: Any
+    remaining: int
+    expanded: set[int] = field(default_factory=set)
+
+
 class _NemoConfigTraversalLimit(Exception):
     """Raised when parsed YAML cannot be traversed within the safety budget."""
 
@@ -848,35 +858,27 @@ def _append_config_path(path_prefix: str, component: str) -> str:
     return redact_evidence_string(evidence_path, max_chars=NEMO_MAX_CONFIG_EVIDENCE_CHARS)
 
 
-def _find_suspicious_target_pattern(target: str) -> str | None:
-    """Return a suspicious identifier token if a target contains one."""
-    for component in target.split("."):
-        for token in _TARGET_TOKEN_RE.findall(component):
-            token_lower = token.lower()
-            if token_lower in _SUSPICIOUS_TARGET_PATTERNS:
-                return token_lower
-            for pattern in _SUSPICIOUS_TARGET_PATTERNS:
-                if token_lower.startswith(pattern) and token_lower[len(pattern) :].isdigit():
-                    return pattern
-    return None
-
-
-def _find_suspicious_safe_prefixed_target_pattern(target: str) -> str | None:
-    """Return a suspicious safe-prefixed callable leaf, if present."""
-    leaf = target.rsplit(".", maxsplit=1)[-1].lower()
-    if leaf in _SUSPICIOUS_TARGET_PATTERNS:
-        return leaf
-    for pattern in _SUSPICIOUS_TARGET_PATTERNS:
-        if leaf.startswith(pattern) and leaf[len(pattern) :].isdigit():
-            return pattern
+def _find_suspicious_target_pattern(target: str, *, trusted: bool) -> str | None:
+    """For trusted prefixes inspect only the whole callable leaf, otherwise check each token."""
+    tokens = (
+        (target.rsplit(".", 1)[-1],)
+        if trusted
+        else (token for part in target.split(".") for token in _TARGET_TOKEN_RE.findall(part))
+    )
+    for token in tokens:
+        name = token.lower()
+        for pattern in _SUSPICIOUS_TARGET_PATTERNS:
+            if name == pattern or (name.startswith(pattern) and name[len(pattern) :].isdigit()):
+                return pattern
     return None
 
 
 def _unwrap_target_call_aliases(target: str) -> str:
-    """Return the underlying callable for trailing ``.__call__`` aliases."""
-    while target.endswith(_TARGET_CALL_ALIAS_SUFFIX):
-        target = target[: -len(_TARGET_CALL_ALIAS_SUFFIX)]
-    return target
+    """Strip trailing __call__ aliases without copying every intermediate target."""
+    end = len(target)
+    while target.endswith(_TARGET_CALL_ALIAS_SUFFIX, 0, end):
+        end -= len(_TARGET_CALL_ALIAS_SUFFIX)
+    return target[:end]
 
 
 def _is_dangerous_callable_target(callable_target: str) -> bool:
@@ -1654,21 +1656,14 @@ class NemoScanner(BaseScanner):
         if config is None:
             return False
 
-        helper_scan_state: dict[str, Any] = {
-            "remaining": _HYDRA_DYNAMIC_CONFIG_SCAN_NODES,
-            "expanded_containers": set(),
-        }
+        helpers = _HydraHelperScan(config, _HYDRA_DYNAMIC_CONFIG_SCAN_NODES)
         # YAML aliases reuse values. Normalize each unique string only after the
         # bounded walk succeeds so a recursive config cannot trigger nested work.
         paths_by_value: dict[str, str] = {}
         try:
-            for config_path, value, parent, key in self._iter_config_nodes(config):
-                if not isinstance(value, str):
-                    continue
-                if key == "_target_":
-                    self._evaluate_target(
-                        value, config_path, config_file, archive_path, result, parent, helper_scan_state, config
-                    )
+            for config_path, value, target_config in self._iter_config_strings(config):
+                if target_config is not None:
+                    self._evaluate_target(value, config_path, config_file, archive_path, result, target_config, helpers)
                 if references is not None:
                     paths_by_value.setdefault(value, config_path or "$")
         except _NemoConfigTraversalLimit as exc:
@@ -2712,74 +2707,88 @@ class NemoScanner(BaseScanner):
             )
             result.issues.append(issue)
 
-    @staticmethod
-    def _iter_config_nodes(
-        config: Any,
-    ) -> Iterator[tuple[str, Any, dict[Any, Any] | None, Any]]:
-        """Yield parsed config nodes while bounding depth, work, and YAML alias cycles."""
-        visited_nodes = 0
-        expanded_containers: set[int] = set()
+    @classmethod
+    def _iter_config_strings(
+        cls, config: Any, path: str = "", *, helpers: _HydraHelperScan | None = None
+    ) -> Iterator[tuple[str, str, dict[Any, Any] | None]]:
+        """Yield evidence paths, values and the owning mapping for _target_ strings."""
+        expanded: set[int] = set() if helpers is None else helpers.expanded
+        visited = 0
 
         def walk(
             value: Any,
-            config_path: str,
+            path: str,
             depth: int,
             ancestors: frozenset[int],
-            parent: dict[Any, Any] | None,
-            key: Any,
-        ) -> Iterator[tuple[str, Any, dict[Any, Any] | None, Any]]:
-            nonlocal visited_nodes
-            visited_nodes += 1
-            if visited_nodes > NEMO_MAX_CONFIG_TRAVERSAL_NODES:
-                raise _NemoConfigTraversalLimit(
-                    "nemo_config_traversal_node_limit",
-                    "YAML config exceeded the traversal node safety limit",
-                )
-
-            if isinstance(value, dict | list):
-                identity = id(value)
-                if identity in ancestors:
+            references: frozenset[str],
+            target_config: dict[Any, Any] | None = None,
+        ) -> Iterator[tuple[str, str, dict[Any, Any] | None]]:
+            nonlocal visited
+            # Count all YAML nodes, including aliases. The separate helper budget
+            # only charges containers once and also counts referenced values.
+            if helpers is None:
+                visited += 1
+                if visited > NEMO_MAX_CONFIG_TRAVERSAL_NODES:
                     raise _NemoConfigTraversalLimit(
-                        "nemo_config_recursive_alias",
-                        "YAML config contains a recursive alias",
-                    )
-                if depth > NEMO_MAX_CONFIG_TRAVERSAL_DEPTH:
-                    raise _NemoConfigTraversalLimit(
-                        "nemo_config_traversal_depth_limit",
-                        "YAML config exceeded the traversal depth safety limit",
+                        "nemo_config_traversal_node_limit", "YAML config exceeded the traversal node safety limit"
                     )
 
-            yield config_path, value, parent, key
-
-            if isinstance(value, dict | list):
-                # YAML aliases reuse container identities; expand each once to bound
-                # repeated work and duplicate diagnostics while retaining cycle checks.
-                if identity in expanded_containers:
-                    return
-                expanded_containers.add(identity)
-                child_ancestors = ancestors | {identity}
-                if isinstance(value, dict):
-                    if "_target_" in value:
-                        child_path = _append_config_path(config_path, "_target_")
-                        yield from walk(
-                            value["_target_"],
-                            child_path,
-                            depth + 1,
-                            child_ancestors,
-                            value,
-                            "_target_",
+            # Follow scalar references iteratively. Chains can exceed Python's
+            # recursion limit even when the YAML is flat.
+            while True:
+                if isinstance(value, dict | list):
+                    identity = id(value)
+                    if identity in ancestors:
+                        raise _NemoConfigTraversalLimit(
+                            "nemo_config_recursive_alias", "YAML config contains a recursive alias"
                         )
-                    for child_key, child_value in value.items():
-                        if child_key == "_target_":
-                            continue
-                        child_path = _append_config_path(config_path, str(child_key))
-                        yield from walk(child_value, child_path, depth + 1, child_ancestors, value, child_key)
-                else:
-                    for index, child_value in enumerate(value):
-                        child_path = _append_config_path(config_path, f"[{index}]")
-                        yield from walk(child_value, child_path, depth + 1, child_ancestors, None, index)
+                    if depth > NEMO_MAX_CONFIG_TRAVERSAL_DEPTH:
+                        raise _NemoConfigTraversalLimit(
+                            "nemo_config_traversal_depth_limit", "YAML config exceeded the traversal depth safety limit"
+                        )
+                    if identity in expanded:
+                        return
+                    expanded.add(identity)
 
-        yield from walk(config, "", 0, frozenset(), None, None)
+                if helpers is not None:
+                    if helpers.remaining <= 0:
+                        raise _NemoConfigTraversalLimit(
+                            "nemo_helper_config_traversal_node_limit",
+                            "Hydra helper config exceeded the traversal node safety limit",
+                        )
+                    helpers.remaining -= 1
+
+                if not isinstance(value, str):
+                    break
+                yield path, value, target_config
+                if helpers is None:
+                    return
+                match = _EXACT_SIMPLE_CONFIG_INTERPOLATION_RE.fullmatch(value.strip())
+                if match is None or match[1] in references:
+                    return
+                value = cls._lookup_simple_config_reference(match[1], helpers.root)
+                if value is _MISSING_CONFIG_REFERENCE:
+                    return
+                references = references | {match[1]}
+                depth += 1
+
+            # Check each mapping's own target before a sibling can exhaust the
+            # walk. Structured helper arguments instead use YAML insertion order.
+            if not isinstance(value, dict | list):
+                return
+            ancestors = ancestors | {id(value)}
+            if isinstance(value, dict):
+                if helpers is None and "_target_" in value:
+                    child_path = _append_config_path(path, "_target_")
+                    yield from walk(value["_target_"], child_path, depth + 1, ancestors, references, value)
+                for key, child in value.items():
+                    if helpers is not None or key != "_target_":
+                        yield from walk(child, _append_config_path(path, str(key)), depth + 1, ancestors, references)
+            else:
+                for i, child in enumerate(value):
+                    yield from walk(child, _append_config_path(path, f"[{i}]"), depth + 1, ancestors, references)
+
+        yield from walk(config, path, 0, frozenset(), frozenset())
 
     @staticmethod
     def _extract_nemo_member_reference(value: str) -> str | None:
@@ -2917,9 +2926,8 @@ class NemoScanner(BaseScanner):
         config_name: str,
         archive_path: str,
         result: ScanResult,
-        target_config: dict[Any, Any] | None,
-        helper_scan_state: dict[str, Any],
-        config_root: Any,
+        target_config: dict[Any, Any],
+        helpers: _HydraHelperScan,
     ) -> None:
         """Evaluate a single _target_ value for dangerous patterns."""
 
@@ -2981,9 +2989,7 @@ class NemoScanner(BaseScanner):
 
         trusted = callable_target in _SAFE_TARGETS or callable_target.startswith(_SAFE_TARGET_PREFIXES)
         if trusted:
-            argument = self._find_dangerous_safe_target_argument(
-                callable_target, target_config, config_path, helper_scan_state, config_root
-            )
+            argument = self._find_dangerous_safe_target_argument(callable_target, target_config, config_path, helpers)
             if argument is not None:
                 path = display(argument["argument_path"])
                 critical(
@@ -2999,10 +3005,8 @@ class NemoScanner(BaseScanner):
                     ),
                 )
                 return
-            pattern = _find_suspicious_safe_prefixed_target_pattern(callable_target)
-        else:
-            pattern = _find_suspicious_target_pattern(callable_target)
 
+        pattern = _find_suspicious_target_pattern(callable_target, trusted=trusted)
         if pattern is not None:
             critical(
                 "Suspicious Hydra _target_",
@@ -3031,15 +3035,11 @@ class NemoScanner(BaseScanner):
     def _find_dangerous_safe_target_argument(
         cls,
         callable_target: str,
-        target_config: dict[Any, Any] | None,
+        target_config: dict[Any, Any],
         config_path: str,
-        helper_scan_state: dict[str, Any],
-        config_root: Any,
+        helpers: _HydraHelperScan,
     ) -> dict[str, str] | None:
         """Return the first unsafe helper/load argument for a safe-prefixed target."""
-        if not target_config:
-            return None
-
         suffix = next(
             (key for key in _MODEL_LOAD_POSITIONAL_ARGUMENTS_BY_SUFFIX if callable_target.endswith(key)), None
         )
@@ -3048,27 +3048,25 @@ class NemoScanner(BaseScanner):
 
         parent_path = "" if config_path == "_target_" else config_path.removesuffix("._target_")
         for prefix, key, name, value in cls._iter_helper_arguments(target_config, parent_path, suffix):
-            candidates: Iterable[tuple[str, str]]
+            candidates: Iterable[tuple[str, str, dict[Any, Any] | None]]
             if isinstance(value, str):
                 role = "dynamic_config_selector" if suffix is None else "model_load_path"
-                candidates = ((_append_config_path(prefix, key), value),)
+                candidates = ((_append_config_path(prefix, key), value, None),)
             elif isinstance(value, dict | list) and (
                 suffix is None or (suffix == ".restore_from" and name == "override_config_path")
             ):
                 role = "structured_config"
-                candidates = cls._iter_structured_config_argument_strings(
-                    value, _append_config_path(prefix, key), helper_scan_state, config_root
-                )
+                candidates = cls._iter_config_strings(value, _append_config_path(prefix, key), helpers=helpers)
             else:
                 continue
 
-            for argument_path, argument_value in candidates:
+            for argument_path, argument_value, _ in candidates:
                 reason = cls._classify_hydra_helper_argument(
                     argument_value,
                     argument_name=name,
                     argument_role=role,
                     model_load_suffix=suffix,
-                    config_root=config_root,
+                    config_root=helpers.root,
                 )
                 if reason is not None:
                     return {
@@ -3107,89 +3105,6 @@ class NemoScanner(BaseScanner):
                         yield path, f"[{index}]", argument, value[index]
             elif name in positional or (suffix == ".from_pretrained" and name in _MODEL_IDENTIFIER_ARGUMENTS):
                 yield parent_path, name, name, value
-
-    @classmethod
-    def _iter_structured_config_argument_strings(
-        cls,
-        value: dict[Any, Any] | list[Any],
-        config_path: str,
-        helper_scan_state: dict[str, Any],
-        config_root: Any,
-    ) -> Iterator[tuple[str, str]]:
-        """Inspect structured loader overrides once under a scan-wide budget."""
-        expanded_containers = helper_scan_state["expanded_containers"]
-
-        def walk(
-            nested_value: Any,
-            nested_path: str,
-            depth: int,
-            ancestors: frozenset[int],
-            reference_chain: frozenset[str],
-        ) -> Iterator[tuple[str, str]]:
-            identity: int | None = None
-            if isinstance(nested_value, dict | list):
-                identity = id(nested_value)
-                if identity in ancestors:
-                    raise _NemoConfigTraversalLimit(
-                        "nemo_config_recursive_alias",
-                        "YAML config contains a recursive alias",
-                    )
-                if depth > NEMO_MAX_CONFIG_TRAVERSAL_DEPTH:
-                    raise _NemoConfigTraversalLimit(
-                        "nemo_config_traversal_depth_limit",
-                        "YAML config exceeded the traversal depth safety limit",
-                    )
-                if identity in expanded_containers:
-                    return
-
-            remaining = helper_scan_state["remaining"]
-            if not isinstance(remaining, int) or remaining <= 0:
-                raise _NemoConfigTraversalLimit(
-                    "nemo_helper_config_traversal_node_limit",
-                    "Hydra helper config exceeded the traversal node safety limit",
-                )
-            helper_scan_state["remaining"] = remaining - 1
-
-            if isinstance(nested_value, str):
-                yield nested_path, nested_value
-                match = _EXACT_SIMPLE_CONFIG_INTERPOLATION_RE.fullmatch(nested_value.strip())
-                if match is not None and match.group(1) not in reference_chain:
-                    referenced_value = cls._lookup_simple_config_reference(match.group(1), config_root)
-                    if referenced_value is not _MISSING_CONFIG_REFERENCE:
-                        yield from walk(
-                            referenced_value,
-                            nested_path,
-                            depth + 1,
-                            ancestors,
-                            reference_chain | {match.group(1)},
-                        )
-                return
-            if not isinstance(nested_value, dict | list):
-                return
-
-            assert identity is not None
-            expanded_containers.add(identity)
-            child_ancestors = ancestors | {identity}
-            if isinstance(nested_value, dict):
-                for child_key, child_value in nested_value.items():
-                    yield from walk(
-                        child_value,
-                        _append_config_path(nested_path, str(child_key)),
-                        depth + 1,
-                        child_ancestors,
-                        reference_chain,
-                    )
-            else:
-                for index, child_value in enumerate(nested_value):
-                    yield from walk(
-                        child_value,
-                        _append_config_path(nested_path, f"[{index}]"),
-                        depth + 1,
-                        child_ancestors,
-                        reference_chain,
-                    )
-
-        yield from walk(value, config_path, 0, frozenset(), frozenset())
 
     @classmethod
     def _classify_hydra_helper_argument(

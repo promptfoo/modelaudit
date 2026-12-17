@@ -3574,69 +3574,33 @@ class Jinja2TemplateScanner(BaseScanner):
             same_result = left_result is right_result
             if isinstance(node, jinja2.nodes.FloorDiv | jinja2.nodes.Mod) and right == 0 and not right_saturated:
                 return None
-            if isinstance(node, jinja2.nodes.Add):
-                if left_saturated or right_saturated:
-                    if left_saturated and right_saturated:
-                        if (left < 0) != (right < 0):
-                            magnitude_comparison = self._compare_static_power_magnitudes(
-                                node.left,
-                                node.right,
-                                int_bindings,
-                            )
-                            if magnitude_comparison is None:
-                                return None
-                            if magnitude_comparison == 0:
-                                return self._constant_int_result(0, cap)
-                            dominant_value = left if magnitude_comparison > 0 else right
-                            return self._saturated_constant_int_result(cap, -1 if dominant_value < 0 else 1)
-                        return self._saturated_constant_int_result(cap, -1 if left < 0 else 1)
-                    saturated_result = left_result if left_saturated else right_result
-                    return self._saturated_constant_int_result(cap, -1 if saturated_result[0] < 0 else 1)
-                return self._constant_int_result(left + right, cap)
-            if isinstance(node, jinja2.nodes.Sub):
-                if node.left == node.right or same_result:
+            if isinstance(node, jinja2.nodes.Add | jinja2.nodes.Sub):
+                subtract = isinstance(node, jinja2.nodes.Sub)
+                if subtract and (node.left == node.right or same_result):
                     return self._constant_int_result(0, cap)
-                if left_saturated or right_saturated:
-                    quotient_signature = self._static_power_quotient_signature(node.left, int_bindings)
-                    if quotient_signature is not None and quotient_signature == self._static_power_signature(
-                        node.right,
-                        int_bindings,
-                    ):
+                if not left_saturated and not right_saturated:
+                    return self._constant_int_result(left - right if subtract else left + right, cap)
+                if subtract:
+                    signature = self._static_power_quotient_signature(node.left, int_bindings)
+                    if signature is not None and signature == self._static_power_signature(node.right, int_bindings):
                         return self._constant_int_result(0, cap)
-                    wrapped_difference = self._constant_wrapped_difference_result(
-                        node.left,
-                        node.right,
-                        cap,
-                        int_bindings,
+                    wrapped = self._constant_wrapped_difference_result(
+                        node, left_result, right_result, cap, int_bindings
                     )
-                    if wrapped_difference is not None:
-                        return wrapped_difference
-                    wrapped_right_difference = self._constant_wrapped_right_difference_result(
-                        node.left,
-                        node.right,
-                        cap,
-                        int_bindings,
-                    )
-                    if wrapped_right_difference is not None:
-                        return wrapped_right_difference
-                    if left_saturated and right_saturated:
-                        if (left < 0) == (right < 0):
-                            magnitude_comparison = self._compare_static_power_magnitudes(
-                                node.left,
-                                node.right,
-                                int_bindings,
-                            )
-                            if magnitude_comparison is None:
-                                return None
-                            if magnitude_comparison == 0:
-                                return self._constant_int_result(0, cap)
-                            result_sign = (-1 if left < 0 else 1) * magnitude_comparison
-                            return self._saturated_constant_int_result(cap, result_sign)
-                        return self._saturated_constant_int_result(cap, -1 if left < 0 else 1)
-                    if left_saturated:
-                        return self._saturated_constant_int_result(cap, -1 if left < 0 else 1)
-                    return self._saturated_constant_int_result(cap, -1 if right > 0 else 1)
-                return self._constant_int_result(left - right, cap)
+                    if wrapped is not None:
+                        return wrapped
+                    right = -right
+                # Only opposing saturated terms need a magnitude comparison.
+                if not left_saturated:
+                    return self._saturated_constant_int_result(cap, right)
+                if not right_saturated or (left < 0) == (right < 0):
+                    return self._saturated_constant_int_result(cap, left)
+                comparison = self._compare_static_power_magnitudes(node.left, node.right, int_bindings)
+                if comparison is None:
+                    return None
+                if comparison == 0:
+                    return self._constant_int_result(0, cap)
+                return self._saturated_constant_int_result(cap, left if comparison > 0 else right)
             if isinstance(node, jinja2.nodes.Mul):
                 if (not left_saturated and left == 0) or (not right_saturated and right == 0):
                     return self._constant_int_result(0, cap)
@@ -3662,12 +3626,7 @@ class Jinja2TemplateScanner(BaseScanner):
             if node.left == node.right or same_result or (not left_saturated and left == 0):
                 return self._constant_int_result(0, cap)
             if left_saturated or right_saturated:
-                wrapped_modulo = self._constant_wrapped_modulo_result(
-                    node.left,
-                    node.right,
-                    cap,
-                    int_bindings,
-                )
+                wrapped_modulo = self._constant_wrapped_modulo_result(node.left, left, node.right, cap, int_bindings)
                 if wrapped_modulo is not None:
                     return wrapped_modulo
                 if left_saturated:
@@ -3885,46 +3844,53 @@ class Jinja2TemplateScanner(BaseScanner):
 
     def _constant_wrapped_difference_result(
         self,
-        left: Any,
-        right: Any,
+        node: Any,
+        left: tuple[int, bool],
+        right: tuple[int, bool],
         cap: int,
         int_bindings: dict[str, _StaticIntBinding] | None,
     ) -> tuple[int, bool] | None:
-        if not isinstance(left, jinja2.nodes.Add):
-            return None
-        right_result = self._constant_int_expression_result(right, cap, int_bindings)
-        if right_result is None or not right_result[1]:
-            return None
-        for dominant, offset in ((left.left, left.right), (left.right, left.left)):
-            dominant_result = self._constant_int_expression_result(dominant, cap, int_bindings)
-            offset_result = self._constant_int_expression_result(offset, cap, int_bindings)
-            if dominant_result is None or not dominant_result[1] or offset_result is None or offset_result[1]:
+        # Look for (power + offset) - other or other - (power + offset).
+        # Re-evaluating the opposite operand here can make nested subtraction exponential.
+        for on_left, addition, other, other_result in (
+            (True, node.left, node.right, right),
+            (False, node.right, node.left, left),
+        ):
+            if not isinstance(addition, jinja2.nodes.Add) or not other_result[1]:
                 continue
-            if dominant == right:
-                return offset_result
-            magnitude_comparison = self._compare_static_power_magnitudes(dominant, right, int_bindings)
-            if magnitude_comparison is None:
+            first = self._constant_int_expression_result(addition.left, cap, int_bindings)
+            second = self._constant_int_expression_result(addition.right, cap, int_bindings)
+            if first is None or second is None or first[1] == second[1]:
                 continue
-            dominant_sign = -1 if dominant_result[0] < 0 else 1
-            right_sign = -1 if right_result[0] < 0 else 1
-            if dominant_sign != right_sign or magnitude_comparison > 0:
-                return self._saturated_constant_int_result(cap, dominant_sign)
-            if magnitude_comparison < 0:
-                return self._saturated_constant_int_result(cap, -right_sign)
-            return offset_result
+            if first[1]:
+                power, dominant, offset = addition.left, first[0], second
+            else:
+                power, dominant, offset = addition.right, second[0], first
+            if on_left and power == other:
+                return offset
+            lhs, rhs = (power, other) if on_left else (other, power)
+            comparison = self._compare_static_power_magnitudes(lhs, rhs, int_bindings)
+            if comparison is None:
+                continue
+            lhs_value, rhs_value = (dominant, other_result[0]) if on_left else (other_result[0], dominant)
+            if (lhs_value < 0) != (rhs_value < 0) or comparison > 0:
+                return self._saturated_constant_int_result(cap, lhs_value)
+            if comparison < 0:
+                return self._saturated_constant_int_result(cap, -rhs_value)
+            return offset if on_left else self._constant_int_result(-offset[0], cap)
         return None
 
     def _constant_wrapped_modulo_result(
         self,
         left: Any,
+        dividend: int,
         right: Any,
         cap: int,
         int_bindings: dict[str, _StaticIntBinding] | None,
     ) -> tuple[int, bool] | None:
         if not isinstance(right, jinja2.nodes.Neg) or not isinstance(right.node, jinja2.nodes.Add):
             return None
-        left_result = self._constant_int_expression_result(left, cap, int_bindings)
-        if left_result is None or left_result[0] < 0:
+        if dividend < 0:
             return None
         for dominant, offset in ((right.node.left, right.node.right), (right.node.right, right.node.left)):
             dominant_result = self._constant_int_expression_result(dominant, cap, int_bindings)
@@ -3942,35 +3908,6 @@ class Jinja2TemplateScanner(BaseScanner):
             return self._constant_int_result(-offset_result[0], cap)
         return None
 
-    def _constant_wrapped_right_difference_result(
-        self,
-        left: Any,
-        right: Any,
-        cap: int,
-        int_bindings: dict[str, _StaticIntBinding] | None,
-    ) -> tuple[int, bool] | None:
-        if not isinstance(right, jinja2.nodes.Add):
-            return None
-        left_result = self._constant_int_expression_result(left, cap, int_bindings)
-        if left_result is None or not left_result[1]:
-            return None
-        for dominant, offset in ((right.left, right.right), (right.right, right.left)):
-            dominant_result = self._constant_int_expression_result(dominant, cap, int_bindings)
-            offset_result = self._constant_int_expression_result(offset, cap, int_bindings)
-            if dominant_result is None or not dominant_result[1] or offset_result is None or offset_result[1]:
-                continue
-            comparison = self._compare_static_power_magnitudes(left, dominant, int_bindings)
-            if comparison is None:
-                continue
-            left_sign = -1 if left_result[0] < 0 else 1
-            dominant_sign = -1 if dominant_result[0] < 0 else 1
-            if left_sign != dominant_sign or comparison > 0:
-                return self._saturated_constant_int_result(cap, left_sign)
-            if comparison < 0:
-                return self._saturated_constant_int_result(cap, -dominant_sign)
-            return self._constant_int_result(-offset_result[0], cap)
-        return None
-
     def _constant_power_modulo_result(
         self,
         left: Any,
@@ -3982,11 +3919,7 @@ class Jinja2TemplateScanner(BaseScanner):
         if signature is None or divisor == 0:
             return None
         base, exponent = signature
-        modulus = abs(divisor)
-        remainder = pow(base, exponent, modulus)
-        if divisor < 0 and remainder:
-            remainder -= modulus
-        return self._constant_int_result(remainder, cap)
+        return self._constant_int_result(pow(base, exponent, divisor), cap)
 
     def _constant_int_filter_result(
         self,
