@@ -156,25 +156,9 @@ class _Section:
     path: str
     result: ScanResult
     max_fields: int
+    # Mark failures before rule suppression. Call add_check directly to avoid
+    # consuming another Python frame at deeply nested scan sites.
     failed: bool = False
-
-    def fail(
-        self,
-        *,
-        name: str,
-        message: str,
-        details: dict[str, object],
-        severity: IssueSeverity = IssueSeverity.CRITICAL,
-        why: str | None = None,
-    ) -> None:
-        self.failed = True
-        self.result.add_check(
-            name=name, passed=False, message=message, severity=severity, location=self.path, details=details, why=why
-        )
-
-    def summarize(self, name: str, message: str) -> None:
-        if not self.failed:
-            self.result.add_check(name=name, passed=True, message=message, location=self.path)
 
     def store(self, key: str, model_path: str, value: Mapping[str, object]) -> None:
         metadata_by_model = self.result.metadata.get(key)
@@ -214,7 +198,15 @@ class _Section:
         if parameter_key is not None:
             details["parameter_key"] = parameter_key
         details["parse_error"] = error
-        self.fail(name=name, message=f"{message}: {error}", details=details)
+        self.failed = True
+        self.result.add_check(
+            name=name,
+            passed=False,
+            message=f"{message}: {error}",
+            severity=IssueSeverity.CRITICAL,
+            location=self.path,
+            details=details,
+        )
         return None
 
 
@@ -459,9 +451,13 @@ class CoreMLScanner(BaseScanner):
         if result.metadata.get("coreml_bounded_read_truncated") or result.metadata.get("coreml_traversal_truncated"):
             mark_inconclusive_scan_result(result, "coreml_analysis_incomplete")
         else:
-            metadata.summarize("CoreML Metadata Security Check", "No suspicious CoreML metadata patterns detected")
-            custom.summarize("CoreML Custom Code Path Check", "No custom layer or custom model code paths detected")
-            linked.summarize("CoreML Linked Model Path Check", "No unsafe linked-model path references detected")
+            for section, name, message in (
+                (metadata, "CoreML Metadata Security Check", "No suspicious CoreML metadata patterns detected"),
+                (custom, "CoreML Custom Code Path Check", "No custom layer or custom model code paths detected"),
+                (linked, "CoreML Linked Model Path Check", "No unsafe linked-model path references detected"),
+            ):
+                if not section.failed:
+                    result.add_check(name=name, passed=True, message=message, location=path)
 
         result.finish(
             success=result.metadata.get("scan_outcome") != INCONCLUSIVE_SCAN_OUTCOME and not result.has_errors,
@@ -661,7 +657,10 @@ class CoreMLScanner(BaseScanner):
         has_network_pattern = bool(METADATA_NETWORK_CALL_PATTERN.search(value_for_scan))
         credential_url = next(iter_credential_urls(value_for_scan), None)
         if credential_url is not None:
-            section.fail(
+            section.failed = True
+            section.result.add_check(
+                passed=False,
+                location=section.path,
                 name="CoreML Metadata URL Credential Check",
                 message="Credential material found in a CoreML metadata URL",
                 severity=IssueSeverity.WARNING,
@@ -672,7 +671,10 @@ class CoreMLScanner(BaseScanner):
         if has_command_pattern or has_network_pattern:
             severity = IssueSeverity.CRITICAL if (has_command_pattern and executable_context) else IssueSeverity.WARNING
             pattern_type = "command" if has_command_pattern else "network"
-            section.fail(
+            section.failed = True
+            section.result.add_check(
+                passed=False,
+                location=section.path,
                 name="CoreML Metadata Pattern Check",
                 message=f"Suspicious {pattern_type} pattern in CoreML metadata key '{key}'",
                 severity=severity,
@@ -692,7 +694,10 @@ class CoreMLScanner(BaseScanner):
             if decoded_has_command and (executable_context or has_command_pattern):
                 severity = IssueSeverity.CRITICAL
 
-            section.fail(
+            section.failed = True
+            section.result.add_check(
+                passed=False,
+                location=section.path,
                 name="CoreML Encoded Metadata Payload Check",
                 message=f"Encoded metadata payload detected for key '{key}'",
                 severity=severity,
@@ -782,9 +787,13 @@ class CoreMLScanner(BaseScanner):
                     class_name = _first_text(parsed_custom, 10, 256)
                     if not class_name:
                         field_path += "(<unnamed>)"
-                    section.fail(
+                    section.failed = True
+                    section.result.add_check(
+                        passed=False,
+                        location=section.path,
                         name="CoreML Custom Layer Check",
                         message=f"Custom CoreML layer detected: '{class_name or 'unknown'}' in layer '{layer_name}'",
+                        severity=IssueSeverity.CRITICAL,
                         details={
                             "field_path": f"{field_path}.className",
                             "layer_name": layer_name,
@@ -811,9 +820,13 @@ class CoreMLScanner(BaseScanner):
                 continue
 
             class_name = _first_text(custom_model, 10, 256)
-            section.fail(
+            section.failed = True
+            section.result.add_check(
+                passed=False,
+                location=section.path,
                 name="CoreML Custom Model Class Check",
                 message=f"CoreML custom model class detected: '{class_name or 'unknown'}'",
+                severity=IssueSeverity.CRITICAL,
                 details={
                     "field_path": f"{model_path}[555].className",
                     "class_name": class_name or "<unknown>",
@@ -875,7 +888,10 @@ class CoreMLScanner(BaseScanner):
                 continue
 
             severity = IssueSeverity.CRITICAL if has_command else IssueSeverity.WARNING
-            section.fail(
+            section.failed = True
+            section.result.add_check(
+                passed=False,
+                location=section.path,
                 name="CoreML Custom Parameter Pattern Check",
                 message=f"Suspicious content in custom CoreML parameter '{param_key}'",
                 severity=severity,
@@ -1020,9 +1036,13 @@ class CoreMLScanner(BaseScanner):
         if reason is None:
             return
 
-        section.fail(
+        section.failed = True
+        section.result.add_check(
+            passed=False,
+            location=section.path,
             name="CoreML Linked Model Path Check",
             message=f"Unsafe CoreML linked-model path reference: {normalized_value}",
+            severity=IssueSeverity.CRITICAL,
             details={
                 "field_path": field_path,
                 "raw_path": normalized_value,
