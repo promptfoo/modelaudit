@@ -105,10 +105,16 @@ findings are separate decisions.
   checks. This describes that validation alone. It cannot establish that a model is safe.
 - `unverified` means the scanner did not provide enough evidence to certify coverage.
 
+Directory scans, streaming scans and the CLI report files skipped by the file
+type filter with `status="none"`, `scanner="skipped"` and `reason="file_type_filter"`.
+Reporting a skip does not change scan counts, byte totals or hashes. A scanner
+can still read a filtered file as a companion to another model. A file that
+reached format detection but was unrecognized can instead have `scanner="unknown"`.
+Use `skip_file_types=False` to disable the ordinary directory type filter.
+
 Keep an independent inventory. Treat absent entries or absent statuses as
-unverified. Directory filters, deduplication, interruption, archive members and
-companion files can prevent a one-to-one mapping. `skip_file_types=False` disables
-the ordinary directory type filter. A completed shard can still have
+unverified. Deduplication, interruption, archive members and companion files
+can prevent a one-to-one mapping. A completed shard can still have
 `shard_family_incomplete=true`. Require the whole family to pass before use.
 
 ### SafeTensors validation budgets

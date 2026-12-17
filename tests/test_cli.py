@@ -873,6 +873,8 @@ def test_scan_json_single_skipped_file_keeps_stdout_parseable(tmp_path: Path) ->
 
     assert report["files_scanned"] == 0
     assert report["issues"] == []
+    assert report["file_metadata"][str(skipped)]["analysis"]["reason"] == "file_type_filter"
+    assert report["file_metadata"][str(skipped)]["analysis"]["status"] == "none"
 
 
 def test_scan_strict_scans_non_model_python_files(tmp_path: Path) -> None:

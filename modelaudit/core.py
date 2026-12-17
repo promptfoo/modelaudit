@@ -1816,6 +1816,7 @@ def _reconcile_cross_directory_shard_coverage(
 
     results.checks = reconcile_records(results.checks)
     results.issues = reconcile_records(results.issues)
+    retained_shard_checks = {check.location for check in results.checks if record_reason(check)}
 
     for source_path, metadata_model in list(results.file_metadata.items()):
         if completed_source(source_path) is None:
@@ -1838,6 +1839,22 @@ def _reconcile_cross_directory_shard_coverage(
                 metadata.pop("scan_outcome", None)
             metadata.pop("analysis_incomplete", None)
             metadata.pop("scan_outcome_message", None)
+        # A file routed to another scanner can still carry the provisional shard check.
+        analysis = metadata.get("analysis")
+        if isinstance(analysis, dict) and source_path not in retained_shard_checks:
+            refs = analysis.get("failed_checks", [])
+            kept = [
+                ref for ref in refs if ref["name"] != "Sharded Model Coverage Check" or ref["location"] != source_path
+            ]
+            if len(kept) != len(refs):
+                analysis["failed_checks"] = kept
+                if (
+                    analysis["status"] == "partial"
+                    and not _metadata_has_incomplete_coverage(metadata)
+                    and not metadata.get("operational_error")
+                    and not metadata.get("scanner_reported_failure")
+                ):
+                    analysis["status"] = "unverified"
         results.file_metadata[source_path] = FileMetadataModel(**metadata)
         reconciled = True
 
@@ -3354,6 +3371,7 @@ class _ScanRun:
         self.results = create_initial_audit_result()
         self.metadata: dict[str, Any] = {"has_operational_errors": False}
         self.file_hashes: list[str] = []
+        self.filtered_paths: list[str] = []
         self.aggregate_hash_complete = True
         self.top_level_hashed_bytes = 0
         self.nearby_license_cache: dict[str, list[str]] = {}
@@ -3887,6 +3905,7 @@ class _ScanRun:
                         )
                         and not _preserve_hf_download_sidecar_asset(file_path, scanner_selection_extensions)
                     ):
+                        self.filtered_paths.append(str(resolved_file))
                         filename_lower = Path(file_path).name.lower()
                         if filename_lower in LICENSE_FILES:
                             try:
@@ -5303,6 +5322,9 @@ class _ScanRun:
         results.finalize_statistics()
         if not stream:
             results.deduplicate_issues()
+        # Filtered paths are report evidence only. They must not affect license checks or scan accounting.
+        for path in self.filtered_paths:
+            core_results.record_file_type_skip(results, path)
         _attach_phase_timings(results, phase_timings)
         return results
 
@@ -6785,6 +6807,11 @@ def scan_model_streaming(
         has_errors: bool,
         precomputed: bool = False,
     ) -> None:
+        analysis = core_results.file_metadata_for_path(scan, resolved_path)["analysis"]
+        metadata["analysis"] = {
+            **analysis,
+            "failed_checks": _serialize_streamed_records(analysis["failed_checks"], report_path, resolved_path),
+        }
         results.aggregate_scan_result(
             {
                 "bytes_scanned": bytes_scanned,
@@ -6864,7 +6891,7 @@ def scan_model_streaming(
                     str(source_path),
                 ),
                 "scanners": [failure.scanner_name],
-                "file_metadata": {str(source_path): dict(failure.metadata)},
+                "file_metadata": {str(source_path): core_results.file_metadata_for_path(failure, str(source_path))},
             }
         )
 
@@ -6909,7 +6936,9 @@ def scan_model_streaming(
                     str(companion_path),
                 ),
                 "scanners": [failure.scanner_name],
-                "file_metadata": {str(companion_path): dict(failure.metadata)},
+                "file_metadata": {
+                    str(companion_path): core_results.file_metadata_for_path(failure, str(companion_path))
+                },
             }
         )
 
@@ -7312,6 +7341,7 @@ def scan_model_streaming(
                             logger.warning(f"Error collecting license metadata for {source_path}: {e}")
                     else:
                         logger.debug(f"Skipping non-model file: {source_path}")
+                    core_results.record_file_type_skip(results, report_path)
                     continue
 
                 if scanner_selection.allows("openvino") and _is_openvino_xml_path(scan_path):

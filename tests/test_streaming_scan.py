@@ -597,6 +597,9 @@ def test_stream_reconciles_shards_from_distinct_staging_roots(
     )
 
     _assert_family_reconciled(result, staged_shards)
+    for metadata in result.file_metadata.values():
+        assert metadata["analysis"]["status"] != "partial"
+        assert not metadata["analysis"]["failed_checks"]
     assert all(shard.exists() != delete_after_scan for shard in staged_shards)
     assert result.success is True
     assert determine_exit_code(result) == 0
@@ -632,6 +635,21 @@ def test_stream_reconciliation_keeps_finding_from_middle_shard(staged_shards: li
         for issue in result.issues
     )
     assert determine_exit_code(result) == 1
+
+
+def test_stream_reconciles_references_without_losing_disguised_pickle(staged_shards: list[Path]) -> None:
+    middle = create_malicious_pickle(staged_shards[1])
+
+    result = _scan_paths(*staged_shards, shard_family_group="trusted-stream:model-a", cache_enabled=False)
+
+    _assert_family_reconciled(result, staged_shards)
+    assert determine_exit_code(result) == 1
+    analysis = result.file_metadata[str(middle)]["analysis"]
+    assert analysis["scanner"] == "pickle"
+    assert analysis["status"] == "unverified"
+    failed = {(check.name, check.location) for check in result.checks if check.status == CheckStatus.FAILED}
+    assert failed
+    assert {(ref["name"], ref["location"]) for ref in analysis["failed_checks"]} == failed
 
 
 def test_streaming_shard_alias_aba_cannot_hide_malicious_content() -> None:
@@ -1674,6 +1692,10 @@ def test_unknown_file_filter_keeps_malicious_model(tmp_path: Path, skip: bool) -
     assert result.files_scanned == len(expected)
     assert [Path(asset.path) for asset in result.assets] == expected
     assert result.bytes_scanned == sum(path.stat().st_size for path in expected)
+    analysis = result.file_metadata[str(log)]["analysis"]
+    assert analysis["status"] == "none"
+    assert analysis["scanner"] == ("skipped" if skip else "unknown")
+    assert result.file_metadata[str(model)]["analysis"]["failed_checks"]
     assert result.has_errors is False
     assert result.success is True
     assert any(i.location == str(model) and i.severity == IssueSeverity.CRITICAL for i in result.issues)
@@ -1709,6 +1731,8 @@ def test_stream_records_license_and_copyright_without_scanning_license_as_model(
 
     assert result.files_scanned == 0
     metadata = result.file_metadata[str(license_file)]
+    assert metadata["analysis"]["status"] == "none"
+    assert metadata["analysis"]["reason"] == "file_type_filter"
     assert [item.spdx_id for item in metadata.license_info] == ["MIT"]
     assert [(notice.holder, notice.year) for notice in metadata.copyright_notices] == [("Example", "2026")]
 
@@ -2161,9 +2185,15 @@ def test_remote_header_result_neither_scans_nor_deletes_local_namesake(
     assert [(asset.path, asset.is_streamed) for asset in result.assets] == [(remote, True)]
     assert result.file_metadata[remote]["remote_header_only"] is True
     assert result.checks[0].location == remote
+    analysis = result.file_metadata[remote]["analysis"]
     if header_acquired:
+        assert analysis["status"] == "unverified"
         assert determine_exit_code(result) == 0
     else:
+        assert analysis["status"] == "partial"
+        assert analysis["failed_checks"] == [
+            {"name": "Header Acquisition", "scanner": "safetensors", "location": remote}
+        ]
         assert result.file_metadata[remote]["scan_outcome"] == "inconclusive"
         assert result.file_metadata[remote]["scan_outcome_reason"] == "remote_safetensors_header_range_failed"
         assert result.has_errors is True

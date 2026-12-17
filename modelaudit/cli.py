@@ -54,6 +54,7 @@ from .core_results import (
     details_have_incomplete_coverage,
     metadata_has_incomplete_coverage,
     record_details_have_incomplete_coverage,
+    record_file_type_skip,
     results_have_incomplete_coverage_under_directory,
     results_have_inconclusive_outcome,
 )
@@ -2820,6 +2821,7 @@ def _scan_local_or_downloaded_path(
         else {}
     )
     if _should_skip_non_model_file(actual_path, runtime, verbose=verbose):
+        record_file_type_skip(audit_result, actual_path)
         return
 
     spinner = None

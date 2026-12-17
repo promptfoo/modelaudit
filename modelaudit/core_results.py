@@ -413,6 +413,18 @@ def append_scan_records(
             results.checks.append(Check(**check_dict))
 
 
+def record_file_type_skip(results: ModelAuditResultModel, path: str) -> None:
+    """Keep license metadata and never replace a scan with a skip for the same path."""
+    from .models import FileMetadataModel
+
+    metadata = results.file_metadata.get(path)
+    analysis = {"status": "none", "scanner": "skipped", "reason": "file_type_filter", "failed_checks": []}
+    if metadata is None:
+        results.file_metadata[path] = FileMetadataModel(analysis=analysis)
+    elif "analysis" not in metadata:
+        results.file_metadata[path] = metadata.model_copy(update={"analysis": analysis})
+
+
 def file_analysis(result: ScanResult) -> dict[str, Any]:
     """Report format coverage separately from the security verdict and byte accounting."""
     metadata = result.metadata
