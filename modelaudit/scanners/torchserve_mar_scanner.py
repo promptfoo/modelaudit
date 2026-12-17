@@ -4681,7 +4681,7 @@ class TorchServeMarScanner(BaseScanner):
         return "", ""
 
     def _analyze_requirement(
-        self, filename: str, line_number: int, line: str
+        self, filename: str, line_number: int, line: str, option: str, value: str
     ) -> tuple[list[dict[str, Any]], str | None]:
         """Return findings for one requirement and any local include to follow."""
         findings: list[dict[str, Any]] = []
@@ -4698,7 +4698,6 @@ class TorchServeMarScanner(BaseScanner):
                 }
             )
 
-        option, value = self._pip_option(line)
         if option in {"--requirement", "--constraint", "-r", "-c"}:
             if self._is_remote_requirement_url(value):
                 report("remote_requirements_include", "requirements.txt includes a remote requirements file")
@@ -4777,7 +4776,8 @@ class TorchServeMarScanner(BaseScanner):
             if not line:
                 continue
 
-            line_findings, include = self._analyze_requirement(normalized_member, line_number, line)
+            option, value = self._pip_option(line)
+            line_findings, include = self._analyze_requirement(normalized_member, line_number, line, option, value)
             findings.extend(line_findings)
             if include:
                 for included in members_by_normalized.get(include, []):
