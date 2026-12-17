@@ -31,6 +31,7 @@ _DECODE_INCONCLUSIVE_REASON = "r_serialized_decode_incomplete"
 _READ_INCONCLUSIVE_REASON = "r_serialized_read_failed"
 _STRING_EXTRACTION_INCONCLUSIVE_REASON = "r_serialized_string_extraction_incomplete"
 _CONTINUATION_ANALYSIS_INCONCLUSIVE_REASON = "r_serialized_continuation_analysis_incomplete"
+_CONTINUATION_PARSE_INCONCLUSIVE_REASON = "r_serialized_continuation_parse_incomplete"
 _EXPRESSION_DEPTH_INCONCLUSIVE_REASON = "r_serialized_expression_depth_incomplete"
 _R_SEPARATED_CREDENTIAL_KEY_PATTERN = (
     r"(?:[a-z0-9]+[._-])*"
@@ -2408,14 +2409,19 @@ class RSerializedScanner(BaseScanner):
                             source = _RSource("".join(current_parts))
                         next_text = match.group().decode("utf-8", errors="ignore")
                         next_starts_else = re.match(r"else(?:\b|(?=[({]))", next_text.lstrip()) is not None
-                        continuation_active = (
-                            _unfinished_r_assignment_literal_closing_sequence(source.text) is not None
-                            or _r_function_prefix_before_position(source, len(source.text), required="function")
-                            or _r_function_body_awaits_continuation(source)
-                            or _r_function_prefix_before_position(source, len(source.text), required="\\")
-                            or _r_open_call_or_subscript_awaits_continuation(source)
-                            or next_starts_else
-                        )
+                        try:
+                            continuation_active = (
+                                _unfinished_r_assignment_literal_closing_sequence(source.text) is not None
+                                or _r_function_prefix_before_position(source, len(source.text), required="function")
+                                or _r_function_body_awaits_continuation(source)
+                                or _r_function_prefix_before_position(source, len(source.text), required="\\")
+                                or _r_open_call_or_subscript_awaits_continuation(source)
+                                or next_starts_else
+                            )
+                        except (RecursionError, IndexError):
+                            # Keep scanning separate runs when an ambiguous prefix cannot be parsed.
+                            incomplete_reason = _CONTINUATION_PARSE_INCONCLUSIVE_REASON
+                            continuation_active = False
                     else:
                         continuation_active = False
                     if continuation_active:
@@ -2742,15 +2748,15 @@ class RSerializedScanner(BaseScanner):
 
         if extraction_incomplete_reason is not None:
             mark_inconclusive_scan_result(result, extraction_incomplete_reason)
-            continuation_analysis_incomplete = (
-                extraction_incomplete_reason == _CONTINUATION_ANALYSIS_INCONCLUSIVE_REASON
-            )
-            message = (
-                f"Analysis reached the R continuation-analysis ceiling "
-                f"({_R_CONTINUATION_ANALYSIS_MAX_CHARS} characters)"
-                if continuation_analysis_incomplete
-                else f"Analysis reached configured extracted-string ceiling ({self.max_extracted_strings} strings)"
-            )
+            if extraction_incomplete_reason == _CONTINUATION_PARSE_INCONCLUSIVE_REASON:
+                message = "R continuation analysis could not resolve an expression boundary"
+            elif extraction_incomplete_reason == _CONTINUATION_ANALYSIS_INCONCLUSIVE_REASON:
+                message = (
+                    "Analysis reached the R continuation-analysis ceiling "
+                    f"({_R_CONTINUATION_ANALYSIS_MAX_CHARS} characters)"
+                )
+            else:
+                message = f"Analysis reached configured extracted-string ceiling ({self.max_extracted_strings} strings)"
             result.add_check(
                 name="String Extraction Ceiling",
                 passed=False,
