@@ -8,9 +8,10 @@ import shutil
 import tempfile
 import unicodedata
 import zipfile
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 from collections.abc import Callable, Collection, Iterator, Mapping
 from datetime import datetime, timedelta
+from operator import itemgetter
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
@@ -1045,22 +1046,16 @@ def _cloud_directory_cache_scope(
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
-def _read_bounded_cloud_content(
-    remote_file: Any, max_bytes: int, budget: "_CloudDownloadBudget | None" = None
-) -> bytes:
-    """Read through short transport reads without exceeding the requested bound."""
-    payload = bytearray()
-    while len(payload) < max_bytes:
-        chunk = remote_file.read(max_bytes - len(payload))
-        if not isinstance(chunk, bytes):
-            raise TypeError("cloud filesystem returned non-bytes content")
-        if not chunk:
-            break
-        payload.extend(chunk)
-        # Charge each transferred chunk before a later transport read can fail.
-        if budget is not None:
-            budget.remaining_bytes -= len(chunk)
-    return bytes(payload)
+def _read_cloud_chunk(remote_file: Any, size: int, budget: "_CloudDownloadBudget | None") -> bytes:
+    """Charge each probe read immediately, including before a later transport failure."""
+    chunk = remote_file.read(size)
+    if not isinstance(chunk, bytes):
+        raise TypeError("cloud filesystem returned non-bytes content")
+    if budget is not None:
+        budget.remaining_bytes -= len(chunk)
+    if len(chunk) > size:
+        raise ValueError("cloud filesystem exceeded the requested read size")
+    return chunk
 
 
 class _CloudContentSniffBudgetExceeded(ValueError):
@@ -1164,20 +1159,7 @@ class _BudgetedCloudContentReader:
         self._budget = budget
         self._file_size = file_size
         prefix = budget._prefixes.get(file_url, b"")
-        self._cached_ranges = [(0, prefix)] if prefix else []
-
-    def _cache_range(self, offset: int, data: bytes) -> None:
-        """Replace the touched span of sorted, disjoint ranges. Keep both outer edges."""
-        ranges = self._cached_ranges
-        end = offset + len(data)
-        left = bisect_left(ranges, offset, key=lambda r: r[0] + len(r[1]))
-        right = bisect_right(ranges, end, key=lambda r: r[0])
-        if left < right:
-            start, first = ranges[left]
-            last_start, last = ranges[right - 1]
-            data = first[: max(0, offset - start)] + data + last[end - last_start :]
-            offset = min(start, offset)
-        ranges[left:right] = [(offset, data)]
+        self._cached_ranges = [(0, bytearray(prefix))] if prefix else []
 
     def read(self, size: int | None = -1) -> bytes:
         if size == 0:
@@ -1189,33 +1171,37 @@ class _BudgetedCloudContentReader:
         result = bytearray()
         while remaining > 0:
             offset = self.tell()
+            # Read only gaps between sorted ranges. Sequential short reads extend the
+            # preceding bytearray in place instead of recopying the entire prefix.
             ranges = self._cached_ranges
-            next_index = bisect_right(ranges, offset, key=lambda r: r[0])
-            if next_index:
-                start, data = ranges[next_index - 1]
-                cached = data[offset - start : offset - start + remaining]
-                if cached:
-                    result.extend(cached)
-                    self._remote_file.seek(offset + len(cached))
-                    remaining -= len(cached)
-                    continue
+            index = bisect_right(ranges, offset, key=itemgetter(0))
+            start, data = ranges[index - 1] if index else (0, None)
+            pos = offset - start
+            if data is not None and pos < len(data):
+                cached = data[pos : pos + remaining]
+                result.extend(cached)
+                self._remote_file.seek(offset + len(cached))
+                remaining -= len(cached)
+                continue
 
-            read_size = remaining
-            if next_index < len(ranges):
-                read_size = min(read_size, ranges[next_index][0] - offset)
+            read_size = min(remaining, ranges[index][0] - offset) if index < len(ranges) else remaining
             if self._budget.remaining_bytes <= 0:
                 raise _CloudContentSniffBudgetExceeded
             was_capped = read_size > self._budget.remaining_bytes
             read_size = min(read_size, self._budget.remaining_bytes)
-            chunk = self._remote_file.read(read_size)
-            if not isinstance(chunk, bytes):
-                raise TypeError("cloud filesystem returned non-bytes content")
-            self._budget.remaining_bytes -= len(chunk)
+            chunk = _read_cloud_chunk(self._remote_file, read_size, self._budget)
             if was_capped and len(chunk) == read_size:
                 self._budget.incomplete_stream_reads += 1
             if not chunk:
                 break
-            self._cache_range(offset, chunk)
+            if data is not None and pos == len(data):
+                data.extend(chunk)
+            else:
+                data = bytearray(chunk)
+                ranges.insert(index, (offset, data))
+                index += 1
+            if index < len(ranges) and ranges[index][0] == offset + len(chunk):
+                data.extend(ranges.pop(index)[1])
             result.extend(chunk)
             remaining -= len(chunk)
 
@@ -1253,13 +1239,18 @@ def _read_cloud_content(
         with fs.open(file_url, "rb") as remote_file:
             if offset or cached:
                 remote_file.seek(offset + len(cached))
-            chunk = _read_bounded_cloud_content(remote_file, read_size, budget)
+            payload = bytearray()
+            while len(payload) < read_size:
+                chunk = _read_cloud_chunk(remote_file, read_size - len(payload), budget)
+                if not chunk:
+                    break
+                payload.extend(chunk)
 
-        data = cached + chunk
+        data = cached + payload
         # Only a short read extending the contiguous prefix proves its size.
         if budget is not None and offset == 0:
             budget._prefixes[file_url] = data
-            if len(chunk) < read_size:
+            if len(payload) < read_size:
                 budget._complete_prefixes.add(file_url)
             return data[:max_bytes]
         return data
