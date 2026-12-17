@@ -10,9 +10,10 @@ import json
 import os
 import sys
 import time
+from collections import ChainMap, UserDict
 from contextlib import nullcontext
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -1104,3 +1105,14 @@ def test_sbom_scores_accumulate_and_cap_independently_by_source(legacy: bool) ->
     result = _scan_result(files_scanned=2, issues=issues)
     text = generate_sbom([a, b], result.model_dump()) if legacy else generate_sbom_pydantic([a, b], result)
     assert _component_property_values(json.loads(text)["components"], "risk_score") == {a: "10", b: "3"}
+
+
+def test_legacy_sbom_scores_mapping_issues() -> None:
+    a, b = "s3://example/a.pkl", "s3://example/b.pkl"
+    issues = [
+        MappingProxyType({"location": a, "severity": "critical"}),
+        UserDict({"location": b, "severity": "warning"}),
+        ChainMap({"location": b}, {"severity": "info"}),
+    ]
+    components = json.loads(generate_sbom([a, b], {"issues": issues}))["components"]
+    assert _component_property_values(components, "risk_score") == {a: "5", b: "3"}

@@ -463,8 +463,8 @@ def _risk_scores(issues: Iterable[Any], *, typed: bool) -> dict[str, int]:
     weights = {"critical": 5, "warning": 2, "info": 1}
     for record in issues:
         issue = finding_identity(record)
-        path = _field(issue, "location")
-        severity = _field(issue, "severity")
+        path = issue.location if typed else issue.get("location")
+        severity = issue.severity if typed else issue.get("severity")
         if typed:
             severity = severity.value if isinstance(severity, IssueSeverity) else None
         if isinstance(path, str) and isinstance(severity, str):
