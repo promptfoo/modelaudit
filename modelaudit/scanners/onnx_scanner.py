@@ -935,18 +935,6 @@ def _iter_model_external_data_tensor_groups(
             yield _iter_attribute_external_data_tensors(attribute, interrupt_check)
 
 
-def _model_has_external_data(
-    model: Any,
-    interrupt_check: Callable[[], None] | None = None,
-) -> bool:
-    """Return True when an ONNX model declares tensors stored in external_data."""
-    for tensors in _iter_model_external_data_tensor_groups(model, interrupt_check):
-        for tensor in tensors:
-            if int(getattr(tensor, "data_location", 0)) == 1:
-                return True
-    return False
-
-
 def _jit_finding_type(finding: Any) -> Any:
     """Return the detector finding type across dict and object results."""
     return finding.get("type") if hasattr(finding, "get") else getattr(finding, "type", None)
@@ -2087,9 +2075,17 @@ class OnnxScanner(BaseScanner):
     def _validate_schema(self, model: Any, path: str, result: ScanResult, *, file_backed: bool, checker: Any) -> None:
         """Only invoke the ONNX checker on a complete in-memory model without external data."""
         check_model = getattr(checker, "check_model", None)
+        # Keep traversal in this frame so deep scans can still report findings.
+        external_data_present = False
+        checker_available = callable(check_model)
+        if checker_available:
+            for tensor in chain.from_iterable(_iter_model_external_data_tensor_groups(model, self.check_interrupted)):
+                if int(getattr(tensor, "data_location", 0)) == 1:
+                    external_data_present = True
+                    break
         details: dict[str, Any] = {
             "schema_validation_reason": ONNX_SCHEMA_INCONCLUSIVE_REASON,
-            "checker_available": callable(check_model),
+            "checker_available": checker_available,
         }
         if not callable(check_model):
             message = "ONNX schema checker is unavailable; analysis incomplete"
@@ -2098,10 +2094,10 @@ class OnnxScanner(BaseScanner):
             details.update(
                 file_backed_structure=True,
                 parse_mode="file_backed_structure",
-                external_data_present=_model_has_external_data(model, self.check_interrupted),
+                external_data_present=external_data_present,
                 reason="file_backed_structure_not_full_model_proto",
             )
-        elif _model_has_external_data(model, self.check_interrupted):
+        elif external_data_present:
             message = "ONNX schema validation skipped for external-data model; analysis incomplete"
             details["external_data_present"] = True
         else:
