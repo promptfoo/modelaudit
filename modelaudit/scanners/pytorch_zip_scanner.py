@@ -188,7 +188,22 @@ _PICKLE_FLOAT_OPERAND_RE = re.compile(
     rb"|\.[0-9_]+(?:[eE][+-]?[0-9_]+)?|inf(?:inity)?|nan)[ \t\r\v\f]*\n",
     re.IGNORECASE,
 )
-_PICKLE_LENGTH_DELIMITED_LITERAL_START_BYTES = b"BCTXU\x8a\x8b\x8c\x8d\x8e\x96"
+# Payload length widths after the opcode. FRAME is a fixed operand when
+# masking literals, but a length when checking storage member bounds.
+_PICKLE_LENGTH_WIDTHS = {
+    ord("B"): 4,  # BINBYTES
+    ord("C"): 1,  # SHORT_BINBYTES
+    ord("T"): 4,  # BINSTRING
+    ord("X"): 4,  # BINUNICODE
+    ord("U"): 1,  # SHORT_BINSTRING
+    0x8A: 1,  # LONG1
+    0x8B: 4,  # LONG4
+    0x8C: 1,  # SHORT_BINUNICODE
+    0x8D: 8,  # BINUNICODE8
+    0x8E: 8,  # BINBYTES8
+    0x96: 8,  # BYTEARRAY8
+}
+_PICKLE_LENGTH_DELIMITED_LITERAL_START_BYTES = bytes(_PICKLE_LENGTH_WIDTHS)
 _PICKLE_FIXED_WIDTH_LITERAL_SIZES = {
     ord("J"): 4,
     ord("K"): 1,
@@ -2831,56 +2846,20 @@ class PyTorchZipScanner(BaseScanner):
         candidate = sample.lstrip(PROTO0_1_IGNORABLE_TRAILING_BYTES)
         skipped_bytes = len(sample) - len(candidate)
         remaining_entry_bytes = max(0, entry_size - skipped_bytes)
-        if candidate.startswith(b"T"):
-            header_bytes = 5
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = int.from_bytes(candidate[1:header_bytes], "little", signed=True)
-        elif candidate.startswith(b"X"):
-            header_bytes = 5
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = int.from_bytes(candidate[1:header_bytes], "little")
-        elif candidate.startswith((b"U", bytes([0x8A]), bytes([0x8C]))):
-            header_bytes = 2
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = candidate[1]
-        elif candidate.startswith(bytes([0x8B])):
-            header_bytes = 5
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = int.from_bytes(candidate[1:header_bytes], "little", signed=True)
-        elif candidate.startswith(bytes([0x8D])):
-            header_bytes = 9
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = int.from_bytes(candidate[1:header_bytes], "little")
-        elif candidate.startswith(b"C"):
-            header_bytes = 2
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = candidate[1]
-        elif candidate.startswith(b"B"):
-            header_bytes = 5
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = int.from_bytes(candidate[1:header_bytes], "little")
-        elif candidate.startswith((b"\x8e", b"\x96")):
-            header_bytes = 9
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = int.from_bytes(candidate[1:header_bytes], "little")
+        if not candidate:
+            return None
+        marker = candidate[0]
+        if marker in _PICKLE_LENGTH_WIDTHS:
+            header_bytes = 1 + _PICKLE_LENGTH_WIDTHS[marker]
         elif candidate.startswith(_PICKLE_FRAME_OPCODE):
             header_bytes = _PICKLE_FRAME_OPCODE_BYTES
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = int.from_bytes(candidate[1:header_bytes], "little")
         else:
             return None
-        if declared_size < 0:
-            return skipped_bytes + header_bytes
-        if declared_size <= max(0, remaining_entry_bytes - header_bytes):
+        if len(candidate) < header_bytes:
+            return None
+        # BINSTRING and LONG4 have signed lengths for this rejection check.
+        declared_size = int.from_bytes(candidate[1:header_bytes], "little", signed=marker in b"T\x8b")
+        if 0 <= declared_size <= max(0, remaining_entry_bytes - header_bytes):
             return None
         return skipped_bytes + header_bytes
 
@@ -5522,40 +5501,19 @@ class PyTorchZipScanner(BaseScanner):
         if marker in _PICKLE_FIXED_WIDTH_LITERAL_SIZES:
             header_bytes = 1
             literal_size = _PICKLE_FIXED_WIDTH_LITERAL_SIZES[marker]
-        elif marker in {ord("B"), ord("T"), ord("X"), 0x8B}:
-            header_bytes = 5
+        elif marker in _PICKLE_LENGTH_WIDTHS:
+            header_bytes = 1 + _PICKLE_LENGTH_WIDTHS[marker]
             if literal_opcode_start + header_bytes > len(value):
                 return None
             literal_size = int.from_bytes(
-                value[literal_opcode_start + 1 : literal_opcode_start + header_bytes],
-                "little",
+                value[literal_opcode_start + 1 : literal_opcode_start + header_bytes], "little"
             )
-        elif marker in {ord("C"), ord("U"), 0x8A, 0x8C}:
-            header_bytes = 2
-            if literal_opcode_start + header_bytes > len(value):
-                return None
-            literal_size = value[literal_opcode_start + 1]
-        elif marker in {0x8D, 0x8E, 0x96}:
-            header_bytes = 9
-            if literal_opcode_start + header_bytes > len(value):
-                return None
-            literal_size = int.from_bytes(
-                value[literal_opcode_start + 1 : literal_opcode_start + header_bytes],
-                "little",
-            )
-        elif marker == ord("S"):
-            if literal_opcode_start + 2 > len(value) or value[literal_opcode_start + 1] not in {ord("'"), ord('"')}:
-                return None
-            literal_start = literal_opcode_start + 2
-            literal_scan_limit = min(len(value), literal_start + _PICKLE_DISCOVERY_LONG_PROBE_BYTES + 1)
-            literal_end = value.find(b"\n", literal_start, literal_scan_limit)
-            if literal_end < 0:
-                return None
-            if literal_end + 1 < len(value) and value[literal_end + 1] in _PICKLE_OPCODE_BYTES:
-                return literal_opcode_start, literal_start, literal_end
-            return None
-        elif marker == ord("V"):
+        elif marker in b"SV":
             literal_start = literal_opcode_start + 1
+            if marker == ord("S"):
+                if literal_start >= len(value) or value[literal_start] not in {ord("'"), ord('"')}:
+                    return None
+                literal_start += 1
             literal_scan_limit = min(len(value), literal_start + _PICKLE_DISCOVERY_LONG_PROBE_BYTES + 1)
             literal_end = value.find(b"\n", literal_start, literal_scan_limit)
             if literal_end < 0:
@@ -6473,21 +6431,11 @@ class PyTorchZipScanner(BaseScanner):
             return candidate_is_prefix and len(candidate) >= _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES
         if marker == ord("V"):
             return (len(candidate) == 1 and candidate_is_prefix) or b"\n" in candidate[1:] or candidate_is_prefix
-        if marker in {ord("T"), ord("X")}:
-            if len(candidate) < 5:
-                return candidate_is_prefix
-            declared_size = int.from_bytes(candidate[1:5], "little")
-            return len(candidate) - 5 >= declared_size or candidate_is_prefix
-        if marker in {ord("U"), 0x8C}:
-            if len(candidate) < 2:
-                return candidate_is_prefix
-            declared_size = candidate[1]
-            return len(candidate) - 2 >= declared_size or candidate_is_prefix
-        if marker == 0x8D:
-            if len(candidate) < 9:
-                return candidate_is_prefix
-            declared_size = int.from_bytes(candidate[1:9], "little")
-            return len(candidate) - 9 >= declared_size or candidate_is_prefix
+        if marker in b"TXU\x8c\x8d":
+            header = 1 + _PICKLE_LENGTH_WIDTHS[marker]
+            return candidate_is_prefix or (
+                len(candidate) >= header and len(candidate) - header >= int.from_bytes(candidate[1:header], "little")
+            )
         return True
 
     @staticmethod
@@ -6741,24 +6689,14 @@ class PyTorchZipScanner(BaseScanner):
     def _headerless_binary_byte_literal_has_possible_size(candidate: bytes, *, entry_size: int) -> bool:
         if not candidate or candidate[0] not in _HEADERLESS_BINARY_PICKLE_START_BYTES:
             return True
-        opcode = candidate[0]
-        if opcode in {ord("C"), 0x8C}:
-            header_bytes = 2
-        elif opcode in {ord("B"), ord("T"), ord("X")}:
-            header_bytes = 5
-        else:
-            header_bytes = 9
-        if entry_size < header_bytes + 1:
+        header = (
+            _PICKLE_FRAME_OPCODE_BYTES
+            if candidate.startswith(_PICKLE_FRAME_OPCODE)
+            else 1 + _PICKLE_LENGTH_WIDTHS[candidate[0]]
+        )
+        if entry_size < header + 1:
             return False
-        if len(candidate) < header_bytes:
-            return True
-        if opcode in {ord("C"), 0x8C}:
-            literal_size = candidate[1]
-        elif opcode in {ord("B"), ord("T"), ord("X")}:
-            literal_size = int.from_bytes(candidate[1:5], "little")
-        else:
-            literal_size = int.from_bytes(candidate[1:9], "little")
-        return header_bytes + literal_size <= entry_size
+        return len(candidate) < header or header + int.from_bytes(candidate[1:header], "little") <= entry_size
 
     @staticmethod
     def _headerless_binary_pickle_prefix_needs_more_bytes(candidate: bytes, *, candidate_is_prefix: bool) -> bool:
