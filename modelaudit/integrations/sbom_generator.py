@@ -5,6 +5,7 @@ import stat
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from importlib.metadata import version as _pkg_version
+from itertools import chain
 from typing import Any
 
 from cyclonedx.model import HashType, Property
@@ -460,32 +461,30 @@ def _trusted_metadata_fallback_paths(assets: Iterable[Any] | None) -> set[str]:
 def _risk_scorer(issues: Iterable[Any], *, typed: bool) -> Callable[[str], int]:
     """Index plain strings. Wrapped locations can redefine equality or be unhashable."""
     weights = ((IssueSeverity.CRITICAL, 5), (IssueSeverity.WARNING, 2), (IssueSeverity.INFO, 1))
-    scores: dict[str, int] = {}
-    wrapped: list[tuple[Any, int]] = []
+    by_path: dict[str, list[Any]] = {}
+    wrapped: list[tuple[Any, list[Any]]] = []
     for record in issues:
         issue = finding_identity(record)
         path = issue.location if typed else issue.get("location")
-        severity = issue.severity if typed else issue.get("severity")
-        for level, points in weights:
-            if severity == (level if typed else level.value):
-                if type(path) is str:
-                    scores[path] = scores.get(path, 0) + points
-                elif path is not None:
-                    wrapped.append((path, points))
-                break
-
-    def matches(path: object, identity: str) -> bool:
-        # Legacy mappings skip on !=, which subclasses can define separately from ==.
-        return path == identity if typed else not (path != identity)  # noqa: SIM202
+        if type(path) is str:
+            by_path.setdefault(path, []).append(issue)
+        elif path is not None:
+            wrapped.append((path, [issue]))
 
     def score_for(identity: str) -> int:
-        if type(identity) is str:
-            score = scores.get(identity, 0)
-        else:
-            score = sum(points for path, points in scores.items() if matches(path, identity))
-        for path, points in wrapped:
-            if matches(path, identity):
-                score += points
+        score = 0
+        groups = [(identity, by_path.get(identity, []))] if type(identity) is str else by_path.items()
+        for location, records in chain(groups, wrapped):
+            # Legacy mappings skip on !=, which subclasses can define separately from ==.
+            matches = location == identity if typed else not (location != identity)  # noqa: SIM202
+            if not matches:
+                continue
+            for issue in records:
+                severity = issue.severity if typed else issue.get("severity")
+                for level, points in weights:
+                    if severity == (level if typed else level.value):
+                        score += points
+                        break
         return min(10, score)
 
     return score_for

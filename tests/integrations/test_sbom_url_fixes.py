@@ -1200,3 +1200,14 @@ def test_legacy_sbom_skips_on_explicit_location_inequality() -> None:
     issues = [{"location": Different(path), "severity": "critical"}]
     components = json.loads(generate_sbom([path], {"issues": issues}))["components"]
     assert _component_property_values(components, "risk_score") == {path: "0"}
+
+
+def test_legacy_sbom_skips_unrelated_severity_comparisons() -> None:
+    class UnrelatedSeverity:
+        def __eq__(self, other: object) -> bool:
+            raise AssertionError("Severity should only be checked for a matching component")
+
+    path = "s3://example/model.pkl"
+    issues = [UserDict({"location": "other", "severity": UnrelatedSeverity()})]
+    components = json.loads(generate_sbom([path], {"issues": issues}))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "0"}
