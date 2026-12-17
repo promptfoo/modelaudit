@@ -9070,3 +9070,16 @@ def test_short_executable_probe_keeps_read_bounds(
     requested.clear()
     assert probe(read_prefix, prefix=member[:2], file_size=2) == "absent"
     assert not requested
+
+
+def test_executable_signature_rejects_nonseekable_member_before_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    class NonSeekable(io.BytesIO):
+        def seek(self, offset: int, whence: int = 0) -> int:
+            raise io.UnsupportedOperation("not seekable")
+
+    def open_member(path: str, mode: str) -> NonSeekable:
+        return NonSeekable(b"\x7fELF")
+
+    monkeypatch.setattr(archive_member_security, "open", open_member, raising=False)
+    assert archive_member_security.probe_executable_archive_member_content("member") == "absent"
+    assert archive_member_security.executable_archive_member_content_rule_code("member") == "S502"

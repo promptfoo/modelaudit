@@ -586,7 +586,7 @@ def has_executable_archive_member_signature(read_prefix: Callable[[int], bytes])
     return probe_executable_archive_member_signature(read_prefix) == "detected"
 
 
-def _probe_extracted_member(path: str, *, python_source: bool = False) -> _ExecutableMemberProbe:
+def _probe_extracted_member(path: str, purpose: Literal["signature", "python", "rule"]) -> _ExecutableMemberProbe:
     try:
         with open(path, "rb") as member_file:
 
@@ -594,8 +594,11 @@ def _probe_extracted_member(path: str, *, python_source: bool = False) -> _Execu
                 member_file.seek(0)
                 return member_file.read(limit)
 
+            # The generic signature probe requires a seekable member even for its first read.
+            if purpose == "signature":
+                member_file.seek(0)
             prefix = member_file.read(_EXECUTABLE_ARCHIVE_MEMBER_MAGIC_READ_BYTES)
-            if python_source:
+            if purpose == "python":
                 if prefix.startswith(b"#!") and not _python_member_has_non_python_shebang(prefix):
                     return _ExecutableMemberProbe("absent")
                 return _probe_cached_prefix(prefix, read_prefix)
@@ -606,7 +609,7 @@ def _probe_extracted_member(path: str, *, python_source: bool = False) -> _Execu
 
 def probe_executable_archive_member_content(path: str) -> ExecutableArchiveMemberProbeOutcome:
     """Classify executable bytes in an extracted archive member."""
-    return _probe_extracted_member(path).outcome
+    return _probe_extracted_member(path, "signature").outcome
 
 
 def is_executable_archive_member_content(path: str) -> bool:
@@ -664,7 +667,7 @@ def _python_member_has_non_python_shebang(source_bytes: bytes) -> bool:
 
 def executable_archive_member_content_rule_code(path: str) -> str | None:
     """Return the executable rule code implied by an archive member's content."""
-    return _probe_extracted_member(path).rule_code
+    return _probe_extracted_member(path, "rule").rule_code
 
 
 def executable_archive_member_content_rule_code_from_bytes(content: bytes) -> str | None:
@@ -6158,7 +6161,7 @@ def scan_archive_member_for_known_risks(
                 max_scan_bytes=max_python_analysis_bytes,
             )
             if analyze_executable_content and tmp_path is not None:
-                checks.executable(_probe_extracted_member(tmp_path, python_source=True).outcome)
+                checks.executable(_probe_extracted_member(tmp_path, "python").outcome)
             return
         if tmp_path is None:
             checks.incomplete_python("could not be extracted")
@@ -6173,7 +6176,7 @@ def scan_archive_member_for_known_risks(
             calls = high_risk_python_calls_in_source(source_bytes)
         except PythonArchiveMemberParseError as exc:
             if analyze_executable_content:
-                outcome = _probe_extracted_member(tmp_path, python_source=True).outcome
+                outcome = _probe_extracted_member(tmp_path, "python").outcome
                 if outcome != "absent":
                     checks.executable(outcome)
                     return
