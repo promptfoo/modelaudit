@@ -70,15 +70,17 @@ def _extraction_root() -> Iterator[str]:
             tempfile.tempdir = previous
 
 
-_TEMP_NAME = r"(?:tmp|modelaudit_(?:tar|7z)_|modelaudit-xgb-|llamafile-payload-)[a-z0-9_]{8}"
+_TEMP_NAME = r"(?:tmp|cp_|modelaudit_(?:tar|7z)_|modelaudit-xgb-|llamafile-payload-)[a-z0-9_]{8}"
 
 
 class _RecordNormalizer:
     def __init__(self, result: ModelAuditResultModel, root: str | None) -> None:
         self.root = root
-        # A private directory can contain a generated compressed payload. Never
-        # register its basename globally, since it can also be a real ZIP entry.
-        self.nested = re.compile(re.escape(root) + rf"((?:{re.escape(os.sep)}{_TEMP_NAME})+)") if root else None
+        # Compressed payloads use a private cp_ directory, an optional companion
+        # directory and a generated file. Archive extractors can retain real member names.
+        sep = re.escape(os.sep)
+        payload = rf"({sep}cp_[a-z0-9_]{{8}}(?:{sep}tmp[a-z0-9_]{{8}}){{1,2}})"
+        self.nested = re.compile(re.escape(root) + payload) if root else None
         self.generated: set[str] = set()
         if root:
             # Compressed wrappers may repeat an extraction basename without
@@ -115,7 +117,11 @@ class _RecordNormalizer:
         if self.nested:
             value = self.nested.sub(lambda m: "<extracted>" + re.sub(_TEMP_NAME, "<temp>", m[1]), value)
         if self.generated:
-            value = re.sub(_TEMP_NAME, lambda m: "<temp>" if m[0] in self.generated else m[0], value)
+            # A real member can even have the same basename as its staging directory.
+            value = re.sub(
+                re.escape(self.root + os.sep) + _TEMP_NAME, lambda _: "<extracted>" + os.sep + "<temp>", value
+            )
+            value = re.sub(rf"(?<![/\\]){_TEMP_NAME}", lambda m: "<temp>" if m[0] in self.generated else m[0], value)
         return value.replace(self.root, "<extracted>")
 
     def _stable(self, value: Any, depth: int = 0) -> Any:

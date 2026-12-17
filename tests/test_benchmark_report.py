@@ -361,6 +361,25 @@ def test_corpus_keeps_temporary_looking_member_names(tmp_path: Path) -> None:
         assert any(name in location for location, *_ in findings)
 
 
+def test_corpus_preserves_temporary_looking_7z_members_in_details(tmp_path: Path) -> None:
+    result = create_initial_audit_result()
+    check = Check(name="Member", message="Found", status=CheckStatus.PASSED)
+    result.checks.append(check)
+
+    def evidence(directory: str, *names: str) -> dict[str, Any]:
+        check.details = {str(tmp_path / directory / name): "value" for name in names}
+        return _evidence(result, str(tmp_path))
+
+    first, second = "tmp12345678.pkl", "tmpabcdefgh.pkl"
+    extraction = "modelaudit_7z_12345678"
+    original = evidence(extraction, first)
+    assert original == evidence("modelaudit_7z_abcdefgh", first)
+    assert original != evidence(extraction, second)
+    assert original != evidence(extraction, first, second)
+    assert evidence("tmp12345678", first) != evidence("tmpabcdefgh", second)
+    assert evidence("cp_12345678", first) == evidence("cp_abcdefgh", second)
+
+
 def test_corpus_fingerprints_deep_manifest_metadata(tmp_path: Path) -> None:
     manifest = tmp_path / "config.json"
     manifest.write_text('{"architectures":' + "[" * 260 + '"Test"' + "]" * 260 + "}", encoding="utf-8")

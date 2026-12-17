@@ -129,7 +129,9 @@ def _descriptor_path_for_open_file(file_fd: int) -> str | None:
 @contextmanager
 def private_scan_directory(*, dir: str | None = None) -> Iterator[str]:
     """Keep private extraction within the Linux path budget, including companion files."""
-    with tempfile.TemporaryDirectory(dir=dir) as directory:
+    # A distinct prefix lets the profiler identify generated compressed paths
+    # without masking real member names inside ZIP, TAR or 7z archives.
+    with tempfile.TemporaryDirectory(dir=dir, prefix="cp_") as directory:
         # Linux path arguments allow 4096 bytes. Leave room for two 255-byte
         # components plus separators, even when the caller supplies a long TMPDIR.
         if sys.platform != "linux" or len(os.fsencode(directory)) + 512 < 4096:
