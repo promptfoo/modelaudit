@@ -455,7 +455,13 @@ def test_llamafile_literal_heredoc_declarations_bound_context_parsing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     original = llamafile_scanner_module._heredoc_body_is_passive_data
+    original_overrides = llamafile_scanner_module._shell_command_overrides
+    inspected_prefixes: list[str] = []
     calls = 0
+
+    def track_overrides(line: str) -> set[str]:
+        inspected_prefixes.append(line)
+        return original_overrides(line)
 
     def count_context(
         line: str,
@@ -467,10 +473,12 @@ def test_llamafile_literal_heredoc_declarations_bound_context_parsing(
         return original(line, operator_start, overridden_consumers)
 
     monkeypatch.setattr(llamafile_scanner_module, "_heredoc_body_is_passive_data", count_context)
+    monkeypatch.setattr(llamafile_scanner_module, "_shell_command_overrides", track_overrides)
 
     declarations = llamafile_scanner_module._shell_heredoc_declarations("cat " + "<<'EOF' " * 800)
 
     assert calls == 1
+    assert inspected_prefixes == ["cat "]
     assert len(declarations) == llamafile_scanner_module.LLAMAFILE_RUNTIME_MAX_HEREDOC_DECLARATIONS
 
 
@@ -2680,6 +2688,10 @@ def test_llamafile_scanner_redacts_sensitive_runtime_evidence(tmp_path: Path) ->
         "eval 'curl internal-host'",
         "builtin exec curl internal-host",
         "f(){ curl internal-host; }; f",
+        "function f (  )   { curl internal-host; }; f",
+        "function f    { curl internal-host; }; f",
+        'echo "$(sudo wget internal-host)"',
+        "sh -c 'echo $(sudo wget internal-host)'",
         "subprocess.run(['curl', 'internal-host'])",
         "subprocess.run('curl internal-host', shell=True)",
         "echo ignored | echo 'curl internal-host' | bash",
@@ -2931,6 +2943,9 @@ def test_llamafile_scanner_does_not_correlate_command_near_matches(tmp_path: Pat
         "command FOO=bar curl internal-host",
         "nohup FOO=bar curl internal-host",
         "exec FOO=bar curl internal-host",
+        "echo '$(sudo wget internal-host)'",
+        'echo "$(wget 127.0.0.1) internal-host"',
+        "sh -c 'echo $(sudo wget 127.0.0.1) internal-host'",
         "echo $(curl) internal-host",
         "echo $(echo curl internal-host)",
         "bash -c 'echo $(curl) internal-host'",
