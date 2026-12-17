@@ -1400,3 +1400,17 @@ def test_legacy_sbom_resolves_recorded_metadata_before_scoring() -> None:
     report = {"file_metadata": {path: LazyMetadata(file_size=5)}, "issues": [issue]}
     components = json.loads(generate_sbom([path], report))["components"]
     assert _component_property_values(components, "risk_score") == {path: "5"}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_sbom_retains_stream_evidence_for_opaque_parent(legacy: bool) -> None:
+    path = "stage\x00/asset.pkl"
+    report = create_initial_audit_result()
+    report.assets = [AssetModel(path=path, type="pickle", size=15, is_streamed=True)]
+    report.issues = [Issue(message="unsafe", severity=IssueSeverity.CRITICAL, location=path)]
+    report.file_metadata[path] = FileMetadataModel(file_size=15, file_hashes=FileHashesModel(sha256="a" * 64))
+    output = generate_sbom([path], report.model_dump()) if legacy else generate_sbom_pydantic([path], report)
+    components = json.loads(output)["components"]
+    assert _component_property_values(components, "risk_score") == {path: "5"}
+    assert _component_property_values(components, "size") == {path: "15"}
+    assert components[0]["hashes"] == [{"alg": "SHA-256", "content": "a" * 64}]

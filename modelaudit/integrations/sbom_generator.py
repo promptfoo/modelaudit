@@ -399,37 +399,46 @@ def _recorded_digest(metadata: FileMetadataModel | dict[str, Any] | None) -> tup
     return 0, ""
 
 
-def _component_files(path: str) -> Iterable[tuple[str, tuple[str, int | None, str] | None]]:
-    """Keep the local root open through metadata lookup and hashing. Remote identifiers have no root."""
-    if _is_non_filesystem_identifier(path):
-        yield path, None
+def _component_files(path: str, streamed: set[str]) -> Iterable[tuple[str, tuple[str, int | None, str] | None, bool]]:
+    """Yield each path, its pinned local root if available, and whether a stream was missing."""
+    # A schemeless URL can also name a local file on POSIX.
+    double_slash = path.startswith("//") and not path.startswith("///")
+    if "://" in path or (double_slash and os.name == "nt"):
+        yield path, None, False
         return
 
     directory = os.path.isdir(path)
     parent = path if directory else os.path.dirname(path) or "."
-    root = os.path.realpath(parent)
+    allow_recorded = not directory and (double_slash or path in streamed)
+    missing_stream = False
+    try:
+        if allow_recorded:
+            # Only genuine absence allows lazy materialization. Do not resolve opaque labels.
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                missing_stream = True
+        root = os.path.realpath(parent)
+        relative = "" if directory else os.path.relpath(path, parent)
+    except (OSError, ValueError, RecursionError):
+        if not allow_recorded or os.path.lexists(path):
+            raise
+        yield path, None, True
+        return
+
     root_fd = _open_scan_root_fd(root, readable=directory)
     try:
         if not directory:
-            yield path, (root, root_fd, os.path.relpath(path, parent))
+            yield path, (root, root_fd, relative), missing_stream
             return
         for file_path, relative in _iter_scan_root_files(path, root_fd):
             name = os.path.basename(file_path)
             if name.endswith((".metadata", ".lock")) or name in {".gitignore", ".gitattributes", "main", "HEAD"}:
                 continue
-            yield file_path, (root, root_fd, relative)
+            yield file_path, (root, root_fd, relative), False
     finally:
         if root_fd is not None:
             os.close(root_fd)
-
-
-def _is_non_filesystem_identifier(path: str) -> bool:
-    """Return whether metadata identifies a remote source rather than a local path."""
-    if "://" in path:
-        return True
-    if path.startswith("//") and not path.startswith("///"):
-        return os.name == "nt" or not os.path.lexists(path)
-    return False
 
 
 def _component_identity(
@@ -639,10 +648,7 @@ def _generate_sbom(
     ordered_paths = _source_order(paths, source_score, file_meta.get)
     refs = _BomRefState(reserved={path for path in ordered_paths if serialize_source_identifier(path) == path})
     for source in ordered_paths:
-        for path, local in _component_files(source):
-            missing_stream = (
-                local is not None and path == source and path in trusted_metadata_paths and not os.path.lexists(path)
-            )
+        for path, local, missing_stream in _component_files(source, trusted_metadata_paths):
             metadata = file_meta.get(path)
             if not typed:
                 # A false metadata record means absent, except when explicitly serialized.
@@ -653,8 +659,11 @@ def _generate_sbom(
                 )
 
             # A lazy metadata provider can materialize the file. Recheck before using recorded evidence.
-            if local is None or (missing_stream and not os.path.lexists(path)):
+            if (missing_stream and not os.path.lexists(path)) or (not missing_stream and local is None):
                 digest = _recorded_digest(metadata)
+            elif local is None:
+                # A path with no verifiable parent became accessible. Trust neither source.
+                digest = (0, "")
             else:
                 digest = _local_digest(path, *local, new_stream=missing_stream)
             # CLI classification overrides only apply to explicit inputs, not discovered children.
