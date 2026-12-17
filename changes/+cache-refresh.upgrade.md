@@ -1,0 +1,1 @@
+Cache keys now refresh file metadata on repeat requests, so repeated key generation may cost more. The five-second fingerprint memo is gone and `cached_fingerprints` reports zero. Batch lookup counts a repeated path once. The internal `BatchCacheOperations.key_generator` alias was removed.
