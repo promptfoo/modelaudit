@@ -30,7 +30,6 @@ classifiers = [
 requires-python = ">=3.11,<3.16"
 dependencies = [
     "click>=8.3.3",
-    "yaspin>=2.5.0",
     # NumPy version depends on Python version for compatibility
     # Python 3.11: NumPy 2.4.x (NumPy 2.5 requires Python >=3.12)
     # Python 3.12+: NumPy 2.5.x

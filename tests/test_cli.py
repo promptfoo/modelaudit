@@ -6379,7 +6379,7 @@ def test_scan_rejects_cleartext_pytorch_hub_url_without_downloading(mock_downloa
 
 def test_progress_initial_status_preserves_signed_stream_url(capsys: pytest.CaptureFixture[str]) -> None:
     url = "stream://https://bucket.s3.amazonaws.com/model.bin?X-Amz-Signature=deadbeef&token=secret-token"
-    callback = _create_path_progress_callback(spinner=None, show_progress=True)
+    callback = _create_path_progress_callback(show_progress=True)
     assert callback is not None
     callback(f"Streaming analysis: {url}", 0.0)
     assert url in capsys.readouterr().out
@@ -6418,7 +6418,7 @@ def test_scan_path_state_preserves_local_asset_path_for_sbom() -> None:
 
 
 def test_progress_callback_escapes_model_controlled_messages(capsys: pytest.CaptureFixture[str]) -> None:
-    callback = _create_path_progress_callback(spinner=None, show_progress=True)
+    callback = _create_path_progress_callback(show_progress=True)
     assert callback is not None
     with patch("modelaudit.cli.time.monotonic", return_value=1):
         callback("Scanning model\nname.pkl", 0.0)
@@ -6430,12 +6430,13 @@ def test_progress_callback_escapes_model_controlled_messages(capsys: pytest.Capt
     ]
 
 
-def test_progress_callback_escapes_spinner_message() -> None:
-    spinner = types.SimpleNamespace(text="")
-    callback = _create_path_progress_callback(spinner=spinner, show_progress=False)
-    assert callback is not None
-    callback("Scanning member\nFORGED\x1b[2J", 50.0)
-    assert spinner.text == "Scanning member\\nFORGED\\x1b[2J (50.0%)"
+def test_progress_callback_escapes_interactive_message(capsys: pytest.CaptureFixture[str]) -> None:
+    with patch("sys.stdout.isatty", return_value=True):
+        assert _create_path_progress_callback(show_progress=False) is None
+        callback = _create_path_progress_callback(show_progress=True)
+        assert callback is not None
+        callback("Scanning member\nFORGED\x1b[2J", 50.0)
+    assert capsys.readouterr().out == "Scanning member\\nFORGED\\x1b[2J (50.0%)\n"
 
 
 def test_scan_stream_unexpected_verbose_error_omits_raw_traceback(caplog: pytest.LogCaptureFixture) -> None:

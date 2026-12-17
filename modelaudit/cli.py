@@ -20,8 +20,6 @@ from typing import Any, TypeGuard, cast
 
 import click
 from pydantic import TypeAdapter
-from yaspin import yaspin
-from yaspin.spinners import Spinners
 
 from . import __version__
 from .cache.trusted_config_store import TrustedConfigStore
@@ -1774,12 +1772,6 @@ def should_use_color() -> bool:
     return sys.stdout.isatty()
 
 
-def should_show_spinner() -> bool:
-    """Check if spinners should be shown."""
-    # Only show spinners if output is a TTY
-    return sys.stdout.isatty()
-
-
 def style_text(text: str, **kwargs: Any) -> str:
     """Style text only if colors are enabled."""
     if should_use_color():
@@ -2590,9 +2582,9 @@ def _should_skip_non_model_file(scan_path: str, runtime: _ScanRuntimeConfig, *, 
     return True
 
 
-def _create_path_progress_callback(*, spinner: Any | None, show_progress: bool) -> ProgressCallback | None:
+def _create_path_progress_callback(*, show_progress: bool) -> ProgressCallback | None:
     """Display the scanner's progress without another directory traversal."""
-    if spinner is None and not show_progress:
+    if not show_progress:
         return None
 
     last_update: float | None = None
@@ -2600,14 +2592,10 @@ def _create_path_progress_callback(*, spinner: Any | None, show_progress: bool) 
     def update_progress(message: str, percentage: float) -> None:
         nonlocal last_update
         now = time.monotonic()
-        if spinner is None and last_update is not None and now - last_update < 2 and percentage < 100:
+        if last_update is not None and now - last_update < 2 and percentage < 100:
             return
         last_update = now
-        status = f"{_escape_terminal_text(message)} ({percentage:.1f}%)"
-        if spinner is not None:
-            spinner.text = status
-        else:
-            click.echo(status)
+        click.echo(f"{_escape_terminal_text(message)} ({percentage:.1f}%)")
 
     return update_progress
 
@@ -2639,24 +2627,17 @@ def _scan_local_or_downloaded_path(
     if _should_skip_non_model_file(actual_path, runtime, verbose=verbose):
         return
 
-    spinner = None
-    if runtime.show_styled_output and should_show_spinner():
-        spinner_text = f"Scanning {style_text(display_path, fg='cyan')}"
-        spinner = yaspin(Spinners.dots, text=spinner_text)
-        spinner.start()
-    elif runtime.show_styled_output:
+    if runtime.show_styled_output:
         click.echo(f"Scanning {display_path}...")
 
     try:
-        progress_callback = _create_path_progress_callback(spinner=spinner, show_progress=show_progress)
+        progress_callback = _create_path_progress_callback(show_progress=show_progress)
 
         if runtime.scan_and_delete and os.path.isdir(actual_path):
             from .core import scan_model_streaming
             from .utils.helpers.file_iterator import iterate_files_streaming
 
-            if spinner:
-                spinner.text = "Starting streaming scan of directory..."
-            elif runtime.show_styled_output:
+            if runtime.show_styled_output:
                 click.echo(style_text("🔄 Starting streaming scan of directory...", fg="cyan"))
 
             file_generator = iterate_files_streaming(actual_path)
@@ -2671,9 +2652,7 @@ def _scan_local_or_downloaded_path(
             path_state.record_dvc_coverage(actual_path, streaming_result, scanner_config=runtime.config)
             path_state.track_asset_paths_for_sbom(streaming_result, actual_path)
 
-            if spinner:
-                spinner.ok(style_text("✅ Streaming scan complete", fg="green", bold=True))
-            elif runtime.show_styled_output:
+            if runtime.show_styled_output:
                 click.echo(style_text("✅ Streaming scan complete", fg="green", bold=True))
             return
 
@@ -2722,54 +2701,22 @@ def _scan_local_or_downloaded_path(
         has_critical = any(issue.severity == IssueSeverity.CRITICAL for issue in visible_issues)
         has_incomplete_coverage = results_have_inconclusive_outcome(scan_results)
 
-        if spinner:
-            spinner.text = f"Scanned {style_text(display_path, fg='cyan')}"
-            if issue_count == 0 and has_incomplete_coverage:
-                spinner.fail(style_text("❔ Inconclusive (coverage incomplete)", fg="yellow", bold=True))
-            elif issue_count == 0:
-                spinner.ok(style_text("✅ Clean", fg="green", bold=True))
-            elif has_critical:
-                status = f"🚨 Found {issue_count} issue{'s' if issue_count > 1 else ''} (CRITICAL)"
-                if has_incomplete_coverage:
-                    status += ", coverage incomplete"
-                spinner.fail(
-                    style_text(
-                        status,
-                        fg="red",
-                        bold=True,
-                    ),
-                )
-            else:
-                status = f"⚠️  Found {issue_count} issue{'s' if issue_count > 1 else ''}"
-                if has_incomplete_coverage:
-                    status += " (coverage incomplete)"
-                spinner.ok(
-                    style_text(
-                        status,
-                        fg="yellow",
-                        bold=True,
-                    ),
-                )
-        elif runtime.show_styled_output:
+        if runtime.show_styled_output:
             if issue_count == 0 and has_incomplete_coverage:
                 click.echo(f"Scanned {display_path}: Inconclusive (coverage incomplete)")
             elif issue_count == 0:
                 click.echo(f"Scanned {display_path}: Clean")
             else:
                 issues_str = "issue" if issue_count == 1 else "issues"
+                status = f"Scanned {display_path}: Found {issue_count} {issues_str}"
                 if has_critical:
-                    status = f"Scanned {display_path}: Found {issue_count} {issues_str} (CRITICAL)"
-                else:
-                    status = f"Scanned {display_path}: Found {issue_count} {issues_str}"
+                    status += " (CRITICAL)"
                 if has_incomplete_coverage:
                     status += ", coverage incomplete"
                 click.echo(status)
     except Exception as exc:
         display_error = _display_error(exc, path)
-        if spinner:
-            spinner.text = f"Error scanning {style_text(display_path, fg='cyan')}"
-            spinner.fail(style_text("❌ Error", fg="red", bold=True))
-        elif runtime.show_styled_output:
+        if runtime.show_styled_output:
             click.echo(f"Error scanning {display_path}")
 
         logger.error(f"Error during scan of {display_path}: {display_error}")
@@ -2835,14 +2782,8 @@ def _resolve_scan_source_for_path(
 
     if is_hf_file:
         display_path = _display_path(path)
-        download_spinner = None
         temp_dir = None
-        if runtime.show_styled_output and should_show_spinner():
-            download_spinner = yaspin(
-                Spinners.dots, text=f"Downloading file from {style_text(display_path, fg='cyan')}"
-            )
-            download_spinner.start()
-        elif runtime.show_styled_output:
+        if runtime.show_styled_output:
             click.echo(f"Downloading file from {display_path}...")
 
         try:
@@ -2870,9 +2811,7 @@ def _resolve_scan_source_for_path(
             if not runtime.cache_enabled and temp_dir is None:
                 temp_dir = str(hf_cache_dir)
 
-            if download_spinner:
-                download_spinner.ok(style_text("✅ Downloaded", fg="green", bold=True))
-            elif runtime.show_styled_output:
+            if runtime.show_styled_output:
                 click.echo(style_text("✅ Download complete", fg="green", bold=True))
 
             return _SourceDispatchResult(
@@ -2884,9 +2823,7 @@ def _resolve_scan_source_for_path(
                 repository_current_file=repository_current_file,
             )
         except Exception as exc:
-            if download_spinner:
-                download_spinner.fail(style_text("❌ Download failed", fg="red", bold=True))
-            elif runtime.show_styled_output:
+            if runtime.show_styled_output:
                 click.echo(style_text("❌ Download failed", fg="red", bold=True))
 
             raw_error = str(exc)
@@ -3062,12 +2999,7 @@ def _resolve_scan_source_for_path(
                     temp_path=temp_dir,
                 )
 
-            download_spinner = None
-            if runtime.show_styled_output and should_show_spinner():
-                download_spinner = yaspin(Spinners.dots, text="Downloading model files...")
-                download_spinner.start()
-
-            show_progress = runtime.show_styled_output and should_show_spinner()
+            show_progress = runtime.show_styled_output and sys.stdout.isatty()
             download_repository_file_inventory: list[str] = []
             download_path = download_model(
                 path,
@@ -3078,9 +3010,7 @@ def _resolve_scan_source_for_path(
                 repository_file_inventory=download_repository_file_inventory,
             )
 
-            if download_spinner:
-                download_spinner.ok(style_text("✅ Downloaded", fg="green", bold=True))
-            elif runtime.show_styled_output:
+            if runtime.show_styled_output:
                 click.echo(style_text("✅ Download complete", fg="green", bold=True))
 
             return _SourceDispatchResult(
@@ -3181,7 +3111,6 @@ def _resolve_scan_source_for_path(
                 audit_result.has_errors = True
                 return None
 
-        download_spinner = None
         try:
             cloud_download_kwargs = _download_filters(runtime)
             if runtime.scanner_selection is not None:
@@ -3216,11 +3145,7 @@ def _resolve_scan_source_for_path(
 
                 return _SourceDispatchResult(actual_path=path, local_scan_required=False)
 
-            if runtime.show_styled_output and should_show_spinner():
-                spinner_text = f"Downloading from {style_text(display_path, fg='cyan')}"
-                download_spinner = yaspin(Spinners.dots, text=spinner_text)
-                download_spinner.start()
-            elif runtime.show_styled_output:
+            if runtime.show_styled_output:
                 click.echo(f"Downloading from {display_path}...")
 
             cloud_path = download_from_cloud(
@@ -3234,9 +3159,7 @@ def _resolve_scan_source_for_path(
                 **cloud_download_kwargs,
             )
 
-            if download_spinner:
-                download_spinner.ok(style_text("✅ Downloaded", fg="green", bold=True))
-            elif runtime.show_styled_output:
+            if runtime.show_styled_output:
                 click.echo("Downloaded successfully")
 
             return _SourceDispatchResult(
@@ -3244,9 +3167,7 @@ def _resolve_scan_source_for_path(
                 temp_path=str(cloud_path) if not runtime.cache_enabled else None,
             )
         except Exception as exc:
-            if download_spinner:
-                download_spinner.fail(style_text("❌ Download failed", fg="red", bold=True))
-            elif runtime.show_styled_output:
+            if runtime.show_styled_output:
                 click.echo("Download failed")
 
             error_msg = _display_error(exc, path)
@@ -3269,11 +3190,7 @@ def _resolve_scan_source_for_path(
 
     if is_mlflow_uri(path):
         display_path = _display_path(path)
-        download_spinner = None
-        if runtime.show_styled_output and should_show_spinner():
-            download_spinner = yaspin(Spinners.dots, text=f"Downloading from {style_text(display_path, fg='cyan')}")
-            download_spinner.start()
-        elif runtime.show_styled_output:
+        if runtime.show_styled_output:
             click.echo(f"Downloading from {display_path}...")
 
         try:
@@ -3296,9 +3213,7 @@ def _resolve_scan_source_for_path(
                 None,
             )
             if download_refusal_type is not None:
-                if download_spinner:
-                    download_spinner.fail(style_text("❌ Download refused", fg="red", bold=True))
-                elif runtime.show_styled_output:
+                if runtime.show_styled_output:
                     refusal_reason = (
                         "configured size budget"
                         if download_refusal_type == "mlflow_download_budget"
@@ -3310,15 +3225,11 @@ def _resolve_scan_source_for_path(
                     )
                     click.echo(f"Download refused by {refusal_reason}")
             else:
-                if download_spinner:
-                    download_spinner.ok(style_text("✅ Downloaded & Scanned", fg="green", bold=True))
-                elif runtime.show_styled_output:
+                if runtime.show_styled_output:
                     click.echo("Downloaded and scanned successfully")
             return _SourceDispatchResult(actual_path=path, local_scan_required=False)
         except Exception as exc:
-            if download_spinner:
-                download_spinner.fail(style_text("❌ Download failed", fg="red", bold=True))
-            elif runtime.show_styled_output:
+            if runtime.show_styled_output:
                 click.echo("Download failed")
 
             error_msg = _display_error(exc, path)
@@ -3329,14 +3240,7 @@ def _resolve_scan_source_for_path(
 
     if is_jfrog_url(path):
         display_path = _display_path(path)
-        download_spinner = None
-        if runtime.show_styled_output and should_show_spinner():
-            download_spinner = yaspin(
-                Spinners.dots,
-                text=f"Downloading and scanning from {style_text(display_path, fg='cyan')}",
-            )
-            download_spinner.start()
-        elif runtime.show_styled_output:
+        if runtime.show_styled_output:
             click.echo(f"Downloading and scanning from {display_path}...")
 
         try:
@@ -3352,17 +3256,13 @@ def _resolve_scan_source_for_path(
                 **_scan_options(runtime, blacklist),
             )
 
-            if download_spinner:
-                download_spinner.ok(style_text("✅ Downloaded and scanned", fg="green", bold=True))
-            elif runtime.show_styled_output:
+            if runtime.show_styled_output:
                 click.echo("Downloaded and scanned successfully")
 
             audit_result.aggregate_scan_result(jfrog_results.model_dump())
             return _SourceDispatchResult(actual_path=path, local_scan_required=False)
         except Exception as exc:
-            if download_spinner:
-                download_spinner.fail(style_text("❌ Download/scan failed", fg="red", bold=True))
-            elif runtime.show_styled_output:
+            if runtime.show_styled_output:
                 click.echo("Download/scan failed")
 
             error_msg = _display_error(exc, path)

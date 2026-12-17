@@ -17,7 +17,6 @@ from typing import Any
 from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
 
 import click
-from yaspin import yaspin
 
 from modelaudit._size_format import _format_size_scaled
 from modelaudit.utils.helpers.auto_defaults import (
@@ -2104,13 +2103,7 @@ def download_from_cloud(
             def download_single_file() -> None:
                 _download_cloud_object(fs, fs_url, local_file, budget, download_path)
 
-            if show_progress and size > 100 * 1024 * 1024 * 1024:  # Show progress for files > 100GB
-                with yaspin(text=f"Downloading {local_file.name}") as spinner:
-                    download_single_file()
-                    spinner.ok("✓")
-            else:
-                download_single_file()
-
+            download_single_file()
             result = local_file
 
         # Publish only after every transfer and destination check succeeded.
