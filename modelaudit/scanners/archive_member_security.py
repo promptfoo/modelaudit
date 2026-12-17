@@ -9,7 +9,7 @@ import shlex
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from types import EllipsisType
-from typing import TYPE_CHECKING, BinaryIO, Literal, overload
+from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
 from ._archive_outcomes import mark_archive_scan_incomplete
 from .base import IssueSeverity
@@ -23,14 +23,7 @@ _PORTABLE_EXECUTABLE_MIN_HEADER_OFFSET = 0x40
 _PORTABLE_EXECUTABLE_MAX_HEADER_OFFSET = 1024 * 1024
 _PORTABLE_EXECUTABLE_SIGNATURE = b"PE\x00\x00"
 ExecutableArchiveMemberProbeOutcome = Literal["detected", "absent", "incomplete"]
-_EXECUTABLE_ARCHIVE_MEMBER_MAGIC_PREFIXES = (
-    b"\x7fELF",
-    b"\xfe\xed\xfa\xce",
-    b"\xfe\xed\xfa\xcf",
-    b"\xcf\xfa\xed\xfe",
-    b"\xce\xfa\xed\xfe",
-    b"#!",
-)
+_MACHO_MAGICS = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe")
 _MACHO_FAT_MAGIC_32_BE = b"\xca\xfe\xba\xbe"
 _MACHO_FAT_MAGIC_32_LE = b"\xbe\xba\xfe\xca"
 _MACHO_FAT_MAGIC_64_BE = b"\xca\xfe\xba\xbf"
@@ -509,44 +502,43 @@ def executable_archive_member_name_rule_code(member_name: str) -> str | None:
     return None
 
 
-def _looks_like_portable_executable(
-    prefix: bytes,
-    *,
-    read_prefix: Callable[[int], bytes] | None = None,
-) -> ExecutableArchiveMemberProbeOutcome:
+class _ExecutableMemberProbe(NamedTuple):
+    outcome: ExecutableArchiveMemberProbeOutcome
+    rule_code: str | None = None
+
+
+def _probe_executable_prefix(
+    prefix: bytes, *, read_prefix: Callable[[int], bytes] | None = None
+) -> _ExecutableMemberProbe:
+    """Classify the available bytes. Only a bounded PE pointer can request more."""
     if not prefix.startswith(b"MZ"):
-        return "absent"
+        if prefix.startswith(b"\x7fELF"):
+            return _ExecutableMemberProbe("detected", "S502")
+        if prefix.startswith(b"#!"):
+            return _ExecutableMemberProbe("detected", "S504")
+        if prefix.startswith(_MACHO_MAGICS) or _looks_like_macho_fat_binary(prefix):
+            return _ExecutableMemberProbe("detected", "S503")
+        return _ExecutableMemberProbe("absent")
+
     if b"This program cannot be run in DOS mode" in prefix[:512]:
-        return "detected"
+        return _ExecutableMemberProbe("detected", "S501")
     if len(prefix) < _PORTABLE_EXECUTABLE_MIN_HEADER_OFFSET:
-        return "absent"
+        return _ExecutableMemberProbe("absent")
 
     pe_offset = int.from_bytes(
-        prefix[_PORTABLE_EXECUTABLE_POINTER_OFFSET : _PORTABLE_EXECUTABLE_POINTER_OFFSET + 4],
-        "little",
-        signed=False,
+        prefix[_PORTABLE_EXECUTABLE_POINTER_OFFSET : _PORTABLE_EXECUTABLE_POINTER_OFFSET + 4], "little"
     )
     if pe_offset < _PORTABLE_EXECUTABLE_MIN_HEADER_OFFSET:
-        return "absent"
+        return _ExecutableMemberProbe("absent")
     if pe_offset > _PORTABLE_EXECUTABLE_MAX_HEADER_OFFSET:
-        return "incomplete"
+        return _ExecutableMemberProbe("incomplete")
 
-    if pe_offset + len(_PORTABLE_EXECUTABLE_SIGNATURE) <= len(prefix):
-        if prefix[pe_offset : pe_offset + len(_PORTABLE_EXECUTABLE_SIGNATURE)] == _PORTABLE_EXECUTABLE_SIGNATURE:
-            return "detected"
-        return "absent"
-
-    if read_prefix is None:
-        return "absent"
-
-    expanded_prefix = read_prefix(pe_offset + len(_PORTABLE_EXECUTABLE_SIGNATURE))
-    if (
-        len(expanded_prefix) >= pe_offset + len(_PORTABLE_EXECUTABLE_SIGNATURE)
-        and expanded_prefix[pe_offset : pe_offset + len(_PORTABLE_EXECUTABLE_SIGNATURE)]
-        == _PORTABLE_EXECUTABLE_SIGNATURE
-    ):
-        return "detected"
-    return "absent"
+    required = pe_offset + len(_PORTABLE_EXECUTABLE_SIGNATURE)
+    if required > len(prefix) and read_prefix is not None:
+        prefix = read_prefix(required)
+    if prefix.startswith(_PORTABLE_EXECUTABLE_SIGNATURE, pe_offset):
+        return _ExecutableMemberProbe("detected", "S501")
+    return _ExecutableMemberProbe("absent")
 
 
 def _looks_like_macho_fat_binary(prefix: bytes) -> bool:
@@ -565,16 +557,28 @@ def _looks_like_macho_fat_binary(prefix: bytes) -> bool:
     return len(prefix) >= 8 + (arch_count * arch_entry_size)
 
 
+def _probe_cached_prefix(
+    prefix: bytes, read_prefix: Callable[[int], bytes], file_size: int | None = None
+) -> _ExecutableMemberProbe:
+    """Retry a short MZ probe unless it already covers the whole member."""
+    limit = _EXECUTABLE_ARCHIVE_MEMBER_MAGIC_READ_BYTES
+    if prefix.startswith(b"MZ") and len(prefix) < limit and (file_size is None or len(prefix) < file_size):
+        prefix = max(prefix, read_prefix(limit), key=len)
+    expand = read_prefix if file_size is None or len(prefix) < file_size else None
+    return _probe_executable_prefix(prefix[:limit], read_prefix=expand)
+
+
 def probe_executable_archive_member_signature(
     read_prefix: Callable[[int], bytes],
+    *,
+    prefix: bytes | None = None,
+    file_size: int | None = None,
 ) -> ExecutableArchiveMemberProbeOutcome:
     """Classify strong executable signatures without reading beyond the bounded PE budget."""
+    if prefix is not None:
+        return _probe_cached_prefix(prefix, read_prefix, file_size).outcome
     prefix = read_prefix(_EXECUTABLE_ARCHIVE_MEMBER_MAGIC_READ_BYTES)
-    if prefix.startswith(_EXECUTABLE_ARCHIVE_MEMBER_MAGIC_PREFIXES):
-        return "detected"
-    if _looks_like_macho_fat_binary(prefix):
-        return "detected"
-    return _looks_like_portable_executable(prefix, read_prefix=read_prefix)
+    return _probe_executable_prefix(prefix, read_prefix=read_prefix).outcome
 
 
 def has_executable_archive_member_signature(read_prefix: Callable[[int], bytes]) -> bool:
@@ -582,8 +586,7 @@ def has_executable_archive_member_signature(read_prefix: Callable[[int], bytes])
     return probe_executable_archive_member_signature(read_prefix) == "detected"
 
 
-def probe_executable_archive_member_content(path: str) -> ExecutableArchiveMemberProbeOutcome:
-    """Classify executable bytes in an extracted archive member."""
+def _probe_extracted_member(path: str, *, python_source: bool = False) -> _ExecutableMemberProbe:
     try:
         with open(path, "rb") as member_file:
 
@@ -591,9 +594,19 @@ def probe_executable_archive_member_content(path: str) -> ExecutableArchiveMembe
                 member_file.seek(0)
                 return member_file.read(limit)
 
-            return probe_executable_archive_member_signature(read_prefix)
+            prefix = member_file.read(_EXECUTABLE_ARCHIVE_MEMBER_MAGIC_READ_BYTES)
+            if python_source:
+                if prefix.startswith(b"#!") and not _python_member_has_non_python_shebang(prefix):
+                    return _ExecutableMemberProbe("absent")
+                return _probe_cached_prefix(prefix, read_prefix)
+            return _probe_executable_prefix(prefix, read_prefix=read_prefix)
     except OSError:
-        return "absent"
+        return _ExecutableMemberProbe("absent")
+
+
+def probe_executable_archive_member_content(path: str) -> ExecutableArchiveMemberProbeOutcome:
+    """Classify executable bytes in an extracted archive member."""
+    return _probe_extracted_member(path).outcome
 
 
 def is_executable_archive_member_content(path: str) -> bool:
@@ -649,68 +662,14 @@ def _python_member_has_non_python_shebang(source_bytes: bytes) -> bool:
     return command is None or _PYTHON_SHEBANG_COMMAND_RE.fullmatch(command) is None
 
 
-def _cached_executable_prefix_reader(member_file: BinaryIO, prefix_cache: bytes) -> Callable[[int], bytes]:
-    def read_prefix(limit: int) -> bytes:
-        nonlocal prefix_cache
-        if limit <= len(prefix_cache) or not prefix_cache.startswith(b"MZ"):
-            return prefix_cache[:limit]
-        member_file.seek(0)
-        expanded_prefix = member_file.read(limit)
-        if len(expanded_prefix) > len(prefix_cache):
-            prefix_cache = expanded_prefix
-        return prefix_cache[:limit]
-
-    return read_prefix
-
-
-def _probe_python_archive_member_executable_content(path: str) -> ExecutableArchiveMemberProbeOutcome:
-    try:
-        with open(path, "rb") as member_file:
-            prefix_cache = member_file.read(_EXECUTABLE_ARCHIVE_MEMBER_MAGIC_READ_BYTES)
-            if prefix_cache.startswith(b"#!"):
-                return "detected" if _python_member_has_non_python_shebang(prefix_cache) else "absent"
-
-            read_prefix = _cached_executable_prefix_reader(member_file, prefix_cache)
-
-            return probe_executable_archive_member_signature(read_prefix)
-    except OSError:
-        return "absent"
-
-
 def executable_archive_member_content_rule_code(path: str) -> str | None:
     """Return the executable rule code implied by an archive member's content."""
-    try:
-        with open(path, "rb") as member_file:
-            prefix_cache = member_file.read(_EXECUTABLE_ARCHIVE_MEMBER_MAGIC_READ_BYTES)
-
-            read_prefix = _cached_executable_prefix_reader(member_file, prefix_cache)
-
-            return _executable_archive_member_content_rule_code(prefix_cache, read_prefix=read_prefix)
-    except OSError:
-        return None
+    return _probe_extracted_member(path).rule_code
 
 
 def executable_archive_member_content_rule_code_from_bytes(content: bytes) -> str | None:
     """Return the executable rule code implied by bounded member bytes."""
-    return _executable_archive_member_content_rule_code(content)
-
-
-def _executable_archive_member_content_rule_code(
-    prefix: bytes,
-    *,
-    read_prefix: Callable[[int], bytes] | None = None,
-) -> str | None:
-    if _looks_like_portable_executable(prefix, read_prefix=read_prefix) == "detected":
-        return "S501"
-    if prefix.startswith(b"\x7fELF"):
-        return "S502"
-    if prefix.startswith((b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe")):
-        return "S503"
-    if _looks_like_macho_fat_binary(prefix):
-        return "S503"
-    if prefix.startswith(b"#!"):
-        return "S504"
-    return None
+    return _probe_executable_prefix(content).rule_code
 
 
 def executable_archive_member_rule_code(member_name: str, path: str) -> str | None:
@@ -6199,7 +6158,7 @@ def scan_archive_member_for_known_risks(
                 max_scan_bytes=max_python_analysis_bytes,
             )
             if analyze_executable_content and tmp_path is not None:
-                checks.executable(_probe_python_archive_member_executable_content(tmp_path))
+                checks.executable(_probe_extracted_member(tmp_path, python_source=True).outcome)
             return
         if tmp_path is None:
             checks.incomplete_python("could not be extracted")
@@ -6214,7 +6173,7 @@ def scan_archive_member_for_known_risks(
             calls = high_risk_python_calls_in_source(source_bytes)
         except PythonArchiveMemberParseError as exc:
             if analyze_executable_content:
-                outcome = _probe_python_archive_member_executable_content(tmp_path)
+                outcome = _probe_extracted_member(tmp_path, python_source=True).outcome
                 if outcome != "absent":
                     checks.executable(outcome)
                     return

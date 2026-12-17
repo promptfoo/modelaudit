@@ -8452,38 +8452,22 @@ class PyTorchZipScanner(BaseScanner):
         result: ScanResult,
     ) -> tuple[str | None, dict[str, str] | None]:
         """Return a content-derived executable rule code or an incomplete-probe reason."""
-        prefix_cache = b""
+        if entry.file_size <= 0:
+            return None, None
 
         def read_prefix(limit: int) -> bytes:
-            nonlocal prefix_cache
-            if (
-                limit <= len(prefix_cache)
-                or len(prefix_cache) >= entry.file_size
-                or (prefix_cache and not prefix_cache.startswith(b"MZ"))
-            ):
-                return prefix_cache[:limit]
-            expanded_prefix = self._read_member_prefix(
-                zip_file,
-                entry,
-                limit,
-                phase="executable member content probe",
-                result=result,
+            return self._read_member_prefix(
+                zip_file, entry, limit, phase="executable member content probe", result=result
             )
-            if len(expanded_prefix) > len(prefix_cache):
-                prefix_cache = expanded_prefix
-            return prefix_cache[:limit]
 
         prefix = read_prefix(_EXECUTABLE_MEMBER_PROBE_BYTES)
         rule_code = executable_archive_member_content_rule_code_from_bytes(prefix)
-        if rule_code is not None:
+        if rule_code or not prefix.startswith(b"MZ"):
             return rule_code, None
-        if not prefix.startswith(b"MZ"):
-            return None, None
-
-        probe_outcome = probe_executable_archive_member_signature(read_prefix)
-        if probe_outcome == "detected":
+        outcome = probe_executable_archive_member_signature(read_prefix, prefix=prefix, file_size=entry.file_size)
+        if outcome == "detected":
             return "S501", None
-        if probe_outcome == "incomplete":
+        if outcome == "incomplete":
             return None, {
                 "zip_entry": self._get_zip_member_name(entry),
                 "exception": "PE header pointer exceeds bounded executable-content probe budget",

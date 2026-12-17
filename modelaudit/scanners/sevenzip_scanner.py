@@ -922,22 +922,13 @@ class SevenZipScanner(BaseScanner):
         if detected_format is not None:
             return _NestedMemberProbeResult(detected_format=detected_format)
 
-        prefix_cache = prefix
-
-        def read_prefix(limit: int) -> bytes:
-            nonlocal prefix_cache
-            if limit <= len(prefix_cache) or not prefix_cache.startswith(b"MZ"):
-                return prefix_cache[:limit]
-            expanded_prefix = self._read_member_probe_prefix(archive, file_name, limit)
-            if len(expanded_prefix) > len(prefix_cache):
-                prefix_cache = expanded_prefix
-            return prefix_cache[:limit]
-
-        executable_probe_outcome = probe_executable_archive_member_signature(read_prefix)
+        probe = probe_executable_archive_member_signature(
+            lambda limit: self._read_member_probe_prefix(archive, file_name, limit), prefix=prefix
+        )
         return _NestedMemberProbeResult(
             detected_format=None,
-            executable_content=executable_probe_outcome == "detected",
-            executable_probe_incomplete=executable_probe_outcome == "incomplete",
+            executable_content=probe == "detected",
+            executable_probe_incomplete=probe == "incomplete",
         )
 
     def _check_path_traversal(self, file_names: list[str], archive_path: str, result: ScanResult) -> list[str]:

@@ -9042,3 +9042,31 @@ def test_zip_tar_pickle_preserves_member_context(tmp_path: Path, payload: bytes,
         assert finding.location == f"{path}:inner.tar:weights.pkl"
         assert finding.details["zip_entry"] == "inner.tar"
         assert finding.details["tar_entry"] == "weights.pkl"
+
+
+@pytest.mark.parametrize(
+    ("offset", "signature", "outcome", "reads"),
+    [
+        (1020, b"PE\0\0", "detected", [1024]),
+        (1021, b"PE\0\0", "detected", [1024, 1025]),
+        (1021, b"PE\0", "absent", [1024, 1025]),
+        (1024 * 1024, b"PE\0\0", "detected", [1024, 1024 * 1024 + 4]),
+        (1024 * 1024 + 1, b"PE\0\0", "incomplete", [1024]),
+    ],
+)
+def test_short_executable_probe_keeps_read_bounds(
+    offset: int, signature: bytes, outcome: str, reads: list[int]
+) -> None:
+    member = b"MZ" + bytes(58) + struct.pack("<I", offset) + bytes(offset - 64) + signature
+    requested: list[int] = []
+
+    def read_prefix(limit: int) -> bytes:
+        requested.append(limit)
+        return member[:limit]
+
+    probe = archive_member_security.probe_executable_archive_member_signature
+    assert probe(read_prefix, prefix=member[:2]) == outcome
+    assert requested == reads
+    requested.clear()
+    assert probe(read_prefix, prefix=member[:2], file_size=2) == "absent"
+    assert not requested
