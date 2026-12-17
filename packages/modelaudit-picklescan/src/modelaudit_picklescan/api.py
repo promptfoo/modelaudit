@@ -4470,62 +4470,56 @@ def _with_canonical_pytorch_storage_persistent_id_metadata(
     if not any(finding.rule_code == "PERSISTENT_ID" for finding in report.findings):
         return report
     try:
-        storage_reference_parse = _pytorch_storage_keys_from_pickle_bytes(payload, position_offset=position_offset)
+        parsed = _pytorch_storage_keys_from_pickle_bytes(payload, position_offset=position_offset)
     except Exception:
-        storage_reference_parse = _PytorchStorageReferenceParse()
-    trusted_storage_keys = storage_reference_parse.referenced_keys
-    proven_canonical_storage_ids = (
-        storage_reference_parse.parse_complete
-        and storage_reference_parse.all_persistent_ids_are_pytorch_storage
-        and bool(trusted_storage_keys)
-    )
-    rust_canonical_storage_ids = _rust_pytorch_storage_persistent_id_flags_are_canonical(report)
-    storage_global_positions = storage_reference_parse.storage_global_positions
-    single_storage_key = next(iter(trusted_storage_keys)) if len(trusted_storage_keys) == 1 else None
+        parsed = _PytorchStorageReferenceParse()
+    keys = parsed.referenced_keys
+    proven = parsed.parse_complete and parsed.all_persistent_ids_are_pytorch_storage and bool(keys)
 
-    findings = tuple(
-        replace(
-            finding,
-            details=_canonical_pytorch_storage_persistent_id_details(
-                finding.details,
-                proven_canonical_storage_ids=proven_canonical_storage_ids,
-                rust_canonical_storage_ids=rust_canonical_storage_ids,
-                single_storage_key=single_storage_key,
-            ),
-        )
-        for finding in report.findings
-    )
-    metadata = report.to_dict()["metadata"]
-    import_references = metadata.get("import_references")
-    if isinstance(import_references, list):
-        metadata["import_references"] = [
-            _canonical_pytorch_storage_import_reference(
-                _mapping(reference),
-                proven_canonical_storage_ids=proven_canonical_storage_ids,
-                rust_canonical_storage_ids=rust_canonical_storage_ids,
-                storage_global_positions=storage_global_positions,
-            )
-            for reference in import_references
-        ]
-    return replace(
-        report,
-        findings=findings,
-        metadata=metadata,
-    )
+    # Native flags are an independent proof only if every flagged import is a known storage type.
+    references = _sequence(report.metadata.get("import_references"))
+    native = False
+    for item in references:
+        reference = _mapping(item)
+        if reference.get("pytorch_storage_persistent_id") is True:
+            native = _is_storage_global(reference)
+            if not native:
+                break
 
-
-def _rust_pytorch_storage_persistent_id_flags_are_canonical(report: PickleReport) -> bool:
-    flagged_reference_found = False
-    for raw_reference in _sequence(report.metadata.get("import_references")):
-        reference = _mapping(raw_reference)
-        if reference.get("pytorch_storage_persistent_id") is not True:
+    # The report is frozen. Reuse unrelated findings instead of serializing and rebuilding them.
+    findings = list(report.findings)
+    for index, finding in enumerate(findings):
+        if finding.details.get("opcode") not in {"BINPERSID", "PERSID"}:
             continue
-        flagged_reference_found = True
-        module = reference.get("module")
-        name = reference.get("name")
-        if type(module) is not str or type(name) is not str or (module, name) not in _PYTORCH_STORAGE_GLOBALS:
-            return False
-    return flagged_reference_found
+        details = dict(finding.details)
+        if proven:
+            details["pytorch_storage_persistent_id"] = True
+            if len(keys) == 1:
+                details["pytorch_storage_key"] = next(iter(keys))
+        elif native and details.get("pytorch_storage_persistent_id") is True:
+            continue
+        else:
+            details.pop("pytorch_storage_persistent_id", None)
+            details.pop("pytorch_storage_key", None)
+        findings[index] = replace(finding, details=details)
+
+    metadata = dict(report.metadata)
+    if references:
+        metadata["import_references"] = tuple(
+            _canonical_pytorch_storage_import_reference(
+                _mapping(item),
+                proven_canonical_storage_ids=proven,
+                rust_canonical_storage_ids=native,
+                storage_global_positions=parsed.storage_global_positions,
+            )
+            for item in references
+        )
+    return replace(report, findings=tuple(findings), metadata=metadata)
+
+
+def _is_storage_global(reference: Mapping[str, Any]) -> bool:
+    module, name = reference.get("module"), reference.get("name")
+    return type(module) is str and type(name) is str and (module, name) in _PYTORCH_STORAGE_GLOBALS
 
 
 def _canonical_pytorch_storage_import_reference(
@@ -4536,39 +4530,13 @@ def _canonical_pytorch_storage_import_reference(
     storage_global_positions: set[int],
 ) -> dict[str, Any]:
     normalized = dict(reference)
-    module = normalized.get("module")
-    name = normalized.get("name")
-    if type(module) is str and type(name) is str and (module, name) in _PYTORCH_STORAGE_GLOBALS:
-        if rust_canonical_storage_ids and normalized.get("pytorch_storage_persistent_id") is True:
-            return normalized
-        if proven_canonical_storage_ids and _optional_int(normalized.get("position")) in storage_global_positions:
-            normalized["pytorch_storage_persistent_id"] = True
-        else:
-            normalized.pop("pytorch_storage_persistent_id", None)
-        return normalized
-    normalized.pop("pytorch_storage_persistent_id", None)
-    return normalized
-
-
-def _canonical_pytorch_storage_persistent_id_details(
-    details: Mapping[str, Any],
-    *,
-    proven_canonical_storage_ids: bool,
-    rust_canonical_storage_ids: bool,
-    single_storage_key: str | None,
-) -> dict[str, Any]:
-    normalized = dict(details)
-    if normalized.get("opcode") not in {"BINPERSID", "PERSID"}:
-        return normalized
-    if proven_canonical_storage_ids:
+    if _is_storage_global(reference) and (
+        (rust_canonical_storage_ids and reference.get("pytorch_storage_persistent_id") is True)
+        or (proven_canonical_storage_ids and _optional_int(reference.get("position")) in storage_global_positions)
+    ):
         normalized["pytorch_storage_persistent_id"] = True
-        if single_storage_key is not None:
-            normalized["pytorch_storage_key"] = single_storage_key
-        return normalized
-    if rust_canonical_storage_ids and normalized.get("pytorch_storage_persistent_id") is True:
-        return normalized
-    normalized.pop("pytorch_storage_persistent_id", None)
-    normalized.pop("pytorch_storage_key", None)
+    else:
+        normalized.pop("pytorch_storage_persistent_id", None)
     return normalized
 
 
