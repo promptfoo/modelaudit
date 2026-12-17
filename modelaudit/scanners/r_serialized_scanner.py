@@ -1099,7 +1099,11 @@ def _r_open_paren_starts_argument_list(
         start, end = source.spans[span_index]
         if end != cursor + 1 or text[start] == "#":
             return False
-        if start in source.unterminated:
+        # As for subscripts, incomplete fragments need the original parser stack depth.
+        literal_starts = (
+            _r_unterminated_literal_span_starts(text, source.spans) if delimiter_pairs is None else source.unterminated
+        )
+        if start in literal_starts:
             return False
     else:
         character = text[cursor]
@@ -1216,7 +1220,11 @@ def _r_namespace_receiver_is_valid(
     if span_index >= 0 and cursor < source.spans[span_index][1]:
         span_start, span_end = source.spans[span_index]
         if literal_starts is None:
-            literal_starts = source.unterminated
+            literal_starts = (
+                _r_unterminated_literal_span_starts(text, source.spans)
+                if delimiter_pairs is None
+                else source.unterminated
+            )
         receiver_cursor = span_start - 1
         while receiver_cursor >= 0 and text[receiver_cursor].isspace():
             receiver_cursor -= 1
