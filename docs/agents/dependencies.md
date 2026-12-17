@@ -22,7 +22,7 @@ ModelAudit uses optional dependencies to keep the base installation lightweight:
 | `flax`        | no extra package (uses base `msgpack`) | Flax/JAX msgpack checkpoint support                                              |
 | `tflite`      | `tflite`                               | TensorFlow Lite parsing                                                          |
 | `tensorflow`  | `tensorflow`                           | Optional TF runtime-dependent paths on Python 3.11-3.12                          |
-| `xgboost`     | `xgboost` 3.2/3.4, `py-ubjson`         | XGBoost UBJ/full validation paths                                                |
+| `xgboost`     | `xgboost` 3.2/3.4, `py-ubjson`         | Static UBJSON decoding and XGBoost test fixture generation                       |
 | `mlflow`      | `mlflow-skinny` + SQL dependencies     | MLflow registry source support, including SQL-backed registries                  |
 | `sevenzip`    | `py7zr`                                | 7z archive scanner                                                               |
 | `all-ci`      | most portable extras except TensorFlow | CI profile                                                                       |

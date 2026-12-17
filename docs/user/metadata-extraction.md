@@ -57,6 +57,10 @@ Only use this for trusted artifacts, and only in isolated environments.
 modelaudit metadata model.pkl --trust-loaders
 ```
 
+XGBoost always returns static file metadata, even with `--trust-loaders`.
+It no longer loads a Booster to report feature importance, training parameters,
+feature or round counts, or the library version.
+
 ## Notes
 
 - `modelaudit metadata` supports both files and directories.
