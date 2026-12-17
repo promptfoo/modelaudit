@@ -978,9 +978,10 @@ def test_aggregate_findings_keep_direct_construction(field: str, monkeypatch: py
 
 
 def test_counts_inconclusive_routing_among_failed_checks() -> None:
-    from modelaudit.scanners.archive_dispatch import _make_incomplete_tensorflow_protobuf_routing_result
+    from modelaudit.scanners.archive_dispatch import incomplete_routing_result
+    from modelaudit.utils.file.detection import TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
 
-    scan = _make_incomplete_tensorflow_protobuf_routing_result("spm.model")
+    scan = incomplete_routing_result("spm.model", TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT)
     scan.add_check(name="Informational observation", passed=False, message="Metadata", severity=IssueSeverity.INFO)
     scan.add_check(name="Read", passed=True, message="File read")
     aggregate = create_initial_audit_result()

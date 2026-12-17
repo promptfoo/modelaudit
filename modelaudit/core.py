@@ -61,26 +61,19 @@ from modelaudit.scanner_selection import (
 )
 from modelaudit.scanners import _registry
 from modelaudit.scanners.archive_dispatch import (
+    EARLY_INCONCLUSIVE_ROUTES,
     NESTED_SCAN_CALLBACK_CONFIG_KEY,
-    _make_incomplete_llamafile_routing_result,
-    _make_incomplete_mxnet_symbol_routing_result,
-    _make_incomplete_nemo_routing_result,
-    _make_incomplete_onnx_routing_result,
-    _make_incomplete_pickle_routing_result,
-    _make_incomplete_protobuf_model_result,
-    _make_incomplete_sentencepiece_model_proto_result,
-    _make_incomplete_tensorflow_protobuf_routing_result,
-    _make_incomplete_tokenizer_json_routing_result,
-    _make_incomplete_xgboost_ubjson_routing_result,
-    _make_incomplete_xml_model_result,
     _make_unavailable_recognized_format_result,
     _select_zip_scanner_id,
     detect_safetensors_overlap_scanner_ids,
+    incomplete_routing_result,
     merge_executable_zip_container_findings,
     merge_flax_msgpack_overlap_findings,
     merge_hdf5_userblock_zip_findings,
     merge_inconclusive_flax_msgpack_outcome,
+    merge_pytorch_binary_supplemental_analysis,
     merge_safetensors_overlap_analysis,
+    merge_supplemental_scanner_analysis,
     merge_tokenizer_privacy_analysis,
     prefer_selected_sentencepiece_zip,
     record_skipped_json_owner,
@@ -109,16 +102,13 @@ from modelaudit.utils._path_hardening import _file_stat_matches
 from modelaudit.utils.file._compression import COMPRESSED_WRAPPER_NAME_CONFIG_KEY, compressed_wrapper_name
 from modelaudit.utils.file.detection import (
     EXECUTABLE_ZIP_POLYGLOT_FORMAT,
-    LLAMAFILE_ROUTING_INCONCLUSIVE_FORMAT,
     MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT,
     NEMO_ROUTING_INCONCLUSIVE_FORMAT,
-    ONNX_ROUTING_INCONCLUSIVE_FORMAT,
     PICKLE_ROUTING_INCONCLUSIVE_FORMAT,
     PROTOBUF_MODEL_CANDIDATE_FORMAT,
     SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT,
     TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT,
     TOKENIZER_JSON_ROUTING_INCONCLUSIVE_FORMAT,
-    XGBOOST_UBJSON_ROUTING_INCONCLUSIVE_FORMAT,
     XML_MODEL_INCONCLUSIVE_FORMAT,
     FlaxKeyAbsenceProbe,
     OnnxWeightProofIdentity,
@@ -2128,67 +2118,6 @@ def _select_preferred_scanner_id(
     return _select_non_hdf5_preferred_scanner_id(path, header_format, ext, config)
 
 
-def _merge_supplemental_scanner_analysis(
-    path: str,
-    result: ScanResult,
-    config: dict[str, Any],
-    scanner_selection: ScannerSelectionPolicy,
-    supplemental_scanner_id: str | None,
-    *,
-    context: str,
-) -> None:
-    """Merge findings from a trusted overlapping content route."""
-    if supplemental_scanner_id is None:
-        return
-    if not scanner_selection.allows(supplemental_scanner_id):
-        add_scanner_selection_skip_check(
-            result,
-            path,
-            supplemental_scanner_id,
-            scanner_selection,
-            context=context,
-        )
-        return
-
-    scanner_class = _registry.load_scanner_by_id(supplemental_scanner_id)
-    if scanner_class is None:
-        supplemental_result = _make_unavailable_recognized_format_result(
-            path,
-            supplemental_scanner_id,
-            supplemental_scanner_id,
-        )
-    else:
-        supplemental_result = scanner_class(config=config).scan(path)
-
-    primary_bytes_scanned = result.bytes_scanned
-    result.merge(supplemental_result)
-    result.bytes_scanned = max(primary_bytes_scanned, supplemental_result.bytes_scanned)
-    result.metadata.setdefault("supplemental_scanners", []).append(supplemental_scanner_id)
-
-
-def _merge_pytorch_binary_supplemental_analysis(
-    path: str,
-    result: ScanResult,
-    config: dict[str, Any],
-    scanner_selection: ScannerSelectionPolicy,
-    supplemental_scanner_id: str | None,
-) -> None:
-    """Merge strict format-specific findings without dropping raw `.bin` checks."""
-    supplemental_config = dict(config)
-    if supplemental_scanner_id == "executorch":
-        from .scanners.executorch_scanner import PYTORCH_BINARY_PRIMARY_SCANNED_CONFIG_KEY
-
-        supplemental_config[PYTORCH_BINARY_PRIMARY_SCANNED_CONFIG_KEY] = True
-    _merge_supplemental_scanner_analysis(
-        path,
-        result,
-        supplemental_config,
-        scanner_selection,
-        supplemental_scanner_id,
-        context="supplemental .bin content analysis",
-    )
-
-
 def _merge_jax_metadata_supplemental_analysis(
     path: str,
     result: ScanResult,
@@ -2200,7 +2129,7 @@ def _merge_jax_metadata_supplemental_analysis(
         return
     if _registry.get_scanner_id_for_content_routed_filename(path) != "jax_checkpoint":
         return
-    _merge_supplemental_scanner_analysis(
+    merge_supplemental_scanner_analysis(
         path,
         result,
         config,
@@ -6025,31 +5954,15 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
 
     # Either content probe can report a routing failure.
     formats = (header_format, magic_format)
-    if LLAMAFILE_ROUTING_INCONCLUSIVE_FORMAT in formats:
-        return with_file_size(_make_incomplete_llamafile_routing_result(path, config))
-    nemo_routing_inconclusive = NEMO_ROUTING_INCONCLUSIVE_FORMAT in formats
-    validated_hdf5_nemo_overlap = nemo_routing_inconclusive and hdf5_signature_offset is not None
-    if nemo_routing_inconclusive and not validated_hdf5_nemo_overlap:
-        return with_file_size(_make_incomplete_nemo_routing_result(path))
-    if TOKENIZER_JSON_ROUTING_INCONCLUSIVE_FORMAT in formats:
-        return with_file_size(_make_incomplete_tokenizer_json_routing_result(path))
-    if MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT in formats:
-        sr = _make_incomplete_mxnet_symbol_routing_result(path, config)
-        record_skipped_json_owner(sr, path, skipped_overlap_scanner_id, scanner_selection)
-        return with_file_size(sr)
-    if XGBOOST_UBJSON_ROUTING_INCONCLUSIVE_FORMAT in formats:
-        return with_file_size(_make_incomplete_xgboost_ubjson_routing_result(path))
-    if ONNX_ROUTING_INCONCLUSIVE_FORMAT in formats:
-        return with_file_size(_make_incomplete_onnx_routing_result(path))
-    if SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT in formats:
-        return with_file_size(_make_incomplete_sentencepiece_model_proto_result(path))
-    if PICKLE_ROUTING_INCONCLUSIVE_FORMAT in formats:
-        sr = _make_incomplete_pickle_routing_result(path)
-        merge_safetensors_overlap_analysis(path, sr, config, scanner_selection, safetensors_overlap_scanner_ids)
-        return with_file_size(sr)
-    if TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT in formats:
-        sr = _make_incomplete_tensorflow_protobuf_routing_result(path)
-        merge_safetensors_overlap_analysis(path, sr, config, scanner_selection, safetensors_overlap_scanner_ids)
+    validated_hdf5_nemo_overlap = NEMO_ROUTING_INCONCLUSIVE_FORMAT in formats and hdf5_signature_offset is not None
+    for route in EARLY_INCONCLUSIVE_ROUTES:
+        if route not in formats or (route == NEMO_ROUTING_INCONCLUSIVE_FORMAT and validated_hdf5_nemo_overlap):
+            continue
+        sr = incomplete_routing_result(path, route, config)
+        if route == MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT:
+            record_skipped_json_owner(sr, path, skipped_overlap_scanner_id, scanner_selection)
+        if route in (PICKLE_ROUTING_INCONCLUSIVE_FORMAT, TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT):
+            merge_safetensors_overlap_analysis(path, sr, config, scanner_selection, safetensors_overlap_scanner_ids)
         return with_file_size(sr)
     if EXECUTABLE_ZIP_POLYGLOT_FORMAT in formats and hdf5_signature_offset is None:
         sr = _scan_executable_zip_polyglot(path, config)
@@ -6417,15 +6330,15 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
             elif format_probe_error is not None and magic_format == "unknown":
                 sr = _make_incomplete_format_detection_read_result(path, format_probe_error)
             elif magic_format == XML_MODEL_INCONCLUSIVE_FORMAT:
-                sr = _make_incomplete_xml_model_result(path)
+                sr = incomplete_routing_result(path, XML_MODEL_INCONCLUSIVE_FORMAT)
             elif header_format == PROTOBUF_MODEL_CANDIDATE_FORMAT:
-                sr = _make_incomplete_protobuf_model_result(path)
+                sr = incomplete_routing_result(path, PROTOBUF_MODEL_CANDIDATE_FORMAT)
             elif magic_format == PROTOBUF_MODEL_CANDIDATE_FORMAT and header_format != "unknown":
                 sr = _make_unavailable_recognized_format_result(path, header_format, scanner_id)
             elif magic_format == NEMO_ROUTING_INCONCLUSIVE_FORMAT:
-                sr = _make_incomplete_nemo_routing_result(path)
+                sr = incomplete_routing_result(path, NEMO_ROUTING_INCONCLUSIVE_FORMAT)
             elif ext == ".model" and _is_malformed_sentencepiece_model_proto_candidate_file(path):
-                sr = _make_incomplete_sentencepiece_model_proto_result(path)
+                sr = incomplete_routing_result(path, SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT)
             elif magic_format == "unknown":
                 # Not a recognized model format — skip silently
                 sr = ScanResult(scanner_name="unknown")
@@ -6435,7 +6348,7 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
             result = sr
 
     if validated_hdf5_nemo_overlap and scanner_selection.allows(hdf5_userblock_supplemental_scanner_id):
-        result.merge(_make_incomplete_nemo_routing_result(path))
+        result.merge(incomplete_routing_result(path, NEMO_ROUTING_INCONCLUSIVE_FORMAT))
 
     record_skipped_json_owner(result, path, skipped_overlap_scanner_id, scanner_selection)
 
@@ -6586,7 +6499,7 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
                 )
                 result.success = False
         if not supplemental_ownership_inconclusive and result.scanner_name != hdf5_userblock_supplemental_scanner_id:
-            _merge_supplemental_scanner_analysis(
+            merge_supplemental_scanner_analysis(
                 path,
                 result,
                 supplemental_config,
@@ -6596,12 +6509,13 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
             )
 
     if ext == ".bin" and header_format == "pytorch_binary" and result.scanner_name == "pytorch_binary":
-        _merge_pytorch_binary_supplemental_analysis(
+        merge_pytorch_binary_supplemental_analysis(
             path,
             result,
             config,
             scanner_selection,
             pytorch_binary_supplemental_scanner_id,
+            context="supplemental .bin content analysis",
         )
 
     if ext == ".json":

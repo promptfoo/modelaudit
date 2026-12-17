@@ -90,15 +90,6 @@ _COMPRESSED_HEADER_FORMATS: frozenset[str] = frozenset(
 )
 _R_SERIALIZED_EXTENSIONS: frozenset[str] = frozenset({".rds", ".rda", ".rdata"})
 _RECOGNIZED_FORMAT_SCANNER_UNAVAILABLE_REASON = "recognized_format_scanner_unavailable"
-_XML_MODEL_ROUTING_INCOMPLETE_REASON = "xml_model_routing_incomplete"
-_PROTOBUF_MODEL_ROUTING_INCOMPLETE_REASON = "protobuf_model_routing_incomplete"
-_SENTENCEPIECE_MODEL_PROTO_ROUTING_INCOMPLETE_REASON = "sentencepiece_model_proto_routing_incomplete"
-_LLAMAFILE_ROUTING_INCOMPLETE_REASON = "llamafile_routing_incomplete"
-_TOKENIZER_JSON_ROUTING_INCOMPLETE_REASON = "tokenizer_json_ownership_incomplete"
-_MXNET_SYMBOL_ROUTING_INCOMPLETE_REASON = "mxnet_symbol_routing_incomplete"
-_PICKLE_ROUTING_INCOMPLETE_REASON = "pickle_routing_incomplete"
-_ONNX_ROUTING_INCOMPLETE_REASON = "onnx_routing_incomplete"
-_TENSORFLOW_PROTOBUF_ROUTING_INCOMPLETE_REASON = "tensorflow_protobuf_routing_incomplete"
 SKIP_COMPOSED_ARCHIVE_MEMBER_SCAN_CONFIG_KEY = "_skip_composed_archive_member_scan"
 KNOWN_UNREADABLE_ARCHIVE_ENTRY_OFFSETS_CONFIG_KEY = "_known_unreadable_archive_entry_offsets"
 _ZIP_CONTAINER_DISPATCHED_PATHS_PRIVATE_METADATA_KEY = "_zip_container_dispatched_paths"
@@ -228,28 +219,29 @@ def _is_direct_header_route(scanner_id: str, header_format: str) -> bool:
     return header_format != "unknown" and _HEADER_FORMAT_TO_SCANNER_ID.get(header_format) == scanner_id
 
 
-def _merge_pytorch_binary_supplemental_analysis(
+def merge_supplemental_scanner_analysis(
     path: str,
     result: ScanResult,
-    config: dict[str, Any] | None,
+    config: dict[str, Any],
+    scanner_selection: ScannerSelectionPolicy,
     supplemental_scanner_id: str | None,
+    *,
+    context: str,
 ) -> None:
-    """Merge strict nested `.bin` format analysis without dropping raw checks."""
+    """Merge findings from a trusted overlapping content route."""
     if supplemental_scanner_id is None:
         return
-
-    from . import _registry
-
-    scanner_selection = policy_from_config(config)
     if not scanner_selection.allows(supplemental_scanner_id):
         add_scanner_selection_skip_check(
             result,
             path,
             supplemental_scanner_id,
             scanner_selection,
-            context="supplemental nested .bin content analysis",
+            context=context,
         )
         return
+
+    from . import _registry
 
     scanner_class = _registry.load_scanner_by_id(supplemental_scanner_id)
     if scanner_class is None:
@@ -259,17 +251,37 @@ def _merge_pytorch_binary_supplemental_analysis(
             supplemental_scanner_id,
         )
     else:
-        supplemental_config = dict(config or {})
-        if supplemental_scanner_id == "executorch":
-            from .executorch_scanner import PYTORCH_BINARY_PRIMARY_SCANNED_CONFIG_KEY
-
-            supplemental_config[PYTORCH_BINARY_PRIMARY_SCANNED_CONFIG_KEY] = True
-        supplemental_result = scanner_class(config=supplemental_config).scan(path)
+        supplemental_result = scanner_class(config=config).scan(path)
 
     primary_bytes_scanned = result.bytes_scanned
     result.merge(supplemental_result)
     result.bytes_scanned = max(primary_bytes_scanned, supplemental_result.bytes_scanned)
     result.metadata.setdefault("supplemental_scanners", []).append(supplemental_scanner_id)
+
+
+def merge_pytorch_binary_supplemental_analysis(
+    path: str,
+    result: ScanResult,
+    config: dict[str, Any],
+    scanner_selection: ScannerSelectionPolicy,
+    supplemental_scanner_id: str | None,
+    *,
+    context: str,
+) -> None:
+    """Merge strict format-specific findings without dropping raw `.bin` checks."""
+    supplemental_config = dict(config)
+    if supplemental_scanner_id == "executorch":
+        from .executorch_scanner import PYTORCH_BINARY_PRIMARY_SCANNED_CONFIG_KEY
+
+        supplemental_config[PYTORCH_BINARY_PRIMARY_SCANNED_CONFIG_KEY] = True
+    merge_supplemental_scanner_analysis(
+        path,
+        result,
+        supplemental_config,
+        scanner_selection,
+        supplemental_scanner_id,
+        context=context,
+    )
 
 
 def detect_safetensors_overlap_scanner_ids(path: str) -> frozenset[str]:
@@ -424,7 +436,94 @@ def _make_unavailable_recognized_format_result(path: str, format_: str, scanner_
     return result
 
 
-def _make_incomplete_routing_result(path: str, *, name: str, message: str, format_: str, reason: str) -> ScanResult:
+# Either content probe may fail. Preserve precedence when their diagnoses differ.
+EARLY_INCONCLUSIVE_ROUTES = (
+    LLAMAFILE_ROUTING_INCONCLUSIVE_FORMAT,
+    NEMO_ROUTING_INCONCLUSIVE_FORMAT,
+    TOKENIZER_JSON_ROUTING_INCONCLUSIVE_FORMAT,
+    MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT,
+    XGBOOST_UBJSON_ROUTING_INCONCLUSIVE_FORMAT,
+    ONNX_ROUTING_INCONCLUSIVE_FORMAT,
+    SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT,
+    PICKLE_ROUTING_INCONCLUSIVE_FORMAT,
+    TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT,
+)
+
+
+def _structural_probe_limit(name: str) -> str:
+    return f"{name} routing was inconclusive because the bounded structural probe reached its limit"
+
+
+# Check name, stable outcome reason, and diagnostic for each bounded probe.
+_INCONCLUSIVE_ROUTES = {
+    LLAMAFILE_ROUTING_INCONCLUSIVE_FORMAT: (
+        "Llamafile Routing",
+        "llamafile_routing_incomplete",
+        "Llamafile routing was inconclusive because bounded marker bytes could not be read",
+    ),
+    NEMO_ROUTING_INCONCLUSIVE_FORMAT: (
+        "NeMo Routing",
+        "nemo_routing_incomplete",
+        "NeMo routing was inconclusive because the bounded TAR member probe reached its limit",
+    ),
+    TOKENIZER_JSON_ROUTING_INCONCLUSIVE_FORMAT: (
+        "Tokenizer JSON Routing",
+        "tokenizer_json_ownership_incomplete",
+        "Tokenizer JSON ownership was inconclusive because the bounded EOF proof could not establish it",
+    ),
+    MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT: (
+        "MXNet Symbol Routing",
+        "mxnet_symbol_routing_incomplete",
+        "MXNet symbol routing was inconclusive because the bounded JSON probe reached its limit",
+    ),
+    XGBOOST_UBJSON_ROUTING_INCONCLUSIVE_FORMAT: (
+        "XGBoost UBJSON Routing",
+        "xgboost_ubjson_routing_incomplete",
+        _structural_probe_limit("XGBoost UBJSON"),
+    ),
+    ONNX_ROUTING_INCONCLUSIVE_FORMAT: (
+        "ONNX Routing",
+        "onnx_routing_incomplete",
+        _structural_probe_limit("ONNX"),
+    ),
+    SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT: (
+        "SentencePiece ModelProto Routing",
+        "sentencepiece_model_proto_routing_incomplete",
+        "SentencePiece ModelProto routing was inconclusive because the payload looked "
+        "like a tokenizer protobuf but failed ownership validation",
+    ),
+    PICKLE_ROUTING_INCONCLUSIVE_FORMAT: (
+        "Pickle Routing",
+        "pickle_routing_incomplete",
+        _structural_probe_limit("Pickle"),
+    ),
+    TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT: (
+        "TensorFlow Protobuf Routing",
+        "tensorflow_protobuf_routing_incomplete",
+        _structural_probe_limit("TensorFlow protobuf"),
+    ),
+    XML_MODEL_INCONCLUSIVE_FORMAT: (
+        "XML Model Routing",
+        "xml_model_routing_incomplete",
+        "XML model routing was inconclusive because the bounded probe ended before the first structural root element",
+    ),
+    PROTOBUF_MODEL_CANDIDATE_FORMAT: (
+        "Protobuf Model Routing",
+        "protobuf_model_routing_incomplete",
+        "Protobuf model routing was inconclusive because tentative protobuf analysis was "
+        "unavailable for a bounded-probe candidate",
+    ),
+}
+
+
+def incomplete_routing_result(path: str, format_: str, config: dict[str, Any] | None = None) -> ScanResult:
+    """Fail closed and preserve supplemental findings when ownership is uncertain."""
+    name, reason, message = _INCONCLUSIVE_ROUTES[format_]
+    details: dict[str, Any] = {"format": format_, "path": path}
+    if format_ == MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT:
+        details.update(scanner="mxnet_symbol_router", analysis_incomplete=True)
+        details.update(detection.json_routing_details(Path(path)))
+    details["scan_outcome_reason"] = reason
     result = ScanResult(scanner_name="unknown")
     result.add_check(
         name=name,
@@ -432,54 +531,16 @@ def _make_incomplete_routing_result(path: str, *, name: str, message: str, forma
         message=message,
         severity=IssueSeverity.INFO,
         location=path,
-        details={"format": format_, "path": path, "scan_outcome_reason": reason},
+        details=details,
     )
     mark_inconclusive_scan_result(result, reason)
     mark_operational_scan_error(result, reason)
+    if format_ == LLAMAFILE_ROUTING_INCONCLUSIVE_FORMAT:
+        merge_executable_zip_container_findings(path, result, config, context="inconclusive executable ZIP polyglot")
+    elif format_ == MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT:
+        _merge_mxnet_overlaps(path, result, config)
     result.finish(success=False)
     return result
-
-
-def _make_incomplete_xml_model_result(path: str) -> ScanResult:
-    """Fail closed when bounded XML routing cannot reach the structural root."""
-    return _make_incomplete_routing_result(
-        path,
-        name="XML Model Routing",
-        message=(
-            "XML model routing was inconclusive because the bounded probe ended "
-            "before the first structural root element"
-        ),
-        format_=XML_MODEL_INCONCLUSIVE_FORMAT,
-        reason=_XML_MODEL_ROUTING_INCOMPLETE_REASON,
-    )
-
-
-def _make_incomplete_protobuf_model_result(path: str) -> ScanResult:
-    """Fail closed when a protobuf candidate cannot receive tentative analysis."""
-    return _make_incomplete_routing_result(
-        path,
-        name="Protobuf Model Routing",
-        message=(
-            "Protobuf model routing was inconclusive because tentative protobuf "
-            "analysis was unavailable for a bounded-probe candidate"
-        ),
-        format_=PROTOBUF_MODEL_CANDIDATE_FORMAT,
-        reason=_PROTOBUF_MODEL_ROUTING_INCOMPLETE_REASON,
-    )
-
-
-def _make_incomplete_sentencepiece_model_proto_result(path: str) -> ScanResult:
-    """Fail closed when a SentencePiece-like protobuf fails ownership validation."""
-    return _make_incomplete_routing_result(
-        path,
-        name="SentencePiece ModelProto Routing",
-        message=(
-            "SentencePiece ModelProto routing was inconclusive because the payload "
-            "looked like a tokenizer protobuf but failed ownership validation"
-        ),
-        format_=SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT,
-        reason=_SENTENCEPIECE_MODEL_PROTO_ROUTING_INCOMPLETE_REASON,
-    )
 
 
 def _deduplicate_exact_merged_findings(result: ScanResult) -> None:
@@ -1025,57 +1086,6 @@ def merge_inconclusive_flax_msgpack_outcome(
     _deduplicate_exact_merged_findings(result)
 
 
-def _make_incomplete_llamafile_routing_result(path: str, config: dict[str, Any] | None) -> ScanResult:
-    """Fail closed when bounded Llamafile routing cannot read its marker probe."""
-    result = ScanResult(scanner_name="unknown")
-    result.add_check(
-        name="Llamafile Routing",
-        passed=False,
-        message="Llamafile routing was inconclusive because bounded marker bytes could not be read",
-        severity=IssueSeverity.INFO,
-        location=path,
-        details={
-            "format": LLAMAFILE_ROUTING_INCONCLUSIVE_FORMAT,
-            "path": path,
-            "scan_outcome_reason": _LLAMAFILE_ROUTING_INCOMPLETE_REASON,
-        },
-    )
-    mark_inconclusive_scan_result(result, _LLAMAFILE_ROUTING_INCOMPLETE_REASON)
-    mark_operational_scan_error(result, _LLAMAFILE_ROUTING_INCOMPLETE_REASON)
-
-    merge_executable_zip_container_findings(
-        path,
-        result,
-        config,
-        context="inconclusive executable ZIP polyglot",
-    )
-
-    result.finish(success=False)
-    return result
-
-
-def _make_incomplete_nemo_routing_result(path: str) -> ScanResult:
-    """Fail closed when bounded NeMo structural routing cannot reach a decision."""
-    return _make_incomplete_routing_result(
-        path,
-        name="NeMo Routing",
-        message="NeMo routing was inconclusive because the bounded TAR member probe reached its limit",
-        format_=NEMO_ROUTING_INCONCLUSIVE_FORMAT,
-        reason="nemo_routing_incomplete",
-    )
-
-
-def _make_incomplete_tokenizer_json_routing_result(path: str) -> ScanResult:
-    """Fail closed when bounded inspection cannot prove exact tokenizer ownership."""
-    return _make_incomplete_routing_result(
-        path,
-        name="Tokenizer JSON Routing",
-        message="Tokenizer JSON ownership was inconclusive because the bounded EOF proof could not establish it",
-        format_=TOKENIZER_JSON_ROUTING_INCONCLUSIVE_FORMAT,
-        reason=_TOKENIZER_JSON_ROUTING_INCOMPLETE_REASON,
-    )
-
-
 def merge_tokenizer_privacy_analysis(
     path: str, result: ScanResult, config: dict[str, Any], selection: ScannerSelectionPolicy
 ) -> None:
@@ -1131,27 +1141,7 @@ def record_skipped_json_owner(
         )
 
 
-def _make_incomplete_mxnet_symbol_routing_result(path: str, config: dict[str, Any] | None = None) -> ScanResult:
-    """Fail closed when bounded MXNet symbol routing cannot decide."""
-    result = ScanResult(scanner_name="unknown")
-    result.add_check(
-        name="MXNet Symbol Routing",
-        passed=False,
-        message="MXNet symbol routing was inconclusive because the bounded JSON probe reached its limit",
-        severity=IssueSeverity.INFO,
-        location=path,
-        details={
-            "format": MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT,
-            "path": path,
-            "scanner": "mxnet_symbol_router",
-            "analysis_incomplete": True,
-            **detection.json_routing_details(Path(path)),
-            "scan_outcome_reason": _MXNET_SYMBOL_ROUTING_INCOMPLETE_REASON,
-        },
-    )
-    mark_inconclusive_scan_result(result, _MXNET_SYMBOL_ROUTING_INCOMPLETE_REASON)
-    mark_operational_scan_error(result, _MXNET_SYMBOL_ROUTING_INCOMPLETE_REASON)
-
+def _merge_mxnet_overlaps(path: str, result: ScanResult, config: dict[str, Any] | None) -> None:
     from .jax_checkpoint_scanner import JaxCheckpointScanner
     from .jinja2_template_scanner import Jinja2TemplateScanner
     from .manifest_scanner import ManifestScanner
@@ -1215,52 +1205,6 @@ def _make_incomplete_mxnet_symbol_routing_result(path: str, config: dict[str, An
             )
     # Supplemental JSON scanners all inspect the same file.
     result.bytes_scanned = file_size
-    result.finish(success=False)
-    return result
-
-
-def _make_incomplete_xgboost_ubjson_routing_result(path: str) -> ScanResult:
-    """Fail closed when bounded UBJSON routing cannot decide."""
-    return _make_incomplete_routing_result(
-        path,
-        name="XGBoost UBJSON Routing",
-        message="XGBoost UBJSON routing was inconclusive because the bounded structural probe reached its limit",
-        format_=XGBOOST_UBJSON_ROUTING_INCONCLUSIVE_FORMAT,
-        reason="xgboost_ubjson_routing_incomplete",
-    )
-
-
-def _make_incomplete_tensorflow_protobuf_routing_result(path: str) -> ScanResult:
-    """Fail closed when bounded TensorFlow protobuf routing cannot decide."""
-    return _make_incomplete_routing_result(
-        path,
-        name="TensorFlow Protobuf Routing",
-        message="TensorFlow protobuf routing was inconclusive because the bounded structural probe reached its limit",
-        format_=TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT,
-        reason=_TENSORFLOW_PROTOBUF_ROUTING_INCOMPLETE_REASON,
-    )
-
-
-def _make_incomplete_onnx_routing_result(path: str) -> ScanResult:
-    """Fail closed when bounded ONNX protobuf routing cannot decide."""
-    return _make_incomplete_routing_result(
-        path,
-        name="ONNX Routing",
-        message="ONNX routing was inconclusive because the bounded structural probe reached its limit",
-        format_=ONNX_ROUTING_INCONCLUSIVE_FORMAT,
-        reason=_ONNX_ROUTING_INCOMPLETE_REASON,
-    )
-
-
-def _make_incomplete_pickle_routing_result(path: str) -> ScanResult:
-    """Fail closed when bounded protocol-less Pickle routing cannot decide."""
-    return _make_incomplete_routing_result(
-        path,
-        name="Pickle Routing",
-        message="Pickle routing was inconclusive because the bounded structural probe reached its limit",
-        format_=PICKLE_ROUTING_INCONCLUSIVE_FORMAT,
-        reason=_PICKLE_ROUTING_INCOMPLETE_REASON,
-    )
 
 
 def scan_nested_file(path: str, config: dict[str, Any] | None = None) -> ScanResult:
@@ -1333,24 +1277,15 @@ def scan_nested_file(path: str, config: dict[str, Any] | None = None) -> ScanRes
             trusted_content_format = xgboost_route
             if xgboost_route == "xgboost":
                 config[XGBOOST_CONTENT_ROUTED_UBJSON_CONFIG_KEY] = True
-    if trusted_content_format == LLAMAFILE_ROUTING_INCONCLUSIVE_FORMAT:
-        return with_safetensors_overlap(_make_incomplete_llamafile_routing_result(path, config))
-    if trusted_content_format == NEMO_ROUTING_INCONCLUSIVE_FORMAT:
-        return with_safetensors_overlap(_make_incomplete_nemo_routing_result(path))
-    if trusted_content_format == TOKENIZER_JSON_ROUTING_INCONCLUSIVE_FORMAT:
-        return with_safetensors_overlap(_make_incomplete_tokenizer_json_routing_result(path))
-    if trusted_content_format == MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT:
-        result = _make_incomplete_mxnet_symbol_routing_result(path, config)
-        record_skipped_json_owner(result, path, skipped_overlap_scanner_id, scanner_selection)
+    # Nested SentencePiece candidates get a chance to match a scanner first.
+    if (
+        trusted_content_format in EARLY_INCONCLUSIVE_ROUTES
+        and trusted_content_format != SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT
+    ):
+        result = incomplete_routing_result(path, trusted_content_format, config)
+        if trusted_content_format == MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT:
+            record_skipped_json_owner(result, path, skipped_overlap_scanner_id, scanner_selection)
         return with_safetensors_overlap(result)
-    if trusted_content_format == XGBOOST_UBJSON_ROUTING_INCONCLUSIVE_FORMAT:
-        return with_safetensors_overlap(_make_incomplete_xgboost_ubjson_routing_result(path))
-    if trusted_content_format == ONNX_ROUTING_INCONCLUSIVE_FORMAT:
-        return with_safetensors_overlap(_make_incomplete_onnx_routing_result(path))
-    if trusted_content_format == PICKLE_ROUTING_INCONCLUSIVE_FORMAT:
-        return with_safetensors_overlap(_make_incomplete_pickle_routing_result(path))
-    if trusted_content_format == TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT:
-        return with_safetensors_overlap(_make_incomplete_tensorflow_protobuf_routing_result(path))
     if trusted_content_format == EXECUTABLE_ZIP_POLYGLOT_FORMAT:
         result = ScanResult(scanner_name="zip")
         merge_executable_zip_container_findings(
@@ -1450,15 +1385,17 @@ def scan_nested_file(path: str, config: dict[str, Any] | None = None) -> ScanRes
                 )
 
         if trusted_content_format == XML_MODEL_INCONCLUSIVE_FORMAT:
-            return with_safetensors_overlap(_make_incomplete_xml_model_result(path))
+            return with_safetensors_overlap(incomplete_routing_result(path, XML_MODEL_INCONCLUSIVE_FORMAT))
         if (
             routed_content_format == SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT
             or trusted_content_format == SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT
             or malformed_sentencepiece_model_candidate
         ):
-            return with_safetensors_overlap(_make_incomplete_sentencepiece_model_proto_result(path))
+            return with_safetensors_overlap(
+                incomplete_routing_result(path, SENTENCEPIECE_MODEL_PROTO_INCONCLUSIVE_FORMAT)
+            )
         if routed_content_format == PROTOBUF_MODEL_CANDIDATE_FORMAT:
-            return with_safetensors_overlap(_make_incomplete_protobuf_model_result(path))
+            return with_safetensors_overlap(incomplete_routing_result(path, PROTOBUF_MODEL_CANDIDATE_FORMAT))
         if trusted_content_format == PROTOBUF_MODEL_CANDIDATE_FORMAT and routed_content_format != "unknown":
             return with_safetensors_overlap(
                 _make_unavailable_recognized_format_result(path, routed_content_format, scanner_id)
@@ -1528,11 +1465,13 @@ def scan_nested_file(path: str, config: dict[str, Any] | None = None) -> ScanRes
             kind=SCANNER_SELECTION_PREFERRED_KIND,
         )
     if scanner_id == "pytorch_binary" and result.scanner_name == "pytorch_binary":
-        _merge_pytorch_binary_supplemental_analysis(
+        merge_pytorch_binary_supplemental_analysis(
             path,
             result,
             config,
+            scanner_selection,
             pytorch_binary_supplemental_scanner_id,
+            context="supplemental nested .bin content analysis",
         )
     merge_tokenizer_privacy_analysis(path, result, config, scanner_selection)
     return with_safetensors_overlap(result)
