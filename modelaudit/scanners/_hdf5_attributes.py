@@ -59,7 +59,7 @@ def _read_strings(
     total = sum(len(item) for item in raw)
     truncated = total > max_bytes or any(len(item) >= width for item in raw)
     if truncated and not names:
-        return {"status": "skipped", "storage_size": max(total, max_bytes + 1)}
+        return {"status": "skipped", "storage_size": total}
     values = [text for item in raw if (text := item.decode("utf-8", errors="ignore"))]
     if names:
         return {"status": "value", "value": values, "truncated": truncated}
@@ -106,6 +106,8 @@ def read_attribute(
                 raise
             # An unreadable local string must not hide findings in sibling attributes.
             return {"status": "skipped"}
+        if isolated and "storage_size" in result:
+            result["storage_size"] = max(result["storage_size"], max_bytes + 1)
         if not isolated and result.get("value") == []:
             # Local legacy weights can use the empty name for the group itself.
             result["value"] = [""] if names else ""

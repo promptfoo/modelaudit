@@ -1279,6 +1279,24 @@ def test_keras_h5_oversized_config_attribute_fails_closed_before_json_parse(
     assert _failed_checks(result, "Keras H5 Config Size Limit")
 
 
+@pytest.mark.parametrize(("worker", "reported_size"), [(False, 6), (True, 9)])
+def test_truncated_string_vector_size_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker: bool, reported_size: int
+) -> None:
+    path = tmp_path / "vector.h5"
+    with h5py.File(path, "w") as f:
+        f.attrs["model_config"] = ["123456789", "x"]
+    if worker:
+        monkeypatch.setattr(KerasH5Scanner, "_HDF5_ATTRIBUTE_WORKER_FILE_SIZE_THRESHOLD", 0)
+    result = KerasH5Scanner({"max_hdf5_json_attribute_bytes": 8}).scan(str(path))
+
+    # The local limit reports five buffered bytes plus "x". The worker uses limit + 1.
+    assert not result.success
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    checks = _failed_checks(result, "Keras H5 Config Size Limit")
+    assert checks[0].details["attribute_bytes"] == reported_size
+
+
 def test_generic_hdf5_dangling_layers_soft_link_stays_clean(tmp_path: Path) -> None:
     model_path = tmp_path / "generic_dangling_layers_soft_link.h5"
     with h5py.File(model_path, "w") as f:
