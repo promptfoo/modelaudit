@@ -227,7 +227,7 @@ class SevenZipScanner(BaseScanner):
     _NESTED_CORE_EXTENSION_EXCLUSIONS: ClassVar[frozenset[str]] = frozenset(
         {".txt", ".md", ".markdown", ".rst", ".j2", ".jinja", ".template"},
     )
-    _EXECUTABLE_MODEL_EXTENSIONS: ClassVar[frozenset[str]] = frozenset({".llamafile"})
+    _EXECUTABLE_MODEL_EXTENSIONS: ClassVar[tuple[str, ...]] = (".llamafile",)
     _LOW_VALUE_NESTED_PROBE_EXTENSIONS: ClassVar[frozenset[str]] = frozenset(
         {
             ".txt",
@@ -330,12 +330,8 @@ class SevenZipScanner(BaseScanner):
 
         return cls._has_7z_magic(path)
 
-    def _get_archive_depth(self) -> int:
-        """Return the current shared archive depth from config."""
-        return get_archive_depth(self.config)
-
     @classmethod
-    def _supported_nested_core_extensions(cls) -> frozenset[str]:
+    def _supported_nested_core_extensions(cls) -> tuple[str, ...]:
         """Return supported nested member suffixes routed through shared core scanning."""
         from . import _registry
 
@@ -347,22 +343,16 @@ class SevenZipScanner(BaseScanner):
 
             for extension in scanner_info.get("extensions", []):
                 extension_lower = extension.lower()
-                if not extension_lower or extension_lower in cls._NESTED_CORE_EXTENSION_EXCLUSIONS:
+                if not extension_lower.startswith(".") or extension_lower in cls._NESTED_CORE_EXTENSION_EXCLUSIONS:
                     continue
                 extensions.add(extension_lower)
 
-        return frozenset(extensions)
+        return tuple(extensions)
 
     @staticmethod
-    def _candidate_archive_extensions(file_name: str) -> list[str]:
-        """Return candidate suffixes for an archive member, longest-first."""
-        suffixes = [suffix.lower() for suffix in Path(file_name).suffixes]
-        candidates: list[str] = []
-        for i in range(len(suffixes), 0, -1):
-            candidate = "".join(suffixes[-i:])
-            if candidate and candidate not in candidates:
-                candidates.append(candidate)
-        return candidates
+    def _member_suffixes(file_name: str) -> str:
+        """Preserve hidden-file semantics without building every possible compound extension."""
+        return "".join(Path(file_name).suffixes).lower()
 
     @classmethod
     def _has_7z_magic(cls, path: str) -> bool:
@@ -455,7 +445,7 @@ class SevenZipScanner(BaseScanner):
         self.add_file_integrity_check(path, result)
 
         try:
-            scan_result = self._scan_7z_file(path, depth=self._get_archive_depth())
+            scan_result = self._scan_7z_file(path, depth=get_archive_depth(self.config))
             result.merge(scan_result)
 
         except py7zr.Bad7zFile as e:
@@ -605,7 +595,7 @@ class SevenZipScanner(BaseScanner):
                     safe_file_names,
                     path,
                     result,
-                    named_security_files=frozenset(named_security_files),
+                    skip_probes=frozenset(scannable_files).difference(named_security_files),
                 )
             )
             nested_scan_targets = list(dict.fromkeys([*scannable_files, *nested_archive_files]))
@@ -652,13 +642,7 @@ class SevenZipScanner(BaseScanner):
     def _identify_scannable_files(self, file_names: list[str]) -> list[str]:
         """Identify files that can be scanned for security issues"""
         supported_extensions = self._supported_nested_core_extensions()
-        scannable_files: list[str] = []
-        for file_name in file_names:
-            candidate_extensions = self._candidate_archive_extensions(file_name)
-            if any(extension in supported_extensions for extension in candidate_extensions):
-                scannable_files.append(file_name)
-
-        return scannable_files
+        return [name for name in file_names if self._member_suffixes(name).endswith(supported_extensions)]
 
     @staticmethod
     def _identify_named_member_security_files(file_names: list[str]) -> list[str]:
@@ -672,9 +656,7 @@ class SevenZipScanner(BaseScanner):
     @classmethod
     def _is_explicit_executable_model_member(cls, file_name: str) -> bool:
         """Return True for unambiguous nested formats that are intentionally executable."""
-        return any(
-            extension in cls._EXECUTABLE_MODEL_EXTENSIONS for extension in cls._candidate_archive_extensions(file_name)
-        )
+        return cls._member_suffixes(file_name).endswith(cls._EXECUTABLE_MODEL_EXTENSIONS)
 
     @staticmethod
     def _add_probed_executable_member_check(result: ScanResult, archive_path: str, file_name: str) -> None:
@@ -694,7 +676,7 @@ class SevenZipScanner(BaseScanner):
         archive_path: str,
         result: ScanResult,
         *,
-        named_security_files: frozenset[str] = frozenset(),
+        skip_probes: frozenset[str],
     ) -> tuple[list[str], list[str], dict[str, str], bool]:
         """Probe unsupported members for nested formats and hidden executables."""
         nested_archives: list[str] = []
@@ -703,13 +685,8 @@ class SevenZipScanner(BaseScanner):
         nested_probe_formats: dict[str, str] = {}
         probes_complete = True
         probe_candidates: list[tuple[int, int, str]] = []
-        supported_extensions = self._supported_nested_core_extensions()
         for index, file_name in enumerate(file_names):
-            candidate_extensions = self._candidate_archive_extensions(file_name)
-            if (
-                any(extension in supported_extensions for extension in candidate_extensions)
-                and file_name not in named_security_files
-            ):
+            if file_name in skip_probes:
                 continue
 
             member_info = self._get_archive_member_info(archive, file_name)
@@ -826,13 +803,12 @@ class SevenZipScanner(BaseScanner):
     @classmethod
     def _nested_probe_priority(cls, file_name: str) -> int:
         """Score unsupported members so likely nested-archive disguises consume probe budget first."""
-        candidate_extensions = cls._candidate_archive_extensions(file_name)
-        if not candidate_extensions:
+        path = Path(file_name)
+        suffixes = path.suffixes
+        if not suffixes:
             return 5
 
-        leaf_extension = Path(file_name).suffix.lower()
-        if not leaf_extension:
-            leaf_extension = candidate_extensions[-1]
+        leaf_extension = suffixes[-1].lower()
         if leaf_extension in cls._LOW_VALUE_NESTED_PROBE_EXTENSIONS:
             return 1
 
@@ -840,7 +816,7 @@ class SevenZipScanner(BaseScanner):
         if leaf_extension in cls._COMMON_NESTED_DISGUISE_EXTENSIONS:
             priority = 4
 
-        basename = Path(file_name).name.lower()
+        basename = path.name.lower()
         if any(token in basename for token in cls._SUSPICIOUS_NESTED_PROBE_TOKENS):
             priority += 1
 
@@ -850,37 +826,17 @@ class SevenZipScanner(BaseScanner):
         """Probe disguised members while stopping each extraction at bounded prefixes."""
         return {file_name: self._member_probe_result(archive, file_name) for file_name in file_names}
 
-    @classmethod
-    def _probe_has_7z_magic(cls, probe: Any | None) -> bool:
-        """Return True when a probe buffer captured the 7z magic header."""
-        if probe is None:
-            return False
-
-        probe.seek(0)
-        return probe.read(len(cls._SEVENZIP_MAGIC)) == cls._SEVENZIP_MAGIC
-
-    @classmethod
-    def _probe_has_tar_magic(cls, probe: Any | None) -> bool:
-        """Return True when a probe buffer captured a TAR header marker."""
-        if probe is None:
-            return False
-
-        probe.seek(0)
-        tar_header = probe.read(cls._NESTED_MEMBER_PROBE_BYTES)
-        return len(tar_header) >= 262 and tar_header[257:262] == b"ustar"
-
     def _probe_detected_format(self, probe: Any | None) -> str | None:
         """Return a directly routable header format captured by a bounded member probe."""
         if probe is None:
             return None
 
-        if self._probe_has_7z_magic(probe):
-            return "sevenzip"
-        if self._probe_has_tar_magic(probe):
-            return "tar"
-
         probe.seek(0)
         prefix = probe.read(self._NESTED_MEMBER_PROBE_BYTES)
+        if prefix.startswith(self._SEVENZIP_MAGIC):
+            return "sevenzip"
+        if prefix[257:262] == b"ustar":
+            return "tar"
         if len(prefix) < 4:
             return None
 

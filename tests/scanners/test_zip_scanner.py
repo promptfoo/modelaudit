@@ -8948,3 +8948,28 @@ def _assert_nested_mxnet_routing_incomplete(extracted_member: Path) -> None:
     result = scan_nested_file(str(extracted_member), {"cache_enabled": False})
     assert result.success is False
     assert result.metadata["operational_error_reason"] == "mxnet_symbol_routing_incomplete"
+
+
+@pytest.mark.parametrize(("payload", "dangerous"), [(b"cos\nsystem\n.", True), (b"\x80\x02N.", False)])
+def test_zip_tar_pickle_preserves_member_context(tmp_path: Path, payload: bytes, dangerous: bool) -> None:
+    inner = io.BytesIO()
+    with tarfile.open(fileobj=inner, mode="w") as tar:
+        member = tarfile.TarInfo("weights.pkl")
+        member.size = len(payload)
+        tar.addfile(member, io.BytesIO(payload))
+    path = tmp_path / "outer.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("inner.tar", inner.getvalue())
+
+    result = ZipScanner({"cache_enabled": False}).scan(str(path))
+
+    if not dangerous:
+        assert result.success
+        assert not result.issues
+        return
+    findings = [issue for issue in result.issues if issue.severity == IssueSeverity.CRITICAL]
+    assert findings
+    for finding in findings:
+        assert finding.location == f"{path}:inner.tar:weights.pkl"
+        assert finding.details["zip_entry"] == "inner.tar"
+        assert finding.details["tar_entry"] == "weights.pkl"

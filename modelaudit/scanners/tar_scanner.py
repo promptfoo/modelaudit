@@ -16,7 +16,6 @@ import zlib
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from itertools import chain
 from typing import Any, BinaryIO, ClassVar, Literal, cast
 
 from ..utils import is_absolute_archive_path, is_critical_system_path, sanitize_archive_path
@@ -31,26 +30,12 @@ from ..utils.file.detection import (
 )
 from ..utils.helpers.assets import asset_from_scan_result
 from ..utils.tokenizer_audit import tokenizer_audit_scope
-from ._archive_config import EXECUTABLE_ARCHIVE_MEMBER_PATH_CONFIG_KEY
-from ._archive_locations import rewrite_extracted_member_location
+from ._archive_config import EXECUTABLE_ARCHIVE_MEMBER_PATH_CONFIG_KEY, get_archive_depth
 from ._archive_outcomes import mark_archive_scan_incomplete, member_scan_incomplete
-from .archive_dispatch import NESTED_SCAN_CALLBACK_CONFIG_KEY, needs_member_basename, scan_nested_file
+from ._archive_scanner import ARCHIVE_MEMBER_COPY_CHUNK_BYTES, CRITICAL_SYSTEM_PATHS, BaseArchiveScanner
+from .archive_dispatch import needs_member_basename
 from .archive_member_security import scan_archive_member_for_known_risks
-from .base import DEFAULT_MAX_FILE_READ_SIZE, BaseScanner, Check, CheckStatus, Issue, IssueSeverity, ScanResult
-
-CRITICAL_SYSTEM_PATHS = [
-    "/etc",
-    "/bin",
-    "/usr",
-    "/var",
-    "/lib",
-    "/boot",
-    "/sys",
-    "/proc",
-    "/dev",
-    "/sbin",
-    "C:\\Windows",
-]
+from .base import DEFAULT_MAX_FILE_READ_SIZE, Check, CheckStatus, IssueSeverity, ScanResult
 
 DEFAULT_MAX_TAR_ENTRY_SIZE = 1024 * 1024 * 1024
 DEFAULT_MAX_TAR_TOTAL_UNCOMPRESSED_SIZE = 10 * 1024 * 1024 * 1024
@@ -58,7 +43,6 @@ DEFAULT_MAX_TAR_METADATA_BYTES = 10 * 1024 * 1024
 DEFAULT_MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
 DEFAULT_MAX_DECOMPRESSION_RATIO = 250.0
 DEFAULT_MAX_XZ_STREAM_PADDING_BYTES = 10 * 1024 * 1024
-ARCHIVE_MEMBER_COPY_CHUNK_BYTES = 64 * 1024
 MAX_TAR_PYTHON_ANALYSIS_BYTES = 10 * 1024 * 1024
 TAR_SECURITY_ONLY_NESTED_MEMBER_ENTRIES_CONFIG_KEY = "_tar_security_only_nested_member_entries"
 TAR_SKIP_REACHABLE_NEMO_CONFIG_SCAN_KEY = "_tar_skip_reachable_nemo_config_scan"
@@ -380,7 +364,7 @@ def _tar_padded_size(size: int) -> int:
     return ((max(size, 0) + tarfile.BLOCKSIZE - 1) // tarfile.BLOCKSIZE) * tarfile.BLOCKSIZE
 
 
-class TarScanner(BaseScanner):
+class TarScanner(BaseArchiveScanner):
     """Scanner for TAR archive files."""
 
     name = "tar"
@@ -429,10 +413,6 @@ class TarScanner(BaseScanner):
     def _effective_source_size(self, path: str, raw_file: BinaryIO | None = None) -> int:
         size = os.fstat(raw_file.fileno()).st_size if raw_file is not None else os.path.getsize(path)
         return min(size, self.source_size_limit) if self.source_size_limit is not None else size
-
-    def _effective_compressed_source_size(self, path: str, raw_file: BinaryIO | None = None) -> int:
-        """Return the exact physical compressed source size."""
-        return self._effective_source_size(path, raw_file)
 
     def _projected_compressed_source_size(self, path: str, raw_file: BinaryIO | None = None) -> int:
         """Conservatively exclude provable padding before payload extraction.
@@ -514,16 +494,13 @@ class TarScanner(BaseScanner):
 
         try:
             self.current_file_path = path
-            try:
-                archive_depth = int(self.config.get("_archive_depth", 0))
-            except (TypeError, ValueError):
-                archive_depth = 0
+            archive_depth = get_archive_depth(self.config)
 
             with _tar_shared_scan_budget_scope(
                 self.config,
                 max_total_uncompressed_size=self._get_max_total_uncompressed_size(),
             ):
-                scan_result = self._scan_tar_file(path, depth=max(archive_depth, 0))
+                scan_result = self._scan_tar_file(path, depth=archive_depth)
             result.merge(scan_result)
         except tarfile.TarError:
             result.add_check(
@@ -573,58 +550,17 @@ class TarScanner(BaseScanner):
         self.add_file_integrity_check(path, result)
 
     def _get_max_entry_size(self) -> int:
-        """Return the per-entry extraction limit used for TAR members."""
-        configured_file_limit = self.config.get("max_file_size")
-        configured_entry_limit = self.config.get("max_entry_size")
-
-        if configured_entry_limit is not None:
-            if configured_entry_limit == 0:
-                entry_limit = 1024 * 1024 * 1024 * 1024
-            else:
-                entry_limit = self._normalize_positive_int_config(
-                    configured_entry_limit,
-                    DEFAULT_MAX_TAR_ENTRY_SIZE,
-                )
-        else:
-            entry_limit = DEFAULT_MAX_TAR_ENTRY_SIZE
-
-        # Core enforces max_file_size for the top-level archive. For members it
-        # can only make extraction stricter; it must not raise the bounded TAR
-        # default just because a large container was allowed.
-        if configured_file_limit is not None and configured_file_limit != 0:
-            file_limit = self._normalize_positive_int_config(
-                configured_file_limit,
-                DEFAULT_MAX_TAR_ENTRY_SIZE,
-            )
-            return min(entry_limit, file_limit)
-
-        return entry_limit
+        # Larger file caps must never raise TAR's bounded per-entry default.
+        entry_limit = self._archive_limit("max_entry_size", DEFAULT_MAX_TAR_ENTRY_SIZE)
+        file_limit = self.config.get("max_file_size")
+        if file_limit is None or file_limit == 0:
+            return entry_limit
+        return min(entry_limit, self._normalize_positive_int_config(file_limit, DEFAULT_MAX_TAR_ENTRY_SIZE))
 
     def _get_max_total_uncompressed_size(self) -> int:
-        """Return the aggregate TAR member byte budget."""
-        positive_limits: list[int] = []
-        configured_total_limit = self.config.get("max_tar_total_uncompressed_size")
-        if configured_total_limit is not None:
-            if configured_total_limit != 0:
-                positive_limits.append(
-                    self._normalize_positive_int_config(
-                        configured_total_limit,
-                        DEFAULT_MAX_TAR_TOTAL_UNCOMPRESSED_SIZE,
-                    )
-                )
-        else:
-            positive_limits.append(DEFAULT_MAX_TAR_TOTAL_UNCOMPRESSED_SIZE)
-
-        configured_public_limit = self.config.get("max_total_size")
-        if configured_public_limit is not None and configured_public_limit != 0:
-            positive_limits.append(
-                self._normalize_positive_int_config(
-                    configured_public_limit,
-                    DEFAULT_MAX_TAR_TOTAL_UNCOMPRESSED_SIZE,
-                )
-            )
-
-        return min(positive_limits) if positive_limits else 1024 * 1024 * 1024 * 1024
+        return self._archive_limit(
+            "max_tar_total_uncompressed_size", DEFAULT_MAX_TAR_TOTAL_UNCOMPRESSED_SIZE, "max_total_size"
+        )
 
     def _get_or_create_shared_budget(self) -> _TarSharedScanBudget:
         raw_budget = self.config.get(TAR_SHARED_SCAN_BUDGET_CONFIG_KEY)
@@ -717,34 +653,6 @@ class TarScanner(BaseScanner):
             )
             yield archive, bounded_stream, compression_codec
 
-    def _rewrite_nested_result_context(
-        self,
-        scan_result: ScanResult,
-        tmp_path: str,
-        archive_path: str,
-        entry_name: str,
-    ) -> None:
-        """Rewrite nested result locations so archive members, not temp files, are reported."""
-        archive_location = f"{archive_path}:{entry_name}"
-
-        findings: Iterator[Issue | Check] = chain(scan_result.issues, scan_result.checks)
-        for finding in findings:
-            finding.location = self._rewrite_archive_location(finding.location, tmp_path, archive_location)
-
-            existing_member_entry = finding.details.get("tar_entry")
-            finding.details["tar_entry"] = (
-                f"{entry_name}:{existing_member_entry}"
-                if isinstance(existing_member_entry, str) and existing_member_entry
-                else entry_name
-            )
-
-    def _scan_nested_archive_entry(self, path: str, nested_config: dict[str, Any]) -> ScanResult:
-        """Dispatch a nested archive member through an injected callback or registry fallback."""
-        nested_scan_callback = self.config.get(NESTED_SCAN_CALLBACK_CONFIG_KEY)
-        if callable(nested_scan_callback):
-            return nested_scan_callback(path, nested_config)
-        return scan_nested_file(path, nested_config)
-
     def _is_reachable_nemo_root_config(self, member_name: str) -> bool:
         """Return whether a streamed TAR member is a root NeMo config path."""
         if self.config.get(TAR_SKIP_REACHABLE_NEMO_CONFIG_SCAN_KEY) is True:
@@ -829,15 +737,6 @@ class TarScanner(BaseScanner):
                 "analysis_incomplete": True,
                 "scan_outcome_reason": "nemo_link_semantics_incomplete",
             },
-        )
-
-    @staticmethod
-    def _rewrite_archive_location(location: str | None, tmp_path: str, archive_location: str) -> str:
-        return rewrite_extracted_member_location(
-            location,
-            tmp_path,
-            archive_location,
-            preserve_non_delimited_suffix=False,
         )
 
     @staticmethod
@@ -1557,7 +1456,7 @@ class TarScanner(BaseScanner):
         initial_member_bytes = shared_budget.member_bytes_consumed
 
         try:
-            compressed_size = self._effective_compressed_source_size(path, raw_file)
+            compressed_size = self._effective_source_size(path, raw_file)
             projected_compressed_size = self._projected_compressed_source_size(path, raw_file)
             with self._open_tar_stream(path, raw_file=raw_file) as (tar, bounded_stream, compression_codec):
                 while True:
@@ -1758,33 +1657,9 @@ class TarScanner(BaseScanner):
         contents: list[dict[str, Any]] = []
         scan_complete = True
 
-        if depth >= self.max_depth:
-            mark_archive_scan_incomplete(result, "tar_depth_limit")
-            result.add_check(
-                name="TAR Depth Bomb Protection",
-                passed=False,
-                message=f"Maximum TAR nesting depth ({self.max_depth}) exceeded",
-                rule_code="S902",
-                severity=IssueSeverity.WARNING,
-                location=path,
-                details={
-                    "depth": depth,
-                    "max_depth": self.max_depth,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "tar_depth_limit",
-                },
-            )
+        if not self._depth_allowed(result, path, depth, rule_code="S902"):
             result.finish(success=False)
             return result
-
-        result.add_check(
-            name="TAR Depth Bomb Protection",
-            passed=True,
-            message="TAR nesting depth is within safe limits",
-            location=path,
-            details={"depth": depth, "max_depth": self.max_depth},
-            rule_code=None,
-        )
 
         if self._is_empty_tar_archive(path, raw_file=raw_file):
             self._record_completed_limits(result, path, 0, 0)
@@ -1824,7 +1699,7 @@ class TarScanner(BaseScanner):
             )
 
         try:
-            compressed_size = self._effective_compressed_source_size(path, raw_file)
+            compressed_size = self._effective_source_size(path, raw_file)
             projected_compressed_size = self._projected_compressed_source_size(path, raw_file)
             with self._open_tar_stream(path, raw_file=raw_file) as (tar, bounded_stream, compression_codec):
                 security_only_nested_entries = self.config.get(TAR_SECURITY_ONLY_NESTED_MEMBER_ENTRIES_CONFIG_KEY)
@@ -2200,21 +2075,8 @@ class TarScanner(BaseScanner):
                         )
                         tmp_dir = os.path.dirname(tmp_path) if basename is not None else None
                         try:
-                            if is_tar_extension and TarScanner.can_handle(tmp_path):
-                                nested_config = dict(self.config)
-                                nested_config.pop(TAR_SECURITY_ONLY_NESTED_MEMBER_ENTRIES_CONFIG_KEY, None)
-                                nested_config.pop(TAR_SKIP_REACHABLE_NEMO_CONFIG_SCAN_KEY, None)
-                                nested_config.pop(TAR_SOURCE_SIZE_LIMIT_CONFIG_KEY, None)
-                                nested_config["cache_enabled"] = False
-                                nested_config["_archive_depth"] = depth + 1
-                                nested_result = self._scan_nested_archive_entry(tmp_path, nested_config)
-                                if member_scan_incomplete(nested_result):
-                                    scan_complete = False
-
-                                self._rewrite_nested_result_context(nested_result, tmp_path, path, name)
-                                result.merge_member_result(nested_result, name)
-                                asset_entry = asset_from_scan_result(f"{path}:{name}", nested_result)
-                            else:
+                            nested_tar = is_tar_extension and TarScanner.can_handle(tmp_path)
+                            if not nested_tar:
                                 scan_archive_member_for_known_risks(
                                     archive_kind="TAR",
                                     archive_path=path,
@@ -2229,33 +2091,36 @@ class TarScanner(BaseScanner):
 
                                 if name in security_only_nested_entries:
                                     result.bytes_scanned += total_size
-                                    asset_entry = {"path": f"{path}:{name}", "type": "nemo_managed"}
-                                else:
-                                    for reachable_config_name in reachable_nemo_config_names:
-                                        if not self._scan_reachable_nemo_config_member(
-                                            archive_path=path,
-                                            member_name=reachable_config_name,
-                                            member_size=member.size,
-                                            tmp_path=tmp_path,
-                                            result=result,
-                                        ):
-                                            scan_complete = False
-
-                                    nested_config = dict(self.config)
-                                    nested_config.pop(TAR_SECURITY_ONLY_NESTED_MEMBER_ENTRIES_CONFIG_KEY, None)
-                                    nested_config.pop(TAR_SKIP_REACHABLE_NEMO_CONFIG_SCAN_KEY, None)
-                                    nested_config.pop(TAR_SOURCE_SIZE_LIMIT_CONFIG_KEY, None)
-                                    if member.mode & 0o111:
-                                        nested_config[EXECUTABLE_ARCHIVE_MEMBER_PATH_CONFIG_KEY] = tmp_path
-                                    nested_config["cache_enabled"] = False
-                                    nested_config["_archive_depth"] = depth + 1
-                                    file_result = self._scan_nested_archive_entry(tmp_path, nested_config)
-                                    self._rewrite_nested_result_context(file_result, tmp_path, path, name)
-                                    if member_scan_incomplete(file_result):
+                                    contents.append(
+                                        {"path": f"{path}:{name}", "type": "nemo_managed", "size": member.size}
+                                    )
+                                    continue
+                                for config_name in reachable_nemo_config_names:
+                                    if not self._scan_reachable_nemo_config_member(
+                                        archive_path=path,
+                                        member_name=config_name,
+                                        member_size=member.size,
+                                        tmp_path=tmp_path,
+                                        result=result,
+                                    ):
                                         scan_complete = False
 
-                                    result.merge_member_result(file_result, name, extracted_size=total_size)
-                                    asset_entry = asset_from_scan_result(f"{path}:{name}", file_result)
+                            nested_config = dict(self.config)
+                            nested_config.pop(TAR_SECURITY_ONLY_NESTED_MEMBER_ENTRIES_CONFIG_KEY, None)
+                            nested_config.pop(TAR_SKIP_REACHABLE_NEMO_CONFIG_SCAN_KEY, None)
+                            nested_config.pop(TAR_SOURCE_SIZE_LIMIT_CONFIG_KEY, None)
+                            if not nested_tar and member.mode & 0o111:
+                                nested_config[EXECUTABLE_ARCHIVE_MEMBER_PATH_CONFIG_KEY] = tmp_path
+                            nested_config["cache_enabled"] = False
+                            nested_config["_archive_depth"] = depth + 1
+                            file_result = self._scan_nested_archive_entry(tmp_path, nested_config)
+                            self._rewrite_nested_result_context(file_result, tmp_path, path, name)
+                            if member_scan_incomplete(file_result):
+                                scan_complete = False
+                            result.merge_member_result(
+                                file_result, name, extracted_size=0 if nested_tar else total_size
+                            )
+                            asset_entry = asset_from_scan_result(f"{path}:{name}", file_result)
 
                             asset_entry.setdefault("size", member.size)
                             contents.append(asset_entry)
@@ -2276,7 +2141,6 @@ class TarScanner(BaseScanner):
                         break
                     except _TarEntryExtractionIncomplete as exc:
                         scan_complete = False
-                        mark_archive_scan_incomplete(result, TAR_ENTRY_EXTRACTION_INCOMPLETE_REASON)
                         contents.append(
                             self._member_inventory_entry(
                                 path,
@@ -2285,41 +2149,12 @@ class TarScanner(BaseScanner):
                                 scan_outcome_reason=TAR_ENTRY_EXTRACTION_INCOMPLETE_REASON,
                             )
                         )
-                        result.add_check(
-                            name="TAR Entry Scan",
-                            passed=False,
-                            message=f"Unable to fully inspect TAR entry {name}: {exc!s}",
-                            severity=IssueSeverity.INFO,
-                            rule_code="S902",
-                            location=f"{path}:{name}",
-                            details={
-                                "entry": name,
-                                "exception": str(exc),
-                                "exception_type": type(exc).__name__,
-                                "analysis_incomplete": True,
-                                "scan_outcome_reason": TAR_ENTRY_EXTRACTION_INCOMPLETE_REASON,
-                            },
-                        )
+                        self._record_entry_error(result, path, name, exc, reason=TAR_ENTRY_EXTRACTION_INCOMPLETE_REASON)
                         if compression_codec is not None and not exc.stream_position_recoverable:
                             break
                     except Exception as exc:
                         scan_complete = False
-                        mark_archive_scan_incomplete(result, "tar_entry_scan_incomplete")
-                        result.add_check(
-                            name="TAR Entry Scan",
-                            passed=False,
-                            message=f"Error scanning TAR entry {name}: {exc!s}",
-                            severity=IssueSeverity.INFO,
-                            rule_code="S902",
-                            location=f"{path}:{name}",
-                            details={
-                                "entry": name,
-                                "exception": str(exc),
-                                "exception_type": type(exc).__name__,
-                                "analysis_incomplete": True,
-                                "scan_outcome_reason": "tar_entry_scan_incomplete",
-                            },
-                        )
+                        self._record_entry_error(result, path, name, exc)
         except _TarStreamBudgetExceeded as exc:
             scan_complete = False
             compressed_tail_complete = False

@@ -272,9 +272,10 @@ class TestSevenZipScanner:
             "arrays.npz",
             "serve.mar",
             "bundle.tar.gz",
+            "model" + ".part" * 2048 + ".PKL",
             "config.json",
         ]
-        files = [*models, "nested_archive", "readme.txt", "image.png", "data.csv"]
+        files = [*models, "nested_archive", "readme.txt", "image.png", "data.csv", ".pkl", "model.pkl.txt"]
         assert set(scanner._identify_scannable_files(files)) == set(models)
 
     @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
