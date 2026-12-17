@@ -5592,39 +5592,34 @@ class NetworkCommDetector:
         """Return whether a generic domain hit is covered by informational model/cloud URL handling."""
         return any(domain == suffix or domain.endswith(f".{suffix}") for suffix in cls.INFORMATIONAL_DOMAIN_SUFFIXES)
 
-    def _first_reference(
-        self, data: bytes, context: str, pattern: bytes, *, requires_call: bool, allow_image_example: bool
-    ) -> int | None:
-        """Find the first reference outside prose and previously validated README examples."""
-        for index in _iter_pattern_matches(data, pattern):
-            if _is_doc_only_network_reference(
-                data,
-                match_index=index,
-                token_len=len(pattern),
-                context=context,
-                requires_call=requires_call,
-                onnx_metadata_context=self._onnx_metadata is not None,
-            ):
-                continue
-            if allow_image_example and _is_readme_image_example_context(context):
-                # Only the bounded index of validated README examples can suppress a hit.
-                fence = _containing_span(self._official_readme_image_fences, index)
-                if fence is not None and fence[2]:
-                    continue
-            return index
-        return None
+    def _validated_readme_example(self, context: str, index: int) -> bool:
+        if not _is_readme_image_example_context(context):
+            return False
+        fence = _containing_span(self._official_readme_image_fences, index)
+        return fence is not None and fence[2]
 
     def _scan_network_libraries(self, data: bytes, context: str) -> None:
+        # Match directly here and in the function pass to preserve the classifier's recursion margin.
         for lib in self.NETWORK_LIBRARIES:
             for pattern in self.NETWORK_LIBRARY_PATTERNS[lib]:
-                index = self._first_reference(
-                    data,
-                    context,
-                    pattern,
-                    requires_call=not pattern.startswith((b"import ", b"from ")),
-                    allow_image_example=lib == b"requests" and not self._official_readme_image_unvalidated_requests,
-                )
-                if index is None:
+                for index in _iter_pattern_matches(data, pattern):
+                    if _is_doc_only_network_reference(
+                        data,
+                        match_index=index,
+                        token_len=len(pattern),
+                        context=context,
+                        requires_call=not pattern.startswith((b"import ", b"from ")),
+                        onnx_metadata_context=self._onnx_metadata is not None,
+                    ):
+                        continue
+                    if (
+                        lib == b"requests"
+                        and not self._official_readme_image_unvalidated_requests
+                        and self._validated_readme_example(context, index)
+                    ):
+                        continue
+                    break
+                else:
                     continue
                 critical = lib in (b"socket", b"paramiko", b"pycurl")
                 if not self._record_finding(
@@ -5644,26 +5639,34 @@ class NetworkCommDetector:
 
     def _scan_network_functions(self, data: bytes, context: str) -> None:
         for func in self.NETWORK_FUNCTIONS:
-            index = self._first_reference(
-                data, context, func, requires_call=True, allow_image_example=func == b"requests.get"
-            )
-            if index is None:
-                continue
-            snippet = _redacted_snippet_for_match(data, index, index + len(func), before=50, after=100)
-            critical = b"socket.connect" in func or b"requests." in func
-            if not self._record_finding(
-                {
-                    "type": "network_function",
-                    "severity": "CRITICAL" if critical else "HIGH",
-                    "confidence": 0.8 if critical else 0.6,
-                    "message": f"Network function call detected: {func.decode()}",
-                    "function": func.decode(),
-                    "snippet": snippet,
-                    "position": index,
-                    "context": context,
-                }
-            ):
-                return
+            for index in _iter_pattern_matches(data, func):
+                if _is_doc_only_network_reference(
+                    data,
+                    match_index=index,
+                    token_len=len(func),
+                    context=context,
+                    requires_call=True,
+                    onnx_metadata_context=self._onnx_metadata is not None,
+                ):
+                    continue
+                if func == b"requests.get" and self._validated_readme_example(context, index):
+                    continue
+                snippet = _redacted_snippet_for_match(data, index, index + len(func), before=50, after=100)
+                critical = b"socket.connect" in func or b"requests." in func
+                if not self._record_finding(
+                    {
+                        "type": "network_function",
+                        "severity": "CRITICAL" if critical else "HIGH",
+                        "confidence": 0.8 if critical else 0.6,
+                        "message": f"Network function call detected: {func.decode()}",
+                        "function": func.decode(),
+                        "snippet": snippet,
+                        "position": index,
+                        "context": context,
+                    }
+                ):
+                    return
+                break
 
     def _scan_cc_patterns(self, data: bytes, context: str) -> None:
         """Scan for command & control patterns."""
