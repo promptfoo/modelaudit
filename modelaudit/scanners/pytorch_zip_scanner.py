@@ -123,23 +123,7 @@ _PICKLE_MEMBER_VERDICT_RANK = {
     "suspicious": 2,
     "malicious": 3,
 }
-_PICKLE_SECURITY_RELEVANT_OPCODES = frozenset(
-    {
-        "BINPERSID",
-        "BUILD",
-        "EXT1",
-        "EXT2",
-        "EXT4",
-        "GLOBAL",
-        "INST",
-        "NEWOBJ",
-        "NEWOBJ_EX",
-        "OBJ",
-        "PERSID",
-        "REDUCE",
-        "STACK_GLOBAL",
-    }
-)
+_PICKLE_SECURITY_RELEVANT_OPCODES = _picklescan_api._PICKLE_SECURITY_RELEVANT_OPCODES
 # Only these argument-free operations cannot add strings or invoke user code.
 _RAW_NESTED_INERT_STACK_GAP_RE = re.compile(
     b"[^"
@@ -168,17 +152,7 @@ _RAW_NESTED_INERT_STACK_GAP_RE = re.compile(
 
 _PICKLE_OPCODE_BYTES = frozenset(ord(opcode.code) for opcode in pickletools.opcodes)
 _PICKLE_MARK_OPCODE_BYTE = ord("(")
-_PROTO0_1_LITERAL_OPCODES = frozenset(
-    {
-        "STRING",
-        "BINSTRING",
-        "SHORT_BINSTRING",
-        "UNICODE",
-        "BINUNICODE",
-        "BINUNICODE8",
-        "SHORT_BINUNICODE",
-    }
-)
+_PROTO0_1_LITERAL_OPCODES = _picklescan_api._PROTO0_1_LITERAL_OPCODES
 _PICKLE_STRING_LITERAL_START_BYTES = b"STUVX\x8c\x8d"
 _PICKLE_BINARY_BYTE_LITERAL_OPCODES = frozenset({"BINBYTES", "SHORT_BINBYTES", "BINBYTES8", "BYTEARRAY8"})
 _PICKLE_BINARY_BYTE_LITERAL_START_BYTES = b"BC\x8e\x96"
@@ -231,9 +205,7 @@ _PICKLE_OPERAND_OR_GLOBAL_START_RE = re.compile(
     + b"])"
 )
 _PICKLE_LITERAL_OPCODES = _PROTO0_1_LITERAL_OPCODES | _PICKLE_BINARY_BYTE_LITERAL_OPCODES
-_BASE64_NESTED_LITERAL_TOKEN_RE = re.compile(
-    rb"[A-Za-z0-9+/_-][A-Za-z0-9+/_=\-\s\r\n\t!\"#$%&'()*.,:;<>?@\[\]\\^`{|}~]{7,}"
-)
+_BASE64_NESTED_LITERAL_TOKEN_RE = _picklescan_api._BASE64_NESTED_LITERAL_TOKEN_RE
 _BASE64_NESTED_LITERAL_SEPARATOR_RE = re.compile(rb"[^A-Za-z0-9+/_=-]+")
 _HEX_NESTED_LITERAL_TOKEN_RE = re.compile(rb"[0-9A-Fa-f][0-9A-Fa-f\s\r\n\t]{15,}")
 _RAW_NESTED_TEXT_SECURITY_PICKLE_START_BYTES = b"\x80(cioRbP\x82\x83\x84"
@@ -257,27 +229,7 @@ _PROTO0_NAME_OPERAND_START_RE = re.compile(rb"[ci](?=[A-Za-z_\xc2-\xf4])")
 _PROTO0_GLOBAL_NAME_START_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
 _PROTO0_GLOBAL_NAME_BYTES = _PROTO0_GLOBAL_NAME_START_BYTES | frozenset(b"0123456789.")
 _PROTO0_UTF8_NAME_START_BYTES = _PROTO0_GLOBAL_NAME_START_BYTES | frozenset(range(0xC2, 0xF5))
-_RAW_NESTED_SECURITY_PICKLE_TEXT_MARKERS = (
-    b"builtins\neval\n",
-    b"builtins\nexec\n",
-    b"__builtin__\neval\n",
-    b"__builtin__\nexec\n",
-    b"os\npopen\n",
-    b"os\nsystem\n",
-    b"nt\npopen\n",
-    b"nt\nsystem\n",
-    b"posix\npopen\n",
-    b"posix\nsystem\n",
-    b"subprocess\nPopen\n",
-    b"subprocess\ncall\n",
-    b"subprocess\ncheck_call\n",
-    b"subprocess\ncheck_output\n",
-    b"subprocess\ngetoutput\n",
-    b"subprocess\ngetstatusoutput\n",
-    b"subprocess\nrun\n",
-    b"commands\ngetoutput\n",
-    b"commands\ngetstatusoutput\n",
-)
+_RAW_NESTED_SECURITY_PICKLE_TEXT_MARKERS = _picklescan_api._RAW_NESTED_SECURITY_PICKLE_TEXT_MARKERS
 
 
 # Match a direct GLOBAL or an encoded module operand. Confirm STACK_GLOBAL's
@@ -415,13 +367,7 @@ _TORCHSCRIPT_UNSAFE_BODY_NODES: tuple[type[ast.AST], ...] = (
     ast.Yield,
     ast.YieldFrom,
 )
-_PICKLE_BINARY_PROTOCOL_PREFIXES: tuple[bytes, ...] = (
-    b"\x80\x01",
-    b"\x80\x02",
-    b"\x80\x03",
-    b"\x80\x04",
-    b"\x80\x05",
-)
+_PICKLE_BINARY_PROTOCOL_PREFIXES = _picklescan_api._PICKLE_BINARY_PROTOCOL_PREFIXES
 _PICKLE_DISCOVERY_SHORT_PROBE_BYTES = 16
 _TRUSTED_STORAGE_PICKLE_PROBE_BYTES = 4 * 1024
 _PICKLE_FRAME_OPCODE = b"\x95"
