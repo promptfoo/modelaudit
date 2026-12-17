@@ -1910,17 +1910,22 @@ class TestWeightDistributionScanner:
                 "pickle_members": expected_members,
             }
 
+    @pytest.mark.parametrize("marker", ["version", "byteorder", "data/0"])
     def test_pytorch_zip_marked_root_beats_decoy_pickle(
         self,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
+        marker: str,
     ) -> None:
         _install_fake_torch(monkeypatch)
         model_path = tmp_path / "marked-root.pt"
         with zipfile.ZipFile(model_path, "w") as archive:
             archive.writestr("decoy/data.pkl", pickle.dumps({"decoy.weight": [[9.0, 9.0], [9.0, 9.0]]}))
             archive.writestr("model/data.pkl", pickle.dumps({"layer.weight": [[1.0, 2.0], [3.0, 4.0]]}))
-            archive.writestr("model/version", "3")
+            archive.writestr(f"model/{marker}", "3")
+            # A nested or nonnumeric entry does not identify a direct storage member.
+            archive.writestr("decoy/data/1/2", "3")
+            archive.writestr("decoy/data/cache", "3")
 
         scanner = WeightDistributionScanner()
         weights = scanner._extract_pytorch_weights(str(model_path))
