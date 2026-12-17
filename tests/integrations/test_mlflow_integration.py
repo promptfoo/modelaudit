@@ -16,7 +16,6 @@ from modelaudit.core import determine_exit_code, scan_model_directory_or_file
 from modelaudit.integrations.mlflow import (
     _capture_mlflow_download_root,
     _copy_local_mlflow_artifact,
-    _download_trusted_mlflow_artifacts,
     _local_mlflow_artifact_root,
     _mlflow_artifact_uri_matches_prefix,
     _mlflow_budget_failure_result,
@@ -152,16 +151,10 @@ def _assert_staging_rejected(mock_mlflow: MagicMock, download_dir: Path, reason:
 
 
 def _download_trusted_plan_for_test(plan: _MlflowDownloadPlan, download_dir: Path) -> Any:
-    captured_root = _capture_mlflow_download_root("models:/TestModel/1", str(download_dir))
+    captured_root = _capture_mlflow_download_root("models:/TestModel/1", str(download_dir), 1_000)
     assert isinstance(captured_root, _MlflowDownloadRoot)
     try:
-        return _download_trusted_mlflow_artifacts(
-            plan,
-            "models:/TestModel/1",
-            str(download_dir),
-            1_000,
-            captured_root,
-        )
+        return captured_root.download_remote(plan.targets)
     finally:
         if captured_root.file_descriptor is not None:
             os.close(captured_root.file_descriptor)
@@ -2299,6 +2292,23 @@ def test_single_file_return_scans_its_staged_siblings(tmp_path: Path, monkeypatc
     mlflow.artifacts.download_artifacts.assert_not_called()
     assert {Path(name).name for name in result.file_metadata} == {"model.pkl", "other.pkl"}
     assert list((tmp_path / "mlflow").iterdir()) == [previous]
+
+
+def test_staged_symlink_does_not_count_as_a_hardlink(
+    tmp_path: Path, requires_symlinks: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mlflow = _new_trusted_remote_mlflow(monkeypatch)
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    artifact = staging / "model.pkl"
+    artifact.write_bytes(b"data")
+    try:
+        (tmp_path / "external.pkl").hardlink_to(artifact)
+    except OSError as exc:
+        pytest.skip(f"hardlinks unavailable: {exc}")
+    (staging / "link.pkl").symlink_to(artifact)
+    mlflow.artifacts.download_artifacts.return_value = str(staging)
+    _assert_staging_rejected(mlflow, staging, "artifact_download_hardlink_escape")
 
 
 def test_scan_mlflow_model_rejects_download_return_outside_staging(

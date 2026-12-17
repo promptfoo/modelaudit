@@ -7,9 +7,8 @@ import re
 import shutil
 import stat
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from functools import partial
 from itertools import islice
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
@@ -92,14 +91,6 @@ class _MlflowDelegatedDownloadTarget:
 class _MlflowDownloadPlan:
     targets: tuple[_MlflowDelegatedDownloadTarget, ...]
     local_snapshot: _MlflowLocalSnapshot | None = None
-
-
-@dataclass(frozen=True)
-class _MlflowDownloadRoot:
-    path: Path
-    stat: os.stat_result
-    file_descriptor: int | None
-    creation_time_ns: int | None
 
 
 class _MlflowArtifactSizeChangedError(Exception):
@@ -1325,113 +1316,6 @@ def _is_standard_mlflow_artifact_repository(artifact_repository: Any) -> bool:
     return isinstance(artifact_repository, ArtifactRepository)
 
 
-def _download_validated_mlflow_files(
-    artifact_repository: Any,
-    artifact_paths: tuple[str, ...],
-    target_download_dir: Path,
-    model_uri: str,
-    verify: Callable[[str], str | ModelAuditResultModel],
-) -> str | ModelAuditResultModel:
-    download_file = getattr(artifact_repository, "_download_file", None)
-    if not callable(download_file):
-        return _mlflow_artifact_trust_failure_result(
-            model_uri,
-            "MLflow artifact repository cannot perform guarded file downloads",
-            {"reason": "artifact_guarded_download_unavailable"},
-        )
-
-    for artifact_path in artifact_paths:
-        local_path = target_download_dir.joinpath(*PurePosixPath(artifact_path).parts)
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-        parent_check = verify(str(local_path.parent))
-        if isinstance(parent_check, ModelAuditResultModel):
-            return parent_check
-        download_file(remote_file_path=artifact_path, local_path=str(local_path))
-        file_check = verify(str(local_path))
-        if isinstance(file_check, ModelAuditResultModel):
-            return file_check
-    return str(target_download_dir)
-
-
-def _download_trusted_mlflow_artifacts(
-    plan: _MlflowDownloadPlan,
-    model_uri: str,
-    download_dir: str,
-    max_artifact_entries: int,
-    expected_download_root: _MlflowDownloadRoot,
-) -> str | ModelAuditResultModel:
-    verify = partial(
-        _resolve_mlflow_download_path,
-        model_uri,
-        download_dir=download_dir,
-        max_artifact_entries=max_artifact_entries,
-        expected_download_root=expected_download_root,
-    )
-    downloaded_paths: list[str] = []
-    for target in plan.targets:
-        try:
-            artifact_paths = _validate_mlflow_delegated_artifact_listing(
-                target.artifact_repository,
-                target.artifact_path,
-                max_artifact_entries,
-            )
-        except _MlflowArtifactListingExceededError:
-            return _mlflow_budget_failure_result(
-                model_uri,
-                f"MLflow artifact listing exceeded {max_artifact_entries} entries before download",
-                {
-                    "reason": "artifact_listing_budget_exceeded",
-                    "max_artifact_entries": max_artifact_entries,
-                },
-            )
-        except (TypeError, ValueError) as exc:
-            return _mlflow_artifact_trust_failure_result(
-                model_uri,
-                "MLflow artifact repository returned an unsafe artifact listing",
-                {
-                    "reason": "artifact_listing_unsafe",
-                    "error": _format_mlflow_error(exc),
-                },
-            )
-        if target.optional_when_missing and not artifact_paths:
-            continue
-        target_download_dir = Path(download_dir)
-        if target.destination_subdirectory:
-            target_download_dir /= target.destination_subdirectory
-            target_download_dir.mkdir(parents=True, exist_ok=True)
-        destination_check = verify(str(target_download_dir))
-        if isinstance(destination_check, ModelAuditResultModel):
-            return destination_check
-        try:
-            if _is_standard_mlflow_artifact_repository(target.artifact_repository):
-                downloaded_path = _download_validated_mlflow_files(
-                    target.artifact_repository, artifact_paths, target_download_dir, model_uri, verify
-                )
-                if isinstance(downloaded_path, ModelAuditResultModel):
-                    return downloaded_path
-            else:
-                downloaded_path = target.artifact_repository.download_artifacts(
-                    artifact_path=target.artifact_path or "",
-                    dst_path=str(target_download_dir),
-                )
-        except Exception as exc:
-            if target.optional_when_missing and _is_missing_mlflow_artifact_error(exc):
-                continue
-            raise
-        if not isinstance(downloaded_path, str) or not downloaded_path:
-            raise RuntimeError("MLflow artifact repository did not return a download path")
-        download_check = verify(downloaded_path)
-        if isinstance(download_check, ModelAuditResultModel):
-            return download_check
-        downloaded_paths.append(downloaded_path)
-
-    if len(downloaded_paths) > 1:
-        return download_dir
-    if downloaded_paths:
-        return downloaded_paths[0]
-    raise RuntimeError("MLflow artifact repositories did not return a download path")
-
-
 def _mlflow_entry_is_reparse_point(path: Path, path_stat: os.stat_result) -> bool:
     """Return whether an entry is a symlink, junction, or other Windows reparse point."""
     if stat.S_ISLNK(path_stat.st_mode):
@@ -1532,9 +1416,174 @@ def _creation_time_ns(info: os.stat_result) -> int | None:
     return info.st_ctime_ns if birthtime is None and os.name == "nt" else birthtime
 
 
+@dataclass(frozen=True)
+class _MlflowDownloadRoot:
+    """Staging policy and captured directory identity for one download."""
+
+    model_uri: str
+    directory: str
+    max_artifact_entries: int
+    path: Path
+    stat: os.stat_result
+    file_descriptor: int | None
+    creation_time_ns: int | None
+
+    def _refuse(self, reason: str, message: str, error: Exception | None = None) -> ModelAuditResultModel:
+        details = {"reason": reason}
+        if error is not None:
+            details["error"] = _format_mlflow_error(error)
+        return _mlflow_download_safety_failure_result(self.model_uri, message, details)
+
+    def resolve(self, local_path: str | Path) -> str | ModelAuditResultModel:
+        """Verify both spellings of the root, the returned path and all staged siblings."""
+        try:
+            download_dir_path = Path(self.directory).expanduser()
+            directory_stat = download_dir_path.stat(follow_symlinks=False)
+            download_root = download_dir_path.resolve(strict=True)
+            root_stat = download_root.stat(follow_symlinks=False)
+            returned_path = Path(local_path).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            return self._refuse(
+                "artifact_download_path_unavailable", "Unable to verify MLflow artifact download path", exc
+            )
+
+        try:
+            held_stat = os.fstat(self.file_descriptor) if self.file_descriptor is not None else self.stat
+        except OSError as exc:
+            return self._refuse(
+                "artifact_download_root_unavailable", "Unable to verify the MLflow staging directory identity", exc
+            )
+
+        if (
+            download_root != self.path
+            or not stat.S_ISDIR(directory_stat.st_mode)
+            or not stat.S_ISDIR(root_stat.st_mode)
+            or _mlflow_entry_is_reparse_point(download_dir_path, directory_stat)
+            or _mlflow_entry_is_reparse_point(download_root, root_stat)
+            or not os.path.samestat(directory_stat, held_stat)
+            or not os.path.samestat(root_stat, held_stat)
+            or (self.file_descriptor is None and _creation_time_ns(root_stat) != self.creation_time_ns)
+        ):
+            return self._refuse(
+                "artifact_download_root_changed", "MLflow staging directory changed during artifact download"
+            )
+
+        if not returned_path.is_relative_to(download_root):
+            return self._refuse(
+                "artifact_download_path_escape",
+                "MLflow artifact download returned a path outside the staging directory",
+            )
+
+        try:
+            returned_stat = returned_path.stat(follow_symlinks=False)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            return self._refuse(
+                "artifact_download_path_unavailable", "Unable to inspect MLflow artifact download path", exc
+            )
+
+        if stat.S_ISREG(returned_stat.st_mode):
+            scan_path = returned_path.parent
+        elif stat.S_ISDIR(returned_stat.st_mode):
+            scan_path = returned_path
+        else:
+            return self._refuse(
+                "artifact_download_path_unsupported",
+                "MLflow artifact download returned an unsupported filesystem object",
+            )
+
+        if not scan_path.is_relative_to(download_root):
+            return self._refuse(
+                "artifact_download_scan_path_escape", "MLflow artifact download resolved outside the staging directory"
+            )
+        staging_failure = _validate_mlflow_download_tree(self.model_uri, download_root, self.max_artifact_entries)
+        if staging_failure is not None:
+            return staging_failure
+        return str(scan_path)
+
+    def _download_files(
+        self, repository: Any, paths: tuple[str, ...], destination: Path
+    ) -> str | ModelAuditResultModel:
+        download_file = getattr(repository, "_download_file", None)
+        if not callable(download_file):
+            return _mlflow_artifact_trust_failure_result(
+                self.model_uri,
+                "MLflow artifact repository cannot perform guarded file downloads",
+                {"reason": "artifact_guarded_download_unavailable"},
+            )
+
+        for artifact_path in paths:
+            local_path = destination.joinpath(*PurePosixPath(artifact_path).parts)
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            parent_check = self.resolve(local_path.parent)
+            if isinstance(parent_check, ModelAuditResultModel):
+                return parent_check
+            download_file(remote_file_path=artifact_path, local_path=str(local_path))
+            file_check = self.resolve(local_path)
+            if isinstance(file_check, ModelAuditResultModel):
+                return file_check
+        return str(destination)
+
+    def download_remote(self, targets: tuple[_MlflowDelegatedDownloadTarget, ...]) -> str | ModelAuditResultModel:
+        downloaded_paths: list[str] = []
+        for target in targets:
+            repository = target.artifact_repository
+            try:
+                paths = _validate_mlflow_delegated_artifact_listing(
+                    repository, target.artifact_path, self.max_artifact_entries
+                )
+            except _MlflowArtifactListingExceededError:
+                return _mlflow_budget_failure_result(
+                    self.model_uri,
+                    f"MLflow artifact listing exceeded {self.max_artifact_entries} entries before download",
+                    {"reason": "artifact_listing_budget_exceeded", "max_artifact_entries": self.max_artifact_entries},
+                )
+            except (TypeError, ValueError) as exc:
+                return _mlflow_artifact_trust_failure_result(
+                    self.model_uri,
+                    "MLflow artifact repository returned an unsafe artifact listing",
+                    {"reason": "artifact_listing_unsafe", "error": _format_mlflow_error(exc)},
+                )
+            if target.optional_when_missing and not paths:
+                continue
+            destination = Path(self.directory)
+            if target.destination_subdirectory:
+                destination /= target.destination_subdirectory
+                destination.mkdir(parents=True, exist_ok=True)
+            destination_check = self.resolve(destination)
+            if isinstance(destination_check, ModelAuditResultModel):
+                return destination_check
+            try:
+                if _is_standard_mlflow_artifact_repository(repository):
+                    downloaded_path = self._download_files(repository, paths, destination)
+                    if isinstance(downloaded_path, ModelAuditResultModel):
+                        return downloaded_path
+                else:
+                    downloaded_path = repository.download_artifacts(
+                        artifact_path=target.artifact_path or "",
+                        dst_path=str(destination),
+                    )
+            except Exception as exc:
+                if target.optional_when_missing and _is_missing_mlflow_artifact_error(exc):
+                    continue
+                raise
+            if not isinstance(downloaded_path, str) or not downloaded_path:
+                raise RuntimeError("MLflow artifact repository did not return a download path")
+            download_check = self.resolve(downloaded_path)
+            if isinstance(download_check, ModelAuditResultModel):
+                return download_check
+            downloaded_paths.append(downloaded_path)
+
+        if len(downloaded_paths) > 1:
+            return self.directory
+        if downloaded_paths:
+            return downloaded_paths[0]
+        raise RuntimeError("MLflow artifact repositories did not return a download path")
+
+
 def _capture_mlflow_download_root(
     model_uri: str,
     download_dir: str,
+    max_artifact_entries: int,
 ) -> _MlflowDownloadRoot | ModelAuditResultModel:
     """Capture the private staging directory identity before backend code runs."""
     root_file_descriptor: int | None = None
@@ -1587,7 +1636,13 @@ def _capture_mlflow_download_root(
         )
 
     return _MlflowDownloadRoot(
-        download_root, download_root_stat, root_file_descriptor, _creation_time_ns(download_root_stat)
+        model_uri,
+        download_dir,
+        max_artifact_entries,
+        download_root,
+        download_root_stat,
+        root_file_descriptor,
+        _creation_time_ns(download_root_stat),
     )
 
 
@@ -1680,108 +1735,6 @@ def _validate_mlflow_download_tree(
     return None
 
 
-def _resolve_mlflow_download_path(
-    model_uri: str,
-    local_path: str,
-    download_dir: str,
-    max_artifact_entries: int,
-    expected_download_root: _MlflowDownloadRoot,
-) -> str | ModelAuditResultModel:
-    try:
-        download_dir_path = Path(download_dir).expanduser()
-        current_download_dir_stat = download_dir_path.stat(follow_symlinks=False)
-        download_root = download_dir_path.resolve(strict=True)
-        current_download_root_stat = download_root.stat(follow_symlinks=False)
-        returned_path = Path(local_path).expanduser().resolve(strict=True)
-    except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        return _mlflow_download_safety_failure_result(
-            model_uri,
-            "Unable to verify MLflow artifact download path",
-            {
-                "reason": "artifact_download_path_unavailable",
-                "error": _format_mlflow_error(exc),
-            },
-        )
-
-    try:
-        held_download_root_stat = (
-            os.fstat(expected_download_root.file_descriptor)
-            if expected_download_root.file_descriptor is not None
-            else expected_download_root.stat
-        )
-    except OSError as exc:
-        return _mlflow_download_safety_failure_result(
-            model_uri,
-            "Unable to verify the MLflow staging directory identity",
-            {
-                "reason": "artifact_download_root_unavailable",
-                "error": _format_mlflow_error(exc),
-            },
-        )
-
-    current_creation_time_ns = _creation_time_ns(current_download_root_stat)
-
-    if (
-        download_root != expected_download_root.path
-        or not stat.S_ISDIR(current_download_dir_stat.st_mode)
-        or not stat.S_ISDIR(current_download_root_stat.st_mode)
-        or _mlflow_entry_is_reparse_point(download_dir_path, current_download_dir_stat)
-        or _mlflow_entry_is_reparse_point(download_root, current_download_root_stat)
-        or not os.path.samestat(current_download_dir_stat, held_download_root_stat)
-        or not os.path.samestat(current_download_root_stat, held_download_root_stat)
-        or (
-            expected_download_root.file_descriptor is None
-            and current_creation_time_ns != expected_download_root.creation_time_ns
-        )
-    ):
-        return _mlflow_download_safety_failure_result(
-            model_uri,
-            "MLflow staging directory changed during artifact download",
-            {"reason": "artifact_download_root_changed"},
-        )
-
-    if not returned_path.is_relative_to(download_root):
-        return _mlflow_download_safety_failure_result(
-            model_uri,
-            "MLflow artifact download returned a path outside the staging directory",
-            {"reason": "artifact_download_path_escape"},
-        )
-
-    try:
-        returned_stat = returned_path.stat(follow_symlinks=False)
-    except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        return _mlflow_download_safety_failure_result(
-            model_uri,
-            "Unable to inspect MLflow artifact download path",
-            {
-                "reason": "artifact_download_path_unavailable",
-                "error": _format_mlflow_error(exc),
-            },
-        )
-
-    if stat.S_ISREG(returned_stat.st_mode):
-        scan_path = returned_path.parent
-    elif stat.S_ISDIR(returned_stat.st_mode):
-        scan_path = returned_path
-    else:
-        return _mlflow_download_safety_failure_result(
-            model_uri,
-            "MLflow artifact download returned an unsupported filesystem object",
-            {"reason": "artifact_download_path_unsupported"},
-        )
-
-    if not scan_path.is_relative_to(download_root):
-        return _mlflow_download_safety_failure_result(
-            model_uri,
-            "MLflow artifact download resolved outside the staging directory",
-            {"reason": "artifact_download_scan_path_escape"},
-        )
-    staging_failure = _validate_mlflow_download_tree(model_uri, download_root, max_artifact_entries)
-    if staging_failure is not None:
-        return staging_failure
-    return str(scan_path)
-
-
 def scan_mlflow_model(
     model_uri: str,
     *,
@@ -1850,13 +1803,13 @@ def scan_mlflow_model(
         return download_plan
 
     download_dir = _prepare_download_dir(model_uri, scan_cache_dir)
-    download_root_identity: _MlflowDownloadRoot | None = None
+    staging: _MlflowDownloadRoot | None = None
 
     try:
-        captured_download_root = _capture_mlflow_download_root(model_uri, download_dir)
-        if isinstance(captured_download_root, ModelAuditResultModel):
-            return captured_download_root
-        download_root_identity = captured_download_root
+        captured = _capture_mlflow_download_root(model_uri, download_dir, max_artifact_entries)
+        if isinstance(captured, ModelAuditResultModel):
+            return captured
+        staging = captured
 
         logger.debug(
             f"Downloading MLflow model {format_terminal_text(_format_mlflow_error(model_uri))} to {download_dir}"
@@ -1874,25 +1827,13 @@ def scan_mlflow_model(
                 return local_download_result
             local_path = local_download_result
         if download_plan.targets:
-            delegated_path = _download_trusted_mlflow_artifacts(
-                download_plan,
-                model_uri,
-                download_dir,
-                max_artifact_entries,
-                download_root_identity,
-            )
+            delegated_path = staging.download_remote(download_plan.targets)
             if isinstance(delegated_path, ModelAuditResultModel):
                 return delegated_path
             local_path = download_dir if local_path is not None else delegated_path
         if local_path is None:
             raise RuntimeError("MLflow artifact download plan did not contain any targets")
-        download_path = _resolve_mlflow_download_path(
-            model_uri,
-            local_path,
-            download_dir,
-            max_artifact_entries,
-            download_root_identity,
-        )
+        download_path = staging.resolve(local_path)
         if isinstance(download_path, ModelAuditResultModel):
             return download_path
         cache_config = {"cache_enabled": cache_enabled, "cache_dir": scan_cache_dir}
@@ -1910,6 +1851,6 @@ def scan_mlflow_model(
             **kwargs,
         )
     finally:
-        if download_root_identity is not None and download_root_identity.file_descriptor is not None:
-            os.close(download_root_identity.file_descriptor)
+        if staging is not None and staging.file_descriptor is not None:
+            os.close(staging.file_descriptor)
         shutil.rmtree(download_dir, ignore_errors=True)
