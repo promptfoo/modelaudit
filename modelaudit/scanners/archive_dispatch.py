@@ -4,7 +4,7 @@ import json
 import os
 import tempfile
 import zipfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -166,27 +166,20 @@ def needs_member_basename(filename: str) -> bool:
     return name == "tokenizer.json" or name.startswith("tokenizer.json.") or is_declared_text_content_filename(name)
 
 
-def _zip_subtypes(path: str, ext: str, config: dict[str, Any] | None) -> Iterator[str]:
-    """Probe lazily for a single owner, or exhaust the probes for polyglots."""
-    if is_torchserve_mar_archive(path, config):
-        yield "torchserve_mar"
-    if is_keras_zip_archive(path, allow_config_only=ext == ".keras", config=config):
-        yield "keras_zip"
-    if is_pytorch_zip_archive(path, config):
-        yield "pytorch_zip"
-    if is_executorch_archive(path, config):
-        yield "executorch"
-    if is_skops_archive(path, config):
-        yield "skops"
-
-
 def _select_zip_scanner_id(path: str, ext: str, config: dict[str, Any] | None) -> str:
     """Select a ZIP subtype by trusted structure and suffix fallback."""
     if config is not None and not allows_zip_structure_analysis(policy_from_config(config), path):
         return "joblib" if ext == ".joblib" else "zip"
-    subtype = next(_zip_subtypes(path, ext, config), None)
-    if subtype is not None:
-        return subtype
+    if is_torchserve_mar_archive(path, config):
+        return "torchserve_mar"
+    if is_keras_zip_archive(path, allow_config_only=ext == ".keras", config=config):
+        return "keras_zip"
+    if is_pytorch_zip_archive(path, config):
+        return "pytorch_zip"
+    if is_executorch_archive(path, config):
+        return "executorch"
+    if is_skops_archive(path, config):
+        return "skops"
     if ext == ".skops":
         return "skops"
     if ext == ".joblib":
@@ -360,6 +353,15 @@ def merge_supplemental_scanner_analysis(
     result.metadata.setdefault("supplemental_scanners", []).append(supplemental_scanner_id)
 
 
+def _binary_supplemental_config(config: dict[str, Any], scanner_id: str | None) -> dict[str, Any]:
+    supplemental_config = dict(config)
+    if scanner_id == "executorch":
+        from .executorch_scanner import PYTORCH_BINARY_PRIMARY_SCANNED_CONFIG_KEY
+
+        supplemental_config[PYTORCH_BINARY_PRIMARY_SCANNED_CONFIG_KEY] = True
+    return supplemental_config
+
+
 def merge_pytorch_binary_supplemental_analysis(
     path: str,
     result: ScanResult,
@@ -370,15 +372,10 @@ def merge_pytorch_binary_supplemental_analysis(
     context: str,
 ) -> None:
     """Merge strict format-specific findings without dropping raw `.bin` checks."""
-    supplemental_config = dict(config)
-    if supplemental_scanner_id == "executorch":
-        from .executorch_scanner import PYTORCH_BINARY_PRIMARY_SCANNED_CONFIG_KEY
-
-        supplemental_config[PYTORCH_BINARY_PRIMARY_SCANNED_CONFIG_KEY] = True
     merge_supplemental_scanner_analysis(
         path,
         result,
-        supplemental_config,
+        _binary_supplemental_config(config, supplemental_scanner_id),
         scanner_selection,
         supplemental_scanner_id,
         context=context,
@@ -785,8 +782,18 @@ def merge_executable_zip_container_findings(
 
     scanner_selection = policy_from_config(config)
     ext = os.path.splitext(path)[1].lower()
+    subtype_ids: list[str] = []
     try:
-        subtype_ids = list(_zip_subtypes(path, ext, config))
+        if is_torchserve_mar_archive(path, config):
+            subtype_ids.append("torchserve_mar")
+        if is_keras_zip_archive(path, allow_config_only=ext == ".keras", config=config):
+            subtype_ids.append("keras_zip")
+        if is_pytorch_zip_archive(path, config):
+            subtype_ids.append("pytorch_zip")
+        if is_executorch_archive(path, config):
+            subtype_ids.append("executorch")
+        if is_skops_archive(path, config):
+            subtype_ids.append("skops")
     except ZipPreflightRejected as exc:
         result.merge(exc.result)
         _mark_zip_container_dispatched(result, path)
@@ -1420,10 +1427,11 @@ def scan_nested_file(path: str, config: dict[str, Any] | None = None) -> ScanRes
             kind=SCANNER_SELECTION_PREFERRED_KIND,
         )
     if scanner_id == "pytorch_binary" and result.scanner_name == "pytorch_binary":
-        merge_pytorch_binary_supplemental_analysis(
+        # Keep the nested scanner at its original recursion depth.
+        merge_supplemental_scanner_analysis(
             path,
             result,
-            config,
+            _binary_supplemental_config(config, pytorch_binary_supplemental_scanner_id),
             scanner_selection,
             pytorch_binary_supplemental_scanner_id,
             context="supplemental nested .bin content analysis",
