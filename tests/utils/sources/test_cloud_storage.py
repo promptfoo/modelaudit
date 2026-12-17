@@ -3256,6 +3256,16 @@ class TestCloudObjectSize:
         assert len(error) < 1200
         assert url in error
 
+    def test_successful_size_fallback_does_not_render_provider_url(self) -> None:
+        class OpaqueURL(str):
+            def __format__(self, spec: str) -> str:
+                raise ValueError("URL cannot appear in diagnostics")
+
+        fs = MagicMock()
+        fs.info.return_value = {"type": "directory"}
+        fs.ls.return_value = [{"name": "s3://bucket/file.pkl", "size": 4}]
+        assert get_cloud_object_size(fs, OpaqueURL("s3://bucket"), strict=True) == 4
+
     def test_cloud_size_fallback_does_not_render_recovered_errors(self) -> None:
         class UnprintableError(ValueError):
             def __str__(self) -> str:

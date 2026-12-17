@@ -1432,3 +1432,32 @@ def test_sbom_explicit_overrides_do_not_require_source_equality() -> None:
     (component,) = json.loads(output)["components"]
     assert component["name"] == "original.pkl"
     assert next(p["value"] for p in component["properties"] if p["name"] == "risk_score") == "5"
+
+
+@pytest.mark.parametrize("deferred", ["classification", "reported"])
+def test_sbom_resolves_explicit_paths_before_digest_and_score(deferred: str) -> None:
+    source = "s3://example/staged.pkl"
+    path = "s3://example/original.pkl"
+    report = _scan_result(issues=[Issue(message="test", location=source, severity=IssueSeverity.CRITICAL)])
+    metadata = FileMetadataModel()
+    report.file_metadata[source] = metadata
+
+    class DeferredPaths(dict[str, str]):
+        def get(self, key: str, default: Any = None) -> Any:
+            report.issues[0].location = path
+            metadata.file_size = 15
+            metadata.file_hashes = FileHashesModel(sha256="a" * 64)
+            return super().get(key, default)
+
+    labels = {source: path}
+    output = generate_sbom_pydantic(
+        [source],
+        report,
+        _classification_paths=DeferredPaths(labels) if deferred == "classification" else labels,
+        _reported_paths=DeferredPaths(labels) if deferred == "reported" else labels,
+    )
+    (component,) = json.loads(output)["components"]
+    props = {prop["name"]: prop["value"] for prop in component["properties"]}
+    assert props["risk_score"] == "5"
+    assert props["size"] == "15"
+    assert component["hashes"] == [{"alg": "SHA-256", "content": "a" * 64}]

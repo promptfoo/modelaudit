@@ -658,7 +658,12 @@ def _generate_sbom(
                     else metadata or {}
                 )
 
-            # A lazy metadata provider can materialize the file. Recheck before using recorded evidence.
+            # Only explicit inputs retain the original source object. Lazy overrides can
+            # finish collecting hashes and issue locations, just like the metadata lookup.
+            identity_path = classification_paths.get(path) if path is source and classification_paths else None
+            reported_path = reported_paths.get(path) if path is source and reported_paths else None
+
+            # Recheck after resolving all providers before using recorded evidence.
             if (missing_stream and not os.path.lexists(path)) or (not missing_stream and local is None):
                 digest = _recorded_digest(metadata)
             elif local is None:
@@ -666,8 +671,6 @@ def _generate_sbom(
                 digest = (0, "")
             else:
                 digest = _local_digest(path, *local, new_stream=missing_stream)
-            # _component_files yields the original object for explicit inputs and new paths for children.
-            identity_path = classification_paths.get(path) if path is source and classification_paths else None
             if identity_path is None:
                 identity_path = _source_identity_path(path, metadata)
             # A legacy wrapper may yield a typed record for digest and producer identity only.
@@ -680,7 +683,7 @@ def _generate_sbom(
                 score_for(identity_path),
                 identity_path,
                 refs,
-                reported_path=reported_paths.get(path) if path is source and reported_paths else None,
+                reported_path=reported_path,
             )
             bom.components.add(component)
     outputter = make_outputter(bom, OutputFormat.JSON, SchemaVersion.V1_6)

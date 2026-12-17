@@ -156,7 +156,8 @@ def pickle_report_to_scan_result(
     scanner: BaseScanner | None = None,
 ) -> ScanResult:
     """Convert a standalone PickleReport into the repository's ScanResult model."""
-    report_metadata = _deep_mutable_copy(report.metadata)
+    # Providers can attach coverage evidence while serializing the report and its records.
+    report_metadata = report.to_dict()["metadata"]
     result = ScanResult(scanner_name=scanner_name, scanner=scanner)
     private_metadata = getattr(report, "private_metadata", {})
     fingerprint_metadata = (
@@ -195,7 +196,7 @@ def pickle_report_to_scan_result(
             result.metadata.update(_PARSE_FAILURE_METADATA)
 
     for finding in report.findings:
-        details = _add_legacy_detail_aliases({"pickle_source": report.source, **_deep_mutable_copy(finding.details)})
+        details = _add_legacy_detail_aliases({"pickle_source": report.source, **finding.to_dict()["details"]})
         if finding.rule_code:
             details.setdefault("pickle_rule_code", finding.rule_code)
         severity = _to_issue_severity(finding.severity)
@@ -224,7 +225,7 @@ def pickle_report_to_scan_result(
         details = {
             "pickle_source": report.source,
             "notice_code": notice.code,
-            **_deep_mutable_copy(notice.details),
+            **notice.to_dict()["details"],
         }
         details.setdefault("pickle_notice_code", notice.code)
         notice_is_nested_payload = notice.code in _NESTED_PAYLOAD_NOTICE_CODES
@@ -317,7 +318,7 @@ def pickle_report_to_scan_result(
                 "exception_type": error.exception_type,
                 "analysis_incomplete": True,
                 **(_PARSE_FAILURE_METADATA if is_parse_error else {}),
-                **_deep_mutable_copy(error.details),
+                **error.to_dict()["details"],
             },
             rule_code="S901" if is_parse_error else "S902",
         )

@@ -1,6 +1,7 @@
 """Tests for the ModelAudit rule system."""
 
 import logging
+import sys
 from pathlib import Path
 
 import pytest
@@ -244,6 +245,18 @@ def test_discovery_stops_at_malformed_explicit_config(tmp_path: Path, monkeypatc
     explicit.write_text("invalid toml")
 
     assert ModelAuditConfig.load(explicit, discover_local=True).suppress == set()
+
+
+def test_failed_range_does_not_partially_apply_ignores(tmp_path: Path) -> None:
+    limit = sys.get_int_max_str_digits()
+    if not 0 < limit <= 10000:
+        pytest.skip("Requires a bounded integer conversion limit")
+    path = tmp_path / "rules.toml"
+    oversized = "0" * limit + "1"
+    path.write_text(f'[ignore]\n"*.pkl" = ["ALL"]\n"*.pt" = ["S{oversized}-S1"]\n', encoding="utf-8")
+
+    config = ModelAuditConfig.load(path)
+    assert not config.is_suppressed("S101", "model.pkl")
 
 
 def test_all_is_only_valid_in_path_specific_ignores(tmp_path: Path) -> None:

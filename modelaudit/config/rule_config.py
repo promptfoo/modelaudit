@@ -123,10 +123,12 @@ class ModelAuditConfig:
 
         ignore = data.get("ignore")
         if isinstance(ignore, dict):
-            self.ignore = {}
+            # A later invalid range must not leave earlier suppressions active.
+            patterns = {}
             for pattern, codes in ignore.items():
                 if isinstance(codes, list) and (accepted := file_codes(codes, pattern)):
-                    self.ignore[pattern] = accepted
+                    patterns[pattern] = accepted
+            self.ignore = patterns
 
         if isinstance(data.get("options"), dict):
             self.options = data["options"]

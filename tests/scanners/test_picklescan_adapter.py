@@ -173,6 +173,53 @@ def test_pickle_report_to_scan_result_maps_clean_report_to_successful_result() -
     assert any(check.name == "Standalone Pickle Scan" and check.status.value == "passed" for check in result.checks)
 
 
+def test_adapter_honors_report_provider_coverage_on_serialization() -> None:
+    class CompanionReport(PickleReport):
+        def to_dict(self) -> dict[str, Any]:
+            report = super().to_dict()
+            report["metadata"].update(scan_outcome="inconclusive", scan_outcome_reasons=["sidecar_unreadable"])
+            return report
+
+    report = CompanionReport(source="weights.pkl", status=ScanStatus.COMPLETE, verdict=SafetyVerdict.CLEAN)
+    result = pickle_report_to_scan_result(report)
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert result.metadata["scan_outcome_reasons"] == ["sidecar_unreadable"]
+    assert not should_cache_scan_result(result.to_dict())
+
+
+def test_adapter_keeps_coverage_serialized_by_individual_records() -> None:
+    class PartialFinding(Finding):
+        def to_dict(self) -> dict[str, Any]:
+            record = super().to_dict()
+            record["details"]["analysis_incomplete"] = True
+            return record
+
+    class PartialNotice(Notice):
+        def to_dict(self) -> dict[str, Any]:
+            record = super().to_dict()
+            record["details"]["analysis_incomplete"] = True
+            return record
+
+    class PartialError(ScanError):
+        def to_dict(self) -> dict[str, Any]:
+            record = super().to_dict()
+            record["details"]["observed_bytes"] = 12
+            return record
+
+    report = PickleReport(
+        source="weights.pkl",
+        status=ScanStatus.ERROR,
+        verdict=SafetyVerdict.SUSPICIOUS,
+        findings=(PartialFinding("Finding", Severity.WARNING),),
+        notices=(PartialNotice("Notice"),),
+        errors=(PartialError("Read failed", "io_error"),),
+    )
+    finding, notice, error = pickle_report_to_scan_result(report).checks
+    assert finding.details["analysis_incomplete"] is True
+    assert notice.details["analysis_incomplete"] is True
+    assert error.details["observed_bytes"] == 12
+
+
 def test_pickle_report_to_scan_result_tolerates_legacy_report_without_private_metadata() -> None:
     report = _LegacyPickleReport(
         source="legacy-safe.pkl",
