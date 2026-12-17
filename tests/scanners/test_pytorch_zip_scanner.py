@@ -7727,6 +7727,22 @@ def test_pytorch_zip_scanner_with_blacklist(tmp_path):
     assert len(blacklist_issues) > 0
 
 
+@pytest.mark.parametrize(("name", "kind"), [("data.pkl", "pickle"), ("config.txt", "text")])
+def test_streaming_blacklist_matches_split_utf8_once(tmp_path: Path, name: str, kind: str) -> None:
+    path = tmp_path / "archive.pt"
+    scanner = PyTorchZipScanner()
+    result = ScanResult(scanner=scanner)
+    pattern = "évil"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(name, b"x" * (1024 * 1024 - 1) + pattern.encode())
+    with zipfile.ZipFile(path) as archive:
+        scanner._scan_large_file_for_patterns(archive, archive.getinfo(name), [pattern, pattern], result)
+    (finding,) = result.checks
+    assert finding.status == CheckStatus.FAILED
+    assert finding.severity == IssueSeverity.CRITICAL
+    assert finding.details == {"file": name, "file_type": kind, "pattern": pattern, "scan_method": "streaming"}
+
+
 def _assert_blacklist_inconclusive_not_cached(
     path: Path,
     cache_dir: Path,

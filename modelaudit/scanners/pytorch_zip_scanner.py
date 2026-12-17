@@ -9067,67 +9067,28 @@ class PyTorchZipScanner(BaseScanner):
         blacklist_patterns: list[str],
         result: ScanResult,
     ) -> None:
-        """Stream large files and check patterns in chunks"""
+        """Check bounded windows, reporting each distinct match in first-seen order."""
         name = self._get_zip_member_name(entry)
-        found_patterns = []
-        with self._read_member_to_spooled_file(
-            zip_file,
-            entry,
-            phase="blacklist_check",
-            result=result,
-            max_size=8 * 1024 * 1024,
-        )[0] as zf:
-            chunk_size = 1024 * 1024  # 1MB chunks
-            overlap_buffer = b""
-            max_pattern_len = max(len(p.encode("utf-8")) for p in blacklist_patterns) if blacklist_patterns else 0
+        is_pickle = name.endswith(".pkl")
+        patterns = {pattern: pattern.encode("utf-8") for pattern in blacklist_patterns}
+        overlap = max(map(len, patterns.values()), default=0)
+        found: dict[str, None] = {}
+        stream, _ = self._read_member_to_spooled_file(
+            zip_file, entry, phase="blacklist_check", result=result, max_size=8 * 1024 * 1024
+        )
+        with stream:
+            tail = b""
+            while chunk := stream.read(1024 * 1024):
+                data = tail + chunk
+                text = None if is_pickle else data.decode("utf-8", errors="ignore")
+                for pattern, encoded in patterns.items():
+                    matched = encoded in data if text is None else pattern in text
+                    if matched:
+                        found[pattern] = None
+                tail = data[-overlap:] if overlap else b""
 
-            while True:
-                chunk = zf.read(chunk_size)
-                if not chunk:
-                    break
-
-                # Combine with overlap buffer to catch patterns across chunk boundaries
-                search_data = overlap_buffer + chunk
-
-                # Check for patterns in this chunk
-                if name.endswith(".pkl"):
-                    # Binary search for pickled files
-                    for pattern in blacklist_patterns:
-                        pattern_bytes = pattern.encode("utf-8")
-                        if pattern_bytes in search_data and pattern not in found_patterns:
-                            found_patterns.append(pattern)
-                else:
-                    # Text search for other files
-                    try:
-                        text_data = search_data.decode("utf-8", errors="ignore")
-                        for pattern in blacklist_patterns:
-                            if pattern in text_data and pattern not in found_patterns:
-                                found_patterns.append(pattern)
-                    except UnicodeDecodeError:
-                        # Fall back to binary search if text decode fails
-                        for pattern in blacklist_patterns:
-                            pattern_bytes = pattern.encode("utf-8")
-                            if pattern_bytes in search_data and pattern not in found_patterns:
-                                found_patterns.append(pattern)
-
-                # Keep overlap buffer for pattern matching across chunks
-                overlap_buffer = search_data[-max_pattern_len:] if len(search_data) >= max_pattern_len else search_data
-
-        # Report found patterns
-        for pattern in found_patterns:
-            result.add_check(
-                name="Blacklist Pattern Check",
-                passed=False,
-                message=f"Blacklisted pattern '{pattern}' found in file {name}",
-                severity=IssueSeverity.CRITICAL,
-                location=f"{self.current_file_path} ({name})",
-                details={
-                    "pattern": pattern,
-                    "file": name,
-                    "file_type": "pickle" if name.endswith(".pkl") else "text",
-                    "scan_method": "streaming",
-                },
-            )
+        for pattern in found:
+            self._report_blacklist_match(result, name, pattern, "pickle" if is_pickle else "text", "streaming")
 
     def _scan_small_file_for_patterns(
         self,
@@ -9136,70 +9097,36 @@ class PyTorchZipScanner(BaseScanner):
         blacklist_patterns: list[str],
         result: ScanResult,
     ) -> None:
-        """Scan small files for blacklisted patterns"""
+        """Match pickle and invalid UTF-8 members as bytes, and other members as text."""
         name = self._get_zip_member_name(entry)
-        file_data = self._read_member_bytes(
-            zip_file,
-            entry,
-            phase="blacklist_check",
-            result=result,
-        )
-
-        # For pickled files, check for patterns in the binary data
+        data = self._read_member_bytes(zip_file, entry, phase="blacklist_check", result=result)
+        text = None
         if name.endswith(".pkl"):
-            for pattern in blacklist_patterns:
-                pattern_bytes = pattern.encode("utf-8")
-                if pattern_bytes in file_data:
-                    result.add_check(
-                        name="Blacklist Pattern Check",
-                        passed=False,
-                        message=f"Blacklisted pattern '{pattern}' found in pickled file {name}",
-                        severity=IssueSeverity.CRITICAL,
-                        location=f"{self.current_file_path} ({name})",
-                        details={
-                            "pattern": pattern,
-                            "file": name,
-                            "file_type": "pickle",
-                            "scan_method": "direct",
-                        },
-                    )
+            file_type = "pickle"
         else:
-            # For text files, decode and search as text
             try:
-                content = file_data.decode("utf-8")
-                for pattern in blacklist_patterns:
-                    if pattern in content:
-                        result.add_check(
-                            name="Blacklist Pattern Check",
-                            passed=False,
-                            message=f"Blacklisted pattern '{pattern}' found in file {name}",
-                            severity=IssueSeverity.CRITICAL,
-                            location=f"{self.current_file_path} ({name})",
-                            details={
-                                "pattern": pattern,
-                                "file": name,
-                                "file_type": "text",
-                                "scan_method": "direct",
-                            },
-                        )
+                text = data.decode("utf-8")
+                file_type = "text"
             except UnicodeDecodeError:
-                # Fall back to binary search for files that can't be decoded as text
-                for pattern in blacklist_patterns:
-                    pattern_bytes = pattern.encode("utf-8")
-                    if pattern_bytes in file_data:
-                        result.add_check(
-                            name="Blacklist Pattern Check",
-                            passed=False,
-                            message=f"Blacklisted pattern '{pattern}' found in binary file {name}",
-                            severity=IssueSeverity.CRITICAL,
-                            location=f"{self.current_file_path} ({name})",
-                            details={
-                                "pattern": pattern,
-                                "file": name,
-                                "file_type": "binary",
-                                "scan_method": "direct",
-                            },
-                        )
+                file_type = "binary"
+
+        for pattern in blacklist_patterns:
+            matched = pattern.encode("utf-8") in data if text is None else pattern in text
+            if matched:
+                self._report_blacklist_match(result, name, pattern, file_type, "direct")
+
+    def _report_blacklist_match(
+        self, result: ScanResult, name: str, pattern: str, file_type: str, scan_method: str
+    ) -> None:
+        qualifier = {"pickle": "pickled ", "binary": "binary "}.get(file_type, "") if scan_method == "direct" else ""
+        result.add_check(
+            name="Blacklist Pattern Check",
+            passed=False,
+            message=f"Blacklisted pattern '{pattern}' found in {qualifier}file {name}",
+            severity=IssueSeverity.CRITICAL,
+            location=f"{self.current_file_path} ({name})",
+            details={"pattern": pattern, "file": name, "file_type": file_type, "scan_method": scan_method},
+        )
 
     def _handle_blacklist_scan_error(self, name: str, error: Exception, result: ScanResult) -> None:
         """Handle errors during blacklist pattern scanning"""
