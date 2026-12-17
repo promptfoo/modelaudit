@@ -8448,89 +8448,57 @@ def _looks_like_onnx_entry(data: bytes, *, opset: bool) -> bool:
     return False
 
 
-def _has_bounded_onnx_model_text_candidate_field_signal(
-    payload: bytes,
-    field_number: int,
-    wire_type: int,
-    value_offset: int,
-) -> bool:
-    """Return whether a known ONNX field has a model-like value."""
-    expected_wire_type = _ONNX_MODEL_FIELD_WIRE_TYPES.get(field_number)
-    if expected_wire_type != wire_type:
-        return False
-    if wire_type == 0:
-        value_result = _read_proto_varint(payload, value_offset)
-        return value_result is not None and field_number in {1, 5} and 0 < value_result[0] <= 10000
-    if wire_type != 2:
-        return _skip_proto_value(payload, value_offset, wire_type) is not None
-
-    bounds = _read_length_delimited_proto_value(payload, value_offset)
-    if bounds is None:
-        return False
-    length, value_start, value_end, actual_value_end = bounds
-    if length <= 0 or actual_value_end > len(payload):
-        return False
-    value = payload[value_start:value_end]
+def _has_model_message_signal(field_number: int, value: bytes) -> bool:
+    """Check complete, nonempty submessages. Keep inconclusive graph and description probes."""
+    if field_number == 2:
+        return _looks_like_coreml_description_proto_prefix(value) is not False
     if field_number == 7:
         return _looks_like_onnx_graph_proto_stream(BytesIO(value), len(value)) is not False
     if field_number in {8, 14}:
         return _looks_like_onnx_entry(value, opset=field_number == 8)
-    if field_number in {20, 25, 26}:
+    if field_number in {20, 25, 26} or field_number in _COREML_MODEL_TYPE_FIELDS:
         return _looks_like_proto_message_prefix(value) and bool(
             value.translate(None, _CONTENT_ROUTE_PRINTABLE_TEXT_BYTES)
         )
     return False
 
 
-def _has_bounded_coreml_model_text_candidate_field_signal(
-    payload: bytes,
-    field_number: int,
-    wire_type: int,
-    value_offset: int,
-) -> bool:
-    """Return whether a known CoreML field has a model-like value."""
-    if field_number == 1 and wire_type == 0:
-        value_result = _read_proto_varint(payload, value_offset)
-        return value_result is not None and 0 < value_result[0] <= _COREML_MAX_SPECIFICATION_VERSION
-    if not ((field_number == 2 or field_number in _COREML_MODEL_TYPE_FIELDS) and wire_type == 2):
-        return False
-
-    bounds = _read_length_delimited_proto_value(payload, value_offset)
-    if bounds is None:
-        return False
-    length, value_start, value_end, actual_value_end = bounds
-    if length <= 0 or actual_value_end > len(payload):
-        return False
-    value = payload[value_start:value_end]
-    if field_number == 2:
-        return _looks_like_coreml_description_proto_prefix(value) is not False
-    return _looks_like_proto_message_prefix(value) and bool(value.translate(None, _CONTENT_ROUTE_PRINTABLE_TEXT_BYTES))
-
-
 def _has_bounded_protobuf_model_text_candidate_signal_bytes(payload: bytes) -> bool:
-    """Return whether text-like bytes use known protobuf model fields."""
+    """Check a text-like prefix for ONNX or CoreML fields, decoding each value only once."""
     offset = 0
-    fields_seen = 0
-    while offset < len(payload) and fields_seen < 64:
+    for _ in range(64):
         tag_result = _read_proto_varint(payload, offset)
         if tag_result is None:
             return False
         tag, value_offset = tag_result
-        field_number = tag >> 3
-        wire_type = tag & 0x07
+        field_number, wire_type = tag >> 3, tag & 7
         if field_number == 0:
             return False
 
-        if _has_bounded_onnx_model_text_candidate_field_signal(payload, field_number, wire_type, value_offset):
-            return True
-        if _has_bounded_coreml_model_text_candidate_field_signal(payload, field_number, wire_type, value_offset):
-            return True
-
-        next_offset = _skip_proto_value(payload, value_offset, wire_type)
-        if next_offset is None:
-            return False
-        offset = next_offset
-        fields_seen += 1
+        if wire_type == 0:
+            scalar = _read_proto_varint(payload, value_offset)
+            if scalar is None:
+                return False
+            number, offset = scalar
+            # ONNX ir_version and model_version. CoreML specificationVersion
+            # shares field 1 and the same upper bound.
+            if field_number in {1, 5} and 0 < number <= 10000:
+                return True
+        elif wire_type == 2:
+            bounds = _read_length_delimited_proto_value(payload, value_offset)
+            if bounds is None:
+                return False
+            length, start, _, offset = bounds
+            if offset > len(payload):
+                return False
+            known = _ONNX_MODEL_FIELD_WIRE_TYPES.get(field_number) == 2 or field_number in _COREML_MODEL_TYPE_FIELDS
+            if known and length and _has_model_message_signal(field_number, payload[start:offset]):
+                return True
+        else:
+            next_offset = _skip_proto_value(payload, value_offset, wire_type)
+            if next_offset is None:
+                return False
+            offset = next_offset
     return False
 
 
