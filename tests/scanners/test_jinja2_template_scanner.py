@@ -2365,6 +2365,23 @@ class TestJinja2TemplateScannerEdgeCases:
 
         assert scanner._template_has_static_render_budget_risk(template_content) is True
 
+    @pytest.mark.parametrize(
+        ("template", "expected"),
+        [
+            ("{{ range(2, -2, -1)|list }}", "[2, 1, 0, -1]"),
+            ("{{ range(2, -2, -1)|join(' -> ') }}", "2 -> 1 -> 0 -> -1"),
+            ("{% set d={'items':range} %}{{ d['items'](0)|list }}", "[]"),
+            ("{% set d={} %}{{ d.get('items', range)(10, 13)|join }}", "101112"),
+        ],
+    )
+    def test_static_preflight_range_output_limit(self, template: str, expected: str) -> None:
+        pytest.importorskip("jinja2.sandbox")
+        at_limit = Jinja2TemplateScanner({"sandbox_render_max_output_chars": len(expected)})
+        over_limit = Jinja2TemplateScanner({"sandbox_render_max_output_chars": len(expected) - 1})
+
+        assert not at_limit._template_has_static_preflight_render_budget_risk(template)
+        assert over_limit._template_has_static_preflight_render_budget_risk(template)
+
     def test_static_preflight_blocks_range_join_before_worker_start(
         self,
         monkeypatch: pytest.MonkeyPatch,
