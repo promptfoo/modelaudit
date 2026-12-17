@@ -6,6 +6,7 @@ import numbers
 import os
 import zipfile
 from collections import Counter
+from collections.abc import Iterator
 from contextlib import suppress
 from typing import Any, BinaryIO, ClassVar
 
@@ -439,32 +440,29 @@ class WeightDistributionScanner(BaseScanner):
         )
 
     @staticmethod
-    def _storage_root(member: zipfile.ZipInfo) -> str | None:
-        """The archive root of a numeric PyTorch data/<index> storage member."""
-        parent, _, name = member.filename.strip("/").rpartition("/")
+    def _pytorch_root(member: zipfile.ZipInfo, *, storage_only: bool = False) -> str | None:
+        """Recognize direct root markers and numeric data/<index> storage members."""
+        if member.is_dir():
+            return None
+        parent, _, name = member.filename.lstrip("/").rpartition("/")
+        if not storage_only and name in {"version", "byteorder"}:
+            return parent
         root, _, folder = parent.rpartition("/")
-        return root if folder == "data" and name.isdigit() and not member.is_dir() else None
+        return root if folder == "data" and name.isdigit() else None
 
     def _select_pytorch_data_pickle(self, archive: zipfile.ZipFile) -> tuple[str, zipfile.ZipInfo] | None:
-        # Index root evidence once, even when an archive contains many decoy pickles.
-        roots: set[str] = set()
-        candidates: list[tuple[str, zipfile.ZipInfo]] = []
-        for member in archive.infolist():
-            if member.is_dir():
-                continue
-            parent, _, name = member.filename.strip("/").rpartition("/")
-            if name == "data.pkl":
-                candidates.append((parent, member))
-            elif name in {"version", "byteorder"}:
-                roots.add(parent)
-            elif (root := self._storage_root(member)) is not None:
-                roots.add(root)
-
+        candidates = [
+            (member.filename.lstrip("/").rpartition("/")[0], member)
+            for member in archive.infolist()
+            if member.filename == "data.pkl" or member.filename.endswith("/data.pkl")
+        ]
         if not candidates:
             return None
         if len(candidates) == 1:
             return candidates[0]
 
+        # Only retain evidence for competing metadata roots, not every storage path.
+        roots = {root for root, _ in candidates}.intersection(self._pytorch_root(m) for m in archive.infolist())
         candidate_names = [member.filename for _, member in candidates]
         credible = [entry for entry in candidates if entry[0] in roots]
         if len(credible) == 1 and len(candidate_names) == len(set(candidate_names)):
@@ -497,7 +495,7 @@ class WeightDistributionScanner(BaseScanner):
                     load_bytes = data_pkl_info.file_size
                     selected_names = {data_pkl_info.filename}
                     for member_info in archive.infolist():
-                        if self._storage_root(member_info) != root:
+                        if self._pytorch_root(member_info, storage_only=True) != root:
                             continue
                         if member_info.filename in selected_names:
                             self._record_extraction_incomplete(
@@ -1496,28 +1494,20 @@ class WeightDistributionScanner(BaseScanner):
                 max_scratch_outputs,
             ),
         )
-        output_block_shape = [1] * len(output_shape)
-        remaining_output_values = output_block_budget
-        for axis in reversed(range(len(output_shape))):
-            block_length = min(int(output_shape[axis]), remaining_output_values)
-            output_block_shape[axis] = max(1, block_length)
-            remaining_output_values = max(1, remaining_output_values // output_block_shape[axis])
-        output_block_counts = tuple(
-            math.ceil(int(dimension) / block_length)
-            for dimension, block_length in zip(output_shape, output_block_shape, strict=True)
-        )
-
         input_block_budget = max(1, max_work_values // output_block_budget)
-        input_block_shape = [1] * len(input_shape)
-        remaining_block_values = input_block_budget
-        for axis in reversed(range(len(input_shape))):
-            block_length = min(int(input_shape[axis]), remaining_block_values)
-            input_block_shape[axis] = max(1, block_length)
-            remaining_block_values = max(1, remaining_block_values // input_block_shape[axis])
-        input_block_counts = tuple(
-            math.ceil(int(dimension) / block_length)
-            for dimension, block_length in zip(input_shape, input_block_shape, strict=True)
-        )
+
+        def blocks(shape: tuple[int, ...], budget: int) -> Iterator[tuple[slice, ...]]:
+            # Fill trailing dimensions first so each block is contiguous in logical C order.
+            lengths = [1] * len(shape)
+            for axis in reversed(range(len(shape))):
+                lengths[axis] = min(int(shape[axis]), budget)
+                budget //= lengths[axis]
+            counts = [math.ceil(n / length) for n, length in zip(shape, lengths, strict=True)]
+            for index in np.ndindex(*counts):
+                yield tuple(
+                    slice(i * length, min(n, (i + 1) * length))
+                    for i, n, length in zip(index, shape, lengths, strict=True)
+                )
 
         def magnitudes_as_float64(chunk: Any) -> Any:
             magnitudes = np.empty(chunk.shape, dtype=np.float64)
@@ -1529,35 +1519,14 @@ class WeightDistributionScanner(BaseScanner):
                 np.absolute(chunk, out=magnitudes, casting="unsafe")
             return magnitudes
 
-        def iter_output_groups() -> Any:
-            for block_index in np.ndindex(*output_block_counts):
-                output_starts = tuple(
-                    index * block_length for index, block_length in zip(block_index, output_block_shape, strict=True)
-                )
-                output_ends = tuple(
-                    min(int(output_shape[axis]), start + output_block_shape[axis])
-                    for axis, start in enumerate(output_starts)
-                )
-                output_slices = tuple(slice(start, end) for start, end in zip(output_starts, output_ends, strict=True))
-                output_count = math.prod(end - start for start, end in zip(output_starts, output_ends, strict=True))
-                flat_output_start = 0
-                for axis, start in enumerate(output_starts):
-                    flat_output_start *= int(output_shape[axis])
-                    flat_output_start += start
-                yield flat_output_start, output_slices, output_count
+        def iter_group_chunks(output_slices: tuple[slice, ...], output_count: int) -> Iterator[Any]:
+            for input_slices in blocks(input_shape, input_block_budget):
+                chunk = output_last_view[input_slices + output_slices]
+                yield magnitudes_as_float64(chunk).reshape(*chunk.shape[: len(input_shape)], output_count)
 
-        def iter_group_chunks(output_slices: tuple[slice, ...]) -> Any:
-            for block_index in np.ndindex(*input_block_counts):
-                input_slices = tuple(
-                    slice(
-                        index * block_length,
-                        min(int(input_shape[axis]), (index + 1) * block_length),
-                    )
-                    for axis, (index, block_length) in enumerate(
-                        zip(block_index, input_block_shape, strict=True),
-                    )
-                )
-                yield output_last_view[input_slices + output_slices]
+        def ratio(numerator: Any, denominator: Any) -> Any:
+            values = np.zeros_like(denominator, dtype=np.float64)
+            return np.divide(numerator, denominator, out=values, where=denominator > 0)
 
         reduction_axes = tuple(range(len(input_shape)))
         max_affected_outputs = max(1, int(0.001 * n_outputs))
@@ -1575,7 +1544,11 @@ class WeightDistributionScanner(BaseScanner):
         representative_robust_scale = 0.0
         representative_robust_threshold = 0.0
         representative_set = False
-        for flat_output_start, output_slices, output_count in iter_output_groups():
+        next_output = 0
+        for output_slices in blocks(output_shape, output_block_budget):
+            output_count = math.prod(part.stop - part.start for part in output_slices)
+            flat_output_start = next_output
+            next_output += output_count
             sample_values_per_output = max(
                 1,
                 min(
@@ -1591,11 +1564,7 @@ class WeightDistributionScanner(BaseScanner):
             normalized_sums = np.zeros(output_count, dtype=np.float64)
             normalized_square_sums = np.zeros(output_count, dtype=np.float64)
 
-            for chunk in iter_group_chunks(output_slices):
-                chunk_magnitudes = magnitudes_as_float64(chunk).reshape(
-                    *chunk.shape[: len(input_shape)],
-                    output_count,
-                )
+            for chunk_magnitudes in iter_group_chunks(output_slices, output_count):
                 flat_magnitudes = chunk_magnitudes.reshape(-1, output_count)
                 first_sample = (-input_logical_offset) % sample_step
                 if first_sample < flat_magnitudes.shape[0]:
@@ -1621,13 +1590,7 @@ class WeightDistributionScanner(BaseScanner):
                     normalized_square_sums[scale_increased] *= np.square(scale_ratios[scale_increased])
                     per_output_max[scale_increased] = chunk_max[scale_increased]
 
-                scale_view = per_output_max.reshape((1,) * len(input_shape) + (output_count,))
-                np.divide(
-                    chunk_magnitudes,
-                    scale_view,
-                    out=chunk_magnitudes,
-                    where=scale_view > 0,
-                )
+                np.divide(chunk_magnitudes, per_output_max, out=chunk_magnitudes, where=per_output_max > 0)
                 normalized_sums += np.asarray(
                     np.sum(chunk_magnitudes, axis=reduction_axes, dtype=np.float64),
                 ).reshape(-1)
@@ -1637,15 +1600,8 @@ class WeightDistributionScanner(BaseScanner):
                 ).reshape(-1)
 
             finite_counts = input_values_per_output - nonfinite_counts
-            normalized_means = np.zeros(output_count, dtype=np.float64)
-            normalized_second_moments = np.zeros(output_count, dtype=np.float64)
-            np.divide(normalized_sums, finite_counts, out=normalized_means, where=finite_counts > 0)
-            np.divide(
-                normalized_square_sums,
-                finite_counts,
-                out=normalized_second_moments,
-                where=finite_counts > 0,
-            )
+            normalized_means = ratio(normalized_sums, finite_counts)
+            normalized_second_moments = ratio(normalized_square_sums, finite_counts)
             normalized_variances = normalized_second_moments - np.square(normalized_means)
             np.maximum(normalized_variances, 0.0, out=normalized_variances)
             normalized_stds = np.sqrt(normalized_variances)
@@ -1686,51 +1642,24 @@ class WeightDistributionScanner(BaseScanner):
             robust_counts = np.zeros(output_count, dtype=np.int64)
             robust_support_counts = np.zeros(output_count, dtype=np.int64)
             inclusive_zero_mad = (robust_scales == 0) & (robust_medians > 0)
-            inclusive_zero_mad_view = inclusive_zero_mad.reshape((1,) * len(input_shape) + (output_count,))
-            robust_threshold_view = robust_thresholds.reshape((1,) * len(input_shape) + (output_count,))
-            robust_support_threshold_view = robust_support_thresholds.reshape(
-                (1,) * len(input_shape) + (output_count,),
-            )
-            classical_threshold_view = classical_thresholds.reshape(
-                (1,) * len(input_shape) + (output_count,),
-            )
-            classical_support_threshold_view = classical_support_thresholds.reshape(
-                (1,) * len(input_shape) + (output_count,),
-            )
-            for chunk in iter_group_chunks(output_slices):
-                chunk_magnitudes = magnitudes_as_float64(chunk).reshape(
-                    *chunk.shape[: len(input_shape)],
-                    output_count,
-                )
+            # The last axis indexes outputs, so all threshold vectors broadcast directly.
+            for chunk_magnitudes in iter_group_chunks(output_slices, output_count):
                 chunk_magnitudes[~np.isfinite(chunk_magnitudes)] = 0.0
-                robust_mask = chunk_magnitudes > robust_threshold_view
-                robust_mask |= (
-                    (chunk_magnitudes >= robust_threshold_view)
-                    & inclusive_zero_mad_view
-                    & (chunk_magnitudes > classical_threshold_view)
-                )
-                robust_counts += np.asarray(np.count_nonzero(robust_mask, axis=reduction_axes)).reshape(-1)
-                robust_support_mask = chunk_magnitudes > robust_support_threshold_view
+                classical_mask = chunk_magnitudes > classical_thresholds
+                support_mask = chunk_magnitudes > classical_support_thresholds
+                robust_mask = chunk_magnitudes > robust_thresholds
+                robust_mask |= (chunk_magnitudes >= robust_thresholds) & inclusive_zero_mad & classical_mask
+                robust_support_mask = chunk_magnitudes > robust_support_thresholds
                 robust_support_mask |= (
-                    (chunk_magnitudes >= robust_support_threshold_view)
-                    & inclusive_zero_mad_view
-                    & (chunk_magnitudes > classical_support_threshold_view)
+                    (chunk_magnitudes >= robust_support_thresholds) & inclusive_zero_mad & support_mask
                 )
-                robust_support_counts += np.asarray(
-                    np.count_nonzero(robust_support_mask, axis=reduction_axes),
-                ).reshape(-1)
-                classical_mask = chunk_magnitudes > classical_threshold_view
-                classical_counts += np.asarray(
-                    np.count_nonzero(classical_mask, axis=reduction_axes),
-                ).reshape(-1)
-                classical_support_mask = chunk_magnitudes > classical_support_threshold_view
-                classical_support_counts += np.asarray(
-                    np.count_nonzero(classical_support_mask, axis=reduction_axes),
-                ).reshape(-1)
+
+                classical_counts += np.count_nonzero(classical_mask, axis=reduction_axes)
+                classical_support_counts += np.count_nonzero(support_mask, axis=reduction_axes)
+                robust_counts += np.count_nonzero(robust_mask, axis=reduction_axes)
+                robust_support_counts += np.count_nonzero(robust_support_mask, axis=reduction_axes)
                 classical_mask &= robust_mask
-                classical_robust_counts += np.asarray(
-                    np.count_nonzero(classical_mask, axis=reduction_axes),
-                ).reshape(-1)
+                classical_robust_counts += np.count_nonzero(classical_mask, axis=reduction_axes)
 
             tail_affected_outputs += int(
                 np.count_nonzero(
@@ -1740,30 +1669,12 @@ class WeightDistributionScanner(BaseScanner):
                 ),
             )
 
-            per_output_effect_ratios = np.zeros(output_count, dtype=np.float64)
-            np.divide(
-                per_output_max,
-                classical_thresholds,
-                out=per_output_effect_ratios,
-                where=classical_thresholds > 0,
-            )
+            per_output_effect_ratios = ratio(per_output_max, classical_thresholds)
             per_output_effect_ratios[(classical_thresholds == 0) & (per_output_max > 0)] = np.inf
 
-            robust_tail_concentrations = np.zeros(output_count, dtype=np.float64)
-            np.divide(
-                robust_counts,
-                robust_support_counts,
-                out=robust_tail_concentrations,
-                where=robust_support_counts > 0,
-            )
+            robust_tail_concentrations = ratio(robust_counts, robust_support_counts)
+            classical_tail_concentrations = ratio(classical_counts, classical_support_counts)
             concentrated_robust_tails = robust_tail_concentrations >= _EXTREME_WEIGHT_MIN_ROBUST_TAIL_CONCENTRATION
-            classical_tail_concentrations = np.zeros(output_count, dtype=np.float64)
-            np.divide(
-                classical_counts,
-                classical_support_counts,
-                out=classical_tail_concentrations,
-                where=classical_support_counts > 0,
-            )
             concentrated_classical_tails = (
                 classical_tail_concentrations >= _EXTREME_WEIGHT_MIN_CLASSICAL_TAIL_CONCENTRATION
             )

@@ -1,1 +1,1 @@
-Weight analysis now identifies the PyTorch archive root in one pass, avoiding repeated searches through archives with many candidate `data.pkl` files. Ambiguous roots still produce an incomplete analysis.
+Weight analysis now checks PyTorch archive roots in linear time, retaining storage evidence only for competing `data.pkl` paths. Ambiguous roots still produce an incomplete analysis.
